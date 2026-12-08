@@ -1,0 +1,1136 @@
+"""Mail verification against the real Authorization service, PostgreSQL and a real TLS IMAP/SMTP server.
+
+All identities, credentials and messages are synthetic. Each phase prints PASS lines for the evidence log."""
+import base64
+import email
+import email.policy
+import email.utils
+import hashlib
+import imaplib
+import json
+import os
+from pathlib import Path
+import smtplib
+import ssl
+import subprocess
+import sys
+import time
+from email.message import EmailMessage
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+root = Path("/fixture")
+state_file = root / "mail-state.json"
+action = "org.example.mail.mailbox"
+alice_actor = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
+other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
+WORKLOAD = "fp.workload." + "0" * 64
+base = "https://client:8080/api/v1/plugins/org.example.mail"
+CA = "/mailserver/ca.crt"
+PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "perf")}
+
+def write(name, value):
+    (root / name).write_text(value if isinstance(value, str) else json.dumps(value))
+
+def load_state():
+    return json.loads(state_file.read_text()) if state_file.exists() else {}
+
+def save_state(**values):
+    state = load_state()
+    state.update(values)
+    state_file.write_text(json.dumps(state))
+
+def run(*args):
+    return subprocess.check_output(args, cwd=root)
+
+def resource(org):
+    return dict(organizationId=org, owner="org.example.mail", type="platform.route", id="mailbox", capabilityVersion="1.0.0")
+
+def policy(org, members):
+    # Recipient discovery (contracts/recipient-discovery/v1.md): members are visible in the sharing directory.
+    return dict(organization={"allow": [action]}, groups={},
+                members={who: {"scopes": {"allow": [action]}} for who in members},
+                entitlements=[dict(actorId=who, action=action, effect="allow", resource=resource(org)) for who in members],
+                sharing_directory={"visibleAccounts": list(members), "visibleGroups": {"mail-team": "Mail team", "other-team": "Other team"}})
+
+def prepare():
+    for service, position in (("authorization", "first"), ("mail", "second")):
+        for role in ("migration", "runtime"):
+            password = (root / f"{position}-{role}").read_text().strip()
+            write(f"{service}-{role}", f"postgresql://fp_{service}_{role}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-out", "issuer.pem")
+    run("openssl", "pkey", "-in", "issuer.pem", "-pubout", "-out", "issuer.pub")
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER", "-out", "readiness.pk8")
+    run("openssl", "pkey", "-inform", "DER", "-in", "readiness.pk8", "-pubout", "-out", "readiness.pub")
+    write("trust", {"fixture-issuer": {"public_key_file": "/run/fp/issuer.pub", "scopes": ["authorization:check"]},
+                    WORKLOAD: {"public_key_file": "/run/fp/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-out", "sharing-identity.key")
+    (root / "sharing-cursor.key").write_bytes(os.urandom(32))
+    write("sharing-admission.json", [dict(issuer=WORKLOAD, route=resource(org), action=action, resourceType="mailbox", groupIds=["mail-team"])
+                                     for org in ("org-first", "org-second")])
+    write("identity-names.json", {alice_actor: "Alice Example", other_actor: "Olivia Other"})
+    write("ceiling", {"allow": [action]})
+    write("policy-org-first", policy("org-first", [alice_actor, other_actor]))
+    write("policy-org-first-revoked", policy("org-first", [other_actor]))
+    write("policy-org-second", policy("org-second", [alice_actor]))
+    # Scoped group membership (Calendar Increment 2 Authorization contract): mail-team is admitted for Mail.
+    for name, groups in (("policy-org-first-groups", ["mail-team"]), ("policy-org-first-groups-withdrawn", [])):
+        grouped = policy("org-first", [alice_actor, other_actor])
+        grouped["groups"] = {"mail-team": {}, "other-team": {}}
+        grouped["members"][other_actor]["groupIds"] = groups
+        write(name, grouped)
+    write("group-admission.json", [dict(organizationId="org-first", action=action, resource=resource("org-first"), groupIds=["mail-team"])])
+    write("gateway-ca.crt", (root / "ca.crt").read_text())
+    write("application.json", dict(databaseUrl=(root / "mail-runtime").read_text(),
+                                   authorizationOrigin="https://fp-client:8443", workloadIdentity=WORKLOAD))
+    ca = (root / "ca.crt").read_text()
+    endpoint = lambda host, port, security: dict(host=host, port=port, security=security)
+    write("mail-destinations.json", dict(allowPublicHosts=True, providers=[
+        dict(id="fixture", name="Fixture Mail", imap=endpoint("mail", 3993, "tls"), smtp=endpoint("mail", 3465, "tls"),
+             ca=ca, allowPrivate=True, domains=["example.test"]),
+        dict(id="relay", name="Fixture relay", imap=endpoint("mail", 3993, "tls"), smtp=endpoint("relay", 3465, "tls"),
+             ca=ca, allowPrivate=True),
+        dict(id="plaintext", name="Plaintext only", imap=endpoint("mail", 3143, "starttls"), smtp=endpoint("mail", 3025, "starttls"),
+             ca=ca, allowPrivate=True),
+        dict(id="imposter", name="Wrong certificate name", imap=endpoint("imposter", 3993, "tls"), smtp=endpoint("imposter", 3465, "tls"),
+             ca=ca, allowPrivate=True),
+        dict(id="dovecot", name="Dovecot", imap=endpoint("dovecot", 31993, "tls"), smtp=endpoint("mail", 3465, "tls"),
+             ca=ca, allowPrivate=True),
+        dict(id="untrusted", name="Untrusted certificate", imap=endpoint("mail", 3993, "tls"), smtp=endpoint("mail", 3465, "tls"),
+             allowPrivate=True),
+    ]))
+
+def encoded(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+def token(org, who):
+    now = int(time.time())
+    header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
+    claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
+        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
+        resource_owner="org.example.mail", resource_type="platform.route", resource_id="mailbox", capability_version="1.0.0")).encode())
+    payload = f"{header}.{claims}"
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=root) as message:
+        message.write(payload.encode())
+        message.flush()
+        signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
+    return payload + "." + encoded(signed)
+
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None):
+    tls = ssl.create_default_context(cafile=root / "ca.crt")
+    tls.load_cert_chain(root / "tls.crt", root / "tls.key")
+    all_headers = {"Authorization": "Bearer " + token(org, who)}
+    if body is not None:
+        all_headers["Content-Type"] = "application/json"
+    all_headers.update(headers or {})
+    target = base + path + ("?" + urlencode(params) if params else "")
+    data = json.dumps(body).encode() if body is not None else None
+    try:
+        answer = urlopen(Request(target, method=method, headers=all_headers, data=data), context=tls, timeout=120)
+    except HTTPError as error:
+        answer = error
+    with answer:
+        text = answer.read()
+        expected_set = expected if isinstance(expected, (tuple, list, set)) else (expected,)
+        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400])
+        return json.loads(text) if text else None
+
+def server_tls():
+    return ssl.create_default_context(cafile=CA)
+
+def imap_login(user):
+    connection = imaplib.IMAP4_SSL("mail", 3993, ssl_context=server_tls())
+    connection.login(f"{user}@example.test", PASSWORDS[user])
+    return connection
+
+def smtp_send(user, message):
+    with smtplib.SMTP_SSL("mail", 3465, context=server_tls(), timeout=30) as smtp:
+        smtp.login(f"{user}@example.test", PASSWORDS[user])
+        smtp.send_message(message)
+
+def server_messages(user, folder="INBOX", search="ALL"):
+    connection = imap_login(user)
+    try:
+        status, _ = connection.select(f'"{folder}"')
+        assert status == "OK", folder
+        _, data = connection.uid("SEARCH", None, search)
+        messages = []
+        for uid in data[0].split():
+            _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
+            raw = fetched[0][1]
+            flags = fetched[0][0].decode()
+            messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
+        return messages
+    finally:
+        connection.logout()
+
+def wait(predicate, what, seconds=90, interval=1.0):
+    deadline = time.time() + seconds
+    last = None
+    while time.time() < deadline:
+        last = predicate()
+        if last:
+            return last
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {what}: {last}")
+
+def folder(account, role=None, name=None, who=alice_actor, org="org-first"):  # noqa: PLR0913
+    folders = api("GET", "/folders", params={"account": account}, who=who, org=org)["items"]
+    for item in folders:
+        if (role and item["role"] == role) or (name and item["name"] == name):
+            return item
+    return None
+
+def all_pages(params, who=alice_actor, org="org-first"):
+    items, cursor = [], None
+    while True:
+        page = api("GET", "/messages", params={**params, **({"cursor": cursor} if cursor else {}), "limit": 100}, who=who, org=org)
+        items += page["items"]
+        cursor = page["nextCursor"]
+        if not cursor:
+            return items
+
+def sync(account, who=alice_actor, org="org-first"):
+    api("POST", "/accounts/sync", params={"id": account}, who=who, org=org)
+
+def account_status(account, who=alice_actor, org="org-first"):
+    return next(a for a in api("GET", "/accounts", who=who, org=org)["items"] if a["id"] == account)
+
+def settled(account, who=alice_actor, allow_error=False, org="org-first"):
+    """Request a sync and wait until it has finished."""
+    sync(account, who, org)
+    status = wait(lambda: (lambda a: a if not a["syncPending"] and a["status"] != "syncing" else None)(account_status(account, who, org)),
+                  "a completed sync", 180)
+    assert allow_error or status["status"] == "connected", status
+    return status
+
+def message(subject, sender="bob", to=("alice",), body="Hello", html=None, attachments=(), headers=None):
+    m = EmailMessage()
+    m["From"] = f"{sender.title()} Example <{sender}@example.test>"
+    m["To"] = ", ".join(f"{u}@example.test" for u in to)
+    m["Subject"] = subject
+    m["Message-ID"] = f"<{uuid4()}@example.test>"
+    for key, value in (headers or {}).items():
+        m[key] = value
+    m.set_content(body)
+    if html:
+        m.add_alternative(html, subtype="html")
+    for name, kind, data in attachments:
+        maintype, subtype = kind.split("/")
+        m.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
+    return m
+
+ACCOUNT = dict(displayName="Alice Example", email="alice@example.test", provider="fixture", username="alice@example.test", password=PASSWORDS["alice"])
+
+def seed_messages(bulk=120):
+    inline_png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    smtp_send("bob", message("Plain hello", body="Hello Alice, this is a plain message about pineapples."))
+    rich = message("Rich newsletter", body="Plain alternative",
+        html='<p onclick="steal()" style="color:#123456">Hi <b>Alice</b><script>alert(1)</script></p>'
+             '<img src="https://tracker.invalid/open.gif" width="1"><img src="cid:logo@fixture"><a href="javascript:x()">x</a>')
+    rich.get_payload()[1].add_related(inline_png, maintype="image", subtype="png", cid="<logo@fixture>")
+    smtp_send("bob", rich)
+    attachment = os.urandom(2_600_000)
+    save_state(attachment_sha=hashlib.sha256(attachment).hexdigest())
+    smtp_send("bob", message("Report attached", body="See the report.", attachments=[("report.bin", "application/octet-stream", attachment)]))
+    malformed = (b"From: bob@example.test\r\nTo: alice@example.test\r\nSubject: Malformed\r\nMessage-ID: <malformed@example.test>\r\n"
+                 b"Content-Type: multipart/mixed; boundary=\"zzz\"\r\n\r\n--zzz\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+                 b"!!!not base64\xff\xfe\r\n--zzz\r\nContent-Type: multipart/alternative; boundary=\"\r\n\r\n" + b"\x00\x01" * 200)
+    with smtplib.SMTP_SSL("mail", 3465, context=server_tls()) as smtp:
+        smtp.login("bob@example.test", PASSWORDS["bob"])
+        smtp.sendmail("bob@example.test", ["alice@example.test"], malformed)
+    invitation = message("Invitation: Planning", body="You are invited")
+    ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan-1@example.test\r\nSUMMARY:Planning\r\n"
+           "DTSTART:20261215T100000Z\r\nDTEND:20261215T110000Z\r\nORGANIZER;CN=Bob:mailto:bob@example.test\r\n"
+           "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    invitation.add_alternative(ics, subtype="calendar", params={"method": "REQUEST"})
+    smtp_send("bob", invitation)
+    with smtplib.SMTP_SSL("mail", 3465, context=server_tls()) as smtp:
+        smtp.login("bob@example.test", PASSWORDS["bob"])
+        for index in range(bulk):
+            dated = email.utils.format_datetime(email.utils.localtime() - __import__("datetime").timedelta(hours=2, minutes=index))
+            smtp.send_message(message(f"Bulk {index:03d}", body=f"Bulk body {index}", headers={"Date": dated}))
+
+def server_ready():
+    try:
+        imap_login("bob").logout()
+        with smtplib.SMTP_SSL("mail", 3465, context=server_tls(), timeout=5) as smtp:
+            smtp.login("bob@example.test", PASSWORDS["bob"])
+        return True
+    except (OSError, imaplib.IMAP4.error, smtplib.SMTPException):
+        return False
+
+def setup():
+    for _ in range(60):
+        try:
+            providers = api("GET", "/providers")
+            break
+        except (URLError, ConnectionError, AssertionError, OSError):
+            time.sleep(1)
+    else:
+        raise AssertionError("Mail did not become ready")
+    assert any(p["id"] == "fixture" for p in providers["providers"]) and providers["allowCustom"]
+    wait(server_ready, "the fixture mail server", 120)
+    custom = dict(ACCOUNT, provider="custom", imap=dict(host="mail", port=3993, security="tls"), smtp=dict(host="mail", port=3465, security="tls"))
+    denied = api("POST", "/accounts/test", custom)
+    assert not denied["passed"] and {s["code"] for s in denied["steps"]} == {"DESTINATION_NOT_APPROVED"}, denied
+    assert api("POST", "/accounts", custom, expected=422)["steps"][0]["code"] == "DESTINATION_NOT_APPROVED"
+    print("PASS private destinations are denied for user-entered hosts before any credential is sent")
+    for provider, code in (("plaintext", "TLS_FAILED"), ("imposter", "TLS_FAILED"), ("untrusted", "TLS_FAILED")):
+        result = api("POST", "/accounts/test", dict(ACCOUNT, provider=provider))
+        assert not result["passed"] and {s["code"] for s in result["steps"]} == {code}, (provider, result)
+    print("PASS missing STARTTLS, certificate name mismatch and untrusted certificates fail without downgrade")
+    wrong = api("POST", "/accounts/test", dict(ACCOUNT, password="wrong"))
+    assert not wrong["passed"] and wrong["steps"][0]["code"] == "AUTHENTICATION_FAILED", wrong
+    assert api("POST", "/accounts", dict(ACCOUNT, password="wrong"), expected=422)["code"] == "CONNECTION_TEST_FAILED"
+    assert api("GET", "/accounts")["items"] == []
+    assert api("POST", "/accounts/test", ACCOUNT)["passed"]
+    print("PASS guided connection test reports the failing step and nothing is saved on failure")
+    created = api("POST", "/accounts", ACCOUNT, expected=201)
+    assert "password" not in json.dumps(created) and PASSWORDS["alice"] not in json.dumps(created) and created["hasCredential"]
+    api("POST", "/accounts", ACCOUNT, expected=409)
+    account = created["id"]
+    save_state(account=account)
+    for name in ("Sent", "Drafts", "Archive", "Trash"):
+        api("POST", "/folders", dict(account=account, name=name))
+    print("PASS account created with sealed credentials and standard folders created on the server")
+    seed_messages()
+    settled(account)
+    inbox = folder(account, role="inbox")
+    wait(lambda: len(all_pages({"folder": inbox["id"]})) >= 125 or settled(account) and False, "125 inbox messages", 120)
+    roles = {f["role"] for f in api("GET", "/folders", params={"account": account})["items"]}
+    assert {"inbox", "sent", "drafts", "archive", "trash"} <= roles, roles
+    print("PASS initial synchronization identified standard folders and cached the Inbox")
+
+def find(account, subject, role="inbox"):
+    target = folder(account, role=role)
+    for item in all_pages({"folder": target["id"]}):
+        if item["subject"] == subject:
+            return item
+    return None
+
+def chunks(path_params):
+    data, offset = b"", 0
+    while True:
+        part = api("GET", "/attachment", params={**path_params, "offset": offset})
+        data += base64.b64decode(part["data"])
+        offset = part["offset"] + len(base64.b64decode(part["data"]))
+        if part["done"]:
+            return part, data
+
+def upload(draft, name, payload):
+    begin = api("POST", "/draft/attachments", dict(name=name, contentType="application/octet-stream", size=len(payload)), params={"draft": draft})
+    step = 2 * 1024 * 1024
+    for offset in range(0, len(payload), step):
+        chunk = payload[offset:offset + step]
+        for _ in range(2):  # Re-sending a received chunk is acknowledged without duplication.
+            api("PUT", "/draft/attachment", dict(data=base64.b64encode(chunk).decode()), params={"id": begin["id"], "offset": offset})
+    return begin["id"]
+
+def latest_revision(draft):
+    return api("GET", "/draft", params={"id": draft})["revision"]
+
+def wait_submission(submission, statuses, seconds=120):
+    return wait(lambda: next((s for s in api("GET", "/submissions")["items"] if s["id"] == submission and s["status"] in statuses), None),
+                f"submission {statuses}", seconds)
+
+def increment1():
+    state = load_state()
+    account = state["account"]
+    inbox = folder(account, role="inbox")
+    first = api("GET", "/messages", params={"folder": inbox["id"], "limit": 50})
+    second = api("GET", "/messages", params={"folder": inbox["id"], "limit": 50, "cursor": first["nextCursor"]})
+    assert len(first["items"]) == 50 and first["nextCursor"] and len(second["items"]) == 50
+    assert not {i["id"] for i in first["items"]} & {i["id"] for i in second["items"]}
+    dates = [i["sentAt"] for i in first["items"] + second["items"]]
+    assert dates == sorted(dates, reverse=True)
+    assert all(not i["seen"] for i in first["items"])
+    api("GET", "/messages", params={"folder": inbox["id"], "cursor": "garbage"}, expected=400)
+    print("PASS stable server-side cursor pagination with unread state")
+    unified = api("GET", "/messages", params={"view": "inbox", "limit": 10})
+    assert len(unified["items"]) == 10
+    plain = find(account, "Plain hello")
+    assert plain and plain["from"]["address"] == "bob@example.test"
+    wait(lambda: any(i["id"] == plain["id"] for i in api("GET", "/messages", params={"view": "all", "q": "pineapples"})["items"]), "body search", 120)
+    print("PASS full-text search finds message body text")
+    rich = api("GET", "/message", params={"id": find(account, "Rich newsletter")["id"]})
+    html = rich["body"]["html"]
+    for bad in ("<script", "onclick", "javascript:", "tracker.invalid", " src="):
+        assert bad not in html, (bad, html)
+    assert rich["body"]["remoteBlocked"] == 1 and 'data-fp-style="color:#123456"' in html
+    inline = next(i for i in rich["body"]["images"] if i["source"] == "inline")
+    part, data = chunks({"message": rich["id"], "index": inline["attachment"]})
+    assert data.startswith(b"\x89PNG") and part["contentType"] == "image/png"
+    remote = next(i for i in rich["body"]["images"] if i["source"] == "remote")
+    api("GET", "/remote-image", params={"message": rich["id"], "index": remote["index"]}, expected=405)
+    refused = api("POST", "/remote-image", dict(message=rich["id"], index=remote["index"]), expected=502)
+    assert refused["code"] == "IMAGE_UNAVAILABLE"
+    api("POST", "/remote-image", dict(message=rich["id"], index=inline["index"]), expected=400)
+    print("PASS HTML sanitized, external content blocked by default and inline images served by authorized request")
+    print("PASS remote images only by explicit POST consent; an unresolvable tracker host is refused")
+    report = api("GET", "/message", params={"id": find(account, "Report attached")["id"]})
+    assert report["hasAttachments"] and report["body"]["attachments"][0]["name"] == "report.bin"
+    part, data = chunks({"message": report["id"], "index": 0})
+    assert hashlib.sha256(data).hexdigest() == state["attachment_sha"] and part["size"] == 2_600_000
+    print("PASS 2.6 MB attachment downloaded in bounded chunks with identical content")
+    malformed = find(account, "Malformed")
+    api("GET", "/message", params={"id": malformed["id"]}, expected=(200, 422))
+    print("PASS malformed MIME handled without service failure")
+    api("POST", "/messages/flags", dict(ids=[plain["id"]], seen=True, flagged=True))
+    flags = [f for _, f, m, _ in server_messages("alice") if m["Subject"] == "Plain hello"][0]
+    assert "\\Seen" in flags and "\\Flagged" in flags, flags
+    print("PASS read and starred states round-trip to the server")
+    # Compose, autosave, conflicts, attachments and idempotent send.
+    draft = api("POST", "/drafts", dict(account=account), expected=201)
+    fields = dict(to=[dict(name="Bob Example", address="bob@example.test")], cc=[dict(address="carol@example.test")],
+                  bcc=[dict(address="dave@example.test")], subject="Quarterly plan", html="<p>Hi <b>Bob</b></p><script>bad()</script>")
+    saved = api("PUT", "/draft", fields, params={"id": draft["id"]}, headers={"If-Match": '"1"'})
+    assert saved["revision"] == 2
+    stale = api("PUT", "/draft", dict(fields, subject="Stale"), params={"id": draft["id"]}, headers={"If-Match": '"1"'}, expected=412)
+    assert stale["revision"] == 2
+    bad = dict(fields, subject="Injected\r\nBcc: eve@example.test")
+    api("PUT", "/draft", bad, params={"id": draft["id"]}, headers={"If-Match": '"2"'}, expected=400)
+    api("PUT", "/draft", dict(fields, to=[dict(address="bob@example.test\r\nX: y")]), params={"id": draft["id"]}, headers={"If-Match": '"2"'}, expected=400)
+    stored = api("GET", "/draft", params={"id": draft["id"]})
+    assert "<script" not in stored["html"] and stored["subject"] == "Quarterly plan"
+    print("PASS drafts autosave with revisions, stale revisions are rejected and header injection is refused")
+    payload = os.urandom(3 * 1024 * 1024 + 17)
+    upload(draft["id"], "plan.bin", payload)
+    revision = latest_revision(draft["id"])
+    first_send = api("POST", "/send", dict(draft=draft["id"], revision=revision), expected=202)
+    repeat = api("POST", "/send", dict(draft=draft["id"], revision=revision), expected=200)
+    assert repeat["id"] == first_send["id"]
+    done = wait_submission(first_send["id"], {"relayed"})
+    wait(lambda: next(s for s in api("GET", "/submissions")["items"] if s["id"] == first_send["id"])["sentCopy"] == "reconciled", "Sent reconciliation", 120)
+    print("PASS repeated send requests created one submission that was relayed and reconciled in Sent")
+    received = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Quarterly plan"], "delivery to bob")
+    assert len(received) == 1
+    _, _, delivered, raw = received[0]
+    assert delivered["Bcc"] is None and b"dave@example.test" not in raw
+    files = [p for p in delivered.iter_attachments()]
+    assert files and hashlib.sha256(files[0].get_payload(decode=True)).hexdigest() == hashlib.sha256(payload).hexdigest()
+    for user in ("carol", "dave"):
+        copies = wait(lambda: [m for m in server_messages(user) if m[2]["Subject"] == "Quarterly plan"], f"delivery to {user}")
+        assert copies[0][2]["Bcc"] is None and b"dave@example.test" not in copies[0][3]
+    sent = [m for m in server_messages("alice", "Sent") if m[2]["Subject"] == "Quarterly plan"]
+    assert len(sent) == 1 and "dave@example.test" in str(sent[0][2]["Bcc"])
+    print("PASS actual delivery to To, Cc and Bcc recipients with Bcc absent from every delivered copy and kept in Sent")
+    reply = api("POST", "/drafts", dict(account=account, mode="reply", source=plain["id"]), expected=201)
+    assert reply["subject"] == "Re: Plain hello" and reply["to"][0]["address"] == "bob@example.test" and reply["inReplyTo"]
+    sent_reply = api("POST", "/send", dict(draft=reply["id"], revision=reply["revision"]), expected=202)
+    wait_submission(sent_reply["id"], {"relayed"})
+    got = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Re: Plain hello"], "reply delivery")
+    original_id = [m for m in server_messages("alice") if m[2]["Subject"] == "Plain hello"][0][2]["Message-ID"]
+    assert got[0][2]["In-Reply-To"] == original_id and original_id in got[0][2]["References"]
+    all_reply = api("POST", "/drafts", dict(account=account, mode="reply-all", source=find(account, "Quarterly plan", "sent")["id"]
+                    if find(account, "Quarterly plan", "sent") else plain["id"]), expected=201)
+    assert all(a["address"] != "alice@example.test" for a in all_reply["to"] + all_reply["cc"])
+    api("DELETE", "/draft", params={"id": all_reply["id"]}, headers={"If-Match": f'"{all_reply["revision"]}"'})
+    forward = api("POST", "/drafts", dict(account=account, mode="forward", source=report["id"]), expected=201)
+    assert forward["subject"] == "Fwd: Report attached" and len(forward["attachments"]) == 1
+    saved = api("PUT", "/draft", dict(to=[dict(address="carol@example.test")], subject=forward["subject"], html=forward["html"]),
+                params={"id": forward["id"]}, headers={"If-Match": f'"{forward["revision"]}"'})
+    sent_forward = api("POST", "/send", dict(draft=forward["id"], revision=saved["revision"]), expected=202)
+    wait_submission(sent_forward["id"], {"relayed"})
+    carol = wait(lambda: [m for m in server_messages("carol") if m[2]["Subject"] == "Fwd: Report attached"], "forward delivery")
+    forwarded = [p for p in carol[0][2].iter_attachments()]
+    assert hashlib.sha256(forwarded[0].get_payload(decode=True)).hexdigest() == state["attachment_sha"]
+    print("PASS reply threading headers, reply-all recipient rules and forward with original attachments")
+    invite = api("GET", "/message", params={"id": find(account, "Invitation: Planning")["id"]})
+    assert invite["body"]["invitation"]["summary"] == "Planning" and invite["body"]["invitation"]["organizer"] == "bob@example.test"
+    answer = api("POST", "/invitation/respond", dict(message=invite["id"], response="accept"), expected=202)
+    wait_submission(answer["submission"], {"relayed"})
+    accepted = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Accepted: Planning"], "invitation reply")
+    assert b"METHOD:REPLY" in accepted[0][3] and b"PARTSTAT=ACCEPTED:mailto:alice@example.test" in accepted[0][3]
+    print("PASS meeting invitation summarized and answered with an iTIP REPLY over real SMTP")
+    scheduled = api("POST", "/drafts", dict(account=account, fields=dict(to=[dict(address="bob@example.test")], subject="Later", html="<p>later</p>")), expected=201)
+    queued = api("POST", "/send", dict(draft=scheduled["id"], revision=scheduled["revision"], sendAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))), expected=202)
+    assert queued["status"] == "scheduled"
+    cancelled = api("POST", "/submission/cancel", params={"id": queued["id"]})
+    assert cancelled["draftId"] == scheduled["id"] and api("GET", "/draft", params={"id": scheduled["id"]})["state"] == "editing"
+    print("PASS scheduled sending with explicit cancellation returning the draft to editing")
+    archive = folder(account, role="archive")
+    api("POST", "/messages/move", dict(ids=[plain["id"]], role="archive"))
+    wait(lambda: any(m[2]["Subject"] == "Plain hello" for m in server_messages("alice", "Archive")), "archive on server")
+    settled(account)
+    archived = find(account, "Plain hello", "archive")
+    assert archived and archived["folderId"] == archive["id"]
+    bulk = [find(account, f"Bulk {i:03d}")["id"] for i in (0, 1, 2)]
+    api("POST", "/messages/move", dict(ids=bulk, role="trash"))
+    settled(account)
+    trashed = [i["id"] for i in all_pages({"folder": folder(account, role="trash")["id"]}) if i["subject"].startswith("Bulk 00")]
+    assert len(trashed) == 3
+    api("POST", "/messages/delete", dict(ids=trashed))
+    assert not [m for m in server_messages("alice", "Trash") if m[2]["Subject"].startswith("Bulk 00")]
+    print("PASS move, archive, trash and permanent delete round-trip to the server")
+    created = api("POST", "/folders", dict(account=account, name="Projects"))
+    api("PUT", "/folders", dict(name="Projects 2026"), params={"id": created["id"]})
+    settled(account)
+    renamed = folder(account, name="Projects 2026")
+    assert renamed and not folder(account, name="Projects")
+    # GreenMail 2.1.8 fails DELETE of any mailbox that was previously selected (server NullPointerException),
+    # so deletion is verified on a folder that has not been synchronized yet.
+    temporary = api("POST", "/folders", dict(account=account, name="Temporary"))
+    api("DELETE", "/folders", params={"id": temporary["id"]})
+    assert not [m for m in imap_login("alice").list()[1] if b"Temporary" in m]
+    api("DELETE", "/folders", params={"id": inbox["id"]}, expected=400)
+    print("PASS folder creation, rename and deletion with standard folders protected")
+    connection = imap_login("alice")
+    connection.create("Reset")
+    for n in range(3):
+        connection.append("Reset", None, None, message(f"Epoch one {n}").as_bytes())
+    connection.logout()
+    settled(account)
+    reset = folder(account, name="Reset")
+    first_ids = {i["id"] for i in all_pages({"folder": reset["id"]})}
+    assert len(first_ids) == 3
+    connection = imap_login("alice")
+    # Replace the mailbox under the same name (GreenMail cannot DELETE a previously selected mailbox).
+    assert connection.rename("Reset", "Reset-retired")[0] == "OK"
+    connection.create("Reset")
+    for n in range(2):
+        connection.append("Reset", None, None, message(f"Epoch two {n}").as_bytes())
+    connection.logout()
+    settled(account)
+    settled(account)
+    items = all_pages({"folder": folder(account, name="Reset")["id"]})
+    assert sorted(i["subject"] for i in items) == ["Epoch two 0", "Epoch two 1"] and not {i["id"] for i in items} & first_ids, items
+    print("PASS UIDVALIDITY reset discards only that folder's cache and rebuilds without duplicates")
+    isolation(account, rich["id"], report["id"], draft_id=scheduled["id"])
+
+def isolation(account, message_id, attachment_message, draft_id):
+    for who, org in ((other_actor, "org-first"), (alice_actor, "org-second")):
+        assert api("GET", "/accounts", who=who, org=org)["items"] == []
+        assert api("GET", "/folders", who=who, org=org)["items"] == []
+        assert api("GET", "/messages", params={"view": "all", "q": "pineapples"}, who=who, org=org)["items"] == []
+        api("GET", "/message", params={"id": message_id}, who=who, org=org, expected=404)
+        api("GET", "/thread", params={"id": message_id}, who=who, org=org, expected=404)
+        api("GET", "/attachment", params={"message": attachment_message, "index": 0}, who=who, org=org, expected=404)
+        api("POST", "/remote-image", dict(message=message_id, index=0), who=who, org=org, expected=404)
+        api("GET", "/draft", params={"id": draft_id}, who=who, org=org, expected=404)
+        assert api("POST", "/messages/flags", dict(ids=[message_id], flagged=True), who=who, org=org)["updated"] == []
+        api("POST", "/accounts/sync", params={"id": account}, who=who, org=org, expected=404)
+        api("DELETE", "/accounts", params={"id": account}, who=who, org=org, headers={"If-Match": '"1"'}, expected=404)
+        assert api("GET", "/submissions", who=who, org=org)["items"] == []
+        assert api("GET", "/drafts", who=who, org=org)["items"] == []
+    assert not api("GET", "/message", params={"id": message_id})["flagged"]
+    print("PASS accounts, folders, messages, search, attachments, drafts and submissions are isolated by actor and organization")
+
+def persisted():
+    account = load_state()["account"]
+    for _ in range(60):
+        try:
+            api("GET", "/providers")
+            break
+        except (URLError, OSError, AssertionError):
+            time.sleep(1)
+    inbox = folder(account, role="inbox")
+    before = all_pages({"folder": inbox["id"]})
+    settled(account)
+    after = all_pages({"folder": inbox["id"]})
+    assert len(before) == len(after) and len({i["id"] for i in after}) == len(after)
+    print(f"PASS restart recovery kept {len(after)} Inbox messages without duplicates after resynchronization")
+
+def outage():
+    account = load_state()["account"]
+    sync(account)
+    status = wait(lambda: (lambda a: a if a["status"] == "error" else None)(account_status(account)), "outage status", 120)
+    assert status["statusCode"] in ("SERVER_TIMEOUT", "CONNECTION_FAILED"), status
+    cached = find(account, "Report attached")
+    assert api("GET", "/message", params={"id": cached["id"]})["subject"] == "Report attached"
+    print(f"PASS outage reported as {status['statusCode']} while cached mail remained readable")
+
+def recovered():
+    account = load_state()["account"]
+    status = settled(account)
+    assert status["status"] == "connected", status
+    print("PASS synchronization recovered after the outage")
+
+def productivity():
+    account = load_state()["account"]
+    old = message("Old report", body="Archived quarterly figures")
+    old["Date"] = email.utils.format_datetime(email.utils.localtime() - __import__("datetime").timedelta(days=40))
+    smtp_send("bob", old)
+    settled(account)
+    target = wait(lambda: find(account, "Old report"), "old message")
+    api("GET", "/message", params={"id": target["id"]})
+    current = account_status(account)
+    settings = dict(displayName="Alice Example", email="alice@example.test", provider="fixture", username="alice@example.test", retentionDays=30)
+    api("PUT", "/accounts", dict(settings, retentionDays=3), params={"id": account}, headers={"If-Match": f'"{current["revision"]}"'}, expected=400)
+    assert api("PUT", "/accounts", settings, params={"id": account}, headers={"If-Match": f'"{current["revision"]}"'})["retentionDays"] == 30
+    save_state(old_report=target["id"])
+    snoozed = find(account, "Bulk 050")
+    until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 5))
+    api("POST", "/messages/flags", dict(ids=[snoozed["id"]], seen=True, snoozeUntil=until))
+    inbox = folder(account, role="inbox")
+    assert snoozed["id"] not in {i["id"] for i in all_pages({"folder": inbox["id"]})}
+    assert snoozed["id"] in {i["id"] for i in all_pages({"view": "snoozed"})}
+    returned = wait(lambda: next((i for i in all_pages({"view": "inbox"}) if i["id"] == snoozed["id"] and not i["seen"]), None), "snooze return", 120)
+    assert returned and not returned["snoozedUntil"]
+    flags = [f for _, f, m, _ in server_messages("alice") if m["Subject"] == "Bulk 050"][0]
+    assert "\\Seen" not in flags, flags
+    print("PASS snoozed message left the Inbox and returned unread on the server at the chosen time")
+    expired = wait(lambda: api("GET", "/messages", params={"view": "all", "q": "Archived quarterly figures"})["items"] == [], "retention expiry", 120)
+    assert expired
+    assert api("GET", "/message", params={"id": target["id"]})["body"]["text"].startswith("Archived quarterly figures")
+    print("PASS local retention removed old cached content from search while the message remains readable from the server")
+
+def automation():
+    account = load_state()["account"]
+    archive = folder(account, role="archive")
+    rules = [
+        dict(id=str(uuid4()), name="Newsletters", matching="any", conditions=[dict(field="from", op="contains", value="dave@example.test"),
+             dict(field="subject", op="contains", value="weekly digest")], actions=dict(folder=archive["id"], markRead=True)),
+        dict(id=str(uuid4()), name="Urgent", conditions=[dict(field="subject", op="contains", value="urgent")], actions=dict(star=True, stop=True)),
+        dict(id=str(uuid4()), name="After stop", conditions=[dict(field="subject", op="contains", value="urgent")], actions=dict(markRead=True)),
+        dict(id=str(uuid4()), name="Bulk history", conditions=[dict(field="subject", op="contains", value="Bulk")], actions=dict(star=True)),
+    ]
+    api("PUT", "/rules", dict(rules=[dict(rules[0], conditions=[])]), params={"account": account}, headers={"If-Match": '"0"'}, expected=400)
+    api("PUT", "/rules", dict(rules=[dict(rules[0], actions=dict(folder=str(uuid4())))]), params={"account": account}, headers={"If-Match": '"0"'}, expected=400)
+    saved = api("PUT", "/rules", dict(rules=rules), params={"account": account}, headers={"If-Match": '"0"'})
+    api("PUT", "/rules", dict(rules=rules), params={"account": account}, headers={"If-Match": '"0"'}, expected=412)
+    assert api("GET", "/rules", params={"account": account})["revision"] == saved["revision"] == 1
+    smtp_send("dave", message("Your weekly digest", sender="dave", body="Digest"))
+    smtp_send("bob", message("URGENT: server room", body="Please look"))
+    smtp_send("bob", message("Ordinary note", body="Nothing special"))
+    settled(account)
+    settled(account)
+    inbox_messages = {m[2]["Subject"]: m[1] for m in server_messages("alice")}
+    archived = {m[2]["Subject"]: m[1] for m in server_messages("alice", "Archive")}
+    assert "Your weekly digest" in archived and "\\Seen" in archived["Your weekly digest"] and "Your weekly digest" not in inbox_messages
+    assert "\\Flagged" in inbox_messages["URGENT: server room"] and "\\Seen" not in inbox_messages["URGENT: server room"]
+    assert "\\Flagged" not in inbox_messages["Ordinary note"] and "\\Seen" not in inbox_messages["Ordinary note"]
+    assert not [s for s, f in inbox_messages.items() if s.startswith("Bulk 05") and "\\Flagged" in f], "rules must not apply to existing mail"
+    settled(account)
+    assert len([m for m in server_messages("alice", "Archive") if m[2]["Subject"] == "Your weekly digest"]) == 1
+    print("PASS ordered rules moved, marked read and starred new Inbox mail with stop semantics, without retroactive or repeated application")
+
+def sharing():
+    account = load_state()["account"]
+    other = dict(who=other_actor, org="org-first")
+    assert api("GET", "/accounts/access", params={"account": account}) == {"shared": "none", "pendingInvitations": 0, "grants": [], "groups": []}
+    api("GET", "/accounts/access", params={"account": account}, expected=404, **other)
+    assert account not in {a["id"] for a in api("GET", "/accounts", **other)["items"]}
+    code = api("POST", "/accounts/invitations", dict(access="read"), params={"account": account})["code"]
+    api("POST", "/accounts/join", dict(code=code, label="Alice elsewhere"), who=alice_actor, org="org-second", expected=404)
+    joined = api("POST", "/accounts/join", dict(code=code, label="Olivia"), **other)
+    assert joined["access"] == "read"
+    api("POST", "/accounts/join", dict(code=code, label="Again"), **other, expected=404)
+    shared = next(a for a in api("GET", "/accounts", **other)["items"] if a["id"] == account)
+    assert shared["access"] == "read" and "imap" not in shared and "username" not in shared
+    plain = find(account, "Report attached")
+    assert api("GET", "/message", params={"id": plain["id"]}, **other)["subject"] == "Report attached"
+    assert any(i["id"] == plain["id"] for i in api("GET", "/messages", params={"view": "inbox", "limit": 100}, **other)["items"])
+    assert api("POST", "/messages/flags", dict(ids=[plain["id"]], flagged=True), **other)["updated"] == []
+    api("POST", "/drafts", dict(account=account), **other, expected=404)
+    api("PUT", "/accounts/access", dict(shared="full"), params={"account": account}, **other, expected=404)
+    print("PASS single-use invitation granted read-only access to one member; other organizations, reuse and writes are refused")
+    code = api("POST", "/accounts/invitations", dict(access="full"), params={"account": account})["code"]
+    assert api("POST", "/accounts/join", dict(code=code.lower().replace("-", " "), label="Olivia"), **other)["access"] == "full"
+    draft = api("POST", "/drafts", dict(account=account, fields=dict(to=[dict(address="bob@example.test")], subject="Sent by a delegate",
+                html="<p>On behalf of the shared mailbox</p>")), **other, expected=201)
+    submission = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), **other, expected=202)
+    wait(lambda: next((s for s in api("GET", "/submissions", **other)["items"] if s["id"] == submission["id"] and s["status"] == "relayed"), None), "delegate delivery")
+    got = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Sent by a delegate"], "delegate message at bob")
+    assert "alice@example.test" in got[0][2]["From"]
+    assert api("GET", "/submissions")["items"] == [] or all(s["id"] != submission["id"] for s in api("GET", "/submissions")["items"])
+    grants = api("GET", "/accounts/access", params={"account": account})["grants"]
+    assert [g["label"] for g in grants] == ["Olivia"] and grants[0]["access"] == "full"
+    print("PASS full delegate sent as the shared mailbox with real delivery while drafts and outbox stay private to the delegate")
+    api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+    api("GET", "/message", params={"id": plain["id"]}, **other, expected=404)
+    assert account not in {a["id"] for a in api("GET", "/accounts", **other)["items"]}
+    api("PUT", "/accounts/access", dict(shared="read"), params={"account": account})
+    assert api("GET", "/message", params={"id": plain["id"]}, **other)["subject"] == "Report attached"
+    api("PUT", "/accounts/access", dict(shared="none"), params={"account": account})
+    api("GET", "/message", params={"id": plain["id"]}, **other, expected=404)
+    assert api("GET", "/messages", params={"view": "all", "q": "pineapples"}, who=alice_actor, org="org-second")["items"] == []
+    print("PASS revocation and organization-wide sharing take effect on the next request")
+    assert api("GET", "/accounts", **other)["accountId"] == other_actor
+    for refused in (dict(granteeId=alice_actor, access="read"), dict(granteeId=other_actor, groupId="mail-team", access="read"),
+                    dict(granteeId=other_actor, access="owner"), dict(access="read")):
+        api("POST", "/accounts/grants", refused, params={"account": account}, expected=400)
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="read"), params={"account": account}, **other, expected=404)
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="read", label="Olivia direct"), params={"account": account})
+    direct = next(a for a in api("GET", "/accounts", **other)["items"] if a["id"] == account)
+    assert direct["access"] == "read" and direct["send"] is False
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="full", label="Olivia direct"), params={"account": account})
+    direct = next(a for a in api("GET", "/accounts", **other)["items"] if a["id"] == account)
+    assert direct["access"] == "full" and direct["send"] is True
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="full"), params={"account": account}, who=alice_actor, org="org-second", expected=404)
+    api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+    assert account not in {a["id"] for a in api("GET", "/accounts", **other)["items"]}
+    print("PASS individual sharing by canonical account ID, with send rights only for individual full access")
+
+def groups_unavailable():
+    account = load_state()["account"]
+    # Without an organization group the recipient directory refuses the group before Mail's membership check.
+    refused = api("POST", "/accounts/grants", dict(groupId="mail-team", access="read"), params={"account": account}, expected=403)
+    assert refused["code"] == "ACCESS_DENIED"
+    assert api("GET", "/accounts/access", params={"account": account})["groups"] == []
+    print("PASS group sharing refused while the group is not available to the organization's sharing directory")
+
+def groups():
+    account = load_state()["account"]
+    other = dict(who=other_actor, org="org-first")
+    # The recipient directory refuses a group that is not admitted for Mail before Mail's own admission check.
+    denied = api("POST", "/accounts/grants", dict(groupId="other-team", access="read"), params={"account": account}, expected=403)
+    assert denied["code"] == "ACCESS_DENIED"
+    api("POST", "/accounts/grants", dict(groupId="mail-team", access="full"), params={"account": account}, **other, expected=404)
+    api("POST", "/accounts/grants", dict(groupId="mail-team", access="full"), params={"account": account})
+    assert [g["groupId"] for g in api("GET", "/accounts/access", params={"account": account})["groups"]] == ["mail-team"]
+    shared = next(a for a in api("GET", "/accounts", **other)["items"] if a["id"] == account)
+    assert shared["access"] == "full" and shared["send"] is False and "imap" not in shared
+    plain = find(account, "Report attached")
+    assert api("GET", "/message", params={"id": plain["id"]}, **other)["subject"] == "Report attached"
+    assert api("POST", "/messages/flags", dict(ids=[plain["id"]], flagged=True), **other)["updated"] == [plain["id"]]
+    assert api("POST", "/messages/flags", dict(ids=[plain["id"]], flagged=False), **other)["updated"] == [plain["id"]]
+    draft = api("POST", "/drafts", dict(account=account, fields=dict(to=[dict(address="bob@example.test")], subject="Group send")), **other, expected=201)
+    refused = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), **other, expected=403)
+    assert refused["code"] == "SEND_NOT_PERMITTED"
+    assert account not in {i["accountId"] for i in api("GET", "/scheduling/senders", **other)["items"]}
+    api("DELETE", "/draft", params={"id": draft["id"]}, **other, headers={"If-Match": f'"{draft["revision"]}"'}, expected=(200, 204))
+    assert account not in {a["id"] for a in api("GET", "/accounts", who=alice_actor, org="org-second")["items"]}
+    print("PASS admitted group grant gave a current member read and organize access through the scoped membership check; sending needs individual access")
+
+def groups_withdrawn():
+    account = load_state()["account"]
+    other = dict(who=other_actor, org="org-first")
+    assert account not in {a["id"] for a in api("GET", "/accounts", **other)["items"]}
+    api("GET", "/message", params={"id": find(account, "Report attached")["id"]}, **other, expected=404)
+    api("DELETE", "/accounts/access", params={"account": account, "group": "mail-team"})
+    assert api("GET", "/accounts/access", params={"account": account})["groups"] == []
+    print("PASS leaving the group removed group-derived access on the next request")
+
+def ambiguous():
+    erin = api("POST", "/accounts", dict(displayName="Erin Example", email="erin@example.test", provider="relay",
+               username="erin@example.test", password=PASSWORDS["erin"]), expected=201)
+    save_state(erin=erin["id"])
+    draft = api("POST", "/drafts", dict(account=erin["id"], fields=dict(to=[dict(address="bob@example.test")], subject="Ambiguous outcome",
+                html="<p>Once?</p>")), expected=201)
+    submission = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), expected=202)
+    unknown = wait_submission(submission["id"], {"unknown"})
+    assert unknown["errorCode"] == "OUTCOME_UNKNOWN"
+    time.sleep(8)
+    again = next(s for s in api("GET", "/submissions")["items"] if s["id"] == submission["id"])
+    assert again["status"] == "unknown" and again["attempts"] == 1, again
+    delivered = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Ambiguous outcome"], "upstream acceptance")
+    assert len(delivered) == 1
+    api("POST", "/submission/cancel", params={"id": submission["id"]}, expected=409)
+    api("POST", "/submission/retry", {}, params={"id": submission["id"]}, expected=409)
+    api("POST", "/submission/retry", dict(confirmPossibleDuplicate=True), params={"id": submission["id"]})
+    wait_submission(submission["id"], {"relayed"})
+    assert len([m for m in server_messages("bob") if m[2]["Subject"] == "Ambiguous outcome"]) == 2
+    print("PASS ambiguous SMTP acceptance reported as unknown, never retried automatically, resent only after explicit confirmation")
+
+def greenmail(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    request = Request("http://mail:8080" + path, method=method, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=10) as answer:
+            return answer.read()
+    except HTTPError as error:
+        # GreenMail 2.1.8 can fail while writing a response after applying a change; callers verify state.
+        assert error.code == 500 and method != "GET", error
+        return None
+
+# ---- Capability org.example.mail.scheduling 1.0.0 (prds/mail-calendar-delivery.md) ----
+
+def calendar(method, organizer, attendees, uid="sched-1@example.test", sequence=0, partstat="NEEDS-ACTION", override=False, extra=()):
+    def event(recurrence=None):
+        lines = ["BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20261207T100000Z", f"SEQUENCE:{sequence}", "DTSTART:20261214T100000Z",
+                 "DTEND:20261214T110000Z", "SUMMARY:Synthetic planning", f"ORGANIZER;CN=Organizer:mailto:{organizer}"]
+        lines.append(f"RECURRENCE-ID:{recurrence}" if recurrence else "RRULE:FREQ=WEEKLY;COUNT=4")
+        lines += [f"ATTENDEE;PARTSTAT={partstat};RSVP=TRUE:mailto:{a}" for a in attendees]
+        return lines + list(extra) + ["END:VEVENT"]
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//FuzzyPeanut//Test//EN", f"METHOD:{method}", *event()]
+    if override:
+        lines += event("20261221T100000Z")
+    return "\r\n".join(lines + ["END:VCALENDAR"]) + "\r\n"
+
+def scheduling_request(account, operation=None, method="REQUEST", recipients=("bob@example.test", "carol@example.test"), subject="Invitation: Synthetic planning",
+                       note="Synthetic invitation note.", ics=None, sender="alice@example.test"):
+    return dict(operationId=operation or str(uuid4()), accountId=account, method=method, recipients=list(recipients), subject=subject, note=note,
+                calendar=ics or calendar(method, sender, ["bob@example.test", "carol@example.test"], override=True))
+
+def operation_state(operation, statuses, who=alice_actor, org="org-first", seconds=120):
+    return wait(lambda: (lambda o: o if o["submission"]["status"] in statuses else None)(
+        api("GET", "/scheduling/message", params={"operation": operation}, who=who, org=org)), f"operation {statuses}", seconds)
+
+def senders(**who):
+    return {i["accountId"]: i for i in api("GET", "/scheduling/senders", **who)["items"]}
+
+def received(user, subject):
+    return [m for m in server_messages(user) if m[2]["Subject"] == subject]
+
+def scheduling_ambiguous():
+    erin = load_state()["erin"]
+    request = scheduling_request(erin, recipients=["bob@example.test"], subject="Scheduling ambiguous",
+                                 ics=calendar("REQUEST", "erin@example.test", ["bob@example.test"], uid="sched-unknown@example.test"))
+    accepted = api("POST", "/scheduling/messages", request, expected=202)
+    unknown = operation_state(request["operationId"], {"unknown"})
+    assert unknown["submission"]["errorCode"] == "OUTCOME_UNKNOWN"
+    time.sleep(8)
+    replay = api("POST", "/scheduling/messages", request, expected=200)
+    assert replay["submission"]["id"] == accepted["submission"]["id"] and replay["submission"]["status"] == "unknown" and replay["submission"]["attempts"] == 1, replay
+    assert len(wait(lambda: received("bob", "Scheduling ambiguous"), "upstream acceptance")) == 1
+    refused = api("POST", "/scheduling/message/resubmit", {}, params={"operation": request["operationId"]}, expected=409)
+    assert refused["code"] == "DUPLICATE_RISK_UNCONFIRMED"
+    again = api("POST", "/scheduling/message/resubmit", dict(confirmPossibleDuplicate=True), params={"operation": request["operationId"]}, expected=202)
+    assert again["submission"]["id"] == accepted["submission"]["id"]
+    operation_state(request["operationId"], {"relayed"})
+    assert len(received("bob", "Scheduling ambiguous")) == 2
+    print("PASS ambiguous scheduling delivery is reported as unknown; replay and automatic retry never resend; resubmission needs duplicate-risk confirmation")
+
+def scheduling():
+    state = load_state()
+    account, erin = state["account"], state["erin"]
+    other = dict(who=other_actor, org="org-first")
+    mine = senders()
+    assert set(mine) >= {account, erin} and mine[account]["address"] == "alice@example.test" and set(mine[account]) == {"accountId", "address", "displayName"}
+    assert account not in senders(**other)
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="read"), params={"account": account})
+    assert account not in senders(**other)
+    refused = api("POST", "/scheduling/messages", scheduling_request(account), **other, expected=403)
+    assert refused["code"] == "SEND_NOT_PERMITTED"
+    assert account not in senders(who=alice_actor, org="org-second")
+    api("POST", "/scheduling/messages", scheduling_request(account), who=alice_actor, org="org-second", expected=403)
+    print("PASS sender identities list only owned and individually full-shared accounts; read, group-derived and other-organization access cannot send")
+
+    cases = [
+        ("SENDER_IDENTITY_MISMATCH", scheduling_request(account, ics=calendar("REQUEST", "bob@example.test", ["carol@example.test"]), recipients=["carol@example.test"])),
+        ("RECIPIENT_NOT_PARTICIPANT", scheduling_request(account, recipients=["bob@example.test", "dave@example.test"])),
+        ("RECIPIENT_NOT_PARTICIPANT", scheduling_request(account, recipients=["alice@example.test"], ics=calendar("REQUEST", "alice@example.test", ["alice@example.test", "bob@example.test"]))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, method="CANCEL", ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"]))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"], extra=["BEGIN:VALARM", "TRIGGER:-PT5M", "END:VALARM"]))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"], override=True).replace("UID:sched-1@example.test\r\nDTSTAMP:20261207T100000Z\r\nSEQUENCE:0\r\nDTSTART:20261214T100000Z\r\nDTEND:20261214T110000Z\r\nSUMMARY:Synthetic planning\r\nORGANIZER;CN=Organizer:mailto:alice@example.test\r\nRECURRENCE", "UID:other@example.test\r\nDTSTAMP:20261207T100000Z\r\nSEQUENCE:0\r\nDTSTART:20261214T100000Z\r\nDTEND:20261214T110000Z\r\nSUMMARY:Synthetic planning\r\nORGANIZER;CN=Organizer:mailto:alice@example.test\r\nRECURRENCE"))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"], override=True).replace("RECURRENCE-ID:20261221T100000Z", "RECURRENCE-ID:next-week"))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"], override=True).replace("RECURRENCE-ID:20261221T100000Z\r\n", ""))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"]).replace("UID:sched-1@example.test\r\n", ""))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, recipients=["bob@example.test", "BOB@example.test"])),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"], extra=["X-PAD:" + "a" * 8000] * 40))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, ics=calendar("REQUEST", "alice@example.test", ["bob@example.test", "carol@example.test"]).replace("BEGIN:VEVENT", "BEGIN:VTODO\r\nEND:VTODO\r\nBEGIN:VEVENT"))),
+        ("INVALID_SCHEDULING_MESSAGE", scheduling_request(account, method="REPLY", recipients=["bob@example.test"], ics=calendar("REPLY", "bob@example.test", ["alice@example.test"], partstat="MAYBE"))),
+        ("SENDER_IDENTITY_MISMATCH", scheduling_request(account, method="REPLY", recipients=["bob@example.test"], ics=calendar("REPLY", "bob@example.test", ["carol@example.test"], partstat="ACCEPTED"))),
+        ("RECIPIENT_NOT_PARTICIPANT", scheduling_request(account, method="REPLY", recipients=["carol@example.test"], ics=calendar("REPLY", "bob@example.test", ["alice@example.test"], partstat="ACCEPTED"))),
+    ]
+    for code, request in cases:
+        assert api("POST", "/scheduling/messages", request, expected=400)["code"] == code, code
+    api("GET", "/scheduling/message", params={"operation": cases[0][1]["operationId"]}, expected=404)
+    print("PASS method, UID, recurrence identifiers, organizer, attendee identities, recipients, components and size are validated before anything is queued")
+
+    request = scheduling_request(account)
+    accepted = api("POST", "/scheduling/messages", request, expected=202)
+    assert set(accepted) == {"operationId", "accountId", "method", "submission"} and accepted["submission"]["status"] == "queued"
+    relayed = operation_state(request["operationId"], {"relayed"})
+    for user in ("bob", "carol"):
+        [(_, _, delivered, raw)] = wait(lambda: received(user, "Invitation: Synthetic planning"), f"invitation at {user}")
+        headers = raw.split(b"\r\n\r\n", 1)[0].lower()
+        assert delivered["To"] is None and delivered["Cc"] is None and b"bcc" not in headers and b"carol" not in headers and b"bob@" not in headers, headers
+        parts = {p.get_content_type(): p for p in delivered.walk()}
+        assert parts["text/calendar"].get_param("method") == "REQUEST" and "UID:sched-1@example.test" in parts["text/calendar"].get_content()
+        body = parts["text/plain"].get_content()
+        assert "Synthetic invitation note." in body and "Synthetic planning" not in body, body
+    save_state(scheduling_operation=request["operationId"], scheduling_submission=accepted["submission"]["id"], scheduling_request=request)
+    print("PASS REQUEST delivered through the existing pipeline and approved TLS transport with blind recipients, the caller's note only and the iTIP part")
+
+    replay = api("POST", "/scheduling/messages", request, expected=200)
+    assert replay["submission"] == relayed["submission"] or replay["submission"]["id"] == accepted["submission"]["id"] and replay["submission"]["attempts"] == 1
+    conflict = api("POST", "/scheduling/messages", dict(request, subject="Changed"), expected=409)
+    assert conflict["code"] == "OPERATION_CONFLICT"
+    assert api("POST", "/scheduling/message/resubmit", {}, params={"operation": request["operationId"]}, expected=409)["code"] == "RESUBMIT_NOT_ALLOWED"
+    time.sleep(4)
+    assert len(received("bob", "Invitation: Synthetic planning")) == 1
+    print("PASS identical replay returns the current state without sending again; a different request under the same operation is refused")
+
+    api("GET", "/scheduling/message", params={"operation": request["operationId"]}, **other, expected=404)
+    api("POST", "/scheduling/message/resubmit", dict(confirmPossibleDuplicate=True), params={"operation": request["operationId"]}, **other, expected=404)
+    api("GET", "/scheduling/message", params={"operation": request["operationId"]}, who=alice_actor, org="org-second", expected=404)
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="full"), params={"account": account})
+    assert account in senders(**other)
+    delegate = api("POST", "/scheduling/messages", dict(request, subject="Delegate planning"), **other, expected=202)
+    assert delegate["submission"]["id"] != accepted["submission"]["id"]
+    operation_state(request["operationId"], {"relayed"}, **other)
+    assert api("GET", "/scheduling/message", params={"operation": request["operationId"]})["submission"]["id"] == accepted["submission"]["id"]
+    api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+    api("GET", "/scheduling/message", params={"operation": request["operationId"]}, **other, expected=404)
+    assert api("POST", "/scheduling/messages", dict(request, subject="Delegate planning"), **other, expected=403)["code"] == "SEND_NOT_PERMITTED"
+    print("PASS operation identifiers are member- and organization-scoped: another member's identical identifier is independent and neither reads nor controls the first")
+
+    reply = scheduling_request(account, method="REPLY", recipients=["bob@example.test"], subject="Accepted: Bob's review",
+                               ics=calendar("REPLY", "bob@example.test", ["alice@example.test"], uid="bob-review@example.test", partstat="ACCEPTED"))
+    api("POST", "/scheduling/messages", reply, expected=202)
+    operation_state(reply["operationId"], {"relayed"})
+    [(_, _, answered, _)] = wait(lambda: received("bob", "Accepted: Bob's review"), "reply at the organizer")
+    assert answered["To"] == "bob@example.test"
+    print("PASS REPLY sent from the attendee's sender identity to its organizer only")
+
+    # Incoming iTIP REPLY messages: data-only, bounded extraction of unverified attendance claims.
+    def incoming(sender, subject, ics):
+        m = message(subject, sender=sender, body="Calendar reply")
+        m.add_alternative(ics, subtype="calendar", params={"method": "REPLY"})
+        smtp_send(sender, m)
+    incoming("bob", "Accepted: Synthetic planning", calendar("REPLY", "alice@example.test", ["bob@example.test"], sequence=0, partstat="ACCEPTED"))
+    incoming("carol", "Tentative: Synthetic planning", calendar("REPLY", "alice@example.test", ["carol@example.test"], sequence=0, partstat="TENTATIVE"))
+    incoming("bob", "Forged for Carol", calendar("REPLY", "alice@example.test", ["carol@example.test"], partstat="DECLINED"))
+    incoming("bob", "Other organizer", calendar("REPLY", "dave@example.test", ["bob@example.test"], partstat="DECLINED"))
+    incoming("bob", "Speaks for others", calendar("REPLY", "alice@example.test", ["bob@example.test", "carol@example.test"], partstat="DECLINED"))
+    incoming("bob", "Request not reply", calendar("REQUEST", "alice@example.test", ["bob@example.test"]).replace("METHOD:REQUEST", "METHOD:REPLY")
+             .replace("PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED") + "X-TRAILING:outside\r\n")
+    for subject in ("Accepted: Synthetic planning", "Tentative: Synthetic planning", "Forged for Carol", "Other organizer", "Speaks for others", "Request not reply"):
+        found = wait(lambda: find(account, subject) or settled(account) and None, f"synchronized {subject}", 180)
+        api("GET", "/message", params={"id": found["id"]})  # Ensures the body is cached (background caching may also do it).
+    page = api("GET", "/scheduling/replies")
+    entries = [i for i in page["items"] if i["uid"] == "sched-1@example.test"]
+    assert [(i["attendee"], i["partstat"]) for i in entries] == [("bob@example.test", "ACCEPTED"), ("carol@example.test", "TENTATIVE")], page
+    assert all(i["assurance"] == "unverified-email" and i["organizer"] == "alice@example.test" and i["accountId"] == account and i["recurrenceId"] is None
+               and set(i) == {"cursor", "accountId", "organizer", "uid", "recurrenceId", "sequence", "dtstamp", "attendee", "partstat", "receivedAt", "assurance"}
+               for i in entries), entries
+    assert len(page["items"]) == 2, page
+    first = api("GET", "/scheduling/replies", params={"limit": 1})
+    second = api("GET", "/scheduling/replies", params={"after": first["next"], "limit": 1})
+    end = api("GET", "/scheduling/replies", params={"after": second["next"]})
+    assert first["items"] == page["items"][:1] and second["items"] == page["items"][1:] and end == {"items": [], "next": second["next"]}
+    assert api("GET", "/scheduling/replies", params={"after": first["next"], "limit": 1}) == second
+    for bad in ("-1", "01", "x", "99999999999999999999"):
+        api("GET", "/scheduling/replies", params={"after": bad}, expected=400)
+    assert api("GET", "/scheduling/replies", **other)["items"] == []
+    assert api("GET", "/scheduling/replies", who=alice_actor, org="org-second")["items"] == []
+    # The same message cached again (moved out and back) yields no new entries.
+    archive = folder(account, role="archive")
+    accepted_reply = find(account, "Accepted: Synthetic planning")
+    api("POST", "/messages/move", dict(ids=[accepted_reply["id"]], folder=archive["id"]))
+    moved = wait(lambda: find(account, "Accepted: Synthetic planning", role="archive") or settled(account) and None, "archived reply", 120)
+    api("POST", "/messages/move", dict(ids=[moved["id"]], folder=folder(account, role="inbox")["id"]))
+    back = wait(lambda: (lambda m: m if m and m["id"] != accepted_reply["id"] else None)(find(account, "Accepted: Synthetic planning")) or settled(account) and None,
+                "reply back in the Inbox", 120)
+    api("GET", "/message", params={"id": back["id"]})
+    assert api("GET", "/scheduling/replies") == page
+    save_state(reply_page=page)
+    print("PASS incoming REPLY claims extracted only for the sender's own attendee and the account's organizer, marked unverified, with durable replay-safe cursor paging")
+
+def scheduling_cancel():
+    account = load_state()["account"]
+    request = scheduling_request(account, recipients=["bob@example.test"], subject="Scheduling cancelled",
+                                 ics=calendar("REQUEST", "alice@example.test", ["bob@example.test"], uid="sched-cancel@example.test"))
+    accepted = api("POST", "/scheduling/messages", request, expected=202)
+    # The mail server is paused: the transport attempt times out and is retried automatically later.
+    waiting = operation_state(request["operationId"], {"queued"}, seconds=240)
+    waiting = wait(lambda: (lambda o: o if o["submission"]["attempts"] >= 1 and o["submission"]["status"] == "queued" else None)(
+        api("GET", "/scheduling/message", params={"operation": request["operationId"]})), "an automatic transport retry", 240)
+    assert waiting["submission"]["errorCode"] in ("SERVER_TIMEOUT", "CONNECTION_FAILED", "TLS_FAILED"), waiting
+    api("POST", "/submission/cancel", params={"id": accepted["submission"]["id"]})
+    replay = api("POST", "/scheduling/messages", request, expected=200)
+    assert replay["submission"]["status"] == "cancelled", replay
+    assert api("POST", "/scheduling/message/resubmit", dict(confirmPossibleDuplicate=True), params={"operation": request["operationId"]}, expected=409)["code"] == "RESUBMIT_NOT_ALLOWED"
+    save_state(cancelled_operation=request)
+    print("PASS a transient transport failure is retried automatically; a cancelled operation stays cancelled on replay and cannot be resubmitted")
+
+def scheduling_failed():
+    greenmail("POST", "/api/user", dict(email="frank@example.test", login="frank@example.test", password="frank-secret"))
+    frank = api("POST", "/accounts", dict(displayName="Frank Example", email="frank@example.test", provider="fixture",
+                username="frank@example.test", password="frank-secret"), expected=201)["id"]
+    greenmail("DELETE", "/api/user/frank@example.test")
+    request = scheduling_request(frank, recipients=["bob@example.test"], subject="Scheduling after failure", sender="frank@example.test",
+                                 ics=calendar("REQUEST", "frank@example.test", ["bob@example.test"], uid="sched-failed@example.test"))
+    api("POST", "/scheduling/messages", request, expected=202)
+    failed = operation_state(request["operationId"], {"failed"})
+    assert failed["submission"]["errorCode"] == "AUTHENTICATION_FAILED" and failed["submission"]["attempts"] == 1, failed
+    time.sleep(4)
+    assert api("POST", "/scheduling/messages", request, expected=200)["submission"]["status"] == "failed"
+    greenmail("POST", "/api/user", dict(email="frank.renewed@example.test", login="frank.renewed@example.test", password="frank-renewed"))
+    current = account_status(frank)
+    api("PUT", "/accounts", dict(displayName="Frank Example", email="frank@example.test", provider="fixture", username="frank.renewed@example.test",
+        password="frank-renewed"), params={"id": frank}, headers={"If-Match": f'"{current["revision"]}"'})
+    again = api("POST", "/scheduling/message/resubmit", {}, params={"operation": request["operationId"]}, expected=202)
+    assert again["submission"]["status"] == "queued" and again["submission"]["id"] == failed["submission"]["id"]
+    operation_state(request["operationId"], {"relayed"})
+    assert len(wait(lambda: received("bob", "Scheduling after failure"), "resubmitted delivery")) == 1
+    print("PASS a permanent failure is never retried automatically, a replay keeps it failed, and deliberate resubmission sends the same operation once")
+
+def scheduling_persisted():
+    state = load_state()
+    for _ in range(60):
+        try:
+            api("GET", "/providers")
+            break
+        except (URLError, OSError, AssertionError):
+            time.sleep(1)
+    request = state["scheduling_request"]
+    replay = api("POST", "/scheduling/messages", request, expected=200)
+    assert replay["submission"]["id"] == state["scheduling_submission"] and replay["submission"]["status"] == "relayed"
+    assert api("POST", "/scheduling/messages", dict(request, note="Changed after restart"), expected=409)["code"] == "OPERATION_CONFLICT"
+    assert api("POST", "/scheduling/messages", state["cancelled_operation"], expected=200)["submission"]["status"] == "cancelled"
+    assert api("GET", "/scheduling/replies") == state["reply_page"]
+    assert len(received("bob", "Invitation: Synthetic planning")) == 1
+    print("PASS operation identity, request digest, terminal states and reply cursors survive a Mail restart")
+
+def credentials():
+    erin = load_state()["erin"]
+    greenmail("DELETE", "/api/user/erin@example.test")
+    users = json.loads(greenmail("GET", "/api/user"))
+    assert not [u for u in users if u.get("email") == "erin@example.test"], users
+    sync(erin)
+    status = wait(lambda: (lambda a: a if a["status"] == "credentials" else None)(account_status(erin)), "credential failure", 120)
+    assert status["statusCode"] == "AUTHENTICATION_FAILED"
+    current = account_status(erin)
+    update = dict(displayName="Erin Example", email="erin@example.test", provider="fixture", username="erin@example.test")
+    assert api("PUT", "/accounts", update, params={"id": erin}, headers={"If-Match": f'"{current["revision"]}"'}, expected=400)["code"] == "PASSWORD_REQUIRED"
+    rejected = api("PUT", "/accounts", dict(update, password="still-wrong"), params={"id": erin}, headers={"If-Match": f'"{current["revision"]}"'}, expected=422)
+    assert rejected["steps"][0]["code"] == "AUTHENTICATION_FAILED" and account_status(erin)["status"] == "credentials"
+    # GreenMail cannot recreate a deleted user whose mailboxes were selected, so renewal uses a new login.
+    greenmail("POST", "/api/user", dict(email="erin.renewed@example.test", login="erin.renewed@example.test", password="erin-renewed"))
+    assert [u for u in json.loads(greenmail("GET", "/api/user")) if u.get("login") == "erin.renewed@example.test"]
+    api("PUT", "/accounts", dict(update, username="erin.renewed@example.test", password="erin-renewed"), params={"id": erin},
+        headers={"If-Match": f'"{current["revision"]}"'})
+    status = settled(erin)
+    assert status["status"] == "connected" and status["username"] == "erin.renewed@example.test", status
+    print("PASS expired credentials reported, server changes require the password, and a renewed password reconnects")
+
+def withdrawn():
+    api("GET", "/accounts", expected=403)
+    api("GET", "/accounts", who=other_actor)
+    print("PASS withdrawn permission denies requests immediately while other members keep access")
+
+def reinstated():
+    account = load_state()["account"]
+    assert api("GET", "/accounts")["items"]
+    status = settled(account)
+    assert status["status"] == "connected"
+    print("PASS reinstated permission resumes requests and background synchronization")
+
+def performance():
+    """Representative workload against Dovecot (CONDSTORE, SPECIAL-USE, MOVE) with synthetic data."""
+    import statistics
+    import threading
+    def dovecot():
+        connection = imaplib.IMAP4_SSL("dovecot", 31993, ssl_context=server_tls())
+        connection.login("perf@example.test", "perf-secret")
+        return connection
+    wait(lambda: (lambda c: c.logout() or True)(dovecot()) if True else None, "Dovecot", 60)
+    connection = dovecot()
+    _, listing = connection.list()
+    started = time.time()
+    body = ("Quarterly planning notes with searchable words like aurora, granite and lantern. " * 12).encode()
+    for n in range(10000):
+        raw = (f"From: Sender {n % 97} <sender{n % 97}@example.test>\r\nTo: perf@example.test\r\nSubject: Load {n:05d} quarterly\r\n"
+               f"Message-ID: <load-{n}@example.test>\r\nDate: {email.utils.format_datetime(email.utils.localtime() - __import__('datetime').timedelta(minutes=n))}\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n").encode() + body + f" token{n}\r\n".encode()
+        connection.append("INBOX", "(\\Seen)" if n % 3 else None, None, raw)
+    attachment = os.urandom(200_000)
+    has_archive = any(b"\\Archive" in l for l in listing)
+    archive_name = next((l.split(b'"/" ')[-1].strip(b'"').decode() for l in listing if b"\\Archive" in l), "INBOX")
+    expected_inbox = 10000 if has_archive else 10200
+    for n in range(200):
+        m = message(f"Attachment {n:03d}", sender="bob", to=("perf",), body="With attachment", attachments=[(f"file{n}.bin", "application/octet-stream", attachment)])
+        connection.append(archive_name, None, None, m.as_bytes())
+    connection.logout()
+    seeded = time.time() - started
+    started = time.time()
+    created = api("POST", "/accounts", dict(displayName="Perf Example", email="perf@example.test", provider="dovecot", username="perf@example.test",
+                 password="perf-secret"), who=alice_actor, org="org-second", expected=201)
+    account = created["id"]
+    perf = dict(who=alice_actor, org="org-second")
+    def inbox_count():
+        f = folder(account, role="inbox", **perf)
+        return f and f["cached"]
+    while (inbox_count() or 0) < expected_inbox:
+        sync(account, **perf)
+        time.sleep(2)
+        assert time.time() - started < 900, "header synchronization exceeded 15 minutes"
+    header_seconds = time.time() - started
+    roles = {f["role"] for f in api("GET", "/folders", params={"account": account}, **perf)["items"]}
+    def page_times(samples, params):
+        times, cursor = [], None
+        for _ in range(samples):
+            t = time.time()
+            result = api("GET", "/messages", params={**params, "limit": 100, **({"cursor": cursor} if cursor else {})}, **perf)
+            times.append((time.time() - t) * 1000)
+            cursor = result["nextCursor"] or None
+        return times
+    inbox = folder(account, role="inbox", **perf)
+    pages = page_times(60, {"folder": inbox["id"]})
+    searches = []
+    for q in ("aurora", "Load 09999", "sender42", "lantern granite", "token5555"):
+        t = time.time()
+        api("GET", "/messages", params={"view": "all", "q": q, "account": account, "limit": 50}, **perf)
+        searches.append((time.time() - t) * 1000)
+    concurrent, errors = [], []
+    def worker(index):
+        try:
+            for i in range(10):
+                t = time.time()
+                if i % 2:
+                    api("GET", "/messages", params={"view": "all", "q": f"token{index * 100 + i}", "account": account, "limit": 50}, **perf)
+                else:
+                    api("GET", "/messages", params={"folder": inbox["id"], "limit": 100}, **perf)
+                concurrent.append((time.time() - t) * 1000)
+        except Exception as error:  # noqa: BLE001 - recorded and asserted below
+            errors.append(repr(error))
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert not errors, errors
+    body_started = time.time()
+    while time.time() - body_started < 120:
+        sync(account, **perf)
+        time.sleep(5)
+    cached_bodies = len(all_pages({"view": "all", "q": "lantern", "account": account}, **perf))
+    # CONDSTORE: a flag set by another client arrives as a delta.
+    connection = dovecot()
+    connection.select("INBOX")
+    _, found = connection.uid("SEARCH", None, "HEADER Message-ID <load-7@example.test>")
+    connection.uid("STORE", found[0].split()[0], "+FLAGS", "(\\Flagged)")
+    connection.logout()
+    settled(account, **perf)
+    flagged = [i for i in api("GET", "/messages", params={"view": "flagged", "account": account}, **perf)["items"] if i["subject"] == "Load 00007 quarterly"]
+    assert flagged, "flag change from another client was not synchronized"
+    assert {"sent", "archive", "trash"} <= roles, roles
+    assert folder(account, role="archive", **perf)["name"] == "Saved" and folder(account, role="sent", **perf)["name"] == "Outgoing"
+    target = next(i for i in api("GET", "/messages", params={"folder": inbox["id"], "limit": 5}, **perf)["items"])
+    api("POST", "/messages/move", dict(ids=[target["id"]], role="archive"), **perf)
+    connection = dovecot()
+    connection.select("Saved")
+    _, moved = connection.uid("SEARCH", None, f'HEADER Subject "{target["subject"]}"')
+    connection.logout()
+    assert moved[0].split(), "message not moved into the special-use archive"
+    settled(account, **perf)
+    assert any(i["subject"] == target["subject"] for i in all_pages({"folder": folder(account, role="archive", **perf)["id"]}, **perf))
+    def stats(values):
+        values = sorted(values)
+        return dict(p50=round(statistics.median(values), 1), p95=round(values[int(len(values) * 0.95) - 1], 1), max=round(values[-1], 1))
+    result = dict(server="Dovecot 2.4.2", messages=10200, attachments_mb=round(200 * 0.2, 1), seed_seconds=round(seeded, 1),
+                  header_sync_seconds=round(header_seconds, 1), headers_per_second=round(expected_inbox / header_seconds), archive_folder=has_archive,
+                  page_100_ms=stats(pages), search_ms=[round(s, 1) for s in searches], concurrent_8x10_ms=stats(concurrent),
+                  bodies_indexed_after_120s=cached_bodies, special_use_roles=sorted(r for r in roles if r))
+    print("MEASURE " + json.dumps(result))
+    print("PASS 10,200-message Dovecot mailbox synchronized, paginated and searched; CONDSTORE flag delta, SPECIAL-USE roles and MOVE into the special-use archive verified")
+
+def ui_seed():
+    wait(server_ready, "the fixture mail server", 120)
+    seed_messages(bulk=30)
+    print("PASS synthetic mailbox seeded for the browser run")
+
+def ui_verify():
+    got = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Browser compose"], "browser message delivery")
+    assert len(got) == 1
+    message = got[0][2]
+    html = message.get_body(preferencelist=("html",)).get_content()
+    assert "Hello from the browser" in html and ("<strong>in bold</strong>" in html or "<b>in bold</b>" in html), html
+    files = list(message.iter_attachments())
+    assert files and files[0].get_filename() == "notes.txt" and len(files[0].get_payload(decode=True)) == 300_000
+    assert [m for m in server_messages("carol") if m[2]["Subject"] == "Browser compose"]
+    reply = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Re: Plain hello"], "browser reply")
+    assert "Thanks, Bob." in reply[0][2].get_body(preferencelist=("plain",)).get_content() and reply[0][2]["In-Reply-To"]
+    assert not [m for m in server_messages("bob") if m[2]["Subject"] == "Undo me"]
+    print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
+
+phases = dict(sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+              groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
+              ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
+              scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials, withdrawn=withdrawn, reinstated=reinstated, performance=performance)
+if __name__ == "__main__":
+    phases[sys.argv[1]]()

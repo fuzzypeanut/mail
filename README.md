@@ -1,0 +1,70 @@
+# Mail
+
+Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](../../prds/mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
+
+## What it does
+
+- Guided account setup with provider presets from the operator's approved list, connection tests that name the failing step, and optional manual servers when the operator allows public hosts.
+- Incremental IMAP synchronization keyed by UIDVALIDITY and UID, CONDSTORE flag deltas when available, deletion tracking, newest-first initial download, background body caching for search, and on-demand fetch of large messages.
+- Three-pane workspace with unified and per-account views, conversations, cursor-paginated virtualized lists, full-text search with sender, recipient, date, attachment, account and label filters, bulk actions, keyboard shortcuts, and responsive narrow-screen navigation in light and dark themes.
+- Sanitized HTML reading in an isolated shadow root, remote images blocked until the reader chooses "Show images" and then fetched by the Mail service (public addresses, ports 80 and 443, four re-validated redirects, 5 MB, raster types only), inline images, attachments, plain-text view, unsubscribe links and meeting invitation replies.
+- Rich-text composition with To, Cc and Bcc, chunked attachments, autosaved drafts with revision conflicts, reply, reply-all and forward, signatures with account defaults, templates, undo send, scheduled sending and an outbox with explicit recovery.
+- Folder management, archive, trash, junk, permanent delete, IMAP keyword labels, snooze, and standard folders created on first use.
+- Ordered mail rules applied on the server to new Inbox mail, local retention of downloaded content, and opt-in new-mail notifications.
+- Files interoperability when the optional capabilities are bound ([Files contract](files-resources.openapi.json), [Office contract](office-resources.openapi.json)): **Attach from Files** copies stored files, or exported copies of Documents, Spreadsheets and Presentations resources, into a draft; **Save to Files** stores a received attachment in a Files folder the member can edit. Bytes move through the member's browser in bounded chunks, each provider re-checks access on every chunk, failures leave nothing partial, and recipients never gain access to the originals.
+- Shared mailboxes: organization-wide read or full access, individual grants by canonical account ID, organization group grants checked per request through the scoped Authorization group-membership contract, and optional single-use invitation codes.
+
+## Build and verify
+
+From the repository root:
+
+```bash
+docker build -f components/mail/Dockerfile -t fuzzypeanut-mail:dev .
+docker build -f components/mail/Web.Dockerfile -t fuzzypeanut-mail-web:dev .
+docker create --name mail-web fuzzypeanut-mail-web:dev && docker cp mail-web:/dist components/mail/dist && docker rm mail-web
+bash components/mail/tests/run.sh                         # service suite against real TLS IMAP/SMTP
+FP_TEST_SUITE=ui bash components/mail/tests/run.sh        # Chromium suite through the mount-host fixture
+FP_TEST_SUITE=performance bash components/mail/tests/run.sh  # 10,200-message Dovecot workload and interoperability
+bash components/mail/tests/manifest.sh                    # signed manifest validates against the schema
+FP_MAIL_QUAL_K3S=1 bash components/mail/tests/signed/qualify.sh  # signed install on isolated Compose and Restricted K3s
+```
+
+The suites use disposable PostgreSQL, the real Authorization service, synthetic Ed25519 proofs, GreenMail 2.1.8 over TLS with a disposable CA (test-only), and a test relay that cuts one SMTP session after DATA to produce a genuinely ambiguous outcome. All identities, credentials and messages are synthetic.
+
+## Operator inputs
+
+The manifest names two operator-provisioned inputs, `secretRefs: [mail-credential-key]` and `egressProfiles: [mail-destinations]`. The deployment controller delivers them read-only once the operator approves them for the organization ([controller procedure](../deployment-controller/README.md#application-secrets-and-egress-profiles)). Mail does not start without both:
+
+- `/run/fp/application/secrets/mail-credential-key` — 32 random bytes. Mailbox passwords are sealed with AES-256-GCM bound to organization, actor and account. Losing or rotating the key requires members to re-enter passwords.
+- `/run/fp/application/egress/mail-destinations.json` — approved providers and policy:
+
+```json
+{"allowPublicHosts": false, "providers": [
+  {"id": "household", "name": "Household mail", "domains": ["example.org"],
+   "imap": {"host": "imap.example.org", "port": 993, "security": "tls"},
+   "smtp": {"host": "smtp.example.org", "port": 465, "security": "tls"},
+   "sentCopy": "append"}
+]}
+```
+
+`allowPrivate` and an inline PEM `ca` are only for operator-approved private servers. With `allowPublicHosts`, members may enter other servers; every DNS answer must be public and the validated address is pinned for the connection. The network layer enforces the same profile: Compose attaches only the operator's network for `mail-destinations`, and Kubernetes admits only the operator's `fp-egress-profile-mail-destinations` policy.
+
+## Security model
+
+- Every request rechecks the Gateway's delegated proof with the Authorization service. Queries are always scoped to the actor's own accounts in the current organization; other actors see not-found.
+- Background synchronization and delivery run only while the actor has authorization evidence from the last 30 days and no later denial. A validly signed denied request stops background work at once.
+- TLS 1.2+ with certificate and hostname verification, implicit TLS or STARTTLS without plaintext fallback, plaintext buffered after STARTTLS discarded.
+- HTML is sanitized with ammonia; styles move to inert attributes applied through CSSOM; images draw onto canvas; the Shell CSP forbids script regardless.
+- Headers with control characters and invalid addresses are refused. Bcc appears only in the envelope and the Sent copy.
+- Submissions are keyed by the draft's Message-ID. `phase=data` is committed before the body is transmitted; a lost connection after that point is reported as unknown and is only resent after explicit confirmation. Sent copies are confirmed by Message-ID; server evidence resolves an unknown outcome as sent.
+- Audit records identifiers and outcomes only. The runtime role cannot alter audit records or reach other databases.
+- Message content is never sent to AI providers.
+
+## Limitations
+
+- Drafts are stored in Mail, not in the server Drafts folder.
+- Snooze is Mail state; the message stays in its server folder.
+- Google and Microsoft OAuth sign-in await provider registrations; app passwords work today.
+- Mail provides `org.example.mail.scheduling` 1.0.0 ([contract](../../prds/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
+- Applications have no member directory: owners share with a canonical account ID or a group ID, and invitation-code delegates are labelled by the name they enter.
+- Group grants allow reading and organizing. Sending as the mailbox needs ownership, organization-wide full sharing or an individual full grant, because delivery runs later without a live membership check. Group sharing is unavailable until the Authorization group-membership contract is deployed and the operator admits the group for Mail.

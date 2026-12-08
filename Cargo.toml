@@ -1,0 +1,36 @@
+[package]
+name = "fp-mail"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ammonia = "=4.2.6"
+anyhow = "=1.0.102"
+async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
+axum = { version = "=0.8.8", features = ["json", "query"] }
+axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
+base64 = "=0.22.1"
+chrono = { version = "=0.4.44", default-features = false, features = ["clock", "serde"] }
+futures = "=0.3.34"
+fuzzypeanut-sdk = { path = "../sdk-rust" }
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+lettre = { version = "=0.11.25", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport"] }
+mail-builder = "=2.0.1"
+mail-parser = "=1.0.4"
+ring = "=0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.149"
+sha2 = "=0.10.9"
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "migrate", "macros"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "sync"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+uuid = { version = "=1.21.0", features = ["serde", "v4"] }
+webpki-roots = "=1.0.12"
+
+[profile.release]
+strip = true

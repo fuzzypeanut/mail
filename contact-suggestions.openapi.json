@@ -1,0 +1,30 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "FuzzyPeanut contact suggestions", "version": "1.0.0"},
+  "paths": {
+    "/api/v1/plugins/org.example.contacts/suggestions": {
+      "get": {
+        "operationId": "suggestContactRecipients",
+        "security": [{"platformDelegation": []}],
+        "parameters": [
+          {"name":"q","in":"query","required":true,"schema":{"type":"string","minLength":2,"maxLength":160}},
+          {"name":"book","in":"query","schema":{"type":"string","format":"uuid"}}
+        ],
+        "responses": {
+          "200": {
+            "description":"At most twenty authorized matching addresses",
+            "content":{"application/json":{"schema":{"type":"object","required":["items"],"properties":{
+              "items":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,
+                "required":["contactId","name","email"],"properties":{
+                  "contactId":{"type":"string","format":"uuid"},"name":{"type":"string"},"email":{"type":"string"}
+                }
+              }}
+            }}}}
+          },
+          "default":{"description":"Versioned platform error"}
+        }
+      }
+    }
+  },
+  "components":{"securitySchemes":{"platformDelegation":{"type":"http","scheme":"bearer"}}}
+}

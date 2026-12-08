@@ -1,0 +1,336 @@
+//! Durable message submission with duplicate-send prevention and Sent reconciliation.
+//!
+//! A submission is keyed by its account and stable Message-ID, so repeated send requests for one draft
+//! create one SMTP transaction. The worker commits `phase='data'` before transmitting the body. A worker
+//! that dies after that point leaves an ambiguous outcome, which is reported as `unknown` and never
+//! retried automatically.
+
+use std::{sync::Arc, time::Duration};
+use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row;
+use uuid::Uuid;
+use crate::{App, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, drafts, imap, invite, messages,
+    mime::{self, Mailbox}, net::Failure, ok, smtp};
+
+const MAX_ATTEMPTS: i32 = 8;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Send { draft: Uuid, revision: i64, send_at: Option<chrono::DateTime<chrono::Utc>> }
+
+fn submission_json(row: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": row.get::<Uuid,_>("id"), "accountId": row.get::<Uuid,_>("account_id"), "draftId": row.get::<Option<Uuid>,_>("draft_id"),
+        "subject": row.get::<String,_>("subject"), "status": row.get::<String,_>("status"), "sentCopy": row.get::<String,_>("sent_copy"),
+        "errorCode": row.get::<Option<String>,_>("error_code"), "notBefore": row.get::<chrono::DateTime<chrono::Utc>,_>("not_before"),
+        "attempts": row.get::<i32,_>("attempts"), "createdAt": row.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),
+        "updatedAt": row.get::<chrono::DateTime<chrono::Utc>,_>("updated_at"), "recipients": row.get::<Vec<String>,_>("envelope_to").len(),
+    })
+}
+
+const SUBMISSION: &str = "id,account_id,draft_id,subject,status,sent_copy,error_code,not_before,attempts,created_at,updated_at,envelope_to";
+
+pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let request: Send = body(&headers, &bytes)?;
+    let mut tx = app.db.begin().await?;
+    let draft = drafts::owned(&mut *tx, &who, request.draft, true).await?;
+    let existing = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE account_id=$1 AND message_id=$2 AND status NOT IN ('cancelled','failed')"))
+        .bind(draft.account_id).bind(&draft.message_id).fetch_optional(&mut *tx).await?;
+    if let Some(existing) = existing {
+        // A repeated send request for the same message returns the original submission.
+        return ok(submission_json(&existing));
+    }
+    if draft.state != "editing" { return Err(Fault(StatusCode::CONFLICT, "DRAFT_SUBMITTED", "This message is already being sent.")) }
+    if draft.revision != request.revision { return Err(crate::STALE) }
+    let account = crate::access::account(&app, &who, draft.account_id, crate::access::Level::Full).await?;
+    if !crate::access::can_send(&app, &who, account.id).await? {
+        return Err(Fault(StatusCode::FORBIDDEN, "SEND_NOT_PERMITTED", "Ask the mailbox owner for individual full access to send from this address."));
+    }
+    let recipients: Vec<String> = draft.to_addresses.0.iter().chain(draft.cc_addresses.0.iter()).chain(draft.bcc_addresses.0.iter())
+        .map(|m| m.address.clone()).collect();
+    if recipients.is_empty() { return Err(Fault(StatusCode::BAD_REQUEST, "RECIPIENT_REQUIRED", "Add at least one recipient.")) }
+    if recipients.len() > 300 { return Err(Fault(StatusCode::BAD_REQUEST, "TOO_MANY_RECIPIENTS", "Send to at most 300 recipients.")) }
+    let incomplete: i64 = sqlx::query_scalar("SELECT count(*) FROM draft_attachment WHERE draft_id=$1 AND received < size").bind(draft.id).fetch_one(&mut *tx).await?;
+    if incomplete > 0 { return Err(Fault(StatusCode::CONFLICT, "ATTACHMENT_UPLOADING", "Wait for attachments to finish uploading.")) }
+    let attachments = sqlx::query("SELECT filename, content_type, data, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
+        .bind(draft.id).fetch_all(&mut *tx).await?.into_iter()
+        .map(|r| (r.get::<String,_>(0), r.get::<String,_>(1), r.get::<Vec<u8>,_>(2), r.get::<Option<String>,_>(3))).collect();
+    let (raw, copy) = mime::build(mime::Outgoing {
+        from: &account.sender(), to: &draft.to_addresses.0, cc: &draft.cc_addresses.0, bcc: &draft.bcc_addresses.0, subject: &draft.subject,
+        html: &draft.html, message_id: &draft.message_id, in_reply_to: draft.in_reply_to.as_deref(), refs: &draft.refs,
+        date: request.send_at.unwrap_or_else(chrono::Utc::now).timestamp(), attachments, extra_parts: vec![],
+    }).map_err(|_| crate::UNAVAILABLE)?;
+    let now = chrono::Utc::now();
+    // A short delay is an undo window (queued and cancellable); a later time is a scheduled send.
+    let not_before = request.send_at.filter(|at| *at > now);
+    if not_before.is_some_and(|at| at > now + chrono::Duration::days(366)) { return Err(INVALID) }
+    let scheduled = not_before.filter(|at| *at > now + chrono::Duration::seconds(30));
+    let id = Uuid::new_v4();
+    let row = sqlx::query(&format!("INSERT INTO submission (organization,actor,id,account_id,draft_id,message_id,subject,envelope_from,envelope_to,raw,copy,status,not_before)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,coalesce($13,clock_timestamp()))
+        ON CONFLICT (account_id,message_id) DO UPDATE SET status=excluded.status, raw=excluded.raw, copy=excluded.copy, not_before=excluded.not_before,
+            envelope_to=excluded.envelope_to, subject=excluded.subject, attempts=0, phase='none', error_code=NULL, updated_at=clock_timestamp(), sent_copy='pending'
+        WHERE submission.status IN ('cancelled','failed') RETURNING {SUBMISSION}"))
+        .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(draft.id).bind(&draft.message_id).bind(&draft.subject)
+        .bind(&account.email).bind(&recipients).bind(&raw).bind(&copy).bind(if scheduled.is_some() { "scheduled" } else { "queued" }).bind(not_before)
+        .fetch_optional(&mut *tx).await?.ok_or(crate::CONFLICT)?;
+    sqlx::query("UPDATE draft SET state='submitted', updated_at=clock_timestamp() WHERE id=$1").bind(draft.id).execute(&mut *tx).await?;
+    // Audit inside the transaction: nothing after the commit may turn an accepted message into an error response.
+    audit(&mut *tx, &who, if scheduled.is_some() { "submission.schedule" } else { "submission.queue" }, Some(row.get("id")), "success").await?;
+    tx.commit().await?;
+    app.wake.notify_waiters();
+    Ok((StatusCode::ACCEPTED, Json(submission_json(&row))).into_response())
+}
+
+pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let rows = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE organization=$1 AND actor=$2 AND
+        (status NOT IN ('relayed','cancelled') OR updated_at > clock_timestamp() - interval '1 day') ORDER BY created_at DESC LIMIT 100"))
+        .bind(&who.organization).bind(who.id).fetch_all(&app.db).await?;
+    ok(json!({"items": rows.iter().map(submission_json).collect::<Vec<_>>()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target { id: Uuid }
+
+/// Cancel a queued or scheduled submission that has not started. The draft returns to editing.
+pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query("UPDATE submission SET status='cancelled', raw=NULL, copy=NULL, updated_at=clock_timestamp()
+        WHERE id=$1 AND organization=$2 AND actor=$3 AND status IN ('queued','scheduled') AND (lease_until IS NULL OR lease_until < clock_timestamp())
+        RETURNING draft_id").bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
+    let Some(row) = row else {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM submission WHERE id=$1 AND organization=$2 AND actor=$3)")
+            .bind(target.id).bind(&who.organization).bind(who.id).fetch_one(&mut *tx).await?;
+        return Err(if exists { Fault(StatusCode::CONFLICT, "ALREADY_SENDING", "This message is already being sent and can no longer be cancelled.") } else { MISSING });
+    };
+    if let Some(draft) = row.get::<Option<Uuid>,_>(0) {
+        sqlx::query("UPDATE draft SET state='editing', revision=revision+1, updated_at=clock_timestamp() WHERE id=$1").bind(draft).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    audit(&app.db, &who, "submission.cancel", Some(target.id), "success").await?;
+    ok(json!({"cancelled": true, "draftId": row.get::<Option<Uuid>,_>(0)}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Retry { #[serde(default)] confirm_possible_duplicate: bool }
+
+/// Explicitly send again after a failure or an ambiguous outcome. Ambiguous outcomes require confirmation.
+pub async fn retry(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let request: Retry = body(&headers, &bytes)?;
+    let row = sqlx::query("SELECT status, raw IS NOT NULL FROM submission WHERE id=$1 AND organization=$2 AND actor=$3")
+        .bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    let status: String = row.get(0);
+    if !row.get::<bool,_>(1) || !(status == "failed" || (status == "unknown" && request.confirm_possible_duplicate)) {
+        return Err(Fault(StatusCode::CONFLICT, "RETRY_NOT_ALLOWED", "This message cannot be sent again from here."));
+    }
+    sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=0, error_code=NULL, not_before=clock_timestamp(),
+        updated_at=clock_timestamp() WHERE id=$1 AND status=$2").bind(target.id).bind(&status).execute(&app.db).await?;
+    audit(&app.db, &who, "submission.retry", Some(target.id), &status).await?;
+    app.wake.notify_waiters();
+    ok(json!({"queued": true}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Respond { message: Uuid, response: String }
+
+/// Answer a meeting invitation with an iTIP REPLY sent through the same submission pipeline.
+pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let request: Respond = body(&headers, &bytes)?;
+    let partstat = match request.response.as_str() { "accept" => "ACCEPTED", "tentative" => "TENTATIVE", "decline" => "DECLINED", _ => return Err(INVALID) };
+    let (located, raw) = messages::raw(&app, &who, request.message).await?;
+    let account = crate::access::account(&app, &who, located.account_id, crate::access::Level::Full).await?;
+    let message = mime::parse(&raw).ok_or(INVALID)?;
+    let calendar = message.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text()).ok_or(INVALID)?.into_owned();
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let (ics, organizer, summary) = invite::reply(&calendar, &account.email, partstat, &stamp)
+        .ok_or(Fault(StatusCode::BAD_REQUEST, "NOT_INVITED", "This invitation does not list this account as an attendee."))?;
+    if !mime::valid_address(&organizer) { return Err(INVALID) }
+    let label = match partstat { "ACCEPTED" => "Accepted", "TENTATIVE" => "Tentative", _ => "Declined" };
+    let subject = mime::clean_line(&format!("{label}: {summary}"), 900);
+    let html = format!("<p>{} has {} this invitation.</p>", drafts::clean_html(&account.display_name),
+        match partstat { "ACCEPTED" => "accepted", "TENTATIVE" => "tentatively accepted", _ => "declined" });
+    let message_id = drafts::new_message_id(&account.email);
+    let to = [Mailbox { name: String::new(), address: organizer.clone() }];
+    let parent = mime::summarize(&raw).message_id;
+    let (raw_out, copy) = mime::build(mime::Outgoing { from: &account.sender(), to: &to, cc: &[], bcc: &[], subject: &subject, html: &html,
+        message_id: &message_id, in_reply_to: parent.as_deref(), refs: &[], date: chrono::Utc::now().timestamp(), attachments: vec![],
+        extra_parts: vec![("text/calendar; method=REPLY; charset=utf-8".into(), ics)] }).map_err(|_| crate::UNAVAILABLE)?;
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,copy,status)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued')")
+        .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(&message_id).bind(&subject).bind(&account.email)
+        .bind(vec![organizer]).bind(&raw_out).bind(&copy).execute(&app.db).await?;
+    audit(&app.db, &who, "invitation.respond", Some(id), "queued").await?;
+    app.wake.notify_waiters();
+    Ok((StatusCode::ACCEPTED, Json(json!({"submission": id, "response": partstat}))).into_response())
+}
+
+pub fn spawn(app: Arc<App>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = cycle(&app).await { eprintln!("mail submission worker: {error}") }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = app.wake.notified() => {}
+            }
+        }
+    });
+}
+
+#[derive(sqlx::FromRow)]
+struct Job { id: Uuid, organization: String, actor: Uuid, account_id: Uuid, draft_id: Option<Uuid>,
+    envelope_from: String, envelope_to: Vec<String>, raw: Option<Vec<u8>>, attempts: i32 }
+
+async fn cycle(app: &Arc<App>) -> anyhow::Result<()> {
+    // Recover expired leases: before DATA it is safe to retry, after DATA the outcome is unknown.
+    sqlx::query("UPDATE submission SET status=CASE WHEN phase='data' THEN 'unknown' ELSE 'queued' END,
+        error_code=CASE WHEN phase='data' THEN 'OUTCOME_UNKNOWN' ELSE error_code END, lease_until=NULL, updated_at=clock_timestamp()
+        WHERE status='sending' AND lease_until < clock_timestamp()").execute(&app.db).await?;
+    let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', phase='connecting', attempts=attempts+1,
+            lease_until=clock_timestamp()+interval '10 minutes', updated_at=clock_timestamp()
+        WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
+            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {BACKGROUND_AUTHORIZED}
+              AND (s.actor=account.actor OR (EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor=s.actor
+                  AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - interval '30 days')
+                AND (account.shared='full' OR EXISTS (SELECT FROM account_grant g WHERE g.account_id=account.id AND g.actor=s.actor AND g.access='full'))))
+            ORDER BY s.not_before LIMIT 4 FOR UPDATE OF s SKIP LOCKED)
+        RETURNING id,organization,actor,account_id,draft_id,envelope_from,envelope_to,raw,attempts")).fetch_all(&app.db).await?;
+    let mut tasks = Vec::new();
+    for job in jobs {
+        let app = app.clone();
+        tasks.push(tokio::spawn(async move { deliver(&app, job).await }));
+    }
+    for task in tasks { let _ = task.await; }
+    reconcile(app).await?;
+    Ok(())
+}
+
+async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE submission SET status=$2, error_code=$3, phase='none', lease_until=NULL, updated_at=clock_timestamp(),
+        not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END WHERE id=$1")
+        .bind(job.id).bind(status).bind(code).bind(retry_in).execute(&app.db).await?;
+    if status == "failed" {
+        if let Some(draft) = job.draft_id {
+            sqlx::query("UPDATE draft SET state='editing', revision=revision+1 WHERE id=$1").bind(draft).execute(&app.db).await?;
+        }
+    }
+    let who = Actor { organization: job.organization.clone(), id: job.actor, groups: Vec::new() };
+    let _ = audit(&app.db, &who, "submission.outcome", Some(job.id), status).await;
+    Ok(())
+}
+
+async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
+    let backoff = Some(60 * 2i64.pow(job.attempts.clamp(0, 6) as u32));
+    let Some(raw) = job.raw.as_deref() else { return settle(app, &job, "failed", Some("CONTENT_UNAVAILABLE"), None).await };
+    let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
+    let Some(account): Option<accounts::Account> = sqlx::query_as(&statement).bind(job.account_id).fetch_optional(&app.db).await? else {
+        return settle(app, &job, "failed", Some("ACCOUNT_REMOVED"), None).await;
+    };
+    let mut connection = match accounts::connect_smtp(app, &account).await {
+        Ok(connection) => connection,
+        Err(Failure::Authentication) => {
+            accounts::record_failure(app, account.id, Failure::Authentication).await;
+            return settle(app, &job, "failed", Some(Failure::Authentication.code()), None).await;
+        }
+        Err(Failure::Policy) => return settle(app, &job, "failed", Some(Failure::Policy.code()), None).await,
+        Err(failure) if job.attempts < MAX_ATTEMPTS => return settle(app, &job, "queued", Some(failure.code()), backoff).await,
+        Err(failure) => return settle(app, &job, "failed", Some(failure.code()), None).await,
+    };
+    let id = job.id;
+    let db = app.db.clone();
+    let outcome = smtp::submit(&mut connection, &job.envelope_from, &job.envelope_to, raw, || async move {
+        sqlx::query("UPDATE submission SET phase='data', updated_at=clock_timestamp() WHERE id=$1 AND status='sending'")
+            .bind(id).execute(&db).await.is_ok_and(|r| r.rows_affected() == 1)
+    }).await;
+    smtp::quit(connection).await;
+    match outcome {
+        smtp::Outcome::Relayed => {
+            settle(app, &job, "relayed", None, None).await?;
+            if let Some(draft) = job.draft_id { sqlx::query("DELETE FROM draft WHERE id=$1").bind(draft).execute(&app.db).await?; }
+            Ok(())
+        }
+        smtp::Outcome::Retry(code) if job.attempts < MAX_ATTEMPTS => settle(app, &job, "queued", Some(code), backoff).await,
+        smtp::Outcome::Retry(code) | smtp::Outcome::Rejected(code) => settle(app, &job, "failed", Some(code), None).await,
+        smtp::Outcome::Ambiguous => settle(app, &job, "unknown", Some("OUTCOME_UNKNOWN"), None).await,
+    }
+}
+
+/// Append the Sent copy where the server does not save it, then confirm it by Message-ID.
+async fn reconcile(app: &App) -> anyhow::Result<()> {
+    let statement = "SELECT s.id, s.account_id, s.message_id, s.sent_copy, s.copy, s.updated_at < clock_timestamp() - interval '10 minutes', s.status='relayed'
+        FROM submission s JOIN account ON account.id=s.account_id
+        WHERE (s.status='relayed' AND s.sent_copy IN ('pending','appended') OR s.status='unknown' AND s.sent_copy='pending')
+          AND s.updated_at < clock_timestamp() - interval '2 seconds' AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
+          AND {BACKGROUND}
+        ORDER BY s.updated_at LIMIT 8".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED);
+    let rows = sqlx::query(&statement).fetch_all(&app.db).await?;
+    for row in rows {
+        let id: Uuid = row.get(0);
+        // Lease the row while talking to the server.
+        let leased = sqlx::query("UPDATE submission SET lease_until=clock_timestamp()+interval '5 minutes' WHERE id=$1 AND (lease_until IS NULL OR lease_until < clock_timestamp())")
+            .bind(id).execute(&app.db).await?;
+        if leased.rows_affected() == 0 { continue }
+        let relayed: bool = row.get(6);
+        let result = reconcile_one(app, row.get(1), row.get(2), row.get(3), row.get(4), row.get(5), relayed).await;
+        let state = match result {
+            Ok(state) => state,
+            Err(_) => None,
+        };
+        // Server evidence of an otherwise ambiguous submission resolves it as relayed.
+        sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), lease_until=NULL,
+            status=CASE WHEN status='unknown' AND $2='reconciled' THEN 'relayed' ELSE status END,
+            error_code=CASE WHEN status='unknown' AND $2='reconciled' THEN NULL ELSE error_code END,
+            raw=CASE WHEN $2='reconciled' AND status='relayed' THEN NULL ELSE raw END, copy=CASE WHEN $2 IN ('reconciled','appended') THEN NULL ELSE copy END,
+            updated_at=CASE WHEN $2 IS NULL THEN clock_timestamp() ELSE updated_at END WHERE id=$1")
+            .bind(id).bind(state).execute(&app.db).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_one(app: &App, account_id: Uuid, message_id: String, sent_copy: String, copy: Option<Vec<u8>>, stale: bool, relayed: bool)
+    -> Result<Option<&'static str>, Failure>
+{
+    let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
+    let account: accounts::Account = sqlx::query_as(&statement).bind(account_id).fetch_optional(&app.db).await
+        .map_err(|_| Failure::Protocol)?.ok_or(Failure::Protocol)?;
+    let sent: Option<String> = sqlx::query_scalar("SELECT name FROM folder WHERE account_id=$1 AND role='sent'").bind(account_id)
+        .fetch_optional(&app.db).await.map_err(|_| Failure::Protocol)?;
+    let sent = match sent {
+        Some(sent) => sent,
+        // Without a Sent folder, keep a copy by creating one, unless the provider saves sent mail itself.
+        None if relayed && account.sent_copy == "append" => crate::folders::ensure_role(app, &account, "sent").await.map_err(|_| Failure::Protocol)?,
+        None => return Ok(Some("not-applicable")),
+    };
+    if !message_id.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\') { return Ok(Some("missing")) }
+    let mut connection = accounts::connect_imap(app, &account).await?;
+    let result = async {
+        imap::select(&mut connection, &sent).await?;
+        let found = !imap::uid_search(&mut connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.is_empty();
+        if found { return Ok(Some("reconciled")) }
+        match (sent_copy.as_str(), account.sent_copy.as_str(), copy) {
+            // Ambiguous submissions are only looked up; appending could claim a delivery that never happened.
+            ("pending", "append", Some(copy)) if relayed => {
+                imap::append(&mut connection, &sent, "(\\Seen)", &copy).await?;
+                Ok(Some("appended"))
+            }
+            _ if stale => Ok(Some("missing")),
+            _ => Ok(None),
+        }
+    }.await;
+    imap::logout(connection).await;
+    if matches!(result, Ok(Some("appended") | Some("reconciled"))) {
+        let _ = sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account_id).execute(&app.db).await;
+        app.wake.notify_waiters();
+    }
+    result
+}

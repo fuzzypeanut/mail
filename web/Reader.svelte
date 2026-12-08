@@ -1,0 +1,310 @@
+<script lang="ts">
+  import Icon from './Icon.svelte'
+  import MessageBody from './MessageBody.svelte'
+  import FilesPicker, {type Destination} from './FilesPicker.svelte'
+  import {type Api, base64ToBytes, explain, longDate, person, size} from './api'
+  import {FILES_CHUNK, Files, rechunk, transferError, type Remote} from './files'
+  import type {Context, Detail, Mailbox, Summary} from './types'
+
+  let {api, context, filesBound = false, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
+    api: Api; context: Context; filesBound?: boolean; seed: Summary; markRead: boolean
+    onread: (ids: string[]) => void
+    onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
+    onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[]) => void
+    onback: () => void; onmailto: (address: string) => void; onnotice: (text: string) => void
+  } = $props()
+
+  let thread = $state<Summary[]>([])
+  let details = $state<Record<string, Detail>>({})
+  let expanded = $state<Set<string>>(new Set())
+  let errors = $state<Record<string, string>>({})
+  let remote = $state<Set<string>>(new Set())
+  let plain = $state<Set<string>>(new Set())
+  let loadingThread = $state(true)
+  let responding = $state('')
+  let heading = $state<HTMLHeadingElement>()
+  const attachmentCache = new Map<string, Promise<Uint8Array>>()
+  type Saving = {message: string; index: number; name: string; size: number}
+  let choosing = $state<Saving>()
+  let saves = $state<Record<string, {done: number; total: number; state: 'saving' | 'saved' | 'failed'; text: string}>>({})
+
+  async function detail(id: string) {
+    if (details[id]) return
+    try {
+      details = {...details, [id]: await api.get<Detail>('/message', {id})}
+      delete errors[id]
+    } catch (e) { errors = {...errors, [id]: explain(e, 'This message could not be loaded.')} }
+  }
+
+  $effect(() => {
+    const id = seed.id
+    let stale = false
+    loadingThread = true
+    thread = []
+    details = {}
+    errors = {}
+    expanded = new Set([id])
+    void (async () => {
+      try {
+        const result = await api.get<{items: Summary[]}>('/thread', {id})
+        if (stale) return
+        thread = result.items
+        // Expand the opened message and any unread messages in the conversation.
+        expanded = new Set([id, ...result.items.filter(m => !m.seen).map(m => m.id)])
+      } catch { if (!stale) thread = [seed] }
+      loadingThread = false
+      await Promise.all([...expanded].map(detail))
+      heading?.focus()
+      const unread = thread.filter(m => !m.seen && expanded.has(m.id)).map(m => m.id)
+      if (markRead && unread.length && !stale) {
+        try {
+          await api.send('POST', '/messages/flags', {ids: unread, seen: true})
+          thread = thread.map(m => unread.includes(m.id) ? {...m, seen: true} : m)
+          onread(unread)
+        } catch { /* keeps unread; the list shows the server state */ }
+      }
+    })()
+    return () => { stale = true }
+  })
+
+  function toggle(id: string) {
+    const next = new Set(expanded)
+    if (next.has(id)) next.delete(id); else { next.add(id); void detail(id) }
+    expanded = next
+  }
+
+  function loadAttachment(message: string, index: number): Promise<Uint8Array> {
+    const key = `${message}:${index}`
+    if (!attachmentCache.has(key)) attachmentCache.set(key, (async () => {
+      const parts: Uint8Array[] = []
+      let offset = 0
+      for (;;) {
+        const part = await api.get<{data: string; done: boolean; offset: number}>('/attachment', {message, index, offset})
+        const bytes = base64ToBytes(part.data)
+        parts.push(bytes)
+        offset += bytes.length
+        if (part.done) break
+      }
+      const out = new Uint8Array(offset)
+      let at = 0
+      for (const p of parts) { out.set(p, at); at += p.length }
+      return out
+    })())
+    return attachmentCache.get(key)!
+  }
+
+  async function download(message: string, index: number, name: string, type: string) {
+    try {
+      onnotice(`Downloading ${name}…`)
+      const bytes = await loadAttachment(message, index)
+      const url = URL.createObjectURL(new Blob([bytes as BlobPart], {type: type || 'application/octet-stream'}))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = name
+      document.body.append(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 30000)
+      onnotice(`${name} downloaded.`)
+    } catch (e) { onnotice(explain(e, `${name} could not be downloaded.`)) }
+  }
+
+  /** Mail's own attachment bytes, read in bounded chunks without caching the whole attachment. */
+  async function* attachmentChunks(message: string, index: number) {
+    for (let offset = 0; ;) {
+      const part = await api.get<{data: string; done: boolean}>('/attachment', {message, index, offset})
+      const bytes = base64ToBytes(part.data)
+      offset += bytes.length
+      yield bytes
+      if (part.done) return
+    }
+  }
+
+  /** Upload a received attachment into the chosen Files folder. Files checks the member's access to the folder on every
+   * request, charges the folder owner's quota and numbers the name if it is already taken. */
+  async function saveToFiles(item: Saving, destination: Destination) {
+    choosing = undefined
+    const key = `${item.message}:${item.index}`
+    const files = new Files(context)
+    saves = {...saves, [key]: {done: 0, total: item.size, state: 'saving', text: `Saving ${item.name} to ${destination.name}…`}}
+    let upload: string | undefined
+    try {
+      upload = (await files.begin(destination.parent, item.name, item.size)).id
+      let offset = 0
+      for await (const chunk of rechunk(attachmentChunks(item.message, item.index), FILES_CHUNK)) {
+        offset = (await files.put(upload, offset, chunk)).received
+        saves = {...saves, [key]: {...saves[key], done: offset}}
+      }
+      const stored = await files.complete(upload).catch(async e => {
+        const {status, code} = e as Remote
+        if (code && code !== 'NETWORK' && (status ?? 0) < 500) throw e
+        // The answer was lost: an upload Files no longer knows about was completed (or ended), so never discard it
+        // or invite a second copy without checking.
+        const pending = await files.status(upload!).then(() => true, (f: Remote) => f.status === 404 ? false : true)
+        if (pending) throw e
+        upload = undefined
+        throw {code: 'SAVE_UNCONFIRMED'} satisfies Remote
+      })
+      upload = undefined
+      const renamed = stored.name !== item.name ? ` as ${stored.name} (a file with that name already exists)` : ''
+      saves = {...saves, [key]: {done: item.size, total: item.size, state: 'saved', text: `Saved to ${destination.name}${renamed}.`}}
+      onnotice(`${item.name} saved to ${destination.name}${renamed}.`)
+    } catch (e) {
+      if (upload) await files.cancel(upload).catch(() => {})
+      const text = transferError(e, item.name)
+      saves = {...saves, [key]: {done: 0, total: item.size, state: 'failed', text}}
+      onnotice(text)
+    }
+  }
+
+  async function respond(message: string, response: 'accept' | 'tentative' | 'decline') {
+    responding = response
+    try {
+      await api.send('POST', '/invitation/respond', {message, response})
+      onnotice(response === 'decline' ? 'Your decline is being sent.' : response === 'accept' ? 'Your acceptance is being sent.' : 'Your tentative reply is being sent.')
+    } catch (e) { onnotice(explain(e, 'The response could not be sent.')) }
+    finally { responding = '' }
+  }
+
+  function recipients(list: Mailbox[]) { return list.map(person).join(', ') }
+  function when(value: string | null) {
+    if (!value) return ''
+    const m = value.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?/)
+    if (!m) return value
+    const utc = value.endsWith('Z')
+    const date = utc ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0))) : new Date(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0))
+    return m[4] ? date.toLocaleString([], {dateStyle: 'full', timeStyle: 'short'}) : date.toLocaleDateString([], {dateStyle: 'full'})
+  }
+  function unsubscribeTarget(value: string | null) {
+    if (!value) return null
+    const targets = [...value.matchAll(/<([^>]+)>/g)].map(m => m[1])
+    return targets.find(t => t.startsWith('https://')) ?? targets.find(t => t.startsWith('mailto:')) ?? null
+  }
+  const ids = $derived(thread.length ? thread.map(m => m.id) : [seed.id])
+  const last = $derived(thread.at(-1) ?? seed)
+</script>
+
+<article class="mail-reader" aria-labelledby="mail-reader-subject">
+  <div class="mail-reader-bar" role="toolbar" aria-label="Conversation actions">
+    <button type="button" class="mail-icon-button mail-only-narrow" aria-label="Back to messages" onclick={onback}><Icon name="back" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Archive" title="Archive (e)" onclick={() => onaction('archive', ids)}><Icon name="archive" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Move to Trash" title="Delete (#)" onclick={() => onaction('trash', ids)}><Icon name="trash" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark unread (u)" onclick={() => onaction('unread', ids)}><Icon name="mail" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Move to folder" title="Move (v)" onclick={() => onaction('move', ids)}><Icon name="move" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Snooze" title="Snooze (b)" onclick={() => onaction('snooze', [seed.id])}><Icon name="clock" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Labels" title="Labels (l)" onclick={() => onaction('label', ids)}><Icon name="label" /></button>
+    <span class="mail-grow"></span>
+    <button type="button" class="mail-icon-button" aria-label={seed.flagged ? 'Remove star' : 'Star'} aria-pressed={seed.flagged}
+      onclick={() => onaction(seed.flagged ? 'unstar' : 'star', [seed.id])}><Icon name="star" /></button>
+  </div>
+  <h2 id="mail-reader-subject" class="mail-reader-subject" tabindex="-1" bind:this={heading}>{seed.subject || '(no subject)'}</h2>
+  {#if loadingThread}<p class="mail-muted mail-pad">Loading conversation…</p>{/if}
+  {#each thread as message (message.id)}
+    {@const info = details[message.id]}
+    <section class="mail-message" class:collapsed={!expanded.has(message.id)} aria-label={`Message from ${person(message.from)}`}>
+      <button type="button" class="mail-message-head" aria-expanded={expanded.has(message.id)} onclick={() => toggle(message.id)}>
+        <span class="mail-avatar" aria-hidden="true">{(message.from.name || message.from.address || '?').slice(0, 1).toUpperCase()}</span>
+        <span class="mail-message-who">
+          <strong>{person(message.from)}</strong>
+          {#if expanded.has(message.id)}<span class="mail-muted">&lt;{message.from.address}&gt;</span>
+          {:else}<span class="mail-muted mail-ellipsis">{message.preview}</span>{/if}
+        </span>
+        <time class="mail-muted" datetime={message.sentAt}>{longDate(message.sentAt)}</time>
+      </button>
+      {#if expanded.has(message.id)}
+        {#if errors[message.id]}
+          <p class="mail-banner error" role="alert">{errors[message.id]}
+            <button type="button" class="fp-button mail-button" onclick={() => { delete errors[message.id]; errors = {...errors}; void detail(message.id) }}>Try again</button></p>
+        {:else if !info}
+          <p class="mail-muted mail-pad">Loading message…</p>
+        {:else}
+          <div class="mail-message-meta">
+            <span>To: {recipients(info.body.to) || recipients(info.recipients.to) || '—'}</span>
+            {#if info.body.cc.length}<span>Cc: {recipients(info.body.cc)}</span>{/if}
+            {#if info.body.bcc.length}<span>Bcc: {recipients(info.body.bcc)}</span>{/if}
+          </div>
+          <div class="mail-message-actions">
+            <button type="button" class="fp-button mail-button" onclick={() => onreply('reply', message.id)}><Icon name="reply" size={16} /> Reply</button>
+            <button type="button" class="fp-button mail-button" onclick={() => onreply('reply-all', message.id)}><Icon name="replyAll" size={16} /> Reply all</button>
+            <button type="button" class="fp-button mail-button" onclick={() => onreply('forward', message.id)}><Icon name="forward" size={16} /> Forward</button>
+            {#if info.body.html}
+              <button type="button" class="mail-link-button" aria-pressed={plain.has(message.id)}
+                onclick={() => { const next = new Set(plain); if (next.has(message.id)) next.delete(message.id); else next.add(message.id); plain = next }}>
+                {plain.has(message.id) ? 'Show formatted' : 'Show plain text'}</button>
+            {/if}
+            {#if unsubscribeTarget(info.body.listUnsubscribe)}
+              {@const target = unsubscribeTarget(info.body.listUnsubscribe)!}
+              {#if target.startsWith('mailto:')}
+                <button type="button" class="mail-link-button" onclick={() => onmailto(target.slice(7).split('?')[0])}>Unsubscribe</button>
+              {:else}
+                <a class="mail-link-button" href={target} target="_blank" rel="noopener noreferrer">Unsubscribe</a>
+              {/if}
+            {/if}
+          </div>
+          {#if info.body.invitation}
+            {@const invite = info.body.invitation}
+            <div class="mail-invite" role="group" aria-label="Meeting invitation">
+              <Icon name="calendar" size={22} />
+              <div>
+                <strong>{invite.summary || 'Meeting'}</strong>
+                <div>{when(invite.start)}{invite.startZone ? ` (${invite.startZone})` : ''}</div>
+                {#if invite.location}<div class="mail-muted">{invite.location}</div>{/if}
+                {#if invite.organizer}<div class="mail-muted">Organizer: {invite.organizer}</div>{/if}
+                {#if invite.method === 'REQUEST'}
+                  <div class="mail-actions">
+                    <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={!!responding} onclick={() => respond(message.id, 'accept')}>Accept</button>
+                    <button type="button" class="fp-button mail-button" disabled={!!responding} onclick={() => respond(message.id, 'tentative')}>Maybe</button>
+                    <button type="button" class="fp-button mail-button" disabled={!!responding} onclick={() => respond(message.id, 'decline')}>Decline</button>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+          {#if info.body.remoteBlocked > 0 && !remote.has(message.id) && !plain.has(message.id)}
+            <div class="mail-banner info" role="note">
+              <Icon name="image" size={16} /> Images from the sender's servers are hidden. Showing them lets the sender know when this message was opened.
+              <button type="button" class="fp-button mail-button" onclick={() => remote = new Set([...remote, message.id])}>Show images</button>
+            </div>
+          {/if}
+          <MessageBody body={info.body} plain={plain.has(message.id)} showRemote={remote.has(message.id)}
+            loadAttachment={index => loadAttachment(message.id, index)}
+            loadRemote={index => api.send('POST', '/remote-image', {message: message.id, index})} {onmailto} />
+          {#if info.body.attachments.length}
+            <ul class="mail-attachments" aria-label="Attachments">
+              {#each info.body.attachments as file (file.index)}
+                {@const saving = saves[`${message.id}:${file.index}`]}
+                <li>
+                  <button type="button" class="mail-attachment" onclick={() => download(message.id, file.index, file.name, file.contentType)}>
+                    <Icon name="download" size={16} />
+                    <span class="mail-attachment-name">{file.name}</span>
+                    <span class="mail-muted">{size(file.size)}</span>
+                  </button>
+                  {#if filesBound}
+                    <button type="button" class="fp-button mail-button" disabled={saving?.state === 'saving'} aria-label={`Save ${file.name} to Files`}
+                      onclick={() => choosing = {message: message.id, index: file.index, name: file.name, size: file.size}}><Icon name="folder" size={16} /> Save to Files</button>
+                  {/if}
+                  {#if saving}
+                    <span class="mail-save-status" class:mail-danger={saving.state === 'failed'} role={saving.state === 'failed' ? 'alert' : 'status'}>
+                      {#if saving.state === 'saving'}<progress max={Math.max(1, saving.total)} value={saving.done} aria-label={`Saving ${file.name}`}></progress>{/if}
+                      {saving.text}
+                    </span>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      {/if}
+    </section>
+  {/each}
+  {#if !loadingThread}
+    <div class="mail-reply-bar">
+      <button type="button" class="fp-button mail-button" onclick={() => onreply('reply', last.id)}><Icon name="reply" size={16} /> Reply</button>
+      <button type="button" class="fp-button mail-button" onclick={() => onreply('reply-all', last.id)}><Icon name="replyAll" size={16} /> Reply all</button>
+      <button type="button" class="fp-button mail-button" onclick={() => onreply('forward', last.id)}><Icon name="forward" size={16} /> Forward</button>
+    </div>
+  {/if}
+</article>
+{#if choosing}
+  <FilesPicker {context} mode="folder" onfolder={destination => { if (choosing) void saveToFiles(choosing, destination) }} onclose={() => choosing = undefined} />
+{/if}

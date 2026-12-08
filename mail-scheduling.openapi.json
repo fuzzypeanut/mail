@@ -1,0 +1,175 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FuzzyPeanut Mail scheduling delivery",
+    "version": "1.0.0",
+    "description": "Capability org.example.mail.scheduling 1.0.0, provided by org.example.mail on its mailbox route. A consuming application's browser module calls it through the Shell Gateway with the signed-in member's session, only after a deliberate member action. Mail re-authorizes the member, organization and sending account on every call and delivers through its existing submission pipeline and operator-approved transport. Specification: prds/mail-calendar-delivery.md."
+  },
+  "paths": {
+    "/api/v1/plugins/org.example.mail/scheduling/senders": {
+      "get": {
+        "operationId": "listSchedulingSenders",
+        "summary": "Sender identities the member may send scheduling messages from",
+        "description": "Accounts in the current organization that the member owns or may send from through organization-wide full sharing or an individual full grant. Group-derived and read-only access never qualify.",
+        "security": [{"platformDelegation": []}],
+        "responses": {
+          "200": {
+            "description": "Canonical sender identities",
+            "content": {"application/json": {"schema": {
+              "type": "object", "additionalProperties": false, "required": ["items"],
+              "properties": {"items": {"type": "array", "maxItems": 200, "items": {"$ref": "#/components/schemas/Sender"}}}
+            }}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.mail/scheduling/messages": {
+      "post": {
+        "operationId": "submitSchedulingMessage",
+        "summary": "Submit one iTIP REQUEST, CANCEL or REPLY under a caller-chosen operation identifier",
+        "description": "Idempotent per member and operationId. The first call validates, builds and queues one submission. A repeated call with an identical request returns the existing operation in its current state and never queues it again, including after failed, unknown or cancelled outcomes. A repeated call with a different request returns 409 OPERATION_CONFLICT. Deliberate resubmission uses resubmitSchedulingMessage.",
+        "security": [{"platformDelegation": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SchedulingRequest"}}}},
+        "responses": {
+          "202": {"description": "Accepted and queued for delivery", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
+          "200": {"description": "Replay of an existing identical operation; current state", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.mail/scheduling/message": {
+      "get": {
+        "operationId": "getSchedulingMessage",
+        "summary": "Current delivery state of the member's operation",
+        "description": "Scoped to the calling member, the current organization and current send authority on the operation's account. Any other case returns 404 OPERATION_NOT_FOUND.",
+        "security": [{"platformDelegation": []}],
+        "parameters": [{"$ref": "#/components/parameters/Operation"}],
+        "responses": {
+          "200": {"description": "Current state", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.mail/scheduling/message/resubmit": {
+      "post": {
+        "operationId": "resubmitSchedulingMessage",
+        "summary": "Deliberate, member-authorized resubmission of the same stored message",
+        "description": "Allowed only for failed (no confirmation) and unknown (confirmPossibleDuplicate must be true; otherwise 409 DUPLICATE_RISK_UNCONFIRMED). Queued, scheduled, sending, relayed and cancelled operations return 409 RESUBMIT_NOT_ALLOWED. The same operationId, Message-ID and request digest are kept. Send authority is checked again.",
+        "security": [{"platformDelegation": []}],
+        "parameters": [{"$ref": "#/components/parameters/Operation"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"confirmPossibleDuplicate": {"type": "boolean", "default": false}}
+        }}}},
+        "responses": {
+          "202": {"description": "Queued again", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.mail/scheduling/replies": {
+      "get": {
+        "operationId": "listSchedulingReplies",
+        "summary": "iTIP REPLY attendance claims received by email, in durable cursor order",
+        "description": "Entries extracted from Inbox messages of the member's current sender identities. Every entry is an unverified email claim. The cursor is a durable position: positions are assigned in commit order, a repeated request with the same cursor returns the same entries (minus entries removed by account removal or 180-day retention), and entries are never reordered.",
+        "security": [{"platformDelegation": []}],
+        "parameters": [
+          {"name": "after", "in": "query", "required": false, "description": "Cursor from a previous page's next value. Omit to start from the oldest retained entry.", "schema": {"$ref": "#/components/schemas/Cursor"}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of replies",
+            "content": {"application/json": {"schema": {
+              "type": "object", "additionalProperties": false, "required": ["items", "next"],
+              "properties": {
+                "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/Reply"}},
+                "next": {"$ref": "#/components/schemas/Cursor", "description": "Pass as after. Equals the request cursor (or \"0\") when there are no newer entries."}
+              }
+            }}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"platformDelegation": {"type": "http", "scheme": "bearer"}},
+    "parameters": {
+      "Operation": {"name": "operation", "in": "query", "required": true, "schema": {"type": "string", "format": "uuid"}}
+    },
+    "schemas": {
+      "Address": {"type": "string", "minLength": 3, "maxLength": 254, "format": "email"},
+      "Cursor": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"},
+      "Sender": {
+        "type": "object", "additionalProperties": false, "required": ["accountId", "address", "displayName"],
+        "properties": {
+          "accountId": {"type": "string", "format": "uuid"},
+          "address": {"$ref": "#/components/schemas/Address"},
+          "displayName": {"type": "string", "maxLength": 200}
+        }
+      },
+      "SchedulingRequest": {
+        "type": "object", "additionalProperties": false,
+        "required": ["operationId", "accountId", "method", "recipients", "subject", "calendar"],
+        "properties": {
+          "operationId": {"type": "string", "format": "uuid", "description": "Created once by the caller and persisted before the first call."},
+          "accountId": {"type": "string", "format": "uuid", "description": "A sender identity from listSchedulingSenders."},
+          "method": {"type": "string", "enum": ["REQUEST", "CANCEL", "REPLY"]},
+          "recipients": {"type": "array", "minItems": 1, "maxItems": 300, "uniqueItems": true, "items": {"$ref": "#/components/schemas/Address"},
+            "description": "REQUEST and CANCEL: each must be an ATTENDEE of the calendar data and not the sender. Delivered as blind recipients (envelope only). REPLY: exactly the ORGANIZER."},
+          "subject": {"type": "string", "minLength": 1, "maxLength": 900},
+          "note": {"type": "string", "maxLength": 4096, "default": "", "description": "Plain text body written by the caller. Mail adds no event details."},
+          "calendar": {"type": "string", "minLength": 1, "maxLength": 262144, "description": "One iCalendar object (RFC 5545) with METHOD equal to method. See the specification for validation."}
+        }
+      },
+      "Operation": {
+        "type": "object", "additionalProperties": false, "required": ["operationId", "accountId", "method", "submission"],
+        "properties": {
+          "operationId": {"type": "string", "format": "uuid"},
+          "accountId": {"type": "string", "format": "uuid"},
+          "method": {"type": "string", "enum": ["REQUEST", "CANCEL", "REPLY"]},
+          "submission": {
+            "type": "object", "additionalProperties": false, "required": ["id", "status", "errorCode", "attempts", "updatedAt"],
+            "properties": {
+              "id": {"type": "string", "format": "uuid"},
+              "status": {"type": "string", "enum": ["queued", "scheduled", "sending", "relayed", "failed", "unknown", "cancelled"],
+                "description": "relayed: accepted by the submission server, not proof of delivery. unknown: the connection ended after the message was transmitted; resubmission requires duplicate-risk confirmation."},
+              "errorCode": {"type": ["string", "null"], "maxLength": 64},
+              "attempts": {"type": "integer", "minimum": 0},
+              "updatedAt": {"type": "string", "format": "date-time"}
+            }
+          }
+        }
+      },
+      "Reply": {
+        "type": "object", "additionalProperties": false,
+        "required": ["cursor", "accountId", "organizer", "uid", "recurrenceId", "sequence", "dtstamp", "attendee", "partstat", "receivedAt", "assurance"],
+        "properties": {
+          "cursor": {"$ref": "#/components/schemas/Cursor"},
+          "accountId": {"type": "string", "format": "uuid", "description": "The receiving sender identity."},
+          "organizer": {"$ref": "#/components/schemas/Address", "description": "Always the receiving account's address."},
+          "uid": {"type": "string", "minLength": 1, "maxLength": 255},
+          "recurrenceId": {"type": ["object", "null"], "additionalProperties": false, "required": ["value", "tzid"],
+            "properties": {"value": {"type": "string", "pattern": "^[0-9]{8}(T[0-9]{6}Z?)?$"}, "tzid": {"type": ["string", "null"], "maxLength": 128}}},
+          "sequence": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+          "dtstamp": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+          "attendee": {"$ref": "#/components/schemas/Address", "description": "Equals the message's From address."},
+          "partstat": {"type": "string", "enum": ["ACCEPTED", "TENTATIVE", "DECLINED"]},
+          "receivedAt": {"type": "string", "format": "date-time"},
+          "assurance": {"type": "string", "const": "unverified-email", "description": "Mail does not authenticate the sender. Consumers must present and treat the response as an unverified email claim."}
+        }
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Versioned platform error. Scheduling codes: SEND_NOT_PERMITTED (403), INVALID_SCHEDULING_MESSAGE, SENDER_IDENTITY_MISMATCH, RECIPIENT_NOT_PARTICIPANT (400), OPERATION_CONFLICT, RESUBMIT_NOT_ALLOWED, DUPLICATE_RISK_UNCONFIRMED (409), OPERATION_NOT_FOUND (404), MAIL_UNAVAILABLE (503).",
+        "content": {"application/json": {"schema": {
+          "type": "object", "required": ["code", "message", "requestId"],
+          "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "requestId": {"type": "string", "format": "uuid"}}
+        }}}
+      }
+    }
+  }
+}

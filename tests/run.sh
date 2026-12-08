@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Disposable Mail verification: real Authorization, PostgreSQL over TLS, a real TLS IMAP/SMTP server
+# (GreenMail, test-only) and a TLS relay that can cut a submission after DATA. Synthetic data only.
+set -euo pipefail
+root=$(mktemp -d /tmp/fp-mail-test.XXXXXXXX)
+project="fp-mail-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
+export FP_SECRETS_DIR="$root"
+postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+greenmail=greenmail/standalone@sha256:d556b8c7df01ba04a0e0f67dacab2c5f75a61207a51774e0654c179b83a671e1
+dovecot=dovecot/dovecot@sha256:3fe299453447826694a42f7bb04b8ea12bc36bbc353fac154df05a0e7d6eaf48
+authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
+mail=${FP_TEST_MAIL_IMAGE:-fuzzypeanut-mail:dev}
+phases=${FP_TEST_PHASES:-all}
+tests="$PWD/components/mail/tests"
+network="${project}_postgres"
+compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
+as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_runtime -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
+as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_migration -d fp_mail -v ON_ERROR_STOP=1'; }
+cleanup() {
+    docker rm -f "$project-mail" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
+    compose down --volumes >/dev/null 2>&1 || true
+    docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
+    rmdir "$root"
+}
+trap cleanup EXIT
+docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+    --entrypoint sh "$postgres" /tests/make-fixtures.sh
+# Server certificates for the test mail server and relay, signed by the disposable fixture CA.
+docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" -ec '
+    umask 077; mkdir -p /fixtures/mailserver
+    for name in mail relay dovecot identity; do
+        openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout /fixtures/mailserver/$name.key -out /fixtures/mailserver/$name.csr 2>/dev/null
+        printf "subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" "$name" > /fixtures/mailserver/$name.ext
+        openssl x509 -req -in /fixtures/mailserver/$name.csr -CA /fixtures/ca/cert -CAkey /fixtures/ca/key -CAcreateserial -days 2 \
+            -extfile /fixtures/mailserver/$name.ext -out /fixtures/mailserver/$name.crt 2>/dev/null
+    done
+    openssl pkcs12 -export -in /fixtures/mailserver/mail.crt -inkey /fixtures/mailserver/mail.key -name greenmail \
+        -passout pass:fixture-keystore -out /fixtures/mailserver/mail.p12
+    cp /fixtures/ca/cert /fixtures/mailserver/ca.crt
+    chmod 0644 /fixtures/mailserver/*; chmod 0755 /fixtures/mailserver
+    openssl rand 32 > /fixtures/client/mail-credential.key; chown 999:999 /fixtures/client/mail-credential.key'
+fixture() {
+    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$root/mailserver:/mailserver:ro" \
+        -v "$tests:/tests:ro" -e FP_PROJECT="$project" "$python" python -B /tests/mail.py "$@"
+}
+compose up -d --wait postgres
+fixture prepare
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
+    sh /etc/fp/provision-db.sh mail /fixture/second-migration /fixture/second-runtime >/dev/null'
+run_authority() {
+    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture:ro" \
+        -e FP_DATABASE_URL_FILE=/fixture/authorization-migration "$authorization" "$@"
+}
+run_authority migrate
+run_authority workload-key admit mail-test fixture-issuer /fixture/issuer.pub
+# The Mail workload signs its recipient-directory proofs with its readiness key.
+run_authority workload-key admit mail-test "fp.workload.$(printf "%064d" 0)" /fixture/readiness.pub
+for org in org-first org-second; do run_authority install-policy mail-test "$org" 0 "/fixture/policy-$org"; done
+# TEST FIXTURE ONLY: Identity's private sharing-names projection for Authorization's recipient broker.
+docker run -d --name "$project-identity" --network "$network" --network-alias identity --user 999:999 --read-only \
+    -v "$root/mailserver/identity.crt:/tls/tls.crt:ro" -v "$root/mailserver/identity.key:/tls/tls.key:ro" \
+    -v "$root/client/identity-names.json:/names.json:ro" -v "$tests/identity_stub.py:/identity_stub.py:ro" \
+    "$python" python -B /identity_stub.py /names.json >/dev/null
+docker run -d --name "$project-authorization" --network "$network" --network-alias fp-client \
+    --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
+    -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
+    -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json \
+    -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
+    -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
+    -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key "$authorization" >/dev/null
+start_server() {
+    docker run -d --name "$project-server" --network "$network" --network-alias mail --network-alias imposter \
+        --memory 768m --cpus 1 -v "$root/mailserver:/certs:ro" \
+        -e JAVA_OPTS=-Xmx384m -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users.login=email \
+            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,perf:perf-secret@example.test \
+            -Dgreenmail.tls.keystore.file=/certs/mail.p12 -Dgreenmail.tls.keystore.password=fixture-keystore -Dgreenmail.api.hostname=0.0.0.0" \
+        "$greenmail" >/dev/null
+}
+start_server
+docker run -d --name "$project-relay" --network "$network" --network-alias relay --user 999:999 \
+    -v "$root/mailserver:/certs:ro" -v "$tests:/tests:ro" "$python" python -B /tests/relay.py >/dev/null
+docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/mail-migration "$mail" migrate
+start_mail() {
+    docker run -d --name "$project-mail" --network "$network" --network-alias client \
+        --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
+        -v "$root/client:/run/fp/workload:ro" \
+        -v "$root/client/mail-credential.key:/run/fp/application/secrets/mail-credential-key:ro" \
+        -v "$root/client/mail-destinations.json:/run/fp/application/egress/mail-destinations.json:ro" "$mail" >/dev/null
+}
+start_mail
+on_failure() { docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
+run_phase() { fixture "$1" || { on_failure; exit 1; }; }
+
+if [ "${FP_TEST_SUITE:-api}" = performance ]; then
+    docker run -d --name "$project-dovecot" --network "$network" --network-alias dovecot --memory 512m --cpus 1 \
+        -e USER_PASSWORD=perf-secret -v "$root/mailserver/dovecot.crt:/etc/dovecot/ssl/tls.crt:ro" \
+        -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" -v "$tests/dovecot-special-use.conf:/etc/dovecot/conf.d/zz-special-use.conf:ro" "$dovecot" >/dev/null
+    ( while docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$project-mail" 2>/dev/null; do sleep 5; done ) > "$root/stats" &
+    sampler=$!
+    run_phase performance || true
+    kill "$sampler" 2>/dev/null || true
+    awk '{gsub("%","",$1); cpu+=$1; if ($1>max) max=$1; split($2,m,"MiB"); if (m[1]+0>mem) mem=m[1]+0; n++} END {printf "MEASURE {\"mail_cpu_avg_percent\": %.1f, \"mail_cpu_peak_percent\": %.1f, \"mail_memory_peak_mib\": %.1f, \"samples\": %d}\n", cpu/n, max, mem, n}' "$root/stats"
+    exit 0
+fi
+if [ "${FP_TEST_SUITE:-api}" = ui ]; then
+    run_phase ui_seed
+    docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
+        -v "${FP_TEST_DIST:-$PWD/components/mail/dist}:/dist:ro" -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
+    evidence=${FP_MAIL_SCREENSHOTS:-$root/evidence}
+    mkdir -p "$evidence"
+    docker run --rm --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$tests/ui/browser.mjs:/fixture-test/mail.mjs:ro" \
+        -v "$evidence:/evidence" --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" mail.mjs \
+        || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
+    docker rm -f "$project-host" >/dev/null
+    run_phase ui_verify
+    echo 'PASS Mail browser verification'
+    exit 0
+fi
+run_phase setup
+run_phase increment1
+# Restart recovery: the service resumes from persisted state without duplicates.
+docker restart "$project-mail" >/dev/null
+run_phase persisted
+# Outage: cached mail stays readable while the server is unreachable.
+docker pause "$project-server" >/dev/null
+run_phase outage
+docker unpause "$project-server" >/dev/null
+run_phase recovered
+run_phase productivity
+run_phase automation
+run_phase sharing
+revision=1
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then
+    # Requires an Authorization build with the scoped group-membership contract (FP_TEST_AUTHORIZATION_IMAGE).
+    run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-groups
+    run_phase groups
+    run_authority install-policy mail-test org-first 2 /fixture/policy-org-first-groups-withdrawn
+    run_phase groups_withdrawn
+    revision=3
+else
+    run_phase groups_unavailable
+fi
+run_phase ambiguous
+# Scheduling capability: a fresh relay cuts its next submission after DATA again.
+docker restart "$project-relay" >/dev/null
+run_phase scheduling_ambiguous
+run_phase scheduling
+run_phase scheduling_failed
+docker pause "$project-server" >/dev/null
+run_phase scheduling_cancel
+docker unpause "$project-server" >/dev/null
+docker restart "$project-mail" >/dev/null
+run_phase scheduling_persisted
+run_phase credentials
+# Background permission withdrawal: a validly signed denied request stops background work.
+run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
+run_phase withdrawn
+before=$(as_owner <<'SQL'
+UPDATE account SET sync_requested=true, next_sync_at=clock_timestamp() WHERE email='alice@example.test';
+SELECT coalesce(last_sync_at::text,'none') FROM account WHERE email='alice@example.test';
+SQL
+)
+sleep 15
+after=$(as_owner <<'SQL'
+SELECT coalesce(last_sync_at::text,'none')||' '||sync_requested FROM account WHERE email='alice@example.test';
+SQL
+)
+[ "$after" = "$(echo "$before" | tail -1) true" ] || { echo "FAIL background sync continued after withdrawal: $before / $after"; exit 1; }
+echo 'PASS background synchronization stopped after permission withdrawal'
+run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/policy-org-first
+run_phase reinstated
+if echo "DELETE FROM mail_audit;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role deleted audit records"; exit 1; fi
+if echo "SELECT 1;" | as_runtime fp_authorization >/dev/null 2>&1; then echo "FAIL runtime role reached another service database"; exit 1; fi
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM account WHERE position(convert_to('alice-secret','UTF8') in sealed_credential) > 0
+    OR position(convert_to('erin-renewed','UTF8') in sealed_credential) > 0;
+SQL
+)" = 0 ] || { echo "FAIL plaintext credential stored"; exit 1; }
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM mail_audit WHERE action ~ '@|secret' OR outcome ~ '@|secret';
+SQL
+)" = 0 ] || { echo "FAIL audit contains content"; exit 1; }
+echo 'PASS independent PostgreSQL ownership, append-only audit, sealed credentials and content-free audit'
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM mail_audit WHERE action IN ('scheduling.submit','scheduling.resubmit');
+SQL
+)" -ge 6 ] || { echo "FAIL scheduling operations were not audited"; exit 1; }
+echo 'PASS scheduling submissions and resubmissions audited with identifiers and outcomes only'
+echo 'PASS Mail verification'

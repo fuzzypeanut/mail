@@ -1,0 +1,292 @@
+mod access;
+mod accounts;
+mod drafts;
+mod groups;
+mod sharing_directory;
+mod folders;
+mod imap;
+mod invite;
+mod messages;
+mod mime;
+mod net;
+mod preferences;
+mod proxy;
+mod rules;
+mod scheduling;
+mod secret;
+mod send;
+mod smtp;
+mod sync;
+
+use std::{fs, net::SocketAddr, path::Path, sync::Arc};
+use anyhow::{Context, Result, ensure};
+use axum::{Json, Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response}, routing::{get, post}};
+use axum_server::tls_rustls::RustlsConfig;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use fuzzypeanut_sdk::{Client, ResourceReference};
+use ring::signature::Ed25519KeyPair;
+use rustls::{RootCertStore, ServerConfig, pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::WebPkiClientVerifier};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
+use uuid::Uuid;
+
+pub const PLUGIN: &str = "org.example.mail";
+pub const ACTION: &str = "org.example.mail.mailbox";
+pub const PREFIX: &str = "/api/v1/plugins/org.example.mail";
+const BUNDLE: &str = "/run/fp/workload";
+/// Operator-approved inputs delivered by the deployment controller for the manifest's
+/// `secretRefs: [mail-credential-key]` and `egressProfiles: [mail-destinations]`.
+const CREDENTIAL_KEY: &str = "/run/fp/application/secrets/mail-credential-key";
+const DESTINATIONS: &str = "/run/fp/application/egress/mail-destinations.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Config {
+    database_url: String,
+    authorization_origin: String,
+    workload_identity: String,
+}
+
+pub struct App {
+    pub db: PgPool,
+    authorization: Client,
+    principal: String,
+    readiness: Ed25519KeyPair,
+    pub policy: net::Policy,
+    pub sealer: secret::Sealer,
+    pub sync_slots: Arc<tokio::sync::Semaphore>,
+    pub wake: tokio::sync::Notify,
+}
+
+#[derive(Deserialize)]
+struct Claims { sub: Uuid, organization_id: String }
+
+/// The verified canonical actor of a request.
+#[derive(Clone)]
+pub struct Actor {
+    pub organization: String,
+    pub id: Uuid,
+    /// Group IDs with grants in this organization that Authorization matched for this request. Never stored.
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Fault(pub StatusCode, pub &'static str, pub &'static str);
+pub const INVALID: Fault = Fault(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "Check the request details.");
+pub const UNAUTHORIZED: Fault = Fault(StatusCode::UNAUTHORIZED, "AUTHENTICATION_REQUIRED", "Sign in to use Mail.");
+pub const DENIED: Fault = Fault(StatusCode::FORBIDDEN, "ACCESS_DENIED", "Mail access was denied.");
+pub const MISSING: Fault = Fault(StatusCode::NOT_FOUND, "NOT_FOUND", "This item could not be found.");
+pub const UNAVAILABLE: Fault = Fault(StatusCode::SERVICE_UNAVAILABLE, "MAIL_UNAVAILABLE", "Mail is temporarily unavailable.");
+pub const STALE: Fault = Fault(StatusCode::PRECONDITION_FAILED, "STALE_REVISION", "This item changed elsewhere. Reload it before saving.");
+pub const REVISION: Fault = Fault(StatusCode::PRECONDITION_REQUIRED, "REVISION_REQUIRED", "The item revision is required.");
+pub const CONFLICT: Fault = Fault(StatusCode::CONFLICT, "CONFLICT", "This request conflicts with the current state.");
+pub const TOO_LARGE: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", "This is larger than Mail allows.");
+
+impl Fault {
+    pub fn server(failure: net::Failure) -> Fault {
+        use net::Failure::*;
+        match failure {
+            Policy => Fault(StatusCode::BAD_REQUEST, "DESTINATION_NOT_APPROVED", "This mail server is not approved by your administrator."),
+            Dns => Fault(StatusCode::BAD_GATEWAY, "HOST_NOT_FOUND", "The mail server name could not be found."),
+            Connect => Fault(StatusCode::BAD_GATEWAY, "CONNECTION_FAILED", "The mail server could not be reached."),
+            Tls => Fault(StatusCode::BAD_GATEWAY, "TLS_FAILED", "A secure connection to the mail server could not be verified."),
+            Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
+            Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
+            Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
+        }
+    }
+}
+
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Fault {
+    fn from(_: sqlx::Error) -> Self { UNAVAILABLE }
+}
+
+pub type Reply = Result<Response, Fault>;
+
+pub fn ok(value: Value) -> Reply { Ok(Json(value).into_response()) }
+
+/// The Gateway's route delegation for this request.
+pub fn bearer(headers: &HeaderMap) -> Result<&str, Fault> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let token = auth.next().and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer ")).filter(|value| value.len() <= 4096)
+        .ok_or(UNAUTHORIZED)?;
+    if auth.next().is_some() || headers.contains_key(header::COOKIE) { return Err(UNAUTHORIZED) }
+    Ok(token)
+}
+
+/// The Mail route resource every delegation is checked against.
+pub fn route_resource(organization: &str) -> ResourceReference {
+    ResourceReference {
+        organization_id: organization.to_owned(), owner: PLUGIN.into(), resource_type: "platform.route".into(),
+        id: "mailbox".into(), capability_version: "1.0.0".into(),
+    }
+}
+
+pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+    let token = bearer(headers)?;
+    let claims = token.split('.').nth(1).ok_or(UNAUTHORIZED)?;
+    let bytes = URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?;
+    let claims: Claims = serde_json::from_slice(&bytes).map_err(|_| UNAUTHORIZED)?;
+    let resource = route_resource(&claims.organization_id);
+    // The Authorization authority validates the signature and exact claims of this same proof.
+    match app.authorization.authorization(ACTION, &resource, token).await {
+        Ok(true) => {
+            let mut who = Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() };
+            who.groups = groups::current(app, &who, &resource, token).await?;
+            // Background work on behalf of this actor relies on recent authorization evidence.
+            sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
+                ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at, denied_at=NULL
+                WHERE actor_access.authorized_at < clock_timestamp() - interval '1 minute' OR actor_access.denied_at IS NOT NULL")
+                .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+            Ok(who)
+        }
+        Ok(false) => {
+            // A validly signed proof without permission withdraws background authority immediately.
+            sqlx::query("UPDATE actor_access SET denied_at=clock_timestamp() WHERE organization=$1 AND actor=$2")
+                .bind(&claims.organization_id).bind(claims.sub).execute(&app.db).await?;
+            Err(DENIED)
+        }
+        Err(fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. }) => Err(DENIED),
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+/// Background work requires authorization evidence from the last 30 days and no later denial.
+pub const BACKGROUND_AUTHORIZED: &str = "EXISTS (SELECT FROM actor_access x WHERE x.organization=account.organization
+    AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - interval '30 days')";
+
+pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str, target: Option<Uuid>, outcome: &str) -> Result<(), Fault> {
+    sqlx::query("INSERT INTO mail_audit (organization,actor,action,target,outcome) VALUES ($1,$2,$3,$4,$5)")
+        .bind(&who.organization).bind(who.id).bind(action).bind(target).bind(outcome).execute(db).await?;
+    Ok(())
+}
+
+pub fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+pub fn if_match(headers: &HeaderMap) -> Result<i64, Fault> {
+    single(headers, "if-match").ok_or(REVISION)?.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        .and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or(INVALID)
+}
+
+pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, Fault> {
+    if !single(headers, "content-type").is_some_and(|v| v.split(';').next() == Some("application/json")) { return Err(INVALID) }
+    serde_json::from_slice(bytes).map_err(|_| INVALID)
+}
+
+async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
+    sqlx::query("SELECT id FROM account LIMIT 0").execute(&app.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Challenge { challenge: Uuid }
+
+async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>) -> Result<Json<Value>, Fault> {
+    health(State(app.clone())).await?;
+    let now = chrono::Utc::now().timestamp();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+        "iss":app.principal,"sub":app.principal,"aud":"fp.identity","iat":now,"nbf":now,
+        "exp":now+5,"jti":challenge.challenge,"scope":"identity:workload-readiness"
+    })).map_err(|_| UNAVAILABLE)?);
+    let message = format!("{header}.{claims}");
+    let signature = URL_SAFE_NO_PAD.encode(app.readiness.sign(message.as_bytes()));
+    Ok(Json(json!({"proof":format!("{message}.{signature}")})))
+}
+
+fn route(path: &str) -> String { format!("{PREFIX}{path}") }
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        let path = std::env::var("FP_DATABASE_URL_FILE")?;
+        let options = fs::read_to_string(path)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
+        let db = PgPoolOptions::new().max_connections(2).connect_with(options).await?;
+        sqlx::migrate!().run(&db).await?;
+        return Ok(());
+    }
+    let bundle = Path::new(BUNDLE);
+    let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
+    let ca_path = bundle.join("gateway-ca.crt");
+    let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
+    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
+        .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
+    ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
+    let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
+        .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
+    // Fail closed: without the approved destinations and sealing key Mail does not start.
+    let policy = net::Policy::load(&fs::read(DESTINATIONS).context("approved mail destinations unavailable")?)?;
+    let sealer = secret::Sealer::new(&fs::read(CREDENTIAL_KEY).context("mail credential key unavailable")?)?;
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
+    let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certs = CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
+    let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
+    let app = Arc::new(App {
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, policy, sealer,
+        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(),
+    });
+    sync::spawn(app.clone());
+    send::spawn(app.clone());
+    let router = Router::new()
+        .route(&route("/providers"), get(accounts::providers))
+        .route(&route("/accounts"), get(accounts::list).post(accounts::create).put(accounts::update).delete(accounts::remove))
+        .route(&route("/accounts/test"), post(accounts::test))
+        .route(&route("/accounts/sync"), post(accounts::sync_now))
+        .route(&route("/accounts/access"), get(accounts::sharing).put(accounts::share).delete(accounts::revoke))
+        .route(&route("/accounts/access/recipients"),
+            post(accounts::recipient_search).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route(&route("/accounts/invitations"), post(accounts::invite))
+        .route(&route("/accounts/grants"), post(accounts::grant))
+        .route(&route("/accounts/join"), post(accounts::join))
+        .route(&route("/folders"), get(folders::list).post(folders::create).put(folders::rename).delete(folders::remove))
+        .route(&route("/messages"), get(messages::list))
+        .route(&route("/message"), get(messages::read))
+        .route(&route("/thread"), get(messages::thread))
+        .route(&route("/attachment"), get(messages::attachment))
+        .route(&route("/remote-image"), post(proxy::image))
+        .route(&route("/messages/flags"), post(messages::flags))
+        .route(&route("/messages/move"), post(messages::move_messages))
+        .route(&route("/messages/delete"), post(messages::delete))
+        .route(&route("/drafts"), get(drafts::list).post(drafts::create))
+        .route(&route("/draft"), get(drafts::read).put(drafts::save).delete(drafts::discard))
+        .route(&route("/draft/attachments"), post(drafts::begin_attachment))
+        .route(&route("/draft/attachment"), axum::routing::put(drafts::upload_chunk).delete(drafts::remove_attachment)
+            .layer(DefaultBodyLimit::max(3 * 1024 * 1024)))
+        .route(&route("/rules"), get(rules::read).put(rules::write))
+        .route(&route("/preferences"), get(preferences::read).put(preferences::write))
+        .route(&route("/send"), post(send::send))
+        .route(&route("/submissions"), get(send::list))
+        .route(&route("/submission/cancel"), post(send::cancel))
+        .route(&route("/submission/retry"), post(send::retry))
+        .route(&route("/invitation/respond"), post(send::respond_invitation))
+        .route(&route("/scheduling/senders"), get(scheduling::senders))
+        .route(&route("/scheduling/messages"), post(scheduling::submit))
+        .route(&route("/scheduling/message"), get(scheduling::status))
+        .route(&route("/scheduling/message/resubmit"), post(scheduling::resubmit))
+        .route(&route("/scheduling/replies"), get(scheduling::replies))
+        .route("/health", get(health))
+        .route("/.well-known/fp/readiness", post(readiness))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .with_state(app);
+    axum_server::bind_rustls(SocketAddr::from(([0, 0, 0, 0], 8080)), RustlsConfig::from_config(Arc::new(tls)))
+        .serve(router.into_make_service()).await?;
+    Ok(())
+}

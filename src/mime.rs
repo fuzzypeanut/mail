@@ -1,0 +1,371 @@
+//! Bounded MIME parsing, HTML sanitization and outgoing message construction.
+
+use std::{borrow::Cow, collections::HashMap, sync::{Arc, Mutex}};
+use mail_parser::{Message, MessageParser};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const MAX_MESSAGE_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_INDEX_TEXT: usize = 64 * 1024;
+const MAX_HTML: usize = 2 * 1024 * 1024;
+
+pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(400).max_encoded_nesting(4) }
+
+pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
+    if raw.len() > MAX_MESSAGE_BYTES { return None }
+    parser().parse(raw)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mailbox { #[serde(default)] pub name: String, pub address: String }
+
+fn mailboxes(list: Option<mail_parser::AddressList<'_>>) -> Vec<Mailbox> {
+    list.map(|list| list.mailboxes().filter_map(|m| m.address().map(|a| Mailbox {
+        name: clean_line(m.name().unwrap_or_default(), 200), address: clean_line(a, 254),
+    })).take(500).collect()).unwrap_or_default()
+}
+
+pub fn clean_line(value: &str, max: usize) -> String {
+    value.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_owned()
+}
+
+fn bracketed(id: &str) -> String { clean_line(id.trim_matches(['<', '>', ' ']), 900) }
+
+pub struct Summary {
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub refs: Vec<String>,
+    pub subject: String,
+    pub from: Mailbox,
+    pub recipients: Value,
+    pub sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub has_attachments: bool,
+}
+
+/// Summarize a header block (or full message) for listing and threading.
+pub fn summarize(raw: &[u8]) -> Summary {
+    let parsed = parser().parse_headers(raw);
+    let Some(message) = parsed.as_ref() else {
+        return Summary { message_id: None, in_reply_to: None, refs: Vec::new(), subject: String::new(), from: Mailbox::default(),
+            recipients: json!({"to":[],"cc":[]}), sent_at: None, has_attachments: false };
+    };
+    let from = mailboxes(message.from()).into_iter().next().unwrap_or_default();
+    let refs: Vec<String> = message.references().map(|list| list.iter().map(bracketed).filter(|s| !s.is_empty()).take(50).collect()).unwrap_or_default();
+    let has_attachments = message.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart")
+        && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("mixed")));
+    Summary {
+        message_id: message.message_id().map(bracketed).filter(|s| !s.is_empty()),
+        in_reply_to: message.in_reply_to().and_then(|list| list.first().map(bracketed)).filter(|s| !s.is_empty()),
+        refs,
+        subject: clean_line(message.subject().unwrap_or_default(), 998),
+        from,
+        recipients: json!({"to": mailboxes(message.to()), "cc": mailboxes(message.cc())}),
+        sent_at: message.date().and_then(|d| chrono::DateTime::parse_from_rfc3339(&d.to_rfc3339()).ok()).map(|d| d.with_timezone(&chrono::Utc)),
+        has_attachments,
+    }
+}
+
+/// Thread key from the root of the reference chain within an account.
+pub fn thread_key(summary: &Summary, fallback: &str) -> String {
+    summary.refs.first().cloned().or_else(|| summary.in_reply_to.clone()).or_else(|| summary.message_id.clone())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment { pub index: usize, pub name: String, pub content_type: String, pub size: usize, pub inline: bool, pub content_id: Option<String> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Image { pub index: usize, pub source: &'static str, #[serde(skip_serializing_if = "Option::is_none")] pub attachment: Option<usize> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub html: Option<String>,
+    pub text: String,
+    pub images: Vec<Image>,
+    pub remote_blocked: usize,
+    pub attachments: Vec<Attachment>,
+    pub reply_to: Vec<Mailbox>,
+    pub to: Vec<Mailbox>,
+    pub cc: Vec<Mailbox>,
+    pub bcc: Vec<Mailbox>,
+    pub list_unsubscribe: Option<String>,
+    pub invitation: Option<Value>,
+}
+
+pub fn attachments(message: &Message<'_>) -> Vec<Attachment> {
+    message.attachments().enumerate().take(200).map(|(index, part)| {
+        let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let name = part.attachment_name().map(|n| safe_filename(n)).unwrap_or_else(|| {
+            if part.is_message() { "message.eml".into() } else { format!("attachment-{}", index + 1) }
+        });
+        Attachment { index, name, content_type, size: part.decoded_len(), inline: part.is_inline() && part.content_id().is_some(),
+            content_id: part.content_id().map(|c| bracketed(c)) }
+    }).collect()
+}
+
+pub fn safe_filename(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).take(200).collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').to_owned();
+    if trimmed.is_empty() { "attachment".into() } else { trimmed }
+}
+
+pub fn attachment_bytes(message: &Message<'_>, index: usize) -> Option<(Attachment, Vec<u8>)> {
+    let info = attachments(message).into_iter().nth(index)?;
+    let part = message.attachments().nth(index)?;
+    let bytes = if part.is_message() { part.nested().map(|m| m.raw().to_vec()).unwrap_or_else(|| part.decoded().into_owned()) } else { part.decoded().into_owned() };
+    Some((info, bytes))
+}
+
+fn sanitize_css(css: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    for declaration in css.split(';').take(64) {
+        let lower = declaration.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.is_empty() || compact.contains("url(") || compact.contains("expression(") || compact.contains("@import")
+            || compact.contains("behavior") || compact.contains("-moz-binding") || compact.contains("\\") || compact.contains("image-set(")
+            || compact.starts_with("position:fixed") || compact.starts_with("position:sticky") || compact.contains("</") {
+            continue;
+        }
+        kept.push(declaration.trim().to_owned());
+    }
+    let joined = kept.join("; ");
+    (!joined.is_empty() && joined.len() <= 4000).then_some(joined)
+}
+
+pub struct Sanitized { pub html: String, pub images: Vec<Image>, pub remote_blocked: usize, pub remote_urls: Vec<String> }
+
+/// Sanitize untrusted HTML into an inert fragment. Styles move to `data-fp-style` for CSSOM application,
+/// images lose their sources and receive `data-fp-image` indexes resolved by the client on demand.
+pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
+    let html = if html.len() > MAX_HTML { &html[..html.floor_char_boundary(MAX_HTML)] } else { html };
+    let state = Arc::new(Mutex::new((Vec::<Image>::new(), Vec::<String>::new(), 0usize)));
+    // First pass: ammonia with styles and image sources captured by the attribute filter.
+    let capture = state.clone();
+    let inline = inline.clone();
+    let mut builder = ammonia::Builder::default();
+    builder
+        .add_tags(["font", "center"])
+        .add_generic_attributes(["style", "align", "valign", "width", "height", "bgcolor", "color", "border",
+            "cellpadding", "cellspacing", "dir", "lang", "title", "colspan", "rowspan"])
+        .add_tag_attributes("font", ["face", "size"])
+        .url_schemes(["http", "https", "mailto", "cid"].into_iter().collect())
+        .link_rel(Some("noopener noreferrer"))
+        .set_tag_attribute_value("a", "target", "_blank")
+        .attribute_filter(move |element, attribute, value| {
+            match (element, attribute) {
+                (_, "style") => sanitize_css(value).map(Cow::Owned),
+                ("img", "src") => {
+                    let mut guard = capture.lock().ok()?;
+                    let index = guard.0.len();
+                    if index >= 200 { return None }
+                    let trimmed = value.trim();
+                    if let Some(cid) = trimmed.strip_prefix("cid:") {
+                        let attachment = inline.get(&bracketed(cid)).copied();
+                        guard.0.push(Image { index, source: if attachment.is_some() { "inline" } else { "missing" }, attachment });
+                    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                        guard.0.push(Image { index, source: "remote", attachment: None });
+                        guard.1.push(trimmed.chars().take(2048).collect());
+                        guard.2 += 1;
+                    } else {
+                        guard.0.push(Image { index, source: "missing", attachment: None });
+                    }
+                    Some(Cow::Owned(format!("fp-image:{index}")))
+                }
+                ("a", "href") => {
+                    let lower = value.trim().to_ascii_lowercase();
+                    (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")).then(|| Cow::Borrowed(value))
+                }
+                (_, "background") => None,
+                _ => Some(Cow::Borrowed(value)),
+            }
+        });
+    let cleaned = builder.clean(html).to_string();
+    // Second pass: rename the remaining dangerous-in-CSP attributes to inert data attributes.
+    let cleaned = rename_in_tags(&cleaned);
+    let (images, remote_urls, remote_blocked) = std::mem::take(&mut *state.lock().expect("sanitizer state"));
+    Sanitized { html: cleaned, images, remote_blocked, remote_urls }
+}
+
+/// Rename `style` and image `src` attributes only inside start tags. Serialized attribute values
+/// never contain a raw quote, so quote tracking reliably separates markup from text.
+fn rename_in_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 64);
+    let (mut in_tag, mut quoted) = (false, false);
+    let mut rest = html;
+    while let Some(ch) = rest.chars().next() {
+        if in_tag && !quoted {
+            if let Some(tail) = rest.strip_prefix(" style=\"") { out.push_str(" data-fp-style=\""); rest = tail; quoted = true; continue }
+            if let Some(tail) = rest.strip_prefix(" src=\"fp-image:") { out.push_str(" data-fp-image=\""); rest = tail; quoted = true; continue }
+        }
+        match ch {
+            '<' if !in_tag => in_tag = true,
+            '"' if in_tag => quoted = !quoted,
+            '>' if in_tag && !quoted => in_tag = false,
+            _ => {}
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+pub fn view(raw: &[u8]) -> Option<(View, Vec<String>)> {
+    let message = parse(raw)?;
+    let attachments = attachments(&message);
+    let inline: HashMap<String, usize> = attachments.iter().filter_map(|a| a.content_id.clone().map(|c| (c, a.index))).collect();
+    let text = message.body_text(0).map(|t| t.chars().take(1_000_000).collect()).unwrap_or_default();
+    let html_source = message.html_body().next().filter(|part| part.is_content_type("text", "html")).and_then(|p| p.text());
+    let (html, images, remote_blocked, urls) = match html_source {
+        Some(source) => { let s = sanitize(&source, &inline); (Some(s.html), s.images, s.remote_blocked, s.remote_urls) }
+        None => (None, Vec::new(), 0, Vec::new()),
+    };
+    let invitation = message.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text())
+        .and_then(|text| crate::invite::summarize(&text));
+    let list_unsubscribe = message.headers().get("list-unsubscribe").and_then(|h| std::str::from_utf8(h.raw_value()).ok())
+        .map(|v| clean_line(v, 2000)).filter(|v| !v.is_empty());
+    Some((View {
+        html, text, images, remote_blocked, attachments: attachments.into_iter().filter(|a| !a.inline || !inline.contains_key(a.content_id.as_deref().unwrap_or(""))).collect(),
+        reply_to: mailboxes(message.reply_to()), to: mailboxes(message.to()), cc: mailboxes(message.cc()), bcc: mailboxes(message.bcc()),
+        list_unsubscribe, invitation,
+    }, urls))
+}
+
+/// Inline images are listed with the full attachment set for the client resolver.
+pub fn all_attachments(raw: &[u8]) -> Vec<Attachment> { parse(raw).map(|m| attachments(&m)).unwrap_or_default() }
+
+pub fn index_text(raw: &[u8]) -> (String, bool) {
+    let Some(message) = parse(raw) else { return (String::new(), false) };
+    let mut text: String = message.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
+    if text.len() > MAX_INDEX_TEXT { text.truncate(text.floor_char_boundary(MAX_INDEX_TEXT)) }
+    let has = message.attachments().any(|p| !(p.is_inline() && p.content_id().is_some()));
+    (text, has)
+}
+
+pub fn preview(text: &str) -> String {
+    let mut out = String::new();
+    // Skip quoted lines and words containing undecodable or control characters.
+    let readable = |w: &&str| !w.starts_with('>') && !w.chars().any(|c| c == '\u{FFFD}' || c.is_control());
+    for word in text.split_whitespace().filter(readable) {
+        if out.len() + word.len() > 200 { break }
+        if !out.is_empty() { out.push(' ') }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Validate a single header-safe value: no CR, LF or other control characters.
+pub fn header_safe(value: &str, max: usize) -> bool { value.len() <= max && !value.chars().any(char::is_control) }
+
+pub fn valid_address(address: &str) -> bool {
+    let Some((local, domain)) = address.rsplit_once('@') else { return false };
+    header_safe(address, 254) && !local.is_empty() && local.len() <= 64 && crate::net::valid_host(domain)
+        && domain.contains('.') && !address.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"' | '(' | ')'))
+}
+
+pub struct Outgoing<'a> {
+    pub from: &'a Mailbox,
+    pub to: &'a [Mailbox],
+    pub cc: &'a [Mailbox],
+    pub bcc: &'a [Mailbox],
+    pub subject: &'a str,
+    pub html: &'a str,
+    pub message_id: &'a str,
+    pub in_reply_to: Option<&'a str>,
+    pub refs: &'a [String],
+    pub date: i64,
+    pub attachments: Vec<(String, String, Vec<u8>, Option<String>)>,
+    pub extra_parts: Vec<(String, String)>,
+}
+
+fn address_list<'a>(list: &'a [Mailbox]) -> mail_builder::headers::address::Address<'a> {
+    mail_builder::headers::address::Address::new_list(list.iter().map(|m| {
+        mail_builder::headers::address::Address::new_address((!m.name.is_empty()).then(|| m.name.as_str()), m.address.as_str())
+    }).collect())
+}
+
+/// Build the transmitted message (no Bcc header) and the Sent copy (with Bcc) sharing one Message-ID and Date.
+pub fn build(out: Outgoing<'_>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let text = mail_parser::html_to_text(out.html);
+    let make = |include_bcc: bool| {
+        let mut builder = mail_builder::MessageBuilder::new()
+            .from(mail_builder::headers::address::Address::new_address((!out.from.name.is_empty()).then(|| out.from.name.as_str()), out.from.address.as_str()))
+            .subject(out.subject)
+            .message_id(out.message_id)
+            .date(out.date)
+            .header("MIME-Version", mail_builder::headers::raw::Raw::new("1.0"))
+            .header("User-Agent", mail_builder::headers::raw::Raw::new("FuzzyPeanut Mail"));
+        if !out.to.is_empty() { builder = builder.to(address_list(out.to)) }
+        if !out.cc.is_empty() { builder = builder.cc(address_list(out.cc)) }
+        if include_bcc && !out.bcc.is_empty() { builder = builder.bcc(address_list(out.bcc)) }
+        if let Some(parent) = out.in_reply_to { builder = builder.in_reply_to(parent) }
+        if !out.refs.is_empty() { builder = builder.references(out.refs.iter().map(String::as_str).collect::<Vec<_>>()) }
+        let mut alternatives = vec![mail_builder::mime::MimePart::new("text/plain", text.as_str()), mail_builder::mime::MimePart::new("text/html", out.html)];
+        for (content_type, body) in &out.extra_parts {
+            alternatives.push(mail_builder::mime::MimePart::new(content_type.as_str(), body.as_str()));
+        }
+        let alternative = mail_builder::mime::MimePart::new("multipart/alternative", alternatives);
+        let body = if out.attachments.is_empty() { alternative } else {
+            let mut parts = vec![alternative];
+            for (name, content_type, bytes, content_id) in &out.attachments {
+                let mut part = mail_builder::mime::MimePart::new(content_type.as_str(), bytes.as_slice());
+                part = match content_id { Some(cid) => part.inline().cid(cid.as_str()), None => part.attachment(name.as_str()) };
+                parts.push(part);
+            }
+            mail_builder::mime::MimePart::new("multipart/mixed", parts)
+        };
+        builder.body(body).write_to_vec()
+    };
+    Ok((make(false)?, make(true)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sanitizes_active_content() {
+        let html = r#"<p onclick="x()" style="color:red;background:url(https://t.example/p.gif)">Hi<script>alert(1)</script></p>
+            <img src="https://tracker.example/o.gif" width="1"><img src="cid:logo@x"><a href="javascript:alert(1)">bad</a>
+            <a href="https://ok.example/">ok</a><iframe src="https://e.example"></iframe><form><input></form><style>body{}</style>"#;
+        let inline = HashMap::from([("logo@x".to_owned(), 0)]);
+        let out = sanitize(html, &inline);
+        for bad in ["onclick", "<script", "alert", "url(", "<iframe", "<form", "<input", "<style", "tracker.example", "javascript"] {
+            assert!(!out.html.contains(bad), "{bad} in {}", out.html);
+        }
+        assert!(out.html.contains("data-fp-style=\"color:red\""), "{}", out.html);
+        assert!(out.html.contains("data-fp-image=\"0\"") && out.html.contains("data-fp-image=\"1\""));
+        assert!(!out.html.contains(" src="));
+        assert!(out.html.contains("rel=\"noopener noreferrer\""));
+        let text = sanitize(r#"<p>literal  style="x" text</p>"#, &HashMap::new());
+        assert!(text.html.contains(r#"literal  style="x" text"#), "{}", text.html);
+        assert_eq!(out.remote_blocked, 1);
+        assert_eq!(out.images[1].attachment, Some(0));
+    }
+    #[test]
+    fn builds_without_bcc_in_transmitted_copy() {
+        let from = Mailbox { name: "Ann".into(), address: "ann@example.com".into() };
+        let to = [Mailbox { name: String::new(), address: "bob@example.com".into() }];
+        let bcc = [Mailbox { name: String::new(), address: "secret@example.com".into() }];
+        let (sent, copy) = build(Outgoing { from: &from, to: &to, cc: &[], bcc: &bcc, subject: "Hello", html: "<p>Hi <b>there</b></p>",
+            message_id: "abc@example.com", in_reply_to: Some("parent@example.com"), refs: &["root@example.com".into()], date: 1_700_000_000,
+            attachments: vec![("a.txt".into(), "text/plain".into(), b"data".to_vec(), None)], extra_parts: vec![] }).unwrap();
+        let sent_text = String::from_utf8_lossy(&sent);
+        assert!(!sent_text.contains("secret@example.com"));
+        assert!(String::from_utf8_lossy(&copy).contains("secret@example.com"));
+        let parsed = parse(&sent).unwrap();
+        assert_eq!(parsed.message_id(), Some("abc@example.com"));
+        assert_eq!(parsed.in_reply_to().and_then(|l| l.first().map(str::to_owned)).as_deref(), Some("parent@example.com"));
+        assert_eq!(attachments(&parsed).len(), 1);
+        assert!(parsed.body_text(0).unwrap().contains("Hi there"));
+    }
+    #[test]
+    fn rejects_header_injection() {
+        assert!(!header_safe("Subject\r\nBcc: x@y.z", 100));
+        assert!(!valid_address("a@b.com\r\nX: y"));
+        assert!(!valid_address("a b@c.com"));
+        assert!(valid_address("first.last+tag@sub.example.com"));
+    }
+}

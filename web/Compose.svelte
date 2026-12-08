@@ -1,0 +1,397 @@
+<script lang="ts">
+  import {onDestroy, onMount} from 'svelte'
+  import type {Editor as TipTap} from '@tiptap/core'
+  import Editor from './Editor.svelte'
+  import Icon from './Icon.svelte'
+  import RecipientField, {type Suggest} from './RecipientField.svelte'
+  import FilesPicker, {type Choice} from './FilesPicker.svelte'
+  import {type Api, bytesToBase64, explain, failure, size} from './api'
+  import {Files, Office, exportSource, fileSource, rechunk, transferError, type OfficeProvider, type Source} from './files'
+  import type {Account, Context, Draft, DraftAttachment, Mailbox, Submission} from './types'
+
+  type Upload = DraftAttachment & {progress?: number; error?: string}
+  let {api, context, filesBound = false, office = [], draftId, accounts, suggest, undoSeconds, signatureFor, templates = [], onclose, onsent}: {
+    api: Api; context: Context; filesBound?: boolean; office?: OfficeProvider[]
+    draftId: string; accounts: Account[]; suggest?: Suggest; undoSeconds: number
+    signatureFor?: (account: string) => string | undefined
+    templates?: {id: string; name: string; subject: string; html: string}[]
+    onclose: () => void; onsent: (submission: Submission, draft: string) => void
+  } = $props()
+
+  let draft = $state<Draft>()
+  let to = $state<Mailbox[]>([])
+  let cc = $state<Mailbox[]>([])
+  let bcc = $state<Mailbox[]>([])
+  let subject = $state('')
+  let html = $state('')
+  let account = $state('')
+  let revision = 0
+  let uploads = $state<Upload[]>([])
+  let showCc = $state(false)
+  let showBcc = $state(false)
+  let saveState = $state<'saved' | 'dirty' | 'saving' | 'conflict' | 'error'>('saved')
+  let savedAt = $state<Date>()
+  let error = $state('')
+  let sending = $state(false)
+  let expanded = $state(false)
+  let minimized = $state(false)
+  let confirmDiscard = $state(false)
+  let scheduleOpen = $state(false)
+  let scheduleAt = $state('')
+  let dragging = $state(false)
+  let editor = $state<TipTap>()
+  let editorKey = $state(0)
+  let saving: Promise<void> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let fileInput = $state<HTMLInputElement>()
+  let picking = $state(false)
+  const transfers = new Map<string, AbortController>()
+  const ATTACHMENT_LIMIT = 20 * 1024 * 1024
+  const MESSAGE_LIMIT = 25 * 1024 * 1024
+
+  function apply(value: Draft) {
+    draft = value
+    to = value.to; cc = value.cc; bcc = value.bcc; subject = value.subject; html = value.html; account = value.accountId
+    revision = value.revision
+    uploads = value.attachments
+    showCc = showCc || value.cc.length > 0
+    showBcc = showBcc || value.bcc.length > 0
+    editorKey++
+  }
+
+  onMount(async () => {
+    try { apply(await api.get<Draft>('/draft', {id: draftId})) } catch (e) { error = explain(e, 'This draft could not be opened.') }
+  })
+  onDestroy(() => { clearTimeout(timer); if (saveState === 'dirty') void save() })
+
+  function changed() {
+    if (saveState === 'conflict') return
+    saveState = 'dirty'
+    clearTimeout(timer)
+    timer = setTimeout(() => void save(), 1200)
+  }
+
+  async function save(): Promise<void> {
+    if (saving) { await saving; if (saveState !== 'dirty') return }
+    if (saveState !== 'dirty' || !draft) return
+    saveState = 'saving'
+    const body = {to: $state.snapshot(to), cc: $state.snapshot(cc), bcc: $state.snapshot(bcc), subject, html, account}
+    saving = (async () => {
+      try {
+        const result = await api.send<{revision: number}>('PUT', `/draft?id=${encodeURIComponent(draftId)}`, body, {'If-Match': `"${revision}"`})
+        revision = result.revision
+        if (saveState === 'saving') { saveState = 'saved'; savedAt = new Date() }
+      } catch (e) {
+        const {status} = failure(e)
+        saveState = status === 412 ? 'conflict' : 'error'
+        error = status === 412 ? '' : explain(e, 'The draft could not be saved. Your changes are kept in this window.')
+      } finally { saving = undefined }
+    })()
+    await saving
+  }
+
+  async function loadLatest() {
+    apply(await api.get<Draft>('/draft', {id: draftId}))
+    saveState = 'saved'
+  }
+  async function keepMine() {
+    revision = (await api.get<Draft>('/draft', {id: draftId})).revision
+    saveState = 'dirty'
+    await save()
+  }
+
+  const used = () => uploads.filter(u => !u.error).reduce((sum, upload) => sum + upload.size, 0)
+
+  /** Copy one source into the draft as Mail's own attachment, one bounded chunk at a time. Any failure or cancellation
+   * removes the partial attachment, so nothing incomplete can be sent. */
+  async function attach(source: Source | (() => Promise<Source>), failed: (e: unknown) => string) {
+    error = ''
+    let resolved: Source
+    try { resolved = typeof source === 'function' ? await source() : source } catch (e) { error = failed(e); return }
+    if (resolved.size > ATTACHMENT_LIMIT || used() + resolved.size > MESSAGE_LIMIT) {
+      error = `${resolved.name} is too large. Attachments are limited to 20 MB each and 25 MB per message.`
+      return
+    }
+    await save()
+    let created: {id: string; revision: number}
+    try {
+      created = await api.send('POST', `/draft/attachments?draft=${encodeURIComponent(draftId)}`,
+        {name: resolved.name, contentType: resolved.contentType || 'application/octet-stream', size: resolved.size})
+    } catch (e) { error = explain(e, `${resolved.name} could not be attached.`); return }
+    revision = created.revision
+    const controller = new AbortController()
+    transfers.set(created.id, controller)
+    uploads = [...uploads, {id: created.id, name: resolved.name, contentType: resolved.contentType, size: resolved.size, received: 0, progress: 0}]
+    let offset = 0
+    try {
+      for await (const chunk of rechunk(resolved.chunks(controller.signal), 2 * 1024 * 1024)) {
+        const result = await api.send<{received: number}>('PUT', `/draft/attachment?id=${created.id}&offset=${offset}`, {data: bytesToBase64(chunk)},
+          undefined, controller.signal)
+        offset += chunk.length
+        uploads = uploads.map(u => u.id === created.id ? {...u, received: result.received, progress: result.received / Math.max(1, resolved.size)} : u)
+      }
+      if (offset !== resolved.size) throw {code: 'CHECKSUM_MISMATCH'}
+    } catch (e) {
+      const cancelled = controller.signal.aborted
+      const message = cancelled ? `${resolved.name} was cancelled.` : failed(e)
+      const removed = await api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(created.id)}`)
+        .then(r => { revision = r.revision; return true }, () => false)
+      // A partial attachment Mail could not remove stays visible with its error, so it can be removed later
+      // instead of silently blocking the send.
+      uploads = removed ? uploads.filter(u => u.id !== created.id) : uploads.map(u => u.id === created.id ? {...u, error: message} : u)
+      if (!cancelled) error = message
+    } finally {
+      transfers.delete(created.id)
+    }
+  }
+
+  async function addFiles(files: FileList | File[]) {
+    for (const file of Array.from(files)) {
+      await attach({name: file.name, contentType: file.type || 'application/octet-stream', size: file.size,
+        async *chunks() { const step = 2 * 1024 * 1024; for (let at = 0; at < file.size; at += step) yield new Uint8Array(await file.slice(at, at + step).arrayBuffer()) }},
+        e => explain(e, `${file.name} could not be attached.`))
+    }
+  }
+
+  async function attachChoices(choices: Choice[]) {
+    picking = false
+    const client = new Files(context)
+    for (const choice of choices) {
+      if (choice.kind === 'file') await attach(fileSource(client, choice.item), e => transferError(e, choice.item.name))
+      else {
+        const name = `${choice.title}.${choice.format.extension.replace(/^\./, '')}`
+        await attach(() => exportSource(new Office(context, choice.provider), choice.reference, choice.format, ATTACHMENT_LIMIT), e => transferError(e, name))
+      }
+    }
+  }
+
+  async function removeAttachment(id: string) {
+    const transfer = transfers.get(id)
+    if (transfer) { transfer.abort(); return }
+    try {
+      const result = await api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(id)}`)
+      revision = result.revision
+      uploads = uploads.filter(u => u.id !== id)
+    } catch (e) { error = explain(e) }
+  }
+
+  async function send(at?: Date) {
+    error = ''
+    if (!to.length && !cc.length && !bcc.length) { error = 'Add at least one recipient.'; return }
+    if (uploads.some(u => u.error)) { error = 'Remove the attachments that could not be added, then send.'; return }
+    if (uploads.some(u => u.received < u.size)) { error = 'Wait for attachments to finish uploading.'; return }
+    sending = true
+    try {
+      clearTimeout(timer)
+      if (saveState === 'dirty' || saveState === 'saving') { saveState = 'dirty'; await save() }
+      if (saveState === 'conflict' || saveState === 'error') { sending = false; return }
+      const sendAt = at ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : undefined)
+      const submission = await api.send<Submission>('POST', '/send', {draft: draftId, revision, sendAt: sendAt?.toISOString()})
+      onsent(submission, draftId)
+    } catch (e) {
+      const {status, code} = failure(e)
+      if (!code || (status ?? 0) >= 500) {
+        // The answer was lost or the service failed, so Mail may already have accepted the message. Submissions are
+        // keyed to this draft, so ask Mail instead of inviting a second send.
+        const accepted = await acceptedSubmission()
+        if (accepted) { onsent(accepted, draftId); return }
+        error = 'Mail could not confirm that the message was sent. Check the Outbox. Sending this draft again will not send it twice.'
+        return
+      }
+      error = explain(e, 'The message could not be sent.')
+      if (status === 412) await loadLatest()
+    } finally { sending = false }
+  }
+
+  async function acceptedSubmission(): Promise<Submission | undefined> {
+    try {
+      const {items} = await api.get<{items: Submission[]}>('/submissions')
+      return items.find(s => s.draftId === draftId && s.status !== 'cancelled' && s.status !== 'failed')
+    } catch { return undefined }
+  }
+
+  async function discard() {
+    try {
+      clearTimeout(timer)
+      await api.send('DELETE', `/draft?id=${encodeURIComponent(draftId)}`, undefined, {'If-Match': `"${revision}"`})
+      onclose()
+    } catch (e) {
+      if (failure(e).status === 412) { revision = (await api.get<Draft>('/draft', {id: draftId})).revision; await discard() }
+      else error = explain(e)
+    }
+  }
+
+  async function close() {
+    clearTimeout(timer)
+    if (saveState === 'dirty') await save()
+    onclose()
+  }
+
+  function insertTemplate(id: string) {
+    const template = templates.find(t => t.id === id)
+    if (!template) return
+    if (!subject.trim()) subject = template.subject
+    editor?.chain().focus().insertContent(template.html).run()
+    changed()
+  }
+
+  function changeAccount(value: string) {
+    const previous = signatureFor?.(account)
+    account = value
+    const next = signatureFor?.(value)
+    if (previous && html.includes(previous) && next !== undefined) {
+      html = html.replace(previous, next)
+      editorKey++
+    }
+    changed()
+  }
+
+  function schedulePreset(days: number, hour: number) {
+    const date = new Date()
+    date.setDate(date.getDate() + days)
+    date.setHours(hour, 0, 0, 0)
+    return date
+  }
+  function nextMonday() {
+    const date = new Date()
+    date.setDate(date.getDate() + ((8 - date.getDay()) % 7 || 7))
+    date.setHours(8, 0, 0, 0)
+    return date
+  }
+  function keydown(event: KeyboardEvent) {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void send() }
+    if (event.key === 'Escape' && !confirmDiscard && !scheduleOpen) { event.preventDefault(); void close() }
+  }
+  const status = $derived(saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes'
+    : saveState === 'saved' && savedAt ? `Saved ${savedAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}`
+    : saveState === 'error' ? 'Not saved' : saveState === 'conflict' ? 'Changed elsewhere' : 'Draft')
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="mail-compose" class:expanded class:minimized aria-label="New message" role="dialog" aria-modal="false" tabindex="-1" onkeydown={keydown}
+  ondragover={event => { if (event.dataTransfer?.types.includes('Files')) { event.preventDefault(); dragging = true } }}
+  ondragleave={() => dragging = false}
+  ondrop={event => { event.preventDefault(); dragging = false; if (event.dataTransfer?.files.length) void addFiles(event.dataTransfer.files) }}>
+  <header class="mail-compose-head">
+    <h2>{subject.trim() || (draft?.mode === 'forward' ? 'Forward' : draft?.mode ? 'Reply' : 'New message')}</h2>
+    <span class="mail-save-state" aria-live="polite">{status}</span>
+    <button type="button" class="mail-icon-button" aria-label={minimized ? 'Restore' : 'Minimize'} onclick={() => minimized = !minimized}>
+      <Icon name={minimized ? 'open' : 'back'} size={16} />
+    </button>
+    <button type="button" class="mail-icon-button mail-hide-narrow" aria-label={expanded ? 'Exit full size' : 'Full size'} onclick={() => expanded = !expanded}>
+      <Icon name="move" size={16} />
+    </button>
+    <button type="button" class="mail-icon-button" aria-label="Save and close" onclick={close}><Icon name="close" size={16} /></button>
+  </header>
+  {#if !minimized}
+    {#if !draft && !error}
+      <p class="mail-muted mail-pad">Opening draft…</p>
+    {:else if draft}
+      {#if saveState === 'conflict'}
+        <div class="mail-banner warning" role="alert">
+          This draft was changed in another window.
+          <button type="button" class="fp-button mail-button" onclick={loadLatest}>Load the latest version</button>
+          <button type="button" class="fp-button mail-button" onclick={keepMine}>Keep my version</button>
+        </div>
+      {/if}
+      <div class="mail-compose-fields">
+        {#if accounts.length > 1}
+          <label class="mail-from">From
+            <select value={account} onchange={event => changeAccount(event.currentTarget.value)}>
+              {#each accounts as option (option.id)}<option value={option.id}>{option.displayName} &lt;{option.email}&gt;</option>{/each}
+            </select>
+          </label>
+        {/if}
+        <div class="mail-recipient-row">
+          <RecipientField label="To" bind:recipients={to} {suggest} onchange={changed} autofocus={!draft.mode || draft.mode === 'forward'} />
+          <span class="mail-cc-toggles">
+            {#if !showCc}<button type="button" class="mail-link-button" onclick={() => showCc = true}>Cc</button>{/if}
+            {#if !showBcc}<button type="button" class="mail-link-button" onclick={() => showBcc = true}>Bcc</button>{/if}
+          </span>
+        </div>
+        {#if showCc}<RecipientField label="Cc" bind:recipients={cc} {suggest} onchange={changed} />{/if}
+        {#if showBcc}
+          <RecipientField label="Bcc" bind:recipients={bcc} {suggest} onchange={changed} />
+          <p class="mail-hint">Bcc recipients are hidden from everyone else.</p>
+        {/if}
+        <label class="mail-subject"><span class="mail-visually-hidden">Subject</span>
+          <input bind:value={subject} oninput={changed} placeholder="Subject" maxlength="900" />
+        </label>
+      </div>
+      {#key editorKey}
+        <Editor {html} bind:editor onchange={value => { html = value; changed() }} />
+      {/key}
+      {#if uploads.length}
+        <ul class="mail-uploads" aria-label="Attachments">
+          {#each uploads as upload (upload.id)}
+            <li class:failed={upload.error}>
+              <Icon name="clip" size={14} />
+              <span class="mail-upload-name">{upload.name}</span>
+              <span class="mail-muted">{size(upload.size)}</span>
+              {#if upload.error}<span class="mail-danger">{upload.error}</span>
+              {:else if upload.received < upload.size}
+                <progress max="1" value={upload.progress ?? upload.received / Math.max(1, upload.size)} aria-label={`Uploading ${upload.name}`}></progress>
+              {/if}
+              <button type="button" class="mail-icon-button" aria-label={upload.received < upload.size && !upload.error ? `Cancel ${upload.name}` : `Remove ${upload.name}`} onclick={() => removeAttachment(upload.id)}>
+                <Icon name="close" size={14} />
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if dragging}<div class="mail-drop" aria-hidden="true">Drop files to attach</div>{/if}
+      {#if error}<p class="mail-banner error" role="alert">{error}</p>{/if}
+      <footer class="mail-compose-actions">
+        <div class="mail-send-group">
+          <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={sending} onclick={() => send()} title="Send (Ctrl+Enter)">
+            <Icon name="send" size={16} /> {sending ? 'Sending…' : 'Send'}
+          </button>
+          <button type="button" class="fp-button mail-button primary mail-split" data-variant="primary" aria-label="Schedule send" aria-expanded={scheduleOpen}
+            onclick={() => scheduleOpen = !scheduleOpen}><Icon name="clock" size={16} /></button>
+          {#if scheduleOpen}
+            <div class="mail-popover" role="menu" aria-label="Schedule send">
+              <button type="button" role="menuitem" onclick={() => { scheduleOpen = false; void send(schedulePreset(1, 8)) }}>Tomorrow morning</button>
+              <button type="button" role="menuitem" onclick={() => { scheduleOpen = false; void send(schedulePreset(1, 13)) }}>Tomorrow afternoon</button>
+              <button type="button" role="menuitem" onclick={() => { scheduleOpen = false; void send(nextMonday()) }}>Monday morning</button>
+              <form onsubmit={event => { event.preventDefault(); if (scheduleAt) { scheduleOpen = false; void send(new Date(scheduleAt)) } }}>
+                <label>Pick date and time <input type="datetime-local" bind:value={scheduleAt} required /></label>
+                <button type="submit" class="fp-button mail-button">Schedule</button>
+              </form>
+            </div>
+          {/if}
+        </div>
+        <input bind:this={fileInput} type="file" multiple class="mail-visually-hidden" tabindex="-1" aria-hidden="true"
+          onchange={event => { if (event.currentTarget.files) void addFiles(event.currentTarget.files); event.currentTarget.value = '' }} />
+        <button type="button" class="mail-icon-button" aria-label="Attach files" title="Attach files" onclick={() => fileInput?.click()}>
+          <Icon name="clip" />
+        </button>
+        {#if filesBound || office.length}
+          <button type="button" class="fp-button mail-button" onclick={() => picking = true}><Icon name="folder" size={16} /> Attach from Files</button>
+        {/if}
+        {#if templates.length}
+          <label class="mail-template-pick"><span class="mail-visually-hidden">Insert template</span>
+            <select onchange={event => { insertTemplate(event.currentTarget.value); event.currentTarget.value = '' }}>
+              <option value="">Templates…</option>
+              {#each templates as template (template.id)}<option value={template.id}>{template.name}</option>{/each}
+            </select>
+          </label>
+        {/if}
+        <span class="mail-grow"></span>
+        {#if confirmDiscard}
+          <span role="alert">Discard this draft?</span>
+          <button type="button" class="fp-button mail-button danger" data-variant="destructive" onclick={discard}>Discard</button>
+          <button type="button" class="fp-button mail-button" onclick={() => confirmDiscard = false}>Keep</button>
+        {:else}
+          <button type="button" class="mail-icon-button" aria-label="Discard draft" title="Discard draft" onclick={() => confirmDiscard = true}>
+            <Icon name="trash" />
+          </button>
+        {/if}
+      </footer>
+    {:else}
+      <p class="mail-banner error mail-pad" role="alert">{error}</p>
+    {/if}
+  {/if}
+  {#if picking}
+    <FilesPicker {context} mode="attach" {office} limit={ATTACHMENT_LIMIT} onattach={attachChoices} onclose={() => picking = false} />
+  {/if}
+</div>

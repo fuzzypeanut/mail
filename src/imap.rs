@@ -1,0 +1,319 @@
+//! IMAP adapter over `async-imap` with pinned, policy-checked TLS connections.
+
+use std::{collections::HashSet, time::Duration};
+use async_imap::{Client, types::{Fetch, Flag, NameAttribute}};
+use futures::TryStreamExt;
+use tokio::{net::TcpStream, time::timeout};
+use tokio_rustls::client::TlsStream;
+use crate::{net::{self, Endpoint, Failure, Policy, Security}, secret::Credential};
+
+pub type Session = async_imap::Session<TlsStream<TcpStream>>;
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct Login<'a> {
+    pub provider: &'a str,
+    pub endpoint: Endpoint,
+    pub username: &'a str,
+    pub credential: &'a Credential,
+}
+
+pub struct Connection {
+    pub session: Session,
+    pub condstore: bool,
+    pub move_supported: bool,
+    pub uidplus: bool,
+}
+
+async fn within<T, E: std::fmt::Display>(future: impl Future<Output = Result<T, E>>) -> Result<T, Failure> {
+    timeout(COMMAND_TIMEOUT, future).await.map_err(|_| Failure::Timeout)?.map_err(|error| {
+        // Server responses can include mailbox names but never credentials, which are only sent at login.
+        eprintln!("mail imap command failed: {}", error.to_string().chars().take(300).collect::<String>());
+        Failure::Protocol
+    })
+}
+
+pub async fn connect(policy: &Policy, login: Login<'_>) -> Result<Connection, Failure> {
+    let (allow_private, tls) = policy.admit(login.provider, &login.endpoint)?;
+    let tcp = net::connect(&login.endpoint, allow_private).await?;
+    let stream = match login.endpoint.security {
+        Security::Tls => net::tls(tcp, &login.endpoint.host, tls).await?,
+        Security::Starttls => {
+            let mut client = Client::new(tcp);
+            timeout(net::CONNECT_TIMEOUT, client.read_response()).await.map_err(|_| Failure::Timeout)?
+                .map_err(|_| Failure::Protocol)?.ok_or(Failure::Protocol)?;
+            // A server without STARTTLS fails here; there is no plaintext fallback.
+            timeout(net::CONNECT_TIMEOUT, client.run_command_and_check_ok("STARTTLS", None)).await
+                .map_err(|_| Failure::Timeout)?.map_err(|_| Failure::Tls)?;
+            // Any plaintext buffered after the STARTTLS reply is discarded with the client.
+            net::tls(client.into_inner(), &login.endpoint.host, tls).await?
+        }
+    };
+    let mut client = Client::new(stream);
+    if login.endpoint.security == Security::Tls {
+        timeout(net::CONNECT_TIMEOUT, client.read_response()).await.map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::Protocol)?.ok_or(Failure::Protocol)?;
+    }
+    let mut session = match timeout(COMMAND_TIMEOUT, client.login(login.username, login.credential.expose())).await {
+        Err(_) => return Err(Failure::Timeout),
+        Ok(Err((async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_), _))) => return Err(Failure::Authentication),
+        Ok(Err(_)) => return Err(Failure::Protocol),
+        Ok(Ok(session)) => session,
+    };
+    let capabilities = within(session.capabilities()).await?;
+    Ok(Connection {
+        condstore: capabilities.has_str("CONDSTORE"),
+        move_supported: capabilities.has_str("MOVE"),
+        uidplus: capabilities.has_str("UIDPLUS"),
+        session,
+    })
+}
+
+pub struct RemoteFolder {
+    pub name: String,
+    pub delimiter: Option<String>,
+    pub role: Option<&'static str>,
+    pub selectable: bool,
+}
+
+fn guess_role(name: &str) -> Option<&'static str> {
+    let leaf = name.rsplit(['/', '.']).next().unwrap_or(name).to_ascii_lowercase();
+    if name.eq_ignore_ascii_case("INBOX") { return Some("inbox") }
+    match leaf.as_str() {
+        "drafts" | "draft" => Some("drafts"),
+        "sent" | "sent items" | "sent messages" | "sent mail" => Some("sent"),
+        "archive" | "archives" => Some("archive"),
+        "junk" | "spam" | "junk e-mail" | "junk email" => Some("junk"),
+        "trash" | "deleted items" | "deleted messages" | "bin" => Some("trash"),
+        _ => None,
+    }
+}
+
+pub async fn folders(connection: &mut Connection) -> Result<Vec<RemoteFolder>, Failure> {
+    let names: Vec<_> = within(async {
+        connection.session.list(Some(""), Some("*")).await?.try_collect::<Vec<_>>().await
+    }).await?;
+    let mut folders: Vec<RemoteFolder> = names.iter().take(2000).map(|name| {
+        let mut role = None;
+        let mut selectable = true;
+        for attribute in name.attributes() {
+            match attribute {
+                NameAttribute::NoSelect => selectable = false,
+                NameAttribute::Drafts => role = Some("drafts"),
+                NameAttribute::Sent => role = Some("sent"),
+                NameAttribute::Archive => role = Some("archive"),
+                NameAttribute::Junk => role = Some("junk"),
+                NameAttribute::Trash => role = Some("trash"),
+                NameAttribute::All => role = Some("all"),
+                NameAttribute::Flagged => role = Some("flagged"),
+                NameAttribute::Extension(value) if value.eq_ignore_ascii_case("\\NonExistent") => selectable = false,
+                _ => {}
+            }
+        }
+        let name_text = name.name().to_owned();
+        if name_text.eq_ignore_ascii_case("INBOX") { role = Some("inbox") }
+        RemoteFolder { role, selectable, delimiter: name.delimiter().map(str::to_owned), name: name_text }
+    }).collect();
+    // Use name heuristics only where SPECIAL-USE did not name a role.
+    let claimed: HashSet<&'static str> = folders.iter().filter_map(|f| f.role).collect();
+    let mut guessed = HashSet::new();
+    for folder in &mut folders {
+        if folder.role.is_none() {
+            if let Some(role) = guess_role(&folder.name).filter(|r| !claimed.contains(r) && !guessed.contains(r)) {
+                guessed.insert(role);
+                folder.role = Some(role);
+            }
+        }
+    }
+    Ok(folders)
+}
+
+pub struct Status { pub uidvalidity: u32, pub uidnext: u32, pub messages: u32, pub unseen: u32, pub highest_modseq: Option<u64> }
+
+pub async fn status(connection: &mut Connection, folder: &str) -> Result<Status, Failure> {
+    let items = if connection.condstore { "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)" } else { "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)" };
+    let mailbox = within(connection.session.status(folder, items)).await?;
+    Ok(Status {
+        uidvalidity: mailbox.uid_validity.ok_or(Failure::Protocol)?,
+        uidnext: mailbox.uid_next.unwrap_or(0),
+        messages: mailbox.exists,
+        unseen: mailbox.unseen.unwrap_or(0),
+        highest_modseq: mailbox.highest_modseq,
+    })
+}
+
+pub struct Selected { pub uidvalidity: u32, pub keywords: bool }
+
+pub async fn select(connection: &mut Connection, folder: &str) -> Result<Selected, Failure> {
+    let mailbox = if connection.condstore {
+        within(connection.session.select_condstore(folder)).await?
+    } else {
+        within(connection.session.select(folder)).await?
+    };
+    Ok(Selected {
+        uidvalidity: mailbox.uid_validity.ok_or(Failure::Protocol)?,
+        keywords: mailbox.permanent_flags.iter().any(|f| matches!(f, Flag::MayCreate)),
+    })
+}
+
+pub async fn all_uids(connection: &mut Connection) -> Result<HashSet<u32>, Failure> {
+    within(connection.session.uid_search("ALL")).await
+}
+
+pub async fn uid_search(connection: &mut Connection, query: &str) -> Result<HashSet<u32>, Failure> {
+    within(connection.session.uid_search(query)).await
+}
+
+pub fn uid_set(uids: &[u32]) -> String {
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = sorted.into_iter().peekable();
+    while let Some(start) = iter.next() {
+        let mut end = start;
+        while iter.peek() == Some(&(end + 1)) { end = iter.next().unwrap_or(end); }
+        parts.push(if start == end { start.to_string() } else { format!("{start}:{end}") });
+    }
+    parts.join(",")
+}
+
+pub async fn fetch(connection: &mut Connection, uids: &[u32], items: &str) -> Result<Vec<Fetch>, Failure> {
+    if uids.is_empty() { return Ok(Vec::new()) }
+    let set = uid_set(uids);
+    within(async { connection.session.uid_fetch(&set, items).await?.try_collect::<Vec<_>>().await }).await
+}
+
+pub async fn changed_flags(connection: &mut Connection, since: u64) -> Result<Vec<Fetch>, Failure> {
+    let query = format!("(UID FLAGS) (CHANGEDSINCE {since})");
+    within(async { connection.session.uid_fetch("1:*", &query).await?.try_collect::<Vec<_>>().await }).await
+}
+
+pub async fn store(connection: &mut Connection, uids: &[u32], change: &str) -> Result<(), Failure> {
+    if uids.is_empty() { return Ok(()) }
+    let set = uid_set(uids);
+    within(async { connection.session.uid_store(&set, change).await?.try_collect::<Vec<_>>().await }).await.map(|_| ())
+}
+
+pub async fn move_to(connection: &mut Connection, uids: &[u32], target: &str) -> Result<(), Failure> {
+    if uids.is_empty() { return Ok(()) }
+    let set = uid_set(uids);
+    if connection.move_supported {
+        return within(connection.session.uid_mv(&set, target)).await;
+    }
+    within(connection.session.uid_copy(&set, target)).await?;
+    expunge(connection, uids).await
+}
+
+/// Mark deleted and expunge only these UIDs where UIDPLUS allows it.
+pub async fn expunge(connection: &mut Connection, uids: &[u32]) -> Result<(), Failure> {
+    let set = uid_set(uids);
+    store(connection, uids, "+FLAGS.SILENT (\\Deleted)").await?;
+    if connection.uidplus {
+        within(async { connection.session.uid_expunge(&set).await?.try_collect::<Vec<_>>().await }).await.map(|_| ())
+    } else {
+        within(async { connection.session.expunge().await?.try_collect::<Vec<_>>().await }).await.map(|_| ())
+    }
+}
+
+pub async fn append(connection: &mut Connection, folder: &str, flags: &str, raw: &[u8]) -> Result<(), Failure> {
+    within(connection.session.append(folder, Some(flags), None, raw)).await
+}
+
+pub async fn create(connection: &mut Connection, name: &str) -> Result<(), Failure> {
+    within(connection.session.create(name)).await?;
+    let _ = within(connection.session.subscribe(name)).await;
+    Ok(())
+}
+pub async fn rename(connection: &mut Connection, from: &str, to: &str) -> Result<(), Failure> {
+    within(connection.session.rename(from, to)).await
+}
+pub async fn delete(connection: &mut Connection, name: &str) -> Result<(), Failure> {
+    within(connection.session.delete(name)).await
+}
+
+pub async fn logout(mut connection: Connection) {
+    let _ = timeout(Duration::from_secs(5), connection.session.logout()).await;
+}
+
+pub fn flags(fetch: &Fetch) -> (bool, bool, bool, Vec<String>) {
+    let (mut seen, mut flagged, mut answered, mut keywords) = (false, false, false, Vec::new());
+    for flag in fetch.flags() {
+        match flag {
+            Flag::Seen => seen = true,
+            Flag::Flagged => flagged = true,
+            Flag::Answered => answered = true,
+            Flag::Custom(value) if !value.starts_with('\\') && value.len() <= 64 && keywords.len() < 32 => keywords.push(value.to_string()),
+            _ => {}
+        }
+    }
+    (seen, flagged, answered, keywords)
+}
+
+/// Decode RFC 3501 modified UTF-7 mailbox names for display.
+pub fn decode_utf7(name: &str) -> String {
+    let mut output = String::new();
+    let mut rest = name;
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        let tail = &rest[start + 1..];
+        let Some(end) = tail.find('-') else { output.push_str(&rest[start..]); return output };
+        let encoded = &tail[..end];
+        if encoded.is_empty() {
+            output.push('&');
+        } else {
+            use base64::Engine;
+            let standard = encoded.replace(',', "/");
+            match base64::engine::general_purpose::STANDARD_NO_PAD.decode(standard.trim_end_matches('=')) {
+                Ok(bytes) if bytes.len() % 2 == 0 => {
+                    let units: Vec<u16> = bytes.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    output.push_str(&String::from_utf16_lossy(&units));
+                }
+                _ => { output.push('&'); output.push_str(encoded); output.push('-'); }
+            }
+        }
+        rest = &tail[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}
+
+pub fn encode_utf7(name: &str) -> String {
+    use base64::Engine;
+    let mut output = String::new();
+    let mut pending: Vec<u16> = Vec::new();
+    let flush = |pending: &mut Vec<u16>, output: &mut String| {
+        if pending.is_empty() { return }
+        let bytes: Vec<u8> = pending.iter().flat_map(|u| u.to_be_bytes()).collect();
+        output.push('&');
+        output.push_str(&base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).replace('/', ","));
+        output.push('-');
+        pending.clear();
+    };
+    for ch in name.chars() {
+        if ('\x20'..='\x7e').contains(&ch) {
+            flush(&mut pending, &mut output);
+            if ch == '&' { output.push_str("&-") } else { output.push(ch) }
+        } else {
+            let mut buffer = [0u16; 2];
+            pending.extend_from_slice(ch.encode_utf16(&mut buffer));
+        }
+    }
+    flush(&mut pending, &mut output);
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn utf7_round_trip() {
+        for name in ["INBOX", "Entwürfe", "日本語/Sub", "A&B", "Ünïcødé & more"] {
+            assert_eq!(decode_utf7(&encode_utf7(name)), name);
+        }
+        assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+    }
+    #[test]
+    fn uid_sets() {
+        assert_eq!(uid_set(&[5, 1, 2, 3, 9, 10]), "1:3,5,9:10");
+    }
+}

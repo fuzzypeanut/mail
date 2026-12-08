@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Build a throwaway signed Mail manifest from the current sources and validate it against the platform schema.
+set -euo pipefail
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+dist=${FP_TEST_DIST:-$PWD/components/mail/dist}
+docker run --rm --network bridge -v "$PWD/components/mail:/mail:ro" -v "$PWD/contracts:/contracts:ro" -v "$dist:/dist:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /contracts/conformance/requirements.lock >/dev/null
+    work=$(mktemp -d); mkdir -p "$work/operator" "$work/ca" "$work/packages"
+    openssl genpkey -algorithm ED25519 -out "$work/ca/publisher.key"
+    public=$(openssl pkey -in "$work/ca/publisher.key" -pubout -outform DER | tail -c 32 | base64 | tr "+/" "-_" | tr -d "=")
+    printf "{\"org.example.fixture-key\":{\"publisher\":\"org.example\",\"namespace\":\"org.example\",\"status\":\"active\",\"public_key\":\"%s\"}}" "$public" > "$work/trust.json"
+    printf "fixture-oci-manifest" > "$work/image"; digest=$(sha256sum "$work/image" | cut -d" " -f1); cp "$work/image" "$work/packages/$digest"
+    python -B /mail/package.py "$work" "localhost/fuzzypeanut-mail@sha256:$digest" /dist/main.js "$work/trust.json"
+    python -B - "$work/operator/mail-manifest.json" <<PY
+import json, sys
+from jsonschema import Draft202012Validator
+schema = json.load(open("/contracts/plugin-manifest.schema.json"))
+manifest = json.load(open(sys.argv[1]))
+errors = sorted(Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(manifest), key=lambda e: e.path)
+for error in errors: print("SCHEMA", list(error.path), error.message[:200])
+assert not errors
+print("PASS signed Mail manifest validates against the platform manifest schema")
+# Optional Files and Office consumption with byte-identical copies of the authoritative 1.0.0 contracts
+# (components/files/files-resources.openapi.json and contracts/capabilities/office-resources.openapi.json).
+import hashlib
+pinned = {"/files-resources.openapi.json": "e1d34605f8dfdf5a",
+          "/office-resources.openapi.json": "7c9ca42784d7119b"}
+consumed = {c["id"]: c for c in manifest["capabilities"]["consumed"]}
+expected = {"org.example.files.resources": "/files-resources.openapi.json", **{f"org.example.{a}.resources": "/office-resources.openapi.json"
+            for a in ("documents", "spreadsheets", "presentations")}}
+for capability, path in expected.items():
+    entry = consumed[capability]
+    assert entry["optional"] is True and entry["range"] == ">=1.0.0 <2.0.0" and entry["contract"]["path"] == path, entry
+    digest = hashlib.sha256(open("/mail" + path, "rb").read()).hexdigest()
+    assert entry["contract"]["digest"] == "sha256:" + digest and digest.startswith(pinned[path]), (capability, digest)
+assert "org.example.contacts.lookup" in consumed and consumed["org.example.contacts.lookup"]["optional"] is True
+print("PASS Mail optionally consumes Files and the three Office providers with byte-identical copies of the authoritative contracts")
+PY'
