@@ -3,7 +3,7 @@
 # Run from a checkout that contains the Mail consumer, the Files provider and the Documents, Spreadsheets and
 # Presentations resource providers (prds/files-capabilities.md, flows 1-6). Builds the platform and all five
 # applications from that checkout (Cargo limited to FP_CARGO_JOBS, default 4), signs and stages each package,
-# approves them for one organization, activates the three Office providers, then Files, then Mail, delivers each
+# approves them for one organization, activates Mail, Files, then the three Office providers, delivers each
 # application's operator inputs through the deployment controller, enables the recipient directory, and drives
 # Chromium through the real Shell with two synthetic members against a synthetic TLS mail server and a disposable
 # S3-compatible store. Synthetic identities, mail, files and documents only.
@@ -249,9 +249,8 @@ path.write_text(json.dumps({"egressProfiles": {"mail-destinations": {"composeNet
 os.chown(path, -1, 999); path.chmod(0o640)' "$mailnet" "$storagenet" "$org"
 mail_configure inputs "${scope[mail]}" "$(id -u)"
 files_configure inputs "${scope[files]}" "$(id -u)"
-# The Registry binds optional capabilities from providers already eligible for activation when the consumer's
-# intent is recorded, so the Office providers are activated first, then Files, then Mail; all at the final generation.
-for app in "${office_apps[@]}" files mail; do
+# Consumers activate with no providers, then discover them as they become eligible.
+for app in mail files "${office_apps[@]}"; do
     operator registry registry catalog intent "$org" "${candidate[$app]}" amd64 "$generation" "$app-interop" >"$state/intent-$app.json"
     fence[$app]=$(operator registry registry catalog prepare-execution "$org" "$app-interop" /packages | jq -er .fence)
     principal[$app]=$(handoff compose "$org" "$app-interop" "${fence[$app]}" | jq -er .workloadIdentities.api)
@@ -273,15 +272,15 @@ for app in "${office_apps[@]}" files mail; do
 done
 jq -e '.workloadSecrets == {"api":["mail-credential-key"]} and .workloadEgress == {"api":["mail-destinations"]}' "$state/intent-mail.json" >/dev/null
 jq -e '.workloadSecrets == {"api":["files-storage-credential"]} and .workloadEgress == {"api":["files-object-storage"]}' "$state/intent-files.json" >/dev/null
+jq -e '.bindings == {}' "$state/intent-files.json" "$state/intent-mail.json" >/dev/null
+operator registry registry catalog optional-capabilities "$org" >"$evidence/bindings.json"
 for capability in documents spreadsheets presentations; do
-    jq -e --arg c "org.example.$capability.resources" '.bindings | has($c)' "$state/intent-files.json" >/dev/null
+    jq -e --arg c "org.example.$capability.resources" '.bindings | any(.consumer=="org.example.files" and .capability==$c)' "$evidence/bindings.json" >/dev/null
 done
 for capability in files documents spreadsheets presentations; do
-    jq -e --arg c "org.example.$capability.resources" '.bindings | has($c)' "$state/intent-mail.json" >/dev/null
+    jq -e --arg c "org.example.$capability.resources" '.bindings | any(.consumer=="org.example.mail" and .capability==$c)' "$evidence/bindings.json" >/dev/null
 done
-jq '{files: (.bindings | keys)}' "$state/intent-files.json" >"$evidence/bindings.json"
-jq '{mail: (.bindings | keys)}' "$state/intent-mail.json" >>"$evidence/bindings.json"
-pass "the three Office providers, then Files, then Mail installed through the controller at generation $generation; Files' intent binds all three Office capabilities and Mail's binds Files and all three; every workload activated through the signed lifecycle"
+pass "Mail and Files installed before their providers and gained compatible bindings without consumer reinstallation"
 
 step "Enable the recipient directory for Files and the Office providers"
 office_configure directory "$org" office-team \
