@@ -137,11 +137,11 @@
       }
       const stored = await files.complete(upload).catch(async e => {
         const {status, code} = e as Remote
-        if (code && code !== 'NETWORK' && (status ?? 0) < 500) throw e
-        // The answer was lost: an upload Files no longer knows about was completed (or ended), so never discard it
-        // or invite a second copy without checking.
-        const pending = await files.status(upload!).then(() => true, (f: Remote) => f.status === 404 ? false : true)
-        if (pending) throw e
+        if (code === 'OPERATION_NOT_DISPATCHED') throw e
+        if (code && code !== 'NETWORK' && code !== 'OPERATION_OUTCOME_UNKNOWN' && (status ?? 0) < 500) throw e
+        const receipt = await files.status(upload!).catch(() => undefined)
+        if (receipt?.completed) return receipt.completed
+        // The status read can also fail. Leave the operation alone while its result is uncertain.
         upload = undefined
         throw {code: 'SAVE_UNCONFIRMED'} satisfies Remote
       })

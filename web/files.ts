@@ -74,7 +74,7 @@ export class Files extends Client {
   }
   complete(id: string) { return this.call<{id: string; name: string; parent: string | null}>('POST', `/upload/complete?id=${id}`) }
   cancel(id: string) { return this.call('DELETE', `/upload?id=${id}`) }
-  status(id: string) { return this.call<{received: number}>('GET', `/upload?id=${id}`) }
+  status(id: string) { return this.call<{received: number; completed?: {id: string; name: string; parent: string | null}}>('GET', `/upload?id=${id}`) }
 }
 
 export class Office extends Client {
@@ -160,7 +160,7 @@ export function transferError(error: unknown, name: string): string {
   const {status, code} = (error && typeof error === 'object' ? error : {}) as Remote
   if (code === 'QUOTA_EXCEEDED' || status === 507) return `There is not enough storage space in Files for ${name}.`
   if (code === 'TOO_LARGE' || status === 413) return `${name} is too large. Attachments are limited to 20 MB each and 25 MB per message.`
-  if (code === 'SAVE_UNCONFIRMED') return `Mail could not confirm the save. ${name} is probably already in Files; check the folder before saving again.`
+  if (code === 'SAVE_UNCONFIRMED') return `Mail could not confirm the save. ${name} may already be in Files; check the folder before saving again.`
   if (code === 'UNSUPPORTED_FORMAT' || status === 415) return `${name} cannot be exported in that format.`
   if (code === 'TOO_MANY_TRANSFERS') return 'Too many transfers are in progress. Try again in a moment.'
   if (code === 'CHECKSUM_MISMATCH') return `${name} did not arrive intact and was not kept. Try again.`
