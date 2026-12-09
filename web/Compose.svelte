@@ -190,7 +190,8 @@
       onsent(submission, draftId)
     } catch (e) {
       const {status, code} = failure(e)
-      if (!code || (status ?? 0) >= 500) {
+      if (code === 'OPERATION_OUTCOME_UNKNOWN' || !code ||
+          ((status ?? 0) >= 500 && code !== 'OPERATION_NOT_DISPATCHED')) {
         // The answer was lost or the service failed, so Mail may already have accepted the message. Submissions are
         // keyed to this draft, so ask Mail instead of inviting a second send.
         const accepted = await acceptedSubmission()
