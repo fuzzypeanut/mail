@@ -1,6 +1,6 @@
 # Mail
 
-Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](../../prds/mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
+Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](../../prds/Todo/mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
 
 ## What it does
 
@@ -65,6 +65,6 @@ The manifest names two operator-provisioned inputs, `secretRefs: [mail-credentia
 - Drafts are stored in Mail, not in the server Drafts folder.
 - Snooze is Mail state; the message stays in its server folder.
 - Google and Microsoft OAuth sign-in await provider registrations; app passwords work today.
-- Mail provides `org.example.mail.scheduling` 1.0.0 ([contract](../../prds/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
+- Mail provides `org.example.mail.scheduling` 1.0.0 ([contract](../../prds/Done/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
 - Applications have no member directory: owners share with a canonical account ID or a group ID, and invitation-code delegates are labelled by the name they enter.
 - Group grants allow reading and organizing. Sending as the mailbox needs ownership, organization-wide full sharing or an individual full grant, because delivery runs later without a live membership check. Group sharing is unavailable until the Authorization group-membership contract is deployed and the operator admits the group for Mail.
