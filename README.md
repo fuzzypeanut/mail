@@ -1,6 +1,6 @@
 # Mail
 
-Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](../../prds/Todo/mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
+Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](../../prds/Todo/0011-mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
 
 ## What it does
 

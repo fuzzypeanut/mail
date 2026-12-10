@@ -1,6 +1,6 @@
 # Mail verification
 
-Acceptance rows are defined in the [Mail PRD](../../prds/Todo/mail-proposal.md). Evidence states are:
+Acceptance rows are defined in the [Mail PRD](../../prds/Todo/0011-mail-proposal.md). Evidence states are:
 
 - **Service** — `bash components/mail/tests/run.sh`: the Mail image against disposable PostgreSQL over TLS, the real Authorization service with synthetic Ed25519 proofs, GreenMail 2.1.8 over TLS (test-only) and a test relay that cuts one session after DATA. Inputs are mounted at the controller's delivery paths. [Results](../../docs/evidence/mail/service-suite.txt) (40 checks). `FP_TEST_GROUPS=1 FP_TEST_AUTHORIZATION_IMAGE=…` adds the scoped group-membership phases. It passed against the integrated main Authorization built at `d193cc4`: [results](../../docs/evidence/mail/service-suite-groups.txt) (41 checks).
 - **Browser** — `FP_TEST_SUITE=ui bash components/mail/tests/run.sh`: Chromium (Playwright image used by the Shell tests) drives the built signed-entry bundle mounted by a fixture host that serves the Shell's exact Content-Security-Policy and workspace markup and implements the Shell mount-context contract. Requests reach the real Mail service and mail server. This is **not** the signed Shell. [Results](../../docs/evidence/mail/browser-suite.txt) · [Screenshots](../../docs/evidence/mail/increment-1/)
