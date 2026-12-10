@@ -1,6 +1,6 @@
 # Mail verification
 
-Acceptance rows are defined in the [Mail PRD](../../prds/mail-proposal.md). Evidence states are:
+Acceptance rows are defined in the [Mail PRD](../../prds/Todo/0011-mail-proposal.md). Evidence states are:
 
 - **Service** — `bash components/mail/tests/run.sh`: the Mail image against disposable PostgreSQL over TLS, the real Authorization service with synthetic Ed25519 proofs, GreenMail 2.1.8 over TLS (test-only) and a test relay that cuts one session after DATA. Inputs are mounted at the controller's delivery paths. [Results](../../docs/evidence/mail/service-suite.txt) (40 checks). `FP_TEST_GROUPS=1 FP_TEST_AUTHORIZATION_IMAGE=…` adds the scoped group-membership phases. It passed against the integrated main Authorization built at `d193cc4`: [results](../../docs/evidence/mail/service-suite-groups.txt) (41 checks).
 - **Browser** — `FP_TEST_SUITE=ui bash components/mail/tests/run.sh`: Chromium (Playwright image used by the Shell tests) drives the built signed-entry bundle mounted by a fixture host that serves the Shell's exact Content-Security-Policy and workspace markup and implements the Shell mount-context contract. Requests reach the real Mail service and mail server. This is **not** the signed Shell. [Results](../../docs/evidence/mail/browser-suite.txt) · [Screenshots](../../docs/evidence/mail/increment-1/)
@@ -11,7 +11,7 @@ Acceptance rows are defined in the [Mail PRD](../../prds/mail-proposal.md). Evid
 
 ## Scheduling delivery capability
 
-Mail provides `org.example.mail.scheduling` 1.0.0 on its `mailbox` route. The [contract](../../prds/mail-calendar-delivery.md) and [OpenAPI artifact](mail-scheduling.openapi.json) were committed separately as `0454686`, on the approved baseline `e621a79`. The provider reuses the existing submission pipeline, worker, sender authorization and operator-approved transport. Migration `0007` adds member-scoped operations with request digests and the reply-claim table with its counter row. There is no new transport, client, Gateway or Authorization mechanism. The service suite passed with the integrated Authorization: [results](../../docs/evidence/mail/service-suite-scheduling.txt) (53 checks). It covered:
+Mail provides `org.example.mail.scheduling` 1.0.0 on its `mailbox` route. The [contract](../../prds/Done/mail-calendar-delivery.md) and [OpenAPI artifact](mail-scheduling.openapi.json) were committed separately as `0454686`, on the approved baseline `e621a79`. The provider reuses the existing submission pipeline, worker, sender authorization and operator-approved transport. Migration `0007` adds member-scoped operations with request digests and the reply-claim table with its counter row. There is no new transport, client, Gateway or Authorization mechanism. The service suite passed with the integrated Authorization: [results](../../docs/evidence/mail/service-suite-scheduling.txt) (53 checks). It covered:
 
 - **Sender identities:** only owned or individually full-shared accounts. Read access, group-derived access and other organizations cannot send.
 - **Validation before queueing:** METHOD, UID, RECURRENCE-ID, organizer, attendee, recipient, component and size validation.
@@ -217,4 +217,4 @@ Regression coverage (browser suite): an accepted send whose response is replaced
 
 - Restricted K3s for this combination.
 - Resume across page reloads: transfers resume within the page and are cancelled on failure.
-- The Gateway ambiguity above, and optional capability rebinding for consumers installed before their providers ([follow-up requirement](../../prds/optional-capability-rebinding.md)).
+- The Gateway ambiguity above, and optional capability rebinding for consumers installed before their providers ([follow-up requirement](../../prds/Done/optional-capability-rebinding.md)).
