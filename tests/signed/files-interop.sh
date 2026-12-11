@@ -253,12 +253,16 @@ files_configure inputs "${scope[files]}" "$(id -u)"
 for app in mail files "${office_apps[@]}"; do
     operator registry registry catalog intent "$org" "${candidate[$app]}" amd64 "$generation" "$app-interop" >"$state/intent-$app.json"
     fence[$app]=$(operator registry registry catalog prepare-execution "$org" "$app-interop" /packages | jq -er .fence)
-    principal[$app]=$(handoff compose "$org" "$app-interop" "${fence[$app]}" | jq -er .workloadIdentities.api)
+    handoff compose "$org" "$app-interop" "${fence[$app]}" >"$state/handoff-$app.json"
+    principal[$app]=$(jq -er .workloadIdentities.api "$state/handoff-$app.json")
+    # The Gateway forwards only to the workload image the Registry approved (handoff 1.11): for an image signed by
+    # its index, that is the platform manifest the route destination publishes, not the signed index reference.
+    approved=$(jq -er .workloads.api "$state/handoff-$app.json")
     owner=$(printf '%s' "$org/$app-interop/${fence[$app]}" | sha256sum | cut -c1-32)
     host[$app]="fp-$(printf '%s' "$owner/api" | sha256sum | cut -c1-32)"
     case $app in
-        mail|files) "${app}_configure" workload "${principal[$app]}" "${host[$app]}" "${candidate[$app]}" "${image[$app]}" ;;
-        *) office_configure workload "$app" "${principal[$app]}" "${host[$app]}" "${candidate[$app]}" "${image[$app]}" "$org"
+        mail|files) "${app}_configure" workload "${principal[$app]}" "${host[$app]}" "${candidate[$app]}" "$approved" ;;
+        *) office_configure workload "$app" "${principal[$app]}" "${host[$app]}" "${candidate[$app]}" "$approved" "$org"
            operator audit audit workload-key admit qualification "${principal[$app]}" "/bootstrap/${principal[$app]}.audit.pub" >/dev/null ;;
     esac
     operator identity identity workload-key admit qualification "${principal[$app]}" "/bootstrap/${principal[$app]}.pub" >/dev/null
