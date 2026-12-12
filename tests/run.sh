@@ -15,8 +15,8 @@ phases=${FP_TEST_PHASES:-all}
 tests="$PWD/components/mail/tests"
 network="${project}_postgres"
 compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
-as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_runtime -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
-as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_migration -d fp_mail -v ON_ERROR_STOP=1'; }
+as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
+as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
 cleanup() {
     docker rm -f "$project-mail" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
@@ -48,7 +48,7 @@ compose up -d --wait postgres
 fixture prepare
 compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
     sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
-    sh /etc/fp/provision-db.sh mail /fixture/second-migration /fixture/second-runtime >/dev/null'
+    sh /etc/fp/provision-db.sh mail /fixture/second-migration /fixture/second-runtime application >/dev/null'
 run_authority() {
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture:ro" \
         -e FP_DATABASE_URL_FILE=/fixture/authorization-migration "$authorization" "$@"
