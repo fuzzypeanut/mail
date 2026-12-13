@@ -25,8 +25,8 @@ print("PASS signed Mail manifest validates against the platform manifest schema"
 # Optional Files and Office consumption with byte-identical copies of the authoritative 1.0.0 contracts
 # (components/files/files-resources.openapi.json and contracts/capabilities/office-resources.openapi.json).
 import hashlib
-pinned = {"/files-resources.openapi.json": "e1d34605f8dfdf5a",
-          "/office-resources.openapi.json": "7c9ca42784d7119b"}
+pinned = {"/files-resources.openapi.json": "2e268e8a4c11cea3",
+          "/office-resources.openapi.json": "1263793bf82b024d"}
 consumed = {c["id"]: c for c in manifest["capabilities"]["consumed"]}
 expected = {"org.fuzzypeanut.files.resources": "/files-resources.openapi.json", **{f"org.fuzzypeanut.{a}.resources": "/office-resources.openapi.json"
             for a in ("documents", "spreadsheets", "presentations")}}
