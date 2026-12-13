@@ -25,10 +25,10 @@ import sys
 root = Path("/owner")
 operator = root / "operator"
 os.umask(0o077)
-MAIL = "org.example.mail"
+MAIL = "org.fuzzypeanut.mail"
 MAIL_ACTION = MAIL + ".mailbox"
-ROUTES = {MAIL_ACTION: (MAIL, "mailbox"), "org.example.contacts.personal": ("org.example.contacts", "personal"),
-          "org.example.files.workspace": ("org.example.files", "workspace")}
+ROUTES = {MAIL_ACTION: (MAIL, "mailbox"), "org.fuzzypeanut.contacts.personal": ("org.fuzzypeanut.contacts", "personal"),
+          "org.fuzzypeanut.files.workspace": ("org.fuzzypeanut.files", "workspace")}
 
 
 def openssl(*args):
@@ -62,8 +62,8 @@ if command == "publisher":
     # Contacts' package script signs with the same fixture publisher key under its historical name.
     shutil.copyfile(key, root / "ca" / "calendar-publisher.key")
     public = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")[-32:]
-    secure(operator / "publisher-trust.json", {"org.example.fixture-key": dict(
-        publisher="org.example", namespace="org.example", status="active", public_key=encoded(public))})
+    secure(operator / "publisher-trust.json", {"org.fuzzypeanut.fixture-key": dict(
+        publisher="org.fuzzypeanut", namespace="org.fuzzypeanut", status="active", public_key=encoded(public))})
     # Contacts' package script compares against this file name.
     shutil.copyfile(operator / "publisher-trust.json", operator / "calendar-trust.json")
 elif command == "database":

@@ -1,4 +1,4 @@
-// Optional consumer of org.example.files.resources (files-resources.openapi.json) and of the common Office
+// Optional consumer of org.fuzzypeanut.files.resources (files-resources.openapi.json) and of the common Office
 // interface (office-resources.openapi.json). Every call goes through the Shell Gateway with the member's own
 // session, so each provider re-checks the member's current access on every request, chunk by chunk. Mail
 // stores only its own copy of the bytes; nothing here grants anyone access to the original resource.
@@ -6,12 +6,12 @@ import {sha256} from '@noble/hashes/sha2'
 import {bytesToBase64, base64ToBytes} from './api'
 import type {Context} from './types'
 
-export const FILES_CAPABILITY = 'org.example.files.resources'
+export const FILES_CAPABILITY = 'org.fuzzypeanut.files.resources'
 export type OfficeProvider = {plugin: string; capability: string; label: string}
 export const OFFICE: OfficeProvider[] = [
-  {plugin: 'org.example.documents', capability: 'org.example.documents.resources', label: 'Documents'},
-  {plugin: 'org.example.spreadsheets', capability: 'org.example.spreadsheets.resources', label: 'Spreadsheets'},
-  {plugin: 'org.example.presentations', capability: 'org.example.presentations.resources', label: 'Presentations'},
+  {plugin: 'org.fuzzypeanut.documents', capability: 'org.fuzzypeanut.documents.resources', label: 'Documents'},
+  {plugin: 'org.fuzzypeanut.spreadsheets', capability: 'org.fuzzypeanut.spreadsheets.resources', label: 'Spreadsheets'},
+  {plugin: 'org.fuzzypeanut.presentations', capability: 'org.fuzzypeanut.presentations.resources', label: 'Presentations'},
 ]
 /** Files upload chunk size (Upload.chunkSize in the contract). */
 export const FILES_CHUNK = 4128768
@@ -49,7 +49,7 @@ class Client {
 }
 
 export class Files extends Client {
-  constructor(context: Context) { super(context, 'org.example.files') }
+  constructor(context: Context) { super(context, 'org.fuzzypeanut.files') }
   list(parent: string, kinds: string, after?: string, signal?: AbortSignal) {
     const query = new URLSearchParams({parent, kinds, limit: '100'})
     if (after) query.set('after', after)
@@ -64,7 +64,7 @@ export class Files extends Client {
     return this.call<{seq: number; chunks: number; size: number; data: string}>('GET', `/content/chunk?${query}`, {signal})
   }
   begin(parent: string, name: string, size: number) {
-    return this.call<{id: string; chunkSize: number}>('POST', '/uploads', {json: {parent, name, size, source: {provider: 'org.example.mail', label: 'Mail attachment'}}})
+    return this.call<{id: string; chunkSize: number}>('POST', '/uploads', {json: {parent, name, size, source: {provider: 'org.fuzzypeanut.mail', label: 'Mail attachment'}}})
   }
   async put(id: string, offset: number, data: Uint8Array, signal?: AbortSignal) {
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource))

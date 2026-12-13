@@ -173,7 +173,7 @@
 
   onMount(() => {
     const unsubscribe = context.subscribeOptionalCapabilities?.(bindings => {
-      contactsLookup = 'org.example.contacts.lookup' in bindings
+      contactsLookup = 'org.fuzzypeanut.contacts.lookup' in bindings
       filesBound = FILES_CAPABILITY in bindings
       officeBound = OFFICE.filter(provider => provider.capability in bindings)
     })
@@ -212,7 +212,7 @@
 
   const suggest = $derived(contactsLookup ? async (query: string, signal: AbortSignal): Promise<Mailbox[]> => {
     // The Gateway authorizes this request against the Contacts permission of the signed-in member.
-    const response = await fetch(`/api/v1/plugins/org.example.contacts/suggestions?q=${encodeURIComponent(query)}`, {
+    const response = await fetch(`/api/v1/plugins/org.fuzzypeanut.contacts/suggestions?q=${encodeURIComponent(query)}`, {
       headers: {Accept: 'application/json', 'X-FP-Organization': context.organization}, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
       signal: AbortSignal.any([signal, context.signal])})
     if (!response.ok) return []

@@ -209,7 +209,7 @@ try {
   pass('narrow-screen single-pane navigation with reader, back and navigation drawer')
 
   // Optional Contacts capability bound (host fixture standing in for the unmerged Contacts lookup).
-  await narrow.request.post(origin + '/fixture/bindings', {data: {'org.example.contacts.lookup': '1.0.0'}})
+  await narrow.request.post(origin + '/fixture/bindings', {data: {'org.fuzzypeanut.contacts.lookup': '1.0.0'}})
   const bound = await page({width: 1280, height: 860})
   await reveal(bound, 'Plain hello', 60)
   await bound.getByRole('button', {name: 'New message'}).click()
@@ -231,7 +231,7 @@ try {
     const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
     const early = await context.newPage()
     early.on('pageerror', error => failures.push(error.message))
-    await early.route('**/api/v1/plugins/org.example.mail/accounts', async route => { await new Promise(r => setTimeout(r, 2000)); await route.continue() })
+    await early.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => { await new Promise(r => setTimeout(r, 2000)); await route.continue() })
     await early.goto(origin + '/')
     await early.getByRole('button', {name: 'New message'}).click()
     const opened = early.getByRole('dialog', {name: 'New message'})
@@ -246,11 +246,11 @@ try {
 
   // Optional Files and Documents capabilities, served by the clearly identified TEST FIXTURE providers in host.py.
   // The signed Compose qualification repeats these workflows against the real signed Files application.
-  await bound.request.post(origin + '/fixture/bindings', {data: {'org.example.files.resources': '1.0.0', 'org.example.documents.resources': '1.0.0'}})
+  await bound.request.post(origin + '/fixture/bindings', {data: {'org.fuzzypeanut.files.resources': '1.0.0', 'org.fuzzypeanut.documents.resources': '1.0.0'}})
   const office = await page({width: 1440, height: 900})
   await reveal(office, 'Plain hello', 60)
   const api = (path, init) => office.evaluate(async ([path, init]) => {
-    const response = await fetch('/api/v1/plugins/org.example.mail' + path, {...init, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'}})
+    const response = await fetch('/api/v1/plugins/org.fuzzypeanut.mail' + path, {...init, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'}})
     return response.json()
   }, [path, init])
   await office.getByRole('button', {name: 'New message'}).click()
@@ -287,7 +287,7 @@ try {
   picker = office.getByRole('dialog', {name: 'Attach from Files'})
   await picker.locator('label', {hasText: 'revoked.pdf'}).getByRole('checkbox').check()
   // The cleanup request fails too: the partial attachment stays visible with its error and can be removed later.
-  const cleanup = '**/api/v1/plugins/org.example.mail/draft/attachment?id=*'
+  const cleanup = '**/api/v1/plugins/org.fuzzypeanut.mail/draft/attachment?id=*'
   await office.route(cleanup, route => route.request().method() === 'DELETE' ? route.abort('failed') : route.continue())
   await picker.getByRole('button', {name: 'Attach 1'}).click()
   await outgoing.getByRole('alert').getByText('revoked.pdf is no longer available to you.').waitFor()
@@ -309,7 +309,7 @@ try {
   await outgoing.getByText(/^Saved /).waitFor({timeout: 15000})
   // Delivery reliability: Mail accepts the message but the answer is lost on the way back (as a Gateway failure
   // would). Compose must recognize the accepted submission rather than report a failure that invites a resend.
-  const sendRoute = '**/api/v1/plugins/org.example.mail/send'
+  const sendRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/send'
   await office.route(sendRoute, async route => { await route.fetch(); await route.fulfill({status: 503, body: ''}) })
   await outgoing.getByRole('button', {name: 'Send', exact: true}).click()
   await outgoing.waitFor({state: 'detached', timeout: 30000})
@@ -375,7 +375,7 @@ try {
   pass('view-only folders cannot be chosen, a quota refusal is explained without leaving a partial upload, and a shared folder the member can edit accepts the copy')
 
   // Files stores the copy but the answer is lost: Mail must not discard it or report a plain failure.
-  const completeRoute = '**/api/v1/plugins/org.example.files/upload/complete*'
+  const completeRoute = '**/api/v1/plugins/org.fuzzypeanut.files/upload/complete*'
   await office.route(completeRoute, async route => { await route.fetch(); await route.fulfill({status: 502, body: ''}) })
   destination = await saveTo('Team drop', {shared: true})
   await destination.getByRole('button', {name: 'Save in Team drop'}).click()

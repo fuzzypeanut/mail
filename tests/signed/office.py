@@ -26,8 +26,8 @@ root = Path("/owner")
 operator = root / "operator"
 os.umask(0o077)
 APPS = ("documents", "spreadsheets", "presentations")
-ROUTES = {"org.example.mail.mailbox": ("org.example.mail", "mailbox"), "org.example.files.workspace": ("org.example.files", "workspace"),
-          **{f"org.example.{app}.personal": (f"org.example.{app}", "personal") for app in APPS}}
+ROUTES = {"org.fuzzypeanut.mail.mailbox": ("org.fuzzypeanut.mail", "mailbox"), "org.fuzzypeanut.files.workspace": ("org.fuzzypeanut.files", "workspace"),
+          **{f"org.fuzzypeanut.{app}.personal": (f"org.fuzzypeanut.{app}", "personal") for app in APPS}}
 
 
 def openssl(*args):
@@ -159,7 +159,7 @@ elif command == "policy":
         entitlements=entitlements, sharing_directory={"visibleAccounts": people, "visibleGroups": {group: "Office team"}}))
 elif command == "elsewhere":
     organization, owner = args
-    action = "org.example.files.workspace"
+    action = "org.fuzzypeanut.files.workspace"
     secure(operator / f"policy-{organization}.json", dict(organization={"allow": [action]}, groups={}, members={owner: {"scopes": {"allow": [action]}}},
         entitlements=[dict(actorId=owner, action=action, effect="allow", resource=route(organization, action))]))
 else:

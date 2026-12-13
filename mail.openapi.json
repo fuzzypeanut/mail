@@ -6,7 +6,7 @@
   "description": "Native Mail application API. Every operation verifies the Gateway's delegated proof with the Authorization service and is scoped to the member's own accounts in the current organization."
  },
  "paths": {
-  "/api/v1/plugins/org.example.mail/accounts/access/recipients": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/access/recipients": {
    "post": {
     "operationId": "searchShareRecipients",
     "description": "Find eligible recipients for the specified resource. Requires current resource ownership.",
@@ -48,7 +48,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/providers": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/providers": {
    "get": {
     "operationId": "listProviders",
     "summary": "Operator-approved mail providers and whether user-entered public hosts are allowed",
@@ -74,7 +74,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/accounts": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts": {
    "get": {
     "operationId": "listAccounts",
     "summary": "The member's mail accounts with connection and synchronization status",
@@ -234,7 +234,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/accounts/test": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/test": {
    "post": {
     "operationId": "testAccount",
     "summary": "Test IMAP login and SMTP authentication without saving",
@@ -271,7 +271,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/accounts/sync": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/sync": {
    "post": {
     "operationId": "requestSync",
     "summary": "Request synchronization now",
@@ -308,7 +308,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/folders": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/folders": {
    "get": {
     "operationId": "listFolders",
     "summary": "Folders with roles and counts",
@@ -461,7 +461,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/messages": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/messages": {
    "get": {
     "operationId": "listMessages",
     "summary": "Cursor-paginated messages for a folder, a unified view or a search",
@@ -597,7 +597,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/message": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/message": {
    "get": {
     "operationId": "readMessage",
     "summary": "Message with sanitized HTML, text, attachments and invitation summary",
@@ -634,7 +634,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/thread": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/thread": {
    "get": {
     "operationId": "readConversation",
     "summary": "Messages in the same conversation",
@@ -671,7 +671,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/attachment": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/attachment": {
    "get": {
     "operationId": "readAttachmentChunk",
     "summary": "One base64 chunk of at most 2 MiB of an attachment",
@@ -724,7 +724,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/remote-image": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/remote-image": {
    "post": {
     "operationId": "readRemoteImage",
     "summary": "Fetch one blocked remote image after the reader's explicit consent, through the Mail service",
@@ -775,7 +775,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/messages/flags": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/messages/flags": {
    "post": {
     "operationId": "changeFlags",
     "summary": "Read, starred, label and snooze changes",
@@ -812,7 +812,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/messages/move": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/messages/move": {
    "post": {
     "operationId": "moveMessages",
     "summary": "Move to a folder or standard role, creating standard folders when needed",
@@ -849,7 +849,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/messages/delete": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/messages/delete": {
    "post": {
     "operationId": "deleteMessages",
     "summary": "Permanently delete messages from the server",
@@ -886,7 +886,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/drafts": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/drafts": {
    "get": {
     "operationId": "listDrafts",
     "summary": "Drafts being edited",
@@ -947,7 +947,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/draft": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/draft": {
    "get": {
     "operationId": "readDraft",
     "summary": "Draft with attachments",
@@ -1083,7 +1083,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/draft/attachments": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/draft/attachments": {
    "post": {
     "operationId": "beginAttachment",
     "summary": "Declare an attachment upload",
@@ -1131,7 +1131,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/draft/attachment": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/draft/attachment": {
    "put": {
     "operationId": "uploadAttachmentChunk",
     "summary": "Append one sequential base64 chunk",
@@ -1222,7 +1222,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/preferences": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/preferences": {
    "get": {
     "operationId": "readPreferences",
     "summary": "Reading and sending preferences, signatures and templates",
@@ -1294,7 +1294,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/send": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/send": {
    "post": {
     "operationId": "send",
     "summary": "Queue the draft for delivery once; a repeated request returns the original submission",
@@ -1331,7 +1331,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/submissions": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/submissions": {
    "get": {
     "operationId": "listSubmissions",
     "summary": "Outbox and recent delivery status",
@@ -1357,7 +1357,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/submission/cancel": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/submission/cancel": {
    "post": {
     "operationId": "cancelSubmission",
     "summary": "Cancel a queued or scheduled submission and return the draft to editing",
@@ -1394,7 +1394,7 @@
     ]
    }
   },
-  "/api/v1/plugins/org.example.mail/submission/retry": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/submission/retry": {
    "post": {
     "operationId": "retrySubmission",
     "summary": "Explicitly send again after failure; unknown outcomes require confirmPossibleDuplicate",
@@ -1442,7 +1442,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/invitation/respond": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/invitation/respond": {
    "post": {
     "operationId": "respondToInvitation",
     "summary": "Send an iTIP REPLY for a meeting invitation",
@@ -1479,7 +1479,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/scheduling/senders": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/senders": {
    "get": {
     "operationId": "listSchedulingSenders",
     "summary": "Sender identities the member may send scheduling messages from",
@@ -1519,7 +1519,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/scheduling/messages": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/messages": {
    "post": {
     "operationId": "submitSchedulingMessage",
     "summary": "Submit one iTIP REQUEST, CANCEL or REPLY under a caller-chosen operation identifier",
@@ -1566,7 +1566,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/scheduling/message": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/message": {
    "get": {
     "operationId": "getSchedulingMessage",
     "summary": "Current delivery state of the member's operation",
@@ -1598,7 +1598,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/scheduling/message/resubmit": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/message/resubmit": {
    "post": {
     "operationId": "resubmitSchedulingMessage",
     "summary": "Deliberate, member-authorized resubmission of the same stored message",
@@ -1647,7 +1647,7 @@
     }
    }
   },
-  "/api/v1/plugins/org.example.mail/scheduling/replies": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/replies": {
    "get": {
     "operationId": "listSchedulingReplies",
     "summary": "iTIP REPLY attendance claims received by email, in durable cursor order",
