@@ -316,6 +316,12 @@ class Host(http.server.BaseHTTPRequestHandler):
             BINDINGS.clear()
             BINDINGS.update(json.loads(self.rfile.read(length) or b"{}"))
             self.reply(204, b"", "text/plain")
+        elif self.path == "/fixture/deliver":
+            # TEST FIXTURE ONLY: Bob sends Alice a new message through the test mail server's real SMTP.
+            length = int(self.headers.get("Content-Length") or 0)
+            request = json.loads(self.rfile.read(length))
+            mail.smtp_send("bob", mail.message(request["subject"], body=request["body"]))
+            self.reply(204, b"", "text/plain")
         else:
             self.proxy()
 
