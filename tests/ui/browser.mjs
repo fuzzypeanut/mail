@@ -1,7 +1,7 @@
 // Chromium verification of the Mail module mounted under the Shell CSP against the real Mail service.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {readFile, stat} from 'node:fs/promises'
+import {readFile, stat, writeFile} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
 
 const origin = 'http://localhost:8080'
@@ -398,6 +398,119 @@ try {
   await plain.getByRole('button', {name: 'Discard draft'}).click()
   await plain.getByRole('button', {name: 'Discard', exact: true}).click()
   pass('without the Files capability, Mail hides Attach from Files and Save to Files and keeps local attachments working')
+
+  // M4-02 new-mail notifications. Runs last: it ends by withdrawing Alice's Mail permission.
+  {
+    const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
+    await context.addInitScript(() => {
+      // TEST INSTRUMENTATION ONLY: headless Chromium has no notification UI or permission prompt. This records each
+      // Notification the module creates and lets the test set the browser permission, the prompt's answer and
+      // whether the page is in the background.
+      const state = window.__fpNotify = {permission: 'default', answer: 'denied', hidden: false, prompts: 0, shown: []}
+      class RecordingNotification {
+        static get permission() { return state.permission }
+        static async requestPermission() { state.prompts++; state.permission = state.answer; return state.answer }
+        constructor(title, options) { state.shown.push({title, options: JSON.parse(JSON.stringify(options ?? {}))}) }
+      }
+      Object.defineProperty(window, 'Notification', {value: RecordingNotification, configurable: true, writable: true})
+      Object.defineProperty(document, 'hidden', {get: () => state.hidden, configurable: true})
+    })
+    const watch = await context.newPage()
+    watch.on('pageerror', error => failures.push(error.message))
+    watch.on('request', request => { if (!/^(blob|data):/.test(request.url()) && !request.url().startsWith(origin)) external.push(request.url()) })
+    await watch.goto(origin + '/')
+    await watch.locator('html[data-mounted=true]').waitFor()
+    current = watch
+    await reveal(watch, 'Plain hello', 60)
+    const browserState = values => watch.evaluate(values => Object.assign(window.__fpNotify, values), values)
+    const shown = () => watch.evaluate(() => window.__fpNotify.shown)
+    const preference = () => watch.evaluate(async () => (await (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/preferences',
+      {headers: {'X-FP-Organization': 'org-first'}})).json()).value.notifications)
+    const deliver = async subject => {
+      const response = await watch.request.post(origin + '/fixture/deliver', {data: {subject, body: `Private body of ${subject}`}})
+      assert.equal(response.status(), 204)
+    }
+    // The row is rendered after the list update that runs the notification decision.
+    const arrive = async subject => {
+      await deliver(subject)
+      await watch.getByRole('button', {name: 'Check for new mail'}).click()
+      await reveal(watch, subject, 120)
+    }
+    const settings = async checked => {
+      await watch.getByRole('button', {name: 'Mail settings'}).click()
+      const box = watch.getByRole('checkbox', {name: /Notify me about new Inbox mail/})
+      if (checked) await box.check(); else await box.uncheck()
+      await watch.getByRole('button', {name: 'Save settings'}).click()
+      await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
+      await watch.locator('.mail-sheet').getByRole('button', {name: 'Close'}).click()
+      assert.equal(await preference(), checked)
+    }
+
+    assert.equal(await preference(), false, 'notifications are off by default')
+    await browserState({permission: 'granted', hidden: true})
+    await arrive('Notify without opt-in')
+    assert.deepEqual(await shown(), [], 'no notification without opt-in, even with browser permission granted')
+    pass('without opt-in, new Inbox mail in a background page raised no notification')
+
+    await browserState({permission: 'default', answer: 'denied'})
+    await watch.getByRole('button', {name: 'Mail settings'}).click()
+    const box = watch.getByRole('checkbox', {name: /Notify me about new Inbox mail/})
+    await box.click()
+    await watch.locator('.mail-sheet').getByRole('alert').getByText('Your browser blocked notifications for this site.').waitFor()
+    assert.equal(await box.isChecked(), false, 'a refused browser prompt leaves notifications off')
+    await browserState({answer: 'granted'})
+    await box.click()
+    await watch.waitForFunction(() => window.__fpNotify.prompts === 2)
+    assert.equal(await box.isChecked(), true)
+    await watch.getByRole('button', {name: 'Save settings'}).click()
+    await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
+    await watch.locator('.mail-sheet').getByRole('button', {name: 'Close'}).click()
+    assert.equal(await preference(), true)
+    assert.equal(await watch.evaluate(() => window.__fpNotify.prompts), 2, 'opting in asked the browser for permission')
+    await arrive('Notify after opt-in')
+    await watch.waitForFunction(() => window.__fpNotify.shown.length === 1)
+    const [first] = await shown()
+    assert.equal(first.title, 'Bob Example', 'the sender')
+    assert.deepEqual(Object.keys(first.options).sort(), ['body', 'tag'])
+    assert.equal(first.options.body, 'Notify after opt-in', 'the subject')
+    assert.ok(!JSON.stringify(first).includes('Private body'), 'the message body is not disclosed')
+    assert.ok(!JSON.stringify(first).includes('@example.test'), 'no address is disclosed when the sender has a name')
+    pass('explicit opt-in asked for browser permission (a refusal left it off) and new mail raised one notification with only sender and subject')
+
+    await browserState({hidden: false})
+    await arrive('Notify while visible')
+    await browserState({hidden: true, permission: 'denied'})
+    await arrive('Notify after browser permission withdrawn')
+    assert.equal((await shown()).length, 1)
+    pass('no notification while Mail is in the foreground or after the browser permission was withdrawn')
+
+    await browserState({permission: 'granted'})
+    await settings(false)
+    await arrive('Notify after opt-out')
+    assert.equal((await shown()).length, 1)
+    await settings(true)
+    assert.equal(await watch.evaluate(() => window.__fpNotify.prompts), 2, 'permission already granted: no new prompt')
+    await arrive('Notify after opting in again')
+    await watch.waitForFunction(() => window.__fpNotify.shown.length === 2)
+    assert.equal((await shown())[1].options.body, 'Notify after opting in again')
+    pass('opting out stopped notifications; opting in again resumed them')
+
+    // run.sh installs a real Authorization policy without Alice when asked.
+    const refused = watch.waitForResponse(response => response.url().includes('/plugins/org.fuzzypeanut.mail/') && response.status() === 403,
+      {timeout: 180000})
+    await writeFile('/evidence/withdraw-requested', '')
+    for (let i = 0; !(await stat('/evidence/withdrawn').catch(() => null)); i++) {
+      assert.ok(i < 120, 'the fixture withdrew Mail permission')
+      await watch.waitForTimeout(1000)
+    }
+    await refused
+    await deliver('Notify after access withdrawn')
+    await watch.waitForTimeout(45000)
+    assert.equal((await shown()).length, 2, 'no notification after Mail access was withdrawn')
+    assert.equal(await watch.locator('.mail-row', {hasText: 'Notify after access withdrawn'}).count(), 0)
+    await context.close()
+    pass('after Authorization withdrew Mail access, requests were refused and new mail raised no notification')
+  }
 
   assert.deepEqual(failures, [], 'no page errors')
   assert.deepEqual(external, [], 'no external requests')

@@ -50,10 +50,13 @@
     const doc = new DOMParser().parseFromString(html, 'text/html')
     return [...doc.body.querySelectorAll('p')].map(p => p.textContent ?? '').join('\n') || doc.body.textContent || ''
   }
-  async function notifications(enabled: boolean) {
+  async function notifications(input: HTMLInputElement) {
+    const enabled = input.checked
     if (enabled && typeof Notification !== 'undefined' && Notification.permission !== 'granted') {
       const permission = await Notification.requestPermission()
-      if (permission !== 'granted') { draft.notifications = false; error = 'Your browser blocked notifications for this site.'; return }
+      // The preference may already be false, so reset the box directly rather than through the binding.
+      if (permission !== 'granted') { input.checked = false; draft.notifications = false; error = 'Your browser blocked notifications for this site.'; return }
+      error = ''
     }
     draft.notifications = enabled
   }
@@ -88,7 +91,7 @@
     </fieldset>
     <fieldset>
       <legend>Notifications</legend>
-      <label class="mail-check"><input type="checkbox" checked={draft.notifications} onchange={event => notifications(event.currentTarget.checked)} />
+      <label class="mail-check"><input type="checkbox" checked={draft.notifications} onchange={event => notifications(event.currentTarget)} />
         Notify me about new Inbox mail while Mail is open in the background</label>
       <p class="mail-hint">Notifications show only the sender and subject, and stay on this device.</p>
     </fieldset>
