@@ -19,7 +19,7 @@ from email.message import EmailMessage
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from uuid import uuid4
+from uuid import NAMESPACE_DNS, uuid4, uuid5
 
 root = Path("/fixture")
 state_file = root / "mail-state.json"
@@ -30,6 +30,8 @@ WORKLOAD = "fp.workload." + "0" * 64
 base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
 PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "perf")}
+# Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
+LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
 
 def write(name, value):
     (root / name).write_text(value if isinstance(value, str) else json.dumps(value))
@@ -80,6 +82,7 @@ def prepare():
     write("policy-org-first", policy("org-first", [alice_actor, other_actor]))
     write("policy-org-first-revoked", policy("org-first", [other_actor]))
     write("policy-org-second", policy("org-second", [alice_actor]))
+    write("policy-org-second-load", policy("org-second", [alice_actor, *LOAD_ACTORS]))
     # Scoped group membership (Calendar Increment 2 Authorization contract): mail-team is admitted for Mail.
     for name, groups in (("policy-org-first-groups", ["mail-team"]), ("policy-org-first-groups-withdrawn", [])):
         grouped = policy("org-first", [alice_actor, other_actor])
@@ -1036,9 +1039,9 @@ def performance():
     seeded = time.time() - started
     started = time.time()
     created = api("POST", "/accounts", dict(displayName="Perf Example", email="perf@example.test", provider="dovecot", username="perf@example.test",
-                 password="perf-secret"), who=alice_actor, org="org-second", expected=201)
+                 password="perf-secret"), who=alice_actor, org="org-first", expected=201)
     account = created["id"]
-    perf = dict(who=alice_actor, org="org-second")
+    perf = dict(who=alice_actor, org="org-first")
     def inbox_count():
         f = folder(account, role="inbox", **perf)
         return f and f["cached"]
@@ -1114,10 +1117,163 @@ def performance():
     print("MEASURE " + json.dumps(result))
     print("PASS 10,200-message Dovecot mailbox synchronized, paginated and searched; CONDSTORE flag delta, SPECIAL-USE roles and MOVE into the special-use archive verified")
 
+def dovecot_login(user):
+    """Dovecot (test-only image) accepts any user name with the fixture password and creates the mailbox on first login."""
+    connection = imaplib.IMAP4_SSL("dovecot", 31993, ssl_context=server_tls())
+    connection.login(user, "perf-secret")
+    return connection
+
+def percentiles(values):
+    import statistics
+    values = sorted(values)
+    return dict(p50=round(statistics.median(values), 1), p95=round(values[max(0, int(len(values) * 0.95) - 1)], 1), max=round(values[-1], 1))
+
+def server_keywords(user, subject):
+    connection = dovecot_login(user)
+    try:
+        connection.select("INBOX")
+        _, found = connection.uid("SEARCH", None, f'HEADER Subject "{subject}"')
+        _, fetched = connection.uid("FETCH", found[0].split()[0], "(FLAGS)")
+        return set(imaplib.ParseFlags(fetched[0])) - {b"\\Seen", b"\\Recent", b"\\Flagged", b"\\Answered"}
+    finally:
+        connection.logout()
+
+def labels():
+    """M2-07: labels as IMAP keywords against Dovecot, which advertises \\* in PERMANENTFLAGS; hidden on GreenMail, which does not."""
+    connection = dovecot_login("labels@example.test")
+    connection.select("INBOX")
+    permanent = connection.response("PERMANENTFLAGS")[1]
+    assert permanent and b"\\*" in permanent[0], permanent
+    for n in range(3):
+        connection.append("INBOX", None, None, message(f"Label {n}", to=("labels",)).as_bytes())
+    connection.logout()
+    created = api("POST", "/accounts", dict(displayName="Labels Example", email="labels@example.test", provider="dovecot",
+                  username="labels@example.test", password="perf-secret"), expected=201)
+    account = created["id"]
+    assert settled(account)["keywordsSupported"] is True
+    inbox = folder(account, role="inbox")
+    items = {i["subject"]: i for i in all_pages({"folder": inbox["id"]})}
+    assert sorted(items) == ["Label 0", "Label 1", "Label 2"], sorted(items)
+    ids = lambda *names: [items[n]["id"] for n in names]
+    def server_ids(name):
+        return {i["subject"] for i in all_pages({"view": "all", "account": account, "label": name})}
+    api("POST", "/messages/flags", dict(ids=ids("Label 0", "Label 1"), addLabel="Project-X"))
+    assert server_keywords("labels@example.test", "Label 0") == {b"Project-X"}
+    assert server_keywords("labels@example.test", "Label 1") == {b"Project-X"}
+    assert server_ids("Project-X") == {"Label 0", "Label 1"}
+    print("PASS label stored on Dovecot as an IMAP keyword and listed by the label filter")
+    # Another mail client adds a keyword; synchronization brings it into Mail.
+    connection = dovecot_login("labels@example.test")
+    connection.select("INBOX")
+    _, found = connection.uid("SEARCH", None, 'HEADER Subject "Label 2"')
+    connection.uid("STORE", found[0].split()[0], "+FLAGS", "(Followup)")
+    connection.logout()
+    settled(account)
+    assert server_ids("Followup") == {"Label 2"}
+    api("POST", "/messages/flags", dict(ids=ids("Label 0"), removeLabel="Project-X"))
+    assert server_keywords("labels@example.test", "Label 0") == set()
+    settled(account)
+    assert server_ids("Project-X") == {"Label 1"}
+    for bad in ("\\Seen", "two words", "(paren)", ""):
+        api("POST", "/messages/flags", dict(ids=ids("Label 1"), addLabel=bad), expected=400)
+    print("PASS keyword set by another client synchronized; label removal round-tripped; system flags and invalid keywords refused")
+    connection = imap_login("dave")
+    connection.select("INBOX")
+    permanent = connection.response("PERMANENTFLAGS")[1]
+    connection.logout()
+    assert not permanent[0] or b"\\*" not in permanent[0], permanent
+    greenmail_account = api("POST", "/accounts", dict(ACCOUNT, email="dave@example.test", username="dave@example.test",
+                            displayName="Dave Example", password=PASSWORDS["dave"]), expected=201)["id"]
+    assert settled(greenmail_account)["keywordsSupported"] is False
+    print("PASS labels hidden for a GreenMail account whose PERMANENTFLAGS lacks \\*")
+
+def labels_verify():
+    connection = dovecot_login("perf@example.test")
+    connection.select("INBOX")
+    _, found = connection.uid("SEARCH", None, "KEYWORD Browser-label")
+    connection.logout()
+    assert len(found[0].split()) == 1, found
+    print("PASS label added in the browser stored on Dovecot as an IMAP keyword")
+
+def accounts_load():
+    """M2-10: many separate actors, each with its own Dovecot account, synchronizing and querying at once."""
+    import threading
+    per_account = 500
+    body = ("Weekly household notes mentioning harbor, meadow and copper. " * 8).encode()
+    def seed(n):
+        connection = dovecot_login(f"load{n:02d}@example.test")
+        for m in range(per_account):
+            raw = (f"From: Sender {m % 13} <sender{m % 13}@example.test>\r\nTo: load{n:02d}@example.test\r\nSubject: Account {n:02d} item {m:03d}\r\n"
+                   f"Message-ID: <load{n:02d}-{m}@example.test>\r\nDate: {email.utils.format_datetime(email.utils.localtime() - __import__('datetime').timedelta(minutes=m))}\r\n"
+                   "Content-Type: text/plain; charset=utf-8\r\n\r\n").encode() + body + f" acct{n:02d}word{m}\r\n".encode()
+            connection.append("INBOX", "(\\Seen)" if m % 4 else None, None, raw)
+        connection.logout()
+    started = time.time()
+    threads = [threading.Thread(target=seed, args=(n,)) for n in range(len(LOAD_ACTORS))]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    seeded = time.time() - started
+    accounts, errors = {}, []
+    def create(n, who):
+        try:
+            accounts[n] = api("POST", "/accounts", dict(displayName=f"Load {n:02d}", email=f"load{n:02d}@example.test", provider="dovecot",
+                              username=f"load{n:02d}@example.test", password="perf-secret"), who=who, org="org-second", expected=201)["id"]
+        except Exception as error:  # noqa: BLE001 - recorded and asserted below
+            errors.append(repr(error))
+    started = time.time()
+    threads = [threading.Thread(target=create, args=(n, who)) for n, who in enumerate(LOAD_ACTORS)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert not errors, errors
+    created_seconds = time.time() - started
+    pending = set(accounts)
+    while pending:
+        for n in sorted(pending):
+            inbox = folder(accounts[n], role="inbox", who=LOAD_ACTORS[n], org="org-second")
+            if inbox and inbox["cached"] >= per_account:
+                pending.discard(n)
+        assert time.time() - started < 900, f"accounts not synchronized within 15 minutes: {sorted(pending)}"
+        time.sleep(1)
+    synced_seconds = time.time() - started
+    # Each actor sees only its own account and its own messages.
+    for n, who in enumerate(LOAD_ACTORS):
+        mine = api("GET", "/accounts", who=who, org="org-second")["items"]
+        assert [a["email"] for a in mine] == [f"load{n:02d}@example.test"], mine
+    query = {"view": "all", "q": "Account 01 item 007"}
+    assert api("GET", "/messages", params=query, who=LOAD_ACTORS[0], org="org-second")["items"] == []
+    assert [i["subject"] for i in api("GET", "/messages", params=query, who=LOAD_ACTORS[1], org="org-second")["items"]] == ["Account 01 item 007"]
+    timings = []
+    def client(n, who):
+        try:
+            inbox = folder(accounts[n], role="inbox", who=who, org="org-second")
+            for i in range(10):
+                t = time.time()
+                if i % 2:
+                    found = api("GET", "/messages", params={"view": "all", "q": f"Account {n:02d} item {i * 37:03d}", "limit": 50}, who=who, org="org-second")["items"]
+                else:
+                    found = api("GET", "/messages", params={"folder": inbox["id"], "limit": 100}, who=who, org="org-second")["items"]
+                timings.append((time.time() - t) * 1000)
+                assert found and all(f["accountId"] == accounts[n] for f in found), (n, i)
+        except Exception as error:  # noqa: BLE001 - recorded and asserted below
+            errors.append(repr(error))
+    threads = [threading.Thread(target=client, args=(n, who)) for n, who in enumerate(LOAD_ACTORS)]
+    started = time.time()
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert not errors, errors
+    result = dict(server="Dovecot 2.4.2", actors=len(LOAD_ACTORS), accounts=len(accounts), messages_per_account=per_account,
+                  seed_seconds=round(seeded, 1), create_all_seconds=round(created_seconds, 1), all_inboxes_synchronized_seconds=round(synced_seconds, 1),
+                  concurrent_requests=len(timings), concurrent_wall_seconds=round(time.time() - started, 1), concurrent_ms=percentiles(timings))
+    print("MEASURE " + json.dumps(result))
+    print(f"PASS {len(LOAD_ACTORS)} separate actors each connected their own Dovecot account at once, synchronized {per_account} messages each, "
+          "saw only their own account and messages, and listed and searched concurrently without errors")
+
 def ui_seed():
     wait(server_ready, "the fixture mail server", 120)
     seed_messages(bulk=30)
-    print("PASS synthetic mailbox seeded for the browser run")
+    # A second account for the multiple-accounts scenario (M2-01).
+    smtp_send("bob", message("Dave only", to=("dave",), body="Only in Dave's mailbox."))
+    print("PASS synthetic mailboxes seeded for the browser run")
 
 def ui_verify():
     got = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Browser compose"], "browser message delivery")
@@ -1136,6 +1292,7 @@ def ui_verify():
 phases = dict(sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
-              scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials, withdrawn=withdrawn, reinstated=reinstated, performance=performance)
+              scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
+              labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

@@ -161,6 +161,9 @@ try {
   await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Star'}).click()
   for (const subject of chosen) await row(tab, subject).locator('.mail-star.on').waitFor()
   pass('bulk selection and bulk star')
+  // GreenMail does not advertise \* in PERMANENTFLAGS, so labels are not offered (M2-07).
+  assert.equal(await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 0)
+  pass('labels hidden when no account permits custom IMAP keywords')
 
   await tab.getByRole('searchbox', {name: 'Search mail'}).fill('pineapples')
   await tab.keyboard.press('Enter')
@@ -398,6 +401,45 @@ try {
   await plain.getByRole('button', {name: 'Discard draft'}).click()
   await plain.getByRole('button', {name: 'Discard', exact: true}).click()
   pass('without the Files capability, Mail hides Attach from Files and Save to Files and keeps local attachments working')
+
+  // Multiple accounts (M2-01): a second mailbox joins the unified Inbox; each account's Inbox shows only its own mail.
+  await unbound.getByRole('button', {name: 'Add account'}).click()
+  await unbound.getByLabel('Your name').fill('Dave Example')
+  await unbound.getByLabel('Email address').fill('dave@example.test')
+  await unbound.getByLabel('Password', {exact: true}).fill('dave-secret')
+  await unbound.getByRole('button', {name: 'Connect', exact: true}).click()
+  const allInboxes = unbound.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name: /^All inboxes/})
+  await allInboxes.waitFor({timeout: 60000})
+  await allInboxes.click()
+  await unbound.getByRole('heading', {name: 'Inbox'}).waitFor()
+  const daveRow = await reveal(unbound, 'Dave only', 120)
+  assert.equal((await daveRow.locator('.mail-account-tag').innerText()).trim(), 'dave')
+  assert.equal((await (await reveal(unbound, 'Plain hello')).locator('.mail-account-tag').innerText()).trim(), 'alice')
+  await unbound.screenshot({path: `${shots}/11-all-inboxes.png`})
+  const listed = async () => {
+    const seen = new Set()
+    const list = unbound.locator('.mail-list')
+    await list.evaluate(el => { el.scrollTop = 0 })
+    for (let i = 0; i < 200; i++) {
+      for (const text of await unbound.locator('.mail-row .mail-row-subject').allInnerTexts()) seen.add(text.replace(/^Unread\.\s*/, '').trim())
+      const end = await list.evaluate(el => { el.scrollBy(0, el.clientHeight * 0.8); return el.scrollTop + el.clientHeight >= el.scrollHeight - 2 })
+      await unbound.waitForTimeout(80)
+      if (end && await unbound.locator('.mail-row').last().getAttribute('aria-setsize') !== '-1') break
+    }
+    return seen
+  }
+  const accountInbox = email => unbound.getByRole('region', {name: email}).getByRole('button', {name: /^Inbox/})
+  await accountInbox('dave@example.test').click()
+  await row(unbound, 'Dave only').waitFor()
+  const daves = await listed()
+  assert.deepEqual([...daves], ['Dave only'], 'Dave\'s Inbox lists only Dave\'s mail')
+  assert.equal(await unbound.locator('.mail-account-tag').count(), 0, 'no account tag inside one account')
+  await unbound.screenshot({path: `${shots}/12-account-inbox.png`})
+  await accountInbox('alice@example.test').click()
+  await reveal(unbound, 'Plain hello')
+  const alices = await listed()
+  assert.ok(alices.has('Plain hello') && alices.has('Rich newsletter') && !alices.has('Dave only'), [...alices].join(', '))
+  pass('a second account joined through Add account; All inboxes showed both accounts\' mail with account tags; each account\'s Inbox listed only its own mail')
 
   assert.deepEqual(failures, [], 'no page errors')
   assert.deepEqual(external, [], 'no external requests')

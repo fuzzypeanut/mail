@@ -93,27 +93,47 @@ start_mail
 on_failure() { docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
 run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 
+# Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
+start_host() {
+    docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
+        -v "${FP_TEST_DIST:-$PWD/components/mail/dist}:/dist:ro" -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
+}
+evidence=${FP_MAIL_SCREENSHOTS:-$root/evidence}
+browse() {
+    mkdir -p "$evidence"
+    docker run --rm --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$tests/ui/$1:/fixture-test/mail.mjs:ro" \
+        -v "$evidence:/evidence" --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" mail.mjs \
+        || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
+    docker rm -f "$project-host" >/dev/null
+}
+# Runs a phase while sampling the Mail container's CPU and memory every 5 s.
+measured() {
+    ( while docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$project-mail" 2>/dev/null; do sleep 5; done ) > "$root/stats" &
+    sampler=$!
+    run_phase "$1"
+    kill "$sampler" 2>/dev/null || true
+    awk -v phase="$1" '{gsub("%","",$1); cpu+=$1; if ($1>max) max=$1; split($2,m,"MiB"); if (m[1]+0>mem) mem=m[1]+0; n++} END {printf "MEASURE {\"phase\": \"%s\", \"mail_cpu_avg_percent\": %.1f, \"mail_cpu_peak_percent\": %.1f, \"mail_memory_peak_mib\": %.1f, \"samples\": %d}\n", phase, cpu/n, max, mem, n}' "$root/stats"
+}
+
 if [ "${FP_TEST_SUITE:-api}" = performance ]; then
+    # org-second gains 20 synthetic members, each connecting its own Dovecot account in accounts_load.
+    run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-load
     docker run -d --name "$project-dovecot" --network "$network" --network-alias dovecot --memory 512m --cpus 1 \
         -e USER_PASSWORD=perf-secret -v "$root/mailserver/dovecot.crt:/etc/dovecot/ssl/tls.crt:ro" \
         -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" -v "$tests/dovecot-special-use.conf:/etc/dovecot/conf.d/zz-special-use.conf:ro" "$dovecot" >/dev/null
-    ( while docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$project-mail" 2>/dev/null; do sleep 5; done ) > "$root/stats" &
-    sampler=$!
-    run_phase performance || true
-    kill "$sampler" 2>/dev/null || true
-    awk '{gsub("%","",$1); cpu+=$1; if ($1>max) max=$1; split($2,m,"MiB"); if (m[1]+0>mem) mem=m[1]+0; n++} END {printf "MEASURE {\"mail_cpu_avg_percent\": %.1f, \"mail_cpu_peak_percent\": %.1f, \"mail_memory_peak_mib\": %.1f, \"samples\": %d}\n", cpu/n, max, mem, n}' "$root/stats"
+    measured performance
+    run_phase labels
+    measured accounts_load
+    start_host
+    browse scroll.mjs
+    run_phase labels_verify
+    echo 'PASS Mail performance verification'
     exit 0
 fi
 if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     run_phase ui_seed
-    docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
-        -v "${FP_TEST_DIST:-$PWD/components/mail/dist}:/dist:ro" -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
-    evidence=${FP_MAIL_SCREENSHOTS:-$root/evidence}
-    mkdir -p "$evidence"
-    docker run --rm --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$tests/ui/browser.mjs:/fixture-test/mail.mjs:ro" \
-        -v "$evidence:/evidence" --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" mail.mjs \
-        || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
-    docker rm -f "$project-host" >/dev/null
+    start_host
+    browse browser.mjs
     run_phase ui_verify
     echo 'PASS Mail browser verification'
     exit 0
