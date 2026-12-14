@@ -1,5 +1,5 @@
 // Chromium through the real signed Shell: Mail and Files, both signed and controller-deployed in one organization,
-// exchanging content through org.example.files.resources with the member's own session. Synthetic data only.
+// exchanging content through org.fuzzypeanut.files.resources with the member's own session. Synthetic data only.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
@@ -9,8 +9,8 @@ const origin = process.env.MAIL_APP_ORIGIN
 const admin = process.env.MAIL_ADMIN_ORIGIN
 const organization = process.env.MAIL_ORGANIZATION
 assert.ok(origin && organization, 'Supply the isolated Shell origin and organization')
-const mail = origin + '/apps/' + encodeURIComponent(organization) + '/org.example.mail'
-const files = origin + '/apps/' + encodeURIComponent(organization) + '/org.example.files'
+const mail = origin + '/apps/' + encodeURIComponent(organization) + '/org.fuzzypeanut.mail'
+const files = origin + '/apps/' + encodeURIComponent(organization) + '/org.fuzzypeanut.files'
 const shots = '/evidence'
 const pass = text => console.log('PASS ' + text)
 const CHUNK = 4128768
@@ -45,7 +45,7 @@ try {
     let payload
     if (raw) { headers['Content-Type'] = 'application/octet-stream'; payload = Uint8Array.from(atob(raw), c => c.charCodeAt(0)) }
     else if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body) }
-    const response = await fetch('/api/v1/plugins/org.example.files' + path, {method, headers, body: payload, credentials: 'same-origin'})
+    const response = await fetch('/api/v1/plugins/org.fuzzypeanut.files' + path, {method, headers, body: payload, credentials: 'same-origin'})
     return {status: response.status, body: await response.json().catch(() => null)}
   }, [organization, method, path, body, raw])
   const ok = async (...args) => { const r = await filesApi(...args); assert.ok(r.status < 300, `${args[0]} ${args[1]} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body }
@@ -105,7 +105,7 @@ try {
   await compose.getByRole('list', {name: 'Attachments'}).getByText('interop.bin', {exact: true}).waitFor({timeout: 60000})
   await tab.waitForFunction(() => !document.querySelector('.mail-uploads progress'), null, {timeout: 120000})
   // Mail's own record, not only the page: the draft holds the complete copy.
-  const mailApi = path => tab.evaluate(async ([organization, path]) => (await fetch('/api/v1/plugins/org.example.mail' + path,
+  const mailApi = path => tab.evaluate(async ([organization, path]) => (await fetch('/api/v1/plugins/org.fuzzypeanut.mail' + path,
     {headers: {'X-FP-Organization': organization, Accept: 'application/json'}})).json(), [organization, path])
   const drafts = await mailApi('/drafts')
   const draftId = (drafts.items ?? drafts).find(d => d.subject === 'Signed Files attachment').id
@@ -123,7 +123,7 @@ try {
   assert.equal(await compose.getByRole('list', {name: 'Attachments'}).locator('li').count(), 1, 'the refused file left no attachment')
   pass('a file whose access ended between listing and transfer was refused at transfer time and left nothing in the draft')
 
-  const submitted = tab.waitForResponse(r => r.url().endsWith('/api/v1/plugins/org.example.mail/send') && r.request().method() === 'POST', {timeout: 60000})
+  const submitted = tab.waitForResponse(r => r.url().endsWith('/api/v1/plugins/org.fuzzypeanut.mail/send') && r.request().method() === 'POST', {timeout: 60000})
   await compose.getByRole('button', {name: 'Send', exact: true}).click()
   const response = await submitted
   assert.ok(response.ok(), `send returned ${response.status()} ${await response.text().catch(() => '')}`)
@@ -150,7 +150,7 @@ try {
   const saved = listing.items.filter(i => i.name.startsWith('minutes'))
   assert.deepEqual(saved.map(i => i.name).sort(), ['minutes (1).pdf', 'minutes.pdf'])
   for (const item of saved) {
-    assert.deepEqual(item.source, {provider: 'org.example.mail', label: 'Mail attachment'})
+    assert.deepEqual(item.source, {provider: 'org.fuzzypeanut.mail', label: 'Mail attachment'})
     assert.equal(sha256(await download(item.reference.id)), expected.sha256, 'identical bytes in Files')
   }
   await tab.screenshot({path: `${shots}/interop-03-saved.png`})

@@ -33,9 +33,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
 use uuid::Uuid;
 
-pub const PLUGIN: &str = "org.example.mail";
-pub const ACTION: &str = "org.example.mail.mailbox";
-pub const PREFIX: &str = "/api/v1/plugins/org.example.mail";
+pub const PLUGIN: &str = "org.fuzzypeanut.mail";
+pub const ACTION: &str = "org.fuzzypeanut.mail.mailbox";
+pub const PREFIX: &str = "/api/v1/plugins/org.fuzzypeanut.mail";
 const BUNDLE: &str = "/run/fp/workload";
 /// Operator-approved inputs delivered by the deployment controller for the manifest's
 /// `secretRefs: [mail-credential-key]` and `egressProfiles: [mail-destinations]`.

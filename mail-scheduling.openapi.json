@@ -3,10 +3,10 @@
   "info": {
     "title": "FuzzyPeanut Mail scheduling delivery",
     "version": "1.0.0",
-    "description": "Capability org.example.mail.scheduling 1.0.0, provided by org.example.mail on its mailbox route. A consuming application's browser module calls it through the Shell Gateway with the signed-in member's session, only after a deliberate member action. Mail re-authorizes the member, organization and sending account on every call and delivers through its existing submission pipeline and operator-approved transport. Specification: prds/mail-calendar-delivery.md."
+    "description": "Capability org.fuzzypeanut.mail.scheduling 1.0.0, provided by org.fuzzypeanut.mail on its mailbox route. A consuming application's browser module calls it through the Shell Gateway with the signed-in member's session, only after a deliberate member action. Mail re-authorizes the member, organization and sending account on every call and delivers through its existing submission pipeline and operator-approved transport. Specification: prds/mail-calendar-delivery.md."
   },
   "paths": {
-    "/api/v1/plugins/org.example.mail/scheduling/senders": {
+    "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/senders": {
       "get": {
         "operationId": "listSchedulingSenders",
         "summary": "Sender identities the member may send scheduling messages from",
@@ -24,7 +24,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.mail/scheduling/messages": {
+    "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/messages": {
       "post": {
         "operationId": "submitSchedulingMessage",
         "summary": "Submit one iTIP REQUEST, CANCEL or REPLY under a caller-chosen operation identifier",
@@ -38,7 +38,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.mail/scheduling/message": {
+    "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/message": {
       "get": {
         "operationId": "getSchedulingMessage",
         "summary": "Current delivery state of the member's operation",
@@ -51,7 +51,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.mail/scheduling/message/resubmit": {
+    "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/message/resubmit": {
       "post": {
         "operationId": "resubmitSchedulingMessage",
         "summary": "Deliberate, member-authorized resubmission of the same stored message",
@@ -68,7 +68,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.mail/scheduling/replies": {
+    "/api/v1/plugins/org.fuzzypeanut.mail/scheduling/replies": {
       "get": {
         "operationId": "listSchedulingReplies",
         "summary": "iTIP REPLY attendance claims received by email, in durable cursor order",

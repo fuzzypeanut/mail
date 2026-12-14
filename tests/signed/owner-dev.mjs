@@ -10,10 +10,10 @@ const origin = 'https://fp-app.localhost:18443'
 const [phase, user] = process.argv.slice(2)
 const pass = text => console.log(`PASS ${user}: ${text}`)
 const apps = [
-  ['owner-mail', 'org.example.mail', '/accounts'],
-  ['owner-contacts', 'org.example.contacts', '/books'],
-  ['owner-calendar', 'org.example.calendar', '/calendars'],
-  ['owner-documents', 'org.example.documents', '/library'],
+  ['owner-mail', 'org.fuzzypeanut.mail', '/accounts'],
+  ['owner-contacts', 'org.fuzzypeanut.contacts', '/books'],
+  ['owner-calendar', 'org.fuzzypeanut.calendar', '/calendars'],
+  ['owner-documents', 'org.fuzzypeanut.documents', '/library'],
 ]
 
 function totp(input) {
@@ -42,7 +42,7 @@ try {
     assert.equal(response.status(), expected, `${method} ${plugin}${path}: ${await response.text()}`)
     return response.json()
   }
-  const mailAccounts = async () => (await api('GET', 'owner-mail', 'org.example.mail', '/accounts')).items
+  const mailAccounts = async () => (await api('GET', 'owner-mail', 'org.fuzzypeanut.mail', '/accounts')).items
 
   if (phase === 'signin') {
     await new Promise(resolve => setTimeout(resolve, 30_000 - Date.now() % 30_000 + 500))
@@ -63,7 +63,7 @@ try {
     }
     assert.deepEqual(errors, [], 'no page errors')
   } else if (phase === 'mail') {
-    await tab.goto(`${origin}/apps/owner-mail/org.example.mail`)
+    await tab.goto(`${origin}/apps/owner-mail/org.fuzzypeanut.mail`)
     if (!(await mailAccounts()).some(a => a.email === 'alice@example.test')) {
     await tab.getByRole('button', {name: 'Connect a mailbox'}).first().click()
     await tab.getByLabel('Your name').fill('Alice Example')
@@ -90,10 +90,10 @@ try {
     await tab.screenshot({path: '/evidence/mail-sent.png'})
     pass('connected the synthetic mailbox through the operator egress profile and sent through TLS SMTP; Sent copy reconciled')
     const [mailbox] = (await mailAccounts()).filter(a => a.email === 'alice@example.test')
-    const denied = await context.request.post(`${origin}/api/v1/plugins/org.example.mail/accounts/grants?account=${mailbox.id}`,
+    const denied = await context.request.post(`${origin}/api/v1/plugins/org.fuzzypeanut.mail/accounts/grants?account=${mailbox.id}`,
       {headers: {'X-FP-Organization': 'owner-mail', Origin: origin}, data: {groupId: 'not-admitted', access: 'read'}})
     assert.equal(denied.status(), 403)
-    await api('POST', 'owner-mail', 'org.example.mail', `/accounts/grants?account=${mailbox.id}`, {groupId: 'mail-review', access: 'read'})
+    await api('POST', 'owner-mail', 'org.fuzzypeanut.mail', `/accounts/grants?account=${mailbox.id}`, {groupId: 'mail-review', access: 'read'})
     await writeFile('/check/shared-account', mailbox.id)
     pass('Authorization refused an unadmitted group and admitted the mail-review group grant')
     assert.deepEqual(errors, [], 'no page errors')
@@ -103,16 +103,16 @@ try {
     if (phase === 'member') {
       assert.equal(visible.length, 1, 'group member sees the shared account')
       assert.equal(visible[0].send, false, 'group-derived access cannot send')
-      assert.ok((await api('GET', 'owner-mail', 'org.example.mail', `/folders?account=${shared}`)).items.length > 0, 'shared folders readable')
+      assert.ok((await api('GET', 'owner-mail', 'org.fuzzypeanut.mail', `/folders?account=${shared}`)).items.length > 0, 'shared folders readable')
       pass('current mail-review member read the shared mailbox through the integrated Authorization membership check, without send access')
     } else {
       assert.equal(visible.length, 0, 'withdrawn member no longer sees the shared account')
-      assert.equal((await api('GET', 'owner-mail', 'org.example.mail', `/folders?account=${shared}`)).items.length, 0, 'no folders visible')
+      assert.equal((await api('GET', 'owner-mail', 'org.fuzzypeanut.mail', `/folders?account=${shared}`)).items.length, 0, 'no folders visible')
       pass('removing the membership withdrew group-derived access on the next request')
     }
   } else if (phase === 'cleanup') {
     for (const item of await mailAccounts()) {
-      await api('DELETE', 'owner-mail', 'org.example.mail', `/accounts?id=${item.id}`, undefined, 200, {'If-Match': String(item.revision)})
+      await api('DELETE', 'owner-mail', 'org.fuzzypeanut.mail', `/accounts?id=${item.id}`, undefined, 200, {'If-Match': String(item.revision)})
     }
     assert.equal((await mailAccounts()).length, 0)
     pass('removed the temporary Mail account and its cached mail')

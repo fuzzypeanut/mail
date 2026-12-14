@@ -89,7 +89,7 @@ k3s_policy() {
 import json, os, sys
 from pathlib import Path
 path = Path("/owner/controller/k3s-application-inputs.json")
-path.write_text(json.dumps({"egressProfiles": {"mail-destinations": {}}, "approvals": [dict(organization=o, plugin="org.example.mail",
+path.write_text(json.dumps({"egressProfiles": {"mail-destinations": {}}, "approvals": [dict(organization=o, plugin="org.fuzzypeanut.mail",
     secretRefs=["mail-credential-key"], egressProfiles=["mail-destinations"]) for o in sys.argv[1:]]}))
 os.chmod(path, 0o640)' "$@"
     secret_from fp-control controller controller.key=controller/controller.key ca.crt=development-ca.crt \
@@ -202,7 +202,7 @@ MANIFEST
     k3s_policy
     # Inspect through the agent itself so the expected workload identity is the Kubernetes one.
     local generation fence
-    configure policy "$k3s_org" "$actor" org.example.mail.mailbox
+    configure policy "$k3s_org" "$actor" org.fuzzypeanut.mail.mailbox
     operator authorization authorization install-policy qualification "$k3s_org" 0 "/bootstrap/policy-$k3s_org.json" >/dev/null
     admit_registry_keys "$k3s_org"
     generation=$(operator registry registry catalog approve "$k3s_org" "$candidate" amd64 0 /bootstrap/mail-approval.json | jq -er .generation)
@@ -255,7 +255,7 @@ MANIFEST
     pass "K3s controller refused an unapproved organization and kubelet held the Pod while the application Secret was missing"
 
     local scope
-    scope=$(docker exec "$project-controller-1" /usr/local/bin/fp-deployment-controller application-scope "$k3s_org" org.example.mail)
+    scope=$(docker exec "$project-controller-1" /usr/local/bin/fp-deployment-controller application-scope "$k3s_org" org.fuzzypeanut.mail)
     configure inputs "$scope" "$(id -u)" host=mail.fp-fixture
     secret_from fp-workloads "$scope" "secret.mail-credential-key=application-inputs/$scope/secret.mail-credential-key" \
         "egress.mail-destinations.json=application-inputs/$scope/egress.mail-destinations.json"

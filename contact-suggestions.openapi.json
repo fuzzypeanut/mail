@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {"title": "FuzzyPeanut contact suggestions", "version": "1.0.0"},
   "paths": {
-    "/api/v1/plugins/org.example.contacts/suggestions": {
+    "/api/v1/plugins/org.fuzzypeanut.contacts/suggestions": {
       "get": {
         "operationId": "suggestContactRecipients",
         "security": [{"platformDelegation": []}],

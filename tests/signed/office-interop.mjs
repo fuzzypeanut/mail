@@ -12,8 +12,8 @@ const admin = process.env.MAIL_ADMIN_ORIGIN
 const org = process.env.MAIL_ORGANIZATION
 assert.ok(origin && admin && org, 'Supply the isolated Shell origins and organization')
 const phase = process.argv[2]
-const app = name => origin + '/apps/' + encodeURIComponent(org) + '/org.example.' + name
-const api = name => '/api/v1/plugins/org.example.' + name
+const app = name => origin + '/apps/' + encodeURIComponent(org) + '/org.fuzzypeanut.' + name
+const api = name => '/api/v1/plugins/org.fuzzypeanut.' + name
 const shots = '/evidence'
 const pass = text => console.log('PASS ' + text)
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')

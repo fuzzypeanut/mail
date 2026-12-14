@@ -2,7 +2,7 @@
 import {mount} from '/main.js'
 
 const organization = 'org-first'
-const route = '/api/v1/plugins/org.example.mail'
+const route = '/api/v1/plugins/org.fuzzypeanut.mail'
 const controller = new AbortController()
 const bindings = await (await fetch('/bindings.json')).json()
 

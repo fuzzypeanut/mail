@@ -143,7 +143,7 @@ docker run --rm --network none -v "$FP_SECRETS_DIR/operator:/bootstrap" "$python
 import json, os, sys
 from pathlib import Path
 p = Path("/bootstrap"); actor = sys.argv[1]; org = "owner-development"
-actions = [a for a in json.loads((p/"actions.json").read_text()) if a != "org.example.calendar.read"]
+actions = [a for a in json.loads((p/"actions.json").read_text()) if a != "org.fuzzypeanut.calendar.read"]
 entitlements = [dict(actorId=actor, action=a, effect="allow", resource=dict(organizationId=org,
     owner="fp.audit" if a == "platform.audit.read" else "fp.authorization",
     type="platform.audit" if a == "platform.audit.read" else "platform.organization",
@@ -188,8 +188,8 @@ stage() {
         docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" -v "$artifact:/artifacts:ro" -v "$PWD/components/$app:/app:ro" "$python_image" sh -ec '
             rm -f "/owner/operator/$3-manifest.json"
             python -B /app/package.py /owner/packages "$1" /artifacts/main.js /owner/ca/publisher.key "/owner/operator/$3-manifest.json" \
-                --version "$2" --key-id org.example.fixture-key >/dev/null
-            printf "{\"grants\":[\"org.example.%s.personal\"],\"frontend\":true}" "$3" >"/owner/operator/$3-approval.json"' sh "$image" "$version" "$app"
+                --version "$2" --key-id org.fuzzypeanut.fixture-key >/dev/null
+            printf "{\"grants\":[\"org.fuzzypeanut.%s.personal\"],\"frontend\":true}" "$3" >"/owner/operator/$3-approval.json"' sh "$image" "$version" "$app"
     fi
     docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" "$python_image" sh -ec '
         chown -R "$1:999" /owner/operator/$2-manifest.json /owner/operator/$2-approval.json /owner/packages
@@ -203,10 +203,10 @@ for app in "${office_apps[@]}" files mail; do
     echo "$app candidate ${candidate[$app]}" | tee -a "$evidence/candidates.txt"
 done
 for app in files "${office_apps[@]}"; do
-    jq -e --arg c "org.example.$app.resources" '.capabilities.provided | map(.id) | index($c)' "$FP_SECRETS_DIR/operator/$app-manifest.json" >/dev/null
+    jq -e --arg c "org.fuzzypeanut.$app.resources" '.capabilities.provided | map(.id) | index($c)' "$FP_SECRETS_DIR/operator/$app-manifest.json" >/dev/null
 done
 for capability in files documents spreadsheets presentations; do
-    jq -e --arg c "org.example.$capability.resources" '[.capabilities.consumed[] | select(.optional) | .id] | index($c)' "$FP_SECRETS_DIR/operator/mail-manifest.json" >/dev/null
+    jq -e --arg c "org.fuzzypeanut.$capability.resources" '[.capabilities.consumed[] | select(.optional) | .id] | index($c)' "$FP_SECRETS_DIR/operator/mail-manifest.json" >/dev/null
 done
 pass "Registry verified five publisher signatures and staged Documents, Spreadsheets, Presentations and Files (each providing its resources capability) and Mail (optionally consuming all four)"
 
@@ -235,7 +235,7 @@ for app in "${office_apps[@]}" files mail; do
 done
 declare -A fence host principal scope
 for app in files mail; do
-    scope[$app]=$(dc exec -T controller /usr/local/bin/fp-deployment-controller application-scope "$org" "org.example.$app" | tr -d '\r')
+    scope[$app]=$(dc exec -T controller /usr/local/bin/fp-deployment-controller application-scope "$org" "org.fuzzypeanut.$app" | tr -d '\r')
 done
 # One controller approval policy for both applications' operator inputs.
 docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" "$python_image" python -c '
@@ -244,8 +244,8 @@ from pathlib import Path
 mailnet, storagenet, org = sys.argv[1:]
 path = Path("/owner/controller/application-inputs.json")
 path.write_text(json.dumps({"egressProfiles": {"mail-destinations": {"composeNetwork": mailnet}, "files-object-storage": {"composeNetwork": storagenet}},
-    "approvals": [dict(organization=org, plugin="org.example.mail", secretRefs=["mail-credential-key"], egressProfiles=["mail-destinations"]),
-                  dict(organization=org, plugin="org.example.files", secretRefs=["files-storage-credential"], egressProfiles=["files-object-storage"])]}))
+    "approvals": [dict(organization=org, plugin="org.fuzzypeanut.mail", secretRefs=["mail-credential-key"], egressProfiles=["mail-destinations"]),
+                  dict(organization=org, plugin="org.fuzzypeanut.files", secretRefs=["files-storage-credential"], egressProfiles=["files-object-storage"])]}))
 os.chown(path, -1, 999); path.chmod(0o640)' "$mailnet" "$storagenet" "$org"
 mail_configure inputs "${scope[mail]}" "$(id -u)"
 files_configure inputs "${scope[files]}" "$(id -u)"
@@ -279,19 +279,19 @@ jq -e '.workloadSecrets == {"api":["files-storage-credential"]} and .workloadEgr
 jq -e '.bindings == {}' "$state/intent-files.json" "$state/intent-mail.json" >/dev/null
 operator registry registry catalog optional-capabilities "$org" >"$evidence/bindings.json"
 for capability in documents spreadsheets presentations; do
-    jq -e --arg c "org.example.$capability.resources" '.bindings | any(.consumer=="org.example.files" and .capability==$c)' "$evidence/bindings.json" >/dev/null
+    jq -e --arg c "org.fuzzypeanut.$capability.resources" '.bindings | any(.consumer=="org.fuzzypeanut.files" and .capability==$c)' "$evidence/bindings.json" >/dev/null
 done
 for capability in files documents spreadsheets presentations; do
-    jq -e --arg c "org.example.$capability.resources" '.bindings | any(.consumer=="org.example.mail" and .capability==$c)' "$evidence/bindings.json" >/dev/null
+    jq -e --arg c "org.fuzzypeanut.$capability.resources" '.bindings | any(.consumer=="org.fuzzypeanut.mail" and .capability==$c)' "$evidence/bindings.json" >/dev/null
 done
 pass "Mail and Files installed before their providers and gained compatible bindings without consumer reinstallation"
 
 step "Enable the recipient directory for Files and the Office providers"
 office_configure directory "$org" office-team \
-    "${principal[files]}=org.example.files:workspace:org.example.files.workspace:node" \
-    "${principal[documents]}=org.example.documents:personal:org.example.documents.personal:document" \
-    "${principal[spreadsheets]}=org.example.spreadsheets:personal:org.example.spreadsheets.personal:workbook" \
-    "${principal[presentations]}=org.example.presentations:personal:org.example.presentations.personal:deck"
+    "${principal[files]}=org.fuzzypeanut.files:workspace:org.fuzzypeanut.files.workspace:node" \
+    "${principal[documents]}=org.fuzzypeanut.documents:personal:org.fuzzypeanut.documents.personal:document" \
+    "${principal[spreadsheets]}=org.fuzzypeanut.spreadsheets:personal:org.fuzzypeanut.spreadsheets.personal:workbook" \
+    "${principal[presentations]}=org.fuzzypeanut.presentations:personal:org.fuzzypeanut.presentations.personal:deck"
 for app in files "${office_apps[@]}"; do
     operator authorization authorization workload-key admit qualification "${principal[$app]}" "/bootstrap/${principal[$app]}.pub" >/dev/null
 done

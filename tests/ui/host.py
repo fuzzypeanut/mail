@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, "/tests")
 import mail  # noqa: E402
 
-ROUTE = "/api/v1/plugins/org.example.mail"
+ROUTE = "/api/v1/plugins/org.fuzzypeanut.mail"
 SHELL_CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 DIST = Path("/dist")
 DESIGN = Path("/design-system/src")
@@ -29,7 +29,7 @@ PAGE = """<!doctype html><html lang="en" data-theme="light" data-density="standa
 <main class="fp-main fp-application-main" id="main"><section class="fp-app-workspace" aria-label="Mail"><div class="fp-app-root"><div class="fp-app-host"></div></div></section></main></div>
 <script type="module" src="/host.js"></script></body></html>"""
 
-# ---- TEST FIXTURE ONLY: in-memory Files (org.example.files.resources) and Documents (common Office interface) ----
+# ---- TEST FIXTURE ONLY: in-memory Files (org.fuzzypeanut.files.resources) and Documents (common Office interface) ----
 # Stand-ins for the real providers, following their published contracts, so the Mail module's optional
 # interoperability can be verified in isolation. Signed qualification uses the real Files application.
 import base64
@@ -62,8 +62,8 @@ class FilesFixture:
         self.add(None, "revoked.pdf", "file", pattern(300_000, "revoked"), revoked=True)
         self.add(None, "huge.iso", "file", size=30 * 1024 * 1024)
         # Links carry Files' neutral aliases; Mail shows a title only when the provider resolves it for the member.
-        self.add(None, "Linked document", "link", target=ref("org.example.documents", "doc-1"))
-        self.add(None, "Linked document (1)", "link", target=ref("org.example.documents", "doc-withdrawn"))
+        self.add(None, "Linked document", "link", target=ref("org.fuzzypeanut.documents", "doc-1"))
+        self.add(None, "Linked document (1)", "link", target=ref("org.fuzzypeanut.documents", "doc-withdrawn"))
         team = self.add(None, "Team share", "folder", access="viewer", shared=True)
         self.add(team, "handbook.txt", "file", b"Team handbook\n", access="viewer")
         self.add(None, "Team drop", "folder", access="editor", shared=True)
@@ -78,7 +78,7 @@ class FilesFixture:
         content = "application/octet-stream" if node["kind"] == "file" else None
         if node["name"].endswith(".txt"):
             content = "text/plain"
-        return {"reference": ref("org.example.files", node["id"]), "name": node["name"], "kind": node["kind"], "contentType": content,
+        return {"reference": ref("org.fuzzypeanut.files", node["id"]), "name": node["name"], "kind": node["kind"], "contentType": content,
                 "size": node["size"] if node["kind"] == "file" else None, "revision": 1 if node["kind"] == "file" else None,
                 "updatedAt": "2026-12-08T10:00:00Z", "access": node["access"], "target": node["target"], "source": None}
 
@@ -94,7 +94,7 @@ class FilesFixture:
             if not node or node["kind"] != "folder":
                 return 404, {"code": "NOT_FOUND"}
             rows = [n for n in self.nodes.values() if n["parent"] == parent]
-            folder = {"reference": ref("org.example.files", parent), "name": node["name"], "access": node["access"], "path": []}
+            folder = {"reference": ref("org.fuzzypeanut.files", parent), "name": node["name"], "access": node["access"], "path": []}
         rows = sorted((n for n in rows if n["kind"] in kinds), key=lambda n: (n["kind"] != "folder", n["name"].lower()))
         return 200, {"folder": folder, "items": [self.item(n) for n in rows], "nextCursor": None}
 
@@ -133,7 +133,7 @@ class FilesFixture:
                 return 403, {"code": "ACCESS_DENIED"}
             if parent in self.full:
                 return 507, {"code": "QUOTA_EXCEEDED"}
-            assert request["source"] == {"provider": "org.example.mail", "label": "Mail attachment"}, request
+            assert request["source"] == {"provider": "org.fuzzypeanut.mail", "label": "Mail attachment"}, request
             id_ = str(uuid.uuid4())
             self.uploads[id_] = dict(parent=parent, name=request["name"], size=request["size"], data=bytearray())
             return 201, {"id": id_, "parent": parent, "name": request["name"], "size": request["size"], "received": 0, "chunkSize": FILES_CHUNK}
@@ -173,14 +173,14 @@ class DocumentsFixture:
     def handle(self, method, path, query, body):
         if method == "GET" and path == "/resources":
             term = query.get("q", "").lower()
-            items = [{"reference": ref("org.example.documents", id_), "title": title, "kind": "document", "updatedAt": "2026-12-08T09:00:00Z",
+            items = [{"reference": ref("org.fuzzypeanut.documents", id_), "title": title, "kind": "document", "updatedAt": "2026-12-08T09:00:00Z",
                       "access": "owner", "open": f"/d/{id_}"} for id_, title in self.documents.items() if term in title.lower()]
             return 200, {"items": items, "nextCursor": None}
         if method == "GET" and path == "/resources/resolve":
             id_ = query.get("id", "")
             if id_ not in self.documents:
                 return 404, {"code": "NOT_FOUND"}
-            return 200, {"reference": ref("org.example.documents", id_), "title": self.documents[id_], "kind": "document",
+            return 200, {"reference": ref("org.fuzzypeanut.documents", id_), "title": self.documents[id_], "kind": "document",
                          "updatedAt": "2026-12-08T09:00:00Z", "access": "owner", "open": f"/d/{id_}"}
         if method == "GET" and path == "/resources/formats":
             native = {"contentType": FPDOC, "extension": ".fpdoc", "maxBytes": 8 * 1024 * 1024}
@@ -206,7 +206,7 @@ class DocumentsFixture:
         return 404, {"code": "NOT_FOUND"}
 
 
-FIXTURES = {"org.example.files": FilesFixture(), "org.example.documents": DocumentsFixture()}
+FIXTURES = {"org.fuzzypeanut.files": FilesFixture(), "org.fuzzypeanut.documents": DocumentsFixture()}
 
 
 def tls():
@@ -290,7 +290,7 @@ class Host(http.server.BaseHTTPRequestHandler):
         if self.fixture():
             return
         if self.path == "/fixture/files-state":
-            files = FIXTURES["org.example.files"]
+            files = FIXTURES["org.fuzzypeanut.files"]
             state = [dict(name=n["name"], parent=(files.nodes[n["parent"]]["name"] if n["parent"] else None), size=n["size"],
                           sha256=hashlib.sha256(n["data"]).hexdigest() if n["data"] is not None else None)
                      for n in files.nodes.values() if n["kind"] == "file"]
@@ -298,7 +298,7 @@ class Host(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith(ROUTE + "/"):
             self.proxy()
-        elif self.path.startswith("/api/v1/plugins/org.example.contacts/suggestions"):
+        elif self.path.startswith("/api/v1/plugins/org.fuzzypeanut.contacts/suggestions"):
             # Clearly identified fixture for the optional Contacts lookup capability.
             items = [{"contactId": "6f1d0a0e-0000-4000-8000-000000000001", "name": "Bob Example", "email": "bob@example.test"},
                      {"contactId": "6f1d0a0e-0000-4000-8000-000000000002", "name": "Carol Example", "email": "carol@example.test"}]

@@ -9,8 +9,8 @@ const origin = process.env.MAIL_APP_ORIGIN
 const admin = process.env.MAIL_ADMIN_ORIGIN
 const organization = process.env.MAIL_ORGANIZATION
 assert.ok(origin && organization, 'Supply the isolated Shell origin and organization')
-const app = origin + '/apps/' + encodeURIComponent(organization) + '/org.example.mail'
-const route = '/api/v1/plugins/org.example.mail'
+const app = origin + '/apps/' + encodeURIComponent(organization) + '/org.fuzzypeanut.mail'
+const route = '/api/v1/plugins/org.fuzzypeanut.mail'
 const shots = '/evidence'
 const phase = process.argv[2]
 const subject = process.env.MAIL_SUBJECT || 'Signed qualification message'

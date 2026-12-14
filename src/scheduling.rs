@@ -1,4 +1,4 @@
-//! Capability `org.example.mail.scheduling` 1.0.0 (prds/mail-calendar-delivery.md, mail-scheduling.openapi.json).
+//! Capability `org.fuzzypeanut.mail.scheduling` 1.0.0 (prds/mail-calendar-delivery.md, mail-scheduling.openapi.json).
 //!
 //! A consuming application's browser module submits iTIP messages on a member's deliberate action. Delivery
 //! uses the existing submission pipeline and operator-approved transport. Operations are scoped to the member

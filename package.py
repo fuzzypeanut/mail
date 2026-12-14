@@ -16,7 +16,7 @@ root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
 packages = root / "packages"
-publisher = "org.example"
+publisher = "org.fuzzypeanut"
 plugin = publisher + ".mail"
 action = plugin + ".mailbox"
 key_id = publisher + ".fixture-key"
@@ -69,15 +69,15 @@ manifest = {
         "contract": {"path": "/mail-scheduling.openapi.json", "digest": stage(scheduling)}
     }], "consumed": [{
         # Optional: recipient suggestions appear only when Contacts grants the lookup.
-        "id": "org.example.contacts.lookup", "range": ">=1.0.0 <2.0.0", "optional": True,
+        "id": "org.fuzzypeanut.contacts.lookup", "range": ">=1.0.0 <2.0.0", "optional": True,
         "contract": {"path": "/contact-suggestions.openapi.json", "digest": stage(lookup)}
     }, {
         # Optional: Attach from Files and Save to Files (prds/files-capabilities.md, flows 5 and 6).
-        "id": "org.example.files.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
+        "id": "org.fuzzypeanut.files.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
         "contract": {"path": "/files-resources.openapi.json", "digest": stage(files_resources)}
     }] + [{
         # Optional: attach an exported copy of a native Office resource; one identifier per provider, one common interface.
-        "id": f"org.example.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
+        "id": f"org.fuzzypeanut.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
         "contract": {"path": "/office-resources.openapi.json", "digest": stage(office_resources)}
     } for app in ("documents", "spreadsheets", "presentations")]},
     "permissions": {"definitions": [{"id": action, "description": "Read, send and organize your own email accounts in this organization"}],

@@ -23,11 +23,11 @@ from uuid import uuid4
 
 root = Path("/fixture")
 state_file = root / "mail-state.json"
-action = "org.example.mail.mailbox"
+action = "org.fuzzypeanut.mail.mailbox"
 alice_actor = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
 other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 WORKLOAD = "fp.workload." + "0" * 64
-base = "https://client:8080/api/v1/plugins/org.example.mail"
+base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
 PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "perf")}
 
@@ -46,7 +46,7 @@ def run(*args):
     return subprocess.check_output(args, cwd=root)
 
 def resource(org):
-    return dict(organizationId=org, owner="org.example.mail", type="platform.route", id="mailbox", capabilityVersion="1.0.0")
+    return dict(organizationId=org, owner="org.fuzzypeanut.mail", type="platform.route", id="mailbox", capabilityVersion="1.0.0")
 
 def policy(org, members):
     # Recipient discovery (contracts/recipient-discovery/v1.md): members are visible in the sharing directory.
@@ -115,7 +115,7 @@ def token(org, who):
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
         iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
-        resource_owner="org.example.mail", resource_type="platform.route", resource_id="mailbox", capability_version="1.0.0")).encode())
+        resource_owner="org.fuzzypeanut.mail", resource_type="platform.route", resource_id="mailbox", capability_version="1.0.0")).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -742,7 +742,7 @@ def greenmail(method, path, body=None):
         assert error.code == 500 and method != "GET", error
         return None
 
-# ---- Capability org.example.mail.scheduling 1.0.0 (prds/mail-calendar-delivery.md) ----
+# ---- Capability org.fuzzypeanut.mail.scheduling 1.0.0 (prds/mail-calendar-delivery.md) ----
 
 def calendar(method, organizer, attendees, uid="sched-1@example.test", sequence=0, partstat="NEEDS-ACTION", override=False, extra=()):
     def event(recurrence=None):
