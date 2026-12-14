@@ -161,6 +161,27 @@ try {
   await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Star'}).click()
   for (const subject of chosen) await row(tab, subject).locator('.mail-star.on').waitFor()
   pass('bulk selection and bulk star')
+  // GreenMail 2.1.8 advertises \* in PERMANENTFLAGS, so Mail reports keywords as supported and offers labels (M2-07).
+  assert.equal(await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 1)
+  {
+    // TEST FIXTURE: the account list is rewritten to keywordsSupported=false, as Mail reports for a server without \*
+    // (verified against Dovecot in the performance suite); the module must then offer no labels.
+    const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
+    const hidden = await context.newPage()
+    hidden.on('pageerror', error => failures.push(error.message))
+    await hidden.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => {
+      const response = await route.fetch()
+      const body = await response.json()
+      assert.ok(body.items.every(a => a.keywordsSupported === true), 'GreenMail account reports keywords supported')
+      await route.fulfill({response, json: {...body, items: body.items.map(a => ({...a, keywordsSupported: false}))}})
+    })
+    await hidden.goto(origin + '/')
+    await (await reveal(hidden, 'Plain hello', 60)).locator('input[type=checkbox]').check()
+    await hidden.getByRole('toolbar', {name: 'Selected messages'}).getByText('1 selected').waitFor()
+    assert.equal(await hidden.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 0)
+    await context.close()
+  }
+  pass('labels offered for a server that permits custom keywords and hidden when the account reports them unsupported')
 
   await tab.getByRole('searchbox', {name: 'Search mail'}).fill('pineapples')
   await tab.keyboard.press('Enter')
@@ -398,6 +419,51 @@ try {
   await plain.getByRole('button', {name: 'Discard draft'}).click()
   await plain.getByRole('button', {name: 'Discard', exact: true}).click()
   pass('without the Files capability, Mail hides Attach from Files and Save to Files and keeps local attachments working')
+
+  // Multiple accounts (M2-01): a second mailbox joins the unified Inbox; each account's Inbox shows only its own mail.
+  await unbound.getByRole('button', {name: 'Add account'}).click()
+  await unbound.getByLabel('Your name').fill('Dave Example')
+  await unbound.getByLabel('Email address').fill('dave@example.test')
+  await unbound.getByLabel('Password', {exact: true}).fill('dave-secret')
+  await unbound.getByRole('button', {name: 'Connect', exact: true}).click()
+  const allInboxes = unbound.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name: /^All inboxes/})
+  await allInboxes.waitFor({timeout: 60000})
+  await allInboxes.click()
+  await unbound.getByRole('heading', {name: 'Inbox'}).waitFor()
+  const daveRow = await reveal(unbound, 'Dave only', 120)
+  assert.equal((await daveRow.locator('.mail-account-tag').innerText()).trim(), 'dave')
+  assert.equal((await (await reveal(unbound, 'Plain hello')).locator('.mail-account-tag').innerText()).trim(), 'alice')
+  await unbound.screenshot({path: `${shots}/11-all-inboxes.png`})
+  const listed = async () => {
+    const seen = new Set()
+    const list = unbound.locator('.mail-list')
+    await list.evaluate(el => { el.scrollTop = 0 })
+    for (let i = 0; i < 200; i++) {
+      for (const text of await unbound.locator('.mail-row .mail-row-subject').allInnerTexts()) seen.add(text.replace(/^Unread\.\s*/, '').trim())
+      const end = await list.evaluate(el => { el.scrollBy(0, el.clientHeight * 0.8); return el.scrollTop + el.clientHeight >= el.scrollHeight - 2 })
+      await unbound.waitForTimeout(80)
+      if (end && await unbound.locator('.mail-row').last().getAttribute('aria-setsize') !== '-1') break
+    }
+    return seen
+  }
+  const accountInbox = email => unbound.getByRole('region', {name: email}).getByRole('button', {name: /^Inbox/})
+  await accountInbox('dave@example.test').click()
+  await row(unbound, 'Dave only').waitFor()
+  const daves = await listed()
+  assert.deepEqual([...daves], ['Dave only'], 'Dave\'s Inbox lists only Dave\'s mail')
+  assert.equal(await unbound.locator('.mail-account-tag').count(), 0, 'no account tag inside one account')
+  await unbound.screenshot({path: `${shots}/12-account-inbox.png`})
+  await accountInbox('alice@example.test').click()
+  await reveal(unbound, 'Plain hello')
+  const alices = await listed()
+  assert.ok(alices.has('Plain hello') && alices.has('Rich newsletter') && !alices.has('Dave only'), [...alices].join(', '))
+  pass('a second account joined through Add account; All inboxes showed both accounts\' mail with account tags; each account\'s Inbox listed only its own mail')
+  // Remove the second account again so the notification check below starts from Alice's single mailbox.
+  await unbound.getByRole('button', {name: 'Settings for dave@example.test'}).click()
+  await unbound.getByRole('button', {name: 'Remove account…'}).click()
+  await unbound.getByRole('button', {name: 'Remove dave@example.test'}).click()
+  await unbound.locator('.mail-toast', {hasText: 'Account removed.'}).waitFor()
+  await unbound.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name: /^Inbox/}).first().waitFor()
 
   // M4-02 new-mail notifications. Runs last: it ends by withdrawing Alice's Mail permission.
   {

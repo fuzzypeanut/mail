@@ -113,7 +113,8 @@ async fn sync_connected(app: &App, account: &Account, connection: &mut imap::Con
         FROM folder WHERE account_id=$1 AND selectable ORDER BY (role='inbox') DESC NULLS LAST, role NULLS LAST, name LIMIT 500")
         .bind(account.id).fetch_all(&app.db).await.map_err(database)?;
     let mut more = false;
-    let mut keywords = false;
+    // Known only when this pass selected the Inbox; an unchanged Inbox keeps the stored value.
+    let mut keywords: Option<bool> = None;
     for folder in folders {
         let status = match imap::status(connection, &folder.name).await {
             Ok(status) => status,
@@ -128,9 +129,9 @@ async fn sync_connected(app: &App, account: &Account, connection: &mut imap::Con
         if unchanged { continue }
         let (folder_more, folder_keywords) = sync_folder(app, account, connection, &folder, &status).await?;
         more |= folder_more;
-        keywords |= folder_keywords && folder.role.as_deref() == Some("inbox");
+        if folder.role.as_deref() == Some("inbox") { keywords = Some(folder_keywords) }
     }
-    if keywords != account.keywords_supported {
+    if let Some(keywords) = keywords.filter(|k| *k != account.keywords_supported) {
         let _ = sqlx::query("UPDATE account SET keywords_supported=$2 WHERE id=$1").bind(account.id).bind(keywords).execute(&app.db).await;
     }
     more |= cache_bodies(app, account, connection).await?;
