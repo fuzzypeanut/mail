@@ -557,7 +557,63 @@ def recovered():
     assert status["status"] == "connected", status
     print("PASS synchronization recovered after the outage")
 
+def preferences(who=alice_actor, org="org-first", value=None, revision=None, expected=200):
+    if value is None:
+        return api("GET", "/preferences", who=who, org=org)
+    headers = {"If-Match": f'"{revision}"'} if revision is not None else None
+    return api("PUT", "/preferences", value, who=who, org=org, headers=headers, expected=expected)
+
+def templates():
+    """M3-02: reusable templates are kept per member and organization in the preferences document."""
+    current = preferences()
+    value, revision = current["value"], current["revision"]
+    weekly = dict(id=str(uuid4()), name="Weekly update", subject="Weekly update",
+                  html='<p>Hello team,</p><p>This week:<script>alert(1)</script></p><img src="x" onerror="alert(1)">')
+    created = preferences(value=dict(value, templates=[weekly]), revision=revision)
+    assert created["revision"] == revision + 1
+    stored = created["value"]["templates"]
+    assert [t["name"] for t in stored] == ["Weekly update"] and "script" not in stored[0]["html"] and "onerror" not in stored[0]["html"], stored
+    assert "This week:" in stored[0]["html"]
+    listed = preferences()
+    assert listed["revision"] == created["revision"] and listed["value"]["templates"] == stored
+    # Second template, then an update of the first.
+    thanks = dict(id=str(uuid4()), name="Thanks", subject="", html="<p>Thank you.</p>")
+    both = preferences(value=dict(listed["value"], templates=stored + [thanks]), revision=listed["revision"])
+    edited = dict(stored[0], subject="Weekly update (edited)", html="<p>Hello team, edited.</p>")
+    updated = preferences(value=dict(both["value"], templates=[edited, thanks]), revision=both["revision"])
+    assert [(t["name"], t["subject"]) for t in updated["value"]["templates"]] == [("Weekly update", "Weekly update (edited)"), ("Thanks", "")]
+    # A stale revision and a missing revision are refused and change nothing.
+    preferences(value=dict(updated["value"], templates=[]), revision=both["revision"], expected=412)
+    preferences(value=dict(updated["value"], templates=[]), expected=428)
+    # Invalid templates are refused: header injection in the subject, an empty name, more than 50, oversized text.
+    for bad in (dict(edited, subject="Hi\r\nBcc: eve@example.test"), dict(edited, name=" "),
+                dict(edited, html="x" * (64 * 1024 + 1)), dict(edited, unknown=True)):
+        preferences(value=dict(updated["value"], templates=[bad]), revision=updated["revision"], expected=400)
+    many = [dict(thanks, id=str(uuid4())) for _ in range(51)]
+    preferences(value=dict(updated["value"], templates=many), revision=updated["revision"], expected=400)
+    assert preferences()["value"]["templates"] == updated["value"]["templates"]
+    # Authorization boundaries: another member of the organization and the same member in another organization
+    # neither see nor change these templates; their own preferences are separate documents.
+    for who, org in ((other_actor, "org-first"), (alice_actor, "org-second")):
+        theirs = preferences(who=who, org=org)
+        assert all(t["id"] not in (edited["id"], thanks["id"]) for t in theirs["value"]["templates"]), theirs
+    other = preferences(who=other_actor)
+    preferences(who=other_actor, value=dict(other["value"], templates=[dict(thanks, id=str(uuid4()), name="Olivia's")]), revision=other["revision"])
+    assert preferences()["value"]["templates"] == updated["value"]["templates"]
+    assert [t["name"] for t in preferences(who=other_actor)["value"]["templates"]] == ["Olivia's"]
+    assert not any(t["name"] == "Olivia's" for t in preferences(who=alice_actor, org="org-second")["value"]["templates"])
+    # A request without a valid authorization proof is refused.
+    api("GET", "/preferences", headers={"Authorization": "Bearer not-a-proof"}, expected=401)
+    # Delete one, then the other.
+    after = preferences(value=dict(updated["value"], templates=[thanks]), revision=updated["revision"])
+    assert [t["id"] for t in after["value"]["templates"]] == [thanks["id"]]
+    emptied = preferences(value=dict(after["value"], templates=[]), revision=after["revision"])
+    assert preferences()["value"]["templates"] == [] and emptied["revision"] == after["revision"] + 1
+    print("PASS templates created, listed, updated and deleted with revisions; stale, invalid and unsafe templates refused or sanitized; "
+          "other members and organizations neither see nor change them")
+
 def productivity():
+    templates()
     account = load_state()["account"]
     old = message("Old report", body="Archived quarterly figures")
     old["Date"] = email.utils.format_datetime(email.utils.localtime() - __import__("datetime").timedelta(days=40))
