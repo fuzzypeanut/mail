@@ -442,7 +442,7 @@ try {
       if (checked) await box.check(); else await box.uncheck()
       await watch.getByRole('button', {name: 'Save settings'}).click()
       await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
-      await watch.locator('.mail-sheet').getByRole('button', {name: 'Close'}).click()
+      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
       assert.equal(await preference(), checked)
     }
 
@@ -464,7 +464,7 @@ try {
     assert.equal(await box.isChecked(), true)
     await watch.getByRole('button', {name: 'Save settings'}).click()
     await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
-    await watch.locator('.mail-sheet').getByRole('button', {name: 'Close'}).click()
+    await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
     assert.equal(await preference(), true)
     assert.equal(await watch.evaluate(() => window.__fpNotify.prompts), 2, 'opting in asked the browser for permission')
     await arrive('Notify after opt-in')
