@@ -1177,15 +1177,18 @@ def labels():
     for bad in ("\\Seen", "two words", "(paren)", ""):
         api("POST", "/messages/flags", dict(ids=ids("Label 1"), addLabel=bad), expected=400)
     print("PASS keyword set by another client synchronized; label removal round-tripped; system flags and invalid keywords refused")
-    connection = imap_login("dave")
+    # A server that does not permit custom keywords: Dovecot without the ACL write right omits \* (test-only ACL).
+    connection = dovecot_login("nokeywords@example.test")
+    connection.append("INBOX", None, None, message("No labels here", to=("nokeywords",)).as_bytes())
     connection.select("INBOX")
     permanent = connection.response("PERMANENTFLAGS")[1]
     connection.logout()
-    assert not permanent[0] or b"\\*" not in permanent[0], permanent
-    greenmail_account = api("POST", "/accounts", dict(ACCOUNT, email="dave@example.test", username="dave@example.test",
-                            displayName="Dave Example", password=PASSWORDS["dave"]), expected=201)["id"]
-    assert settled(greenmail_account)["keywordsSupported"] is False
-    print("PASS labels hidden for a GreenMail account whose PERMANENTFLAGS lacks \\*")
+    assert permanent[0] and b"\\*" not in permanent[0], permanent
+    plain = api("POST", "/accounts", dict(displayName="No Keywords", email="nokeywords@example.test", provider="dovecot",
+                username="nokeywords@example.test", password="perf-secret"), expected=201)["id"]
+    assert settled(plain)["keywordsSupported"] is False
+    assert all_pages({"folder": folder(plain, role="inbox")["id"]})[0]["subject"] == "No labels here"
+    print("PASS a Dovecot account whose PERMANENTFLAGS lacks \\* reports labels as unsupported")
 
 def labels_verify():
     connection = dovecot_login("perf@example.test")

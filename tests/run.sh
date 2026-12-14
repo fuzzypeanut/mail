@@ -70,11 +70,14 @@ docker run -d --name "$project-authorization" --network "$network" --network-ali
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key "$authorization" >/dev/null
+# GreenMail also submits (SMTP) for the Dovecot accounts, whose users share the fixture password perf-secret.
+dovecot_users=labels:perf-secret@example.test,nokeywords:perf-secret@example.test
+for n in $(seq -w 0 19); do dovecot_users="$dovecot_users,load$n:perf-secret@example.test"; done
 start_server() {
     docker run -d --name "$project-server" --network "$network" --network-alias mail --network-alias imposter \
         --memory 768m --cpus 1 -v "$root/mailserver:/certs:ro" \
         -e JAVA_OPTS=-Xmx384m -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users.login=email \
-            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,perf:perf-secret@example.test \
+            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,perf:perf-secret@example.test,$dovecot_users \
             -Dgreenmail.tls.keystore.file=/certs/mail.p12 -Dgreenmail.tls.keystore.password=fixture-keystore -Dgreenmail.api.hostname=0.0.0.0" \
         "$greenmail" >/dev/null
 }
@@ -120,7 +123,8 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
     run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-load
     docker run -d --name "$project-dovecot" --network "$network" --network-alias dovecot --memory 512m --cpus 1 \
         -e USER_PASSWORD=perf-secret -v "$root/mailserver/dovecot.crt:/etc/dovecot/ssl/tls.crt:ro" \
-        -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" -v "$tests/dovecot-special-use.conf:/etc/dovecot/conf.d/zz-special-use.conf:ro" "$dovecot" >/dev/null
+        -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" -v "$tests/dovecot-special-use.conf:/etc/dovecot/conf.d/zz-special-use.conf:ro" \
+        -v "$tests/dovecot-no-keywords.conf:/etc/dovecot/conf.d/zz-no-keywords.conf:ro" "$dovecot" >/dev/null
     measured performance
     run_phase labels
     measured accounts_load

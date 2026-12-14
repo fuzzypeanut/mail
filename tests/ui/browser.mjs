@@ -161,9 +161,27 @@ try {
   await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Star'}).click()
   for (const subject of chosen) await row(tab, subject).locator('.mail-star.on').waitFor()
   pass('bulk selection and bulk star')
-  // GreenMail does not advertise \* in PERMANENTFLAGS, so labels are not offered (M2-07).
-  assert.equal(await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 0)
-  pass('labels hidden when no account permits custom IMAP keywords')
+  // GreenMail 2.1.8 advertises \* in PERMANENTFLAGS, so Mail reports keywords as supported and offers labels (M2-07).
+  assert.equal(await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 1)
+  {
+    // TEST FIXTURE: the account list is rewritten to keywordsSupported=false, as Mail reports for a server without \*
+    // (verified against Dovecot in the performance suite); the module must then offer no labels.
+    const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
+    const hidden = await context.newPage()
+    hidden.on('pageerror', error => failures.push(error.message))
+    await hidden.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => {
+      const response = await route.fetch()
+      const body = await response.json()
+      assert.ok(body.items.every(a => a.keywordsSupported === true), 'GreenMail account reports keywords supported')
+      await route.fulfill({response, json: {...body, items: body.items.map(a => ({...a, keywordsSupported: false}))}})
+    })
+    await hidden.goto(origin + '/')
+    await (await reveal(hidden, 'Plain hello', 60)).locator('input[type=checkbox]').check()
+    await hidden.getByText('1 selected').waitFor()
+    assert.equal(await hidden.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 0)
+    await context.close()
+  }
+  pass('labels offered for a server that permits custom keywords and hidden when the account reports them unsupported')
 
   await tab.getByRole('searchbox', {name: 'Search mail'}).fill('pineapples')
   await tab.keyboard.press('Enter')
