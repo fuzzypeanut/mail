@@ -22,7 +22,8 @@
   let initialAccounts: Promise<void> | undefined
   let loadError = $state('')
   let view = $state<View>({kind: 'unified', name: 'inbox'})
-  let items = $state<Summary[]>([])
+  // Replaced, never mutated in place: a raw array avoids proxying every loaded message on each change.
+  let items = $state.raw<Summary[]>([])
   let cursor = $state<string | null>(null)
   let listLoading = $state(false)
   let listError = $state('')
@@ -113,7 +114,8 @@
     try {
       const page = await api.get<Page<Summary>>('/messages', {...params, limit: 100, cursor: reset ? undefined : cursor ?? undefined})
       if (token !== listToken) return
-      items = reset ? page.items : [...items, ...page.items.filter(i => !items.some(x => x.id === i.id))]
+      const loaded = new Set(items.map(i => i.id))
+      items = reset ? page.items : [...items, ...page.items.filter(i => !loaded.has(i.id))]
       cursor = page.nextCursor
       notifyNew(page.items)
     } catch (e) { if (token === listToken) listError = explain(e, 'Messages could not be loaded.') }
@@ -131,7 +133,8 @@
       const fresh = new Map(page.items.map(i => [i.id, i]))
       const oldest = page.nextCursor ? page.items.at(-1)?.sentAt : undefined
       const kept = items.filter(i => fresh.has(i.id) || (oldest !== undefined && i.sentAt < oldest)).map(i => fresh.get(i.id) ?? i)
-      const added = page.items.filter(i => !items.some(x => x.id === i.id))
+      const loaded = new Set(items.map(i => i.id))
+      const added = page.items.filter(i => !loaded.has(i.id))
       items = [...added, ...kept].sort((a, b) => a.sentAt < b.sentAt ? 1 : a.sentAt > b.sentAt ? -1 : a.id < b.id ? 1 : -1)
       if (!items.length || items.length === page.items.length) cursor = page.nextCursor
       notifyNew(page.items)

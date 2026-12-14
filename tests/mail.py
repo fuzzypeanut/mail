@@ -1107,6 +1107,12 @@ def performance():
     assert moved[0].split(), "message not moved into the special-use archive"
     settled(account, **perf)
     assert any(i["subject"] == target["subject"] for i in all_pages({"folder": folder(account, role="archive", **perf)["id"]}, **perf))
+    # Refill the Inbox to 10,000 messages for the browser scrolling measurement (M2-09).
+    connection = dovecot()
+    connection.append("INBOX", "(\\Seen)", None, message("Load refill", sender="bob", to=("perf",)).as_bytes())
+    connection.logout()
+    settled(account, **perf)
+    assert folder(account, role="inbox", **perf)["cached"] == 10000
     def stats(values):
         values = sorted(values)
         return dict(p50=round(statistics.median(values), 1), p95=round(values[int(len(values) * 0.95) - 1], 1), max=round(values[-1], 1))
