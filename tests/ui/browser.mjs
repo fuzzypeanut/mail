@@ -177,7 +177,7 @@ try {
     })
     await hidden.goto(origin + '/')
     await (await reveal(hidden, 'Plain hello', 60)).locator('input[type=checkbox]').check()
-    await hidden.getByText('1 selected').waitFor()
+    await hidden.getByRole('toolbar', {name: 'Selected messages'}).getByText('1 selected').waitFor()
     assert.equal(await hidden.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Add label'}).count(), 0)
     await context.close()
   }
