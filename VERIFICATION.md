@@ -129,7 +129,7 @@ The K3s leg reached the Compose authorities and mail server through private Serv
 | M3-03 | Service | Snoozed message leaves the Inbox, appears in Snoozed and returns unread on the server. |
 | M3-04 | Service, Browser | Scheduled submission cancelled back to editing; outbox shows schedule, failure, unknown and recovery actions. |
 | M3-05 | Browser (fixture) | With the optional `org.example.contacts.lookup` binding present, suggestions appear and are chosen by keyboard, and typed addresses still work. The suggestions came from a clearly identified host fixture implementing the published lookup contract; the real Contacts service is on an unmerged branch. |
-| M3-06 | Not applicable yet | No storage capability exists on main; nothing is shown. |
+| M3-06 | Signed, Browser | Attach from Files and Save to Files appear only when `org.fuzzypeanut.files.resources` is bound and are hidden otherwise, with local attachments still working. Verified as Files capability C-7 ([Files verification](../files/VERIFICATION.md#cross-application-capabilities-traceability)) and in [Files and Office interoperability](#files-and-office-interoperability-c-7-c-9) below: signed Compose with the real Files (identical SHA-256 both ways, transfer-time refusal, no access granted by sending) and the browser suite's unbound case. |
 | M3-07 | Service | 30-day retention removed old cached content from search; the message reopened from the server. |
 
 ## Increment 4 — Automation and collaboration
