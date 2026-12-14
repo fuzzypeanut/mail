@@ -400,7 +400,7 @@ try {
   await office.route(completeRoute, async route => { await route.fetch(); await route.fulfill({status: 502, body: ''}) })
   destination = await saveTo('Team drop', {shared: true})
   await destination.getByRole('button', {name: 'Save in Team drop'}).click()
-  await office.getByText('Mail could not confirm the save. report.bin is probably already in Files; check the folder before saving again.').first().waitFor({timeout: 60000})
+  await office.getByText('Mail could not confirm the save. report.bin may already be in Files; check the folder before saving again.').first().waitFor({timeout: 60000})
   await office.unroute(completeRoute)
   const drop = (await state()).files.filter(f => f.parent === 'Team drop' && f.name.startsWith('report'))
   assert.deepEqual(drop.map(f => f.name).sort(), ['report (1).bin', 'report.bin'])

@@ -1128,13 +1128,21 @@ def percentiles(values):
     values = sorted(values)
     return dict(p50=round(statistics.median(values), 1), p95=round(values[max(0, int(len(values) * 0.95) - 1)], 1), max=round(values[-1], 1))
 
+def uid_for_subject(connection, subject):
+    """Find a message by exact Subject without SEARCH, which Dovecot answers through its FTS tokenizer."""
+    _, fetched = connection.uid("FETCH", "1:*", "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+    for item in fetched:
+        if isinstance(item, tuple) and email.message_from_bytes(item[1])["Subject"] == subject:
+            return item[0].split(b"UID ")[1].split()[0]
+    raise AssertionError(f"no message with subject {subject}")
+
 def server_keywords(user, subject):
     connection = dovecot_login(user)
     try:
         connection.select("INBOX")
-        _, found = connection.uid("SEARCH", None, f'HEADER Subject "{subject}"')
-        _, fetched = connection.uid("FETCH", found[0].split()[0], "(FLAGS)")
-        return set(imaplib.ParseFlags(fetched[0])) - {b"\\Seen", b"\\Recent", b"\\Flagged", b"\\Answered"}
+        _, fetched = connection.uid("FETCH", uid_for_subject(connection, subject), "(FLAGS)")
+        # System flags and Dovecot's automatic $HasAttachment/$HasNoAttachment keywords are not labels.
+        return {f for f in imaplib.ParseFlags(fetched[0]) if not f.startswith((b"\\", b"$"))}
     finally:
         connection.logout()
 
@@ -1165,8 +1173,7 @@ def labels():
     # Another mail client adds a keyword; synchronization brings it into Mail.
     connection = dovecot_login("labels@example.test")
     connection.select("INBOX")
-    _, found = connection.uid("SEARCH", None, 'HEADER Subject "Label 2"')
-    connection.uid("STORE", found[0].split()[0], "+FLAGS", "(Followup)")
+    connection.uid("STORE", uid_for_subject(connection, "Label 2"), "+FLAGS", "(Followup)")
     connection.logout()
     settled(account)
     assert server_ids("Followup") == {"Label 2"}
