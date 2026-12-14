@@ -18,7 +18,7 @@ compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f co
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
 cleanup() {
-    docker rm -f "$project-mail" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-browser" "$project-mail" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -99,7 +99,8 @@ run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
 start_host() {
     docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
-        -v "${FP_TEST_DIST:-$PWD/components/mail/dist}:/dist:ro" -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
+        -v "$root/mailserver:/mailserver:ro" -v "${FP_TEST_DIST:-$PWD/components/mail/dist}:/dist:ro" \
+        -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
 }
 evidence=${FP_MAIL_SCREENSHOTS:-$root/evidence}
 browse() {
@@ -137,7 +138,20 @@ fi
 if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     run_phase ui_seed
     start_host
-    browse browser.mjs
+    mkdir -p "$evidence"
+    rm -f "$evidence/withdraw-requested" "$evidence/withdrawn"
+    docker run --rm --name "$project-browser" --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$tests/ui/browser.mjs:/fixture-test/mail.mjs:ro" -v "$evidence:/evidence" \
+        --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" mail.mjs &
+    browser=$!
+    # The notification check asks for Alice's Mail permission to be withdrawn with a real Authorization policy.
+    while kill -0 "$browser" 2>/dev/null && [ ! -e "$evidence/withdraw-requested" ]; do sleep 1; done
+    if [ -e "$evidence/withdraw-requested" ]; then
+        run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-revoked
+        touch "$evidence/withdrawn"
+    fi
+    wait "$browser" || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
+    docker rm -f "$project-host" >/dev/null
     run_phase ui_verify
     echo 'PASS Mail browser verification'
     exit 0
