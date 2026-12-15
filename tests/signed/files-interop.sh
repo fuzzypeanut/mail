@@ -55,6 +55,7 @@ teardown() {
     done
     dc down --volumes --remove-orphans >/dev/null 2>&1 || true
     docker volume rm "$storage_volume" >/dev/null 2>&1 || true
+    docker network rm "${project}_externalnet" >/dev/null 2>&1 || true
     docker run --rm --network none -v "$state:/fixture" --entrypoint sh "$postgres_image" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$state"
 }
@@ -167,6 +168,9 @@ dc up -d --wait postgres identity fp-auth admin-auth authorization audit registr
 FP_CONNECTED_ID=$(docker network inspect "${project}_connected" --format '{{.Id}}')
 mailnet=$(docker network inspect "${project}_mailnet" --format '{{.Id}}')
 storagenet=$(docker network inspect "${project}_storagenet" --format '{{.Id}}')
+# Files' external storage profile (PRD 0048 increment 2): an internal network with no member, as the installer makes it.
+docker network inspect "${project}_externalnet" >/dev/null 2>&1 || docker network create --internal "${project}_externalnet" >/dev/null
+externalnet=$(docker network inspect "${project}_externalnet" --format '{{.Id}}')
 pass "isolated Compose platform bootstrapped from this checkout ($FP_QUAL_TAG) with its own project, ports, address ranges and secrets"
 
 step "Stage and verify the signed packages"
@@ -241,12 +245,14 @@ done
 docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" "$python_image" python -c '
 import json, os, sys
 from pathlib import Path
-mailnet, storagenet, org = sys.argv[1:]
+mailnet, storagenet, externalnet, org = sys.argv[1:]
 path = Path("/owner/controller/application-inputs.json")
-path.write_text(json.dumps({"egressProfiles": {"mail-destinations": {"composeNetwork": mailnet}, "files-object-storage": {"composeNetwork": storagenet}},
+path.write_text(json.dumps({"egressProfiles": {"mail-destinations": {"composeNetwork": mailnet}, "files-object-storage": {"composeNetwork": storagenet},
+                                              "files-external-storage": {"composeNetwork": externalnet}},
     "approvals": [dict(organization=org, plugin="org.fuzzypeanut.mail", secretRefs=["mail-credential-key"], egressProfiles=["mail-destinations"]),
-                  dict(organization=org, plugin="org.fuzzypeanut.files", secretRefs=["files-storage-credential"], egressProfiles=["files-object-storage"])]}))
-os.chown(path, -1, 999); path.chmod(0o640)' "$mailnet" "$storagenet" "$org"
+                  dict(organization=org, plugin="org.fuzzypeanut.files", secretRefs=["files-storage-credential", "files-external-storage-credential"],
+                       egressProfiles=["files-object-storage", "files-external-storage"])]}))
+os.chown(path, -1, 999); path.chmod(0o640)' "$mailnet" "$storagenet" "$externalnet" "$org"
 mail_configure inputs "${scope[mail]}" "$(id -u)"
 files_configure inputs "${scope[files]}" "$(id -u)"
 # Consumers activate with no providers, then discover them as they become eligible.
@@ -275,7 +281,8 @@ for app in mail files "${office_apps[@]}"; do
     done
 done
 jq -e '.workloadSecrets == {"api":["mail-credential-key"]} and .workloadEgress == {"api":["mail-destinations"]}' "$state/intent-mail.json" >/dev/null
-jq -e '.workloadSecrets == {"api":["files-storage-credential"]} and .workloadEgress == {"api":["files-object-storage"]}' "$state/intent-files.json" >/dev/null
+jq -e '(.workloadSecrets.api | sort) == ["files-external-storage-credential","files-storage-credential"]
+    and (.workloadEgress.api | sort) == ["files-external-storage","files-object-storage"]' "$state/intent-files.json" >/dev/null
 jq -e '.bindings == {}' "$state/intent-files.json" "$state/intent-mail.json" >/dev/null
 operator registry registry catalog optional-capabilities "$org" >"$evidence/bindings.json"
 for capability in documents spreadsheets presentations; do
