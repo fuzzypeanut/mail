@@ -92,7 +92,11 @@ manifest = {
     "registrations": {"routes": [{"id": "mailbox", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
                                    "contract": {"path": "/mail.openapi.json", "digest": stage(api)}}],
-                      "resourceTypes": []},
+                      "resourceTypes": [],
+                      # PRD 0042: Compose email on the Contacts contact view, authorized by the mailbox route.
+                      "contributions": [{"id": "compose-email", "point": "org.fuzzypeanut.contacts.contact-actions",
+                                         "version": "1.0.0", "handler": "compose-email", "label": "Compose email",
+                                         "order": 200, "permission": action, "context": ["email", "displayName"]}]},
     "events": {"published": [], "subscribed": []},
     "upgrade": {"from": ">=1.0.0-dev.1 <2.0.0", "strategy": "compatible"},
     "integrity": {"keyId": key_id},

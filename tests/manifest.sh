@@ -37,4 +37,10 @@ for capability, path in expected.items():
     assert entry["contract"]["digest"] == "sha256:" + digest and digest.startswith(pinned[path]), (capability, digest)
 assert "org.fuzzypeanut.contacts.lookup" in consumed and consumed["org.fuzzypeanut.contacts.lookup"]["optional"] is True
 print("PASS Mail optionally consumes Files and the three Office providers with byte-identical copies of the authoritative contracts")
+# PRD 0042: Compose email is a contribution to the Contacts point under the mailbox route permission.
+assert manifest["registrations"]["contributions"] == [{"id": "compose-email",
+    "point": "org.fuzzypeanut.contacts.contact-actions", "version": "1.0.0", "handler": "compose-email",
+    "label": "Compose email", "order": 200, "permission": manifest["registrations"]["routes"][0]["permission"],
+    "context": ["email", "displayName"]}], manifest["registrations"]
+print("PASS Mail contributes Compose email to contacts contact-actions 1.0.0 with email and displayName only")
 PY'

@@ -187,6 +187,14 @@
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
+      // PRD 0042: Compose email from the Contacts contact view. The values are untrusted input and only fill To; the
+      // composer behaves as New message and nothing is sent until the member sends it.
+      const action = context.action
+      if (action?.handler === 'compose-email' && !loadError) {
+        const address = typeof action.values.email === 'string' ? action.values.email.trim() : ''
+        const name = typeof action.values.displayName === 'string' ? action.values.displayName.trim().slice(0, 200) : ''
+        if (address.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(address)) void compose({to: [name ? {name, address} : {address}]})
+      }
     })()
     let ticks = 0
     poll = setInterval(() => {
