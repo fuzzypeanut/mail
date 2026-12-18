@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # Disposable Mail verification: real Authorization, PostgreSQL over TLS, a real TLS IMAP/SMTP server
 # (GreenMail, test-only) and a TLS relay that can cut a submission after DATA. Synthetic data only.
+# Run it through tests/compat.sh, which fetches the platform pinned in compat/suite.json (FP_PLATFORM_DIR:
+# Authorization, the PostgreSQL deployment, the design system and the Shell's browser fixture) and builds the images.
 set -euo pipefail
-root=$(mktemp -d /tmp/fp-mail-test.XXXXXXXX)
+cd "$(dirname "$0")/.."
+platform=$(cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to a platform checkout, or run bash tests/compat.sh}" && pwd)
+root=$(mktemp -d "${TMPDIR:-/tmp}/fp-mail-test.XXXXXXXX")
 project="fp-mail-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 export FP_SECRETS_DIR="$root"
 postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 greenmail=greenmail/standalone@sha256:d556b8c7df01ba04a0e0f67dacab2c5f75a61207a51774e0654c179b83a671e1
 dovecot=dovecot/dovecot@sha256:3fe299453447826694a42f7bb04b8ea12bc36bbc353fac154df05a0e7d6eaf48
-authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
-mail=${FP_TEST_MAIL_IMAGE:-fuzzypeanut-mail:dev}
+authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or run bash tests/compat.sh}
+mail=${FP_TEST_MAIL_IMAGE:?Set FP_TEST_MAIL_IMAGE, or run bash tests/compat.sh}
 phases=${FP_TEST_PHASES:-all}
-tests="$PWD/components/mail/tests"
+tests="$PWD/tests"
 network="${project}_postgres"
-compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
+compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
 cleanup() {
@@ -24,7 +28,7 @@ cleanup() {
     rmdir "$root"
 }
 trap cleanup EXIT
-docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/deploy/tests:/tests:ro" \
     --entrypoint sh "$postgres" /tests/make-fixtures.sh
 # Server certificates for the test mail server and relay, signed by the disposable fixture CA.
 docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" -ec '
@@ -99,14 +103,14 @@ run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
 start_host() {
     docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
-        -v "$root/mailserver:/mailserver:ro" -v "${FP_TEST_DIST:-$PWD/components/mail/dist}:/dist:ro" \
-        -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
+        -v "$root/mailserver:/mailserver:ro" -v "${FP_TEST_DIST:?Set FP_TEST_DIST to the built module}:/dist:ro" \
+        -v "$platform/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
 }
 evidence=${FP_MAIL_SCREENSHOTS:-$root/evidence}
 browse() {
     mkdir -p "$evidence"
     docker run --rm --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$tests/ui/$1:/fixture-test/mail.mjs:ro" \
-        -v "$evidence:/evidence" --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" mail.mjs \
+        -v "$evidence:/evidence" --entrypoint node "${FP_TEST_BROWSER_IMAGE:?Set FP_TEST_BROWSER_IMAGE}" mail.mjs \
         || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
     docker rm -f "$project-host" >/dev/null
 }
@@ -142,7 +146,7 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     rm -f "$evidence/withdraw-requested" "$evidence/withdrawn"
     docker run --rm --name "$project-browser" --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
         -v "$tests/ui/browser.mjs:/fixture-test/mail.mjs:ro" -v "$evidence:/evidence" \
-        --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" mail.mjs &
+        --entrypoint node "${FP_TEST_BROWSER_IMAGE:?Set FP_TEST_BROWSER_IMAGE}" mail.mjs &
     browser=$!
     # The notification check asks for Alice's Mail permission to be withdrawn with a real Authorization policy.
     while kill -0 "$browser" 2>/dev/null && [ ! -e "$evidence/withdraw-requested" ]; do sleep 1; done

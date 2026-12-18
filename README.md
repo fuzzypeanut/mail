@@ -1,6 +1,8 @@
 # Mail
 
-Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](../../prds/Done/0011-mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
+Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0011-mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
+
+This is a native application of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/mail` of the platform repository with its history (PRD 0052, step 4) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) (application option), keeping its existing source layout. During the transition the platform repository still builds and installs its own copy, so a change to Mail lands in both repositories in the same form. The platform switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
 
 ## What it does
 
@@ -16,24 +18,28 @@ Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. 
 
 ## Build and verify
 
-From the repository root:
+You need Docker (with Compose), bash, git and tar. Everything else runs in pinned containers.
 
 ```bash
-docker build -f components/mail/Dockerfile -t fuzzypeanut-mail:dev .
-docker build -f components/mail/Web.Dockerfile -t fuzzypeanut-mail-web:dev .
-docker create --name mail-web fuzzypeanut-mail-web:dev && docker cp mail-web:/dist components/mail/dist && docker rm mail-web
-bash components/mail/tests/run.sh                         # service suite against real TLS IMAP/SMTP
-FP_TEST_SUITE=ui bash components/mail/tests/run.sh        # Chromium suite through the mount-host fixture
-FP_TEST_SUITE=performance bash components/mail/tests/run.sh  # 10,200-message Dovecot workload and interoperability
-bash components/mail/tests/manifest.sh                    # signed manifest validates against the schema
-FP_MAIL_QUAL_K3S=1 bash components/mail/tests/signed/qualify.sh  # signed install on isolated Compose and Restricted K3s
+docker build -t fp-mail:dev .                        # backend: static musl binary in a scratch image
+docker build -t fp-mail-web:dev -f Web.Dockerfile .  # frontend: /dist/main.js in a scratch image
+bash tests/compat.sh                     # unit, manifest, service, browser and performance suites against the pinned platform
+bash tests/compat.sh pinned service      # or one suite: service (unit, manifest, service with group phases),
+bash tests/compat.sh pinned browser      #   browser (Chromium through the mount-host fixture)
+bash tests/compat.sh pinned performance  #   or performance (10,200-message Dovecot workload and interoperability)
+bash tests/compat.sh latest              # the same against the latest platform
+bash tools/licenses.sh                   # license policy; regenerates THIRD_PARTY_LICENSES.md
 ```
 
 The suites use disposable PostgreSQL, the real Authorization service, synthetic Ed25519 proofs, GreenMail 2.1.8 over TLS with a disposable CA (test-only), and a test relay that cuts one SMTP session after DATA to produce a genuinely ambiguous outcome. All identities, credentials and messages are synthetic.
 
+The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from the platform repository at the exact commit pinned in [compat/suite.json](compat/suite.json), until they are published at the beta (PRD 0052 D-3). `tests/compat.sh` fails if the three pins differ. CI builds both images on AMD64 and ARM64 with an image-contents check, runs the license policy, DCO and public-history checks, and runs the service, browser and performance suites against the pinned platform on both architectures on every pull request, and against the latest platform weekly. Every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved.
+
+`tests/signed/` still runs from the platform repository's `components/mail` until Mail installs from its own releases (PRD 0052 R-6): the signed Compose and Restricted K3s qualification (`qualify.sh`), the persistent owner-dev check (`owner-dev.mjs`), and the Files and Office interoperability qualification (`files-interop.sh`), which installs signed Files, Documents, Spreadsheets and Presentations next to Mail.
+
 ## Operator inputs
 
-The manifest names two operator-provisioned inputs, `secretRefs: [mail-credential-key]` and `egressProfiles: [mail-destinations]`. The deployment controller delivers them read-only once the operator approves them for the organization ([controller procedure](../deployment-controller/README.md#application-secrets-and-egress-profiles)). Mail does not start without both:
+The manifest names two operator-provisioned inputs, `secretRefs: [mail-credential-key]` and `egressProfiles: [mail-destinations]`. The deployment controller delivers them read-only once the operator approves them for the organization ([controller procedure](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/components/deployment-controller/README.md#application-secrets-and-egress-profiles)). Mail does not start without both:
 
 - `/run/fp/application/secrets/mail-credential-key` — 32 random bytes. Mailbox passwords are sealed with AES-256-GCM bound to organization, actor and account. Losing or rotating the key requires members to re-enter passwords.
 - `/run/fp/application/egress/mail-destinations.json` — approved providers and policy:
@@ -65,6 +71,6 @@ The manifest names two operator-provisioned inputs, `secretRefs: [mail-credentia
 - Drafts are stored in Mail, not in the server Drafts folder.
 - Snooze is Mail state; the message stays in its server folder.
 - Google and Microsoft OAuth sign-in await provider registrations; app passwords work today.
-- Mail provides `org.fuzzypeanut.mail.scheduling` 1.0.0 ([contract](../../prds/Done/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
+- Mail provides `org.fuzzypeanut.mail.scheduling` 1.0.0 ([contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
 - Applications have no member directory: owners share with a canonical account ID or a group ID, and invitation-code delegates are labelled by the name they enter.
 - Group grants allow reading and organizing. Sending as the mailbox needs ownership, organization-wide full sharing or an individual full grant, because delivery runs later without a live membership check. Group sharing is unavailable until the Authorization group-membership contract is deployed and the operator admits the group for Mail.

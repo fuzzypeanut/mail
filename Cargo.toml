@@ -14,7 +14,9 @@ axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
 base64 = "=0.22.1"
 chrono = { version = "=0.4.44", default-features = false, features = ["clock", "serde"] }
 futures = "=0.3.34"
-fuzzypeanut-sdk = { path = "../sdk-rust" }
+# The FuzzyPeanut Rust SDK is not yet on crates.io (PRD 0052 D-3). Pin an exact commit of the public
+# platform repository; it must equal the platform commit in compat/suite.json.
+fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "6bb209cea7cf9bda5ffd7b0c6b9c889cd7175588" }
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
