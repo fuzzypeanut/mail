@@ -20,7 +20,8 @@ platform's AGENTS.md, SPECIFICATION.md and docs/security.md before changing beha
 - Releases: every step is in `tools/release.sh` (README, "Releasing"; skill `release`). Nothing is
   published before the beta (PRD 0052 D-3): no tags, keys, secrets or registry pushes. The Release
   workflow's dry run, with test-only keys, and its `install` jobs must stay green. A Trivy exception needs the
-  owner's approval and an `exp:` date.
+  owner's approval and an `exp:` date. The binary is built with `cargo auditable`, which embeds its dependency list so
+  Trivy scans the Rust crates; the image step fails if Trivy sees none.
 - Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
   other repository involved (`compat/README.md`).
 - Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit

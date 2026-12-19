@@ -108,13 +108,21 @@ image() {
     local status=0
     docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$layout:/image:ro" \
         -v "$repo/tools/trivy-exceptions.txt:/trivy-exceptions.txt:ro" "$trivy_image" \
-        image --no-progress --input /image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json \
+        image --no-progress --input /image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --list-all-pkgs \
         --ignorefile /trivy-exceptions.txt --show-suppressed >"$out/$arch.vulnerabilities.json" || status=$?
     rm -rf "$layout"
     # The findings, suppressed ones included, readable in the log.
     docker run --rm --cap-drop ALL --security-opt no-new-privileges --network none -v "$out:/out:ro" "$trivy_image" \
         convert --scanners vuln --format table --show-suppressed "/out/$arch.vulnerabilities.json" || ((status))
     ((status == 0)) || fail "Trivy found HIGH or CRITICAL vulnerabilities in linux/$arch"
+    # The binary embeds its dependency list (cargo auditable, Dockerfile); a scan that saw no Rust crates proves nothing.
+    volume "$out" ro
+    local crates
+    crates=$(py -c 'import json, sys
+print(sum(len(r.get("Packages") or []) for r in json.load(open(sys.argv[1])).get("Results") or [] if r.get("Type") == "rustbinary"))' \
+        "$out/$arch.vulnerabilities.json")
+    ((crates > 0)) || fail "Trivy saw no Rust crates in linux/$arch; was the binary built with cargo auditable?"
+    say "Trivy scanned $crates Rust crates in linux/$arch"
     say "Built $out/$arch.oci.tar"
 }
 
