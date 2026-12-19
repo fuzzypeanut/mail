@@ -2,10 +2,11 @@
 # Installs this repository's dry-run Mail release on a FuzzyPeanut platform the way an operator does (PRD 0031): the
 # platform's own Compose installer at the commit pinned in compat/suite.json, which installs its own build of Mail
 # with the other default applications, then, in the Administrative Shell only, this release's signed source added by
-# its index key fingerprint, its publisher key trusted for the org.fuzzypeanut namespace, and Mail upgraded to this
-# release with one confirmation (fetch, verification, admission, provisioning, enrollment and activation by the
-# platform). It then checks that Mail serves through the Gateway: its API answers and keeps the data written before
-# the upgrade, and its signed module mounts in the workspace. Chromium drives the Shells.
+# its index key fingerprint, its publisher key trusted for the org.fuzzypeanut namespace, the platform's Mail
+# disabled and uninstalled with its data retained (a stateful application cannot change release in place), and Mail
+# installed from this release with one confirmation (fetch, verification, admission, provisioning, enrollment and
+# activation by the platform). It then checks that Mail serves through the Gateway: its API answers and reaches the
+# retained data written before, and its signed module mounts in the workspace. Chromium drives the Shells.
 #
 #   bash tests/install.sh SOURCE
 #
@@ -97,4 +98,4 @@ step 'Enrolling the first administrator (the platform'"'"'s own browser test)'
 browser "$platform/tools/installer/tests/suite-browser.mjs" enroll
 step 'Adding the source, trusting the publisher and upgrading Mail in the Administrative Shell'
 browser "$PWD/tests/install-browser.mjs"
-printf '\nMail upgraded from its signed source and serves through the Gateway.\n'
+printf '\nMail installed from its signed source over its retained data and serves through the Gateway.\n'

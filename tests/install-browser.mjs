@@ -5,9 +5,11 @@
 // then, in the Administrative Shell only:
 //   1. adds this release's local directory source, trusted by its index key fingerprint;
 //   2. trusts the release's publisher key for the org.fuzzypeanut namespace, by its fingerprint;
-//   3. upgrades Mail to the release with one confirmation and waits until the platform reports it installed.
-// Then, in the workspace Shell: Mail's API answers through the Gateway from the upgraded workload, still holds the
-// template in Mail's provisioned database and stores a change, and the release's signed module mounts and shows both.
+//   3. disables and uninstalls the platform's Mail with its data retained (a stateful application cannot change
+//      release in place), then installs Mail from the release's source with one confirmation and waits until the
+//      platform reports it installed.
+// Then, in the workspace Shell: Mail's API answers through the Gateway from the released workload, finds the template
+// in Mail's retained database and stores a change, and the release's signed module mounts and shows both.
 import assert from 'node:assert/strict'
 import {createHmac, randomUUID} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
@@ -66,7 +68,7 @@ try {
       {id: randomUUID(), name, subject: name, html: `<p>${name}</p>`}]}
     return call('PUT', '/preferences', value, {'If-Match': `"${current.revision}"`})
   }
-  const before = 'Kept before the upgrade'
+  const before = 'Kept before the reinstallation'
   assert.equal((await keep(before)).revision, 1)
   pass(`the platform's own Mail build stored the template "${before}" through the Gateway`)
 
@@ -110,38 +112,71 @@ try {
   await shell.getByRole('status').filter({hasText: `Trusted ${plugin.publisher} for ${plugin.namespace}.`}).waitFor()
   pass(`the Administrative Shell trusted the publisher key ${plugin.keyId} for ${plugin.namespace} by its fingerprint`)
 
-  await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
-  const upgrade = shell.getByRole('table', {name: 'Available plugins'})
-    .getByRole('button', {name: `Upgrade ${plugin.name} ${plugin.version}`, exact: true})
-  try {
-    await upgrade.waitFor({timeout: 180_000})
-  } finally {
-    await shell.screenshot({path: '/evidence/available.png'})
+  // A stateful application changes release only through recovery, so the platform's Mail is disabled and uninstalled
+  // with its data retained in Manage plugins (the Registry keeps its installation and database for a reinstall).
+  await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
+  await shell.getByRole('button', {name: `Disable ${plugin.name}`, exact: true}).click()
+  await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
+  await shell.getByText(`Disabled ${plugin.name}.`, {exact: true}).waitFor()
+  await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
+  await shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
+    .getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
+  // Until the controller has removed the workload, the Registry reports the uninstall's cleanup as pending.
+  const retained = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: plugin.pluginId})
+  const deadline = Date.now() + 600_000
+  while (!await retained.getByText('Uninstalled, data retained', {exact: true}).count()) {
+    if (Date.now() >= deadline) {
+      await shell.screenshot({path: '/evidence/uninstall-failure.png'})
+      throw new Error('Mail was not uninstalled. Manage plugins shows: ' + await shell.locator('body').innerText())
+    }
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    const check = retained.getByRole('button', {name: `Check uninstall for ${plugin.pluginId}`, exact: true})
+    if (await check.count()) await check.click()
+    else if (!await retained.count()) {
+      await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
+      await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
+    }
   }
-  await upgrade.click()
-  const dialog = shell.getByRole('dialog', {name: 'Review plugin upgrade'})
+  assert.equal(await shell.getByText('Uninstall was rejected. Review the current plugin status.').count(), 0)
+  pass(`the platform's own Mail build was disabled and uninstalled with its data retained in the Administrative Shell`)
+
+  await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
+  const install = shell.getByRole('table', {name: 'Available plugins'})
+    .getByRole('button', {name: `Install ${plugin.name} ${plugin.version}`, exact: true})
+  try {
+    await install.waitFor({timeout: 180_000})
+  } finally {
+    await shell.screenshot({path: '/evidence/available.png', fullPage: true})
+  }
+  await install.click()
+  const dialog = shell.getByRole('dialog', {name: 'Review plugin installation'})
   const architecture = dialog.getByLabel('Architecture')
   if (await architecture.count()) await architecture.selectOption(plugin.architecture)
   await dialog.getByText(`${plugin.pluginId}.mailbox`, {exact: true}).waitFor({timeout: 120_000})
   await dialog.getByLabel('Allow the signed frontend to run in the application Shell').check()
-  await dialog.getByRole('button', {name: 'Confirm upgrade'}).click()
+  const members = dialog.getByLabel(`Allow members to open ${plugin.name}`)
+  if (await members.count()) {
+    await members.check()
+    await dialog.getByLabel('Group').selectOption('members')
+  }
+  await dialog.getByRole('button', {name: 'Confirm installation'}).click()
   await dialog.waitFor({state: 'hidden'})
   const row = shell.getByRole('table', {name: 'Installation progress'}).getByRole('row')
     .filter({hasText: plugin.pluginId}).filter({hasText: plugin.version})
   try {
     await row.getByText('Installed').waitFor({timeout: 600_000})
   } finally {
-    await shell.screenshot({path: '/evidence/upgrade.png'})
+    await shell.screenshot({path: '/evidence/install.png', fullPage: true})
   }
-  pass(`one confirmation upgraded ${plugin.pluginId} to ${plugin.version} for ${plugin.architecture}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
+  pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} from the ${plugin.source} source for ${plugin.architecture}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
   await shellContext.close()
 
   assert.ok(Array.isArray((await call('GET', '/accounts')).items), 'GET /accounts lists the accounts')
   assert.ok((await call('GET', '/preferences')).value.templates.some(item => item.name === before),
-    'the upgraded Mail still holds the template kept before the upgrade')
-  const after = 'Kept after the upgrade'
+    'the released Mail found the template kept before the reinstallation')
+  const after = 'Kept after the reinstallation'
   assert.equal((await keep(after)).revision, 2)
-  pass('the upgraded Mail answered through the Gateway after Authorization allowed the member, kept the earlier data in its provisioned database and stored a change')
+  pass('the released Mail answered through the Gateway after Authorization allowed the member, reached the retained database with the earlier data and stored a change')
 
   const tab = await context.newPage()
   tab.setDefaultTimeout(30000)

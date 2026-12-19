@@ -3,8 +3,8 @@
 #
 # Pull requests and main: build both architectures, then a dry run with test-only keys and a throwaway local registry
 # (two releases, the second carrying the first forward), then install the platform pinned in compat/suite.json with
-# its own installer and upgrade its Mail to the result through its signed-source path, on AMD64 and ARM64
-# (tests/install.sh). Nothing is published and no secret is used.
+# its own installer, uninstall its Mail with the data retained and install the result through its signed-source
+# path, on AMD64 and ARM64 (tests/install.sh). Nothing is published and no secret is used.
 #
 # Nothing is tagged, and no key, secret or Pages site exists, before the official beta (PRD 0052 D-3).
 # A v* tag: the real release. The image goes to GHCR by digest with its notice and Trivy referrers, the package is

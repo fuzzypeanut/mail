@@ -23,7 +23,7 @@
 #       CI only: stage releases 1.0.0-dryrun.N and 1.0.0-dryrun.N+1 with test-only keys made here and a throwaway
 #       local registry, check the published-version and re-signing rules, mirror the result and write
 #       OUT/install.json, the values an operator confirms, for tests/install.sh. No key leaves this command.
-#       "dryrun" sorts after "dev", so the platform offers these as an upgrade of the Mail it installs (1.0.0-dev.N).
+#       The "dryrun" label keeps these versions apart from every real Mail version.
 #   source-url
 #       Print where the source tree is served: FP_SOURCE_URL, else this GitHub repository's Pages address.
 #

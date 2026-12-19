@@ -10,7 +10,7 @@ the owner says so. Until then only the dry run runs, on every pull request and o
 
 Releases are built and signed by `.github/workflows/release.yml` on GitHub-hosted runners, never on a laptop.
 Every step is in `tools/release.sh`; the manifest comes from `package.py`, the packager the platform's installer
-also runs. Pull requests run the same steps as a dry run and upgrade the platform's own Mail to the result on the
+also runs. Pull requests run the same steps as a dry run and replace the platform's own Mail with the result on the
 pinned platform. Pushing a tag publishes the image to GHCR, the source tree to GitHub Pages and a public GitHub
 release, so confirm with the user before pushing the tag.
 
