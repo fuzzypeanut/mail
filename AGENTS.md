@@ -17,6 +17,10 @@ platform's AGENTS.md, SPECIFICATION.md and docs/security.md before changing beha
 - Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
 - Everything runs in pinned containers: `docker build .`, `docker build -f Web.Dockerfile .`,
   `bash tests/compat.sh`, `bash tools/licenses.sh`. Never claim a check passed that you did not run.
+- Releases: every step is in `tools/release.sh` (README, "Releasing"; skill `release`). Nothing is
+  published before the beta (PRD 0052 D-3): no tags, keys, secrets or registry pushes. The Release
+  workflow's dry run, with test-only keys, and its `install` jobs must stay green. A Trivy exception needs the
+  owner's approval and an `exp:` date.
 - Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
   other repository involved (`compat/README.md`).
 - Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit
