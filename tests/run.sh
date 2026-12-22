@@ -256,6 +256,39 @@ expect 'a search without a connection for a week' "$ended" 'relayed missing'
 docker unpause "$project-server" >/dev/null
 echo 'PASS a connection failure waits a minute before the next attempt, and a week without a connection ends the search'
 run_phase reconcile_refused
+# PRD 0063: a retry sends the version that failed, and only while its draft is unchanged.
+run_phase retry_failed
+expect 'content of the attempt replaced by sending from another account' \
+    "$(submission_row 'Retry moved' "status || ' ' || (raw IS NOT NULL OR copy IS NOT NULL)" | sort | tr '\n' ' ')" 'cancelled false relayed false '
+as_owner <<'SQL'
+UPDATE submission SET draft_revision=NULL WHERE subject='Retry legacy';
+SQL
+run_phase retry_unrecorded
+docker pause "$project-server" >/dev/null
+run_phase retry_locked
+# A draft that is being edited while its message is delivered. Mail no longer allows it, but earlier versions did.
+as_owner <<'SQL'
+UPDATE draft SET state='editing' WHERE subject='Retry editing';
+SQL
+docker unpause "$project-server" >/dev/null
+sleep 5
+as_owner <<'SQL'
+UPDATE submission SET not_before=clock_timestamp() WHERE status='queued';
+SQL
+run_phase retry_delivered
+docker restart "$project-relay" >/dev/null
+run_phase retry_found
+as_owner <<'SQL'
+CREATE FUNCTION refuse_reopening() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+CREATE TRIGGER refuse_reopening BEFORE UPDATE ON draft FOR EACH ROW WHEN (NEW.state='editing' AND OLD.state='submitted') EXECUTE FUNCTION refuse_reopening();
+SQL
+run_phase retry_interrupted
+as_owner <<'SQL'
+DROP TRIGGER refuse_reopening ON draft;
+DROP FUNCTION refuse_reopening();
+UPDATE submission SET lease_until=clock_timestamp() WHERE subject='Retry interrupted';
+SQL
+run_phase retry_recovered
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn

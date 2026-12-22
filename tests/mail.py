@@ -1172,6 +1172,155 @@ def reconcile_refused():
     sent_copy(identifier, "reconciled", 150)  # the new login has no Sent folder until the next synchronization
     print("PASS refused credentials stopped every login for the account; renewed credentials resumed the search and kept a Sent copy")
 
+# ---- PRD 0063: retrying a failed send keeps draft edits ----
+# A deleted login makes the server refuse Grace's submissions, which is a permanent failure.
+
+def write_draft(subject, text="First version", payload=None):
+    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address="bob@example.test")], subject=subject,
+                html=f"<p>{text}</p>")), expected=201)
+    if payload is not None:
+        upload(draft["id"], "kept.bin", payload)
+    return read_draft(draft["id"])
+
+def read_draft(identifier, expected=200):
+    return api("GET", "/draft", params={"id": identifier}, expected=expected)
+
+def save_draft(draft, expected=200, **fields):
+    return api("PUT", "/draft", dict(to=draft["to"], subject=draft["subject"], html=draft["html"]) | fields, params={"id": draft["id"]},
+               headers={"If-Match": f'"{draft["revision"]}"'}, expected=expected)
+
+def send_draft(draft, expected=202):
+    return api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), expected=expected)
+
+def retry_submission(identifier, expected=200):
+    return api("POST", "/submission/retry", {}, params={"id": identifier}, expected=expected)
+
+def refuse_grace():
+    login = account_status(load_state()["grace"])["username"]
+    greenmail("DELETE", f"/api/user/{login}")
+
+def readmit_grace(name):
+    """GreenMail does not take back a deleted login, so the account continues with a new one."""
+    login = f"grace.{name}@example.test"
+    greenmail("POST", "/api/user", dict(email=login, login=login, password=f"grace-{name}"))
+    grace_update(username=login, password=f"grace-{name}", sentCopy="append")
+    settled(load_state()["grace"])
+
+def bodies(subject):
+    return [m[2].get_body(preferencelist=("plain", "html")).get_content() for m in received("bob", subject)]
+
+def retry_failed():
+    """R-1, R-3 and R-5: what a failure leaves behind, and what an edited or moved draft allows."""
+    drafts = dict(unchanged=write_draft("Retry unchanged", payload=b"kept" * 1000), edited=write_draft("Retry edited"),
+                  attached=write_draft("Retry attached"), moved=write_draft("Retry moved"), legacy=write_draft("Retry legacy"))
+    refuse_grace()
+    sent = {name: send_draft(draft)["id"] for name, draft in drafts.items()}
+    for name, draft in drafts.items():
+        assert wait_submission(sent[name], {"failed"})["errorCode"] == "AUTHENTICATION_FAILED"
+        now = read_draft(draft["id"])
+        assert (now["state"], now["revision"], now["html"]) == ("editing", draft["revision"] + 1, draft["html"]), now
+        drafts[name] = now
+    # R-3: an edited draft, also when only its attachments changed.
+    save_draft(drafts["edited"], html="<p>Corrected version</p>")
+    upload(drafts["attached"]["id"], "added.bin", b"added")
+    for name in ("edited", "attached"):
+        before = read_draft(drafts[name]["id"])
+        assert retry_submission(sent[name], expected=409)["code"] == "DRAFT_CHANGED"
+        assert read_draft(drafts[name]["id"]) == before and submission(sent[name])["status"] == "failed"
+        drafts[name] = before
+    # R-5: the same draft sent from another account.
+    save_draft(drafts["moved"], account=load_state()["account"])
+    moved = send_draft(read_draft(drafts["moved"]["id"]))
+    assert moved["id"] != sent["moved"], moved
+    wait_submission(moved["id"], {"relayed"})
+    assert submission(sent["moved"])["status"] == "cancelled"
+    assert retry_submission(sent["moved"], expected=409)["code"] == "RETRY_NOT_ALLOWED"
+    readmit_grace("again")
+    assert send_draft(drafts["edited"])["id"] == sent["edited"]
+    wait_submission(sent["edited"], {"relayed"})
+    time.sleep(5)
+    assert len(bodies("Retry edited")) == 1 and "Corrected version" in bodies("Retry edited")[0], bodies("Retry edited")
+    assert len(bodies("Retry moved")) == 1 and not bodies("Retry attached")
+    save_state(retry={name: dict(draft=drafts[name], submission=sent[name]) for name in drafts})
+    print("PASS a failure reopens its draft; an edited draft is not sent by a retry and is delivered once from the editor; sending from another account cancels the failed attempt")
+
+def retry_unrecorded():
+    """The runner has removed the recorded revision, as for a submission that failed before the upgrade."""
+    legacy = load_state()["retry"]["legacy"]
+    assert retry_submission(legacy["submission"], expected=409)["code"] == "DRAFT_CHANGED"
+    api("DELETE", "/draft", params={"id": legacy["draft"]["id"]}, headers={"If-Match": f'"{legacy["draft"]["revision"]}"'})
+    retry_submission(legacy["submission"])
+    wait_submission(legacy["submission"], {"relayed"})
+    assert len(bodies("Retry legacy")) == 1
+    print("PASS a failure without a recorded draft revision is sent again only after its draft was discarded")
+
+def retry_locked():
+    """R-2: the server is paused, so the retried message is still being sent."""
+    kept = load_state()["retry"]["unchanged"]
+    retry_submission(kept["submission"])
+    draft = read_draft(kept["draft"]["id"])
+    assert (draft["state"], draft["revision"]) == ("submitted", kept["draft"]["revision"]), draft
+    attachment = draft["attachments"][0]["id"]
+    for refused in (save_draft(draft, expected=409, html="<p>Too late</p>"),
+                    api("DELETE", "/draft/attachment", params={"id": attachment}, expected=409),
+                    api("PUT", "/draft/attachment", dict(data="AAAA"), params={"id": attachment, "offset": 0}, expected=409),
+                    api("POST", "/draft/attachments", dict(name="late.bin", contentType="application/octet-stream", size=1), params={"draft": draft["id"]}, expected=409)):
+        assert refused["code"] == "DRAFT_SUBMITTED", refused
+    assert send_draft(draft, expected=200)["id"] == kept["submission"]
+    other = write_draft("Retry editing")
+    save_state(editing=dict(draft=other["id"], submission=send_draft(other)["id"]))
+    print("PASS a retry locks its draft: saves and attachment changes are refused, and sending it again returns the same submission")
+
+def retry_delivered():
+    state = load_state()
+    kept, editing = state["retry"]["unchanged"], state["editing"]
+    wait_submission(kept["submission"], {"relayed"})
+    wait_submission(editing["submission"], {"relayed"})
+    got = received("bob", "Retry unchanged")
+    assert len(got) == 1 and next(got[0][2].iter_attachments()).get_payload(decode=True) == b"kept" * 1000
+    read_draft(kept["draft"]["id"], expected=404)
+    assert read_draft(editing["draft"])["state"] == "editing"
+    print("PASS the retried message was delivered once with its attachment and its draft removed; a draft that was being edited survived a delivery")
+
+def retry_found():
+    """R-6: the relay has restarted, so it cuts this submission after DATA. The message then appears in Sent."""
+    draft = write_draft("Retry found")
+    identifier = send_draft(draft)["id"]
+    wait_submission(identifier, {"unknown"})
+    assert read_draft(draft["id"])["state"] == "submitted"
+    wait(lambda: received("bob", "Retry found"), "the ambiguous delivery")
+    PASSWORDS["grace.again"] = "grace-again"
+    connection = imap_login("grace.again")
+    if folder(load_state()["grace"], role="sent") is None:
+        api("POST", "/folders", dict(account=load_state()["grace"], name="Sent"))
+    sent = folder(load_state()["grace"], role="sent")["name"]
+    status, detail = connection.append(f'"{sent}"', "(\\Seen)", None, received("bob", "Retry found")[0][3])
+    connection.logout()
+    assert status == "OK", detail
+    assert sent_copy(identifier, "reconciled", 120)["status"] == "relayed"
+    read_draft(draft["id"], expected=404)
+    print("PASS finding an ambiguous message in Sent resolved it as sent and removed its draft")
+
+def retry_interrupted():
+    """R-1: the runner has made the database refuse to reopen a draft, so recording this failure cannot complete."""
+    draft = write_draft("Retry interrupted")
+    refuse_grace()
+    identifier = send_draft(draft)["id"]
+    wait(lambda: account_status(load_state()["grace"])["status"] == "credentials", "the refused login")
+    time.sleep(3)
+    assert submission(identifier)["status"] == "sending" and read_draft(draft["id"])["state"] == "submitted"
+    save_state(interrupted=dict(draft=draft["id"], submission=identifier))
+
+def retry_recovered():
+    state = load_state()["interrupted"]
+    wait_submission(state["submission"], {"failed"})
+    assert read_draft(state["draft"])["state"] == "editing"
+    readmit_grace("last")
+    retry_submission(state["submission"])
+    wait_submission(state["submission"], {"relayed"})
+    assert len(bodies("Retry interrupted")) == 1
+    print("PASS a failure and the reopening of its draft are recorded together or not at all")
+
 def withdrawn():
     api("GET", "/accounts", expected=403)
     api("GET", "/accounts", who=other_actor)
@@ -1485,7 +1634,9 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,
               reconcile_folderless=reconcile_folderless, reconcile_unknown=reconcile_unknown, reconcile_unknown_missing=reconcile_unknown_missing,
               reconcile_resent=reconcile_resent, reconcile_relayed=reconcile_relayed, reconcile_relayed_missing=reconcile_relayed_missing,
-              reconcile_offline_send=reconcile_offline_send, reconcile_refused=reconcile_refused, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
+              reconcile_offline_send=reconcile_offline_send, reconcile_refused=reconcile_refused,
+              retry_failed=retry_failed, retry_unrecorded=retry_unrecorded, retry_locked=retry_locked, retry_delivered=retry_delivered,
+              retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

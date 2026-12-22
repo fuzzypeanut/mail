@@ -49,6 +49,9 @@ fn submission_json(row: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
+/// The draft of a delivered message. One that is being edited again is a different message and stays.
+const DELETE_SENT_DRAFT: &str = "DELETE FROM draft WHERE id=$1 AND state='submitted'";
+
 const SUBMISSION: &str = "id,account_id,draft_id,subject,status,sent_copy,error_code,not_before,attempts,created_at,updated_at,envelope_to";
 
 pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
@@ -58,11 +61,10 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     let draft = drafts::owned(&mut *tx, &who, request.draft, true).await?;
     let existing = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE account_id=$1 AND message_id=$2 AND status NOT IN ('cancelled','failed')"))
         .bind(draft.account_id).bind(&draft.message_id).fetch_optional(&mut *tx).await?;
-    if let Some(existing) = existing {
+    if draft.state != "editing" {
         // A repeated send request for the same message returns the original submission.
-        return ok(submission_json(&existing));
+        return existing.map_or(Err(drafts::SUBMITTED), |existing| ok(submission_json(&existing)));
     }
-    if draft.state != "editing" { return Err(Fault(StatusCode::CONFLICT, "DRAFT_SUBMITTED", "This message is already being sent.")) }
     if draft.revision != request.revision { return Err(crate::STALE) }
     let account = crate::access::account(&app, &who, draft.account_id, crate::access::Level::Full).await?;
     if !crate::access::can_send(&app, &who, account.id).await? {
@@ -92,12 +94,15 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,coalesce($13,clock_timestamp()))
         ON CONFLICT (account_id,message_id) DO UPDATE SET status=excluded.status, raw=excluded.raw, copy=excluded.copy, not_before=excluded.not_before,
             envelope_to=excluded.envelope_to, subject=excluded.subject, attempts=0, phase='none', error_code=NULL, updated_at=clock_timestamp(),
-            {RECONCILE_RESET}
+            draft_id=excluded.draft_id, draft_revision=NULL, {RECONCILE_RESET}
         WHERE submission.status IN ('cancelled','failed') RETURNING {SUBMISSION}"))
         .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(draft.id).bind(&draft.message_id).bind(&draft.subject)
         .bind(&account.email).bind(&recipients).bind(&raw).bind(&copy).bind(if scheduled.is_some() { "scheduled" } else { "queued" }).bind(not_before)
         .fetch_optional(&mut *tx).await?.ok_or(crate::CONFLICT)?;
     sqlx::query("UPDATE draft SET state='submitted', updated_at=clock_timestamp() WHERE id=$1").bind(draft.id).execute(&mut *tx).await?;
+    // A failed attempt from another account must not send this draft a second time.
+    sqlx::query("UPDATE submission SET status='cancelled', raw=NULL, copy=NULL, updated_at=clock_timestamp() WHERE draft_id=$1 AND status='failed'")
+        .bind(draft.id).execute(&mut *tx).await?;
     // Audit inside the transaction: nothing after the commit may turn an accepted message into an error response.
     audit(&mut *tx, &who, if scheduled.is_some() { "submission.schedule" } else { "submission.queue" }, Some(row.get("id")), "success").await?;
     tx.commit().await?;
@@ -141,19 +146,36 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Retry { #[serde(default)] confirm_possible_duplicate: bool }
 
-/// Explicitly send again after a failure or an ambiguous outcome. Ambiguous outcomes require confirmation.
+const RETRY_NOT_ALLOWED: Fault = Fault(StatusCode::CONFLICT, "RETRY_NOT_ALLOWED", "This message cannot be sent again from here.");
+
+/// Explicitly send the stored message again after a failure or an ambiguous outcome. Ambiguous outcomes require
+/// confirmation. A failed message is sent again only while its draft is as the failure left it: the draft is then locked
+/// until the outcome is known. A draft that was edited is sent from the editor instead, where the member sees it.
 pub async fn retry(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Retry = body(&headers, &bytes)?;
-    let row = sqlx::query("SELECT status, raw IS NOT NULL FROM submission WHERE id=$1 AND organization=$2 AND actor=$3")
-        .bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    let mut tx = app.db.begin().await?;
+    let draft: Option<Uuid> = sqlx::query_scalar("SELECT draft_id FROM submission WHERE id=$1 AND organization=$2 AND actor=$3")
+        .bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    // Lock the draft before the submission, in the order `send` uses.
+    let draft = match draft {
+        Some(id) => sqlx::query("SELECT id, state, revision FROM draft WHERE id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?,
+        None => None,
+    };
+    let row = sqlx::query("SELECT status, raw IS NOT NULL, draft_revision FROM submission WHERE id=$1 FOR UPDATE")
+        .bind(target.id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
     let status: String = row.get(0);
-    if !row.get::<bool,_>(1) || !(status == "failed" || (status == "unknown" && request.confirm_possible_duplicate)) {
-        return Err(Fault(StatusCode::CONFLICT, "RETRY_NOT_ALLOWED", "This message cannot be sent again from here."));
+    if !row.get::<bool,_>(1) || !(status == "failed" || (status == "unknown" && request.confirm_possible_duplicate)) { return Err(RETRY_NOT_ALLOWED) }
+    if let Some(draft) = draft.filter(|_| status == "failed") {
+        if draft.get::<String,_>(1) != "editing" || row.get::<Option<i64>,_>(2) != Some(draft.get(2)) {
+            return Err(Fault(StatusCode::CONFLICT, "DRAFT_CHANGED", "You edited this message after it failed. Open the draft to send the current version."));
+        }
+        sqlx::query("UPDATE draft SET state='submitted', updated_at=clock_timestamp() WHERE id=$1").bind(draft.get::<Uuid,_>(0)).execute(&mut *tx).await?;
     }
     sqlx::query(&format!("UPDATE submission SET status='queued', phase='none', attempts=0, error_code=NULL, not_before=clock_timestamp(),
-        updated_at=clock_timestamp(), {RECONCILE_RESET} WHERE id=$1 AND status=$2")).bind(target.id).bind(&status).execute(&app.db).await?;
-    audit(&app.db, &who, "submission.retry", Some(target.id), &status).await?;
+        updated_at=clock_timestamp(), draft_revision=NULL, {RECONCILE_RESET} WHERE id=$1")).bind(target.id).execute(&mut *tx).await?;
+    audit(&mut *tx, &who, "submission.retry", Some(target.id), &status).await?;
+    tx.commit().await?;
     app.wake.notify_waiters();
     ok(json!({"queued": true}))
 }
@@ -235,16 +257,24 @@ async fn cycle(app: &Arc<App>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Record an outcome together with what it means for the draft: a failure reopens it and notes the revision it then has,
+/// and a delivery deletes it. A draft that is being edited belongs to the member and is never touched.
 async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<(), sqlx::Error> {
-    // The search for a Sent copy starts when the outcome is known.
-    sqlx::query(&format!("UPDATE submission SET status=$2, error_code=$3, phase='none', lease_until=NULL, updated_at=clock_timestamp(),
-        not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END, {RECONCILE_RESET} WHERE id=$1"))
-        .bind(job.id).bind(status).bind(code).bind(retry_in).execute(&app.db).await?;
-    if status == "failed" {
-        if let Some(draft) = job.draft_id {
-            sqlx::query("UPDATE draft SET state='editing', revision=revision+1 WHERE id=$1").bind(draft).execute(&app.db).await?;
+    let mut tx = app.db.begin().await?;
+    let mut reopened: Option<i64> = None;
+    if let Some(draft) = job.draft_id {
+        match status {
+            "failed" => reopened = sqlx::query_scalar("UPDATE draft SET state='editing', revision=revision+1 WHERE id=$1 AND state='submitted' RETURNING revision")
+                .bind(draft).fetch_optional(&mut *tx).await?,
+            "relayed" => { sqlx::query(DELETE_SENT_DRAFT).bind(draft).execute(&mut *tx).await?; }
+            _ => {}
         }
     }
+    // The search for a Sent copy starts when the outcome is known.
+    sqlx::query(&format!("UPDATE submission SET status=$2, error_code=$3, phase='none', lease_until=NULL, updated_at=clock_timestamp(), draft_revision=$5,
+        not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END, {RECONCILE_RESET} WHERE id=$1"))
+        .bind(job.id).bind(status).bind(code).bind(retry_in).bind(reopened).execute(&mut *tx).await?;
+    tx.commit().await?;
     let who = Actor { organization: job.organization.clone(), id: job.actor, groups: Vec::new() };
     let _ = audit(&app.db, &who, "submission.outcome", Some(job.id), status).await;
     Ok(())
@@ -275,11 +305,7 @@ async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
     }).await;
     smtp::quit(connection).await;
     match outcome {
-        smtp::Outcome::Relayed => {
-            settle(app, &job, "relayed", None, None).await?;
-            if let Some(draft) = job.draft_id { sqlx::query("DELETE FROM draft WHERE id=$1").bind(draft).execute(&app.db).await?; }
-            Ok(())
-        }
+        smtp::Outcome::Relayed => settle(app, &job, "relayed", None, None).await,
         smtp::Outcome::Retry(code) if job.attempts < MAX_ATTEMPTS => settle(app, &job, "queued", Some(code), backoff).await,
         smtp::Outcome::Retry(code) | smtp::Outcome::Rejected(code) => settle(app, &job, "failed", Some(code), None).await,
         smtp::Outcome::Ambiguous => settle(app, &job, "unknown", Some("OUTCOME_UNKNOWN"), None).await,
@@ -331,6 +357,9 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
         // because the server has only now received the copy that the next lookups confirm. A search that was restarted
         // meanwhile (resent or renewed credentials) ignores this result.
+        let mut tx = app.db.begin().await?;
+        // Lock the draft before the submission, in the order `retry` uses.
+        sqlx::query("SELECT FROM draft WHERE id=(SELECT draft_id FROM submission WHERE id=$1) FOR UPDATE").bind(id).execute(&mut *tx).await?;
         let updated = sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), lease_until=NULL,
             status=CASE WHEN status='unknown' AND $2='reconciled' THEN 'relayed' ELSE status END,
             error_code=CASE WHEN status='unknown' AND $2='reconciled' THEN NULL ELSE error_code END,
@@ -339,9 +368,13 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
             copy=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE copy END,
             reconcile_since=CASE WHEN $2='appended' THEN clock_timestamp() ELSE reconcile_since END,
             reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
-            reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND reconcile_since=$5")
-            .bind(id).bind(state).bind(wait).bind(failures).bind(row.get::<chrono::DateTime<chrono::Utc>, _>(8)).execute(&app.db).await?;
-        if updated.rows_affected() == 0 { release(&app.db, id).await?; }
+            reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND reconcile_since=$5 RETURNING status, draft_id")
+            .bind(id).bind(state).bind(wait).bind(failures).bind(row.get::<chrono::DateTime<chrono::Utc>, _>(8)).fetch_optional(&mut *tx).await?;
+        if updated.is_none() { release(&mut *tx, id).await?; }
+        if let Some((status, Some(draft))) = updated.map(|r| (r.get::<String,_>(0), r.get::<Option<Uuid>,_>(1))) {
+            if status == "relayed" { sqlx::query(DELETE_SENT_DRAFT).bind(draft).execute(&mut *tx).await?; }
+        }
+        tx.commit().await?;
     }
     Ok(())
 }

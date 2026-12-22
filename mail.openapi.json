@@ -1397,7 +1397,7 @@
   "/api/v1/plugins/org.fuzzypeanut.mail/submission/retry": {
    "post": {
     "operationId": "retrySubmission",
-    "summary": "Explicitly send again after failure; unknown outcomes require confirmPossibleDuplicate",
+    "summary": "Explicitly send the stored message again after failure; unknown outcomes require confirmPossibleDuplicate",
     "security": [
      {
       "platformDelegation": []
@@ -1410,6 +1410,33 @@
        "application/json": {
         "schema": {
          "type": "object"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "DRAFT_CHANGED: the draft was edited after the failure, so nothing is queued and the draft is unchanged. RETRY_NOT_ALLOWED: the submission is not failed, or it is unknown and not confirmed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "type": "string"
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
         }
        }
       }

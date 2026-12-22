@@ -316,6 +316,15 @@ class Host(http.server.BaseHTTPRequestHandler):
             BINDINGS.clear()
             BINDINGS.update(json.loads(self.rfile.read(length) or b"{}"))
             self.reply(204, b"", "text/plain")
+        elif self.path == "/fixture/login":
+            # TEST FIXTURE ONLY: add or delete a login on the test mail server, so that sending can be made to fail.
+            length = int(self.headers.get("Content-Length") or 0)
+            request = json.loads(self.rfile.read(length))
+            if request["remove"]:
+                mail.greenmail("DELETE", "/api/user/" + request["login"])
+            else:
+                mail.greenmail("POST", "/api/user", dict(email=request["login"], login=request["login"], password="synthetic"))
+            self.reply(204, b"", "text/plain")
         elif self.path == "/fixture/deliver":
             # TEST FIXTURE ONLY: Bob sends Alice a new message through the test mail server's real SMTP.
             length = int(self.headers.get("Content-Length") or 0)

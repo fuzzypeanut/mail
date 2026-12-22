@@ -22,6 +22,10 @@ async function page(viewport) {
   current = tab
   return tab
 }
+async function wait(check, seconds = 60) {
+  for (const deadline = Date.now() + seconds * 1000; Date.now() < deadline; await new Promise(done => setTimeout(done, 500))) if (await check()) return
+  throw new Error('Timed out waiting for the mail service')
+}
 async function csp(tab) { return tab.evaluate(() => window.__csp) }
 const row = (tab, subject) => tab.locator('.mail-row', {hasText: subject}).first()
 // Scroll the virtualized list until the row is rendered.
@@ -271,7 +275,7 @@ try {
   const office = await page({width: 1440, height: 900})
   await reveal(office, 'Plain hello', 60)
   const api = (path, init) => office.evaluate(async ([path, init]) => {
-    const response = await fetch('/api/v1/plugins/org.fuzzypeanut.mail' + path, {...init, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'}})
+    const response = await fetch('/api/v1/plugins/org.fuzzypeanut.mail' + path, {...init, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json', ...init?.headers}})
     return response.json()
   }, [path, init])
   await office.getByRole('button', {name: 'New message'}).click()
@@ -357,6 +361,90 @@ try {
   await office.locator('.mail-outbox-row', {hasText: 'Lost request'}).getByText(/Sent/).waitFor({timeout: 120000})
   assert.equal((await submissions('Lost request')).length, 1)
   pass('a send request that never arrived kept the draft open with an unconfirmed-outcome message; sending again delivered it exactly once')
+
+  // PRD 0063: trying a failed message again when its draft was edited, and while its draft is open in the editor.
+  const login = (login, remove = false) => office.request.post(origin + '/fixture/login', {data: {login, remove}})
+  await login('grace@example.test')
+  const outboxAccount = (await api('/accounts', {method: 'POST', body: JSON.stringify({displayName: 'Grace Example', email: 'grace@example.test',
+    provider: 'fixture', username: 'grace@example.test', password: 'synthetic'})})).id
+  await login('grace@example.test', true)
+  const failedSend = async subject => {
+    const draft = await api('/drafts', {method: 'POST', body: JSON.stringify({account: outboxAccount,
+      fields: {to: [{name: '', address: 'bob@example.test'}], subject, html: '<p>First version</p>'}})})
+    await api('/send', {method: 'POST', body: JSON.stringify({draft: draft.id, revision: draft.revision})})
+  }
+  await failedSend('Edited after failing')
+  await failedSend('Open while sending')
+  const retrying = await page({width: 1440, height: 900})
+  await retrying.getByRole('button', {name: /^Outbox/}).click()
+  const editing = retrying.getByRole('dialog', {name: 'New message'})
+  const text = editing.getByRole('textbox', {name: 'Message body'})
+  const entry = subject => retrying.locator('.mail-outbox-row', {hasText: subject})
+  const press = async (subject, name) => { await entry(subject).getByRole('button', {name}).focus(); await retrying.keyboard.press('Enter') }
+  await entry('Edited after failing').getByRole('button', {name: 'Try again'}).waitFor({timeout: 60000})
+  await press('Edited after failing', 'Edit')
+  await text.click()
+  await retrying.keyboard.type('Corrected. ')
+  // No pause for the autosave: the edit must still count.
+  await press('Edited after failing', 'Try again')
+  await entry('Edited after failing').getByRole('alert').getByText('You edited this message after it failed, so it was not sent again. Choose Edit to send the current version.').waitFor()
+  await editing.getByRole('button', {name: 'Save and close'}).click()
+  await retrying.screenshot({path: `${shots}/13-outbox-draft-changed.png`})
+  await press('Edited after failing', 'Edit')
+  await text.getByText('Corrected.').waitFor()
+  await editing.getByRole('button', {name: 'Save and close'}).click()
+  assert.equal((await submissions('Edited after failing'))[0].status, 'failed')
+  pass('trying again after an edit sent nothing, explained that the draft was edited and offered Edit, with the keyboard')
+
+  // The Outbox reports the retried message as waiting until released, so that the short sending state can be checked.
+  await entry('Open while sending').getByRole('button', {name: 'Try again'}).waitFor({timeout: 60000})
+  let held = false
+  await retrying.route('**/api/v1/plugins/org.fuzzypeanut.mail/submissions', async route => {
+    const response = await route.fetch()
+    const value = await response.json()
+    if (held) for (const item of value.items) if (item.subject === 'Open while sending') Object.assign(item, {status: 'queued', errorCode: null})
+    await route.fulfill({response, json: value})
+  })
+  const locked = async () => {
+    await editing.getByRole('status').getByText('This message is being sent and can’t be edited.').waitFor()
+    await text.getByText('First version').waitFor()
+    assert.equal(await text.getAttribute('contenteditable'), 'false')
+    assert.ok(await editing.getByPlaceholder('Subject').isDisabled())
+    assert.equal(await editing.getByRole('button', {name: 'Send', exact: true}).count(), 0)
+  }
+  await press('Open while sending', 'Edit')
+  await text.getByText('First version').waitFor()
+  held = true
+  await press('Open while sending', 'Try again')
+  await locked()
+  await retrying.screenshot({path: `${shots}/14-compose-being-sent.png`})
+  await retrying.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+  await retrying.screenshot({path: `${shots}/15-compose-being-sent-dark.png`})
+  // Grace's login is still missing, so sending fails again and the draft can be edited again.
+  await wait(async () => (await submissions('Open while sending'))[0].status === 'failed')
+  held = false
+  await retrying.waitForFunction(() => document.querySelector('.mail-compose [aria-label="Message body"]')?.getAttribute('contenteditable') === 'true', null, {timeout: 30000})
+  await editing.getByRole('button', {name: 'Send', exact: true}).waitFor()
+  await text.getByText('First version').waitFor()
+  await login('grace.renewed@example.test')
+  const refused = (await api('/accounts')).items.find(a => a.id === outboxAccount)
+  await api(`/accounts?id=${outboxAccount}`, {method: 'PUT', headers: {'If-Match': `"${refused.revision}"`}, body: JSON.stringify({
+    displayName: 'Grace Example', email: 'grace@example.test', provider: 'fixture', username: 'grace.renewed@example.test', password: 'synthetic'})})
+  held = true
+  await press('Open while sending', 'Try again')
+  await locked()
+  await wait(async () => (await submissions('Open while sending'))[0].status === 'relayed')
+  held = false
+  await editing.getByRole('status').getByText('This message was sent.').waitFor({timeout: 30000})
+  await text.getByText('First version').waitFor()
+  await editing.getByRole('button', {name: 'Save and close'}).click()
+  await editing.waitFor({state: 'detached'})
+  assert.deepEqual(await csp(retrying), [])
+  await retrying.context().close()
+  current = office
+  const finished = (await api('/accounts')).items.find(a => a.id === outboxAccount)
+  await api(`/accounts?id=${outboxAccount}`, {method: 'DELETE', headers: {'If-Match': `"${finished.revision}"`}})
+  pass('an open editor kept its text and said that the message was being sent, could be edited again after a failure, and said when the message was sent')
   await office.getByRole('button', {name: /^Inbox/}).first().click()
 
   await (await reveal(office, 'Report attached')).click()

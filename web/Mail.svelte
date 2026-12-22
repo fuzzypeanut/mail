@@ -32,7 +32,10 @@
   let selection = $state<Set<string>>(new Set())
   let drafts = $state<DraftSummary[]>([])
   let submissions = $state<Submission[]>([])
+  // Failed submissions that were not sent again because their draft was edited since.
+  let changedDrafts = $state<string[]>([])
   let composeId = $state<string>()
+  let composer = $state<{flush: () => Promise<void>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'}>()
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
@@ -68,6 +71,7 @@
   const roleIcons: Record<string, IconName> = {inbox: 'inbox', drafts: 'draft', sent: 'send', archive: 'archive', junk: 'junk', trash: 'trash', all: 'mail', flagged: 'star'}
   const roleNames: Record<string, string> = {inbox: 'Inbox', drafts: 'Server drafts', sent: 'Sent', archive: 'Archive', junk: 'Junk', trash: 'Trash', all: 'All mail', flagged: 'Flagged'}
   const unifiedUnread = $derived(folders.filter(f => f.role === 'inbox').reduce((sum, f) => sum + f.unread, 0))
+  const composeSubmission = $derived(submissions.find(s => s.draftId === composeId && s.status !== 'cancelled'))
   const outboxCount = $derived(submissions.filter(s => ['scheduled', 'queued', 'sending', 'failed', 'unknown'].includes(s.status)).length)
   const currentFolder = $derived(view.kind === 'folder' ? folderById.get(view.folder) : undefined)
   const anyKeywords = $derived(accounts.some(a => a.keywordsSupported))
@@ -346,6 +350,7 @@
     notice(later ? `Scheduled for ${longDate(submission.notBefore)}.` : 'Sending…', {label: 'Undo', run: async () => {
       try {
         await api.send('POST', `/submission/cancel?id=${submission.id}`)
+        markCancelled(submission.id)
         composeId = draft
         void refreshOutbox()
       } catch (e) { notice(explain(e, 'The message was already sent.')) }
@@ -353,16 +358,27 @@
     void refreshDrafts()
   }
 
+  // The open editor locks while its message is being sent, so it must not see the cancelled attempt as still waiting.
+  function markCancelled(id: string) { submissions = submissions.map(s => s.id === id ? {...s, status: 'cancelled'} : s) }
+
   async function submissionAction(submission: Submission, kind: 'retry' | 'confirm' | 'cancel' | 'edit') {
     try {
       if (kind === 'cancel') {
         const result = await api.send<{draftId: string | null}>('POST', `/submission/cancel?id=${submission.id}`)
+        markCancelled(submission.id)
         if (result.draftId) composeId = result.draftId
       } else if (kind === 'edit' && submission.draftId) {
         composeId = submission.draftId
       } else {
-        await api.send('POST', `/submission/retry?id=${submission.id}`, {confirmPossibleDuplicate: kind === 'confirm'})
-        notice('Sending again…')
+        // Save an open editor first, so edits made there count as a changed draft instead of being left out.
+        if (submission.draftId && submission.draftId === composeId) await composer?.flush()
+        try {
+          await api.send('POST', `/submission/retry?id=${submission.id}`, {confirmPossibleDuplicate: kind === 'confirm'})
+          notice('Sending again…')
+        } catch (e) {
+          if (failure(e).code !== 'DRAFT_CHANGED') throw e
+          changedDrafts = [...changedDrafts, submission.id]
+        }
       }
       await refreshOutbox()
     } catch (e) { notice(explain(e)) }
@@ -660,6 +676,9 @@
               <span class="mail-outbox-status">{submissionText[submission.status]}{submission.status === 'scheduled' ? ` for ${longDate(submission.notBefore)}` : ''}
                 {#if submission.errorCode && submission.status !== 'relayed'} — {codeText(submission.errorCode)}{/if}
                 {#if submission.status === 'relayed' && submission.sentCopy === 'reconciled'} · Saved in Sent{/if}</span>
+              {#if submission.status === 'failed' && changedDrafts.includes(submission.id)}
+                <span class="mail-outbox-note" role="alert">{codeText('DRAFT_CHANGED')}</span>
+              {/if}
             </div>
             <div class="mail-actions">
               {#if submission.status === 'scheduled' || submission.status === 'queued'}
@@ -720,7 +739,7 @@
 
   {#if composeId}
     {#key composeId}
-      <Compose {api} {context} {filesBound} office={officeBound} draftId={composeId} accounts={accounts.filter(a => a.access !== 'read' && a.send !== false)} {suggest} undoSeconds={prefs.undoSeconds} {signatureFor} templates={prefs.templates}
+      <Compose bind:this={composer} submission={composeSubmission} {api} {context} {filesBound} office={officeBound} draftId={composeId} accounts={accounts.filter(a => a.access !== 'read' && a.send !== false)} {suggest} undoSeconds={prefs.undoSeconds} {signatureFor} templates={prefs.templates}
         onclose={() => { composeId = undefined; void refreshDrafts() }} onsent={sent} />
     {/key}
   {/if}
