@@ -331,7 +331,7 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
         // because the server has only now received the copy that the next lookups confirm. A search that was restarted
         // meanwhile (resent or renewed credentials) ignores this result.
-        sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), lease_until=NULL,
+        let updated = sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), lease_until=NULL,
             status=CASE WHEN status='unknown' AND $2='reconciled' THEN 'relayed' ELSE status END,
             error_code=CASE WHEN status='unknown' AND $2='reconciled' THEN NULL ELSE error_code END,
             updated_at=CASE WHEN status='unknown' AND $2='reconciled' THEN clock_timestamp() ELSE updated_at END,
@@ -341,7 +341,14 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
             reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
             reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND reconcile_since=$5")
             .bind(id).bind(state).bind(wait).bind(failures).bind(row.get::<chrono::DateTime<chrono::Utc>, _>(8)).execute(&app.db).await?;
+        if updated.rows_affected() == 0 { release(&app.db, id).await?; }
     }
+    Ok(())
+}
+
+/// Let the next pass look at a restarted search at once. A message that is being resent holds its own lease.
+async fn release(db: impl sqlx::PgExecutor<'_>, submission: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE submission SET lease_until=NULL WHERE id=$1 AND status IN ('relayed','unknown')").bind(submission).execute(db).await?;
     Ok(())
 }
 
