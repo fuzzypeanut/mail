@@ -335,6 +335,32 @@ UPDATE draft SET state='submitted' WHERE subject='Authority scheduled';
 SQL
 docker start "$project-mail" >/dev/null
 run_phase authority_stuck
+# A refusal and its audit entry are recorded together.
+as_owner <<'SQL'
+CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+CREATE TRIGGER refuse_audit BEFORE INSERT ON mail_audit FOR EACH ROW WHEN (NEW.outcome='failed') EXECUTE FUNCTION refuse_audit();
+UPDATE account SET shared='none' WHERE email='grace@example.test';
+DELETE FROM account_grant WHERE account_id=(SELECT id FROM account WHERE email='grace@example.test');
+UPDATE submission SET status='queued', error_code=NULL WHERE subject='Authority scheduled';
+SQL
+sleep 6
+expect 'a refusal that cannot be audited' "$(submission_row 'Authority scheduled' status)" sending
+as_owner <<'SQL'
+DROP TRIGGER refuse_audit ON mail_audit;
+DROP FUNCTION refuse_audit();
+UPDATE submission SET lease_until=clock_timestamp() WHERE subject='Authority scheduled';
+SQL
+sleep 6
+expect 'the refusal once it can be audited' "$(submission_row 'Authority scheduled' "status || ' ' || error_code")" 'failed SEND_NOT_PERMITTED'
+echo 'PASS a refusal and its audit entry are recorded together or not at all'
+run_phase authority_revoked
+run_phase authority_expiring
+as_owner <<'SQL'
+UPDATE actor_access x SET authorized_at=clock_timestamp() - interval '31 days' FROM submission s WHERE s.subject='Authority expiring' AND x.actor=s.actor;
+SQL
+sleep 12
+expect 'a message whose authorization expired during its delivery' "$(submission_row 'Authority expiring' "status || ' ' || attempts || ' ' || phase")" 'queued 0 none'
+run_phase authority_resumed
 for expired in s.actor account.actor; do
     run_phase authority_waiting
     as_owner <<SQL

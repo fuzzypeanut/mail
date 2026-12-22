@@ -1428,6 +1428,46 @@ def ready():
     except (URLError, ConnectionError, AssertionError, OSError):
         return None
 
+def relay_control(path):
+    with urlopen("http://relay:3080" + path, timeout=10) as answer:
+        return json.loads(answer.read())
+
+def sessions(sender, since=0):
+    """What the relay saw of the sender's SMTP sessions: start, body and end."""
+    return [e[2] for e in relay_control("/events") if e[1] == sender and e[0] >= since]
+
+def authority_held(subject):
+    """Olivia's message is held by the relay at its first recipient ("slow8-..."), after Mail has claimed it."""
+    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address=f"{r}@example.test") for r in ("slow8-a", "bob")],
+                subject=subject, html="<p>Synthetic</p>")), expected=201, **OLIVIA)
+    started = time.time()
+    identifier = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), expected=202, **OLIVIA)["id"]
+    save_state(held=dict(started=started, draft=draft["id"], submission=identifier))
+    wait(lambda: "start" in sessions("grace@example.test", started), "the delivery", 20, 0.2)
+
+def authority_revoked():
+    """Access is withdrawn after the delivery has started but before its body: nothing is sent."""
+    olivia_access(grant="full")
+    authority_held("Authority revoked")
+    held = load_state()["held"]
+    olivia_access()
+    ended = olivia_submission(held["submission"], {"failed"}, 30)
+    assert ended["errorCode"] == "SEND_NOT_PERMITTED", ended
+    assert "body" not in sessions("grace@example.test", held["started"]) and not received("bob", "Authority revoked")
+    assert api("GET", "/draft", params={"id": held["draft"]}, **OLIVIA)["state"] == "editing"
+    olivia_access(grant="full")
+    print("PASS access withdrawn while a delivery was running stopped it before the body and reopened the draft")
+
+def authority_expiring():
+    authority_held("Authority expiring")
+
+def authority_resumed():
+    held = load_state()["held"]
+    assert "body" not in sessions("grace@example.test", held["started"])
+    assert olivia_submission(held["submission"], {"relayed"}, 60)["attempts"] == 1
+    assert len(received("bob", "Authority expiring")) == 1
+    print("PASS a background authorization that expired during a delivery put the message back to wait, and it was sent once after renewal")
+
 def authority_waiting():
     """R-5: the runner now lets the background authorization of the sender, then of the owner, expire."""
     save_state(waiting=olivia_sends("Authority waiting", 12)["submission"])
@@ -1759,7 +1799,7 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               retry_failed=retry_failed, retry_unrecorded=retry_unrecorded, retry_locked=retry_locked, retry_delivered=retry_delivered,
               retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered,
               authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
-              authority_waiting=authority_waiting, authority_renewed=authority_renewed, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
+              authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()
