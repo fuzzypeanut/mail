@@ -289,6 +289,38 @@ DROP FUNCTION refuse_reopening();
 UPDATE submission SET lease_until=clock_timestamp() WHERE subject='Retry interrupted';
 SQL
 run_phase retry_recovered
+# The upgrade of rows that earlier versions left behind: migration 0009 itself, in a transaction that is rolled back.
+upgraded=$({ cat <<'SQL'
+BEGIN;
+ALTER TABLE submission DROP COLUMN draft_revision;
+CREATE TEMP TABLE old ON COMMIT DROP AS SELECT *, gen_random_uuid() AS draft FROM (VALUES
+    ('sent elsewhere','submitted','failed','relayed'), ('sent, draft gone',NULL,'failed','relayed'), ('unknown elsewhere','submitted','failed','unknown'),
+    ('locked','submitted','failed',NULL), ('discarded',NULL,'failed',NULL), ('retrying','editing','queued',NULL)) v(name,state,first,second);
+INSERT INTO draft (organization,actor,id,account_id,message_id,subject,state)
+    SELECT a.organization,a.actor,old.draft,a.id,old.draft||'@example.test','Upgrade '||name,state FROM old, account a WHERE a.email='grace@example.test' AND state IS NOT NULL;
+INSERT INTO submission (organization,actor,id,account_id,draft_id,message_id,subject,envelope_from,envelope_to,raw,copy,status)
+    SELECT a.organization,a.actor,gen_random_uuid(),a.id,old.draft,old.draft||'@example.test',old.name||CASE WHEN n=1 THEN ' 1' ELSE ' 2' END,a.email,'{bob@example.test}','x','x',CASE WHEN n=1 THEN first ELSE second END
+    FROM old CROSS JOIN generate_series(1,2) n JOIN account a ON a.email=CASE WHEN n=1 THEN 'grace@example.test' ELSE 'alice@example.test' END
+    WHERE n=1 OR second IS NOT NULL;
+SQL
+cat "$tests/../migrations/0009_retry_keeps_drafts.sql"
+cat <<'SQL'
+SELECT 'row '||s.subject||': '||s.status||' '||(raw IS NOT NULL)||' '||coalesce(s.draft_revision::text,'none')||' '
+    ||coalesce(d.state||CASE WHEN d.message_id=s.message_id THEN '' ELSE ' renamed' END,'no draft')
+    FROM submission s JOIN old ON old.draft=s.draft_id LEFT JOIN draft d ON d.id=s.draft_id ORDER BY s.subject;
+ROLLBACK;
+SQL
+} | as_owner | grep '^row ')
+expect 'rows after the upgrade' "$upgraded" "row discarded 1: failed true none no draft
+row locked 1: failed true none editing
+row retrying 1: queued true none editing renamed
+row sent elsewhere 1: cancelled false none no draft
+row sent elsewhere 2: relayed true none no draft
+row sent, draft gone 1: cancelled false none no draft
+row sent, draft gone 2: relayed true none no draft
+row unknown elsewhere 1: cancelled false none submitted
+row unknown elsewhere 2: unknown true none submitted"
+echo 'PASS the upgrade cancels failed attempts of messages that were sent from another account, unlocks interrupted drafts and keeps edited ones apart'
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn

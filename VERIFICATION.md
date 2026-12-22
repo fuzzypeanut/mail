@@ -54,11 +54,11 @@ Migration `0008` gives reconciliation its own start time, next-attempt time and 
 - **Outcome:** a failure and the reopening of its draft are one transaction. A delivery deletes only a locked draft, also when the message was found in Sent.
 - **Another account:** sending the draft from another account cancels the failed attempt and removes its content.
 
-Migration `0009` also repairs three things that earlier versions could leave behind: drafts locked by a failure, hidden drafts of messages that were sent, and drafts that were being edited while a retry of them was sent.
+Migration `0009` also repairs four things that earlier versions could leave behind: failed attempts of messages that were sent from another account, drafts locked by a failure, hidden drafts of messages that were sent, and drafts that were being edited while a retry of them was sent.
 
-**Tests.** `tests/run.sh` covers R-1 to R-6, with the server paused to observe the locked draft and a database trigger to interrupt recording a failure. The browser suite covers R-7 with the keyboard and saves light and dark screenshots.
+**Tests.** `tests/run.sh` covers R-1 to R-6, with the server paused to observe the locked draft a database trigger to interrupt recording a failure, and the migration applied to rows as earlier versions left them. The browser suite covers R-7 with the keyboard and saves light and dark screenshots.
 
-**Before and after.** On 2026-12-22, locally and without containers, the old worker sent the first version after the draft had been corrected, and deleted the correction. The new code passed the six service checks and the two browser checks. This local run does not replace the container suite in CI.
+**Before and after.** On 2026-12-22, locally and without containers, the old worker sent the first version after the draft had been corrected, and deleted the correction. The new code passed the seven service checks and the three browser checks. This local run does not replace the container suite in CI.
 
 ## Current-baseline regression and owner-dev integration
 

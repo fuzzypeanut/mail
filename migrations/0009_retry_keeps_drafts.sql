@@ -4,6 +4,11 @@
 -- one whose draft was edited, so it is not sent again while its draft exists.
 ALTER TABLE submission ADD COLUMN draft_revision bigint;
 
+-- A draft could be sent from another account after it had failed on one, which left the failed attempt behind. It must not
+-- send the message a second time, whether or not its draft still exists.
+UPDATE submission SET status='cancelled', raw=NULL, copy=NULL WHERE status='failed' AND draft_id IS NOT NULL
+  AND EXISTS (SELECT FROM submission s WHERE s.draft_id=submission.draft_id AND s.status NOT IN ('failed','cancelled'));
+
 -- A crash between recording a failure and reopening the draft left the draft locked.
 UPDATE draft SET state='editing', revision=revision+1 WHERE state='submitted'
   AND EXISTS (SELECT FROM submission s WHERE s.draft_id=draft.id AND s.status='failed')

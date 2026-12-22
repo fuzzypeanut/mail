@@ -35,7 +35,7 @@
   // Failed submissions that were not sent again because their draft was edited since.
   let changedDrafts = $state<string[]>([])
   let composeId = $state<string>()
-  let composer = $state<{flush: () => Promise<void>}>()
+  let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'}>()
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
@@ -371,7 +371,10 @@
         composeId = submission.draftId
       } else {
         // Save an open editor first, so edits made there count as a changed draft instead of being left out.
-        if (submission.draftId && submission.draftId === composeId) await composer?.flush()
+        if (submission.draftId && submission.draftId === composeId && composer && !await composer.flush()) {
+          notice('Your latest changes could not be saved, so the message was not sent again.')
+          return
+        }
         try {
           await api.send('POST', `/submission/retry?id=${submission.id}`, {confirmPossibleDuplicate: kind === 'confirm'})
           notice('Sending again…')

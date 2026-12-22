@@ -384,6 +384,20 @@ try {
   await press('Edited after failing', 'Edit')
   await text.click()
   await retrying.keyboard.type('Corrected. ')
+  // The edit can't be saved, but trying again would reach Mail: nothing may be sent.
+  const saveRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/draft?id=*'
+  let retries = 0
+  retrying.on('request', request => { if (request.url().includes('/submission/retry')) retries++ })
+  await retrying.route(saveRoute, route => route.request().method() === 'PUT' ? route.fulfill({status: 503, body: ''}) : route.continue())
+  await press('Edited after failing', 'Try again')
+  await retrying.locator('.mail-toast', {hasText: 'Your latest changes could not be saved, so the message was not sent again.'}).waitFor()
+  await text.getByText('Corrected.').waitFor()
+  assert.equal(retries, 0)
+  assert.equal((await submissions('Edited after failing'))[0].status, 'failed')
+  await retrying.unroute(saveRoute)
+  pass('trying again while the open editor could not save its edits sent nothing and kept the text')
+  await text.click()
+  await retrying.keyboard.type('Again. ')
   // No pause for the autosave: the edit must still count.
   await press('Edited after failing', 'Try again')
   await entry('Edited after failing').getByRole('alert').getByText('You edited this message after it failed, so it was not sent again. Choose Edit to send the current version.').waitFor()

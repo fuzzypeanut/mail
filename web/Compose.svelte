@@ -103,8 +103,14 @@
       unsent = false
     } catch (e) { error = explain(e, 'This draft could not be opened.') }
   }
-  /** Save pending edits now. */
-  export async function flush() { clearTimeout(timer); await save() }
+  /** Save pending edits now, also those made meanwhile. False when the stored draft is not what this window shows. */
+  export async function flush(): Promise<boolean> {
+    clearTimeout(timer)
+    if (saving) await saving
+    if (saveState === 'error') saveState = 'dirty'
+    while (saveState === 'dirty') { clearTimeout(timer); await save() }
+    return saveState === 'saved' || locked
+  }
 
   function changed() {
     if (saveState === 'conflict' || locked) return
