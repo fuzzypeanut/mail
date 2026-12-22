@@ -1,5 +1,6 @@
 mod access;
 mod accounts;
+mod blocking;
 mod content;
 mod drafts;
 mod groups;

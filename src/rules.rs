@@ -48,21 +48,94 @@ impl Rule {
             && self.actions.label.as_deref().is_none_or(valid_keyword)
             && (self.actions.folder.is_some() || self.actions.mark_read || self.actions.star || self.actions.label.is_some())
     }
-    fn matches(&self, message: &Candidate) -> bool {
-        let test = |c: &Condition| {
-            let value = c.value.trim().to_lowercase();
-            let fields: Vec<String> = match c.field.as_str() {
-                "from" => vec![message.from_name.to_lowercase(), message.from_address.to_lowercase()],
-                "subject" => vec![message.subject.to_lowercase()],
-                _ => message.recipients.clone(),
-            };
-            fields.iter().any(|f| if c.op == "is" { *f == value } else { f.contains(&value) })
-        };
-        if self.matching == "any" { self.conditions.iter().any(test) } else { self.conditions.iter().all(test) }
+    /// Whether the rule applies: `None` when that depends on something that is not known.
+    fn applies(&self, facts: &Facts) -> Option<bool> {
+        let any = self.matching == "any";
+        let mut unknown = false;
+        for condition in &self.conditions {
+            match condition.holds(facts) {
+                Some(true) if any => return Some(true),
+                Some(false) if !any => return Some(false),
+                None => unknown = true,
+                _ => {}
+            }
+        }
+        if unknown { None } else { Some(!any) }
     }
 }
 
-pub struct Candidate { pub id: Uuid, pub uid: u32, pub from_name: String, pub from_address: String, pub subject: String, pub recipients: Vec<String> }
+impl Condition {
+    fn holds(&self, facts: &Facts) -> Option<bool> {
+        let value = self.value.trim().to_lowercase();
+        let test = |field: &str| if self.op == "is" { field == value } else { field.contains(&value) };
+        let mut unknown = false;
+        match self.field.as_str() {
+            "from" => for field in [&facts.from_name, &facts.from_address] {
+                match field { Some(field) if test(field) => return Some(true), Some(_) => {}, None => unknown = true }
+            },
+            "subject" => match &facts.subject { Some(field) => return Some(test(field)), None => unknown = true },
+            _ => match &facts.recipients { Some(fields) => return Some(fields.iter().any(|f| test(f))), None => unknown = true },
+        }
+        if unknown { None } else { Some(false) }
+    }
+}
+
+/// What is known about a message, in lower case. Live mail knows everything; an administrator's check knows only what was
+/// entered.
+pub struct Facts { from_name: Option<String>, from_address: Option<String>, subject: Option<String>, recipients: Option<Vec<String>> }
+
+/// The combined actions of the rules that apply, in order. The first rule that names a folder decides it.
+fn combine(rules: &[Rule], facts: &Facts) -> (Actions, Vec<String>) {
+    let mut action = Actions::default();
+    let mut labels = Vec::new();
+    for rule in rules.iter().filter(|r| r.enabled && r.applies(facts) == Some(true)) {
+        action.mark_read |= rule.actions.mark_read;
+        action.star |= rule.actions.star;
+        if let Some(label) = &rule.actions.label { labels.push(label.clone()) }
+        if action.folder.is_none() { action.folder = rule.actions.folder }
+        if rule.actions.stop { break }
+    }
+    (action, labels)
+}
+
+/// Whether the rules move a message about which only `facts` are known (PRD 0067, B-9).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the administrator's check once PRD 0066 has the diagnosis permission"))]
+#[derive(Debug, PartialEq)]
+pub enum Moves<'a> {
+    Yes { rule: &'a str, folder: Uuid },
+    No,
+    /// The first rule on which the answer depends, and what is missing: "sender name", "sender address", "subject" or "recipient".
+    Unknown { rule: &'a str, missing: Vec<&'static str> },
+}
+
+/// The same conditions and order as live mail (`combine`). `exists` tells which folders are still there: a rule that names
+/// a deleted one moves nothing, and no later rule does either.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the administrator's check once PRD 0066 has the diagnosis permission"))]
+pub fn moves<'a>(rules: &'a [Rule], facts: &Facts, exists: impl Fn(Uuid) -> bool) -> Moves<'a> {
+    let target = |rule: &Rule| rule.actions.folder.filter(|f| exists(*f));
+    // Rules that may apply and would then settle where the message ends up.
+    let mut possible: Vec<(&Rule, Option<Uuid>)> = Vec::new();
+    let mut certain: Option<(&Rule, Uuid)> = None;
+    for rule in rules.iter().filter(|r| r.enabled && (r.actions.folder.is_some() || r.actions.stop)) {
+        match rule.applies(facts) {
+            Some(false) => {}
+            None => possible.push((rule, target(rule))),
+            Some(true) => { certain = target(rule).map(|folder| (rule, folder)); break }
+        }
+    }
+    let end = certain.map(|(_, folder)| folder);
+    if let Some((rule, _)) = possible.iter().find(|(_, other)| *other != end) {
+        let mut missing: Vec<&'static str> = rule.conditions.iter().filter(|c| c.holds(facts).is_none()).flat_map(|c| match c.field.as_str() {
+            "from" => [(facts.from_name.is_none(), "sender name"), (facts.from_address.is_none(), "sender address")].into_iter().filter(|m| m.0).map(|m| m.1).collect(),
+            "subject" => vec!["subject"],
+            _ => vec!["recipient"],
+        }).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        return Moves::Unknown { rule: &rule.name, missing };
+    }
+    certain.map_or(Moves::No, |(rule, folder)| Moves::Yes { rule: &rule.name, folder })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,17 +197,10 @@ pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap:
     for (id, uid, from_name, from_address, subject, recipients) in rows {
         let addresses = ["to", "cc"].iter().flat_map(|k| recipients[*k].as_array().cloned().unwrap_or_default())
             .flat_map(|m| [m["address"].as_str().unwrap_or("").to_lowercase(), m["name"].as_str().unwrap_or("").to_lowercase()]).collect();
-        let candidate = Candidate { id, uid: uid as u32, from_name, from_address, subject, recipients: addresses };
-        let mut action = Actions::default();
-        let mut labels = Vec::new();
-        for rule in rules.iter().filter(|r| r.matches(&candidate)) {
-            action.mark_read |= rule.actions.mark_read;
-            action.star |= rule.actions.star;
-            if let Some(label) = &rule.actions.label { labels.push(label.clone()) }
-            if action.folder.is_none() { action.folder = rule.actions.folder }
-            if rule.actions.stop { break }
-        }
-        let item = (candidate.id, candidate.uid);
+        let facts = Facts { from_name: Some(from_name.to_lowercase()), from_address: Some(from_address.to_lowercase()), subject: Some(subject.to_lowercase()),
+            recipients: Some(addresses) };
+        let (action, labels) = combine(&rules, &facts);
+        let item = (id, uid as u32);
         if action.mark_read { stores.entry("+FLAGS.SILENT (\\Seen)".into()).or_default().push(item) }
         if action.star { stores.entry("+FLAGS.SILENT (\\Flagged)".into()).or_default().push(item) }
         for label in labels { stores.entry(format!("+FLAGS.SILENT ({label})")).or_default().push(item) }
@@ -152,4 +218,79 @@ pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap:
     sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&app.db).await.map_err(database)?;
     sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&moved).execute(&app.db).await.map_err(database)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FOLDERS: [Uuid; 3] = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
+    fn rule(name: &str, matching: &str, conditions: &[(&str, &str, &str)], folder: Option<usize>, stop: bool) -> Rule {
+        Rule { id: Uuid::nil(), name: name.into(), enabled: true, matching: matching.into(),
+            conditions: conditions.iter().map(|c| Condition { field: c.0.into(), op: c.1.into(), value: c.2.into() }).collect(),
+            actions: Actions { folder: folder.map(|f| FOLDERS[f]), mark_read: folder.is_none(), stop, ..Actions::default() } }
+    }
+    fn entered(name: Option<&str>) -> Facts {
+        Facts { from_name: name.map(str::to_lowercase), from_address: Some("alice@example.test".into()), subject: None, recipients: None }
+    }
+    const ALICE: (&str, &str, &str) = ("from", "is", "alice@example.test");
+    const BOB: (&str, &str, &str) = ("from", "is", "bob@example.test");
+    const INVOICE: (&str, &str, &str) = ("subject", "contains", "invoice");
+    fn yes(rule: &str) -> Moves<'_> { Moves::Yes { rule, folder: FOLDERS[0] } }
+    fn unknown<'a>(rule: &'a str, missing: &[&'static str]) -> Moves<'a> { Moves::Unknown { rule, missing: missing.to_vec() } }
+
+    #[test]
+    fn the_required_cases_of_prd_0067() {
+        let alice = entered(Some("Alice"));
+        let check = |rules: &[Rule], facts: &Facts, expected: Moves| assert_eq!(moves(rules, facts, |_| true), expected);
+        check(&[rule("a", "all", &[ALICE, INVOICE], Some(0), false)], &alice, unknown("a", &["subject"]));
+        check(&[rule("a", "any", &[ALICE, INVOICE], Some(0), false)], &alice, yes("a"));
+        check(&[rule("a", "all", &[BOB, INVOICE], Some(0), false)], &alice, Moves::No);
+        check(&[rule("a", "any", &[BOB, INVOICE], Some(0), false)], &alice, unknown("a", &["subject"]));
+        check(&[rule("a", "all", &[("from", "contains", "Alice Smith")], Some(0), false)], &entered(None), unknown("a", &["sender name"]));
+        check(&[rule("a", "all", &[INVOICE], None, true), rule("b", "all", &[ALICE], Some(0), false)], &alice, unknown("a", &["subject"]));
+        check(&[rule("a", "all", &[ALICE], Some(0), false), rule("b", "all", &[INVOICE], Some(1), false)], &alice, yes("a"));
+    }
+
+    #[test]
+    fn a_doubtful_rule_matters_only_if_it_changes_the_result() {
+        let alice = entered(Some("Alice"));
+        // It would only mark the message as read, move it to the same folder, or stop rules that move nothing.
+        assert_eq!(moves(&[rule("a", "all", &[INVOICE], None, false), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true), yes("b"));
+        assert_eq!(moves(&[rule("a", "all", &[INVOICE], Some(0), false), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true), yes("b"));
+        assert_eq!(moves(&[rule("a", "all", &[INVOICE], None, true), rule("b", "all", &[BOB], Some(0), false)], &alice, |_| true), Moves::No);
+        // A true rule that stops the others ends the search; one with a deleted folder moves nothing, as in live mail.
+        assert_eq!(moves(&[rule("a", "all", &[ALICE], None, true), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true), Moves::No);
+        assert_eq!(moves(&[rule("a", "all", &[ALICE], Some(1), false), rule("b", "all", &[ALICE], Some(0), false)], &alice, |f| f != FOLDERS[1]), Moves::No);
+        let mut disabled = rule("a", "all", &[ALICE], Some(0), false);
+        disabled.enabled = false;
+        assert_eq!(moves(&[disabled], &alice, |_| true), Moves::No);
+        assert_eq!(moves(&[rule("a", "all", &[("to", "contains", "x"), INVOICE], Some(0), false)], &alice, |_| true), unknown("a", &["recipient", "subject"]));
+    }
+
+    /// B-15. With everything known, the check gives what live mail does. With less known, it never contradicts live mail.
+    #[test]
+    fn the_check_agrees_with_live_mail() {
+        let mut seed = 67u64;
+        let mut pick = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
+        let (names, words) = (["alice", "bob", "carol"], ["invoice", "alice", "report"]);
+        let (mut definite, mut open) = (0, 0);
+        for _ in 0..20_000 {
+            let rules: Vec<Rule> = (0..1 + pick(4)).map(|n| {
+                let conditions: Vec<_> = (0..1 + pick(3)).map(|_| (["from", "to", "subject"][pick(3)], ["is", "contains"][pick(2)], [names, words][pick(2)][pick(3)])).collect();
+                let mut rule = rule(["a", "b", "c", "d"][n], ["all", "any"][pick(2)], &conditions, [None, Some(0), Some(1), Some(2)][pick(4)], pick(3) == 0);
+                rule.enabled = pick(6) > 0;
+                rule
+            }).collect();
+            let (name, address, subject, to) = (names[pick(3)], names[pick(3)], words[pick(3)], names[pick(3)]);
+            let full = Facts { from_name: Some(name.into()), from_address: Some(address.into()), subject: Some(subject.into()), recipients: Some(vec![to.into()]) };
+            let exists = |f: Uuid| f != FOLDERS[2];
+            let live = combine(&rules, &full).0.folder.filter(|f| exists(*f));
+            let answer = |m: Moves| match m { Moves::Yes { folder, .. } => Some(Some(folder)), Moves::No => Some(None), Moves::Unknown { .. } => None };
+            assert_eq!(answer(moves(&rules, &full, exists)), Some(live));
+            let partial = Facts { from_name: (pick(2) == 0).then(|| name.into()), from_address: Some(address.into()), subject: None, recipients: None };
+            match answer(moves(&rules, &partial, exists)) { Some(known) => { definite += 1; assert_eq!(known, live) } None => open += 1 }
+        }
+        assert!(definite > 1000 && open > 1000, "{definite} {open}");
+    }
 }
