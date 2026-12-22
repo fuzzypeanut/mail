@@ -307,7 +307,7 @@ cat "$tests/../migrations/0009_retry_keeps_drafts.sql"
 cat <<'SQL'
 SELECT 'row '||s.subject||': '||s.status||' '||(raw IS NOT NULL)||' '||coalesce(s.draft_revision::text,'none')||' '
     ||coalesce(d.state||CASE WHEN d.message_id=s.message_id THEN '' ELSE ' renamed' END,'no draft')
-    FROM submission s JOIN old ON old.draft=s.draft_id LEFT JOIN draft d ON d.id=s.draft_id ORDER BY s.subject;
+    FROM submission s JOIN old ON old.draft=s.draft_id LEFT JOIN draft d ON d.id=s.draft_id ORDER BY s.subject COLLATE "C";
 ROLLBACK;
 SQL
 } | as_owner | grep '^row ')
