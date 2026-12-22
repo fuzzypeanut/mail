@@ -12,6 +12,32 @@ Implement 0062 to 0065 in order, one at a time, because they change the same wor
 - [0065 Mail: isolate slow deliveries](Todo/0065-mail-delivery-isolation.md)
 - [0067 Mail: settings levels and blocked senders](Todo/0067-mail-settings-and-blocked-senders.md), after [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
 
+### Native hosting parity roadmap (proposed)
+
+[Feature matrix](mail-native-parity-matrix.md) · [Catalog crosswalk](mail-native-parity-catalog.md) · [Machine-readable matrix](mail-native-parity-matrix.json). These 21 increments implement optional native Rust hosting with Postfix, Dovecot CE and Rspamd functional parity, not third-party runtime daemons. They depend on the platform 0058 amendment and its shared-number index; all remain proposed.
+
+- [0072 Native Mail: Baseline and parity contract](Todo/0072-mail-baseline-and-parity-contract.md)
+- [0073 Native Mail: Hosting lifecycle and domain provisioning](Todo/0073-mail-hosting-lifecycle-and-domain-provisioning.md)
+- [0074 Native Mail: Authentication and channel security](Todo/0074-mail-authentication-and-channel-security.md)
+- [0075 Native Mail: SMTP ingress and anti-relay safeguards](Todo/0075-mail-smtp-ingress-and-anti-relay-safeguards.md)
+- [0076 Native Mail: Address rewriting, maps and routing](Todo/0076-mail-address-rewriting-maps-and-routing.md)
+- [0077 Native Mail: Durable outbound delivery and queue engine](Todo/0077-mail-durable-outbound-delivery-and-queue-engine.md)
+- [0078 Native Mail: MTA transports and extension interfaces](Todo/0078-mail-mta-transports-and-extension-interfaces.md)
+- [0079 Native Mail: Native mailbox storage and delivery](Todo/0079-mail-native-mailbox-storage-and-delivery.md)
+- [0080 Native Mail: IMAP server and extensions](Todo/0080-mail-imap-server-and-extensions.md)
+- [0081 Native Mail: POP3, submission relay and protocol proxying](Todo/0081-mail-pop3-submission-relay-and-protocol-proxying.md)
+- [0082 Native Mail: Sharing, quotas, retention and policy](Todo/0082-mail-sharing-quotas-retention-and-policy.md)
+- [0083 Native Mail: Search, indexing and repair](Todo/0083-mail-search-indexing-and-repair.md)
+- [0084 Native Mail: Spam analysis core and policy](Todo/0084-mail-spam-analysis-core-and-policy.md)
+- [0085 Native Mail: Sieve and native mail automation](Todo/0085-mail-sieve-and-native-mail-automation.md)
+- [0086 Native Mail: Mail authentication, signing and reports](Todo/0086-mail-mail-authentication-signing-and-reports.md)
+- [0087 Native Mail: Reputation, greylisting and abuse controls](Todo/0087-mail-reputation-greylisting-and-abuse-controls.md)
+- [0088 Native Mail: Statistical learning and fuzzy scanning](Todo/0088-mail-statistical-learning-and-fuzzy-scanning.md)
+- [0089 Native Mail: External integrations and extensibility](Todo/0089-mail-external-integrations-and-extensibility.md)
+- [0090 Native Mail: Administrative tooling and diagnosis](Todo/0090-mail-administrative-tooling-and-diagnosis.md)
+- [0091 Native Mail: Migration, recovery and format compatibility](Todo/0091-mail-migration-recovery-and-format-compatibility.md)
+- [0092 Native Mail: Production qualification and parity closure](Todo/0092-mail-production-qualification-and-parity-closure.md)
+
 ## Done
 
 - [0011 Native Mail](Done/0011-mail-proposal.md)

@@ -1,0 +1,41 @@
+# PRD 0083 — Native Mail: Search, indexing and repair
+
+Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity matrix](../mail-native-parity-matrix.md), the [catalog crosswalk](../mail-native-parity-catalog.md) and [platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) companion amendment.
+
+## Goal
+
+Deliver independently implemented, native Rust search, indexing and repair capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+
+## Entry dependencies
+
+[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0080](./0080-mail-imap-server-and-extensions.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+
+## Design and boundaries
+
+Search is derived, never an authorization authority. Start with PostgreSQL-backed indexes and approved parsers; justify alternate search provider if load requires it. Preserve query semantics of FTS plugins even if their underlying backend is not a production dependency. Do not claim unsupported index formats or search extensions.
+
+All work is proposed and unimplemented. Reuse existing qualified Rust libraries for cryptography, protocol and parser primitives when licensing permits; do not translate upstream program source, copy rules/data without license review or launch the three reference programs in production. They are allowed as pinned, disposable test oracles. The native Mail client remains usable against external providers; hosted mode is separately enabled. Every operation reauthorizes with the platform, preserves org boundaries, validates revisions, fail-closes on missing required checks, emits content-free append-only audit and respects operator-owned secrets/egress. All setting declarations use 0066 settings v1; enforce effective values in background work and wire/API paths as well as UI. Higher levels must not be weakened by lower ones. Personal/private values and credentials must not be exposed by diagnostic responses. Use independent first-party service/workload boundaries as earned by tests; PostgreSQL relational ownership, approved event/cache/storage capabilities, signed packages, Compose and Helm are mandatory. Existing client contracts, tests and 0062–0067 obligations remain in force. Do not expose mail listeners publicly before production qualification.
+
+## Requirements and verification
+
+Each ID is required and maps back to the matrix. No claim of current support. Split grouped features and settings into independently testable upstream identifiers/manifest declarations as required by 0072. Where a row lists several controls, define each rule and value type independently; do not conflate resource grants with inherited preferences.
+
+| ID | Required outcome | Server scope | Org scope | Personal scope | Rule | Verification |
+| --- | --- | --- | --- | --- | --- | --- |
+| MAIL-0083-01 | Full text search | indexing and tokenization budgets | index retention/privacy constraints | own search preferences | limit | FTS, FTS-flatcurve and FTS-solr functional equivalent native index/search; compare representative query corpora. |
+| MAIL-0083-02 | Indexing MIME and languages | charset aliases, language/tokenizer and attachment budget | approved attachment search policy | own eligible search | limit | Unicode/CJK, headers/body, attachment index, malformed bytes and parser limits. |
+| MAIL-0083-03 | Incremental indexes and cache | index/cache retention, warm-up budget | quota constraints | - | limit | Index transactional change propagation, stale index no false authorization, repair after crash. |
+| MAIL-0083-04 | Repair, force-resync and rebuild | authorized maintenance operations | scoped approved repair | request own mailbox reindex | resource | Repair corrupt derived state without changing original message bytes or silently fabricating UIDs. |
+| MAIL-0083-05 | Message query and bulk actions | admin bulk operation bounds | permitted tenant bulk maintenance | own query/copy/move/fetch/flag/delete | resource | Paginate large searches, idempotent batch, partial errors explicit, destructive confirmation and authorized results. |
+
+
+## Contracts and test evidence
+
+- Own data and migrations; declare public endpoints/events and settings manifest only where relevant, with versioned validation/permissions and compatibility fixtures. Document durable state and idempotency before implementation.
+- For every ID above, commit referenced test fixtures with positive and negative cases, realistic interface/protocol transcripts, explicit unsupported-feature/refusal cases and failure recovery. For settings, test every applicable level alone/together, merge/override/limit conflict and upper lock, direct API/worker enforcement, revision replay, removal/restoration and two-org isolation. Use synthetic test messages only.
+- Run existing pinned Mail service/browser/performance compatibility suites as applicable, new focused containerized conformance/fuzz tests, and signed Compose/K3s tests when relevant. Record exact commands, images, outputs, skipped/unavailable cases and reference versions. No production or public network test before qualification. License review/dependency scans remain gates.
+- Add a per-identifier evidence pointer and measured result. Keep this PRD in Todo until implementation and CI evidence pass; explicit owner approval is needed for a changed parity target/difference, not an agent waiver.
+
+## Not in this increment
+
+Other capabilities in the matrix remain mandatory in their owning PRDs. No wrapping reference daemons, hosted proprietary service requirement, legacy insecure behavior by default, UI cloning or removal of existing client functionality.
