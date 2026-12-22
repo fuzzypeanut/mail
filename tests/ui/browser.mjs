@@ -364,9 +364,8 @@ try {
 
   // PRD 0063: trying a failed message again when its draft was edited, and while its draft is open in the editor.
   const login = (login, remove = false) => office.request.post(origin + '/fixture/login', {data: {login, remove}})
-  await login('grace@example.test')
   const outboxAccount = (await api('/accounts', {method: 'POST', body: JSON.stringify({displayName: 'Grace Example', email: 'grace@example.test',
-    provider: 'fixture', username: 'grace@example.test', password: 'synthetic'})})).id
+    provider: 'fixture', username: 'grace@example.test', password: 'grace-secret'})})).id
   await login('grace@example.test', true)
   const failedSend = async subject => {
     const draft = await api('/drafts', {method: 'POST', body: JSON.stringify({account: outboxAccount,
