@@ -1,12 +1,14 @@
 # FP Mail native infrastructure — feature-parity matrix
 
-**Status: proposed, 2026-12-22; no implementation or verification claimed.** Owner direction: independently implement the functionality of Postfix, Dovecot Community Edition and Rspamd natively in Rust in this repository; no runtime dependency on their daemons, no cloned third-party UI, no MVP substitution. Existing external IMAP/SMTP use remains supported. [Platform charter 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) needs the companion amendment. Numbers 0072–0092 are proposed allocations in the platform index.
+**Status: proposed, 2026-12-22; no implementation or verification claimed.** Owner direction: independently implement the functionality of Postfix, Dovecot Community Edition and Rspamd natively in Rust in this repository; no runtime dependency on their daemons, no cloned third-party UI, no MVP substitution. Existing external IMAP/SMTP use remains supported. [Platform PRD 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) records the native architecture direction. Numbers 0072–0092 are allocated in the platform index; the implementation PRDs remain proposed and unverified.
 
 ## Target and evidence boundary
 
-Reference baselines for review: Postfix 3.11.7, Dovecot CE 2.4.5 (including Pigeonhole), Rspamd 4.3.4. These are concrete public releases/series from upstream documentation, not a claim that every latest build or patch was inventoried. Pin release tags, exact source manifests, image digests, documentation revisions, compile-time optional features and security fixes in 0072. The matrix contains **219 independently testable capability groups** and **336 named upstream catalog identifiers** (including removed aliases mapped for migration only) across 21 PRDs. It is the initial full-scope functional baseline, not a verified exhaustive list of every upstream parameter or plugin entrypoint. 0072 must enumerate those mechanically and expand missing rows before anyone claims the 100% target. A feature is never implicitly excluded because it is uncommon or optional.
+Reference baselines for review: Postfix 3.11.7, Dovecot CE 2.4.5 (including Pigeonhole), Rspamd 4.3.4. These are concrete public releases/series from upstream documentation, not a claim that every latest build or patch was inventoried. Pin release tags, exact source manifests, image digests, documentation revisions, compile-time optional features and security fixes in 0072. The matrix contains **219 independently testable capability groups** and **335 distinct named upstream catalog identifiers (336 mapping edges)** (including removed aliases mapped for migration only) across 21 PRDs. It is the initial full-scope functional baseline, not a verified exhaustive list of every upstream parameter or plugin entrypoint. 0072 must enumerate those mechanically and expand missing rows before anyone claims the 100% target. A feature is never implicitly excluded because it is uncommon or optional.
 
 100% means capability parity against the approved fixed release/build feature universe plus interoperable standards and supported integration interfaces, not a percentage of lines of code. Legacy binary/config/on-disk compatibility, unsafe historical modes, proprietary Dovecot Pro, OS-port support, and third-party plugins each get explicit owner disposition; no silent exception. Removed modules are migration cases, not active required runtime features. Exact behavior of optional or undocumented tagged modules must be researched, not invented. Track non-goals only with owner approval. Use native FP semantics for security and tenancy rather than recreating an unsafe behavior.
+
+95 groups currently have no named upstream mapping; these are pending classification, not automatically FP-specific or excluded. 0072 must classify each capability and every upstream identifier with source/evidence targets or explicit FP-specific rationale, and obtain all compatibility decisions before 0073. See the [decision register](Todo/0072-mail-baseline-and-parity-contract.md#owner-compatibility-decision-register-proposed-required-before-0073) and [catalog crosswalk](mail-native-parity-catalog.md).
 
 ## Settings mapping and precedence
 
@@ -26,21 +28,23 @@ Status values: Proposed / unverified → implemented → conformance verified �
 
 ## PRD roadmap
 
+Execution order supersedes numeric sorting for the queue split: 0072 → 0073 → 0074 → [0077-A](Todo/0077-mail-durable-outbound-delivery-and-queue-engine.md#stage-a--durable-acceptance-prerequisite-before-0075) → 0075-I → 0076 → 0077-B → later dependency graph. Full 0075 closure follows 0076, 0077, 0078, 0079, 0084, 0086 and 0087; 0076, 0077-B and 0084 require only the verified 0075-I gate, not full 0075 closure. Stage A covers 0077-01 and the persistence/recovery subset of 0077-02; both IDs remain owned by 0077. Stage B closes 0077 after 0076. No downstream stage may interpret A as complete queue or mailbox delivery. JSON `execution_stages` is the authoritative DAG; group-level `deps` are completion-stage prerequisites and may include the named early stage. 0075 must use the actual durable acceptance contract, while unsupported downstream-dependent sub-identifiers stay pending until integrated evidence. No public listener before 0092.
+
 | PRD | Dependencies (0066–67 and 0058 amendment remain global) | Capabilities |
 | --- | --- | --- |
 | [0072 Baseline and parity contract](Todo/0072-mail-baseline-and-parity-contract.md) | none | 4 |
 | [0073 Hosting lifecycle and domain provisioning](Todo/0073-mail-hosting-lifecycle-and-domain-provisioning.md) | 0072, 0066, 0067 | 7 |
 | [0074 Authentication and channel security](Todo/0074-mail-authentication-and-channel-security.md) | 0073 | 11 |
-| [0075 SMTP ingress and anti-relay safeguards](Todo/0075-mail-smtp-ingress-and-anti-relay-safeguards.md) | 0074 | 12 |
-| [0076 Address rewriting, maps and routing](Todo/0076-mail-address-rewriting-maps-and-routing.md) | 0075 | 12 |
-| [0077 Durable outbound delivery and queue engine](Todo/0077-mail-durable-outbound-delivery-and-queue-engine.md) | 0076 | 13 |
+| [0075 SMTP ingress and anti-relay safeguards](Todo/0075-mail-smtp-ingress-and-anti-relay-safeguards.md) | 0074, 0077-A (0075-I); 0075-I, 0076, 0077, 0078, 0079, 0084, 0086, 0087 (closure) | 12 |
+| [0076 Address rewriting, maps and routing](Todo/0076-mail-address-rewriting-maps-and-routing.md) | 0075-I | 12 |
+| [0077 Durable outbound delivery and queue engine](Todo/0077-mail-durable-outbound-delivery-and-queue-engine.md) | 0077-A, 0075-I, 0076 (stage B) | 13 |
 | [0078 MTA transports and extension interfaces](Todo/0078-mail-mta-transports-and-extension-interfaces.md) | 0077 | 12 |
 | [0079 Native mailbox storage and delivery](Todo/0079-mail-native-mailbox-storage-and-delivery.md) | 0074, 0077 | 13 |
 | [0080 IMAP server and extensions](Todo/0080-mail-imap-server-and-extensions.md) | 0079 | 17 |
 | [0081 POP3, submission relay and protocol proxying](Todo/0081-mail-pop3-submission-relay-and-protocol-proxying.md) | 0079, 0080 | 7 |
 | [0082 Sharing, quotas, retention and policy](Todo/0082-mail-sharing-quotas-retention-and-policy.md) | 0080 | 8 |
 | [0083 Search, indexing and repair](Todo/0083-mail-search-indexing-and-repair.md) | 0079, 0080 | 5 |
-| [0084 Spam analysis core and policy](Todo/0084-mail-spam-analysis-core-and-policy.md) | 0075, 0079 | 18 |
+| [0084 Spam analysis core and policy](Todo/0084-mail-spam-analysis-core-and-policy.md) | 0075-I, 0079 | 18 |
 | [0085 Sieve and native mail automation](Todo/0085-mail-sieve-and-native-mail-automation.md) | 0082, 0084 | 11 |
 | [0086 Mail authentication, signing and reports](Todo/0086-mail-mail-authentication-signing-and-reports.md) | 0084, 0077 | 10 |
 | [0087 Reputation, greylisting and abuse controls](Todo/0087-mail-reputation-greylisting-and-abuse-controls.md) | 0084 | 11 |
@@ -59,7 +63,7 @@ Owner: [0072 Baseline and parity contract](Todo/0072-mail-baseline-and-parity-co
 | MAIL-0072-01 | Baseline versions and feature universe | frozen reference versions, supported builds, license inventory | - | - | single | Pin releases, hashes, upstream manifests; enumerate each option, module, command and capability and reject unassigned identifiers. |
 | MAIL-0072-02 | Protocol and extension conformance | capability declarations, enabled protocol profiles | approved profile selection | - | limit | Run transcripts against reference versions and standards; do not advertise unsupported capabilities. |
 | MAIL-0072-03 | Legacy compatibility boundary | compatibility profile and approved migration formats | migration choice | own import choice | override | Classify each CLI, config, API, plugin and storage format as native equivalent or exact interoperability; owner signs off on differences. |
-| MAIL-0072-04 | Feature and policy traceability | declaration, revision, evidence | inspect applicable declarations | inspect own declarations | single | CI fails for missing matrix ID, owner, PRD, settings declaration, test, or explicit unresolved decision. |
+| MAIL-0072-04 | Feature and policy traceability | declaration, revision, evidence | inspect applicable declarations | inspect own declarations | single | CI fails for unassigned active upstream identifiers, unclassified capabilities, duplicate identifier keys or mapping edges, missing PRD/owner/settings/test evidence targets, or unresolved owner dispositions. |
 
 ## 0073 — Hosting lifecycle and domain provisioning
 

@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust migration, recovery and format compatibility capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust migration, recovery and format compatibility capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0083](./0083-mail-search-indexing-and-repair.md), [0085](./0085-mail-sieve-and-native-mail-automation.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0090](./0090-mail-administrative-tooling-and-diagnosis.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0083](./0083-mail-search-indexing-and-repair.md), [0085](./0085-mail-sieve-and-native-mail-automation.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0090](./0090-mail-administrative-tooling-and-diagnosis.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
