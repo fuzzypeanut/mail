@@ -7,10 +7,12 @@ use lettre::{Address, transport::smtp::{
     commands::{Data, Mail, Rcpt},
     extension::ClientId,
 }};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use crate::{net::{self, Endpoint, Failure, Policy, Security}, secret::Credential};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Transmitting the body and waiting for its reply.
+const BODY_LIMIT: Duration = Duration::from_secs(300);
 
 /// Implicit-TLS socket handed to lettre, which then speaks SMTP over our verified, pinned stream.
 #[derive(Debug)]
@@ -98,32 +100,35 @@ pub async fn quit(mut connection: AsyncSmtpConnection) {
 }
 
 /// Submit one message. `before_data` runs after every recipient was accepted and before the message
-/// body is transmitted; once it returns, a lost connection makes the outcome ambiguous.
+/// body is transmitted; once it returns, a lost connection makes the outcome ambiguous. The steps before the body end at
+/// `deadline`.
 pub async fn submit<F: Future<Output = bool>>(connection: &mut AsyncSmtpConnection, from: &str, recipients: &[String], raw: &[u8],
-    before_data: impl FnOnce() -> F) -> Outcome
+    deadline: Instant, before_data: impl FnOnce() -> F) -> Outcome
 {
     let rejected = |error: &lettre::transport::smtp::Error, code| if error.is_permanent() { Outcome::Rejected(code) } else { Outcome::Retry(code) };
+    let step = || deadline.min(Instant::now() + SMTP_TIMEOUT);
     let Ok(sender) = from.parse::<Address>() else { return Outcome::Rejected("INVALID_SENDER") };
-    match timeout(SMTP_TIMEOUT, connection.command(Mail::new(Some(sender), vec![]))).await {
+    match timeout_at(step(), connection.command(Mail::new(Some(sender), vec![]))).await {
         Err(_) => return Outcome::Retry("SERVER_TIMEOUT"),
         Ok(Err(error)) => return rejected(&error, "SENDER_REJECTED"),
         Ok(Ok(_)) => {}
     }
     for recipient in recipients {
         let Ok(address) = recipient.parse::<Address>() else { return Outcome::Rejected("INVALID_RECIPIENT") };
-        match timeout(SMTP_TIMEOUT, connection.command(Rcpt::new(address, vec![]))).await {
+        match timeout_at(step(), connection.command(Rcpt::new(address, vec![]))).await {
             Err(_) => return Outcome::Retry("SERVER_TIMEOUT"),
             Ok(Err(error)) => return rejected(&error, "RECIPIENT_REJECTED"),
             Ok(Ok(_)) => {}
         }
     }
-    match timeout(SMTP_TIMEOUT, connection.command(Data)).await {
+    match timeout_at(step(), connection.command(Data)).await {
         Err(_) => return Outcome::Retry("SERVER_TIMEOUT"),
         Ok(Err(error)) => return rejected(&error, "DATA_REJECTED"),
         Ok(Ok(_)) => {}
     }
     if !before_data().await { return Outcome::Retry("STATE_UNAVAILABLE") }
-    match timeout(Duration::from_secs(300), connection.message(raw)).await {
+    // In parts, because lettre copies each one to escape it.
+    match timeout(BODY_LIMIT, connection.message_iter(raw.chunks(64 * 1024))).await {
         Ok(Ok(_)) => Outcome::Relayed,
         Ok(Err(error)) if error.is_permanent() => Outcome::Rejected("MESSAGE_REJECTED"),
         // A transient reply after the terminator is still an explicit refusal.

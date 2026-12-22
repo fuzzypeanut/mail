@@ -22,7 +22,7 @@ compose() { docker compose -p "$project" -f "$platform/components/deploy/compose
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
 cleanup() {
-    docker rm -f "$project-browser" "$project-mail" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-browser" "$project-mail" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -35,7 +35,8 @@ docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" 
     umask 077; mkdir -p /fixtures/mailserver
     for name in mail relay dovecot identity; do
         openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout /fixtures/mailserver/$name.key -out /fixtures/mailserver/$name.csr 2>/dev/null
-        printf "subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" "$name" > /fixtures/mailserver/$name.ext
+        # The relay answers to three names, which Mail treats as three SMTP hosts.
+        printf "subjectAltName=DNS:%s,DNS:%s2,DNS:%s3\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" "$name" "$name" "$name" > /fixtures/mailserver/$name.ext
         openssl x509 -req -in /fixtures/mailserver/$name.csr -CA /fixtures/ca/cert -CAkey /fixtures/ca/key -CAcreateserial -days 2 \
             -extfile /fixtures/mailserver/$name.ext -out /fixtures/mailserver/$name.crt 2>/dev/null
     done
@@ -86,11 +87,15 @@ start_server() {
         "$greenmail" >/dev/null
 }
 start_server
-docker run -d --name "$project-relay" --network "$network" --network-alias relay --user 999:999 \
+docker run -d --name "$project-relay" --network "$network" --network-alias relay --network-alias relay2 --network-alias relay3 --user 999:999 \
     -v "$root/mailserver:/certs:ro" -v "$tests:/tests:ro" "$python" python -B /tests/relay.py >/dev/null
 docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/mail-migration "$mail" migrate
+# start_mail [NAME [docker options]]: only the replica named mail serves requests.
 start_mail() {
-    docker run -d --name "$project-mail" --network "$network" --network-alias client \
+    local name=mail
+    if [ $# -gt 0 ]; then name=$1; shift; fi
+    if [ "$name" = mail ]; then set -- "$@" --network-alias client; fi
+    docker run -d --name "$project-$name" --network "$network" "$@" \
         --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
         -v "$root/client:/run/fp/workload:ro" \
         -v "$root/client/mail-credential.key:/run/fp/application/secrets/mail-credential-key:ro" \
@@ -131,6 +136,11 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
         -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" -v "$tests/dovecot-special-use.conf:/etc/dovecot/conf.d/zz-special-use.conf:ro" \
         -v "$tests/dovecot-no-keywords.conf:/etc/dovecot/conf.d/zz-no-keywords.conf:ro" "$dovecot" >/dev/null
     measured performance
+    # PRD 0065 R-7: Mail is restarted between preparing the messages and sending them, so that its peak is the deliveries'.
+    run_phase largest
+    docker restart "$project-mail" >/dev/null
+    measured largest_due
+    [ "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$project-mail")" = 'false 0 true' ] || { echo 'FAIL Mail ran out of memory'; exit 1; }
     run_phase labels
     measured accounts_load
     start_host
@@ -203,7 +213,8 @@ SELECT $2 FROM submission WHERE subject='$1';
 SQL
 }
 close_window() { as_owner <<SQL
-UPDATE submission SET reconcile_since=clock_timestamp() - interval '11 minutes', reconcile_next=clock_timestamp() WHERE subject='$1';
+UPDATE submission SET reconcile_since=clock_timestamp() - interval '11 minutes', reconcile_next=clock_timestamp(),
+    claim=NULL, lease_until=NULL WHERE subject='$1';
 SQL
 }
 stored() { submission_row "$1" "(raw IS NOT NULL)::text || ' ' || (copy IS NOT NULL)::text"; }
@@ -372,6 +383,55 @@ SQL
         "$(submission_row 'Authority waiting' "status || ' ' || attempts" | grep -c '^queued 0$')" 1
     run_phase authority_renewed
 done
+# PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
+docker rm -f "$project-mail" >/dev/null
+start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20
+run_phase isolation_setup
+run_phase isolation_stalled
+run_phase isolation_refused
+run_phase isolation_limits
+run_phase isolation_claims_send
+as_owner <<'SQL'
+UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds'
+    WHERE subject IN ('Isolation guard','Isolation lost') AND status='sending';
+SQL
+run_phase isolation_claims
+run_phase isolation_kill_send
+docker kill "$project-mail" >/dev/null
+expect 'the phases in which the worker was killed' "$(as_owner <<'SQL' | tr '\n' ' '
+SELECT phase FROM submission WHERE subject LIKE 'Isolation killed %' ORDER BY subject;
+UPDATE submission SET lease_until=clock_timestamp() WHERE subject LIKE 'Isolation killed %';
+SQL
+)" 'data connecting '
+docker start "$project-mail" >/dev/null
+run_phase isolation_killed
+docker rm -f "$project-mail" >/dev/null
+start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20 -e FP_MAIL_TEST_ENVELOPE_SECONDS=15
+run_phase isolation_envelope
+run_phase replicas_send
+start_mail replica -e FP_MAIL_TEST_CLAIM_SECONDS=20
+run_phase replicas_part
+docker kill "$project-replica" >/dev/null
+sleep 2
+expect 'both replicas delivered at most one message per account at a time' "$(as_owner <<'SQL'
+SELECT count(*) FROM (SELECT account_id FROM submission WHERE status='sending' GROUP BY account_id HAVING count(*) > 1) x;
+SQL
+)" 0
+run_phase replicas_done
+# Whatever the killed replica was transmitting is unknown once its claim expires, and is not sent again.
+sleep 25
+as_owner <<'SQL'
+UPDATE submission SET lease_until=clock_timestamp() WHERE status='sending' AND phase='data' AND lease_until > clock_timestamp() + interval '1 minute';
+SQL
+sleep 10
+expect 'unfinished messages after the killed replica' "$(as_owner <<'SQL'
+SELECT count(*) FROM submission WHERE subject LIKE 'Replica %' AND status NOT IN ('relayed','unknown');
+SQL
+)" 0
+run_phase replicas_done
+docker rm -f "$project-replica" "$project-mail" >/dev/null
+start_mail
+run_phase restarted
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn

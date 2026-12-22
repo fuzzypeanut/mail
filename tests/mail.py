@@ -102,6 +102,8 @@ def prepare():
              ca=ca, allowPrivate=True),
         dict(id="counted", name="Fixture relay for both", imap=endpoint("relay", 3993, "tls"), smtp=endpoint("relay", 3465, "tls"),
              ca=ca, allowPrivate=True),
+        *[dict(id=name, name=f"Fixture {name}", imap=endpoint("mail", 3993, "tls"), smtp=endpoint(name, 3465, "tls"), ca=ca, allowPrivate=True)
+          for name in ("relay2", "relay3")],
         dict(id="plaintext", name="Plaintext only", imap=endpoint("mail", 3143, "starttls"), smtp=endpoint("mail", 3025, "starttls"),
              ca=ca, allowPrivate=True),
         dict(id="imposter", name="Wrong certificate name", imap=endpoint("imposter", 3993, "tls"), smtp=endpoint("imposter", 3465, "tls"),
@@ -1482,6 +1484,194 @@ def authority_renewed():
     assert len(received("bob", subject)) == count
     print("PASS a message waits, without failing, while a background authorization is expired, and is sent once after it is renewed")
 
+# ---- PRD 0065: independent deliveries with claims ----
+# The lanes are accounts with their own logins on four SMTP hosts: the mail server and three names of the relay. The runner
+# has restarted Mail with a claim of 20 seconds.
+
+LANES = {**{f"lane{n}": "relay" for n in range(1, 6)}, **{f"lane{n}": "relay2" for n in range(6, 11)}, "lane11": "relay3", "lane12": "relay3",
+         "steady": "fixture"}
+
+def lane_sends(lane, subject, *before, at=None):
+    """Send to Bob, after recipients that make the relay wait."""
+    draft = api("POST", "/drafts", dict(account=load_state()["lanes"][lane], fields=dict(to=[dict(address=f"{r}@example.test") for r in (*before, "bob")],
+                subject=subject, html="<p>Synthetic</p>")), expected=201)
+    body = dict(draft=draft["id"], revision=draft["revision"])
+    if at:
+        body["sendAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+    return api("POST", "/send", body, expected=202)["id"]
+
+def delay(item):
+    moment = lambda value: __import__("datetime").datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return (moment(item["updatedAt"]) - moment(item["notBefore"])).total_seconds()
+
+def isolation_setup():
+    wait(ready, "Mail")
+    lanes = {}
+    for lane, provider in LANES.items():
+        login = f"{lane}@example.test"
+        greenmail("POST", "/api/user", dict(email=login, login=login, password="synthetic"))
+        lanes[lane] = api("POST", "/accounts", dict(displayName=lane.title(), email=login, provider=provider, username=login, password="synthetic",
+                          sentCopy="server"), expected=201)["id"]
+    save_state(lanes=lanes)
+    # A fresh relay cuts its first submission after DATA; that is not what these checks are about.
+    wait_submission(lane_sends("lane1", "Isolation first"), {"unknown", "relayed"})
+
+def isolation_stalled():
+    """R-3 and R-6: a stalled SMTP server, then a stalled IMAP server, do not hold up another server's deliveries."""
+    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "slow15-a") for n in range(1, 6)]
+    wait(lambda: sum("start" in sessions(f"lane{n}@example.test", time.time() - 10) for n in range(1, 6)) >= 4, "the stalled deliveries", 20, 0.2)
+    for n in range(3):
+        healthy = wait_submission(lane_sends("steady", f"Isolation steady {n}"), {"relayed"}, 12)
+        assert delay(healthy) < 5, healthy
+    assert not any(submission(i)["status"] == "relayed" for i in slow)
+    for identifier in slow:
+        wait_submission(identifier, {"relayed"})
+    print("PASS messages on a healthy server were delivered within 5 seconds of being due while another server was stalled")
+    relay_control("/imap/stall")
+    try:
+        wait_submission(grace_sends("Isolation lookup"), {"relayed"})
+        wait(lambda: relay_control("/counts").get("stalled", 0) >= 1, "a lookup that hangs", 30)
+        for n in range(3):
+            healthy = wait_submission(lane_sends("steady", f"Isolation steady lookup {n}"), {"relayed"}, 12)
+            assert delay(healthy) < 5, healthy
+    finally:
+        relay_control("/imap/resume")
+    print("PASS a Sent-copy lookup that hung on its server did not delay deliveries")
+
+def isolation_refused():
+    """PRD 0064 R-3 while every delivery slot is taken by two stalled servers."""
+    olivia_access(grant="full")
+    due = time.time() + 20
+    refused = olivia_sends("Isolation refused", 20)["submission"]
+    olivia_access()
+    time.sleep(max(0, due - time.time() - 8))
+    started = time.time()
+    lanes = [1, 2, 3, 4, 6, 7, 8, 9]
+    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "slow20-a") for n in lanes]
+    wait(lambda: all("start" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 20, 0.2)
+    ended = olivia_submission(refused, {"failed"}, 30)
+    assert ended["errorCode"] == "SEND_NOT_PERMITTED" and ended["attempts"] == 0 and delay(ended) < 10, ended
+    assert all(submission(i)["status"] == "sending" for i in slow), "the slots were not all taken"
+    for identifier in slow:
+        wait_submission(identifier, {"relayed"})
+    print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
+
+def isolation_limits():
+    """R-4: twelve accounts on three stalled hosts, with two messages each, all due at once."""
+    at = int(time.time()) + 40
+    sent = []
+    for turn in ("a", "b"):
+        for n in range(1, 13):
+            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", f"slow6-{turn}", at=at + (turn == "b")))
+    assert time.time() < at, "the messages were not ready in time"
+    for identifier in sent:
+        wait_submission(identifier, {"relayed"}, 180)
+    log = [e for e in relay_control("/events") if e[0] >= at - 1 and e[1].startswith("lane")]
+    host = lambda sender: LANES[sender.split("@")[0]]
+    running, peaks = {}, dict(total=0, host=0, account=0)
+    for _, sender, event in sorted(log):
+        if event == "start":
+            running[sender] = running.get(sender, 0) + 1
+        elif event == "end":
+            running[sender] -= 1
+        hosts = {}
+        for s, n in running.items():
+            hosts[host(s)] = hosts.get(host(s), 0) + n
+        peaks = dict(total=max(peaks["total"], sum(running.values())), host=max(peaks["host"], *hosts.values()), account=max(peaks["account"], *running.values()))
+    assert peaks == dict(total=8, host=4, account=1), peaks
+    by_subject = {m[2]["Subject"]: i for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
+    assert len(by_subject) == 24 and all(by_subject[f"Isolation limit {n}a"] < by_subject[f"Isolation limit {n}b"] for n in range(1, 13)), by_subject
+    print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
+
+def isolation_claims_send():
+    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient."""
+    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "slow5-a"), lost=lane_sends("lane2", "Isolation lost", "slow18-a"),
+               long=lane_sends("lane3", "Isolation long", "slow16-a", "slow16-b")))
+    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 20, 0.2)
+
+def isolation_claims():
+    state = load_state()["claims"]
+    for name, lane, attempts in (("guard", "lane1", 2), ("lost", "lane2", 2), ("long", "lane3", 1)):
+        done = wait_submission(state[name], {"relayed"}, 180)
+        assert done["attempts"] == attempts, (name, done)
+        assert sessions(f"{lane}@example.test", state["started"]).count("body") == 1, (name, sessions(f"{lane}@example.test", state["started"]))
+        assert len(bodies(f"Isolation {name}")) == 1, name
+    print("PASS a worker that lost its claim sent no body and changed nothing; a delivery longer than the claim period was sent once")
+
+def isolation_kill_send():
+    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "slow18-a"), body=lane_sends("lane2", "Isolation killed body", "body18-a")))
+    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 20, 0.2)
+    time.sleep(2)
+
+def isolation_killed():
+    wait(ready, "Mail")
+    state = load_state()["killed"]
+    assert wait_submission(state["envelope"], {"relayed"}, 180)["attempts"] == 2
+    assert len(bodies("Isolation killed envelope")) == 1
+    body = wait_submission(state["body"], {"unknown", "relayed"}, 60)
+    assert body["attempts"] == 1 and (body["status"] == "relayed" or body["errorCode"] == "OUTCOME_UNKNOWN"), body
+    time.sleep(10)
+    assert submission(state["body"])["attempts"] == 1 and len(bodies("Isolation killed body")) <= 1
+    print("PASS after a killed worker, a delivery before its body was sent again once and one in its body became unknown and was not repeated")
+
+def isolation_envelope():
+    """R-5: the runner has limited the steps before the body to 15 seconds."""
+    wait(ready, "Mail")
+    identifier = lane_sends("lane1", "Isolation envelope", *(f"slow6-{c}" for c in "abcde"))
+    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 30)
+    assert ended["errorCode"] == "SERVER_TIMEOUT" and ended["attempts"] == 1 and 60 < -delay(ended) <= 120, ended
+    assert not bodies("Isolation envelope")
+    api("POST", "/submission/cancel", params={"id": identifier})
+    print("PASS a server that answers each recipient slowly used up one time limit for all of them, and the attempt was scheduled again")
+
+def largest():
+    """R-7: eight messages of the largest size, due at once. Mail has 256 MiB."""
+    lanes = {}
+    for n in range(8):
+        login = f"large{n}@example.test"
+        greenmail("POST", "/api/user", dict(email=login, login=login, password="synthetic"))
+        lanes[n] = api("POST", "/accounts", dict(displayName=f"Large {n}", email=login, provider="relay2" if n % 2 else "relay", username=login,
+                       password="synthetic", sentCopy="server"), expected=201)["id"]
+    parts = [os.urandom(13 * 1024 * 1024), os.urandom(12 * 1024 * 1024)]
+    at, sent = time.time() + 300, []
+    for n, account in lanes.items():
+        draft = api("POST", "/drafts", dict(account=account, fields=dict(to=[dict(address=f"sink-{n}@example.test")], subject=f"Large {n}", html="<p>x</p>")), expected=201)
+        for name, part in zip(("one.bin", "two.bin"), parts):
+            begin = api("POST", "/draft/attachments", dict(name=name, contentType="application/octet-stream", size=len(part)), params={"draft": draft["id"]})["id"]
+            for offset in range(0, len(part), 2 * 1024 * 1024):
+                api("PUT", "/draft/attachment", dict(data=base64.b64encode(part[offset:offset + 2 * 1024 * 1024]).decode()), params={"id": begin, "offset": offset})
+        sent.append(api("POST", "/send", dict(draft=draft["id"], revision=latest_revision(draft["id"]),
+                        sendAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))), expected=202)["id"])
+    assert time.time() < at, "the messages were not ready in time"
+    save_state(large=sent, large_due=at)
+
+def largest_due():
+    for identifier in load_state()["large"]:
+        wait_submission(identifier, {"relayed"}, 600)
+    log = [e for e in relay_control("/events") if e[1].startswith("large")]
+    assert sum(e[2] == "body" for e in log) == 8, log
+    print("PASS eight messages of the largest size, due at once, were each delivered once")
+
+def restarted():
+    wait(ready, "Mail")
+
+def replicas_send():
+    at = int(time.time()) + 150
+    lanes = [f"lane{n}" for n in range(1, 11)]
+    save_state(replicas=[lane_sends(lanes[n % 10], f"Replica {n:03d}", at=at) for n in range(200)])
+    assert time.time() < at, "the messages were not ready in time"
+
+def replicas_part():
+    wait(lambda: sum(m[2]["Subject"].startswith("Replica ") for m in server_messages("bob", search='SUBJECT "Replica"')) >= 40, "part of the messages", 240, 0.2)
+
+def replicas_done():
+    count = lambda: {m[2]["Subject"] for m in server_messages("bob", search='SUBJECT "Replica"')}
+    wait(lambda: len(count()) >= 200 - 8, "the messages", 240)
+    time.sleep(10)
+    subjects = [m[2]["Subject"] for m in server_messages("bob", search='SUBJECT "Replica"')]
+    assert len(subjects) == len(set(subjects)), "a message was delivered twice"
+    print(f"PASS two replicas delivered {len(subjects)} of 200 messages, none of them twice, with one replica killed part-way")
+
 def withdrawn():
     api("GET", "/accounts", expected=403)
     api("GET", "/accounts", who=other_actor)
@@ -1799,7 +1989,11 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               retry_failed=retry_failed, retry_unrecorded=retry_unrecorded, retry_locked=retry_locked, retry_delivered=retry_delivered,
               retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered,
               authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
-              authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
+              authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
+              isolation_setup=isolation_setup, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
+              isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
+              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
+              replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

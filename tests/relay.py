@@ -7,7 +7,8 @@ It also relays IMAP and counts, by login name, the logins and the Sent-copy look
 which only reconciliation makes), and the number of SMTP connections. GET /counts on port 3080 returns them.
 
 Recipients control delays: "slow8-x@example.test" holds that RCPT command for 8 seconds, and "body8-x@example.test"
-holds the message body. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
+holds the message body. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
+messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that."""
 import asyncio
@@ -43,7 +44,7 @@ async def handle(client_reader, client_writer):
     downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate))
     in_data = False
     tail = b""
-    sender, hold_body = None, 0
+    sender, hold_body, sink = None, 0, False
     def note(event):
         if sender and not (event == "end" and events_of[-1:] == ["end"]):
             events_of.append(event)
@@ -59,6 +60,7 @@ async def handle(client_reader, client_writer):
                     await asyncio.sleep(int(found[1]))
                 if found := re.search(rb"RCPT TO:<body(\d+)-", data, re.I):
                     hold_body = int(found[1])
+                sink = sink or b"RCPT TO:<SINK-" in data.upper()
                 if data.upper().startswith(b"QUIT"):
                     note("end")
             elif hold_body:
@@ -72,6 +74,15 @@ async def handle(client_reader, client_writer):
                 ended = False
             if not in_data and not ended and b"DATA\r\n" in (tail + data).upper():
                 in_data = True
+            if sink and (in_data or ended):
+                tail = (tail + data)[-8:]
+                if b"DATA\r\n" in data.upper()[:6]:
+                    client_writer.write(b"354 Go ahead\r\n")
+                elif ended:
+                    sink = False
+                    client_writer.write(b"250 Dropped\r\n")
+                await client_writer.drain()
+                continue
             if ended and not state["cut"]:
                 state["cut"] = True
                 gate.set()
