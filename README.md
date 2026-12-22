@@ -1,6 +1,6 @@
 # Mail
 
-Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0011-mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
+Mail is a native FuzzyPeanut email client for existing IMAP and SMTP providers. It owns its Rust API and workers, PostgreSQL schema, Svelte workspace and signed package. It does not run a mail server. [PRD](prds/Done/0011-mail-proposal.md) · [Verification](VERIFICATION.md) · [API contract](mail.openapi.json)
 
 This is a native application of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/mail` of the platform repository with its history (PRD 0052, step 4) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) (application option), keeping its existing source layout. During the transition the platform repository still builds and installs its own copy, so a change to Mail lands in both repositories in the same form. The platform switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
 
@@ -79,6 +79,6 @@ The manifest names two operator-provisioned inputs, `secretRefs: [mail-credentia
 - Drafts are stored in Mail, not in the server Drafts folder.
 - Snooze is Mail state; the message stays in its server folder.
 - Google and Microsoft OAuth sign-in await provider registrations; app passwords work today.
-- Mail provides `org.fuzzypeanut.mail.scheduling` 1.0.0 ([contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
+- Mail provides `org.fuzzypeanut.mail.scheduling` 1.0.0 ([contract](prds/Done/mail-calendar-delivery.md)) for a Calendar in the same organization: sender identities, idempotent iTIP REQUEST/CANCEL/REPLY delivery through the existing pipeline, delivery status, deliberate resubmission and unverified email RSVP claims. Files integration and incoming invitation import into Calendar are not implemented.
 - Applications have no member directory: owners share with a canonical account ID or a group ID, and invitation-code delegates are labelled by the name they enter.
 - Group grants allow reading and organizing. Sending as the mailbox needs ownership, organization-wide full sharing or an individual full grant, because delivery runs later without a live membership check. Group sharing is unavailable until the Authorization group-membership contract is deployed and the operator admits the group for Mail.
