@@ -44,12 +44,51 @@ Approved mail providers stay in the operator's configuration.
 | B-6 | Blocking applies to mail that arrives afterwards. Removing an entry doesn't move earlier messages back. The interface says both. | Service and browser |
 | B-7 | The reader offers **Block sender** and **Block domain**, with an undo. For a widely used provider such as gmail.com, blocking the domain asks for confirmation. | Browser |
 | B-8 | A blocked message opened in Junk shows every level that blocks it: **Blocked by the server**, **Blocked by your organization** or **Blocked by you**, with a link to the personal entry when there is one. | Browser |
-| B-9 | An administrator with the diagnosis permission enters a member's mailbox and a sender. The answer names the matching entry, its level, when it was added, and whether one of the member's rules would move the message. It shows no message content, subjects or list of messages. | Service, including the raw response, and browser |
+| B-9 | An administrator with the diagnosis permission enters a member's mailbox, a sender address and, optionally, the sender's display name. The answer names each matching blocked entry, its level and when it was added. If nothing blocks the sender, it also says whether the member's rules move the message: **yes**, **no** or **can't tell** ([below](#checking-rules-without-a-message)). It never looks up or shows a message, subject, recipient or list of messages. | Service, including the raw response, and browser |
 | B-10 | That lookup and any view of a member's settings are audited and visible to the member under 0066. | Service and browser |
 | B-11 | If Junk doesn't exist it is created. If the move fails, the message stays in the Inbox, the move is retried at the next synchronization, and nothing is lost. | Service: provider that refuses the folder; connection cut during the move |
 | B-12 | A meeting reply from a blocked sender is not passed to Calendar. | Service |
 | B-13 | With 10,000 server, 10,000 organization and 1,000 personal entries, checking 500 new messages adds less than 1 second to a synchronization. | Performance suite |
 | B-14 | Existing preferences keep their values. Downloaded content older than a new server or organization limit is removed from Mail only, never from the mail server. | Migration and service tests |
+| B-15 | The rule check uses the same evaluation code and order as live mail. | Unit: the table below; for complete input, the check and live evaluation agree |
+
+## Checking rules without a message
+
+Rules can test the sender, recipients and subject, joined by *all* or *any*. A sender condition compares both the address and the display name. The check knows only what the administrator entered, so each condition is **true**, **false** or **unknown**:
+
+| Condition | Result |
+| --- | --- |
+| Sender, and the address or the entered name matches | True |
+| Sender, neither matches, and a name was entered | False |
+| Sender, the address doesn't match, and no name was entered | Unknown |
+| Subject or recipient | Unknown |
+
+| Rule | True | False | Unknown |
+| --- | --- | --- | --- |
+| *All* conditions | All are true | At least one is false | Otherwise |
+| *Any* condition | At least one is true | All are false | Otherwise |
+
+Enabled rules are checked in order, as for live mail:
+
+- **Yes:** a true rule moves the message, and no earlier unknown rule could move it elsewhere or stop the rules first. The answer names the rule and the folder.
+- **Can't tell:** the result depends on an unknown rule. The answer names that rule and the kind of information missing, for example "Depends on the subject". It doesn't guess.
+- **No:** no rule could move it.
+
+If the sender is blocked, rules don't run, and the answer says so.
+
+Required test cases. The administrator enters `alice@example.test` and the name "Alice", unless stated otherwise. Each rule moves the message to a folder.
+
+| Rules | Answer |
+| --- | --- |
+| *All*: sender is alice@example.test, subject contains "invoice" | Can't tell: subject |
+| *Any*: sender is alice@example.test, subject contains "invoice" | Yes |
+| *All*: sender is bob@example.test, subject contains "invoice" | No |
+| *Any*: sender is bob@example.test, subject contains "invoice" | Can't tell: subject |
+| *All*: sender contains "Alice Smith", no name entered | Can't tell: sender name |
+| An unknown rule that stops further rules, then a true rule | Can't tell |
+| A true rule that moves the message, then an unknown rule | Yes |
+
+Every case also checks that the raw response contains no subject, recipient or other message data, with matching messages present in the mailbox.
 
 ## Out of scope
 
