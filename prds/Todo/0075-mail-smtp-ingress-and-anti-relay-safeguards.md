@@ -42,7 +42,7 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 | MAIL-0075-08 | Access restrictions | IP/CIDR/host/HELO/envelope/recipient rules | additional rules scoped to own hosted domains | own sender lists after acceptance | merge | Ordered decision tests including upper-level hard denies and mixed recipient organizations. |
 | MAIL-0075-09 | Recipient validation and verify | privacy and bounded verification policy | accepted addresses/catch-all and restrictions | - | resource | Unknown recipient 5xx, temporary lookup 4xx; no directory enumeration or unsolicited verification backscatter. |
 | MAIL-0075-10 | SMTP session anti-abuse | connect, error, recipient, request rate/max budgets | stricter account/domain limits | - | limit | Throttles preserve legitimate retry; stress, slowloris, invalid command and connection storm checks. |
-| MAIL-0075-11 | Address command privacy | VRFY/EXPN/ETRN enable and access controls | restrict per own domains | - | limit | VRFY/EXPN cannot enumerate directory by default; ETRN only authorized; tests for permitted and refused use. |
+| MAIL-0075-11 | Address command privacy | VRFY/EXPN/ETRN enable and access controls | restrict per own domains | - | limit | VRFY/EXPN cannot enumerate directory by default; ETRN only authorized; tests for permitted and refused use. Disposition: D-5. |
 | MAIL-0075-12 | Null reverse path and bounces | DSN acceptance and loop prevention | own domain policy | - | override | Accept valid null reverse path to valid recipient; no loops or misrouting across tenants. |
 
 
