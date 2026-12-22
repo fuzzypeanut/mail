@@ -81,7 +81,7 @@ start_server() {
     docker run -d --name "$project-server" --network "$network" --network-alias mail --network-alias imposter \
         --memory 768m --cpus 1 -v "$root/mailserver:/certs:ro" \
         -e JAVA_OPTS=-Xmx384m -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users.login=email \
-            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,frank:frank-secret@example.test,perf:perf-secret@example.test,$dovecot_users \
+            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,grace:grace-secret@example.test,perf:perf-secret@example.test,$dovecot_users \
             -Dgreenmail.tls.keystore.file=/certs/mail.p12 -Dgreenmail.tls.keystore.password=fixture-keystore -Dgreenmail.api.hostname=0.0.0.0" \
         "$greenmail" >/dev/null
 }

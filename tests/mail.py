@@ -29,7 +29,7 @@ other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 WORKLOAD = "fp.workload." + "0" * 64
 base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
-PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "frank", "perf")}
+PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf")}
 # Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
 LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
 
@@ -1057,12 +1057,12 @@ def credentials():
     print("PASS expired credentials reported, server changes require the password, and a renewed password reconnects")
 
 # ---- PRD 0062: bounded Sent-copy reconciliation ----
-# Frank's IMAP and SMTP go through the relay, which counts his logins and Sent-copy lookups. The runner moves the
+# Grace's IMAP and SMTP go through the relay, which counts her logins and Sent-copy lookups. The runner moves the
 # search clock in the database between phases (tests/run.sh), so no test waits for the ten-minute window.
 
-FRANK = dict(displayName="Frank Example", email="frank@example.test", provider="counted", username="frank@example.test")
+GRACE = dict(displayName="Grace Example", email="grace@example.test", provider="counted", username="grace@example.test")
 
-def relay_counts(user="frank@example.test"):
+def relay_counts(user="grace@example.test"):
     with urlopen("http://relay:3080/counts", timeout=10) as answer:
         return json.loads(answer.read()).get(user, dict(logins=0, lookups=0))
 
@@ -1072,34 +1072,34 @@ def submission(identifier):
 def sent_copy(identifier, value, seconds=60):
     return wait(lambda: (lambda s: s if s["sentCopy"] == value else None)(submission(identifier)), f"Sent copy {value}", seconds)
 
-def frank_sends(subject):
-    draft = api("POST", "/drafts", dict(account=load_state()["frank"], fields=dict(to=[dict(address="bob@example.test")], subject=subject,
+def grace_sends(subject):
+    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address="bob@example.test")], subject=subject,
                 html="<p>Synthetic</p>")), expected=201)
     return api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), expected=202)["id"]
 
-def frank_update(**changes):
-    current = account_status(load_state()["frank"])
-    api("PUT", "/accounts", {**FRANK, **changes}, params={"id": current["id"]}, headers={"If-Match": f'"{current["revision"]}"'})
+def grace_update(**changes):
+    current = account_status(load_state()["grace"])
+    api("PUT", "/accounts", {**GRACE, **changes}, params={"id": current["id"]}, headers={"If-Match": f'"{current["revision"]}"'})
 
 def reconcile_folderless():
     """R-5: an ambiguous send from an account without a Sent folder has no copy to look for. Its resend does."""
-    save_state(frank=api("POST", "/accounts", dict(FRANK, password=PASSWORDS["frank"], sentCopy="append"), expected=201)["id"])
-    settled(load_state()["frank"])
-    assert folder(load_state()["frank"], role="sent") is None
-    identifier = frank_sends("Folderless")
+    save_state(grace=api("POST", "/accounts", dict(GRACE, password=PASSWORDS["grace"], sentCopy="append"), expected=201)["id"])
+    settled(load_state()["grace"])
+    assert folder(load_state()["grace"], role="sent") is None
+    identifier = grace_sends("Folderless")
     wait_submission(identifier, {"unknown"})
     sent_copy(identifier, "not-applicable")
     api("POST", "/submission/retry", dict(confirmPossibleDuplicate=True), params={"id": identifier})
     assert sent_copy(identifier, "reconciled")["status"] == "relayed"
-    assert len([m for m in server_messages("frank", "Sent") if m[2]["Subject"] == "Folderless"]) == 1
+    assert len([m for m in server_messages("grace", "Sent") if m[2]["Subject"] == "Folderless"]) == 1
     save_state(reconciled=identifier)
     print("PASS resending a message that had no Sent folder creates the folder, appends one copy and confirms it")
 
 def reconcile_unknown():
     """The relay has restarted, so it cuts this submission after DATA."""
-    settled(load_state()["frank"])
+    settled(load_state()["grace"])
     before = relay_counts()["lookups"]
-    identifier = frank_sends("Unknown copy")
+    identifier = grace_sends("Unknown copy")
     unknown = wait_submission(identifier, {"unknown"})
     wait(lambda: relay_counts()["lookups"] >= before + 3, "three lookups", 60)
     current = submission(identifier)
@@ -1126,15 +1126,15 @@ def reconcile_resent():
     identifier = load_state()["unknown"]
     api("POST", "/submission/retry", dict(confirmPossibleDuplicate=True), params={"id": identifier})
     assert sent_copy(identifier, "reconciled")["status"] == "relayed"
-    assert len([m for m in server_messages("frank", "Sent") if m[2]["Subject"] == "Unknown copy"]) == 1
+    assert len([m for m in server_messages("grace", "Sent") if m[2]["Subject"] == "Unknown copy"]) == 1
     print("PASS resending a message whose copy was missing appends one copy and confirms it")
 
 def reconcile_relayed():
     """The account says that its provider saves sent mail, but this one does not."""
-    frank_update(sentCopy="server")
-    settled(load_state()["frank"])
+    grace_update(sentCopy="server")
+    settled(load_state()["grace"])
     before = relay_counts()["lookups"]
-    identifier = frank_sends("Never saved")
+    identifier = grace_sends("Never saved")
     relayed = wait_submission(identifier, {"relayed"})
     wait(lambda: relay_counts()["lookups"] >= before + 3, "three lookups", 60)
     current = submission(identifier)
@@ -1152,24 +1152,24 @@ def reconcile_relayed_missing():
     print("PASS a delivered message's search ended as missing and made no further lookup")
 
 def reconcile_offline_send():
-    save_state(offline=frank_sends("Server offline"))
+    save_state(offline=grace_sends("Server offline"))
     wait_submission(load_state()["offline"], {"relayed"})
 
 def reconcile_refused():
     """R-4: the server refuses the stored password while a search is open."""
-    identifier = frank_sends("Password refused")
+    identifier = grace_sends("Password refused")
     wait_submission(identifier, {"relayed"})
-    greenmail("DELETE", "/api/user/frank@example.test")
-    frank = load_state()["frank"]
-    status = wait(lambda: (lambda a: a if a["status"] == "credentials" else None)(account_status(frank)), "refused credentials", 120)
+    greenmail("DELETE", "/api/user/grace@example.test")
+    grace = load_state()["grace"]
+    status = wait(lambda: (lambda a: a if a["status"] == "credentials" else None)(account_status(grace)), "refused credentials", 120)
     assert status["statusCode"] == "AUTHENTICATION_FAILED"
     before = relay_counts()
     time.sleep(20)
     assert relay_counts() == before, (before, relay_counts())
     assert submission(identifier)["sentCopy"] == "pending"
-    greenmail("POST", "/api/user", dict(email="frank.renewed@example.test", login="frank.renewed@example.test", password="frank-renewed"))
-    frank_update(username="frank.renewed@example.test", password="frank-renewed", sentCopy="append")
-    sent_copy(identifier, "reconciled")
+    greenmail("POST", "/api/user", dict(email="grace.renewed@example.test", login="grace.renewed@example.test", password="grace-renewed"))
+    grace_update(username="grace.renewed@example.test", password="grace-renewed", sentCopy="append")
+    sent_copy(identifier, "reconciled", 150)  # the new login has no Sent folder until the next synchronization
     print("PASS refused credentials stopped every login for the account; renewed credentials resumed the search and kept a Sent copy")
 
 def withdrawn():
