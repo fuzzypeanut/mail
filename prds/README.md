@@ -10,6 +10,7 @@ Implement 0062 to 0065 in order, one at a time, because they change the same wor
 - [0063 Mail: retrying a failed send keeps draft edits](Todo/0063-mail-retry-preserves-drafts.md)
 - [0064 Mail: consistent send authority](Todo/0064-mail-send-authority.md)
 - [0065 Mail: isolate slow deliveries](Todo/0065-mail-delivery-isolation.md)
+- [0067 Mail: settings levels and blocked senders](Todo/0067-mail-settings-and-blocked-senders.md), after [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
 
 ## Done
 
