@@ -2,7 +2,10 @@
 
 Mail is a FuzzyPeanut native application: a Rust service and workers that own their PostgreSQL schema and
 connect members to their existing IMAP and SMTP providers, and a Svelte 5 module mounted by the Shell. It does
-not run a mail server. The core platform (Identity, Authorization, Registry, Gateway, Shell, the SDKs and the
+not currently run a mail server. PRD 0058 defines a separately gated, owner-directed optional native Rust
+mail-hosting capability here (Postfix, Dovecot CE/Pigeonhole and Rspamd functional parity); the existing external
+provider client remains independent. The proposed Mail roadmap 0072–0092 must not bypass the platform
+transition, owner compatibility decisions, security qualification or production exposure gates. The core platform (Identity, Authorization, Registry, Gateway, Shell, the SDKs and the
 design system) lives in the [platform repository](https://github.com/fuzzypeanut/fuzzypeanut). Read the
 platform's AGENTS.md, SPECIFICATION.md and docs/security.md before changing behavior. They bind this repository too.
 

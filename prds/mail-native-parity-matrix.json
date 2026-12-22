@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "status": "proposed-unverified",
   "baseline": {
     "postfix": "3.11.7",
@@ -31,7 +31,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Protocol and extension conformance",
@@ -47,7 +48,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Legacy compatibility boundary",
@@ -63,7 +65,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Feature and policy traceability",
@@ -71,7 +74,7 @@
           "org": "inspect applicable declarations",
           "personal": "inspect own declarations",
           "rule": "single",
-          "test": "CI fails for missing matrix ID, owner, PRD, settings declaration, test, or explicit unresolved decision.",
+          "test": "CI fails for unassigned active upstream identifiers, unclassified capabilities, duplicate identifier keys or mapping edges, missing PRD/owner/settings/test evidence targets, or unresolved owner dispositions.",
           "id": "MAIL-0072-04",
           "prd": "0072",
           "sources": [
@@ -79,7 +82,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0072-mail-baseline-and-parity-contract.md"
@@ -114,7 +118,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Domain ownership and verification",
@@ -131,7 +136,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Virtual mailbox provisioning",
@@ -148,7 +154,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Domain/address lifecycle",
@@ -165,7 +172,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "DNS onboarding",
@@ -182,7 +190,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Native and external mailbox coexistence",
@@ -199,7 +208,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Settings v1 manifest and admin placement",
@@ -216,7 +226,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0073-mail-hosting-lifecycle-and-domain-provisioning.md"
@@ -249,7 +260,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Legacy SASL mechanisms",
@@ -266,7 +278,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Identity delegation and OAuth",
@@ -283,7 +296,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "App passwords and mail credentials",
@@ -300,7 +314,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Authentication databases and chaining",
@@ -317,7 +332,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Password scheme migration",
@@ -334,7 +350,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Master users and delegation",
@@ -351,7 +368,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Auth cache and policy",
@@ -368,7 +386,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "TLS listeners and certificate handling",
@@ -385,7 +404,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Network access and session limits",
@@ -402,7 +422,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Auth proxy and SASL service interface",
@@ -419,7 +440,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0074-mail-authentication-and-channel-security.md"
@@ -432,7 +454,14 @@
         "D"
       ],
       "deps": [
-        "0074"
+        "0075-I",
+        "0076",
+        "0077",
+        "0078",
+        "0079",
+        "0084",
+        "0086",
+        "0087"
       ],
       "rows": [
         {
@@ -448,7 +477,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Submission and relay separation",
@@ -463,7 +493,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "EHLO extensions and negotiation",
@@ -478,7 +509,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "ESMTP internationalized addresses",
@@ -493,7 +525,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "DATA and BDAT framing",
@@ -508,7 +541,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "SMTP client verification and postscreen",
@@ -523,7 +557,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Trusted proxy context",
@@ -538,7 +573,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Access restrictions",
@@ -553,7 +589,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Recipient validation and verify",
@@ -568,7 +605,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SMTP session anti-abuse",
@@ -583,7 +621,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Address command privacy",
@@ -598,7 +637,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Null reverse path and bounces",
@@ -613,7 +653,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0075-mail-smtp-ingress-and-anti-relay-safeguards.md"
@@ -626,7 +667,7 @@
         "D"
       ],
       "deps": [
-        "0075"
+        "0075-I"
       ],
       "rows": [
         {
@@ -642,7 +683,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Canonical and generic rewriting",
@@ -657,7 +699,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Alias expansion",
@@ -672,7 +715,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Subaddressing and plus tags",
@@ -687,7 +731,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Catch-all and relocated addresses",
@@ -702,7 +747,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Transport and sender-dependent routes",
@@ -717,7 +763,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Routing DNS",
@@ -732,7 +779,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Relay recipient maps and local recipients",
@@ -747,7 +795,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Lookup table engine",
@@ -762,7 +811,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Legacy table backends",
@@ -777,7 +827,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "VERP, mailing list and recipient delimiters",
@@ -792,7 +843,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Local forward files and include alias semantics",
@@ -807,7 +859,8 @@
             "P",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0076-mail-address-rewriting-maps-and-routing.md"
@@ -820,6 +873,8 @@
         "F"
       ],
       "deps": [
+        "0077-A",
+        "0075-I",
         "0076"
       ],
       "rows": [
@@ -836,7 +891,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Queue lifecycle",
@@ -851,7 +907,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Retry scheduling",
@@ -866,7 +923,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Fair delivery and concurrency",
@@ -881,7 +939,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "SMTP and LMTP client",
@@ -896,7 +955,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SMTP connection reuse",
@@ -911,7 +971,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SMTP outbound authentication",
@@ -926,7 +987,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Outbound TLS policy",
@@ -941,7 +1003,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "TLS reporting",
@@ -956,7 +1019,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Delivery statuses and DSNs",
@@ -971,7 +1035,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Delay warnings and double bounce",
@@ -986,7 +1051,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Queue controls",
@@ -1001,7 +1067,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Local submission and queue injection",
@@ -1016,7 +1083,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0077-mail-durable-outbound-delivery-and-queue-engine.md"
@@ -1047,7 +1115,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SMTP/LMTP/virtual/error/discard transports",
@@ -1063,7 +1132,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Pipe and external delivery",
@@ -1079,7 +1149,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "QMQP and ETRN legacy channels",
@@ -1095,7 +1166,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "UUCP and Maildrop-equivalent transport",
@@ -1111,7 +1183,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Before and after queue filters",
@@ -1127,7 +1200,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Milter client and external policy delegation",
@@ -1143,7 +1217,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Header/body inspection",
@@ -1159,7 +1234,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Maps and delegated policy API",
@@ -1175,7 +1251,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Multi-instance management",
@@ -1191,7 +1268,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Service lifecycle and spawn equivalence",
@@ -1207,7 +1285,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Lookup database indexing and locking",
@@ -1223,7 +1302,8 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0078-mail-mta-transports-and-extension-interfaces.md"
@@ -1255,7 +1335,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Mailbox data model and transactions",
@@ -1271,7 +1352,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "IMAP namespaces and folder hierarchy",
@@ -1287,7 +1369,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "LMTP server and LDA",
@@ -1303,7 +1386,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Message flags and keywords",
@@ -1319,7 +1403,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Storage compression",
@@ -1335,7 +1420,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Encryption at rest and mailbox keys",
@@ -1351,7 +1437,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Alternate storage tier and purge",
@@ -1367,7 +1454,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Dedupe and attachment single instance",
@@ -1383,7 +1471,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Maildir and mailbox format support",
@@ -1399,7 +1488,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "imapc and pop3c storage proxy behaviors",
@@ -1415,7 +1505,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Filesystem compatibility and NFS",
@@ -1431,7 +1522,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Mailbox file security and AppArmor equivalence",
@@ -1447,7 +1539,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0079-mail-native-mailbox-storage-and-delivery.md"
@@ -1474,7 +1567,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Literals and IMAP framing",
@@ -1488,7 +1582,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "IMAP TLS and SASL-IR",
@@ -1502,7 +1597,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "UIDPLUS and stable IDs",
@@ -1516,7 +1612,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "CONDSTORE and QRESYNC",
@@ -1530,7 +1627,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "IDLE and NOTIFY",
@@ -1544,7 +1642,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "LIST extensions",
@@ -1558,7 +1657,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "MULTIAPPEND, CATENATE, APPENDLIMIT and REPLACE",
@@ -1572,7 +1672,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "BINARY, URLAUTH, URLFETCH",
@@ -1586,7 +1687,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "MOVE and UNSELECT",
@@ -1600,7 +1702,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "ESEARCH and SAVE results",
@@ -1614,7 +1717,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SORT, THREAD and fuzzy",
@@ -1628,7 +1732,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "METADATA and ID",
@@ -1642,7 +1747,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "ENABLE, COMPRESS and response codes",
@@ -1656,7 +1762,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SAVEDATE, PREVIEW and progress",
@@ -1670,7 +1777,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "ACL, QUOTA and IMAPSIEVE interop",
@@ -1684,7 +1792,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "IMAP authenticated login referrals",
@@ -1698,7 +1807,8 @@
           "sources": [
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0080-mail-imap-server-and-extensions.md"
@@ -1728,7 +1838,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "POP3 extensions and migration",
@@ -1743,7 +1854,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "POP3 maildrop presentation",
@@ -1758,7 +1870,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Submission server extension BURL",
@@ -1773,7 +1886,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Protocol login proxy",
@@ -1788,7 +1902,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Proxy failover and referrals",
@@ -1803,7 +1918,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Dovecot admin/auth/dict protocol interop",
@@ -1818,7 +1934,8 @@
             "D",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0081-mail-pop3-submission-relay-and-protocol-proxying.md"
@@ -1849,7 +1966,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Mailbox quotas",
@@ -1865,7 +1983,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Trash and lazy expunge",
@@ -1881,7 +2000,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Virtual mailbox and views",
@@ -1897,7 +2017,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Mailbox notifications",
@@ -1913,7 +2034,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Mailbox welcome and last-login",
@@ -1929,7 +2051,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Shared mailbox actor rules",
@@ -1945,7 +2068,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Hosted vs cached data retention",
@@ -1961,7 +2085,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0082-mail-sharing-quotas-retention-and-policy.md"
@@ -1991,7 +2116,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Indexing MIME and languages",
@@ -2006,7 +2132,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Incremental indexes and cache",
@@ -2021,7 +2148,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Repair, force-resync and rebuild",
@@ -2036,7 +2164,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Message query and bulk actions",
@@ -2051,7 +2180,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0083-mail-search-indexing-and-repair.md"
@@ -2066,7 +2196,7 @@
         "F"
       ],
       "deps": [
-        "0075",
+        "0075-I",
         "0079"
       ],
       "rows": [
@@ -2085,7 +2215,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Symbol registry and weighted scoring",
@@ -2102,7 +2233,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Composite rules",
@@ -2119,7 +2251,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Action thresholds",
@@ -2136,7 +2269,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Force actions and whitelist",
@@ -2153,7 +2287,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Per-message selectors and settings IDs",
@@ -2170,7 +2305,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Regexp content rules",
@@ -2187,7 +2323,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Multimap and trie",
@@ -2204,7 +2341,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "MIME type and attachment analysis",
@@ -2221,7 +2359,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Header and structural heuristics",
@@ -2238,7 +2377,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Chartable, language and encoding",
@@ -2255,7 +2395,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Phishing and URL analysis",
@@ -2272,7 +2413,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "URL redirector",
@@ -2289,7 +2431,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Milter headers and message modification",
@@ -2306,7 +2449,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "SpamAssassin rule import",
@@ -2323,7 +2467,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Quarantine and manual decisions",
@@ -2340,7 +2485,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Ruleset and selector testing",
@@ -2357,7 +2503,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Content HTML, image and text ratio analysis",
@@ -2374,7 +2521,8 @@
             "D",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0084-mail-spam-analysis-core-and-policy.md"
@@ -2406,7 +2554,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Sieve tests and match types",
@@ -2422,7 +2571,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "ManageSieve",
@@ -2438,7 +2588,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Variables and includes",
@@ -2454,7 +2605,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Duplicate and vacation",
@@ -2470,7 +2622,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Editheader and conversions",
@@ -2486,7 +2639,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Notifications and external lists",
@@ -2502,7 +2656,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "IMAPSIEVE and filter-sieve",
@@ -2518,7 +2673,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Sieve external program equivalent",
@@ -2534,7 +2690,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Native rules parity and action order",
@@ -2550,7 +2707,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Script tooling",
@@ -2566,7 +2724,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0085-mail-sieve-and-native-mail-automation.md"
@@ -2596,7 +2755,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "DKIM validation",
@@ -2611,7 +2771,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "DKIM signing and rotation",
@@ -2626,7 +2787,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "DMARC alignment and evaluation",
@@ -2641,7 +2803,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "DMARC reporting",
@@ -2656,7 +2819,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "ARC validation and signing",
@@ -2671,7 +2835,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Authentication Results",
@@ -2686,7 +2851,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "External relay and forwarding trust",
@@ -2701,7 +2867,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "BIMI and optional identity indicators",
@@ -2716,7 +2883,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "DKIM sign policy details",
@@ -2731,7 +2899,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0086-mail-mail-authentication-signing-and-reports.md"
@@ -2760,7 +2929,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "ASN and geography",
@@ -2775,7 +2945,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Reputation module",
@@ -2790,7 +2961,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Greylisting",
@@ -2805,7 +2977,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Rate limiting",
@@ -2820,7 +2993,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Known senders and replies",
@@ -2835,7 +3009,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "MX check",
@@ -2850,7 +3025,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Spam traps",
@@ -2865,7 +3041,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "p0f and network fingerprinting",
@@ -2880,7 +3057,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Personal sender block and multi-level rules",
@@ -2895,7 +3073,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "DNS list provider modules and credentials",
@@ -2910,7 +3089,8 @@
             "R",
             "P"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0087-mail-reputation-greylisting-and-abuse-controls.md"
@@ -2940,7 +3120,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Bayes expiration and autolearn",
@@ -2955,7 +3136,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Neural classification",
@@ -2970,7 +3152,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Fuzzy hashes and storage",
@@ -2985,7 +3168,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Fuzzy protocol and replication",
@@ -3000,7 +3184,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Manual training and undo",
@@ -3015,7 +3200,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Model quality and poisoning",
@@ -3030,7 +3216,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Learning statistics and backend portability",
@@ -3045,7 +3232,8 @@
             "R",
             "D"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0088-mail-statistical-learning-and-fuzzy-scanning.md"
@@ -3081,7 +3269,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Scan proxy and workers",
@@ -3098,7 +3287,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Antivirus module equivalent",
@@ -3115,7 +3305,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "External services module",
@@ -3132,7 +3323,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "GPT/AI module equivalent",
@@ -3149,7 +3341,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Custom rule/plugin runtime",
@@ -3166,7 +3359,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Rule updates and subscriptions",
@@ -3183,7 +3377,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Metadata and metric exporters",
@@ -3200,7 +3395,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Redis history and stores",
@@ -3217,7 +3413,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Optional/experimental module inventory",
@@ -3234,7 +3431,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Other extensions/compatibility bridges",
@@ -3251,7 +3449,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "External storage and context HTTP modules",
@@ -3268,7 +3467,8 @@
             "P",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0089-mail-external-integrations-and-extensibility.md"
@@ -3304,7 +3504,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Delivery tracking and diagnosis",
@@ -3321,7 +3522,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Effective settings diagnosis",
@@ -3338,7 +3540,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Queue command equivalents",
@@ -3355,7 +3558,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Configuration command equivalents",
@@ -3372,7 +3576,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Mailbox administration commands",
@@ -3389,7 +3594,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Mailbox maintenance commands",
@@ -3406,7 +3612,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Rspamd controller and CLI equivalents",
@@ -3423,7 +3630,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Statistics and observability",
@@ -3440,7 +3648,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Operational debug",
@@ -3457,7 +3666,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Settings changes and notifications",
@@ -3474,7 +3684,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "CLI log and system management",
@@ -3491,7 +3702,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Controller access levels",
@@ -3508,7 +3720,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Event and notification integrations",
@@ -3525,7 +3738,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         }
       ],
       "path": "Todo/0090-mail-administrative-tooling-and-diagnosis.md"
@@ -3562,7 +3776,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Configuration and rule migration",
@@ -3579,7 +3794,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Dsync and replication-equivalent tools",
@@ -3596,7 +3812,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Sieve and spam model migration",
@@ -3613,7 +3830,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Backup and restore",
@@ -3630,7 +3848,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "named-initial"
         },
         {
           "feature": "Migration cutover and rollback",
@@ -3647,7 +3866,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Legacy CLI/API compatibility",
@@ -3664,7 +3884,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0091-mail-migration-recovery-and-format-compatibility.md"
@@ -3716,7 +3937,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Independent scaling",
@@ -3733,7 +3955,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Durability and failure recovery",
@@ -3750,7 +3973,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Security review and fuzzing",
@@ -3767,7 +3991,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Capacity benchmark",
@@ -3784,7 +4009,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Public test-domain dogfood",
@@ -3801,7 +4027,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         },
         {
           "feature": "Final parity closure",
@@ -3818,7 +4045,8 @@
             "R",
             "F"
           ],
-          "status": "Proposed / unverified"
+          "status": "Proposed / unverified",
+          "catalog_mapping_status": "pending-classification"
         }
       ],
       "path": "Todo/0092-mail-production-qualification-and-parity-closure.md"
@@ -3828,2354 +4056,4054 @@
     {
       "family": "Postfix / manpages",
       "identifier": "postmap",
-      "capability": "MAIL-0078-12",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-12",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postalias",
-      "capability": "MAIL-0078-12",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-12",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postlock",
-      "capability": "MAIL-0078-12",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-12",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postconf",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postfix",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postfix-tls",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postmulti",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "sendmail",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "newaliases",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postdrop",
-      "capability": "MAIL-0090-05",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-05",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postcat",
-      "capability": "MAIL-0090-04",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-04",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postkick",
-      "capability": "MAIL-0090-04",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-04",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postqueue",
-      "capability": "MAIL-0090-04",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-04",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postsuper",
-      "capability": "MAIL-0090-04",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-04",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "mailq",
-      "capability": "MAIL-0090-04",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-04",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "showq",
-      "capability": "MAIL-0090-04",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-04",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postlog",
-      "capability": "MAIL-0090-12",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-12",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "master",
-      "capability": "MAIL-0078-11",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-11",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "master.cf",
-      "capability": "MAIL-0078-11",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-11",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "spawn",
-      "capability": "MAIL-0078-11",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-11",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postlogd",
-      "capability": "MAIL-0078-11",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-11",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postfix-wrapper",
-      "capability": "MAIL-0078-11",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-11",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "smtpd",
-      "capability": "MAIL-0075-01",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-01",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postscreen",
-      "capability": "MAIL-0075-06",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-06",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "dnsblog",
-      "capability": "MAIL-0075-06",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-06",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "anvil",
-      "capability": "MAIL-0075-10",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-10",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "verify",
-      "capability": "MAIL-0075-09",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-09",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "cleanup",
-      "capability": "MAIL-0077-01",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-01",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "pickup",
-      "capability": "MAIL-0077-01",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-01",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "qmgr",
-      "capability": "MAIL-0077-02",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-02",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "oqmgr",
-      "capability": "MAIL-0077-02",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-02",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "bounce",
-      "capability": "MAIL-0077-10",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-10",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "bounce.cf",
-      "capability": "MAIL-0077-10",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-10",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "defer",
-      "capability": "MAIL-0077-10",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-10",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "trace",
-      "capability": "MAIL-0077-10",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-10",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "flush",
-      "capability": "MAIL-0077-12",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-12",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "smtp",
-      "capability": "MAIL-0077-05",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-05",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "lmtp",
-      "capability": "MAIL-0077-05",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-05",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "scache",
-      "capability": "MAIL-0077-06",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-06",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "tlsmgr",
-      "capability": "MAIL-0074-09",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-09",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "tlsproxy",
-      "capability": "MAIL-0074-09",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-09",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "canonical",
-      "capability": "MAIL-0076-02",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-02",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "generic",
-      "capability": "MAIL-0076-02",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-02",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "trivial-rewrite",
-      "capability": "MAIL-0076-02",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-02",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "aliases",
-      "capability": "MAIL-0076-03",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-03",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "relocated",
-      "capability": "MAIL-0076-05",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-05",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "transport",
-      "capability": "MAIL-0076-06",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-06",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "virtual-table",
-      "capability": "MAIL-0076-01",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-01",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "access",
-      "capability": "MAIL-0075-08",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-08",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "header_checks",
-      "capability": "MAIL-0078-08",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-08",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "body_checks",
-      "capability": "MAIL-0078-08",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-08",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "cidr_table",
-      "capability": "MAIL-0076-09",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-09",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "pcre_table",
-      "capability": "MAIL-0076-09",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-09",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "regexp_table",
-      "capability": "MAIL-0076-09",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-09",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "proxymap",
-      "capability": "MAIL-0076-09",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-09",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "ldap_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "lmdb_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "memcache_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "mongodb_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "mysql_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "nisplus_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "pgsql_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "socketmap_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "sqlite_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "tcp_table",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "CDB",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "BDB",
-      "capability": "MAIL-0076-10",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-10",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "local",
-      "capability": "MAIL-0078-01",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-01",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "virtual",
-      "capability": "MAIL-0078-02",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-02",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "discard",
-      "capability": "MAIL-0078-02",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-02",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "error",
-      "capability": "MAIL-0078-02",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-02",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "pipe",
-      "capability": "MAIL-0078-03",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-03",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "qmqpd",
-      "capability": "MAIL-0078-04",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-04",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "ETRN",
-      "capability": "MAIL-0078-04",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-04",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "main.cf",
-      "capability": "MAIL-0091-02",
-      "prd": "0091",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0091-02",
+          "prd": "0091",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / manpages",
       "identifier": "postconf.5",
-      "capability": "MAIL-0091-02",
-      "prd": "0091",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0091-02",
+          "prd": "0091",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "SIZE",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "PIPELINING",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "8BITMIME",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "SMTPUTF8",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "CHUNKING",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "BDAT",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "DSN",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "STARTTLS",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "AUTH",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "ENHANCEDSTATUSCODES",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "REQUIRETLS",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        },
+        {
+          "capability": "MAIL-0077-08",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "HAProxy",
-      "capability": "MAIL-0075-07",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-07",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "XCLIENT",
-      "capability": "MAIL-0075-07",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-07",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "XFORWARD",
-      "capability": "MAIL-0075-07",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-07",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "DANE",
-      "capability": "MAIL-0077-08",
-      "prd": "0077",
-      "status": "proposed-unverified"
-    },
-    {
-      "family": "Postfix / extensions",
-      "identifier": "REQUIRETLS",
-      "capability": "MAIL-0077-08",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-08",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "MTA-STS",
-      "capability": "MAIL-0077-08",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-08",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "TLS-RPT",
-      "capability": "MAIL-0077-09",
-      "prd": "0077",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0077-09",
+          "prd": "0077",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "SRV",
-      "capability": "MAIL-0076-07",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-07",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Postfix / extensions",
       "identifier": "Null-MX",
-      "capability": "MAIL-0076-07",
-      "prd": "0076",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0076-07",
+          "prd": "0076",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "acl",
-      "capability": "MAIL-0082-01",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-01",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "imap-acl",
-      "capability": "MAIL-0082-01",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-01",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "apparmor",
-      "capability": "MAIL-0079-13",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-13",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "charset-alias",
-      "capability": "MAIL-0083-02",
-      "prd": "0083",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0083-02",
+          "prd": "0083",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "fs-compress",
-      "capability": "MAIL-0079-06",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-06",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "mail-compress",
-      "capability": "MAIL-0079-06",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-06",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "fts",
-      "capability": "MAIL-0083-01",
-      "prd": "0083",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0083-01",
+          "prd": "0083",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "fts-flatcurve",
-      "capability": "MAIL-0083-01",
-      "prd": "0083",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0083-01",
+          "prd": "0083",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "fts-solr",
-      "capability": "MAIL-0083-01",
-      "prd": "0083",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0083-01",
+          "prd": "0083",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "imap-filter-sieve",
-      "capability": "MAIL-0085-08",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-08",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "imap-sieve",
-      "capability": "MAIL-0085-08",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-08",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "sieve-imapsieve",
-      "capability": "MAIL-0085-08",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-08",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "imap-quota",
-      "capability": "MAIL-0082-02",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-02",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "quota",
-      "capability": "MAIL-0082-02",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-02",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "quota-clone",
-      "capability": "MAIL-0082-02",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-02",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "last-login",
-      "capability": "MAIL-0082-06",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-06",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "welcome",
-      "capability": "MAIL-0082-06",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-06",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "lazy-expunge",
-      "capability": "MAIL-0082-03",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-03",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "trash",
-      "capability": "MAIL-0082-03",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-03",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "mail-crypt",
-      "capability": "MAIL-0079-07",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-07",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "mail-log",
-      "capability": "MAIL-0090-14",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-14",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "mail-lua",
-      "capability": "MAIL-0090-14",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-14",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "push-notification-lua",
-      "capability": "MAIL-0090-14",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-14",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "notify",
-      "capability": "MAIL-0082-05",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-05",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "notify-status",
-      "capability": "MAIL-0082-05",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-05",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "push-notification",
-      "capability": "MAIL-0082-05",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-05",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "pop3-migration",
-      "capability": "MAIL-0081-02",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-02",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "sieve",
-      "capability": "MAIL-0085-01",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-01",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "sieve-extprograms",
-      "capability": "MAIL-0085-09",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-09",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / plugins",
       "identifier": "virtual",
-      "capability": "MAIL-0082-04",
-      "prd": "0082",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0082-04",
+          "prd": "0082",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "3501",
-      "capability": "MAIL-0080-01",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-01",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2180",
-      "capability": "MAIL-0080-01",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-01",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2683",
-      "capability": "MAIL-0080-01",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-01",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2595",
-      "capability": "MAIL-0080-03",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-03",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4959",
-      "capability": "MAIL-0080-03",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-03",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2088",
-      "capability": "MAIL-0080-02",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-02",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "7888",
-      "capability": "MAIL-0080-02",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-02",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2177",
-      "capability": "MAIL-0080-06",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-06",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5465",
-      "capability": "MAIL-0080-06",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-06",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2221",
-      "capability": "MAIL-0080-17",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-17",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4315",
-      "capability": "MAIL-0080-04",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-04",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4551",
-      "capability": "MAIL-0080-05",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-05",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5162",
-      "capability": "MAIL-0080-05",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-05",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "7162",
-      "capability": "MAIL-0080-05",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-05",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2342",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "3348",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5258",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5819",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "6154",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "8438",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "8440",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "8457",
-      "capability": "MAIL-0080-07",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-07",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "3502",
-      "capability": "MAIL-0080-08",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-08",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4469",
-      "capability": "MAIL-0080-08",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-08",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "7889",
-      "capability": "MAIL-0080-08",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-08",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "8508",
-      "capability": "MAIL-0080-08",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-08",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "3516",
-      "capability": "MAIL-0080-09",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-09",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4467",
-      "capability": "MAIL-0080-09",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-09",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5524",
-      "capability": "MAIL-0080-09",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-09",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5550",
-      "capability": "MAIL-0080-09",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-09",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "3691",
-      "capability": "MAIL-0080-10",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-10",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "6851",
-      "capability": "MAIL-0080-10",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-10",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4731",
-      "capability": "MAIL-0080-11",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-11",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5032",
-      "capability": "MAIL-0080-11",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-11",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5182",
-      "capability": "MAIL-0080-11",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-11",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5267",
-      "capability": "MAIL-0080-11",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-11",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "SEARCH=MIMEPART",
-      "capability": "MAIL-0080-11",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-11",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5255",
-      "capability": "MAIL-0080-12",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-12",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5256",
-      "capability": "MAIL-0080-12",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-12",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5957",
-      "capability": "MAIL-0080-12",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-12",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "6203",
-      "capability": "MAIL-0080-12",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-12",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2971",
-      "capability": "MAIL-0080-13",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-13",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5464",
-      "capability": "MAIL-0080-13",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-13",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4978",
-      "capability": "MAIL-0080-14",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-14",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5161",
-      "capability": "MAIL-0080-14",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-14",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "5530",
-      "capability": "MAIL-0080-14",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-14",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "8514",
-      "capability": "MAIL-0080-15",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-15",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "8970",
-      "capability": "MAIL-0080-15",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-15",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "9585",
-      "capability": "MAIL-0080-15",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-15",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "2087",
-      "capability": "MAIL-0080-16",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-16",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "4314",
-      "capability": "MAIL-0080-16",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-16",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / IMAP RFCs",
       "identifier": "6785",
-      "capability": "MAIL-0080-16",
-      "prd": "0080",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0080-16",
+          "prd": "0080",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / POP RFCs",
       "identifier": "1939",
-      "capability": "MAIL-0081-01",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-01",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / POP RFCs",
       "identifier": "2449",
-      "capability": "MAIL-0081-02",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-02",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / POP RFCs",
       "identifier": "2595",
-      "capability": "MAIL-0081-02",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-02",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / POP RFCs",
       "identifier": "3206",
-      "capability": "MAIL-0081-02",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-02",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / POP RFCs",
       "identifier": "5034",
-      "capability": "MAIL-0081-02",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-02",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "2023",
-      "capability": "MAIL-0079-04",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-04",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "821",
-      "capability": "MAIL-0075-01",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-01",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "2821",
-      "capability": "MAIL-0075-01",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-01",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "5321",
-      "capability": "MAIL-0075-01",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-01",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "1870",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "2034",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "2920",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "3030",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "3207",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "4954",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "6152",
-      "capability": "MAIL-0075-03",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-03",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "6409",
-      "capability": "MAIL-0075-02",
-      "prd": "0075",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0075-02",
+          "prd": "0075",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / delivery RFCs",
       "identifier": "4468",
-      "capability": "MAIL-0081-04",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-04",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "5802",
-      "capability": "MAIL-0074-01",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-01",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "7677",
-      "capability": "MAIL-0074-01",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-01",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "7628",
-      "capability": "MAIL-0074-01",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-01",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "XOAUTH2",
-      "capability": "MAIL-0074-01",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-01",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "2245",
-      "capability": "MAIL-0074-02",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-02",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "2831",
-      "capability": "MAIL-0074-02",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-02",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "4752",
-      "capability": "MAIL-0074-02",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-02",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "2595",
-      "capability": "MAIL-0074-09",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-09",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / auth RFCs",
       "identifier": "9266",
-      "capability": "MAIL-0074-09",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-09",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "822",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "2822",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "2045",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "2046",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "2047",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "2048",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / message RFCs",
       "identifier": "2049",
-      "capability": "MAIL-0079-01",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-01",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / formats",
       "identifier": "Maildir",
-      "capability": "MAIL-0079-10",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-10",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / formats",
       "identifier": "mbox",
-      "capability": "MAIL-0079-10",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-10",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / formats",
       "identifier": "sdbox",
-      "capability": "MAIL-0079-10",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-10",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / formats",
       "identifier": "mdbox",
-      "capability": "MAIL-0079-10",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-10",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / formats",
       "identifier": "imapc",
-      "capability": "MAIL-0079-11",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-11",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / formats",
       "identifier": "pop3c",
-      "capability": "MAIL-0079-11",
-      "prd": "0079",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0079-11",
+          "prd": "0079",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-auth",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-user",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-who",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-kick",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-proxy",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-instance",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-service-status",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-service-stop",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-process-status",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-penalty",
-      "capability": "MAIL-0090-06",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-06",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-acl",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-altmove",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-copy",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-deduplicate",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-dict",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-dump",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-expunge",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-fetch",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-flags",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-force-resync",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-fs",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-fts",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-import",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-index",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-indexer",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-mail-dict",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-mail-fs",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-mailbox-cryptokey",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-mailbox",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-move",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-purge",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-quota",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-rebuild",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-save",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-search-query",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-search",
-      "capability": "MAIL-0090-07",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-07",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-backup",
-      "capability": "MAIL-0091-05",
-      "prd": "0091",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0091-05",
+          "prd": "0091",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-sync",
-      "capability": "MAIL-0091-03",
-      "prd": "0091",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0091-03",
+          "prd": "0091",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-help",
-      "capability": "MAIL-0090-12",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-12",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-log",
-      "capability": "MAIL-0090-12",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-12",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveconf",
-      "capability": "MAIL-0090-12",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-12",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "dovecot-sysreport",
-      "capability": "MAIL-0090-12",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-12",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "dovecot",
-      "capability": "MAIL-0090-12",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-12",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-compress-connect",
-      "capability": "MAIL-0081-07",
-      "prd": "0081",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0081-07",
+          "prd": "0081",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-sieve",
-      "capability": "MAIL-0085-11",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-11",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "pigeonhole",
-      "capability": "MAIL-0085-11",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-11",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "sieve-dump",
-      "capability": "MAIL-0085-11",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-11",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "sieve-filter",
-      "capability": "MAIL-0085-11",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-11",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "sieve-test",
-      "capability": "MAIL-0085-11",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-11",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "sievec",
-      "capability": "MAIL-0085-11",
-      "prd": "0085",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0085-11",
+          "prd": "0085",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-pw",
-      "capability": "MAIL-0074-06",
-      "prd": "0074",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0074-06",
+          "prd": "0074",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "dovecot-lda",
-      "capability": "MAIL-0078-01",
-      "prd": "0078",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0078-01",
+          "prd": "0078",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-exec",
-      "capability": "MAIL-0089-06",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-06",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Dovecot / admin commands",
       "identifier": "doveadm-stats",
-      "capability": "MAIL-0090-09",
-      "prd": "0090",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0090-09",
+          "prd": "0090",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "antivirus",
-      "capability": "MAIL-0089-03",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-03",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "arc",
-      "capability": "MAIL-0086-06",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-06",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "asn",
-      "capability": "MAIL-0087-02",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-02",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "bayes_expiry",
-      "capability": "MAIL-0088-02",
-      "prd": "0088",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0088-02",
+          "prd": "0088",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "chartable",
-      "capability": "MAIL-0084-11",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-11",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "clickhouse",
-      "capability": "MAIL-0089-08",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-08",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "elastic",
-      "capability": "MAIL-0089-08",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-08",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "elasticsearch",
-      "capability": "MAIL-0089-08",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-08",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "metadata_exporter",
-      "capability": "MAIL-0089-08",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-08",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "metric_exporter",
-      "capability": "MAIL-0089-08",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-08",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "dcc",
-      "capability": "MAIL-0089-04",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-04",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "external_services",
-      "capability": "MAIL-0089-04",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-04",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "dkim",
-      "capability": "MAIL-0086-02",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-02",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "dkim_signing",
-      "capability": "MAIL-0086-03",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-03",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "dmarc",
-      "capability": "MAIL-0086-04",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-04",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "external_relay",
-      "capability": "MAIL-0086-08",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-08",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "force_actions",
-      "capability": "MAIL-0084-05",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-05",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "whitelist",
-      "capability": "MAIL-0084-05",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-05",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "fuzzy_check",
-      "capability": "MAIL-0088-04",
-      "prd": "0088",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0088-04",
+          "prd": "0088",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "gpt",
-      "capability": "MAIL-0089-05",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-05",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "greylist",
-      "capability": "MAIL-0087-04",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-04",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "hfilter",
-      "capability": "MAIL-0084-10",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-10",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "maillist",
-      "capability": "MAIL-0084-10",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-10",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "mid",
-      "capability": "MAIL-0084-10",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-10",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "once_received",
-      "capability": "MAIL-0084-10",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-10",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "history_redis",
-      "capability": "MAIL-0089-09",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-09",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "known_senders",
-      "capability": "MAIL-0087-06",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-06",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "replies",
-      "capability": "MAIL-0087-06",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-06",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "milter_headers",
-      "capability": "MAIL-0084-14",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-14",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "mime_types",
-      "capability": "MAIL-0084-09",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-09",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "multimap",
-      "capability": "MAIL-0084-08",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-08",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "trie",
-      "capability": "MAIL-0084-08",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-08",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "mx_check",
-      "capability": "MAIL-0087-07",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-07",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "neural",
-      "capability": "MAIL-0088-03",
-      "prd": "0088",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0088-03",
+          "prd": "0088",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "phishing",
-      "capability": "MAIL-0084-12",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-12",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "ratelimit",
-      "capability": "MAIL-0087-05",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-05",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "rbl",
-      "capability": "MAIL-0087-01",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-01",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "regexp",
-      "capability": "MAIL-0084-07",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-07",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "reputation",
-      "capability": "MAIL-0087-03",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-03",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "rspamd_update",
-      "capability": "MAIL-0089-07",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-07",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "spamassassin",
-      "capability": "MAIL-0084-15",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-15",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "spamtrap",
-      "capability": "MAIL-0087-08",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-08",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "spf",
-      "capability": "MAIL-0086-01",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-01",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "url_redirector",
-      "capability": "MAIL-0084-13",
-      "prd": "0084",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0084-13",
+          "prd": "0084",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "p0f",
-      "capability": "MAIL-0087-09",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-09",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "bimi",
-      "capability": "MAIL-0086-09",
-      "prd": "0086",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0086-09",
+          "prd": "0086",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "aws_s3",
-      "capability": "MAIL-0089-12",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-12",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "contextal",
-      "capability": "MAIL-0089-12",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-12",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "http_headers",
-      "capability": "MAIL-0089-12",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-12",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / modules",
       "identifier": "maps_stats",
-      "capability": "MAIL-0089-12",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-12",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / workers",
       "identifier": "normal",
-      "capability": "MAIL-0089-02",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-02",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / workers",
       "identifier": "proxy",
-      "capability": "MAIL-0089-02",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-02",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / workers",
       "identifier": "controller",
-      "capability": "MAIL-0089-02",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-02",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / workers",
       "identifier": "fuzzy-storage",
-      "capability": "MAIL-0089-02",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-02",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / protocols",
       "identifier": "HTTP-JSON",
-      "capability": "MAIL-0089-01",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-01",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / protocols",
       "identifier": "Milter",
-      "capability": "MAIL-0089-01",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-01",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / protocols",
       "identifier": "RSPAMC",
-      "capability": "MAIL-0089-01",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-01",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / protocols",
       "identifier": "spamc",
-      "capability": "MAIL-0089-01",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-01",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / protocols",
       "identifier": "HTTPCrypt",
-      "capability": "MAIL-0089-01",
-      "prd": "0089",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0089-01",
+          "prd": "0089",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / removed aliases",
       "identifier": "emails",
-      "capability": "MAIL-0087-01",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-01",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / removed aliases",
       "identifier": "surbl",
-      "capability": "MAIL-0087-01",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-01",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / removed aliases",
       "identifier": "ip_score",
-      "capability": "MAIL-0087-03",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-03",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / removed aliases",
       "identifier": "url_reputation",
-      "capability": "MAIL-0087-03",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-03",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     },
     {
       "family": "Rspamd / removed aliases",
       "identifier": "url_tags",
-      "capability": "MAIL-0087-03",
-      "prd": "0087",
-      "status": "proposed-unverified"
+      "mappings": [
+        {
+          "capability": "MAIL-0087-03",
+          "prd": "0087",
+          "status": "proposed-unverified"
+        }
+      ]
     }
+  ],
+  "execution_stages": [
+    {
+      "id": "0072",
+      "prd": "0072",
+      "deps": [],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0073",
+      "prd": "0073",
+      "deps": [
+        "0072",
+        "0066",
+        "0067"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0074",
+      "prd": "0074",
+      "deps": [
+        "0073"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0077-A",
+      "prd": "0077",
+      "deps": [
+        "0074"
+      ],
+      "scope": [
+        "MAIL-0077-01 durable acceptance and spool",
+        "MAIL-0077-02 persistence and restart recovery subset"
+      ],
+      "completion_of_prd": false
+    },
+    {
+      "id": "0075-I",
+      "prd": "0075",
+      "deps": [
+        "0074",
+        "0077-A"
+      ],
+      "scope": [
+        "Real SMTP ingress and durable acceptance transcripts; no downstream dispatch or unsupported extension advertisement"
+      ],
+      "completion_of_prd": false
+    },
+    {
+      "id": "0076",
+      "prd": "0076",
+      "deps": [
+        "0075-I"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0077",
+      "prd": "0077",
+      "deps": [
+        "0077-A",
+        "0075-I",
+        "0076"
+      ],
+      "completion_of_prd": true,
+      "stage": "B",
+      "scope": [
+        "Complete MAIL-0077-01 SMTP evidence",
+        "Complete MAIL-0077-02 lifecycle and scheduler",
+        "MAIL-0077-03 through MAIL-0077-13"
+      ]
+    },
+    {
+      "id": "0078",
+      "prd": "0078",
+      "deps": [
+        "0077"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0079",
+      "prd": "0079",
+      "deps": [
+        "0074",
+        "0077"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0080",
+      "prd": "0080",
+      "deps": [
+        "0079"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0081",
+      "prd": "0081",
+      "deps": [
+        "0079",
+        "0080"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0082",
+      "prd": "0082",
+      "deps": [
+        "0080"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0083",
+      "prd": "0083",
+      "deps": [
+        "0079",
+        "0080"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0084",
+      "prd": "0084",
+      "deps": [
+        "0075-I",
+        "0079"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0085",
+      "prd": "0085",
+      "deps": [
+        "0082",
+        "0084"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0086",
+      "prd": "0086",
+      "deps": [
+        "0084",
+        "0077"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0087",
+      "prd": "0087",
+      "deps": [
+        "0084"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0075",
+      "prd": "0075",
+      "deps": [
+        "0075-I",
+        "0076",
+        "0077",
+        "0078",
+        "0079",
+        "0084",
+        "0086",
+        "0087"
+      ],
+      "scope": [
+        "Complete all deferred ingress integration transcripts; no required identifier waived"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0088",
+      "prd": "0088",
+      "deps": [
+        "0084",
+        "0087"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0089",
+      "prd": "0089",
+      "deps": [
+        "0084",
+        "0086",
+        "0088",
+        "0078"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0090",
+      "prd": "0090",
+      "deps": [
+        "0077",
+        "0082",
+        "0084",
+        "0086"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0091",
+      "prd": "0091",
+      "deps": [
+        "0079",
+        "0083",
+        "0085",
+        "0088",
+        "0090"
+      ],
+      "completion_of_prd": true
+    },
+    {
+      "id": "0092",
+      "prd": "0092",
+      "deps": [
+        "0072",
+        "0073",
+        "0074",
+        "0075",
+        "0076",
+        "0077",
+        "0078",
+        "0079",
+        "0080",
+        "0081",
+        "0082",
+        "0083",
+        "0085",
+        "0084",
+        "0086",
+        "0087",
+        "0088",
+        "0089",
+        "0090",
+        "0091"
+      ],
+      "completion_of_prd": true
+    }
+  ],
+  "catalog_summary": {
+    "unique_identifiers": 335,
+    "mapping_edges": 336,
+    "capabilities_with_named_mapping": 124,
+    "capabilities_pending_classification": 95,
+    "pending_classification_ids": [
+      "MAIL-0072-01",
+      "MAIL-0072-02",
+      "MAIL-0072-03",
+      "MAIL-0072-04",
+      "MAIL-0073-01",
+      "MAIL-0073-02",
+      "MAIL-0073-03",
+      "MAIL-0073-04",
+      "MAIL-0073-05",
+      "MAIL-0073-06",
+      "MAIL-0073-07",
+      "MAIL-0074-03",
+      "MAIL-0074-04",
+      "MAIL-0074-05",
+      "MAIL-0074-07",
+      "MAIL-0074-08",
+      "MAIL-0074-10",
+      "MAIL-0074-11",
+      "MAIL-0075-04",
+      "MAIL-0075-05",
+      "MAIL-0075-11",
+      "MAIL-0075-12",
+      "MAIL-0076-04",
+      "MAIL-0076-08",
+      "MAIL-0076-11",
+      "MAIL-0076-12",
+      "MAIL-0077-03",
+      "MAIL-0077-04",
+      "MAIL-0077-07",
+      "MAIL-0077-11",
+      "MAIL-0077-13",
+      "MAIL-0078-05",
+      "MAIL-0078-06",
+      "MAIL-0078-07",
+      "MAIL-0078-09",
+      "MAIL-0078-10",
+      "MAIL-0079-02",
+      "MAIL-0079-03",
+      "MAIL-0079-05",
+      "MAIL-0079-08",
+      "MAIL-0079-09",
+      "MAIL-0079-12",
+      "MAIL-0081-03",
+      "MAIL-0081-05",
+      "MAIL-0081-06",
+      "MAIL-0082-07",
+      "MAIL-0082-08",
+      "MAIL-0083-03",
+      "MAIL-0083-04",
+      "MAIL-0083-05",
+      "MAIL-0084-01",
+      "MAIL-0084-02",
+      "MAIL-0084-03",
+      "MAIL-0084-04",
+      "MAIL-0084-06",
+      "MAIL-0084-16",
+      "MAIL-0084-17",
+      "MAIL-0084-18",
+      "MAIL-0085-02",
+      "MAIL-0085-03",
+      "MAIL-0085-04",
+      "MAIL-0085-05",
+      "MAIL-0085-06",
+      "MAIL-0085-07",
+      "MAIL-0085-10",
+      "MAIL-0086-05",
+      "MAIL-0086-07",
+      "MAIL-0086-10",
+      "MAIL-0087-10",
+      "MAIL-0087-11",
+      "MAIL-0088-01",
+      "MAIL-0088-05",
+      "MAIL-0088-06",
+      "MAIL-0088-07",
+      "MAIL-0088-08",
+      "MAIL-0089-10",
+      "MAIL-0089-11",
+      "MAIL-0090-01",
+      "MAIL-0090-02",
+      "MAIL-0090-03",
+      "MAIL-0090-08",
+      "MAIL-0090-10",
+      "MAIL-0090-11",
+      "MAIL-0090-13",
+      "MAIL-0091-01",
+      "MAIL-0091-04",
+      "MAIL-0091-06",
+      "MAIL-0091-07",
+      "MAIL-0092-01",
+      "MAIL-0092-02",
+      "MAIL-0092-03",
+      "MAIL-0092-04",
+      "MAIL-0092-05",
+      "MAIL-0092-06",
+      "MAIL-0092-07"
+    ],
+    "note": "Planning crosswalk, not complete upstream inventory. 0072 resolves every pending classification and owner disposition."
+  },
+  "external_prerequisites": [
+    "0052 R-7",
+    "0058 owner-directed architecture",
+    "0062",
+    "0063",
+    "0064",
+    "0065",
+    "0066",
+    "0067"
   ]
 }
