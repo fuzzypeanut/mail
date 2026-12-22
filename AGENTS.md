@@ -14,6 +14,8 @@ platform's AGENTS.md, SPECIFICATION.md and docs/security.md before changing beha
   `compat/suite.json`, and `tests/compat.sh` fetches that platform for the tests.
 - Until the platform's `components/mail` is removed (PRD 0052 R-7), land every change here and there in
   the same form.
+- PRDs for Mail are in `prds/` ([index](prds/README.md)). PRDs for the platform or several applications, the shared numbering
+  and the execution order are in the platform repository.
 - Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
 - Everything runs in pinned containers: `docker build .`, `docker build -f Web.Dockerfile .`,
   `bash tests/compat.sh`, `bash tools/licenses.sh`. Never claim a check passed that you did not run.
