@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, access, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, drafts, imap, invite, messages,
+use crate::{App, access, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, content, drafts, imap, invite, messages,
     mime::{self, Mailbox}, net::Failure, ok, smtp};
 
 const MAX_ATTEMPTS: i32 = 8;
@@ -21,6 +21,8 @@ const DELIVERIES: usize = 8;
 const PER_HOST: i64 = 4;
 /// Message content held by all deliveries of this process together, in KiB.
 const CONTENT_KIB: u32 = 96 * 1024;
+/// A message with more than this in attachments is large.
+const LARGE: i64 = 2 * 1024 * 1024;
 /// The claim's lifetime once the body may be on its way: longer than `smtp::BODY_LIMIT`.
 const BODY_CLAIM: i64 = 6 * 60;
 
@@ -31,12 +33,14 @@ pub struct Limits {
     /// All steps before the message body.
     envelope: Duration,
     content: Arc<tokio::sync::Semaphore>,
+    assembly: tokio::sync::Semaphore,
 }
 impl Limits {
     pub fn from_env() -> Limits {
         let limit = |name, most: u64| Duration::from_secs(std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(most).clamp(3, most));
         Limits { claim: limit("FP_MAIL_TEST_CLAIM_SECONDS", 120), envelope: limit("FP_MAIL_TEST_ENVELOPE_SECONDS", 300),
-            content: Arc::new(tokio::sync::Semaphore::new(CONTENT_KIB as usize)) }
+            content: Arc::new(tokio::sync::Semaphore::new(CONTENT_KIB as usize)),
+            assembly: tokio::sync::Semaphore::new(1) }
     }
 }
 
@@ -81,6 +85,10 @@ const SUBMISSION: &str = "id,account_id,draft_id,subject,status,sent_copy,error_
 pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Send = body(&headers, &bytes)?;
+    // Large messages are put together one at a time, because each needs a good part of Mail's memory.
+    let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(a.size),0)::int8 FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
+        WHERE d.id=$1 AND d.organization=$2 AND d.actor=$3").bind(request.draft).bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
+    let _space = if size > LARGE { app.sending.assembly.acquire().await.ok() } else { None };
     let mut tx = app.db.begin().await?;
     let draft = drafts::owned(&mut *tx, &who, request.draft, true).await?;
     let existing = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE account_id=$1 AND message_id=$2 AND status NOT IN ('cancelled','failed')"))
@@ -98,29 +106,37 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     if recipients.len() > 300 { return Err(Fault(StatusCode::BAD_REQUEST, "TOO_MANY_RECIPIENTS", "Send to at most 300 recipients.")) }
     let incomplete: i64 = sqlx::query_scalar("SELECT count(*) FROM draft_attachment WHERE draft_id=$1 AND received < size").bind(draft.id).fetch_one(&mut *tx).await?;
     if incomplete > 0 { return Err(Fault(StatusCode::CONFLICT, "ATTACHMENT_UPLOADING", "Wait for attachments to finish uploading.")) }
-    let attachments = sqlx::query("SELECT filename, content_type, data, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
-        .bind(draft.id).fetch_all(&mut *tx).await?.into_iter()
-        .map(|r| (r.get::<String,_>(0), r.get::<String,_>(1), r.get::<Vec<u8>,_>(2), r.get::<Option<String>,_>(3))).collect();
-    let (raw, copy) = mime::build(mime::Outgoing {
-        from: &account.sender(), to: &draft.to_addresses.0, cc: &draft.cc_addresses.0, bcc: &draft.bcc_addresses.0, subject: &draft.subject,
+    let mut attachments = Vec::new();
+    for row in sqlx::query("SELECT id, filename, content_type, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
+        .bind(draft.id).fetch_all(&mut *tx).await? {
+        let data = content::read(&mut tx, "draft_attachment", "data", row.get(0)).await?.ok_or(crate::UNAVAILABLE)?;
+        attachments.push((row.get::<String,_>(1), row.get::<String,_>(2), data, row.get::<Option<String>,_>(3)));
+    }
+    let from = account.sender();
+    let message = mime::Outgoing {
+        from: &from, to: &draft.to_addresses.0, cc: &draft.cc_addresses.0, bcc: &draft.bcc_addresses.0, subject: &draft.subject,
         html: &draft.html, message_id: &draft.message_id, in_reply_to: draft.in_reply_to.as_deref(), refs: &draft.refs,
         date: request.send_at.unwrap_or_else(chrono::Utc::now).timestamp(), attachments, extra_parts: vec![],
-    }).map_err(|_| crate::UNAVAILABLE)?;
+    };
     let now = chrono::Utc::now();
     // A short delay is an undo window (queued and cancellable); a later time is a scheduled send.
     let not_before = request.send_at.filter(|at| *at > now);
     if not_before.is_some_and(|at| at > now + chrono::Duration::days(366)) { return Err(INVALID) }
     let scheduled = not_before.filter(|at| *at > now + chrono::Duration::seconds(30));
     let id = Uuid::new_v4();
-    let row = sqlx::query(&format!("INSERT INTO submission (organization,actor,id,account_id,draft_id,message_id,subject,envelope_from,envelope_to,raw,copy,status,not_before)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,coalesce($13,clock_timestamp()))
-        ON CONFLICT (account_id,message_id) DO UPDATE SET status=excluded.status, raw=excluded.raw, copy=excluded.copy, not_before=excluded.not_before,
+    let row = sqlx::query(&format!("INSERT INTO submission (organization,actor,id,account_id,draft_id,message_id,subject,envelope_from,envelope_to,status,not_before)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,coalesce($11,clock_timestamp()))
+        ON CONFLICT (account_id,message_id) DO UPDATE SET status=excluded.status, raw=NULL, copy=NULL, not_before=excluded.not_before,
             envelope_to=excluded.envelope_to, subject=excluded.subject, attempts=0, phase='none', error_code=NULL, updated_at=clock_timestamp(),
             draft_id=excluded.draft_id, draft_revision=NULL, {RECONCILE_RESET}
         WHERE submission.status IN ('cancelled','failed') RETURNING {SUBMISSION}"))
         .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(draft.id).bind(&draft.message_id).bind(&draft.subject)
-        .bind(&account.email).bind(&recipients).bind(&raw).bind(&copy).bind(if scheduled.is_some() { "scheduled" } else { "queued" }).bind(not_before)
+        .bind(&account.email).bind(&recipients).bind(if scheduled.is_some() { "scheduled" } else { "queued" }).bind(not_before)
         .fetch_optional(&mut *tx).await?.ok_or(crate::CONFLICT)?;
+    for (column, bcc) in [("raw", false), ("copy", true)] {
+        let content = mime::assemble(&message, bcc).map_err(|_| crate::UNAVAILABLE)?;
+        content::write(&mut tx, row.get("id"), column, &content).await?;
+    }
     sqlx::query("UPDATE draft SET state='submitted', updated_at=clock_timestamp() WHERE id=$1").bind(draft.id).execute(&mut *tx).await?;
     // A failed attempt from another account must not send this draft a second time.
     sqlx::query("UPDATE submission SET status='cancelled', raw=NULL, copy=NULL, updated_at=clock_timestamp() WHERE draft_id=$1 AND status='failed'")
@@ -402,22 +418,6 @@ async fn authority(app: &App, job: &Job) -> Result<Result<(), End>, sqlx::Error>
     })
 }
 
-/// Read stored content (`raw` or `copy`) in parts. The database client otherwise holds it several times over: once in the
-/// connection's buffer, which it keeps, and once as the value.
-async fn load(app: &App, submission: Uuid, column: &'static str) -> Result<Option<Vec<u8>>, sqlx::Error> {
-    const PART: i32 = 1024 * 1024;
-    let size: Option<i32> = sqlx::query_scalar(&format!("SELECT octet_length({column}) FROM submission WHERE id=$1")).bind(submission).fetch_one(&app.db).await?;
-    let Some(size) = size else { return Ok(None) };
-    let part = format!("SELECT substring({column} FROM $2 FOR $3) FROM submission WHERE id=$1");
-    let mut content = Vec::with_capacity(size as usize);
-    while content.len() < size as usize {
-        // Content that is removed meanwhile is not there at all, rather than half of it.
-        let part: Option<Vec<u8>> = sqlx::query_scalar(&part).bind(submission).bind(content.len() as i32 + 1).bind(PART).fetch_one(&app.db).await?;
-        match part { Some(part) if !part.is_empty() => content.extend_from_slice(&part), _ => return Ok(None) }
-    }
-    Ok(Some(content))
-}
-
 async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
     let backoff = Some(60 * 2i64.pow(job.attempts.clamp(0, 6) as u32));
     let again = |code| if job.attempts < MAX_ATTEMPTS { Some(("queued", Some(code), backoff)) } else { Some(("failed", Some(code), None)) };
@@ -429,7 +429,7 @@ async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
     let Some(size) = size else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     // Wait until the content fits in memory next to that of the other deliveries, then load it.
     let _space = app.sending.content.acquire_many((size as u32).div_ceil(1024).clamp(1, CONTENT_KIB)).await;
-    let Some(raw) = load(app, job.id, "raw").await? else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
+    let Some(raw) = content::read(&mut *app.db.acquire().await?, "submission", "raw", job.id).await? else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     let deadline = tokio::time::Instant::now() + app.sending.envelope;
     if let Err(end) = authority(app, job).await? { return Ok(end) }
     let connected = tokio::time::timeout_at(deadline, accounts::connect_smtp(app, &account)).await.unwrap_or(Err(Failure::Timeout));
@@ -564,7 +564,8 @@ async fn reconcile_one(app: &App, account_id: Uuid, submission: Uuid, message_id
         // Ambiguous submissions are only looked up; appending could claim a delivery that never happened. The copy is
         // loaded only when it is needed, one at a time.
         let copy = if relayed && sent_copy == "pending" && account.sent_copy == "append" {
-            load(app, submission, "copy").await.map_err(|_| Failure::Protocol)?
+            let mut db = app.db.acquire().await.map_err(|_| Failure::Protocol)?;
+            content::read(&mut db, "submission", "copy", submission).await.map_err(|_| Failure::Protocol)?
         } else { None };
         match copy {
             Some(copy) => {

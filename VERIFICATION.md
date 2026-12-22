@@ -85,7 +85,7 @@ A claim on a submission has a token (migration `0010`). Renewing it, starting th
 | Content in memory | 96 MiB per replica |
 
 - **Loops:** a free slot is filled without waiting for other deliveries. Refusals (PRD 0064) and expired claims are handled every 2 seconds, also when every slot is taken. Sent-copy lookups have their own loop.
-- **Memory:** content is read in parts of 1 MiB. Read whole, eight messages of the largest size took Mail to 421 MB.
+- **Memory:** content is read and written in parts of 1 MiB, and large messages are put together one at a time. Read whole, eight messages of the largest size took Mail to 421 MB. Before this change, queueing a single one ended Mail in CI, in its 256 MiB container.
 
 **Tests.** `tests/run.sh` holds recipients, message bodies and IMAP logins at the test relay, which records when each delivery starts and ends. It takes claims away, kills the worker in both phases, and runs two replicas on 200 messages with one killed part-way. Two variables, `FP_MAIL_TEST_CLAIM_SECONDS` and `FP_MAIL_TEST_ENVELOPE_SECONDS`, shorten the limits for these checks; they can't lengthen them. The performance suite sends eight messages of the largest size with Mail limited to 256 MiB.
 

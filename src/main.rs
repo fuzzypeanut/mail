@@ -1,5 +1,6 @@
 mod access;
 mod accounts;
+mod content;
 mod drafts;
 mod groups;
 mod sharing_directory;
