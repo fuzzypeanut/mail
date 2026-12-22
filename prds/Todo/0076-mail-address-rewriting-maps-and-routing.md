@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust address rewriting, maps and routing capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust address rewriting, maps and routing capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0075](./0075-mail-smtp-ingress-and-anti-relay-safeguards.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0075-I ingress gate](./0075-mail-smtp-ingress-and-anti-relay-safeguards.md#stage-i--ingress-acceptance-boundary-0075-i). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -31,9 +31,9 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 | MAIL-0076-07 | Routing DNS | DNS resolver security, MX preferences, A/AAAA, SRV, null MX, DNS reply filters | approved route policy | - | single | Synthetic DNS zone tests for no MX, null MX, multiple priorities, DNSSEC failures, IDNA, temporary lookup. |
 | MAIL-0076-08 | Relay recipient maps and local recipients | authoritative lookup sources | maintain accepted recipient set | - | resource | Relay only to explicit domain/recipients, lookup outage doesn't become open relay. |
 | MAIL-0076-09 | Lookup table engine | ordered exact, hash, regex, CIDR, PCRE-compatible, socket and external query providers | scoped maps and rule editors | own permitted map entries | merge | Deterministic lookup, escaping, interpolation bounds, ReDoS budgets, atomic refresh and query errors. |
-| MAIL-0076-10 | Legacy table backends | approved CDB/BDB/LMDB, SQL, LDAP, NIS+, MongoDB, memcache, socketmap/TCP adapter profiles | approved scoped connector refs | - | resource | Each connector or offline converter achieves lookup equivalent; raw destination and secrets never in personal settings. |
+| MAIL-0076-10 | Legacy table backends | approved CDB/BDB/LMDB, SQL, LDAP, NIS+, MongoDB, memcache, socketmap/TCP adapter profiles | approved scoped connector refs | - | resource | Each connector or offline converter achieves lookup equivalent; raw destination and secrets never in personal settings. Disposition: D-4. |
 | MAIL-0076-11 | VERP, mailing list and recipient delimiters | envelope rewrite policy and limits | configure own mailing-list identifiers | managed list preferences | resource | Recipient-specific return paths, bounce correlation and privacy-safe list expansion. |
-| MAIL-0076-12 | Local forward files and include alias semantics | approve migration formats and destinations | alias/forward definitions for owned domains | own approved forwarding | resource | Equivalent alias include and .forward semantics; expansion is bounded, no uncontrolled file read/program execution. |
+| MAIL-0076-12 | Local forward files and include alias semantics | approve migration formats and destinations | alias/forward definitions for owned domains | own approved forwarding | resource | Equivalent alias include and .forward semantics; expansion is bounded, no uncontrolled file read/program execution. Disposition: D-7. |
 
 
 ## Contracts and test evidence

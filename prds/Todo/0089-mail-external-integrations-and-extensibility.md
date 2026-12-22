@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust external integrations and extensibility capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust external integrations and extensibility capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0084](./0084-mail-spam-analysis-core-and-policy.md), [0086](./0086-mail-mail-authentication-signing-and-reports.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0078](./0078-mail-mta-transports-and-extension-interfaces.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0084](./0084-mail-spam-analysis-core-and-policy.md), [0086](./0086-mail-mail-authentication-signing-and-reports.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0078](./0078-mail-mta-transports-and-extension-interfaces.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -22,17 +22,17 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 
 | ID | Required outcome | Server scope | Org scope | Personal scope | Rule | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
-| MAIL-0089-01 | Scanning protocol endpoints | private HTTP/JSON, Milter, legacy RSPAMC/spamc and HTTPCrypt profiles | approved integration credential scope | - | resource | Interoperable scan/action/symbol reply and batch pipeline; no file-path or shared-memory input over untrusted transport. |
+| MAIL-0089-01 | Scanning protocol endpoints | private HTTP/JSON, Milter, legacy RSPAMC/spamc and HTTPCrypt profiles | approved integration credential scope | - | resource | Interoperable scan/action/symbol reply and batch pipeline; no file-path or shared-memory input over untrusted transport. Disposition: D-8. |
 | MAIL-0089-02 | Scan proxy and workers | normal/controller/proxy/fuzzy duties, balancing, health, socket caps | fairness limits | - | limit | Multiple scan workers and backend failover; trusted context survives, no unsupported action downgrade. |
 | MAIL-0089-03 | Antivirus module equivalent | approved external scanners and mandatory failure mode | approved tenant scanner policy | see own quarantine verdict | resource | Supported scanner adapters pinned, EICAR synthetic fixture, timeout and unavailable required scanner fail closed. |
 | MAIL-0089-04 | External services module | approved DCC/Pyzor/Razor/ICAP, oletools and equivalent scanner service references | opt in to approved connectors | - | resource | Mock requests, bounded payloads, minimal content disclosure, rejection when disabled; no mandatory SaaS. |
 | MAIL-0089-05 | GPT/AI module equivalent | default off, owner-approved AI capability and egress, explicit privacy exception if content leaves | approved opt-in policy | opt-in when approved | resource | Local-only or explicitly approved scoped AI evaluation via platform contract; mandatory non-AI fallback; no default message content disclosure. |
-| MAIL-0089-06 | Custom rule/plugin runtime | signed native extension API, sandbox, allowed resources | authorize approved tenant extension | own declarative rules only | resource | Rspamd Lua callback/task/symbol capability equivalence via bounded native ABI; Dovecot mail-lua/post-login and notification scripts addressed; exact Lua compatibility owner decision. |
+| MAIL-0089-06 | Custom rule/plugin runtime | signed native extension API, sandbox, allowed resources | authorize approved tenant extension | own declarative rules only | resource | Rspamd Lua callback/task/symbol capability equivalence via bounded native ABI; Dovecot mail-lua/post-login and notification scripts addressed; exact Lua compatibility owner decision. Disposition: D-1. |
 | MAIL-0089-07 | Rule updates and subscriptions | signed rule feeds, staged validation, rollback | approved tenant feeds | - | resource | Rspamd update module equivalent, reject invalid signatures and malformed rules, atomic refresh. |
 | MAIL-0089-08 | Metadata and metric exporters | approved destinations, field allowlist, budgets | own org opt-in and scoped routes | - | resource | Metadata exporter, metric exporter, ClickHouse, Elasticsearch and Prometheus-compatible exports; no subject/body by default. |
 | MAIL-0089-09 | Redis history and stores | approved Valkey or storage capability, retention and replication | scoped history retention | see own decision history | limit | History/stats/model store and safe replay; no generic cross-service Redis access or mandatory Redis. |
 | MAIL-0089-10 | Optional/experimental module inventory | default disabled, approve documented module scope and compatible settings | narrower enabled subset | - | limit | BIMI, aws_s3, contextal, http_headers and maps_stats plus any tagged release-only modules individually cataloged and assigned; no blanket implementation claim. |
-| MAIL-0089-11 | Other extensions/compatibility bridges | approved dictionary, S3/filesystem, event hooks, auth proxy extensions | scoped approved integration grants | - | resource | Dovecot dict providers incl Cassandra, MySQL, PostgreSQL, SQLite; equivalent extension capabilities and test fixtures. |
+| MAIL-0089-11 | Other extensions/compatibility bridges | approved dictionary, S3/filesystem, event hooks, auth proxy extensions | scoped approved integration grants | - | resource | Dovecot dict providers incl Cassandra, MySQL, PostgreSQL, SQLite; equivalent extension capabilities and test fixtures. Disposition: D-3. |
 | MAIL-0089-12 | External storage and context HTTP modules | approved aws_s3, contextal, http_headers, map statistics profiles; default off | allowed opt-in scoped to approved destination | - | resource | Individually inventory release behavior and acceptance tests in 0072; verify authenticated, bounded scoped external calls and no private data leakage. |
 
 

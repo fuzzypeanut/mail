@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust pop3, submission relay and protocol proxying capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust pop3, submission relay and protocol proxying capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0080](./0080-mail-imap-server-and-extensions.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0080](./0080-mail-imap-server-and-extensions.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -23,12 +23,12 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 | ID | Required outcome | Server scope | Org scope | Personal scope | Rule | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
 | MAIL-0081-01 | POP3 base transactions | POP listener enable policy and session bounds | allow/restrict POP access | own authorized sessions | limit | USER/PASS, STAT, LIST, RETR, DELE, NOOP, RSET, QUIT; deletion only committed during transition. |
-| MAIL-0081-02 | POP3 extensions and migration | CAPA, UIDL identity format, TOP, STLS, PIPELINING and enhanced codes | stricter permitted POP settings | own mailbox preferences | override | Stable UIDLs across migration, POP3 SASL and old client fixtures; concurrent session rules. |
+| MAIL-0081-02 | POP3 extensions and migration | CAPA, UIDL identity format, TOP, STLS, PIPELINING and enhanced codes | stricter permitted POP settings | own mailbox preferences | override | Stable UIDLs across migration, POP3 SASL and old client fixtures; concurrent session rules. Disposition: D-6. |
 | MAIL-0081-03 | POP3 maildrop presentation | default folder, dotstuff and CRLF semantics | retention constraints | own eligible leave-on-server client behavior | resource | Correct octet counts, dot-stuff, failed RETR and no accidental delete. |
 | MAIL-0081-04 | Submission server extension BURL | SMTP submission, URLAUTH bounds, BURL | authorized identity and limits | use own eligible tokens | limit | BURL with IMAP URL fetch scoped and atomic; authorization denial no partial send. |
 | MAIL-0081-05 | Protocol login proxy | approved IMAP/POP3/submission/LMTP/ManageSieve endpoints, loop caps | assign approved backend | - | resource | Forwarding params, backpressure and TLS, login referral, no tenant crossing. |
 | MAIL-0081-06 | Proxy failover and referrals | routing profiles, health/connection limits | approved region/instance | - | resource | Login referral only approved endpoint; HAProxy/director-equivalent session affinity, no stale auth. |
-| MAIL-0081-07 | Dovecot admin/auth/dict protocol interop | private compatibility endpoints, scoped service credentials | permitted scoped service use | - | resource | Wire-level compatibility chosen in 0072; no raw privileged socket accessible from browsers. |
+| MAIL-0081-07 | Dovecot admin/auth/dict protocol interop | private compatibility endpoints, scoped service credentials | permitted scoped service use | - | resource | Wire-level compatibility chosen in 0072; no raw privileged socket accessible from browsers. Disposition: D-3. |
 
 
 ## Contracts and test evidence

@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust native mailbox storage and delivery capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust native mailbox storage and delivery capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0074](./0074-mail-authentication-and-channel-security.md), [0077](./0077-mail-durable-outbound-delivery-and-queue-engine.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0074](./0074-mail-authentication-and-channel-security.md), [0077](./0077-mail-durable-outbound-delivery-and-queue-engine.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -31,7 +31,7 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 | MAIL-0079-07 | Encryption at rest and mailbox keys | key custody, rotation, backup procedures | approved isolated key profiles | no key material shown; own recovery where supported | resource | Encrypt message/blob, rotate keys and restore; unauthorized tenant and corrupt ciphertext failures. |
 | MAIL-0079-08 | Alternate storage tier and purge | hot/cold pool, migration/purge constraints | retention/tier policy | - | limit | Atomic altmove and purge; interruption recovery, no referenced blob loss. |
 | MAIL-0079-09 | Dedupe and attachment single instance | tenant-scoped dedup and refcount policy | storage optimization policy | - | resource | Identical messages across tenant remain logically isolated; delete references safely. |
-| MAIL-0079-10 | Maildir and mailbox format support | approved Maildir, mbox, sdbox/mdbox and import/export profile | migration selection | own portable import/export | resource | Read/write or lossless migration equivalence per owner decision, preserve bytes/date/UID mappings; no foreign DB coupling. |
+| MAIL-0079-10 | Maildir and mailbox format support | approved Maildir, mbox, sdbox/mdbox and import/export profile | migration selection | own portable import/export | resource | Read/write or lossless migration equivalence per owner decision, preserve bytes/date/UID mappings; no foreign DB coupling. Disposition: D-2. |
 | MAIL-0079-11 | imapc and pop3c storage proxy behaviors | approved remote provider/format adapters | permitted backend selection | own externally hosted account | resource | Remote folder or POP mailbox proxy, cache coherence, disconnect and credentials isolation. |
 | MAIL-0079-12 | Filesystem compatibility and NFS | storage provider, lock/fs consistency and recovery contract | approved storage pool | - | single | Validate atomic metadata/blob operations under supported provider; NFS compatibility decision, no unqualified shared-volume HA. |
 | MAIL-0079-13 | Mailbox file security and AppArmor equivalence | sandbox, seccomp/AppArmor restrictions and approved storage pools | - | - | single | Rootless workload, confinement tests against unrelated paths and resources; documented backend-specific capabilities. |

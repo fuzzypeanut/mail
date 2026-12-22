@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust mta transports and extension interfaces capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust mta transports and extension interfaces capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0077](./0077-mail-durable-outbound-delivery-and-queue-engine.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0077](./0077-mail-durable-outbound-delivery-and-queue-engine.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -24,16 +24,16 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 | --- | --- | --- | --- | --- | --- | --- |
 | MAIL-0078-01 | Local delivery agent equivalence | native delivery strategy, mailbox-file compatibility profile | domain delivery choice | - | resource | Mailbox delivery/local alias semantics without requiring root or OS account access. |
 | MAIL-0078-02 | SMTP/LMTP/virtual/error/discard transports | approved transport types | allowed routing choices | - | resource | Route each transport, intentional drop only explicit admin policy and audit; error status fixture. |
-| MAIL-0078-03 | Pipe and external delivery | approved isolated workload/executable reference, no shell interpolation | authorized integration selection | - | resource | Equivalent safe extension contract; argv injection and privilege boundary tests. Exact arbitrary command support decision. |
-| MAIL-0078-04 | QMQP and ETRN legacy channels | disabled-by-default listeners and allowlists | scoped permitted use | - | limit | Protocol interoperability in isolated fixtures, no untrusted relay, bounded payloads. |
-| MAIL-0078-05 | UUCP and Maildrop-equivalent transport | opt-in legacy adapters or approved extension | authorized route use | - | resource | Representative legacy route delivery outcome and error propagation; explicit owner compatibility decision. |
+| MAIL-0078-03 | Pipe and external delivery | approved isolated workload/executable reference, no shell interpolation | authorized integration selection | - | resource | Equivalent safe extension contract; argv injection and privilege boundary tests. Exact arbitrary command support decision. Disposition: D-7. |
+| MAIL-0078-04 | QMQP and ETRN legacy channels | disabled-by-default listeners and allowlists | scoped permitted use | - | limit | Protocol interoperability in isolated fixtures, no untrusted relay, bounded payloads. Disposition: D-5. |
+| MAIL-0078-05 | UUCP and Maildrop-equivalent transport | opt-in legacy adapters or approved extension | authorized route use | - | resource | Representative legacy route delivery outcome and error propagation; explicit owner compatibility decision. Disposition: D-5. |
 | MAIL-0078-06 | Before and after queue filters | approved filter pipeline, failure policy | additional tenant filters | own permitted mail rules after acceptance | merge | Filter exactly once at chosen stage; timeouts defer when mandatory; no queue reinjection loops. |
 | MAIL-0078-07 | Milter client and external policy delegation | approved sockets/services, capability restrictions | approved policy/profile | - | resource | Milter negotiation, header/body edits, reject/tempfail/accept; SMTP policy request decisions validated with context and bounded duration. |
 | MAIL-0078-08 | Header/body inspection | mandatory rules and action precedence | additional policy rules | own selective rules | merge | Decode-safe bounded matching; no upper-level deny bypass; exact test actions. |
-| MAIL-0078-09 | Maps and delegated policy API | managed revision and authorized external table lookup | scoped maps | - | resource | Socketmap/TCP/API semantics with authenticated transport, atomic map updates; no arbitrary network access. |
+| MAIL-0078-09 | Maps and delegated policy API | managed revision and authorized external table lookup | scoped maps | - | resource | Socketmap/TCP/API semantics with authenticated transport, atomic map updates; no arbitrary network access. Disposition: D-4. |
 | MAIL-0078-10 | Multi-instance management | isolated namespaces, listener/queue/resource profiles | assigned domain/instance only | - | resource | Independent instances do not share spool or defaults accidentally; lifecycle and failure containment. |
-| MAIL-0078-11 | Service lifecycle and spawn equivalence | declarative service definitions, per-worker limits and logs | assigned instance only | - | resource | master/spawn and postlogd behavior mapped to supervised workers; no arbitrary host process spawning. |
-| MAIL-0078-12 | Lookup database indexing and locking | approved database files/import, consistency, lock strategy | approved own maps | - | resource | postmap/postalias/postlock equivalent safe update/query/lock semantics and read-only imported legacy database formats; atomic publication. |
+| MAIL-0078-11 | Service lifecycle and spawn equivalence | declarative service definitions, per-worker limits and logs | assigned instance only | - | resource | master/spawn and postlogd behavior mapped to supervised workers; no arbitrary host process spawning. Disposition: D-7. |
+| MAIL-0078-12 | Lookup database indexing and locking | approved database files/import, consistency, lock strategy | approved own maps | - | resource | postmap/postalias/postlock equivalent safe update/query/lock semantics and read-only imported legacy database formats; atomic publication. Disposition: D-4. |
 
 
 ## Contracts and test evidence

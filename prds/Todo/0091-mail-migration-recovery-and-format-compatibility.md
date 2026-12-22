@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust migration, recovery and format compatibility capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust migration, recovery and format compatibility capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0083](./0083-mail-search-indexing-and-repair.md), [0085](./0085-mail-sieve-and-native-mail-automation.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0090](./0090-mail-administrative-tooling-and-diagnosis.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0083](./0083-mail-search-indexing-and-repair.md), [0085](./0085-mail-sieve-and-native-mail-automation.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0090](./0090-mail-administrative-tooling-and-diagnosis.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -22,13 +22,13 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 
 | ID | Required outcome | Server scope | Org scope | Personal scope | Rule | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
-| MAIL-0091-01 | Mail import/export | supported migration profiles, capacity and retention guardrails | approved domain migration | own authorized import/export | resource | Maildir/mbox/dbox/IMAP/POP migration, original bytes and flags/dates/UIDL preservation or explicit mapping; divergence report. |
+| MAIL-0091-01 | Mail import/export | supported migration profiles, capacity and retention guardrails | approved domain migration | own authorized import/export | resource | Maildir/mbox/dbox/IMAP/POP migration, original bytes and flags/dates/UIDL preservation or explicit mapping; divergence report. Disposition: D-2. |
 | MAIL-0091-02 | Configuration and rule migration | Postfix main/master/maps, Dovecot config, Rspamd UCL and rules import profiles | own domain mapping review | own Sieve/preferences import | resource | Dry-run parses approved formats, marks every unsupported knob, secrets refs only, human review; no implicit config execution. |
-| MAIL-0091-03 | Dsync and replication-equivalent tools | snapshot/sync protocol choices, staging, rollback bounds | approved tenant migration | - | resource | One/two-way synchronization, incremental change tracking, split-brain prevention and integrity check; exact dsync wire compatibility decision. |
+| MAIL-0091-03 | Dsync and replication-equivalent tools | snapshot/sync protocol choices, staging, rollback bounds | approved tenant migration | - | resource | One/two-way synchronization, incremental change tracking, split-brain prevention and integrity check; exact dsync wire compatibility decision. Disposition: D-3. |
 | MAIL-0091-04 | Sieve and spam model migration | allowed portable formats and safe training policy | own rule/model export/import | own rules and approved learn state | resource | Parse/import Sieve and model datasets; incompatible learned formats retrain with disclosed loss, no unsupported silent success. |
 | MAIL-0091-05 | Backup and restore | encrypted backup, key custody and RPO/RTO policies | own retention/export and approved restore | own mailbox recover where allowed | resource | Restore queue, canonical metadata, blobs, policy revisions, keys refs/models; missed/duplicate messages and tenant access checked. |
 | MAIL-0091-06 | Migration cutover and rollback | explicit freeze/dual-write boundaries, public DNS cutover and rollback approval | own impacted tenant acceptance | see status and preserve account settings | resource | Two-way external provider interoperability, integrity check, no destructive cleanup without separate consent. |
-| MAIL-0091-07 | Legacy CLI/API compatibility | approved exact interfaces and disposition catalog | scoped tools | own operations only | resource | If required, test legacy clients/command transcripts; every difference owner-approved; not a fake 100% binary compatibility claim. |
+| MAIL-0091-07 | Legacy CLI/API compatibility | approved exact interfaces and disposition catalog | scoped tools | own operations only | resource | If required, test legacy clients/command transcripts; every difference owner-approved; not a fake 100% binary compatibility claim. Disposition: D-9. |
 
 
 ## Contracts and test evidence

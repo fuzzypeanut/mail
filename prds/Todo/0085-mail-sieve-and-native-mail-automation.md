@@ -4,11 +4,11 @@ Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity
 
 ## Goal
 
-Deliver independently implemented, native Rust sieve and native mail automation capabilities to FP Mail as part of the approved full Postfix, Dovecot CE and Rspamd parity target. Preserve the existing native Mail client and its external-provider workflow.
+Deliver independently implemented, native Rust sieve and native mail automation capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
 
 ## Entry dependencies
 
-[0082](./0082-mail-sharing-quotas-retention-and-policy.md), [0084](./0084-mail-spam-analysis-core-and-policy.md). The approved 0058 amendment, parity baseline and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0082](./0082-mail-sharing-quotas-retention-and-policy.md), [0084](./0084-mail-spam-analysis-core-and-policy.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
 
 ## Design and boundaries
 
@@ -30,7 +30,7 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 | MAIL-0085-06 | Editheader and conversions | protected routing/auth headers, extension capabilities | allowed transformations | eligible scripts modify non-protected headers | resource | Reject attempts to forge auth or signed envelope information; bounded transformations. |
 | MAIL-0085-07 | Notifications and external lists | approved notification channels and list providers | approved tenant targets | opt in and define own permitted notifications | resource | enotify, extlists, spamtest/virustest integrate scan verdict; no secret/network escape. |
 | MAIL-0085-08 | IMAPSIEVE and filter-sieve | allowed IMAP events, script runtime and budget | event-driven policy | own allowed scripts/training | resource | Flags/moves trigger scoped rules/training; no recursion, duplicate event replay or cross-tenant side effects. |
-| MAIL-0085-09 | Sieve external program equivalent | approved isolated extension handlers only | pick authorized capability | no arbitrary shell execution | resource | Pipe/filter/execute equivalent approved adapter; no script host filesystem or shell. Owner review exact legacy semantics. |
+| MAIL-0085-09 | Sieve external program equivalent | approved isolated extension handlers only | pick authorized capability | no arbitrary shell execution | resource | Pipe/filter/execute equivalent approved adapter; no script host filesystem or shell. Owner review exact legacy semantics. Disposition: D-7. |
 | MAIL-0085-10 | Native rules parity and action order | mandatory delivery/security rule stages | tenant rules with precedence | existing ordered rules and no duplicate evaluation | merge | Shared evaluator, 0067 blocks before personal rules; unknown diagnostic input returns unknown, no subject exposure. |
 | MAIL-0085-11 | Script tooling | validation, safe test/dump/filter commands | test own tenant rules | simulate own script with supplied synthetic mail | resource | sievec/sieve-test/sieve-dump/sieve-filter equivalents; dry-run no side effects; no unauthorized message lookup. |
 
