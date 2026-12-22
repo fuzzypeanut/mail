@@ -180,8 +180,8 @@ pub async fn resubmit(State(app): State<Arc<App>>, headers: HeaderMap, Query(tar
         _ => return Err(NOT_ALLOWED),
     }
     if !stored { return Err(NOT_ALLOWED) }
-    let updated = sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=0, error_code=NULL, not_before=clock_timestamp(),
-        updated_at=clock_timestamp() WHERE id=$1 AND status=$2 AND raw IS NOT NULL").bind(submission).bind(&status).execute(&app.db).await?;
+    let updated = sqlx::query(&format!("UPDATE submission SET status='queued', phase='none', attempts=0, error_code=NULL, not_before=clock_timestamp(),
+        updated_at=clock_timestamp(), {} WHERE id=$1 AND status=$2 AND raw IS NOT NULL", crate::send::RECONCILE_RESET)).bind(submission).bind(&status).execute(&app.db).await?;
     if updated.rows_affected() == 0 { return Err(NOT_ALLOWED) }
     audit(&app.db, &who, "scheduling.resubmit", Some(submission), &status).await?;
     app.wake.notify_waiters();

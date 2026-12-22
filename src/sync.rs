@@ -68,6 +68,10 @@ async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
 }
 
 async fn finish(app: &App, account: &Account, result: Result<bool, Failure>) {
+    // Refused credentials that work again also resume the account's paused Sent-copy searches.
+    if result.is_ok() && account.status == "credentials" {
+        if let Err(error) = crate::send::restart_reconciliation(&app.db, account.id).await { eprintln!("mail sync status: {error}") }
+    }
     let outcome = match result {
         Ok(more) => sqlx::query(&format!("UPDATE account SET status='connected', status_code=NULL, last_sync_at=clock_timestamp(),
             next_sync_at=clock_timestamp()+interval '{POLL}', sync_lease_until=NULL, sync_requested=sync_requested OR $2 WHERE id=$1"))

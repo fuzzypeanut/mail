@@ -16,6 +16,25 @@ use crate::{App, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, a
 
 const MAX_ATTEMPTS: i32 = 8;
 
+/// A copy that a lookup does not find this long after the search started is missing.
+const RECONCILE_WINDOW: i64 = 10 * 60;
+/// Without a successful connection for this long, the search ends.
+const RECONCILE_GIVE_UP: i64 = 7 * 24 * 60 * 60;
+/// Queues a submission's Sent-copy search from the beginning.
+pub const RECONCILE_RESET: &str = "sent_copy='pending', reconcile_since=clock_timestamp(),
+    reconcile_next=clock_timestamp() + interval '2 seconds', reconcile_failures=0";
+
+/// Seconds until the next lookup after one that found nothing `elapsed` seconds into the search. The gap doubles the
+/// elapsed time and the last lookup falls on the end of the window, so a search makes at most 8 lookups before it.
+fn next_lookup(elapsed: i64) -> i64 {
+    elapsed.max(5).min((RECONCILE_WINDOW - elapsed).max(1))
+}
+
+/// Seconds until the next attempt after `failures` consecutive connection failures: 1 minute, doubling to 1 hour.
+fn next_connection(failures: i32) -> i64 {
+    (60i64 << (failures - 1).clamp(0, 6)).min(60 * 60)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Send { draft: Uuid, revision: i64, send_at: Option<chrono::DateTime<chrono::Utc>> }
@@ -72,7 +91,8 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     let row = sqlx::query(&format!("INSERT INTO submission (organization,actor,id,account_id,draft_id,message_id,subject,envelope_from,envelope_to,raw,copy,status,not_before)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,coalesce($13,clock_timestamp()))
         ON CONFLICT (account_id,message_id) DO UPDATE SET status=excluded.status, raw=excluded.raw, copy=excluded.copy, not_before=excluded.not_before,
-            envelope_to=excluded.envelope_to, subject=excluded.subject, attempts=0, phase='none', error_code=NULL, updated_at=clock_timestamp(), sent_copy='pending'
+            envelope_to=excluded.envelope_to, subject=excluded.subject, attempts=0, phase='none', error_code=NULL, updated_at=clock_timestamp(),
+            {RECONCILE_RESET}
         WHERE submission.status IN ('cancelled','failed') RETURNING {SUBMISSION}"))
         .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(draft.id).bind(&draft.message_id).bind(&draft.subject)
         .bind(&account.email).bind(&recipients).bind(&raw).bind(&copy).bind(if scheduled.is_some() { "scheduled" } else { "queued" }).bind(not_before)
@@ -131,8 +151,8 @@ pub async fn retry(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     if !row.get::<bool,_>(1) || !(status == "failed" || (status == "unknown" && request.confirm_possible_duplicate)) {
         return Err(Fault(StatusCode::CONFLICT, "RETRY_NOT_ALLOWED", "This message cannot be sent again from here."));
     }
-    sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=0, error_code=NULL, not_before=clock_timestamp(),
-        updated_at=clock_timestamp() WHERE id=$1 AND status=$2").bind(target.id).bind(&status).execute(&app.db).await?;
+    sqlx::query(&format!("UPDATE submission SET status='queued', phase='none', attempts=0, error_code=NULL, not_before=clock_timestamp(),
+        updated_at=clock_timestamp(), {RECONCILE_RESET} WHERE id=$1 AND status=$2")).bind(target.id).bind(&status).execute(&app.db).await?;
     audit(&app.db, &who, "submission.retry", Some(target.id), &status).await?;
     app.wake.notify_waiters();
     ok(json!({"queued": true}))
@@ -193,9 +213,9 @@ struct Job { id: Uuid, organization: String, actor: Uuid, account_id: Uuid, draf
 
 async fn cycle(app: &Arc<App>) -> anyhow::Result<()> {
     // Recover expired leases: before DATA it is safe to retry, after DATA the outcome is unknown.
-    sqlx::query("UPDATE submission SET status=CASE WHEN phase='data' THEN 'unknown' ELSE 'queued' END,
-        error_code=CASE WHEN phase='data' THEN 'OUTCOME_UNKNOWN' ELSE error_code END, lease_until=NULL, updated_at=clock_timestamp()
-        WHERE status='sending' AND lease_until < clock_timestamp()").execute(&app.db).await?;
+    sqlx::query(&format!("UPDATE submission SET status=CASE WHEN phase='data' THEN 'unknown' ELSE 'queued' END,
+        error_code=CASE WHEN phase='data' THEN 'OUTCOME_UNKNOWN' ELSE error_code END, lease_until=NULL, updated_at=clock_timestamp(),
+        {RECONCILE_RESET} WHERE status='sending' AND lease_until < clock_timestamp()")).execute(&app.db).await?;
     let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', phase='connecting', attempts=attempts+1,
             lease_until=clock_timestamp()+interval '10 minutes', updated_at=clock_timestamp()
         WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
@@ -216,8 +236,9 @@ async fn cycle(app: &Arc<App>) -> anyhow::Result<()> {
 }
 
 async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE submission SET status=$2, error_code=$3, phase='none', lease_until=NULL, updated_at=clock_timestamp(),
-        not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END WHERE id=$1")
+    // The search for a Sent copy starts when the outcome is known.
+    sqlx::query(&format!("UPDATE submission SET status=$2, error_code=$3, phase='none', lease_until=NULL, updated_at=clock_timestamp(),
+        not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END, {RECONCILE_RESET} WHERE id=$1"))
         .bind(job.id).bind(status).bind(code).bind(retry_in).execute(&app.db).await?;
     if status == "failed" {
         if let Some(draft) = job.draft_id {
@@ -265,35 +286,69 @@ async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
     }
 }
 
+/// Start the account's unfinished Sent-copy searches again, after its credentials work again.
+pub async fn restart_reconciliation(db: impl sqlx::PgExecutor<'_>, account: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE submission SET reconcile_since=clock_timestamp(), reconcile_next=clock_timestamp(), reconcile_failures=0
+        WHERE account_id=$1 AND status IN ('relayed','unknown') AND sent_copy IN ('pending','appended')").bind(account).execute(db).await?;
+    Ok(())
+}
+
 /// Append the Sent copy where the server does not save it, then confirm it by Message-ID.
+///
+/// The search has its own clock (`reconcile_*`), apart from `updated_at`, and always ends: a copy not found by a lookup
+/// after the window is missing, connection failures back off and end after a week, and refused credentials pause the
+/// account's searches until they are renewed.
 async fn reconcile(app: &App) -> anyhow::Result<()> {
-    let statement = "SELECT s.id, s.account_id, s.message_id, s.sent_copy, s.copy, s.updated_at < clock_timestamp() - interval '10 minutes', s.status='relayed'
+    let statement = "SELECT s.id, s.account_id, s.message_id, s.sent_copy, s.copy, s.status='relayed',
+            extract(epoch FROM clock_timestamp() - s.reconcile_since)::int8, s.reconcile_failures, s.reconcile_since
         FROM submission s JOIN account ON account.id=s.account_id
-        WHERE (s.status='relayed' AND s.sent_copy IN ('pending','appended') OR s.status='unknown' AND s.sent_copy='pending')
-          AND s.updated_at < clock_timestamp() - interval '2 seconds' AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
-          AND {BACKGROUND}
-        ORDER BY s.updated_at LIMIT 8".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED);
+        WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')
+          AND s.reconcile_next <= clock_timestamp() AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
+          AND account.status NOT IN ('credentials','disabled') AND {BACKGROUND}
+        ORDER BY s.reconcile_next LIMIT 8".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED);
     let rows = sqlx::query(&statement).fetch_all(&app.db).await?;
     for row in rows {
         let id: Uuid = row.get(0);
-        // Lease the row while talking to the server.
-        let leased = sqlx::query("UPDATE submission SET lease_until=clock_timestamp()+interval '5 minutes' WHERE id=$1 AND (lease_until IS NULL OR lease_until < clock_timestamp())")
-            .bind(id).execute(&app.db).await?;
+        let account: Uuid = row.get(1);
+        // Lease the row while talking to the server. An earlier row of this pass may have paused the account.
+        let leased = sqlx::query("UPDATE submission s SET lease_until=clock_timestamp()+interval '5 minutes' FROM account a
+            WHERE s.id=$1 AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
+              AND a.id=s.account_id AND a.status NOT IN ('credentials','disabled')").bind(id).execute(&app.db).await?;
         if leased.rows_affected() == 0 { continue }
-        let relayed: bool = row.get(6);
-        let result = reconcile_one(app, row.get(1), row.get(2), row.get(3), row.get(4), row.get(5), relayed).await;
-        let state = match result {
-            Ok(state) => state,
-            Err(_) => None,
+        let elapsed = row.get::<i64, _>(6).max(0);
+        let failures = row.get::<i32, _>(7).saturating_add(1);
+        let (state, wait, failures) = match reconcile_one(app, account, row.get(2), row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5)).await {
+            Ok(Some(state)) => (Some(state), 0, 0),
+            Ok(None) => (None, next_lookup(elapsed), 0),
+            Err(Failure::Authentication) => {
+                accounts::record_failure(app, account, Failure::Authentication).await;
+                (None, 0, 0)
+            }
+            Err(_) if elapsed >= RECONCILE_GIVE_UP => (Some("missing"), 0, 0),
+            Err(_) => (None, next_connection(failures), failures),
         };
-        // Server evidence of an otherwise ambiguous submission resolves it as relayed.
-        sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), lease_until=NULL,
+        // Server evidence of an otherwise ambiguous submission resolves it as relayed. A finished search of a delivered
+        // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
+        // because the server has only now received the copy that the next lookups confirm. A search that was restarted
+        // meanwhile (resent or renewed credentials) ignores this result.
+        let updated = sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), lease_until=NULL,
             status=CASE WHEN status='unknown' AND $2='reconciled' THEN 'relayed' ELSE status END,
             error_code=CASE WHEN status='unknown' AND $2='reconciled' THEN NULL ELSE error_code END,
-            raw=CASE WHEN $2='reconciled' AND status='relayed' THEN NULL ELSE raw END, copy=CASE WHEN $2 IN ('reconciled','appended') THEN NULL ELSE copy END,
-            updated_at=CASE WHEN $2 IS NULL THEN clock_timestamp() ELSE updated_at END WHERE id=$1")
-            .bind(id).bind(state).execute(&app.db).await?;
+            updated_at=CASE WHEN status='unknown' AND $2='reconciled' THEN clock_timestamp() ELSE updated_at END,
+            raw=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE raw END,
+            copy=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE copy END,
+            reconcile_since=CASE WHEN $2='appended' THEN clock_timestamp() ELSE reconcile_since END,
+            reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
+            reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND reconcile_since=$5")
+            .bind(id).bind(state).bind(wait).bind(failures).bind(row.get::<chrono::DateTime<chrono::Utc>, _>(8)).execute(&app.db).await?;
+        if updated.rows_affected() == 0 { release(&app.db, id).await?; }
     }
+    Ok(())
+}
+
+/// Let the next pass look at a restarted search at once. A message that is being resent holds its own lease.
+async fn release(db: impl sqlx::PgExecutor<'_>, submission: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE submission SET lease_until=NULL WHERE id=$1 AND status IN ('relayed','unknown')").bind(submission).execute(db).await?;
     Ok(())
 }
 
@@ -308,7 +363,8 @@ async fn reconcile_one(app: &App, account_id: Uuid, message_id: String, sent_cop
     let sent = match sent {
         Some(sent) => sent,
         // Without a Sent folder, keep a copy by creating one, unless the provider saves sent mail itself.
-        None if relayed && account.sent_copy == "append" => crate::folders::ensure_role(app, &account, "sent").await.map_err(|_| Failure::Protocol)?,
+        None if relayed && account.sent_copy == "append" => crate::folders::ensure_role(app, &account, "sent").await
+            .map_err(|fault| if fault.1 == Failure::Authentication.code() { Failure::Authentication } else { Failure::Protocol })?,
         None => return Ok(Some("not-applicable")),
     };
     if !message_id.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\') { return Ok(Some("missing")) }
@@ -333,4 +389,38 @@ async fn reconcile_one(app: &App, account_id: Uuid, message_id: String, sent_cop
         app.wake.notify_waiters();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookup times of a search that never finds the copy, up to and including the one that ends it.
+    fn lookups(first: i64) -> Vec<i64> {
+        let mut times = vec![first];
+        while times[times.len() - 1] < RECONCILE_WINDOW { times.push(times[times.len() - 1] + next_lookup(times[times.len() - 1])) }
+        times
+    }
+
+    #[test]
+    fn a_search_ends_after_at_most_eight_lookups_and_the_window() {
+        assert_eq!(lookups(2), [2, 7, 14, 28, 56, 112, 224, 448, 600]);
+        // After an append the clock restarts and the first confirmation is 5 seconds later.
+        assert_eq!(lookups(5), [5, 10, 20, 40, 80, 160, 320, 600]);
+        for first in 0..RECONCILE_WINDOW {
+            let times = lookups(first);
+            assert!(times.len() - 1 <= 9 && times.windows(2).all(|w| w[1] > w[0]) && times[times.len() - 1] <= RECONCILE_WINDOW + 1, "{first}: {times:?}");
+        }
+    }
+
+    #[test]
+    fn connection_failures_back_off_to_an_hour() {
+        let waits: Vec<i64> = (1..=9).map(next_connection).collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+        assert_eq!(next_connection(i32::MAX), 3600);
+        // A week of failures makes fewer than 200 attempts.
+        let (mut at, mut attempts) = (0, 0);
+        while at < RECONCILE_GIVE_UP { attempts += 1; at += next_connection(attempts); }
+        assert!(attempts < 200, "{attempts}");
+    }
 }

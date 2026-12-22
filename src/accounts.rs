@@ -272,6 +272,7 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
         .bind(&checked.smtp.host).bind(checked.smtp.port as i32).bind(checked.smtp.security.as_str()).bind(&checked.username)
         .bind(sealed).bind(&checked.sent_copy).bind(revision).bind(checked.retention_days).execute(&app.db).await?;
     if updated.rows_affected() == 0 { return Err(STALE) }
+    if settings.password.is_some() { crate::send::restart_reconciliation(&app.db, current.id).await?; }
     audit(&app.db, &who, "account.update", Some(current.id), "success").await?;
     app.wake.notify_waiters();
     ok(owned(&app, &who, current.id).await?.json())

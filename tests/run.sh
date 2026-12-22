@@ -81,7 +81,7 @@ start_server() {
     docker run -d --name "$project-server" --network "$network" --network-alias mail --network-alias imposter \
         --memory 768m --cpus 1 -v "$root/mailserver:/certs:ro" \
         -e JAVA_OPTS=-Xmx384m -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users.login=email \
-            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,perf:perf-secret@example.test,$dovecot_users \
+            -Dgreenmail.users=alice:alice-secret@example.test,bob:bob-secret@example.test,carol:carol-secret@example.test,dave:dave-secret@example.test,erin:erin-secret@example.test,grace:grace-secret@example.test,perf:perf-secret@example.test,$dovecot_users \
             -Dgreenmail.tls.keystore.file=/certs/mail.p12 -Dgreenmail.tls.keystore.password=fixture-keystore -Dgreenmail.api.hostname=0.0.0.0" \
         "$greenmail" >/dev/null
 }
@@ -196,6 +196,66 @@ docker unpause "$project-server" >/dev/null
 docker restart "$project-mail" >/dev/null
 run_phase scheduling_persisted
 run_phase credentials
+# PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
+# content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
+submission_row() { as_owner <<SQL
+SELECT $2 FROM submission WHERE subject='$1';
+SQL
+}
+close_window() { as_owner <<SQL
+UPDATE submission SET reconcile_since=clock_timestamp() - interval '11 minutes', reconcile_next=clock_timestamp() WHERE subject='$1';
+SQL
+}
+stored() { submission_row "$1" "(raw IS NOT NULL)::text || ' ' || (copy IS NOT NULL)::text"; }
+expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; exit 1; }; }
+docker restart "$project-relay" >/dev/null
+run_phase reconcile_folderless
+expect 'content of a delivered message with a confirmed copy' "$(stored Folderless)" 'false false'
+docker restart "$project-relay" >/dev/null
+run_phase reconcile_unknown
+close_window 'Unknown copy'
+run_phase reconcile_unknown_missing
+expect 'content of an ambiguous message without a copy' "$(stored 'Unknown copy')" 'true true'
+run_phase reconcile_resent
+run_phase reconcile_relayed
+# Move the clock while a lookup is waiting for the paused server: its outdated result must not hold up the next one.
+docker pause "$project-server" >/dev/null
+as_owner <<'SQL'
+UPDATE submission SET reconcile_next=clock_timestamp() WHERE subject='Never saved';
+SQL
+for _ in $(seq 1 30); do
+    waiting=$(submission_row 'Never saved' 'coalesce(lease_until > clock_timestamp(), false)')
+    [ "$waiting" = f ] || break
+    sleep 1
+done
+expect 'a lookup waiting for the server' "$waiting" t
+close_window 'Never saved'
+docker unpause "$project-server" >/dev/null
+run_phase reconcile_relayed_missing
+expect 'content of a delivered message without a copy' "$(stored 'Never saved')" 'false false'
+echo 'PASS finished searches of delivered messages keep no content; an ambiguous message keeps it for a resend'
+run_phase reconcile_offline_send
+docker pause "$project-server" >/dev/null
+failures=0
+for _ in $(seq 1 60); do
+    failures=$(submission_row 'Server offline' reconcile_failures)
+    [ "$failures" = 0 ] || break
+    sleep 3
+done
+expect 'connection failures' "$failures" 1
+expect 'the wait after one connection failure' "$(submission_row 'Server offline' "reconcile_next - clock_timestamp() BETWEEN interval '30 seconds' AND interval '60 seconds'")" t
+as_owner <<'SQL'
+UPDATE submission SET reconcile_since=clock_timestamp() - interval '8 days', reconcile_next=clock_timestamp() WHERE subject='Server offline';
+SQL
+for _ in $(seq 1 60); do
+    ended=$(submission_row 'Server offline' "status || ' ' || sent_copy")
+    [ "$ended" = 'relayed pending' ] || break
+    sleep 3
+done
+expect 'a search without a connection for a week' "$ended" 'relayed missing'
+docker unpause "$project-server" >/dev/null
+echo 'PASS a connection failure waits a minute before the next attempt, and a week without a connection ends the search'
+run_phase reconcile_refused
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn
