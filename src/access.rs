@@ -2,6 +2,7 @@
 //! reading or full use. Group membership comes from the scoped Authorization contract per request.
 
 use crate::{App, Actor, Fault, MISSING, accounts::{Account, COLUMNS}};
+use axum::http::StatusCode;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -31,11 +32,14 @@ pub fn level_sql(alias: &str, actor: &str, groups: &str) -> String {
         ELSE 'read' END")
 }
 
-/// Sending as an address needs access the delivery worker can recheck without a live proof:
+pub const SEND_NOT_PERMITTED: Fault =
+    Fault(StatusCode::FORBIDDEN, "SEND_NOT_PERMITTED", "Ask the mailbox owner for individual full access to send from this address.");
+
+/// The one definition of send permission, for requests and for the delivery worker. Sending as an address needs access the delivery worker can recheck without a live proof:
 /// ownership, organization-wide full sharing or an individual full grant. Group grants do not qualify.
-pub fn send_sql(alias: &str, actor: &str) -> String {
-    format!("({alias}.actor={actor} OR {alias}.shared='full'
-        OR EXISTS (SELECT FROM account_grant g WHERE g.account_id={alias}.id AND g.actor={actor} AND g.access='full'))")
+pub fn send_sql(alias: &str, org: &str, actor: &str) -> String {
+    format!("({alias}.organization={org} AND ({alias}.actor={actor} OR {alias}.shared='full'
+        OR EXISTS (SELECT FROM account_grant g WHERE g.account_id={alias}.id AND g.actor={actor} AND g.access='full')))")
 }
 
 pub async fn account(app: &App, who: &Actor, id: Uuid, need: Level) -> Result<Account, Fault> {
@@ -44,7 +48,8 @@ pub async fn account(app: &App, who: &Actor, id: Uuid, need: Level) -> Result<Ac
         .fetch_optional(&app.db).await?.ok_or(MISSING)
 }
 
-pub async fn can_send(app: &App, who: &Actor, account: Uuid) -> Result<bool, Fault> {
-    let statement = format!("SELECT {} FROM account a WHERE a.id=$1", send_sql("a", "$2"));
-    Ok(sqlx::query_scalar(&statement).bind(account).bind(who.id).fetch_optional(&app.db).await?.unwrap_or(false))
+pub async fn require_send(db: impl sqlx::PgExecutor<'_>, who: &Actor, account: Uuid) -> Result<(), Fault> {
+    let statement = format!("SELECT {} FROM account a WHERE a.id=$1", send_sql("a", "$2", "$3"));
+    let allowed: Option<bool> = sqlx::query_scalar(&statement).bind(account).bind(&who.organization).bind(who.id).fetch_optional(db).await?;
+    if allowed == Some(true) { Ok(()) } else { Err(SEND_NOT_PERMITTED) }
 }

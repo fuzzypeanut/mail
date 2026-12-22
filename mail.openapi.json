@@ -1414,6 +1414,33 @@
        }
       }
      },
+     "403": {
+      "description": "SEND_NOT_PERMITTED: the member may not send from this account, so nothing is queued or changed. Sending needs ownership, organization-wide full sharing or an individual full grant.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "type": "string"
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
      "409": {
       "description": "DRAFT_CHANGED: the draft was edited after the failure, so nothing is queued and the draft is unchanged. RETRY_NOT_ALLOWED: the submission is not failed, or it is unknown and not confirmed.",
       "content": {
@@ -1485,6 +1512,33 @@
        "application/json": {
         "schema": {
          "type": "object"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "SEND_NOT_PERMITTED: the member may not send from this account, so nothing is queued or changed. Sending needs ownership, organization-wide full sharing or an individual full grant.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "type": "string"
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
         }
        }
       }

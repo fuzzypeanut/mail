@@ -103,7 +103,7 @@ pub async fn providers(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let statement = format!("SELECT {COLUMNS}, {} AS level, {} AS can_send FROM account a WHERE {} ORDER BY a.actor<>$2, a.created_at, a.id",
-        crate::access::level_sql("a", "$2", "$3"), crate::access::send_sql("a", "$2"),
+        crate::access::level_sql("a", "$2", "$3"), crate::access::send_sql("a", "$1", "$2"),
         crate::access::predicate("a", "$1", "$2", "$3", crate::access::Level::Read));
     let rows = sqlx::query(&statement).bind(&who.organization).bind(who.id).bind(&who.groups).fetch_all(&app.db).await?;
     let mut items = Vec::new();

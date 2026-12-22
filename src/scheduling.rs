@@ -32,7 +32,7 @@ fn invalid(code: &'static str) -> Fault {
 /// Accounts in the current organization the member may send from: owned, organization-wide full sharing or an
 /// individual full grant. Placeholders: $1 organization, $2 actor, $3 the actor's matched groups.
 fn sendable(alias: &str) -> String {
-    format!("{} AND {}", access::predicate(alias, "$1", "$2", "$3", Level::Full), access::send_sql(alias, "$2"))
+    format!("{} AND {}", access::predicate(alias, "$1", "$2", "$3", Level::Full), access::send_sql(alias, "$1", "$2"))
 }
 
 pub async fn senders(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {

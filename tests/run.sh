@@ -321,6 +321,31 @@ row sent, draft gone 2: relayed true none no draft
 row unknown elsewhere 1: cancelled false none submitted
 row unknown elsewhere 2: unknown true none submitted"
 echo 'PASS the upgrade cancels failed attempts of messages that were sent from another account, unlocks interrupted drafts and keeps edited ones apart'
+# PRD 0064: requests and the delivery worker use the same send permission.
+run_phase authority_table
+run_phase authority_withdrawn
+expect 'the audited outcome of the refused message' "$(as_owner <<'SQL'
+SELECT outcome FROM mail_audit WHERE action='submission.outcome' AND target=(SELECT id FROM submission WHERE subject='Authority scheduled');
+SQL
+)" failed
+docker stop "$project-mail" >/dev/null
+as_owner <<'SQL'
+UPDATE submission SET status='queued', error_code=NULL, not_before=clock_timestamp() - interval '90 days' WHERE subject='Authority scheduled';
+UPDATE draft SET state='submitted' WHERE subject='Authority scheduled';
+SQL
+docker start "$project-mail" >/dev/null
+run_phase authority_stuck
+for expired in s.actor account.actor; do
+    run_phase authority_waiting
+    as_owner <<SQL
+UPDATE actor_access x SET authorized_at=clock_timestamp() - interval '31 days' FROM submission s JOIN account ON account.id=s.account_id
+    WHERE s.subject='Authority waiting' AND s.status='queued' AND x.actor=$expired;
+SQL
+    sleep 20
+    expect "a due message while the authorization of $expired is expired" \
+        "$(submission_row 'Authority waiting' "status || ' ' || attempts" | grep -c '^queued 0$')" 1
+    run_phase authority_renewed
+done
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn

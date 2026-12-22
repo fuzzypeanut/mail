@@ -4,7 +4,7 @@ returned. This produces a genuinely ambiguous outcome: the server accepted the m
 cannot know.
 
 It also relays IMAP and counts, by login name, the logins and the Sent-copy lookups (a search by Message-ID,
-which only reconciliation makes). GET /counts on port 3080 returns them."""
+which only reconciliation makes), and the number of SMTP connections. GET /counts on port 3080 returns them."""
 import asyncio
 import json
 import re
@@ -27,6 +27,7 @@ async def pipe_server_to_client(reader, writer, gate):
         await writer.drain()
 
 async def handle(client_reader, client_writer):
+    counts["smtp"] = counts.get("smtp", 0) + 1
     _, upstream_tls = contexts()
     server_reader, server_writer = await asyncio.open_connection("mail", 3465, ssl=upstream_tls, server_hostname="mail")
     gate = asyncio.Event()

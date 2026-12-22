@@ -174,6 +174,7 @@
 .mail-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-invite { display: flex; gap: .75rem; margin: 0 .85rem .75rem; padding: .75rem .85rem; border: 1px solid var(--divider); border-radius: var(--radius);
   border-inline-start: 3px solid var(--accent); background: var(--canvas); }
+.mail-invite-reason { margin: .35rem 0 0; font-size: .8125rem; }
 .mail-invite strong { font-size: 1rem; }
 .mail-reply-bar { display: flex; flex-wrap: wrap; gap: .5rem; padding: .5rem 0; }
 

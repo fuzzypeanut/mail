@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, drafts, imap, invite, messages,
+use crate::{App, access, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, drafts, imap, invite, messages,
     mime::{self, Mailbox}, net::Failure, ok, smtp};
 
 const MAX_ATTEMPTS: i32 = 8;
@@ -67,9 +67,7 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     }
     if draft.revision != request.revision { return Err(crate::STALE) }
     let account = crate::access::account(&app, &who, draft.account_id, crate::access::Level::Full).await?;
-    if !crate::access::can_send(&app, &who, account.id).await? {
-        return Err(Fault(StatusCode::FORBIDDEN, "SEND_NOT_PERMITTED", "Ask the mailbox owner for individual full access to send from this address."));
-    }
+    access::require_send(&mut *tx, &who, account.id).await?;
     let recipients: Vec<String> = draft.to_addresses.0.iter().chain(draft.cc_addresses.0.iter()).chain(draft.bcc_addresses.0.iter())
         .map(|m| m.address.clone()).collect();
     if recipients.is_empty() { return Err(Fault(StatusCode::BAD_REQUEST, "RECIPIENT_REQUIRED", "Add at least one recipient.")) }
@@ -162,10 +160,11 @@ pub async fn retry(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
         Some(id) => sqlx::query("SELECT id, state, revision FROM draft WHERE id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?,
         None => None,
     };
-    let row = sqlx::query("SELECT status, raw IS NOT NULL, draft_revision FROM submission WHERE id=$1 FOR UPDATE")
+    let row = sqlx::query("SELECT status, raw IS NOT NULL, draft_revision, account_id FROM submission WHERE id=$1 FOR UPDATE")
         .bind(target.id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
     let status: String = row.get(0);
     if !row.get::<bool,_>(1) || !(status == "failed" || (status == "unknown" && request.confirm_possible_duplicate)) { return Err(RETRY_NOT_ALLOWED) }
+    access::require_send(&mut *tx, &who, row.get(3)).await?;
     if let Some(draft) = draft.filter(|_| status == "failed") {
         if draft.get::<String,_>(1) != "editing" || row.get::<Option<i64>,_>(2) != Some(draft.get(2)) {
             return Err(Fault(StatusCode::CONFLICT, "DRAFT_CHANGED", "You edited this message after it failed. Open the draft to send the current version."));
@@ -190,7 +189,9 @@ pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap,
     let request: Respond = body(&headers, &bytes)?;
     let partstat = match request.response.as_str() { "accept" => "ACCEPTED", "tentative" => "TENTATIVE", "decline" => "DECLINED", _ => return Err(INVALID) };
     let (located, raw) = messages::raw(&app, &who, request.message).await?;
-    let account = crate::access::account(&app, &who, located.account_id, crate::access::Level::Full).await?;
+    // A member who can only read the mailbox gets the same explanation as one whose full access comes from a group.
+    let account = access::account(&app, &who, located.account_id, access::Level::Read).await?;
+    access::require_send(&app.db, &who, account.id).await?;
     let message = mime::parse(&raw).ok_or(INVALID)?;
     let calendar = message.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text()).ok_or(INVALID)?.into_owned();
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -233,20 +234,37 @@ pub fn spawn(app: Arc<App>) {
 struct Job { id: Uuid, organization: String, actor: Uuid, account_id: Uuid, draft_id: Option<Uuid>,
     envelope_from: String, envelope_to: Vec<String>, raw: Option<Vec<u8>>, attempts: i32 }
 
+const JOB: &str = "id,organization,actor,account_id,draft_id,envelope_from,envelope_to,raw,attempts";
+
+/// Fail due submissions whose sender may no longer send from the account, before any connection is made. Waiting for
+/// permission instead would tell the member nothing and could send an old message months later. An expired or denied
+/// background authorization is a different matter: those submissions keep waiting.
+async fn refuse(app: &App) -> Result<(), sqlx::Error> {
+    let sendable = access::send_sql("account", "s.organization", "s.actor");
+    let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', lease_until=clock_timestamp()+interval '1 minute'
+        WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
+            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND NOT {sendable}
+            ORDER BY s.not_before LIMIT 50 FOR UPDATE OF s SKIP LOCKED)
+        RETURNING {JOB}")).fetch_all(&app.db).await?;
+    for job in jobs { settle(app, &job, "failed", Some(access::SEND_NOT_PERMITTED.1), None).await?; }
+    Ok(())
+}
+
 async fn cycle(app: &Arc<App>) -> anyhow::Result<()> {
     // Recover expired leases: before DATA it is safe to retry, after DATA the outcome is unknown.
     sqlx::query(&format!("UPDATE submission SET status=CASE WHEN phase='data' THEN 'unknown' ELSE 'queued' END,
         error_code=CASE WHEN phase='data' THEN 'OUTCOME_UNKNOWN' ELSE error_code END, lease_until=NULL, updated_at=clock_timestamp(),
         {RECONCILE_RESET} WHERE status='sending' AND lease_until < clock_timestamp()")).execute(&app.db).await?;
+    refuse(app).await?;
+    let sendable = access::send_sql("account", "s.organization", "s.actor");
     let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', phase='connecting', attempts=attempts+1,
             lease_until=clock_timestamp()+interval '10 minutes', updated_at=clock_timestamp()
         WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
-            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {BACKGROUND_AUTHORIZED}
-              AND (s.actor=account.actor OR (EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor=s.actor
-                  AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - interval '30 days')
-                AND (account.shared='full' OR EXISTS (SELECT FROM account_grant g WHERE g.account_id=account.id AND g.actor=s.actor AND g.access='full'))))
+            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {BACKGROUND_AUTHORIZED} AND {sendable}
+              AND (s.actor=account.actor OR EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor=s.actor
+                  AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - interval '30 days'))
             ORDER BY s.not_before LIMIT 4 FOR UPDATE OF s SKIP LOCKED)
-        RETURNING id,organization,actor,account_id,draft_id,envelope_from,envelope_to,raw,attempts")).fetch_all(&app.db).await?;
+        RETURNING {JOB}")).fetch_all(&app.db).await?;
     let mut tasks = Vec::new();
     for job in jobs {
         let app = app.clone();

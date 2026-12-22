@@ -2,12 +2,12 @@
   import Icon from './Icon.svelte'
   import MessageBody from './MessageBody.svelte'
   import FilesPicker, {type Destination} from './FilesPicker.svelte'
-  import {type Api, base64ToBytes, explain, longDate, person, size} from './api'
+  import {type Api, base64ToBytes, codeText, explain, longDate, person, size} from './api'
   import {FILES_CHUNK, Files, rechunk, transferError, type Remote} from './files'
   import type {Context, Detail, Mailbox, Summary} from './types'
 
-  let {api, context, filesBound = false, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
-    api: Api; context: Context; filesBound?: boolean; seed: Summary; markRead: boolean
+  let {api, context, filesBound = false, canSend, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
+    api: Api; context: Context; filesBound?: boolean; canSend: (account: string) => boolean; seed: Summary; markRead: boolean
     onread: (ids: string[]) => void
     onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
     onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[]) => void
@@ -251,10 +251,13 @@
                 {#if invite.location}<div class="mail-muted">{invite.location}</div>{/if}
                 {#if invite.organizer}<div class="mail-muted">Organizer: {invite.organizer}</div>{/if}
                 {#if invite.method === 'REQUEST'}
-                  <div class="mail-actions">
-                    <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={!!responding} onclick={() => respond(message.id, 'accept')}>Accept</button>
-                    <button type="button" class="fp-button mail-button" disabled={!!responding} onclick={() => respond(message.id, 'tentative')}>Maybe</button>
-                    <button type="button" class="fp-button mail-button" disabled={!!responding} onclick={() => respond(message.id, 'decline')}>Decline</button>
+                  {@const allowed = canSend(message.accountId)}
+                  {@const reason = allowed ? undefined : `mail-invite-reason-${message.id}`}
+                  {#if reason}<p class="mail-invite-reason" id={reason}>{codeText('SEND_NOT_PERMITTED')}</p>{/if}
+                  <div class="mail-actions" role="group" aria-label="Reply to the invitation" aria-describedby={reason}>
+                    <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={!!responding || !allowed} aria-describedby={reason} onclick={() => respond(message.id, 'accept')}>Accept</button>
+                    <button type="button" class="fp-button mail-button" disabled={!!responding || !allowed} aria-describedby={reason} onclick={() => respond(message.id, 'tentative')}>Maybe</button>
+                    <button type="button" class="fp-button mail-button" disabled={!!responding || !allowed} aria-describedby={reason} onclick={() => respond(message.id, 'decline')}>Decline</button>
                   </div>
                 {/if}
               </div>
