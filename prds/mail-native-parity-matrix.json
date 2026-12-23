@@ -2,7 +2,7 @@
   "schema_version": 2,
   "status": "proposed-unverified",
   "baseline": {
-    "postfix": "3.11.7",
+    "postfix": "3.11.8",
     "dovecot_ce": "2.4.5",
     "rspamd": "4.3.4"
   },

@@ -70,6 +70,14 @@ Each ID is required and maps back to the matrix. No claim of current support. Sp
 - Run existing pinned Mail service/browser/performance compatibility suites as applicable, new focused containerized conformance/fuzz tests, and signed Compose/K3s tests when relevant. Record exact commands, images, outputs, skipped/unavailable cases and reference versions. No production or public network test before qualification. License review/dependency scans remain gates.
 - Add a per-identifier evidence pointer and measured result. Keep this PRD in Todo until implementation and CI evidence pass; explicit owner approval is needed for a changed parity target/difference, not an agent waiver.
 
+## Progress
+
+Increment 1 (inventory and structural traceability; no owner decision, nothing classified):
+
+- MAIL-0072-01: [parity/baseline.json](../../parity/baseline.json) pins reference versions for the inventory (Postfix 3.11.8, Dovecot CE 2.4.5 with Pigeonhole 2.4.5, Rspamd 4.3.4) by image digest or package version plus hash. They are the inventory baseline, not the owner's minimum patch releases or optional build flags, which stay open above. `tools/parity-inventory.sh` rebuilds [parity/inventory](../../parity/inventory) by runtime introspection of the pinned oracles with networking disabled, plus one pinned public-metadata file (the Dovecot RFC summary at a fixed documentation commit). Only identifiers, introspected value types and source locators are recorded.
+- MAIL-0072-04, structural half: `tools/parity/check.py` fails on unknown crosswalk identifiers, duplicate identifier keys or mapping edges, malformed entries and a markdown catalog that differs from the data. It reports the completion-gate items (inventory identifiers with no capability, capabilities pending classification, missing evidence targets, unresolved owner questions and crosswalk keys pending a source) without failing ordinary CI. `bash tests/parity.sh` runs both checks in CI.
+- Still open: protocol transcripts (MAIL-0072-02), compatibility classification and sign-off (MAIL-0072-03), the evidence and owner-disposition half of MAIL-0072-04, and every owner question above.
+
 ## Not in this increment
 
 Other capabilities in the matrix remain mandatory in their owning PRDs. No wrapping reference daemons, hosted proprietary service requirement, legacy insecure behavior by default, UI cloning or removal of existing client functionality.

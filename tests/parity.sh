@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# PRD 0072 traceability (MAIL-0072-01 inventory, structural half of MAIL-0072-04). Everything runs in pinned
+# containers; the host needs only Docker and bash.
+#   bash tests/parity.sh              checker self-tests, the traceability checker, and the reproducibility check
+#   bash tests/parity.sh --no-reproduce   skip regenerating the inventory from the reference oracles
+# The checker prints COUNT and GATE lines. GATE items (the PRD 0072 completion gate) are reported, not enforced here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+case ${1:-} in "" | --no-reproduce) ;; *) echo "usage: bash tests/parity.sh [--no-reproduce]" >&2; exit 2 ;; esac
+docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/test_check.py
+echo "PASS traceability checker self-tests"
+docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/check.py /mail
+if [ "${1:-}" != --no-reproduce ]; then
+  bash tools/parity-inventory.sh --check
+fi
