@@ -391,6 +391,29 @@ run_phase isolation_stalled
 run_phase isolation_refused
 run_phase isolation_limits
 run_phase isolation_refused_late
+# The claim is replaced while the worker waits to record a refusal: another transaction holds the account's row.
+run_phase isolation_superseded_send
+as_owner >/dev/null <<'SQL' &
+BEGIN;
+SELECT FROM account WHERE email='grace@example.test' FOR UPDATE;
+SELECT pg_sleep(8);
+COMMIT;
+SQL
+holder=$!
+sleep 1
+run_phase isolation_superseded_refuse
+sleep 2
+as_owner <<'SQL'
+UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds' WHERE subject='Isolation superseded' AND status='sending';
+SQL
+wait "$holder"
+sleep 2
+expect 'the account and the message after a superseded refusal' "$(as_owner <<'SQL'
+SELECT a.status <> 'credentials', s.status, s.attempts, s.error_code IS NULL, s.claim IS NOT NULL FROM submission s JOIN account a ON a.id=s.account_id
+    WHERE s.subject='Isolation superseded';
+SQL
+)" 't|sending|1|t|t'
+run_phase isolation_superseded
 run_phase isolation_outage_send
 compose pause postgres >/dev/null 2>&1
 sleep 15

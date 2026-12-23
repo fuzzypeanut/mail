@@ -1643,6 +1643,26 @@ def isolation_refused_late():
     assert account_status(account)["status"] == "connected", account_status(account)
     print("PASS credentials that were refused after they had been replaced did not mark the account, and the message was sent with the new ones")
 
+def isolation_superseded_send():
+    """The relay holds this delivery's login. The credentials stay valid and unchanged throughout."""
+    login = account_status(load_state()["grace"])["username"]
+    before = relay_control("/counts").get("held", 0)
+    relay_control(f"/hold/{login}")
+    started = time.time()
+    save_state(superseded=dict(login=login, started=started, submission=grace_sends("Isolation superseded")))
+    wait(lambda: relay_control("/counts").get("held", 0) > before and submission(load_state()["superseded"]["submission"])["status"] == "sending",
+         "the held login", 20, 0.2)
+
+def isolation_superseded_refuse():
+    relay_control(f"/refuse/{load_state()['superseded']['login']}")
+
+def isolation_superseded():
+    state = load_state()["superseded"]
+    done = wait_submission(state["submission"], {"relayed"}, 90)
+    assert done["attempts"] == 2 and sessions("grace@example.test", state["started"]).count("body") == 1, done
+    assert len(bodies("Isolation superseded")) == 1 and account_status(load_state()["grace"])["status"] == "connected"
+    print("PASS a refusal that a superseded worker was about to record changed neither the account nor the message")
+
 def isolation_renew():
     api("GET", "/accounts")
 
@@ -2035,7 +2055,8 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
               isolation_setup=isolation_setup, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
-              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew,
+              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
+              isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
