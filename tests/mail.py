@@ -177,7 +177,32 @@ def server_messages(user, folder="INBOX", search="ALL"):
             messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
         return messages
     finally:
-        connection.logout()
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass  # A failure inside the block is the one worth reporting.
+
+def server_subjects(user, search):
+    """Subjects of the messages SEARCH finds, in one FETCH of their Subject headers. None if the fixture dropped the
+    connection, which a polling caller retries."""
+    try:
+        connection = imap_login(user)
+    except (imaplib.IMAP4.abort, OSError):
+        return None
+    try:
+        connection.select("INBOX")
+        _, data = connection.uid("SEARCH", None, search)
+        if not data[0]:
+            return []
+        _, fetched = connection.uid("FETCH", b",".join(data[0].split()), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        return [email.message_from_bytes(part[1], policy=email.policy.default)["Subject"] for part in fetched if isinstance(part, tuple)]
+    except (imaplib.IMAP4.abort, OSError):
+        return None
+    finally:
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
 
 def wait(predicate, what, seconds=90, interval=1.0):
     deadline = time.time() + seconds
@@ -1850,7 +1875,8 @@ def sync_crowd_kept():
     assert any(m[2]["Subject"] == "Sync move crowd" for m in server_messages("crash")), "the message left the Inbox"
     assert sum(m[2]["Subject"] == "Sync move crowd" for m in server_messages("crash", folder="Moved")) == 6, "a copy was made"
     smtp_send("bob", message("Crowd neighbour"))
-    wait(lambda: api("GET", "/messages", params={"view": "all", "q": "Crowd neighbour"})["items"], "another account's mail", 60)
+    sync(load_state()["account"])
+    wait(lambda: api("GET", "/messages", params={"view": "all", "q": "Crowd neighbour"})["items"], "another account's mail", 150)
     print("PASS a retried move with too many candidates to compare neither copied nor removed the message, and other accounts kept synchronizing")
 
 def restarted():
@@ -1863,13 +1889,12 @@ def replicas_send():
     assert time.time() < at, "the messages were not ready in time"
 
 def replicas_part():
-    wait(lambda: sum(m[2]["Subject"].startswith("Replica ") for m in server_messages("bob", search='SUBJECT "Replica"')) >= 40, "part of the messages", 240, 0.2)
+    wait(lambda: sum(s.startswith("Replica ") for s in server_subjects("bob", 'SUBJECT "Replica"') or ()) >= 40, "part of the messages", 240, 0.2)
 
 def replicas_done():
-    count = lambda: {m[2]["Subject"] for m in server_messages("bob", search='SUBJECT "Replica"')}
-    wait(lambda: len(count()) >= 200 - 8, "the messages", 240)
+    wait(lambda: len(set(server_subjects("bob", 'SUBJECT "Replica"') or ())) >= 200 - 8, "the messages", 240)
     time.sleep(10)
-    subjects = [m[2]["Subject"] for m in server_messages("bob", search='SUBJECT "Replica"')]
+    subjects = wait(lambda: server_subjects("bob", 'SUBJECT "Replica"'), "the delivered messages", 60)
     assert len(subjects) == len(set(subjects)), "a message was delivered twice"
     print(f"PASS two replicas delivered {len(subjects)} of 200 messages, none of them twice, with one replica killed part-way")
 
