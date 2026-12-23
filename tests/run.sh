@@ -105,7 +105,7 @@ start_mail
 # What the worker, the database and the relay were doing. Synthetic data only.
 state_on_failure() {
     as_owner <<'SQL' || true
-SELECT 'account', email, username, status, status_code, revision, sync_requested, sync_lease_until - clock_timestamp(), next_sync_at - clock_timestamp(),
+SELECT 'account', email, username, status, status_code, revision, sync_requested, sync_claim, sync_lease_until - clock_timestamp(), next_sync_at - clock_timestamp(),
     clock_timestamp() - last_sync_at FROM account ORDER BY email;
 SELECT 'submission', subject, status, phase, attempts, error_code, sent_copy, lease_until - clock_timestamp(), reconcile_next - clock_timestamp()
     FROM submission ORDER BY updated_at DESC LIMIT 12;
@@ -183,6 +183,7 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+run_phase harness
 run_phase setup
 run_phase increment1
 # Restart recovery: the service resumes from persisted state without duplicates.
@@ -397,10 +398,10 @@ SQL
     run_phase authority_renewed
 done
 # PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
-# A synchronization that is running when Mail is killed keeps its account reserved for ten minutes. That is not what these
-# checks are about, so the reservations of a Mail that no longer runs are dropped.
+# A synchronization that is running when Mail is killed keeps its account for up to two minutes, or for as long as a test
+# says. The checks of deliveries are not about that, so the claims of a Mail that no longer runs are dropped.
 forget_syncs() { as_owner <<'SQL'
-UPDATE account SET sync_lease_until=NULL, sync_requested=true WHERE sync_lease_until IS NOT NULL;
+UPDATE account SET sync_claim=NULL, sync_lease_until=NULL, sync_requested=true WHERE sync_lease_until IS NOT NULL;
 SQL
 }
 docker rm -f "$project-mail" >/dev/null
@@ -505,6 +506,72 @@ SQL
 )" 0
 run_phase replicas_done
 docker rm -f "$project-replica" "$project-mail" >/dev/null
+forget_syncs
+# Synchronizations are protected by claims as well. The claim is short, so that a synchronization can outlast it while
+# its IMAP session waits for less than 30 seconds: GreenMail ends a session that has been quiet for longer.
+start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=9
+crash_account() { as_owner <<SQL
+SELECT $1 FROM account WHERE email='crash@example.test';
+SQL
+}
+# rules_blocked SECONDS [SQL]: a synchronization that has found new mail waits before it reads the rules.
+rules_blocked() { as_owner >/dev/null <<SQL
+BEGIN;
+LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep($1);
+${2:-}
+COMMIT;
+SQL
+}
+run_phase sync_crash_start
+docker kill "$project-mail" >/dev/null
+expect 'the account of a killed synchronization' "$(crash_account "status, sync_claim IS NOT NULL")" 'syncing|t'
+docker start "$project-mail" >/dev/null
+run_phase sync_crashed
+rules_blocked 20 &
+holder=$!
+sleep 1
+run_phase sync_request
+sleep 3
+claim=$(crash_account sync_claim)
+sleep 12
+expect 'the claim of a long synchronization' "$(crash_account "sync_claim='$claim', sync_lease_until > clock_timestamp()")" 't|t'
+wait "$holder"
+run_phase sync_kept
+rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
+holder=$!
+sleep 1
+run_phase sync_request
+wait "$holder"
+sleep 5
+run_phase sync_lost
+expect 'an account that another synchronization took over' "$(crash_account "status, sync_claim IS NOT NULL, sync_lease_until > clock_timestamp(),
+    (SELECT rules_applied FROM message m WHERE m.account_id=account.id AND subject='Sync rule lost')")" 'syncing|t|t|f'
+run_phase sync_taken_over
+# Another synchronization takes the claim while the COPY of a move without MOVE is outstanding.
+run_phase sync_move_start
+as_owner >/dev/null <<SQL
+UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '20 seconds' WHERE email='crash@example.test';
+SQL
+run_phase sync_move_lost
+run_phase sync_move_revalidated
+run_phase sync_move_finished
+# A pass recorded its move and stopped before the COPY.
+rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
+holder=$!
+sleep 1
+run_phase sync_twin_start
+run_phase sync_request
+wait "$holder"
+run_phase sync_twin_kept
+rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
+holder=$!
+sleep 1
+run_phase sync_crowd_start
+run_phase sync_request
+wait "$holder"
+run_phase sync_crowd_kept
+docker rm -f "$project-mail" >/dev/null
 forget_syncs
 start_mail
 run_phase restarted

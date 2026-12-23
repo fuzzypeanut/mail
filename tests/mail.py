@@ -10,6 +10,7 @@ import imaplib
 import json
 import os
 from pathlib import Path
+import re
 import smtplib
 import ssl
 import subprocess
@@ -29,7 +30,7 @@ other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 WORKLOAD = "fp.workload." + "0" * 64
 base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
-PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf")}
+PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf", "crash")}
 # Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
 LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
 
@@ -177,7 +178,46 @@ def server_messages(user, folder="INBOX", search="ALL"):
             messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
         return messages
     finally:
-        connection.logout()
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass  # A failure inside the block is the one worth reporting.
+
+def subjects_of(connection, search):
+    """Subjects of the Inbox messages SEARCH finds, one per UID found, in one FETCH of their Subject headers. None if a
+    command failed or the FETCH did not answer for every UID found, so an incomplete answer never counts."""
+    if connection.select("INBOX")[0] != "OK":
+        return None
+    status, data = connection.uid("SEARCH", None, search)
+    if status != "OK":
+        return None
+    uids = set(data[0].split())
+    if not uids:
+        return []
+    status, fetched = connection.uid("FETCH", b",".join(sorted(uids)), "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+    if status != "OK":
+        return None
+    subjects = {}
+    for part in fetched:
+        if isinstance(part, tuple) and (uid := re.search(rb"\bUID (\d+)", part[0])):
+            subjects[uid[1]] = email.message_from_bytes(part[1], policy=email.policy.default)["Subject"]
+    return list(subjects.values()) if set(subjects) == uids else None
+
+def server_subjects(user, search):
+    """subjects_of for USER. None if the fixture dropped the connection, which a polling caller retries."""
+    try:
+        connection = imap_login(user)
+    except (imaplib.IMAP4.abort, OSError):
+        return None
+    try:
+        return subjects_of(connection, search)
+    except (imaplib.IMAP4.abort, OSError):
+        return None
+    finally:
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
 
 def wait(predicate, what, seconds=90, interval=1.0):
     deadline = time.time() + seconds
@@ -1722,6 +1762,138 @@ def largest_due():
     assert sum(e[2] == "body" for e in log) == 8, log
     print("PASS eight messages of the largest size, due at once, were each delivered once")
 
+def crash_messages():
+    return {m["subject"]: m for m in api("GET", "/messages", params={"view": "all", "account": load_state()["crash"], "limit": 50})["items"]}
+
+def crash_flagged(subject):
+    return any(m[2]["Subject"] == subject for m in server_messages("crash", search="FLAGGED"))
+
+def sync_crash_start():
+    """The relay holds the login of a synchronization, which the runner then kills."""
+    greenmail("POST", "/api/user", dict(email="crash@example.test", login="crash@example.test", password=PASSWORDS["crash"]))
+    account = api("POST", "/accounts", dict(displayName="Crash", email="crash@example.test", provider="counted", username="crash@example.test",
+                  password=PASSWORDS["crash"], sentCopy="server"), expected=201)["id"]
+    save_state(crash=account)
+    settled(account)
+    smtp_send("bob", message("Sync after a crash", to=("crash",)))
+    before = relay_control("/counts").get("held", 0)
+    relay_control("/hold/crash@example.test")
+    sync(account)
+    wait(lambda: relay_control("/counts").get("held", 0) > before, "a held login", 30, 0.2)
+
+def sync_crashed():
+    relay_control("/release/crash@example.test")
+    wait(ready, "Mail")
+    wait(lambda: "Sync after a crash" in crash_messages(), "new mail after a crash", 45)
+    wait(lambda: account_status(load_state()["crash"])["status"] == "connected", "a completed sync", 30)
+    print("PASS a mailbox whose synchronization was killed received its new mail once the claim had expired")
+    api("PUT", "/rules", dict(rules=[dict(id=str(uuid4()), name="Star", conditions=[dict(field="subject", op="contains", value="Sync rule")], actions=dict(star=True))]),
+        params={"account": load_state()["crash"]}, headers={"If-Match": '"0"'})
+    smtp_send("bob", message("Sync rule kept", to=("crash",)))
+
+def sync_request():
+    sync(load_state()["crash"])
+
+def sync_kept():
+    wait(lambda: crash_flagged("Sync rule kept"), "the rule", 30)
+    settled(load_state()["crash"])
+    print("PASS a synchronization that lasts longer than its claim keeps the account")
+    smtp_send("bob", message("Sync rule lost", to=("crash",)))
+
+def sync_lost():
+    assert not crash_flagged("Sync rule lost"), "a synchronization without its claim changed the mail server"
+
+def sync_taken_over():
+    wait(lambda: crash_flagged("Sync rule lost"), "the rule", 60)
+    settled(load_state()["crash"])
+    print("PASS a synchronization that lost its claim changed neither the mail server nor the account, and the next one finished the work")
+
+def sync_move_start():
+    """Without MOVE, a rule's move is a COPY, the deleted flag and EXPUNGE. The relay holds the COPY."""
+    account = load_state()["crash"]
+    moved = api("POST", "/folders", dict(account=account, name="Moved"))["id"]
+    revision = api("GET", "/rules", params={"account": account})["revision"]
+    api("PUT", "/rules", dict(rules=[dict(id=str(uuid4()), name="Move", conditions=[dict(field="subject", op="contains", value="Sync move")],
+        actions=dict(folder=moved))]), params={"account": account}, headers={"If-Match": f'"{revision}"'})
+    settled(account)
+    relay_control("/imap/nomove/crash@example.test")
+    relay_control("/imap/holdcopy/crash@example.test")
+    smtp_send("bob", message("Sync move", to=("crash",)))
+    sync(account)
+    wait(lambda: relay_control("/counts").get("crash@example.test", {}).get("copies", 0) >= 1, "a held COPY", 45, 0.2)
+
+def sync_move_lost():
+    relay_control("/imap/releasecopy/crash@example.test")
+    time.sleep(5)
+    after = relay_control("/counts")["crash@example.test"]["afterCopy"]
+    assert not any(c.startswith(("UID STORE", "STORE", "UID EXPUNGE", "EXPUNGE")) for c in after), after
+    assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the message left the Inbox"
+    print("PASS a synchronization that lost its claim during a COPY sent neither the deleted flag nor EXPUNGE")
+    relay_control("/imap/revalidate/crash@example.test")
+
+def sync_move_revalidated():
+    """The next pass checks the target for the copy, then finds the Inbox rebuilt when it selects it again."""
+    wait(lambda: relay_control("/counts")["crash@example.test"].get("revalidated", 0) >= 1, "a changed UIDVALIDITY", 60)
+    time.sleep(3)
+    relay_control("/imap/norevalidate/crash@example.test")
+    after = relay_control("/counts")["crash@example.test"]["afterRevalidate"]
+    assert not any(c.startswith(("UID COPY", "UID STORE", "STORE", "UID EXPUNGE", "EXPUNGE", "UID MOVE")) for c in after), after
+    assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the message left the Inbox"
+    print("PASS a retried move whose Inbox changed its UIDVALIDITY changed nothing on the server")
+
+def sync_move_finished():
+    sync(load_state()["crash"])
+    wait(lambda: not any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the move", 180)
+    copies = [m for m in server_messages("crash", folder="Moved") if m[2]["Subject"] == "Sync move"]
+    assert len(copies) == 1, len(copies)
+    settled(load_state()["crash"])
+    print("PASS the next synchronization completed the move without MOVE and without a second copy")
+
+def sync_twin_start():
+    """The target already holds a different message with the same Message-ID when a move is retried."""
+    original = message("Sync move twin", to=("crash",), body="Original")
+    twin = message("Sync move twin", to=("crash",), body="Unrelated")
+    twin.replace_header("Message-ID", original["Message-ID"])
+    connection = imap_login("crash")
+    try:
+        assert connection.append('"Moved"', None, None, twin.as_bytes())[0] == "OK"
+    finally:
+        connection.logout()
+    save_state(lookups=relay_control("/counts")["crash@example.test"]["lookups"])
+    smtp_send("bob", original)
+
+def sync_twin_kept():
+    wait(lambda: not any(m[2]["Subject"] == "Sync move twin" for m in server_messages("crash")), "the move", 60)
+    bodies = sorted(m[2].get_content().strip() for m in server_messages("crash", folder="Moved") if m[2]["Subject"] == "Sync move twin")
+    assert bodies == ["Original", "Unrelated"], bodies
+    assert relay_control("/counts")["crash@example.test"]["lookups"] > load_state()["lookups"], "the move was not treated as retried"
+    settled(load_state()["crash"])
+    print("PASS a retried move copied a message whose Message-ID a different message in the target already had, and both remain")
+
+def sync_crowd_start():
+    """The target holds more large messages with the Message-ID than a retried move compares."""
+    original = message("Sync move crowd", to=("crash",), body="Original")
+    connection = imap_login("crash")
+    try:
+        for n in range(6):
+            twin = message("Sync move crowd", to=("crash",), body=f"Unrelated {n}\n" + "x" * (1 << 20))
+            twin.replace_header("Message-ID", original["Message-ID"])
+            assert connection.append('"Moved"', None, None, twin.as_bytes())[0] == "OK"
+    finally:
+        connection.logout()
+    save_state(lookups=relay_control("/counts")["crash@example.test"]["lookups"])
+    smtp_send("bob", original)
+
+def sync_crowd_kept():
+    wait(lambda: relay_control("/counts")["crash@example.test"]["lookups"] > load_state()["lookups"], "the retried move", 60)
+    settled(load_state()["crash"])
+    assert any(m[2]["Subject"] == "Sync move crowd" for m in server_messages("crash")), "the message left the Inbox"
+    assert sum(m[2]["Subject"] == "Sync move crowd" for m in server_messages("crash", folder="Moved")) == 6, "a copy was made"
+    smtp_send("bob", message("Crowd neighbour"))
+    sync(load_state()["account"])
+    wait(lambda: api("GET", "/messages", params={"view": "all", "q": "Crowd neighbour"})["items"], "another account's mail", 150)
+    print("PASS a retried move with too many candidates to compare neither copied nor removed the message, and other accounts kept synchronizing")
+
 def restarted():
     wait(ready, "Mail")
 
@@ -1732,15 +1904,44 @@ def replicas_send():
     assert time.time() < at, "the messages were not ready in time"
 
 def replicas_part():
-    wait(lambda: sum(m[2]["Subject"].startswith("Replica ") for m in server_messages("bob", search='SUBJECT "Replica"')) >= 40, "part of the messages", 240, 0.2)
+    wait(lambda: sum(s.startswith("Replica ") for s in server_subjects("bob", 'SUBJECT "Replica"') or ()) >= 40, "part of the messages", 240, 0.2)
 
 def replicas_done():
-    count = lambda: {m[2]["Subject"] for m in server_messages("bob", search='SUBJECT "Replica"')}
-    wait(lambda: len(count()) >= 200 - 8, "the messages", 240)
+    wait(lambda: len(set(server_subjects("bob", 'SUBJECT "Replica"') or ()) & REPLICAS) >= 200 - 8, "the messages", 240)
     time.sleep(10)
-    subjects = [m[2]["Subject"] for m in server_messages("bob", search='SUBJECT "Replica"')]
-    assert len(subjects) == len(set(subjects)), "a message was delivered twice"
+    subjects = wait(lambda: server_subjects("bob", 'SUBJECT "Replica"'), "the delivered messages", 60)
+    check_replicas(subjects)
     print(f"PASS two replicas delivered {len(subjects)} of 200 messages, none of them twice, with one replica killed part-way")
+
+REPLICAS = {f"Replica {n:03d}" for n in range(200)}
+
+def check_replicas(subjects):
+    """One complete snapshot: at least 192 of the expected messages, and none of them twice."""
+    assert len(subjects) == len(set(subjects)), "a message was delivered twice"
+    assert len(set(subjects) & REPLICAS) >= 200 - 8, f"only {len(set(subjects) & REPLICAS)} of the messages"
+
+def harness():
+    """The harness's own checks, without fixtures: an incomplete or duplicated answer never passes."""
+    class Fake:
+        def __init__(self, uids, parts):
+            self.uids, self.parts = uids, parts
+        def select(self, _):
+            return "OK", [b"200"]
+        def uid(self, command, *_):
+            return ("OK", [b" ".join(self.uids)]) if command == "SEARCH" else ("OK", self.parts)
+    part = lambda uid, subject: (b"%d (UID %d BODY[HEADER.FIELDS (SUBJECT)] {9}" % (uid, uid), f"Subject: {subject}\r\n\r\n".encode())
+    every = [part(n + 1, f"Replica {n:03d}") for n in range(200)]
+    uids = [b"%d" % (n + 1) for n in range(200)]
+    assert len(subjects_of(Fake(uids, every), "ALL")) == 200
+    assert subjects_of(Fake(uids, every[:1]), "ALL") is None, "a partial FETCH counted"
+    check_replicas(subjects_of(Fake(uids, every), "ALL"))
+    for subjects, why in ((["Replica 000"], "partial"), ([f"Replica {n:03d}" for n in range(200)] + ["Replica 007"], "duplicate")):
+        try:
+            check_replicas(subjects)
+        except AssertionError:
+            continue
+        raise AssertionError(f"a {why} delivery passed")
+    print("PASS the replica check refuses a partial answer and a duplicate delivery")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
@@ -2049,7 +2250,7 @@ def ui_verify():
     assert not [m for m in server_messages("bob") if m[2]["Subject"] == "Undo me"]
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
-phases = dict(sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,
@@ -2062,7 +2263,8 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
-              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
+              sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,
+              sync_taken_over=sync_taken_over, sync_move_start=sync_move_start, sync_move_lost=sync_move_lost, sync_move_finished=sync_move_finished, sync_move_revalidated=sync_move_revalidated, sync_twin_start=sync_twin_start, sync_twin_kept=sync_twin_kept, sync_crowd_start=sync_crowd_start, sync_crowd_kept=sync_crowd_kept, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,

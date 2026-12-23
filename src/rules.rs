@@ -177,26 +177,80 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     Ok(([(header::ETAG, format!("\"{next}\""))], Json(json!({"revision": next, "rules": input.rules}))).into_response())
 }
 
+/// At most this many target messages with the Message-ID are examined, each at most this large.
+const VERIFY_CANDIDATES: usize = 5;
+const VERIFY_BYTES: u32 = 32 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum Earlier { Copied, Absent, Unresolved }
+
+fn unresolved(why: &str) { eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox: {why}") }
+
+/// The target messages worth comparing: those the size of the source. None if the source's or a candidate's size is
+/// missing, or there are too many candidates, or they are too large to compare.
+fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: Option<u32>) -> Option<Vec<u32>> {
+    let size = size?;
+    if found.len() > VERIFY_CANDIDATES || found.iter().any(|u| !sizes.contains_key(u)) { return None }
+    let same: Vec<u32> = found.iter().copied().filter(|u| sizes[u] == size).collect();
+    if !same.is_empty() && size > VERIFY_BYTES { return None }
+    Some(same)
+}
+
+/// The digest of one message's full content, or None if the server returned less than the size it reported.
+async fn digest(connection: &mut imap::Connection, uid: u32, size: u32) -> Result<Option<[u8; 32]>, Failure> {
+    use sha2::{Digest, Sha256};
+    let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
+    Ok(fetched.iter().find(|f| f.uid == Some(uid))
+        .and_then(|f| f.body().filter(|b| complete(b, size) || {
+            eprintln!("mail rules: a message read {} bytes where the server reported {size}", b.len());
+            false
+        }).map(|b| Sha256::digest(b).into())))
+}
+
+/// A read is incomplete when it holds less than the reported size. Some servers report less than they send (GreenMail
+/// reports the size of the body alone), which is not a truncation.
+fn complete(body: &[u8], size: u32) -> bool {
+    u32::try_from(body.len()).is_ok_and(|len| len >= size)
+}
+
+/// Whether an earlier COPY reached the target, given the digests of the target messages of the source's size. The copy
+/// is absent only if no target message has that size. One of that size with other content may be a twin or a partial
+/// read, so the outcome is then unresolved.
+fn judge(source: Option<[u8; 32]>, candidates: &[Option<[u8; 32]>]) -> Earlier {
+    if candidates.is_empty() { return Earlier::Absent }
+    let (Some(source), true) = (source, candidates.iter().all(Option::is_some)) else { return Earlier::Unresolved };
+    if candidates.contains(&Some(source)) { Earlier::Copied } else { Earlier::Unresolved }
+}
+
+/// A Message-ID that can be sent as an IMAP quoted string.
+fn searchable(message_id: &str) -> bool {
+    !message_id.is_empty() && message_id.len() <= 998 && message_id.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+}
+
 fn database(error: sqlx::Error) -> Failure { eprintln!("mail rules database error: {error}"); Failure::Protocol }
 
-/// Apply rules to pending Inbox messages. The Inbox must be selected on `connection`.
-pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap::Connection) -> Result<(), Failure> {
+/// Apply rules to pending Inbox messages. The Inbox must be selected on `connection`, with `uidvalidity`.
+pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity: i64, connection: &mut imap::Connection) -> Result<(), Failure> {
+    let account = held.account.id;
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
-    let rows: Vec<(Uuid, i64, String, String, String, Value)> = sqlx::query_as("SELECT id, uid, from_name, from_address, subject, recipients
-        FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
+    let rows: Vec<(Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT id, uid,
+        from_name, from_address, subject, recipients, message_id, move_target FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
     if rows.is_empty() { return Ok(()) }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     if rules.is_empty() {
-        sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&app.db).await.map_err(database)?;
-        return Ok(());
+        let mut tx = held.begin(app).await?;
+        sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&mut *tx).await.map_err(database)?;
+        return tx.commit().await.map_err(database);
     }
     let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
     let mut stores: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
-    let mut moves: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
-    for (id, uid, from_name, from_address, subject, recipients) in rows {
+    let mut moves: BTreeMap<(Uuid, String), Vec<(Uuid, u32)>> = BTreeMap::new();
+    let mut earlier: BTreeMap<Uuid, (Option<String>, Option<Uuid>)> = BTreeMap::new();
+    for (id, uid, from_name, from_address, subject, recipients, message_id, move_target) in rows {
+        earlier.insert(id, (message_id, move_target));
         let addresses = ["to", "cc"].iter().flat_map(|k| recipients[*k].as_array().cloned().unwrap_or_default())
             .flat_map(|m| [m["address"].as_str().unwrap_or("").to_lowercase(), m["name"].as_str().unwrap_or("").to_lowercase()]).collect();
         let facts = Facts { from_name: Some(from_name.to_lowercase()), from_address: Some(from_address.to_lowercase()), subject: Some(subject.to_lowercase()),
@@ -206,25 +260,106 @@ pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap:
         if action.mark_read { stores.entry("+FLAGS.SILENT (\\Seen)".into()).or_default().push(item) }
         if action.star { stores.entry("+FLAGS.SILENT (\\Flagged)".into()).or_default().push(item) }
         for label in labels { stores.entry(format!("+FLAGS.SILENT ({label})")).or_default().push(item) }
-        if let Some(name) = action.folder.and_then(|f| folders.get(&f)) { moves.entry(name.clone()).or_default().push(item) }
+        if let Some((folder, name)) = action.folder.and_then(|f| folders.get_key_value(&f)) { moves.entry((*folder, name.clone())).or_default().push(item) }
     }
     for (change, items) in &stores {
+        held.confirm(app).await?;
         imap::store(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), change).await?;
     }
     let mut moved = Vec::new();
-    for (target, items) in &moves {
-        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target).await?;
-        moved.extend(items.iter().map(|i| i.0));
+    for ((folder, target), items) in &moves {
+        if connection.move_supported {
+            imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
+            moved.extend(items.iter().map(|i| i.0));
+            continue;
+        }
+        // Without MOVE, a COPY whose pass did not finish may already have reached the target. Such messages are only removed
+        // from the Inbox if the target holds their Message-ID; if that can't be established they stay in the Inbox.
+        let (retried, mut fresh): (Vec<_>, Vec<_>) = items.iter().copied().partition(|i| earlier[&i.0].1 == Some(*folder));
+        let mut copied = Vec::new();
+        if !retried.is_empty() {
+            // A target message counts as the copy only if it has the same Message-ID and the same content. Messages are
+            // compared one at a time by digest, and only when few candidates of the right size exist.
+            // The sizes of the Inbox messages, read now: a cached size may be missing.
+            let sizes: std::collections::HashMap<u32, u32> = imap::fetch(connection, &retried.iter().map(|i| i.1).collect::<Vec<_>>(), "(UID RFC822.SIZE)")
+                .await?.iter().filter_map(|f| Some((f.uid?, f.size?))).collect();
+            imap::select(connection, target).await?;
+            let mut pending = Vec::new();
+            for item in retried {
+                let (message_id, _) = &earlier[&item.0];
+                let size = sizes.get(&item.1).copied();
+                let Some(message_id) = message_id.as_deref().filter(|m| searchable(m)) else { unresolved("no searchable Message-ID"); continue };
+                let found: Vec<u32> = imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.into_iter().collect();
+                if found.is_empty() { fresh.push(item); continue }
+                let sizes = if found.len() <= VERIFY_CANDIDATES { imap::fetch(connection, &found, "(UID RFC822.SIZE)").await? } else { Vec::new() };
+                let Some(shortlist) = shortlist(&found, &sizes.iter().filter_map(|f| Some((f.uid?, f.size?))).collect(), size) else { unresolved("too many, too large or unsized candidates"); continue };
+                let mut digests = Vec::new();
+                for uid in &shortlist { digests.push(digest(connection, *uid, size.unwrap_or(0)).await?) }
+                pending.push((item, digests, size));
+            }
+            // The Inbox UIDs are only meaningful in the validity epoch this pass read them in.
+            if imap::select(connection, folders.get(&inbox).ok_or(Failure::Protocol)?).await?.uidvalidity as i64 != uidvalidity {
+                return Err(Failure::Protocol)
+            }
+            for (item, digests, size) in pending {
+                let source = match (digests.is_empty(), size) { (false, Some(size)) => digest(connection, item.1, size).await?, _ => None };
+                match judge(source, &digests) {
+                    Earlier::Copied => copied.push(item),
+                    Earlier::Absent => fresh.push(item),
+                    Earlier::Unresolved => unresolved("a message could not be read completely"),
+                }
+            }
+        }
+        let mut tx = held.begin(app).await?;
+        sqlx::query("UPDATE message SET move_target=$2 WHERE id = ANY($1)").bind(fresh.iter().map(|i| i.0).collect::<Vec<_>>()).bind(folder)
+            .execute(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        imap::move_to(connection, &fresh.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
+        imap::delete_confirmed(connection, &copied.iter().map(|i| i.1).collect::<Vec<_>>(), || held.confirm(app)).await?;
+        moved.extend(fresh.iter().chain(&copied).map(|i| i.0));
     }
     // Recording completion after the server operations makes a retried pass idempotent.
-    sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&app.db).await.map_err(database)?;
-    sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&moved).execute(&app.db).await.map_err(database)?;
-    Ok(())
+    let mut tx = held.begin(app).await?;
+    sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&mut *tx).await.map_err(database)?;
+    sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&moved).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retried_moves_are_judged_only_on_complete_reads() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(judge(None, &[]), Earlier::Absent);
+        assert_eq!(judge(Some(a), &[Some(b), Some(a)]), Earlier::Copied);
+        assert_eq!(judge(Some(a), &[Some(b)]), Earlier::Unresolved, "the same size, other content: a twin or a short read");
+        assert_eq!(judge(Some(a), &[Some(b), None]), Earlier::Unresolved, "a missing candidate body");
+        assert_eq!(judge(None, &[Some(a)]), Earlier::Unresolved, "a missing source body");
+        let sizes = std::collections::HashMap::from([(1, 10), (2, 11), (3, 10)]);
+        assert_eq!(shortlist(&[1, 2, 3], &sizes, Some(10)), Some(vec![1, 3]));
+        assert_eq!(shortlist(&[1, 2], &sizes, Some(12)), Some(vec![]));
+        assert_eq!(shortlist(&[1, 2], &sizes, None), None, "a missing source size");
+        assert_eq!(shortlist(&[1, 4], &sizes, Some(10)), None, "a missing candidate size");
+        assert_eq!(shortlist(&[1, 2, 3, 4, 5, 6], &sizes, Some(10)), None, "too many candidates");
+        let large = std::collections::HashMap::from([(1, VERIFY_BYTES + 1)]);
+        assert_eq!(shortlist(&[1], &large, Some(VERIFY_BYTES + 1)), None, "too large");
+    }
+
+    #[test]
+    fn short_reads_are_incomplete() {
+        // Two messages of the same size with a common prefix can come back as the same short read.
+        assert!(!complete(b"", 10) && !complete(b"Subject: a", 20), "a short read");
+        assert!(complete(b"abc", 3));
+        assert!(complete(b"Subject: a\r\n\r\nHello", 5), "a server that reports the body's size alone");
+    }
+
+    #[test]
+    fn only_plain_message_ids_are_searched() {
+        assert!(searchable("<a.b@example.test>"));
+        for id in ["", "<a\"b@example.test>", "<a\\b@example.test>", "<a\r\nb@example.test>", "<ä@example.test>"] { assert!(!searchable(id), "{id:?}") }
+    }
 
     const FOLDERS: [Uuid; 3] = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
     fn rule(name: &str, matching: &str, conditions: &[(&str, &str, &str)], folder: Option<usize>, stop: bool) -> Rule {

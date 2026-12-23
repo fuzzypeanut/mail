@@ -29,7 +29,7 @@ const BODY_CLAIM: i64 = 6 * 60;
 /// Time limits of a delivery. Tests may shorten them; nothing can lengthen them.
 pub struct Limits {
     /// A claim that is not renewed for this long is recovered.
-    claim: Duration,
+    pub claim: Duration,
     /// All steps before the message body.
     envelope: Duration,
     content: Arc<tokio::sync::Semaphore>,
@@ -353,16 +353,16 @@ async fn renew(app: &App, submission: Uuid, claim: Uuid) -> Result<bool, sqlx::E
         .bind(submission).bind(claim).bind(app.sending.claim.as_secs_f64()).execute(&app.db).await?.rows_affected() == 1)
 }
 
-/// Keep renewing a claim. Returns only when it has been lost, so whoever holds it must stop.
-async fn hold(app: &App, submission: Uuid, claim: Uuid) {
+/// Keep renewing a claim that lasts `period`. Returns only when it has been lost, so whoever holds it must stop.
+pub async fn hold<F: Future<Output = Result<bool, sqlx::Error>>>(period: Duration, renew: impl Fn() -> F) {
     let mut renewed = std::time::Instant::now();
     loop {
-        tokio::time::sleep(app.sending.claim / 3).await;
-        match renew(app, submission, claim).await {
+        tokio::time::sleep(period / 3).await;
+        match renew().await {
             Ok(true) => renewed = std::time::Instant::now(),
             Ok(false) => return,
             // Without the database nobody can take the claim either, but it may have expired by the time it is back.
-            Err(_) if renewed.elapsed() > app.sending.claim => return,
+            Err(_) if renewed.elapsed() > period => return,
             Err(_) => {}
         }
     }
@@ -399,7 +399,7 @@ async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
     // A delivery that has lost its claim is dropped with its connection, and another worker decides what happens next.
     let end = tokio::select! {
         end = attempt(app, &job) => end?,
-        _ = hold(app, job.id, job.claim) => return Ok(()),
+        _ = hold(app.sending.claim, || renew(app, job.id, job.claim)) => return Ok(()),
     };
     if let Some((status, code, retry_in)) = end { return settle(app, &job, status, code, retry_in).await }
     // Back to waiting for authorization. The interrupted attempt does not count.
@@ -510,7 +510,7 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         // A search that is started again meanwhile (resent or renewed credentials) takes the claim away.
         let looked = tokio::select! {
             looked = reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5)) => looked,
-            _ = hold(app, id, claim) => continue,
+            _ = hold(app.sending.claim, || renew(app, id, claim)) => continue,
         };
         let (state, wait, failures) = match looked {
             Ok(Some(state)) => (Some(state), 0, 0),

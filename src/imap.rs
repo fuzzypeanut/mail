@@ -1,6 +1,6 @@
 //! IMAP adapter over `async-imap` with pinned, policy-checked TLS connections.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, future::Future, time::Duration};
 use async_imap::{Client, types::{Fetch, Flag, NameAttribute}};
 use futures::TryStreamExt;
 use tokio::{net::TcpStream, time::timeout};
@@ -194,20 +194,41 @@ pub async fn store(connection: &mut Connection, uids: &[u32], change: &str) -> R
     within(async { connection.session.uid_store(&set, change).await?.try_collect::<Vec<_>>().await }).await.map(|_| ())
 }
 
-pub async fn move_to(connection: &mut Connection, uids: &[u32], target: &str) -> Result<(), Failure> {
+/// Move messages. `confirm` runs before each command that changes the server: MOVE, or without it COPY, the deleted flag
+/// and EXPUNGE, so that a caller that has lost the right to change the mailbox stops between them.
+pub async fn move_to<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32], target: &str,
+    mut confirm: impl FnMut() -> F) -> Result<(), Failure>
+{
     if uids.is_empty() { return Ok(()) }
     let set = uid_set(uids);
+    confirm().await?;
     if connection.move_supported {
         return within(connection.session.uid_mv(&set, target)).await;
     }
     within(connection.session.uid_copy(&set, target)).await?;
-    expunge(connection, uids).await
+    remove(connection, uids, confirm).await
 }
 
 /// Mark deleted and expunge only these UIDs where UIDPLUS allows it.
 pub async fn expunge(connection: &mut Connection, uids: &[u32]) -> Result<(), Failure> {
+    remove(connection, uids, || async { Ok(()) }).await
+}
+
+/// Mark deleted and expunge these UIDs, running `confirm` before each command.
+pub async fn delete_confirmed<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32],
+    confirm: impl FnMut() -> F) -> Result<(), Failure>
+{
+    if uids.is_empty() { return Ok(()) }
+    remove(connection, uids, confirm).await
+}
+
+async fn remove<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32],
+    mut confirm: impl FnMut() -> F) -> Result<(), Failure>
+{
     let set = uid_set(uids);
+    confirm().await?;
     store(connection, uids, "+FLAGS.SILENT (\\Deleted)").await?;
+    confirm().await?;
     if connection.uidplus {
         within(async { connection.session.uid_expunge(&set).await?.try_collect::<Vec<_>>().await }).await.map(|_| ())
     } else {
