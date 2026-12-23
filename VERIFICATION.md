@@ -84,6 +84,7 @@ A claim on a submission has a token (migration `0010`). Renewing it, starting th
 | Message body | 5 minutes, as before |
 | Content in memory | 96 MiB per replica |
 
+- **After a crash:** a delivery that was before its body is tried again within 2 minutes. One that was in its body keeps its claim for 6 minutes and then becomes `unknown`. Until then its account sends nothing else, because Mail can't tell whether the server is still receiving that message.
 - **Loops:** a free slot is filled without waiting for other deliveries. Refusals (PRD 0064) and expired claims are handled every 2 seconds, also when every slot is taken. Sent-copy lookups have their own loop.
 - **Memory:** content is read and written in parts of 1 MiB, and large messages are put together one at a time. Read whole, eight messages of the largest size took Mail to 421 MB. Before this change, queueing a single one ended Mail in CI, in its 256 MiB container.
 
