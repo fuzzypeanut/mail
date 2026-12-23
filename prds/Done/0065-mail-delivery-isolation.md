@@ -1,6 +1,6 @@
 # PRD 0065 — Mail: isolate slow deliveries
 
-Status: **Not started; proposed 2026-12-22.** A defect fix to the [Mail PRD](../Done/0011-mail-proposal.md), which holds the shared context, data and transport boundaries and security obligations. The limits below are proposals to confirm by measurement.
+Status: **Done** (2026-12-23, implemented and verified in CI). Evidence: [Mail verification](../../VERIFICATION.md#independent-deliveries-prd-0065). A defect fix to the [Mail PRD](0011-mail-proposal.md), which holds the shared context, data and transport boundaries and security obligations. The limits below were implemented and checked by the service and performance suites; the evidence has the measurements.
 
 ## Problem
 

@@ -8,7 +8,7 @@ Deliver independently implemented, native Rust native mailbox storage and delive
 
 ## Entry dependencies
 
-[0074](./0074-mail-authentication-and-channel-security.md), [0077](./0077-mail-durable-outbound-delivery-and-queue-engine.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0074](./0074-mail-authentication-and-channel-security.md), [0077](./0077-mail-durable-outbound-delivery-and-queue-engine.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow Mail's 0052 R-7 cleanup and 0062–0065 requirements before hosting implementation. This repository is the only implementation source; do not modify or synchronize the former internal Mail tree. Inventory and planning remain independent of cleanup.
 
 ## Design and boundaries
 
