@@ -1,6 +1,6 @@
 # PRD 0067 — Mail: settings levels and blocked senders
 
-Status: **Not started; proposed 2026-12-22.** The first complete use of [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md), which it depends on. The [Mail PRD](../Done/0011-mail-proposal.md) holds the shared context and security obligations.
+Status: **In progress; proposed 2026-12-22.** The matching of entries (B-1) and the rule check (B-15) exist with unit tests; nothing uses the lists yet. Storing them, moving mail, the interface and the administrator's lookup need settings v1. The first complete use of [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md), which it depends on. The [Mail PRD](../Done/0011-mail-proposal.md) holds the shared context and security obligations.
 
 ## Goal
 

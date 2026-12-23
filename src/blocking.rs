@@ -1,0 +1,129 @@
+//! Blocked senders (PRD 0067): what an entry matches, and which levels block an address. Storage, permissions and moving
+//! mail to Junk follow with the settings contract of PRD 0066.
+#![cfg_attr(not(test), expect(dead_code, reason = "used once settings v1 (PRD 0066) stores the lists"))]
+
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level { Server, Organization, Personal }
+
+/// The domain in its ASCII form, lower case. None if it can't be a mail domain.
+fn domain(value: &str) -> Option<String> {
+    // IDNA maps other full stops, such as the ideographic one, so the root dot can appear only afterwards.
+    let ascii = idna::domain_to_ascii(value.trim()).ok()?;
+    let ascii = ascii.trim_end_matches('.').to_owned();
+    // A single label is a whole top-level domain or a typing error, never one sender's domain.
+    (ascii.contains('.') && crate::net::valid_host(&ascii)).then_some(ascii)
+}
+
+/// An entry as it is stored and compared: `person@example.com` or `example.com`. None if it is neither.
+pub fn entry(value: &str) -> Option<String> {
+    let value = value.trim();
+    match value.rsplit_once('@') {
+        None => domain(value),
+        Some((local, host)) => {
+            let local = local.to_lowercase();
+            if local.is_empty() || local.len() > 64 || local.contains('@') || local.chars().any(|c| c.is_whitespace() || c.is_control()) { return None }
+            Some(format!("{local}@{}", domain(host)?))
+        }
+    }
+}
+
+/// The entries that would block a sender: the address, its domain and every parent domain.
+fn candidates(address: &str) -> Vec<String> {
+    let Some((local, host)) = address.trim().rsplit_once('@') else { return Vec::new() };
+    // A sender can write anything in From. If the domain as a whole is not valid, its labels are converted one by one, so
+    // that an invalid name below a blocked domain still belongs to it.
+    let host = idna::domain_to_ascii(host).unwrap_or_else(|_| host.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+        .map(|label| idna::domain_to_ascii(label).unwrap_or_else(|_| label.to_lowercase())).collect::<Vec<_>>().join("."));
+    let host = host.trim_end_matches('.').to_owned();
+    let mut found = vec![format!("{}@{host}", local.to_lowercase())];
+    let mut rest = host.as_str();
+    loop {
+        found.push(rest.to_owned());
+        match rest.split_once('.') { Some((_, parent)) => rest = parent, None => return found }
+    }
+}
+
+/// The lists that apply to a mailbox, one for each level.
+#[derive(Default)]
+pub struct Lists { server: BTreeSet<String>, organization: BTreeSet<String>, personal: BTreeSet<String> }
+
+impl Lists {
+    /// Entries as `entry` returned them.
+    pub fn new(server: Vec<String>, organization: Vec<String>, personal: Vec<String>) -> Lists {
+        Lists { server: server.into_iter().collect(), organization: organization.into_iter().collect(), personal: personal.into_iter().collect() }
+    }
+
+    /// Every entry that blocks one of the From addresses, with its level. All levels add together.
+    pub fn blocking<'a>(&self, from: impl IntoIterator<Item = &'a str>) -> Vec<(Level, String)> {
+        let mut found = Vec::new();
+        for candidate in from.into_iter().flat_map(candidates).collect::<BTreeSet<_>>() {
+            for (level, list) in [(Level::Server, &self.server), (Level::Organization, &self.organization), (Level::Personal, &self.personal)] {
+                if list.contains(&candidate) { found.push((level, candidate.clone())) }
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocks(value: &str, sender: &str) -> bool {
+        !Lists::new(vec![], vec![], vec![entry(value).expect(value)]).blocking([sender]).is_empty()
+    }
+
+    #[test]
+    fn entries_match_addresses_and_domains_with_their_subdomains() {
+        for (value, sender) in [
+            ("spammer.com", "a@spammer.com"), ("spammer.com", "a@mail.spammer.com"), ("spammer.com", "a@x.y.spammer.com"),
+            ("Spammer.COM.", "A@MAIL.spammer.com"), ("mail.spammer.com", "a@mail.spammer.com"),
+            ("Bad.Person@Example.com", "bad.person@EXAMPLE.com"), ("bad+tag@example.com", "bad+tag@example.com"),
+            // International domains, in either form and any case, and with the full-width dot that IDNA maps.
+            ("bücher.example", "a@xn--bcher-kva.example"), ("xn--bcher-kva.example", "a@BÜCHER.example"), ("bücher.example", "a@news。bücher.example"),
+            ("jürgen@example.com", "JÜRGEN@example.com"),
+            // An invalid name below a blocked domain is still below it.
+            ("spammer.com", "a@under_score.spammer.com"), ("spammer.com", "a@-odd-.spammer.com"), ("spammer.com", "a@xn--a.spammer.com"),
+            ("spammer.com", "\"x@y\"@spammer.com"), ("spammer.com", "a@spammer.com."),
+            // Every full stop that IDNA knows, also as the root dot, in the sender and in the entry.
+            ("spammer.com", "a@spammer.com\u{3002}"), ("spammer.com", "a@mail\u{ff0e}spammer\u{ff61}com\u{ff0e}"), ("spammer.com\u{3002}", "a@spammer.com"),
+            ("bücher.example", "a@xn--a.bücher.example"), ("bücher.example", "a@xn--a\u{3002}BÜCHER.example\u{3002}"), ("xn--bcher-kva.example", "a@xn--a.xn--bcher-kva.example"),
+        ] { assert!(blocks(value, sender), "{value} must match {sender}") }
+        for (value, sender) in [
+            ("spammer.com", "a@notspammer.com"), ("spammer.com", "a@spammer.com.example"), ("spammer.com", "spammer.com@example.com"),
+            ("spammer.com", "a@spammer.co"), ("mail.spammer.com", "a@spammer.com"), ("bad@example.com", "worse@example.com"),
+            ("bad@example.com", "bad@mail.example.com"), ("bad@example.com", "notbad@example.com"), ("bad@example.com", "bad+tag@example.com"),
+            ("bücher.example", "a@bucher.example"), ("bücher.example", "a@xn--a.notbücher.example"), ("spammer.com", "a@xn--a.spammer.com\u{3002}example"),
+            ("spammer.com", "a@notspammer\u{3002}com"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
+        ] { assert!(!blocks(value, sender), "{value} must not match {sender}") }
+    }
+
+    #[test]
+    fn entries_that_are_neither_an_address_nor_a_domain_are_refused() {
+        for value in ["", "  ", "com", "@example.com", "a b@example.com", "a@", "a@com", "a@b@example.com", "exa mple.com", "*.example.com", "https://example.com/", "a@example..com"] {
+            assert_eq!(entry(value), None, "{value:?}");
+        }
+        assert_eq!(entry("a@Spammer.com\u{3002}").as_deref(), Some("a@spammer.com"));
+        assert_eq!(entry(" Bücher.Example. ").as_deref(), Some("xn--bcher-kva.example"));
+    }
+
+    #[test]
+    fn every_level_and_every_from_address_counts() {
+        let lists = Lists::new(vec!["spammer.com".into()], vec!["mail.spammer.com".into()], vec!["me@example.org".into(), "spammer.com".into()]);
+        assert_eq!(lists.blocking(["a@mail.spammer.com"]),
+            [(Level::Organization, "mail.spammer.com".to_owned()), (Level::Server, "spammer.com".into()), (Level::Personal, "spammer.com".into())]);
+        assert_eq!(lists.blocking(["friend@example.com", "ME@example.org"]), [(Level::Personal, "me@example.org".to_owned())]);
+        assert!(lists.blocking(["friend@example.com"]).is_empty() && Lists::default().blocking(["a@spammer.com"]).is_empty());
+    }
+
+    #[test]
+    fn large_lists_are_checked_quickly() {
+        let many = |prefix: &str, n: usize| (0..n).map(|i| format!("{prefix}{i}.example")).collect::<Vec<_>>();
+        let lists = Lists::new(many("s", 10_000), many("o", 10_000), many("p", 1_000));
+        let started = std::time::Instant::now();
+        for i in 0..500 { assert_eq!(lists.blocking([format!("a@x.y.s{}.example", i * 7).as_str()]).len(), 1) }
+        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
+    }
+}
