@@ -149,7 +149,7 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Vec<u8>),
     imap::logout(connection).await;
     let raw = result.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
     if raw.len() > mime::MAX_MESSAGE_BYTES { return Err(TOO_LARGE) }
-    sync::store_body(&app.db, id, &raw).await?;
+    sync::store_body(app.db.begin().await?, id, &raw).await?;
     Ok((located, raw))
 }
 

@@ -5,13 +5,38 @@
 
 use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use serde_json::json;
-use sqlx::Row;
+use sqlx::{FromRow, Row};
 use uuid::Uuid;
 use crate::{App, BACKGROUND_AUTHORIZED, accounts::{self, Account}, imap, mime, net::Failure};
 
 fn database(error: sqlx::Error) -> Failure {
     eprintln!("mail sync database error: {error}");
     Failure::Protocol
+}
+
+/// An account that this process holds while it synchronizes. Another replica takes it over once the claim has expired.
+pub struct Held { pub account: Account, claim: Uuid }
+
+impl Held {
+    /// A transaction that changes the cache. It locks the account's claim, so that nobody can take the account over before
+    /// it ends, and fails when that has already happened.
+    pub async fn begin(&self, app: &App) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Failure> {
+        let mut tx = app.db.begin().await.map_err(database)?;
+        let held = sqlx::query("SELECT FROM account WHERE id=$1 AND sync_claim=$2 FOR SHARE").bind(self.account.id).bind(self.claim)
+            .fetch_optional(&mut *tx).await.map_err(database)?;
+        if held.is_some() { Ok(tx) } else { Err(Failure::Timeout) }
+    }
+
+    /// Extend the claim. False when it has been lost.
+    async fn renew(&self, app: &App) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query("UPDATE account SET sync_lease_until=clock_timestamp() + make_interval(secs => $3) WHERE id=$1 AND sync_claim=$2")
+            .bind(self.account.id).bind(self.claim).bind(app.sending.claim.as_secs_f64()).execute(&app.db).await?.rows_affected() == 1)
+    }
+
+    /// Before a change on the mail server, which no transaction can undo: the claim must still be held, and is extended.
+    pub async fn confirm(&self, app: &App) -> Result<(), Failure> {
+        if self.renew(app).await.map_err(database)? { Ok(()) } else { Err(Failure::Timeout) }
+    }
 }
 
 pub const BODY_CACHE_LIMIT: i32 = 4 * 1024 * 1024;
@@ -43,48 +68,58 @@ pub fn spawn(app: Arc<App>) {
 async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
     let available = app.sync_slots.available_permits();
     if available == 0 { return Ok(()) }
-    // Leases make claiming safe across replicas and expire if a worker dies mid-sync.
-    let statement = format!("UPDATE account SET sync_lease_until=clock_timestamp()+interval '10 minutes', sync_requested=false,
+    // The claim makes this safe across replicas. It is renewed while the synchronization runs, and expires when Mail stops.
+    // An expired claim is an unfinished synchronization, which is due at once: whatever asked for it was cleared when it started.
+    let statement = format!("UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + make_interval(secs => $2), sync_requested=false,
         status=CASE WHEN status IN ('pending','connected','error') THEN 'syncing' ELSE status END
-        WHERE id IN (SELECT id FROM account WHERE status <> 'disabled' AND (status <> 'credentials' OR sync_requested)
-            AND (next_sync_at <= clock_timestamp() OR sync_requested)
+        WHERE id IN (SELECT id FROM account WHERE status <> 'disabled' AND (status <> 'credentials' OR sync_requested OR sync_lease_until IS NOT NULL)
+            AND (next_sync_at <= clock_timestamp() OR sync_requested OR sync_lease_until IS NOT NULL)
             AND (sync_lease_until IS NULL OR sync_lease_until < clock_timestamp()) AND {BACKGROUND_AUTHORIZED}
             ORDER BY sync_requested DESC, next_sync_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-        RETURNING {}", accounts::COLUMNS);
-    let claimed: Vec<Account> = sqlx::query_as(&statement).bind(available as i64).fetch_all(&app.db).await?;
-    for account in claimed {
+        RETURNING {}, sync_claim", accounts::COLUMNS);
+    let claimed = sqlx::query(&statement).bind(available as i64).bind(app.sending.claim.as_secs_f64()).fetch_all(&app.db).await?;
+    for row in &claimed {
+        let held = Held { account: Account::from_row(row)?, claim: row.get("sync_claim") };
         let Ok(permit) = app.sync_slots.clone().try_acquire_owned() else {
-            sqlx::query("UPDATE account SET sync_lease_until=NULL, sync_requested=true WHERE id=$1").bind(account.id).execute(&app.db).await?;
+            sqlx::query("UPDATE account SET sync_claim=NULL, sync_lease_until=NULL, sync_requested=true WHERE id=$1 AND sync_claim=$2")
+                .bind(held.account.id).bind(held.claim).execute(&app.db).await?;
             continue;
         };
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let result = sync_account(&app, &account).await;
-            finish(&app, &account, result).await;
+            // A synchronization that has lost its claim is dropped with its connection. Its account belongs to another one.
+            tokio::select! {
+                result = sync_account(&app, &held) => if let Err(error) = finish(&app, &held, result).await { eprintln!("mail sync status: {error}") },
+                _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => {}
+            }
         });
     }
     Ok(())
 }
 
-async fn finish(app: &App, account: &Account, result: Result<bool, Failure>) {
-    // Refused credentials that work again also resume the account's paused Sent-copy searches.
-    if result.is_ok() && account.status == "credentials" {
-        if let Err(error) = crate::send::restart_reconciliation(&app.db, account.id).await { eprintln!("mail sync status: {error}") }
-    }
-    let outcome = match result {
+/// Record the result and give the account back. Only the holder of the claim changes anything.
+async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result<(), sqlx::Error> {
+    let account = &held.account;
+    let recorded = match &result {
         Ok(more) => sqlx::query(&format!("UPDATE account SET status='connected', status_code=NULL, last_sync_at=clock_timestamp(),
-            next_sync_at=clock_timestamp()+interval '{POLL}', sync_lease_until=NULL, sync_requested=sync_requested OR $2 WHERE id=$1"))
-            .bind(account.id).bind(more).execute(&app.db).await,
+            next_sync_at=clock_timestamp()+interval '{POLL}', sync_claim=NULL, sync_lease_until=NULL, sync_requested=sync_requested OR $2
+            WHERE id=$1 AND sync_claim=$3"))
+            .bind(account.id).bind(more).bind(held.claim).execute(&app.db).await?,
         Err(failure) => {
-            let status = if failure == Failure::Authentication { "credentials" } else { "error" };
+            let status = if *failure == Failure::Authentication { "credentials" } else { "error" };
             // An error with settings that were replaced meanwhile says nothing about the new ones.
             sqlx::query("UPDATE account SET status=CASE WHEN revision=$4 THEN $2 ELSE status END, status_code=CASE WHEN revision=$4 THEN $3 ELSE status_code END,
-                    next_sync_at=CASE WHEN revision=$4 THEN clock_timestamp()+interval '2 minutes' ELSE next_sync_at END, sync_lease_until=NULL WHERE id=$1")
-                .bind(account.id).bind(status).bind(failure.code()).bind(account.revision).execute(&app.db).await
+                    next_sync_at=CASE WHEN revision=$4 THEN clock_timestamp()+interval '2 minutes' ELSE next_sync_at END, sync_claim=NULL, sync_lease_until=NULL
+                    WHERE id=$1 AND sync_claim=$5")
+                .bind(account.id).bind(status).bind(failure.code()).bind(account.revision).bind(held.claim).execute(&app.db).await?
         }
     };
-    if let Err(error) = outcome { eprintln!("mail sync status: {error}") }
+    // Refused credentials that work again also resume the account's paused Sent-copy searches.
+    if recorded.rows_affected() == 1 && result.is_ok() && account.status == "credentials" {
+        crate::send::restart_reconciliation(&app.db, account.id).await?;
+    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
@@ -92,16 +127,17 @@ struct FolderRow { id: Uuid, name: String, role: Option<String>, uidvalidity: Op
     highest_modseq: Option<i64>, total: i32, unread: i32, full_flags_due: bool, cached: i64 }
 
 /// Returns whether more work remains for an immediate follow-up cycle.
-pub async fn sync_account(app: &App, account: &Account) -> Result<bool, Failure> {
-    let mut connection = accounts::connect_imap(app, account).await?;
-    let result = sync_connected(app, account, &mut connection).await;
+async fn sync_account(app: &App, held: &Held) -> Result<bool, Failure> {
+    let mut connection = accounts::connect_imap(app, &held.account).await?;
+    let result = sync_connected(app, held, &mut connection).await;
     imap::logout(connection).await;
     result
 }
 
-async fn sync_connected(app: &App, account: &Account, connection: &mut imap::Connection) -> Result<bool, Failure> {
+async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connection) -> Result<bool, Failure> {
+    let account = &held.account;
     let remote = imap::folders(connection).await?;
-    let mut tx = app.db.begin().await.map_err(database)?;
+    let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE folder SET present=false WHERE account_id=$1").bind(account.id).execute(&mut *tx).await.map_err(database)?;
     for folder in &remote {
         sqlx::query("INSERT INTO folder (account_id,id,name,display_name,delimiter,role,selectable,present) VALUES ($1,$2,$3,$4,$5,$6,$7,true)
@@ -133,18 +169,18 @@ async fn sync_connected(app: &App, account: &Account, connection: &mut imap::Con
             // A partially downloaded folder keeps going until the cache holds every server message.
             && folder.cached == status.messages as i64;
         if unchanged { continue }
-        let (folder_more, folder_keywords) = sync_folder(app, account, connection, &folder, &status).await?;
+        let (folder_more, folder_keywords) = sync_folder(app, held, connection, &folder, &status).await?;
         more |= folder_more;
         if folder.role.as_deref() == Some("inbox") { keywords = Some(folder_keywords) }
     }
     if let Some(keywords) = keywords.filter(|k| *k != account.keywords_supported) {
-        let _ = sqlx::query("UPDATE account SET keywords_supported=$2 WHERE id=$1").bind(account.id).bind(keywords).execute(&app.db).await;
+        let _ = sqlx::query("UPDATE account SET keywords_supported=$2 WHERE id=$1 AND sync_claim=$3").bind(account.id).bind(keywords).bind(held.claim).execute(&app.db).await;
     }
-    more |= cache_bodies(app, account, connection).await?;
+    more |= cache_bodies(app, held, connection).await?;
     Ok(more)
 }
 
-async fn sync_folder(app: &App, account: &Account, connection: &mut imap::Connection, folder: &FolderRow, status: &imap::Status)
+async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, folder: &FolderRow, status: &imap::Status)
     -> Result<(bool, bool), Failure>
 {
     let selected = imap::select(connection, &folder.name).await?;
@@ -152,16 +188,20 @@ async fn sync_folder(app: &App, account: &Account, connection: &mut imap::Connec
     let reset = folder.uidvalidity.is_some_and(|v| v != uidvalidity);
     if reset {
         // UIDs from the previous validity epoch no longer identify server messages.
-        sqlx::query("DELETE FROM message WHERE folder_id=$1").bind(folder.id).execute(&app.db).await.map_err(database)?;
-        sqlx::query("UPDATE folder SET highest_modseq=NULL, synced_uid=0, full_flags_at=NULL WHERE id=$1").bind(folder.id).execute(&app.db).await.map_err(database)?;
+        let mut tx = held.begin(app).await?;
+        sqlx::query("DELETE FROM message WHERE folder_id=$1").bind(folder.id).execute(&mut *tx).await.map_err(database)?;
+        sqlx::query("UPDATE folder SET highest_modseq=NULL, synced_uid=0, full_flags_at=NULL WHERE id=$1").bind(folder.id).execute(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
     }
     let server: HashSet<u32> = imap::all_uids(connection).await?;
     let cached: HashSet<u32> = sqlx::query_scalar::<_, i64>("SELECT uid FROM message WHERE folder_id=$1 AND uidvalidity=$2")
         .bind(folder.id).bind(uidvalidity).fetch_all(&app.db).await.map_err(database)?.into_iter().map(|u| u as u32).collect();
     let removed: Vec<i64> = cached.difference(&server).map(|u| *u as i64).collect();
     if !removed.is_empty() {
+        let mut tx = held.begin(app).await?;
         sqlx::query("DELETE FROM message WHERE folder_id=$1 AND uidvalidity=$2 AND uid = ANY($3)")
-            .bind(folder.id).bind(uidvalidity).bind(&removed).execute(&app.db).await.map_err(database)?;
+            .bind(folder.id).bind(uidvalidity).bind(&removed).execute(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
     }
     let pending_rules = folder.role.as_deref() == Some("inbox") && folder.uidvalidity.is_some() && !reset;
     let mut new: Vec<u32> = server.difference(&cached).copied().collect();
@@ -170,7 +210,7 @@ async fn sync_folder(app: &App, account: &Account, connection: &mut imap::Connec
     new.truncate(NEW_PER_CYCLE);
     for batch in new.chunks(HEADER_BATCH) {
         let fetched = imap::fetch(connection, batch, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?;
-        insert_headers(app, account, folder.id, uidvalidity, &fetched, pending_rules).await.map_err(database)?;
+        insert_headers(app, held, folder.id, uidvalidity, &fetched, pending_rules).await?;
     }
     // Flag changes: CONDSTORE deltas when available, otherwise a bounded recent window plus an hourly full pass.
     let previous_modseq = if reset { None } else { folder.highest_modseq };
@@ -186,16 +226,18 @@ async fn sync_folder(app: &App, account: &Account, connection: &mut imap::Connec
             out
         }
     };
-    apply_flags(app, folder.id, uidvalidity, &flag_updates).await.map_err(database)?;
-    if folder.role.as_deref() == Some("inbox") { crate::rules::apply(app, account.id, folder.id, connection).await?; }
+    apply_flags(app, held, folder.id, uidvalidity, &flag_updates).await?;
+    if folder.role.as_deref() == Some("inbox") { crate::rules::apply(app, held, folder.id, connection).await?; }
+    let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE folder SET uidvalidity=$2, uidnext=$3, highest_modseq=$4, total=$5, unread=$6, last_sync_at=clock_timestamp(),
         full_flags_at=CASE WHEN $7 OR full_flags_at IS NULL THEN clock_timestamp() ELSE full_flags_at END WHERE id=$1")
         .bind(folder.id).bind(uidvalidity).bind(status.uidnext as i64).bind(status.highest_modseq.map(|m| m as i64))
-        .bind(status.messages as i32).bind(status.unseen as i32).bind(full_pass || connection.condstore).execute(&app.db).await.map_err(database)?;
+        .bind(status.messages as i32).bind(status.unseen as i32).bind(full_pass || connection.condstore).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)?;
     Ok((more, selected.keywords))
 }
 
-async fn insert_headers(app: &App, account: &Account, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], pending_rules: bool) -> Result<(), sqlx::Error> {
+async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], pending_rules: bool) -> Result<(), Failure> {
     let mut ids = Vec::new(); let mut uids = Vec::new(); let mut message_ids: Vec<Option<String>> = Vec::new();
     let mut threads = Vec::new(); let mut subjects = Vec::new(); let mut from_names = Vec::new(); let mut from_addresses = Vec::new();
     let mut recipients = Vec::new(); let mut dates = Vec::new(); let mut sizes = Vec::new(); let mut seen = Vec::new();
@@ -218,6 +260,7 @@ async fn insert_headers(app: &App, account: &Account, folder: Uuid, uidvalidity:
         states.push(if size > BODY_CACHE_LIMIT { "large" } else { "pending" });
     }
     if ids.is_empty() { return Ok(()) }
+    let mut tx = held.begin(app).await?;
     sqlx::query("INSERT INTO message (account_id,folder_id,uidvalidity,id,uid,message_id,thread_key,subject,from_name,from_address,recipients,
             sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,search,rules_applied)
         SELECT $1,$2,$3,u.*, setweight(to_tsvector('simple', coalesce(u.subject,'')),'A') || setweight(to_tsvector('simple', u.from_name||' '||u.from_address||' '||u.recipients::text),'B'), NOT $21
@@ -225,13 +268,13 @@ async fn insert_headers(app: &App, account: &Account, folder: Uuid, uidvalidity:
             $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[])
             AS u(id,uid,message_id,thread_key,subject,from_name,from_address,recipients,sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state)
         ON CONFLICT (folder_id,uidvalidity,uid) DO NOTHING")
-        .bind(account.id).bind(folder).bind(uidvalidity).bind(&ids).bind(&uids).bind(&message_ids).bind(&threads).bind(&subjects)
+        .bind(held.account.id).bind(folder).bind(uidvalidity).bind(&ids).bind(&uids).bind(&message_ids).bind(&threads).bind(&subjects)
         .bind(&from_names).bind(&from_addresses).bind(&recipients).bind(&dates).bind(&sizes).bind(&seen).bind(&flagged).bind(&answered)
-        .bind(&keywords).bind(&attachments).bind(&modseqs).bind(&states).bind(pending_rules).execute(&app.db).await?;
-    Ok(())
+        .bind(&keywords).bind(&attachments).bind(&modseqs).bind(&states).bind(pending_rules).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)
 }
 
-async fn apply_flags(app: &App, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch]) -> Result<(), sqlx::Error> {
+async fn apply_flags(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch]) -> Result<(), Failure> {
     let mut uids = Vec::new(); let mut seen = Vec::new(); let mut flagged = Vec::new(); let mut answered = Vec::new(); let mut keywords = Vec::new();
     for item in fetched {
         let Some(uid) = item.uid else { continue };
@@ -239,19 +282,19 @@ async fn apply_flags(app: &App, folder: Uuid, uidvalidity: i64, fetched: &[async
         uids.push(uid as i64); seen.push(s); flagged.push(f); answered.push(a); keywords.push(json!(k));
     }
     if uids.is_empty() { return Ok(()) }
+    let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE message m SET seen=u.seen, flagged=u.flagged, answered=u.answered, keywords=u.keywords
         FROM UNNEST($3::int8[],$4::bool[],$5::bool[],$6::bool[],$7::jsonb[]) AS u(uid,seen,flagged,answered,keywords)
         WHERE m.folder_id=$1 AND m.uidvalidity=$2 AND m.uid=u.uid
           AND (m.seen,m.flagged,m.answered,m.keywords) IS DISTINCT FROM (u.seen,u.flagged,u.answered,u.keywords)")
-        .bind(folder).bind(uidvalidity).bind(&uids).bind(&seen).bind(&flagged).bind(&answered).bind(&keywords).execute(&app.db).await?;
-    Ok(())
+        .bind(folder).bind(uidvalidity).bind(&uids).bind(&seen).bind(&flagged).bind(&answered).bind(&keywords).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)
 }
 
 /// Store a fetched raw message and index its text.
-pub async fn store_body(db: &sqlx::PgPool, message: Uuid, raw: &[u8]) -> Result<(), sqlx::Error> {
+pub async fn store_body(mut tx: sqlx::Transaction<'static, sqlx::Postgres>, message: Uuid, raw: &[u8]) -> Result<(), sqlx::Error> {
     let (text, has_attachments) = mime::index_text(raw);
     let preview = mime::preview(&text);
-    let mut tx = db.begin().await?;
     sqlx::query("INSERT INTO message_body (message_id,raw) VALUES ($1,$2) ON CONFLICT (message_id) DO UPDATE SET raw=excluded.raw, cached_at=clock_timestamp()")
         .bind(message).bind(raw).execute(&mut *tx).await?;
     sqlx::query("UPDATE message SET body_state='cached', body_text=$2, preview=$3, has_attachments=$4,
@@ -262,10 +305,16 @@ pub async fn store_body(db: &sqlx::PgPool, message: Uuid, raw: &[u8]) -> Result<
     tx.commit().await
 }
 
-async fn cache_bodies(app: &App, account: &Account, connection: &mut imap::Connection) -> Result<bool, Failure> {
+async fn set_body_state(app: &App, held: &Held, message: Uuid, state: &str) -> Result<(), Failure> {
+    let mut tx = held.begin(app).await?;
+    sqlx::query("UPDATE message SET body_state=$2 WHERE id=$1").bind(message).bind(state).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)
+}
+
+async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection) -> Result<bool, Failure> {
     let pending = sqlx::query("SELECT m.id, m.uid, m.uidvalidity, f.name, m.size FROM message m JOIN folder f ON f.id=m.folder_id
         WHERE m.account_id=$1 AND m.body_state='pending' ORDER BY m.sent_at DESC LIMIT $2")
-        .bind(account.id).bind(BODIES_PER_CYCLE + 1).fetch_all(&app.db).await.map_err(database)?;
+        .bind(held.account.id).bind(BODIES_PER_CYCLE + 1).fetch_all(&app.db).await.map_err(database)?;
     let more = pending.len() as i64 > BODIES_PER_CYCLE;
     let mut by_folder: HashMap<String, Vec<(Uuid, u32, i64, i64)>> = HashMap::new();
     for row in pending.into_iter().take(BODIES_PER_CYCLE as usize) {
@@ -292,14 +341,14 @@ async fn cache_bodies(app: &App, account: &Account, connection: &mut imap::Conne
                 if let Some((id, _, _, _)) = current.iter().find(|(_, u, _, _)| *u == uid) {
                     seen_ids.insert(*id);
                     if raw.len() > BODY_CACHE_LIMIT as usize {
-                        sqlx::query("UPDATE message SET body_state='large' WHERE id=$1").bind(id).execute(&app.db).await.map_err(database)?;
+                        set_body_state(app, held, *id, "large").await?;
                     } else {
-                        store_body(&app.db, *id, raw).await.map_err(database)?;
+                        store_body(held.begin(app).await?, *id, raw).await.map_err(database)?;
                     }
                 }
             }
             for (id, _, _, _) in current.iter().filter(|(id, _, _, _)| !seen_ids.contains(id)) {
-                sqlx::query("UPDATE message SET body_state='failed' WHERE id=$1").bind(id).execute(&app.db).await.map_err(database)?;
+                set_body_state(app, held, *id, "failed").await?;
             }
         }
     }

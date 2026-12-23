@@ -180,7 +180,8 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
 fn database(error: sqlx::Error) -> Failure { eprintln!("mail rules database error: {error}"); Failure::Protocol }
 
 /// Apply rules to pending Inbox messages. The Inbox must be selected on `connection`.
-pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap::Connection) -> Result<(), Failure> {
+pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection: &mut imap::Connection) -> Result<(), Failure> {
+    let account = held.account.id;
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
@@ -189,8 +190,9 @@ pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap:
     if rows.is_empty() { return Ok(()) }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     if rules.is_empty() {
-        sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&app.db).await.map_err(database)?;
-        return Ok(());
+        let mut tx = held.begin(app).await?;
+        sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&mut *tx).await.map_err(database)?;
+        return tx.commit().await.map_err(database);
     }
     let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
@@ -209,17 +211,20 @@ pub async fn apply(app: &App, account: Uuid, inbox: Uuid, connection: &mut imap:
         if let Some(name) = action.folder.and_then(|f| folders.get(&f)) { moves.entry(name.clone()).or_default().push(item) }
     }
     for (change, items) in &stores {
+        held.confirm(app).await?;
         imap::store(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), change).await?;
     }
     let mut moved = Vec::new();
     for (target, items) in &moves {
+        held.confirm(app).await?;
         imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target).await?;
         moved.extend(items.iter().map(|i| i.0));
     }
     // Recording completion after the server operations makes a retried pass idempotent.
-    sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&app.db).await.map_err(database)?;
-    sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&moved).execute(&app.db).await.map_err(database)?;
-    Ok(())
+    let mut tx = held.begin(app).await?;
+    sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&ids).execute(&mut *tx).await.map_err(database)?;
+    sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&moved).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)
 }
 
 #[cfg(test)]

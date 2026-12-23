@@ -92,6 +92,18 @@ A claim on a submission has a token (migration `0010`). Renewing it, starting th
 
 **Before and after.** On 2026-12-22, locally and without containers, with one server holding each delivery for 50 seconds, a message to a healthy server left 101 seconds late. It now leaves within 5 seconds. All service checks passed. Peak memory for the eight largest messages was 161 MB, in a debug build with another allocator than the released one. The local run does not replace the container suites in CI.
 
+## Synchronization claims
+
+A synchronization holds its account with a claim, like a delivery (migration `0011`). Before, it reserved the account for a fixed 10 minutes. When Mail stopped during a synchronization, the mailbox got no new mail for up to 10 minutes, and a synchronization that took longer could run twice at once.
+
+- **Claim:** 2 minutes, renewed every 40 seconds. After a crash, another replica or the restarted Mail takes over within about 2 minutes. The unfinished synchronization is then due at once, also when a member had asked for it.
+- **Losing the claim:** the synchronization stops. Each change to the cached mail, and the result, needs the claim. For changes to the cache the account's row is locked, so nobody can take over halfway through one.
+- **Rules:** the claim is checked and extended before each command that changes the mail server. Such a command can't be undone, so one that is already on its way when the claim is lost may still take effect.
+- **Upgrade:** a reservation of an earlier version keeps its 10 minutes once.
+- **Not covered:** returning snoozed messages runs outside synchronization and has no claim.
+
+**Tests.** `tests/run.sh` kills Mail while the relay holds a synchronization's login, keeps a synchronization waiting for longer than its claim, and replaces the claim of one that is about to apply a rule. The last check fails when the claim is not verified.
+
 ## Current-baseline regression and owner-dev integration
 
 The owner accepted 320ea4f for private controlled development. The branch merged local main `4a3ba1e`, which includes Contacts, Calendar Increment 2, scoped group Authorization and Documents Increments 2 and 3, as `d193cc4`. Main's Authorization is byte-identical to the build used for group qualification, and main did not change the deployment controller or Registry.

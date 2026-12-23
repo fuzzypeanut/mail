@@ -29,7 +29,7 @@ other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 WORKLOAD = "fp.workload." + "0" * 64
 base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
-PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf")}
+PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf", "crash")}
 # Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
 LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
 
@@ -1722,6 +1722,52 @@ def largest_due():
     assert sum(e[2] == "body" for e in log) == 8, log
     print("PASS eight messages of the largest size, due at once, were each delivered once")
 
+def crash_messages():
+    return {m["subject"]: m for m in api("GET", "/messages", params={"view": "all", "account": load_state()["crash"], "limit": 50})["items"]}
+
+def crash_flagged(subject):
+    return any(m[2]["Subject"] == subject for m in server_messages("crash", search="FLAGGED"))
+
+def sync_crash_start():
+    """The relay holds the login of a synchronization, which the runner then kills."""
+    greenmail("POST", "/api/user", dict(email="crash@example.test", login="crash@example.test", password=PASSWORDS["crash"]))
+    account = api("POST", "/accounts", dict(displayName="Crash", email="crash@example.test", provider="counted", username="crash@example.test",
+                  password=PASSWORDS["crash"], sentCopy="server"), expected=201)["id"]
+    save_state(crash=account)
+    settled(account)
+    smtp_send("bob", message("Sync after a crash", to=("crash",)))
+    before = relay_control("/counts").get("held", 0)
+    relay_control("/hold/crash@example.test")
+    sync(account)
+    wait(lambda: relay_control("/counts").get("held", 0) > before, "a held login", 30, 0.2)
+
+def sync_crashed():
+    relay_control("/release/crash@example.test")
+    wait(ready, "Mail")
+    wait(lambda: "Sync after a crash" in crash_messages(), "new mail after a crash", 45)
+    wait(lambda: account_status(load_state()["crash"])["status"] == "connected", "a completed sync", 30)
+    print("PASS a mailbox whose synchronization was killed received its new mail once the claim had expired")
+    api("PUT", "/rules", dict(rules=[dict(id=str(uuid4()), name="Star", conditions=[dict(field="subject", op="contains", value="Sync rule")], actions=dict(star=True))]),
+        params={"account": load_state()["crash"]}, headers={"If-Match": '"0"'})
+    smtp_send("bob", message("Sync rule kept", to=("crash",)))
+
+def sync_request():
+    sync(load_state()["crash"])
+
+def sync_kept():
+    wait(lambda: crash_flagged("Sync rule kept"), "the rule", 30)
+    settled(load_state()["crash"])
+    print("PASS a synchronization that lasts longer than its claim keeps the account")
+    smtp_send("bob", message("Sync rule lost", to=("crash",)))
+
+def sync_lost():
+    assert not crash_flagged("Sync rule lost"), "a synchronization without its claim changed the mail server"
+
+def sync_taken_over():
+    wait(lambda: crash_flagged("Sync rule lost"), "the rule", 60)
+    settled(load_state()["crash"])
+    print("PASS a synchronization that lost its claim changed neither the mail server nor the account, and the next one finished the work")
+
 def restarted():
     wait(ready, "Mail")
 
@@ -2062,7 +2108,8 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
-              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
+              sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,
+              sync_taken_over=sync_taken_over, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
