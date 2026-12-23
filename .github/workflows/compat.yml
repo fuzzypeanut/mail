@@ -1,19 +1,27 @@
 # Platform compatibility (compat/README.md): Mail's unit tests, signed manifest, service suite, browser suite
 # and Dovecot performance suite against Authorization, the PostgreSQL deployment, the SDK, the design system
-# and the Shell's browser fixture of the platform pinned in compat/suite.json, on every change on AMD64 and
-# ARM64, and weekly (or on demand) against the latest platform.
+# and the Shell's browser fixture of the platform pinned in compat/suite.json, on AMD64 and ARM64 in the merge queue
+# and on main, and weekly (or on demand) against the latest platform. Pull requests leave them to the merge queue,
+# which tests them combined with the pull requests merged before them.
 name: Compatibility
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
   schedule:
     - cron: "53 5 * * 1"
   workflow_dispatch:
+# A new push to a pull request cancels the runs of its earlier commits, which can no longer be merged. Other runs are
+# grouped by event and commit, so none of them is cancelled or replaced.
+concurrency:
+  group: compat-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   compat:
+    if: github.event_name != 'pull_request'
     name: ${{ matrix.suite }} (${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || 'pinned' }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -38,3 +46,23 @@ jobs:
           name: ${{ matrix.suite }}-screenshots-${{ matrix.runner }}
           path: ${{ runner.temp }}/mail-evidence
           if-no-files-found: ignore
+
+  # The required check. On a pull request, the suites are left to the merge queue and may be skipped; in the queue every
+  # job must pass.
+  compat-required:
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: [compat]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          for result in $RESULTS; do
+            case "$EVENT/$result" in
+              */success|pull_request/skipped) ;;
+              *) echo "::error::A required job ended with: $result"; exit 1 ;;
+            esac
+          done

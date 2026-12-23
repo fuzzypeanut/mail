@@ -4,6 +4,12 @@ name: DCO
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
+  merge_group:
+# A new push to a pull request cancels the runs of its earlier commits, which can no longer be merged. Other runs are
+# grouped by event and commit, so none of them is cancelled or replaced.
+concurrency:
+  group: dco-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -17,15 +23,8 @@ jobs:
           persist-credentials: false
       - name: Check Signed-off-by on every commit
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
-          missing=0
-          for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
-            expected="Signed-off-by: $(git log -1 --format='%an <%ae>' "$commit")"
-            if ! git log -1 --format='%(trailers:key=Signed-off-by)' "$commit" | grep -qxF "$expected"; then
-              echo "::error::Commit $commit lacks '$expected'. Amend with: git commit --amend -s (or git rebase --signoff)."
-              missing=1
-            fi
-          done
-          exit "$missing"
+          bash tests/dco.sh
+          bash tools/dco.sh "$BASE" "$HEAD"
