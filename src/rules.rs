@@ -177,6 +177,11 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     Ok(([(header::ETAG, format!("\"{next}\""))], Json(json!({"revision": next, "rules": input.rules}))).into_response())
 }
 
+/// A Message-ID that can be sent as an IMAP quoted string.
+fn searchable(message_id: &str) -> bool {
+    !message_id.is_empty() && message_id.len() <= 998 && message_id.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+}
+
 fn database(error: sqlx::Error) -> Failure { eprintln!("mail rules database error: {error}"); Failure::Protocol }
 
 /// Apply rules to pending Inbox messages. The Inbox must be selected on `connection`.
@@ -185,8 +190,8 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection:
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
-    let rows: Vec<(Uuid, i64, String, String, String, Value)> = sqlx::query_as("SELECT id, uid, from_name, from_address, subject, recipients
-        FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
+    let rows: Vec<(Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT id, uid, from_name,
+        from_address, subject, recipients, message_id, move_target FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
     if rows.is_empty() { return Ok(()) }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     if rules.is_empty() {
@@ -197,8 +202,10 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection:
     let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
     let mut stores: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
-    let mut moves: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
-    for (id, uid, from_name, from_address, subject, recipients) in rows {
+    let mut moves: BTreeMap<(Uuid, String), Vec<(Uuid, u32)>> = BTreeMap::new();
+    let mut earlier: BTreeMap<Uuid, (Option<String>, Option<Uuid>)> = BTreeMap::new();
+    for (id, uid, from_name, from_address, subject, recipients, message_id, move_target) in rows {
+        earlier.insert(id, (message_id, move_target));
         let addresses = ["to", "cc"].iter().flat_map(|k| recipients[*k].as_array().cloned().unwrap_or_default())
             .flat_map(|m| [m["address"].as_str().unwrap_or("").to_lowercase(), m["name"].as_str().unwrap_or("").to_lowercase()]).collect();
         let facts = Facts { from_name: Some(from_name.to_lowercase()), from_address: Some(from_address.to_lowercase()), subject: Some(subject.to_lowercase()),
@@ -208,16 +215,41 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection:
         if action.mark_read { stores.entry("+FLAGS.SILENT (\\Seen)".into()).or_default().push(item) }
         if action.star { stores.entry("+FLAGS.SILENT (\\Flagged)".into()).or_default().push(item) }
         for label in labels { stores.entry(format!("+FLAGS.SILENT ({label})")).or_default().push(item) }
-        if let Some(name) = action.folder.and_then(|f| folders.get(&f)) { moves.entry(name.clone()).or_default().push(item) }
+        if let Some((folder, name)) = action.folder.and_then(|f| folders.get_key_value(&f)) { moves.entry((*folder, name.clone())).or_default().push(item) }
     }
     for (change, items) in &stores {
         held.confirm(app).await?;
         imap::store(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), change).await?;
     }
     let mut moved = Vec::new();
-    for (target, items) in &moves {
-        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
-        moved.extend(items.iter().map(|i| i.0));
+    for ((folder, target), items) in &moves {
+        if connection.move_supported {
+            imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
+            moved.extend(items.iter().map(|i| i.0));
+            continue;
+        }
+        // Without MOVE, a COPY whose pass did not finish may already have reached the target. Such messages are only removed
+        // from the Inbox if the target holds their Message-ID; if that can't be established they stay in the Inbox.
+        let (retried, mut fresh): (Vec<_>, Vec<_>) = items.iter().copied().partition(|i| earlier[&i.0].1 == Some(*folder));
+        let mut copied = Vec::new();
+        if !retried.is_empty() {
+            imap::select(connection, target).await?;
+            for item in &retried {
+                match earlier[&item.0].0.as_deref().filter(|m| searchable(m)) {
+                    Some(message_id) if !imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.is_empty() => copied.push(*item),
+                    Some(_) => fresh.push(*item),
+                    None => eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox"),
+                }
+            }
+            imap::select(connection, folders.get(&inbox).ok_or(Failure::Protocol)?).await?;
+        }
+        let mut tx = held.begin(app).await?;
+        sqlx::query("UPDATE message SET move_target=$2 WHERE id = ANY($1)").bind(fresh.iter().map(|i| i.0).collect::<Vec<_>>()).bind(folder)
+            .execute(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
+        imap::move_to(connection, &fresh.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
+        imap::delete_confirmed(connection, &copied.iter().map(|i| i.1).collect::<Vec<_>>(), || held.confirm(app)).await?;
+        moved.extend(fresh.iter().chain(&copied).map(|i| i.0));
     }
     // Recording completion after the server operations makes a retried pass idempotent.
     let mut tx = held.begin(app).await?;
@@ -229,6 +261,12 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_message_ids_are_searched() {
+        assert!(searchable("<a.b@example.test>"));
+        for id in ["", "<a\"b@example.test>", "<a\\b@example.test>", "<a\r\nb@example.test>", "<ä@example.test>"] { assert!(!searchable(id), "{id:?}") }
+    }
 
     const FOLDERS: [Uuid; 3] = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
     fn rule(name: &str, matching: &str, conditions: &[(&str, &str, &str)], folder: Option<usize>, stop: bool) -> Rule {

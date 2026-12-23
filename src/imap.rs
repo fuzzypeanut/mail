@@ -214,6 +214,14 @@ pub async fn expunge(connection: &mut Connection, uids: &[u32]) -> Result<(), Fa
     remove(connection, uids, || async { Ok(()) }).await
 }
 
+/// Mark deleted and expunge these UIDs, running `confirm` before each command.
+pub async fn delete_confirmed<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32],
+    confirm: impl FnMut() -> F) -> Result<(), Failure>
+{
+    if uids.is_empty() { return Ok(()) }
+    remove(connection, uids, confirm).await
+}
+
 async fn remove<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32],
     mut confirm: impl FnMut() -> F) -> Result<(), Failure>
 {

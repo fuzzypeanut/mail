@@ -1792,9 +1792,10 @@ def sync_move_lost():
 
 def sync_move_finished():
     wait(lambda: not any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the move", 60)
-    assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash", folder="Moved"))
+    copies = [m for m in server_messages("crash", folder="Moved") if m[2]["Subject"] == "Sync move"]
+    assert len(copies) == 1, len(copies)
     settled(load_state()["crash"])
-    print("PASS the next synchronization completed the move without MOVE")
+    print("PASS the next synchronization completed the move without MOVE and without a second copy")
 
 def restarted():
     wait(ready, "Mail")
