@@ -506,8 +506,9 @@ SQL
 run_phase replicas_done
 docker rm -f "$project-replica" "$project-mail" >/dev/null
 forget_syncs
-# Synchronizations are protected by claims as well.
-start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20
+# Synchronizations are protected by claims as well. The claim is short, so that a synchronization can outlast it while
+# its IMAP session waits for less than 30 seconds: GreenMail ends a session that has been quiet for longer.
+start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=9
 crash_account() { as_owner <<SQL
 SELECT $1 FROM account WHERE email='crash@example.test';
 SQL
@@ -526,13 +527,13 @@ docker kill "$project-mail" >/dev/null
 expect 'the account of a killed synchronization' "$(crash_account "status, sync_claim IS NOT NULL")" 'syncing|t'
 docker start "$project-mail" >/dev/null
 run_phase sync_crashed
-rules_blocked 40 &
+rules_blocked 20 &
 holder=$!
 sleep 1
 run_phase sync_request
-sleep 5
+sleep 3
 claim=$(crash_account sync_claim)
-sleep 28
+sleep 12
 expect 'the claim of a long synchronization' "$(crash_account "sync_claim='$claim', sync_lease_until > clock_timestamp()")" 't|t'
 wait "$holder"
 run_phase sync_kept
