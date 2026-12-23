@@ -726,7 +726,7 @@
       <Settings {api} {accounts} {folders} {prefs} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
     {:else if opened}
       {#key opened.id}
-        <Reader {api} {context} {filesBound} seed={opened} markRead={prefs.markRead}
+        <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
           onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void refreshAccounts() }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />

@@ -60,6 +60,18 @@ Migration `0009` also repairs four things that earlier versions could leave behi
 
 **Before and after.** On 2026-12-22, locally and without containers, the old worker sent the first version after the draft had been corrected, and deleted the correction. The new code passed the seven service checks and the three browser checks. This local run does not replace the container suite in CI.
 
+## Send permission (PRD 0064)
+
+Sending needs ownership, organization-wide full sharing or an individual full grant. `access::send_sql` is the only definition; the account list, sender identities, `/send`, `/invitation/respond`, `/submission/retry` and the delivery worker all use it.
+
+- **Requests:** replying to an invitation and trying again return 403 `SEND_NOT_PERMITTED` without permission, and queue or change nothing. The reader disables the reply buttons and gives the reason.
+- **Worker:** a due message whose sender may no longer send becomes `failed` with `SEND_NOT_PERMITTED` before any connection is made, its draft reopens and the outcome is audited. That includes messages that earlier versions left waiting. Granting access later does not send them.
+- **During a delivery:** the worker checks again before it connects and in the statement that starts the message body. That statement is the boundary: a withdrawal before it stops the message, and one after it is too late.
+- **Audit:** a refusal and its audit entry are one transaction.
+- **Expired authorization:** a message still waits, without failing, while the sender's or owner's background authorization is denied or older than 30 days.
+
+**Tests.** `tests/run.sh` covers each kind of individual and organization-wide access, another organization, withdrawn access, also during a delivery that the relay holds at a recipient, a message left waiting by an earlier version (with Mail stopped and started) and both expired authorizations. It counts SMTP connections at the test relay. Group access is checked in the `groups` phase, which needs an Authorization build with group membership (`FP_TEST_GROUPS=1`). The browser suite checks the disabled buttons and their description, with the account list answering as for a group member.
+
 ## Current-baseline regression and owner-dev integration
 
 The owner accepted 320ea4f for private controlled development. The branch merged local main `4a3ba1e`, which includes Contacts, Calendar Increment 2, scoped group Authorization and Documents Increments 2 and 3, as `d193cc4`. Main's Authorization is byte-identical to the build used for group qualification, and main did not change the deployment controller or Registry.

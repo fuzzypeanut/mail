@@ -458,6 +458,33 @@ try {
   const finished = (await api('/accounts')).items.find(a => a.id === outboxAccount)
   await api(`/accounts?id=${outboxAccount}`, {method: 'DELETE', headers: {'If-Match': `"${finished.revision}"`}})
   pass('an open editor kept its text and said that the message was being sent, could be edited again after a failure, and said when the message was sent')
+
+  // PRD 0064: an invitation in a mailbox that the member may not send from. The account list answers as it does for a
+  // member whose full access comes from a group; tests/run.sh covers the real group.
+  const delegate = await page({width: 1440, height: 900})
+  await (await reveal(delegate, 'Invitation: Planning', 60)).click()
+  const reply = delegate.getByRole('group', {name: 'Reply to the invitation'})
+  const answers = ['Accept', 'Maybe', 'Decline'].map(name => reply.getByRole('button', {name}))
+  for (const answer of answers) assert.ok(await answer.isEnabled())
+  const explanation = 'Ask the mailbox owner for individual full access to send from this address.'
+  assert.equal(await delegate.getByText(explanation).count(), 0)
+  await delegate.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => {
+    const response = await route.fetch()
+    const value = await response.json()
+    await route.fulfill({response, json: {...value, items: value.items.map(a => ({...a, access: 'full', send: false}))}})
+  })
+  await delegate.reload()
+  await delegate.locator('html[data-mounted=true]').waitFor()
+  await (await reveal(delegate, 'Invitation: Planning', 60)).click()
+  await delegate.getByText(explanation).waitFor()
+  for (const answer of answers) {
+    assert.ok(await answer.isDisabled())
+    assert.equal(await answer.evaluate(el => document.getElementById(el.getAttribute('aria-describedby'))?.textContent), explanation)
+  }
+  await delegate.screenshot({path: `${shots}/16-invitation-no-send.png`})
+  await delegate.context().close()
+  current = office
+  pass('invitation replies are offered to a member who may send, and disabled with a described reason for one who may not')
   await office.getByRole('button', {name: /^Inbox/}).first().click()
 
   await (await reveal(office, 'Report attached')).click()

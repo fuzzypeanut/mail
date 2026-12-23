@@ -4,14 +4,23 @@ returned. This produces a genuinely ambiguous outcome: the server accepted the m
 cannot know.
 
 It also relays IMAP and counts, by login name, the logins and the Sent-copy lookups (a search by Message-ID,
-which only reconciliation makes). GET /counts on port 3080 returns them."""
+which only reconciliation makes), and the number of SMTP connections. GET /counts on port 3080 returns them.
+
+Recipients control delays: "slow8-x@example.test" holds that RCPT command for 8 seconds, and "body8-x@example.test"
+holds the message body. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
+when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
+hang after its login, and /imap/resume ends that."""
 import asyncio
 import json
 import re
 import ssl
+import time
 
 state = {"cut": False}
 counts = {}
+events = []
+imap_open = asyncio.Event()
+imap_open.set()
 
 def contexts():
     server = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -27,17 +36,43 @@ async def pipe_server_to_client(reader, writer, gate):
         await writer.drain()
 
 async def handle(client_reader, client_writer):
+    counts["smtp"] = counts.get("smtp", 0) + 1
     _, upstream_tls = contexts()
     server_reader, server_writer = await asyncio.open_connection("mail", 3465, ssl=upstream_tls, server_hostname="mail")
     gate = asyncio.Event()
     downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate))
     in_data = False
     tail = b""
+    sender, hold_body = None, 0
+    def note(event):
+        if sender and not (event == "end" and events_of[-1:] == ["end"]):
+            events_of.append(event)
+            events.append([time.time(), sender, event])
+    events_of = []
     try:
         while data := await client_reader.read(65536):
-            if not in_data and b"DATA\r\n" in (tail + data).upper():
+            if not in_data:
+                if found := re.search(rb"MAIL FROM:<([^>]+)>", data, re.I):
+                    sender = found[1].decode()
+                    note("start")
+                if found := re.search(rb"RCPT TO:<slow(\d+)-", data, re.I):
+                    await asyncio.sleep(int(found[1]))
+                if found := re.search(rb"RCPT TO:<body(\d+)-", data, re.I):
+                    hold_body = int(found[1])
+                if data.upper().startswith(b"QUIT"):
+                    note("end")
+            elif hold_body:
+                await asyncio.sleep(hold_body)
+                hold_body = 0
+            if in_data and b"\r\n.\r\n" in tail[-4:] + data:
+                note("body")
+                in_data = False
+                ended = True
+            else:
+                ended = False
+            if not in_data and not ended and b"DATA\r\n" in (tail + data).upper():
                 in_data = True
-            if in_data and b"\r\n.\r\n" in tail[-4:] + data and not state["cut"]:
+            if ended and not state["cut"]:
                 state["cut"] = True
                 gate.set()
                 server_writer.write(data)
@@ -48,6 +83,7 @@ async def handle(client_reader, client_writer):
             server_writer.write(data)
             await server_writer.drain()
     finally:
+        note("end")
         downstream.cancel()
         for w in (client_writer, server_writer):
             try:
@@ -72,6 +108,9 @@ async def handle_imap(client_reader, client_writer):
                 if login:
                     user = login[1].decode()
                     counts.setdefault(user, dict(logins=0, lookups=0))["logins"] += 1
+                    if not imap_open.is_set():
+                        counts["stalled"] = counts.get("stalled", 0) + 1
+                        await imap_open.wait()
                 elif user and re.search(rb"SEARCH .*HEADER Message-ID ", command, re.I):
                     counts[user]["lookups"] += 1
             server_writer.write(data)
@@ -88,8 +127,12 @@ async def handle_imap(client_reader, client_writer):
                 pass
 
 async def handle_counts(reader, writer):
-    await reader.readuntil(b"\r\n\r\n")
-    body = json.dumps(counts).encode()
+    path = (await reader.readuntil(b"\r\n\r\n")).split(b" ")[1]
+    if path == b"/imap/stall":
+        imap_open.clear()
+    elif path == b"/imap/resume":
+        imap_open.set()
+    body = json.dumps(events if path == b"/events" else counts).encode()
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     await writer.drain()
     writer.close()

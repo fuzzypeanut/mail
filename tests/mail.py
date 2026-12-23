@@ -758,6 +758,10 @@ def groups():
     refused = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), **other, expected=403)
     assert refused["code"] == "SEND_NOT_PERMITTED"
     assert account not in {i["accountId"] for i in api("GET", "/scheduling/senders", **other)["items"]}
+    # PRD 0064: the invitation reply follows the same rule instead of waiting in the outbox for ever.
+    queued = len(api("GET", "/submissions", **other)["items"])
+    refused = api("POST", "/invitation/respond", dict(message=find(account, "Invitation: Planning")["id"], response="accept"), **other, expected=403)
+    assert refused["code"] == "SEND_NOT_PERMITTED" and len(api("GET", "/submissions", **other)["items"]) == queued
     api("DELETE", "/draft", params={"id": draft["id"]}, **other, headers={"If-Match": f'"{draft["revision"]}"'}, expected=(200, 204))
     assert account not in {a["id"] for a in api("GET", "/accounts", who=alice_actor, org="org-second")["items"]}
     print("PASS admitted group grant gave a current member read and organize access through the scoped membership check; sending needs individual access")
@@ -1321,6 +1325,163 @@ def retry_recovered():
     assert len(bodies("Retry interrupted")) == 1
     print("PASS a failure and the reopening of its draft are recorded together or not at all")
 
+# ---- PRD 0064: one definition of send permission for requests and the delivery worker ----
+# Olivia uses Grace's mailbox (owned by Alice) with whatever access each check gives her.
+OLIVIA = dict(who=other_actor, org="org-first")
+
+def olivia_access(shared="none", grant=None):
+    account = load_state()["grace"]
+    api("PUT", "/accounts/access", dict(shared=shared), params={"account": account})
+    if any(g["actor"] == other_actor for g in api("GET", "/accounts/access", params={"account": account})["grants"]):
+        api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+    if grant:
+        code = api("POST", "/accounts/invitations", dict(access=grant), params={"account": account})["code"]
+        api("POST", "/accounts/join", dict(code=code, label="Olivia"), **OLIVIA)
+
+def olivia_sends(subject, seconds=0):
+    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address="bob@example.test")], subject=subject,
+                html="<p>Synthetic</p>")), expected=201, **OLIVIA)
+    body = dict(draft=draft["id"], revision=draft["revision"])
+    if seconds:
+        body["sendAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds))
+    return dict(draft=draft["id"], submission=api("POST", "/send", body, expected=202, **OLIVIA)["id"])
+
+def olivia_submission(identifier, statuses=None, seconds=60):
+    def current():
+        found = next((s for s in api("GET", "/submissions", **OLIVIA)["items"] if s["id"] == identifier), None)
+        return found if found and (not statuses or found["status"] in statuses) else None
+    return wait(current, f"submission {statuses}", seconds)
+
+def smtp_connections():
+    return relay_counts("smtp")
+
+def authority_table():
+    """R-1 and R-7: the account list, the sender identities and an invitation reply agree for every kind of access."""
+    account = load_state()["grace"]
+    login = account_status(account)["username"]
+    invitation = message("Invitation: Authority", body="You are invited")
+    invitation.replace_header("To", login)
+    invitation.add_alternative(calendar("REQUEST", "bob@example.test", ["grace@example.test"], uid="authority@example.test"),
+                               subtype="calendar", params={"method": "REQUEST"})
+    smtp_send("bob", invitation)
+    settled(account)
+    invite = wait(lambda: next((m for m in api("GET", "/messages", params={"folder": folder(account, role="inbox")["id"], "limit": 50})["items"]
+                                if m["subject"] == "Invitation: Authority"), None), "the invitation")["id"]
+    def respond(expected, **who):
+        return api("POST", "/invitation/respond", dict(message=invite, response="accept"), expected=expected, **who)
+    def outbox(**who):
+        return len(api("GET", "/submissions", **who)["items"])
+    replies = 0
+    for shared, grant, listed, send in (("none", None, False, False), ("read", None, True, False), ("full", None, True, True),
+                                        ("none", "read", True, False), ("none", "full", True, True)):
+        olivia_access(shared, grant)
+        seen = next((a for a in api("GET", "/accounts", **OLIVIA)["items"] if a["id"] == account), None)
+        assert (seen is not None) == listed and bool(seen and seen["send"]) == send, (shared, grant, seen)
+        assert (account in {i["accountId"] for i in api("GET", "/scheduling/senders", **OLIVIA)["items"]}) == send, (shared, grant)
+        before = outbox(**OLIVIA)
+        answer = respond(202 if send else 403 if listed else 404, **OLIVIA)
+        assert send or answer["code"] == ("SEND_NOT_PERMITTED" if listed else "NOT_FOUND"), answer
+        assert outbox(**OLIVIA) == before + (1 if send else 0)
+        if send:
+            olivia_submission(answer["submission"], {"relayed"})
+            replies += 1
+    olivia_access()
+    respond(404, who=alice_actor, org="org-second")
+    wait_submission(respond(202)["submission"], {"relayed"})
+    wait(lambda: len(received("bob", "Accepted: Synthetic planning")) >= replies + 1, "the replies")
+    print("PASS owners, organization-wide full sharing and individual full access can answer an invitation; read access and other organizations cannot, and nothing is queued for them")
+
+def authority_withdrawn():
+    """R-2 and R-3: access is withdrawn from a failed and from a scheduled message."""
+    olivia_access(grant="full")
+    refuse_grace()
+    failed = olivia_sends("Authority failed")
+    before = olivia_submission(failed["submission"], {"failed"})
+    readmit_grace("held")
+    scheduled = olivia_sends("Authority scheduled", 40)
+    assert olivia_submission(scheduled["submission"])["status"] == "scheduled"
+    olivia_access()
+    refused = api("POST", "/submission/retry", {}, params={"id": failed["submission"]}, expected=403, **OLIVIA)
+    assert refused["code"] == "SEND_NOT_PERMITTED" and olivia_submission(failed["submission"]) == before
+    connections = smtp_connections()
+    ended = olivia_submission(scheduled["submission"], {"failed"}, 90)
+    moment = lambda value: __import__("datetime").datetime.fromisoformat(value.replace("Z", "+00:00"))
+    assert ended["errorCode"] == "SEND_NOT_PERMITTED" and ended["attempts"] == 0, ended
+    assert (moment(ended["updatedAt"]) - moment(ended["notBefore"])).total_seconds() < 10, ended
+    assert smtp_connections() == connections
+    assert api("GET", "/draft", params={"id": scheduled["draft"]}, **OLIVIA)["state"] == "editing"
+    print("PASS a retry without send permission is refused unchanged; a due message whose sender lost access fails with the reason, without a connection, and its draft reopens")
+
+def authority_stuck():
+    """R-4: the runner has put back what earlier versions left: a message that waited for permission for months."""
+    wait(lambda: ready(), "Mail")
+    stuck = next(s for s in api("GET", "/submissions", **OLIVIA)["items"] if s["subject"] == "Authority scheduled")
+    assert olivia_submission(stuck["id"], {"failed"})["errorCode"] == "SEND_NOT_PERMITTED"
+    olivia_access(grant="full")
+    time.sleep(12)
+    assert olivia_submission(stuck["id"])["status"] == "failed" and not received("bob", "Authority scheduled")
+    print("PASS a message left waiting by an earlier version fails after the upgrade and is not sent when access is granted later")
+
+def ready():
+    try:
+        return api("GET", "/providers")
+    except (URLError, ConnectionError, AssertionError, OSError):
+        return None
+
+def relay_control(path):
+    with urlopen("http://relay:3080" + path, timeout=10) as answer:
+        return json.loads(answer.read())
+
+def sessions(sender, since=0):
+    """What the relay saw of the sender's SMTP sessions: start, body and end."""
+    return [e[2] for e in relay_control("/events") if e[1] == sender and e[0] >= since]
+
+def authority_held(subject):
+    """Olivia's message is held by the relay at its first recipient ("slow8-..."), after Mail has claimed it."""
+    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address=f"{r}@example.test") for r in ("slow8-a", "bob")],
+                subject=subject, html="<p>Synthetic</p>")), expected=201, **OLIVIA)
+    started = time.time()
+    identifier = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), expected=202, **OLIVIA)["id"]
+    save_state(held=dict(started=started, draft=draft["id"], submission=identifier))
+    wait(lambda: "start" in sessions("grace@example.test", started), "the delivery", 20, 0.2)
+
+def authority_revoked():
+    """Access is withdrawn after the delivery has started but before its body: nothing is sent."""
+    olivia_access(grant="full")
+    authority_held("Authority revoked")
+    held = load_state()["held"]
+    olivia_access()
+    ended = olivia_submission(held["submission"], {"failed"}, 30)
+    assert ended["errorCode"] == "SEND_NOT_PERMITTED", ended
+    assert "body" not in sessions("grace@example.test", held["started"]) and not received("bob", "Authority revoked")
+    assert api("GET", "/draft", params={"id": held["draft"]}, **OLIVIA)["state"] == "editing"
+    olivia_access(grant="full")
+    print("PASS access withdrawn while a delivery was running stopped it before the body and reopened the draft")
+
+def authority_expiring():
+    authority_held("Authority expiring")
+
+def authority_resumed():
+    held = load_state()["held"]
+    assert "body" not in sessions("grace@example.test", held["started"])
+    assert olivia_submission(held["submission"], {"relayed"}, 60)["attempts"] == 1
+    assert len(received("bob", "Authority expiring")) == 1
+    print("PASS a background authorization that expired during a delivery put the message back to wait, and it was sent once after renewal")
+
+def authority_waiting():
+    """R-5: the runner now lets the background authorization of the sender, then of the owner, expire."""
+    save_state(waiting=olivia_sends("Authority waiting", 12)["submission"])
+
+def authority_renewed():
+    # A request by each of them renews their background authorization.
+    api("GET", "/accounts")
+    olivia_submission(load_state()["waiting"], {"relayed"})
+    subject = "Authority waiting"
+    count = load_state().get("waited", 0) + 1
+    save_state(waited=count)
+    assert len(received("bob", subject)) == count
+    print("PASS a message waits, without failing, while a background authorization is expired, and is sent once after it is renewed")
+
 def withdrawn():
     api("GET", "/accounts", expected=403)
     api("GET", "/accounts", who=other_actor)
@@ -1636,7 +1797,9 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               reconcile_resent=reconcile_resent, reconcile_relayed=reconcile_relayed, reconcile_relayed_missing=reconcile_relayed_missing,
               reconcile_offline_send=reconcile_offline_send, reconcile_refused=reconcile_refused,
               retry_failed=retry_failed, retry_unrecorded=retry_unrecorded, retry_locked=retry_locked, retry_delivered=retry_delivered,
-              retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
+              retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered,
+              authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
+              authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()
