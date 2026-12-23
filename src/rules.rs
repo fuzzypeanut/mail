@@ -196,12 +196,21 @@ fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: O
     Some(same)
 }
 
-/// The digest of one message's full content, or None if the server didn't return it completely.
-async fn digest(connection: &mut imap::Connection, uid: u32) -> Result<Option<[u8; 32]>, Failure> {
+/// The digest of one message's full content, or None if the server returned less than the size it reported.
+async fn digest(connection: &mut imap::Connection, uid: u32, size: u32) -> Result<Option<[u8; 32]>, Failure> {
     use sha2::{Digest, Sha256};
     let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
     Ok(fetched.iter().find(|f| f.uid == Some(uid))
-        .and_then(|f| f.body().map(|b| Sha256::digest(b).into())))
+        .and_then(|f| f.body().filter(|b| complete(b, size) || {
+            eprintln!("mail rules: a message read {} bytes where the server reported {size}", b.len());
+            false
+        }).map(|b| Sha256::digest(b).into())))
+}
+
+/// A read is incomplete when it holds less than the reported size. Some servers report less than they send (GreenMail
+/// reports the size of the body alone), which is not a truncation.
+fn complete(body: &[u8], size: u32) -> bool {
+    u32::try_from(body.len()).is_ok_and(|len| len >= size)
 }
 
 /// Whether an earlier COPY reached the target, given the digests of the target messages of the source's size. The copy
@@ -285,15 +294,15 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
                 let sizes = if found.len() <= VERIFY_CANDIDATES { imap::fetch(connection, &found, "(UID RFC822.SIZE)").await? } else { Vec::new() };
                 let Some(shortlist) = shortlist(&found, &sizes.iter().filter_map(|f| Some((f.uid?, f.size?))).collect(), size) else { unresolved("too many, too large or unsized candidates"); continue };
                 let mut digests = Vec::new();
-                for uid in shortlist { digests.push(digest(connection, uid).await?) }
-                pending.push((item, digests));
+                for uid in &shortlist { digests.push(digest(connection, *uid, size.unwrap_or(0)).await?) }
+                pending.push((item, digests, size));
             }
             // The Inbox UIDs are only meaningful in the validity epoch this pass read them in.
             if imap::select(connection, folders.get(&inbox).ok_or(Failure::Protocol)?).await?.uidvalidity as i64 != uidvalidity {
                 return Err(Failure::Protocol)
             }
-            for (item, digests) in pending {
-                let source = if digests.is_empty() { None } else { digest(connection, item.1).await? };
+            for (item, digests, size) in pending {
+                let source = match (digests.is_empty(), size) { (false, Some(size)) => digest(connection, item.1, size).await?, _ => None };
                 match judge(source, &digests) {
                     Earlier::Copied => copied.push(item),
                     Earlier::Absent => fresh.push(item),
@@ -336,6 +345,14 @@ mod tests {
         assert_eq!(shortlist(&[1, 2, 3, 4, 5, 6], &sizes, Some(10)), None, "too many candidates");
         let large = std::collections::HashMap::from([(1, VERIFY_BYTES + 1)]);
         assert_eq!(shortlist(&[1], &large, Some(VERIFY_BYTES + 1)), None, "too large");
+    }
+
+    #[test]
+    fn short_reads_are_incomplete() {
+        // Two messages of the same size with a common prefix can come back as the same short read.
+        assert!(!complete(b"", 10) && !complete(b"Subject: a", 20), "a short read");
+        assert!(complete(b"abc", 3));
+        assert!(complete(b"Subject: a\r\n\r\nHello", 5), "a server that reports the body's size alone");
     }
 
     #[test]
