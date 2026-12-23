@@ -46,4 +46,10 @@ assert manifest["registrations"]["contributions"] == [{"id": "compose-email",
     "label": "Compose email", "order": 200, "permission": manifest["registrations"]["routes"][0]["permission"],
     "context": ["email", "displayName"]}], manifest["registrations"]
 print("PASS Mail contributes Compose email to contacts contact-actions 1.0.0 with email and displayName only")
+# The declared schema revision is the newest migration the binary applies (sqlx::migrate! embeds migrations/).
+import os
+latest = max(name.split("_", 1)[0] for name in os.listdir("/mail/migrations") if name.endswith(".sql"))
+declared = manifest["services"][0]["migration"]["targetRevision"]
+assert declared == latest, f"package.py declares migration {declared}, the newest is {latest}"
+print(f"PASS the manifest declares the newest migration, {latest}, as its target revision")
 PY'
