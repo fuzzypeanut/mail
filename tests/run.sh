@@ -390,6 +390,35 @@ run_phase isolation_setup
 run_phase isolation_stalled
 run_phase isolation_refused
 run_phase isolation_limits
+run_phase isolation_refused_late
+run_phase isolation_outage_send
+compose pause postgres >/dev/null 2>&1
+sleep 15
+compose unpause postgres >/dev/null 2>&1
+run_phase isolation_outage
+# Another replica finishes, puts off or loses the authority for a Sent-copy lookup while this one looks for work. It holds
+# the row, whose committed version becomes due meanwhile. The lookup must not be made with what the row said before.
+raced() { as_owner >/dev/null <<SQL
+UPDATE submission SET status='relayed', sent_copy='pending', reconcile_since=clock_timestamp(), reconcile_next=clock_timestamp() + interval '2 seconds',
+    reconcile_failures=3, claim=NULL, lease_until=NULL WHERE subject='Isolation steady 0';
+BEGIN;
+UPDATE submission SET $1 WHERE subject='Isolation steady 0';
+${2:-}
+SELECT pg_sleep(7);
+COMMIT;
+SELECT pg_sleep(5);
+SQL
+}
+raced "sent_copy='reconciled'"
+expect 'a lookup that another replica finished' "$(submission_row 'Isolation steady 0' "sent_copy || ' ' || reconcile_failures")" 'reconciled 3'
+raced "reconcile_next=clock_timestamp() + interval '1 hour'"
+expect 'a lookup that another replica put off' "$(submission_row 'Isolation steady 0' "(reconcile_next > clock_timestamp() + interval '50 minutes') || ' ' || reconcile_failures")" 'true 3'
+raced "reconcile_failures=3" "UPDATE actor_access SET denied_at=clock_timestamp() WHERE actor=(SELECT actor FROM account WHERE email='steady@example.test');"
+expect 'a lookup without background authorization' "$(submission_row 'Isolation steady 0' "(reconcile_next < clock_timestamp()) || ' ' || reconcile_failures")" 'true 3'
+run_phase isolation_renew
+sleep 5
+expect 'the lookup after the authorization was renewed' "$(submission_row 'Isolation steady 0' reconcile_failures)" 0
+echo 'PASS a Sent-copy lookup that another replica finished or put off, or whose authorization was withdrawn, was not made'
 run_phase isolation_claims_send
 as_owner <<'SQL'
 UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds'

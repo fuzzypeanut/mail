@@ -1614,6 +1614,49 @@ def isolation_killed():
     assert submission(state["body"])["attempts"] == 1 and len(bodies("Isolation killed body")) <= 1
     print("PASS after a killed worker, a delivery before its body was sent again once and one in its body became unknown and was not repeated")
 
+def isolation_refused_late():
+    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup."""
+    account = load_state()["grace"]
+    def holding(login, count):
+        wait(lambda: relay_control("/counts").get("held", 0) > count, "a held login", 60, 0.2)
+    old = account_status(account)["username"]
+    before = relay_control("/counts").get("held", 0)
+    relay_control(f"/hold/{old}")
+    refuse_grace()
+    identifier = grace_sends("Isolation refused late")
+    holding(old, before)
+    readmit_grace("fence")
+    relay_control(f"/release/{old}")
+    done = wait_submission(identifier, {"relayed"}, 60)
+    assert done["attempts"] == 2 and account_status(account)["status"] == "connected", (done, account_status(account))
+    sent_copy(identifier, "reconciled", 150)
+    old = account_status(account)["username"]
+    identifier = grace_sends("Isolation lookup refused late")
+    wait_submission(identifier, {"relayed"})
+    before = relay_control("/counts").get("held", 0)
+    relay_control(f"/hold/{old}")
+    refuse_grace()
+    holding(old, before)
+    readmit_grace("fence2")
+    relay_control(f"/release/{old}")
+    time.sleep(8)
+    assert account_status(account)["status"] == "connected", account_status(account)
+    print("PASS credentials that were refused after they had been replaced did not mark the account, and the message was sent with the new ones")
+
+def isolation_renew():
+    api("GET", "/accounts")
+
+def isolation_outage_send():
+    started = time.time()
+    save_state(outage=lane_sends("lane4", "Isolation outage", "body12-a"))
+    wait(lambda: "start" in sessions("lane4@example.test", started), "the delivery", 20, 0.2)
+    time.sleep(1)
+
+def isolation_outage():
+    done = wait_submission(load_state()["outage"], {"relayed", "unknown"}, 60)
+    assert done["status"] == "relayed" and done["attempts"] == 1 and len(bodies("Isolation outage")) == 1, done
+    print("PASS a database that did not answer while a body was sent delayed the record and nothing else")
+
 def isolation_envelope():
     """R-5: the runner has limited the steps before the body to 15 seconds."""
     wait(ready, "Mail")
@@ -1992,7 +2035,8 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
               isolation_setup=isolation_setup, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
-              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
+              isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew,
+              isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ Sending needs ownership, organization-wide full sharing or an individual full gr
 
 ## Independent deliveries (PRD 0065)
 
-A claim on a submission has a token (migration `0010`). Renewing it, starting the message body and recording a result all need the token, so a worker that lost its claim sends nothing and changes nothing. Sent-copy lookups use the same tokens.
+A claim on a submission has a token (migration `0010`). Renewing it, starting the message body and recording a result all need the token, so a worker that lost its claim sends nothing and changes nothing. Sent-copy lookups use the same tokens. A lookup is chosen and claimed in one statement. Refused credentials are recorded on the account only by the holder of the claim, and only while they are still the saved ones.
 
 | Limit | Value |
 | --- | --- |
