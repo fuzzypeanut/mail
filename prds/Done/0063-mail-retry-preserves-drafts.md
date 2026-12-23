@@ -1,6 +1,6 @@
 # PRD 0063 — Mail: retrying a failed send keeps draft edits
 
-Status: **Not started; proposed 2026-12-22.** A defect fix to the [Mail PRD](../Done/0011-mail-proposal.md), which holds the shared context, data and transport boundaries and security obligations.
+Status: **Done** (2026-12-23, implemented and verified in CI). Evidence: [Mail verification](../../VERIFICATION.md#retrying-a-failed-send-prd-0063). A defect fix to the [Mail PRD](0011-mail-proposal.md), which holds the shared context, data and transport boundaries and security obligations.
 
 ## Problem
 
