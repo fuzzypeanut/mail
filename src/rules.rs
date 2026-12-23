@@ -177,6 +177,39 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     Ok(([(header::ETAG, format!("\"{next}\""))], Json(json!({"revision": next, "rules": input.rules}))).into_response())
 }
 
+/// At most this many target messages with the Message-ID are examined, each at most this large.
+const VERIFY_CANDIDATES: usize = 5;
+const VERIFY_BYTES: u32 = 32 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum Earlier { Copied, Absent, Unresolved }
+
+fn unresolved(why: &str) { eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox: {why}") }
+
+/// The target messages worth comparing: those the size of the source. None if a size is missing, or there are too many
+/// candidates, or they are too large to compare.
+fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: i32) -> Option<Vec<u32>> {
+    if found.len() > VERIFY_CANDIDATES || found.iter().any(|u| !sizes.contains_key(u)) { return None }
+    let same: Vec<u32> = found.iter().copied().filter(|u| i64::from(sizes[u]) == i64::from(size)).collect();
+    if !same.is_empty() && (size < 0 || size as u32 > VERIFY_BYTES) { return None }
+    Some(same)
+}
+
+/// The digest of one message's full content, or None if the server didn't return it completely.
+async fn digest(connection: &mut imap::Connection, uid: u32) -> Result<Option<[u8; 32]>, Failure> {
+    use sha2::{Digest, Sha256};
+    let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
+    Ok(fetched.iter().find(|f| f.uid == Some(uid))
+        .and_then(|f| f.body().map(|b| Sha256::digest(b).into())))
+}
+
+/// Whether an earlier COPY reached the target. Every candidate and the source must have been read completely.
+fn judge(source: Option<[u8; 32]>, candidates: &[Option<[u8; 32]>]) -> Earlier {
+    if candidates.is_empty() { return Earlier::Absent }
+    let (Some(source), true) = (source, candidates.iter().all(Option::is_some)) else { return Earlier::Unresolved };
+    if candidates.contains(&Some(source)) { Earlier::Copied } else { Earlier::Absent }
+}
+
 /// A Message-ID that can be sent as an IMAP quoted string.
 fn searchable(message_id: &str) -> bool {
     !message_id.is_empty() && message_id.len() <= 998 && message_id.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
@@ -190,8 +223,8 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
-    let rows: Vec<(Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT id, uid, from_name,
-        from_address, subject, recipients, message_id, move_target FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
+    let rows: Vec<(Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>, i32)> = sqlx::query_as("SELECT id, uid,
+        from_name, from_address, subject, recipients, message_id, move_target, size FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
     if rows.is_empty() { return Ok(()) }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     if rules.is_empty() {
@@ -203,9 +236,9 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
     let mut stores: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
     let mut moves: BTreeMap<(Uuid, String), Vec<(Uuid, u32)>> = BTreeMap::new();
-    let mut earlier: BTreeMap<Uuid, (Option<String>, Option<Uuid>)> = BTreeMap::new();
-    for (id, uid, from_name, from_address, subject, recipients, message_id, move_target) in rows {
-        earlier.insert(id, (message_id, move_target));
+    let mut earlier: BTreeMap<Uuid, (Option<String>, Option<Uuid>, i32)> = BTreeMap::new();
+    for (id, uid, from_name, from_address, subject, recipients, message_id, move_target, size) in rows {
+        earlier.insert(id, (message_id, move_target, size));
         let addresses = ["to", "cc"].iter().flat_map(|k| recipients[*k].as_array().cloned().unwrap_or_default())
             .flat_map(|m| [m["address"].as_str().unwrap_or("").to_lowercase(), m["name"].as_str().unwrap_or("").to_lowercase()]).collect();
         let facts = Facts { from_name: Some(from_name.to_lowercase()), from_address: Some(from_address.to_lowercase()), subject: Some(subject.to_lowercase()),
@@ -233,30 +266,31 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
         let (retried, mut fresh): (Vec<_>, Vec<_>) = items.iter().copied().partition(|i| earlier[&i.0].1 == Some(*folder));
         let mut copied = Vec::new();
         if !retried.is_empty() {
-            // A target message counts as the copy only if it has the same Message-ID and the same content.
+            // A target message counts as the copy only if it has the same Message-ID and the same content. Messages are
+            // compared one at a time by digest, and only when few candidates of the right size exist.
             imap::select(connection, target).await?;
-            let mut candidates = Vec::new();
+            let mut pending = Vec::new();
             for item in retried {
-                let Some(message_id) = earlier[&item.0].0.as_deref().filter(|m| searchable(m)) else {
-                    eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox");
-                    continue;
-                };
-                let uids: Vec<u32> = imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.into_iter().collect();
-                let bodies: Vec<Vec<u8>> = imap::fetch(connection, &uids, "BODY.PEEK[]").await?.iter().filter_map(|f| f.body().map(<[u8]>::to_vec)).collect();
-                candidates.push((item, bodies));
+                let (message_id, _, size) = &earlier[&item.0];
+                let Some(message_id) = message_id.as_deref().filter(|m| searchable(m)) else { unresolved("no searchable Message-ID"); continue };
+                let found: Vec<u32> = imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.into_iter().collect();
+                if found.is_empty() { fresh.push(item); continue }
+                let sizes = if found.len() <= VERIFY_CANDIDATES { imap::fetch(connection, &found, "(UID RFC822.SIZE)").await? } else { Vec::new() };
+                let Some(shortlist) = shortlist(&found, &sizes.iter().filter_map(|f| Some((f.uid?, f.size?))).collect(), *size) else { unresolved("too many, too large or unsized candidates"); continue };
+                let mut digests = Vec::new();
+                for uid in shortlist { digests.push(digest(connection, uid).await?) }
+                pending.push((item, digests));
             }
             // The Inbox UIDs are only meaningful in the validity epoch this pass read them in.
             if imap::select(connection, folders.get(&inbox).ok_or(Failure::Protocol)?).await?.uidvalidity as i64 != uidvalidity {
                 return Err(Failure::Protocol)
             }
-            let sources: BTreeMap<u32, Vec<u8>> = imap::fetch(connection, &candidates.iter().filter(|c| !c.1.is_empty()).map(|c| c.0.1).collect::<Vec<_>>(),
-                "BODY.PEEK[]").await?.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec()))).collect();
-            for (item, bodies) in candidates {
-                match (sources.get(&item.1), bodies.is_empty()) {
-                    (_, true) => fresh.push(item),
-                    (Some(source), false) if bodies.contains(source) => copied.push(item),
-                    (Some(_), false) => fresh.push(item),
-                    (None, false) => {} // The message left the Inbox meanwhile.
+            for (item, digests) in pending {
+                let source = if digests.is_empty() { None } else { digest(connection, item.1).await? };
+                match judge(source, &digests) {
+                    Earlier::Copied => copied.push(item),
+                    Earlier::Absent => fresh.push(item),
+                    Earlier::Unresolved => unresolved("a message could not be read completely"),
                 }
             }
         }
@@ -278,6 +312,23 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retried_moves_are_judged_only_on_complete_reads() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(judge(None, &[]), Earlier::Absent);
+        assert_eq!(judge(Some(a), &[Some(b), Some(a)]), Earlier::Copied);
+        assert_eq!(judge(Some(a), &[Some(b)]), Earlier::Absent);
+        assert_eq!(judge(Some(a), &[Some(b), None]), Earlier::Unresolved, "a missing candidate body");
+        assert_eq!(judge(None, &[Some(a)]), Earlier::Unresolved, "a missing source body");
+        let sizes = std::collections::HashMap::from([(1, 10), (2, 11), (3, 10)]);
+        assert_eq!(shortlist(&[1, 2, 3], &sizes, 10), Some(vec![1, 3]));
+        assert_eq!(shortlist(&[1, 2], &sizes, 12), Some(vec![]));
+        assert_eq!(shortlist(&[1, 4], &sizes, 10), None, "a missing size");
+        assert_eq!(shortlist(&[1, 2, 3, 4, 5, 6], &sizes, 10), None, "too many candidates");
+        let large = std::collections::HashMap::from([(1, VERIFY_BYTES + 1)]);
+        assert_eq!(shortlist(&[1], &large, (VERIFY_BYTES + 1) as i32), None, "too large");
+    }
 
     #[test]
     fn only_plain_message_ids_are_searched() {

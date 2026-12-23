@@ -1830,6 +1830,29 @@ def sync_twin_kept():
     settled(load_state()["crash"])
     print("PASS a retried move copied a message whose Message-ID a different message in the target already had, and both remain")
 
+def sync_crowd_start():
+    """The target holds more large messages with the Message-ID than a retried move compares."""
+    original = message("Sync move crowd", to=("crash",), body="Original")
+    connection = imap_login("crash")
+    try:
+        for n in range(6):
+            twin = message("Sync move crowd", to=("crash",), body=f"Unrelated {n}\n" + "x" * (1 << 20))
+            twin.replace_header("Message-ID", original["Message-ID"])
+            assert connection.append('"Moved"', None, None, twin.as_bytes())[0] == "OK"
+    finally:
+        connection.logout()
+    save_state(lookups=relay_control("/counts")["crash@example.test"]["lookups"])
+    smtp_send("bob", original)
+
+def sync_crowd_kept():
+    wait(lambda: relay_control("/counts")["crash@example.test"]["lookups"] > load_state()["lookups"], "the retried move", 60)
+    settled(load_state()["crash"])
+    assert any(m[2]["Subject"] == "Sync move crowd" for m in server_messages("crash")), "the message left the Inbox"
+    assert sum(m[2]["Subject"] == "Sync move crowd" for m in server_messages("crash", folder="Moved")) == 6, "a copy was made"
+    smtp_send("bob", message("Crowd neighbour"))
+    wait(lambda: api("GET", "/messages", params={"view": "all", "q": "Crowd neighbour"})["items"], "another account's mail", 60)
+    print("PASS a retried move with too many candidates to compare neither copied nor removed the message, and other accounts kept synchronizing")
+
 def restarted():
     wait(ready, "Mail")
 
@@ -2171,7 +2194,7 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
               sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,
-              sync_taken_over=sync_taken_over, sync_move_start=sync_move_start, sync_move_lost=sync_move_lost, sync_move_finished=sync_move_finished, sync_move_revalidated=sync_move_revalidated, sync_twin_start=sync_twin_start, sync_twin_kept=sync_twin_kept, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
+              sync_taken_over=sync_taken_over, sync_move_start=sync_move_start, sync_move_lost=sync_move_lost, sync_move_finished=sync_move_finished, sync_move_revalidated=sync_move_revalidated, sync_twin_start=sync_twin_start, sync_twin_kept=sync_twin_kept, sync_crowd_start=sync_crowd_start, sync_crowd_kept=sync_crowd_kept, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,

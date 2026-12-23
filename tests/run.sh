@@ -563,6 +563,13 @@ run_phase sync_twin_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_twin_kept
+rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
+holder=$!
+sleep 1
+run_phase sync_crowd_start
+run_phase sync_request
+wait "$holder"
+run_phase sync_crowd_kept
 docker rm -f "$project-mail" >/dev/null
 forget_syncs
 start_mail
