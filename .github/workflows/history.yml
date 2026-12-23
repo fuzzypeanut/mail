@@ -44,10 +44,13 @@ jobs:
           BLOCKED: ${{ secrets.BLOCKED_COMMIT_EMAILS }}
           RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.event_name == 'merge_group' && format('{0}..{1}', github.event.merge_group.base_sha, github.event.merge_group.head_sha) || format('{0}..{1}', github.event.before, github.sha) }}
         run: |
+          set -o pipefail
           if [ -z "$BLOCKED" ]; then echo "No blocked addresses configured."; exit 0; fi
           case "$RANGE" in 0000000000000000000000000000000000000000..*) RANGE=HEAD;; esac
           printf '%s\n' "$BLOCKED" | tr '[:upper:]' '[:lower:]' | sed '/^$/d' >"$RUNNER_TEMP/blocked"
-          found=$(git log --format='%H %ae%n%H %ce' "$RANGE" | tr '[:upper:]' '[:lower:]' | grep -wFf "$RUNNER_TEMP/blocked" | cut -d' ' -f1 | sort -u || true)
+          # A failing git log fails the step; only grep's "no match" is allowed.
+          identities=$(git log --format='%H %ae%n%H %ce' "$RANGE")
+          found=$(printf '%s\n' "$identities" | tr '[:upper:]' '[:lower:]' | { grep -wFf "$RUNNER_TEMP/blocked" || [ $? = 1 ]; } | cut -d' ' -f1 | sort -u)
           if [ -n "$found" ]; then
             echo "::error::Commits use a blocked address: $(printf '%s ' "$found"). Recommit them with your public identity."
             exit 1

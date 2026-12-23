@@ -26,12 +26,5 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
-          missing=0
-          for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
-            expected="Signed-off-by: $(git log -1 --format='%an <%ae>' "$commit")"
-            if ! git log -1 --format='%(trailers:key=Signed-off-by)' "$commit" | grep -qxF "$expected"; then
-              echo "::error::Commit $commit lacks '$expected'. Amend with: git commit --amend -s (or git rebase --signoff)."
-              missing=1
-            fi
-          done
-          exit "$missing"
+          bash tests/dco.sh
+          bash tools/dco.sh "$BASE" "$HEAD"
