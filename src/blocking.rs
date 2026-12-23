@@ -9,7 +9,9 @@ pub enum Level { Server, Organization, Personal }
 
 /// The domain in its ASCII form, lower case. None if it can't be a mail domain.
 fn domain(value: &str) -> Option<String> {
-    let ascii = idna::domain_to_ascii(value.trim().trim_end_matches('.')).ok()?;
+    // IDNA maps other full stops, such as the ideographic one, so the root dot can appear only afterwards.
+    let ascii = idna::domain_to_ascii(value.trim()).ok()?;
+    let ascii = ascii.trim_end_matches('.').to_owned();
     // A single label is a whole top-level domain or a typing error, never one sender's domain.
     (ascii.contains('.') && crate::net::valid_host(&ascii)).then_some(ascii)
 }
@@ -30,9 +32,11 @@ pub fn entry(value: &str) -> Option<String> {
 /// The entries that would block a sender: the address, its domain and every parent domain.
 fn candidates(address: &str) -> Vec<String> {
     let Some((local, host)) = address.trim().rsplit_once('@') else { return Vec::new() };
-    // A sender can write anything in From. A domain that is not valid still belongs to its parent domain.
-    let host = host.trim_end_matches('.');
-    let host = idna::domain_to_ascii(host).unwrap_or_else(|_| host.to_lowercase());
+    // A sender can write anything in From. If the domain as a whole is not valid, its labels are converted one by one, so
+    // that an invalid name below a blocked domain still belongs to it.
+    let host = idna::domain_to_ascii(host).unwrap_or_else(|_| host.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+        .map(|label| idna::domain_to_ascii(label).unwrap_or_else(|_| label.to_lowercase())).collect::<Vec<_>>().join("."));
+    let host = host.trim_end_matches('.').to_owned();
     let mut found = vec![format!("{}@{host}", local.to_lowercase())];
     let mut rest = host.as_str();
     loop {
@@ -83,12 +87,16 @@ mod tests {
             // An invalid name below a blocked domain is still below it.
             ("spammer.com", "a@under_score.spammer.com"), ("spammer.com", "a@-odd-.spammer.com"), ("spammer.com", "a@xn--a.spammer.com"),
             ("spammer.com", "\"x@y\"@spammer.com"), ("spammer.com", "a@spammer.com."),
+            // Every full stop that IDNA knows, also as the root dot, in the sender and in the entry.
+            ("spammer.com", "a@spammer.com\u{3002}"), ("spammer.com", "a@mail\u{ff0e}spammer\u{ff61}com\u{ff0e}"), ("spammer.com\u{3002}", "a@spammer.com"),
+            ("bücher.example", "a@xn--a.bücher.example"), ("bücher.example", "a@xn--a\u{3002}BÜCHER.example\u{3002}"), ("xn--bcher-kva.example", "a@xn--a.xn--bcher-kva.example"),
         ] { assert!(blocks(value, sender), "{value} must match {sender}") }
         for (value, sender) in [
             ("spammer.com", "a@notspammer.com"), ("spammer.com", "a@spammer.com.example"), ("spammer.com", "spammer.com@example.com"),
             ("spammer.com", "a@spammer.co"), ("mail.spammer.com", "a@spammer.com"), ("bad@example.com", "worse@example.com"),
             ("bad@example.com", "bad@mail.example.com"), ("bad@example.com", "notbad@example.com"), ("bad@example.com", "bad+tag@example.com"),
-            ("bücher.example", "a@bucher.example"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
+            ("bücher.example", "a@bucher.example"), ("bücher.example", "a@xn--a.notbücher.example"), ("spammer.com", "a@xn--a.spammer.com\u{3002}example"),
+            ("spammer.com", "a@notspammer\u{3002}com"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
         ] { assert!(!blocks(value, sender), "{value} must not match {sender}") }
     }
 
@@ -97,6 +105,7 @@ mod tests {
         for value in ["", "  ", "com", "@example.com", "a b@example.com", "a@", "a@com", "a@b@example.com", "exa mple.com", "*.example.com", "https://example.com/", "a@example..com"] {
             assert_eq!(entry(value), None, "{value:?}");
         }
+        assert_eq!(entry("a@Spammer.com\u{3002}").as_deref(), Some("a@spammer.com"));
         assert_eq!(entry(" Bücher.Example. ").as_deref(), Some("xn--bcher-kva.example"));
     }
 

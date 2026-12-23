@@ -102,7 +102,9 @@ fn combine(rules: &[Rule], facts: &Facts) -> (Actions, Vec<String>) {
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the administrator's check once PRD 0066 has the diagnosis permission"))]
 #[derive(Debug, PartialEq)]
 pub enum Moves<'a> {
-    Yes { rule: &'a str, folder: Uuid },
+    /// The folder is certain. The rule is too if there is one; otherwise it is one of these, in order, because an earlier
+    /// rule that may apply moves the message to the same folder.
+    Yes { rules: Vec<&'a str>, folder: Uuid },
     No,
     /// The first rule on which the answer depends, and what is missing: "sender name", "sender address", "subject" or "recipient".
     Unknown { rule: &'a str, missing: Vec<&'static str> },
@@ -134,7 +136,7 @@ pub fn moves<'a>(rules: &'a [Rule], facts: &Facts, exists: impl Fn(Uuid) -> bool
         missing.dedup();
         return Moves::Unknown { rule: &rule.name, missing };
     }
-    certain.map_or(Moves::No, |(rule, folder)| Moves::Yes { rule: &rule.name, folder })
+    certain.map_or(Moves::No, |(rule, folder)| Moves::Yes { rules: possible.iter().map(|(other, _)| other.name.as_str()).chain([rule.name.as_str()]).collect(), folder })
 }
 
 #[derive(Deserialize)]
@@ -236,7 +238,7 @@ mod tests {
     const ALICE: (&str, &str, &str) = ("from", "is", "alice@example.test");
     const BOB: (&str, &str, &str) = ("from", "is", "bob@example.test");
     const INVOICE: (&str, &str, &str) = ("subject", "contains", "invoice");
-    fn yes(rule: &str) -> Moves<'_> { Moves::Yes { rule, folder: FOLDERS[0] } }
+    fn yes(rule: &str) -> Moves<'_> { Moves::Yes { rules: vec![rule], folder: FOLDERS[0] } }
     fn unknown<'a>(rule: &'a str, missing: &[&'static str]) -> Moves<'a> { Moves::Unknown { rule, missing: missing.to_vec() } }
 
     #[test]
@@ -257,7 +259,8 @@ mod tests {
         let alice = entered(Some("Alice"));
         // It would only mark the message as read, move it to the same folder, or stop rules that move nothing.
         assert_eq!(moves(&[rule("a", "all", &[INVOICE], None, false), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true), yes("b"));
-        assert_eq!(moves(&[rule("a", "all", &[INVOICE], Some(0), false), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true), yes("b"));
+        assert_eq!(moves(&[rule("a", "all", &[INVOICE], Some(0), false), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true),
+            Moves::Yes { rules: vec!["a", "b"], folder: FOLDERS[0] });
         assert_eq!(moves(&[rule("a", "all", &[INVOICE], None, true), rule("b", "all", &[BOB], Some(0), false)], &alice, |_| true), Moves::No);
         // A true rule that stops the others ends the search; one with a deleted folder moves nothing, as in live mail.
         assert_eq!(moves(&[rule("a", "all", &[ALICE], None, true), rule("b", "all", &[ALICE], Some(0), false)], &alice, |_| true), Moves::No);
@@ -286,9 +289,16 @@ mod tests {
             let full = Facts { from_name: Some(name.into()), from_address: Some(address.into()), subject: Some(subject.into()), recipients: Some(vec![to.into()]) };
             let exists = |f: Uuid| f != FOLDERS[2];
             let live = combine(&rules, &full).0.folder.filter(|f| exists(*f));
+            // The rule that decides in live mail: the first that applies and names a folder.
+            let mover = rules.iter().filter(|r| r.enabled && r.applies(&full) == Some(true)).find(|r| r.actions.folder.is_some() || r.actions.stop).map(|r| r.name.as_str());
+            let names = |m: &Moves, unique: bool| if let Moves::Yes { rules, .. } = m {
+                assert!(rules.contains(&mover.unwrap()) && (!unique || rules.len() == 1), "{rules:?} {mover:?}");
+            };
             let answer = |m: Moves| match m { Moves::Yes { folder, .. } => Some(Some(folder)), Moves::No => Some(None), Moves::Unknown { .. } => None };
+            names(&moves(&rules, &full, exists), true);
             assert_eq!(answer(moves(&rules, &full, exists)), Some(live));
             let partial = Facts { from_name: (pick(2) == 0).then(|| name.into()), from_address: Some(address.into()), subject: None, recipients: None };
+            names(&moves(&rules, &partial, exists), false);
             match answer(moves(&rules, &partial, exists)) { Some(known) => { definite += 1; assert_eq!(known, live) } None => open += 1 }
         }
         assert!(definite > 1000 && open > 1000, "{definite} {open}");
