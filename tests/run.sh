@@ -102,7 +102,20 @@ start_mail() {
         -v "$root/client/mail-destinations.json:/run/fp/application/egress/mail-destinations.json:ro" "$mail" >/dev/null
 }
 start_mail
-on_failure() { docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
+# What the worker, the database and the relay were doing. Synthetic data only.
+state_on_failure() {
+    as_owner <<'SQL' || true
+SELECT 'account', email, username, status, status_code, revision, sync_requested, sync_lease_until - clock_timestamp(), next_sync_at - clock_timestamp(),
+    clock_timestamp() - last_sync_at FROM account ORDER BY email;
+SELECT 'submission', subject, status, phase, attempts, error_code, sent_copy, lease_until - clock_timestamp(), reconcile_next - clock_timestamp()
+    FROM submission ORDER BY updated_at DESC LIMIT 12;
+SELECT 'session', pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), clock_timestamp() - query_start, left(regexp_replace(query, '\s+', ' ', 'g'), 160)
+    FROM pg_stat_activity WHERE usename=current_user OR usename LIKE 'fp_mail%';
+SQL
+    docker logs --tail 5 "$project-relay" 2>&1 || true
+    fixture relay_state || true
+}
+on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
 run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
@@ -384,7 +397,14 @@ SQL
     run_phase authority_renewed
 done
 # PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
+# A synchronization that is running when Mail is killed keeps its account reserved for ten minutes. That is not what these
+# checks are about, so the reservations of a Mail that no longer runs are dropped.
+forget_syncs() { as_owner <<'SQL'
+UPDATE account SET sync_lease_until=NULL, sync_requested=true WHERE sync_lease_until IS NOT NULL;
+SQL
+}
 docker rm -f "$project-mail" >/dev/null
+forget_syncs
 start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20
 run_phase isolation_setup
 run_phase isolation_stalled
@@ -450,6 +470,7 @@ SQL
 run_phase isolation_claims
 run_phase isolation_kill_send
 docker kill "$project-mail" >/dev/null
+forget_syncs
 expect 'the phases in which the worker was killed' "$(as_owner <<'SQL' | tr '\n' ' '
 SELECT phase FROM submission WHERE subject LIKE 'Isolation killed %' ORDER BY subject;
 UPDATE submission SET lease_until=clock_timestamp() WHERE subject LIKE 'Isolation killed %';
@@ -458,6 +479,7 @@ SQL
 docker start "$project-mail" >/dev/null
 run_phase isolation_killed
 docker rm -f "$project-mail" >/dev/null
+forget_syncs
 start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20 -e FP_MAIL_TEST_ENVELOPE_SECONDS=15
 run_phase isolation_envelope
 run_phase replicas_send
@@ -483,6 +505,7 @@ SQL
 )" 0
 run_phase replicas_done
 docker rm -f "$project-replica" "$project-mail" >/dev/null
+forget_syncs
 start_mail
 run_phase restarted
 # Background permission withdrawal: a validly signed denied request stops background work.
