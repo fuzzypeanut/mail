@@ -14,7 +14,10 @@ hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logi
 before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
 SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions, and
 /imap/holdcopy/LOGIN holds their next UID COPY before the server sees it until /imap/releasecopy/LOGIN; the commands
-that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]."""
+that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]. GET /imap/revalidate/LOGIN makes the server
+appear to have rebuilt the Inbox: when one of that user's sessions selects INBOX again after another folder, the reply
+carries a different UIDVALIDITY, and the commands after it are listed in counts[LOGIN]["afterRevalidate"].
+/imap/norevalidate/LOGIN ends that."""
 import asyncio
 import base64
 import json
@@ -28,6 +31,7 @@ events = []
 held = {}
 refusing = set()
 nomove = set()
+revalidate = set()
 copy_hold = {}
 released = {}
 imap_open = asyncio.Event()
@@ -132,9 +136,15 @@ async def handle_imap(client_reader, client_writer):
     try:
         server_reader, server_writer = await asyncio.open_connection("mail", 3993, ssl=upstream_tls, server_hostname="mail")
         writers.append(server_writer)
-        session = {"nomove": False, "copied": False}
+        session = {"nomove": False, "copied": False, "elsewhere": False, "bump": False, "bumped": False}
         def rewrite(data):
-            return re.sub(rb" MOVE(?=[ \]\r])", b"", data) if session["nomove"] else data
+            if session["nomove"]:
+                data = re.sub(rb" MOVE(?=[ \]\r])", b"", data)
+            if session["bump"] and (found := re.search(rb"\[UIDVALIDITY (\d+)\]", data)):
+                session["bump"], session["bumped"] = False, True
+                counts[user]["revalidated"] = counts[user].get("revalidated", 0) + 1
+                data = data.replace(found[0], b"[UIDVALIDITY %d]" % (int(found[1]) + 1000))
+            return data
         downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event(), rewrite))
         user, line = None, b""
         while data := await client_reader.read(65536):
@@ -152,6 +162,14 @@ async def handle_imap(client_reader, client_writer):
                         await imap_open.wait()
                 elif user and re.search(rb"SEARCH .*HEADER Message-ID ", command, re.I):
                     counts[user]["lookups"] += 1
+                elif user and session["bumped"]:
+                    counts[user]["afterRevalidate"].append(" ".join(command.decode(errors="replace").split()[1:3]).upper())
+                elif user in revalidate and (select := re.match(rb'\S+ (?:SELECT|EXAMINE) "?([^" \r]+)', command, re.I)):
+                    if select[1].upper() != b"INBOX":
+                        session["elsewhere"] = True
+                    elif session["elsewhere"]:
+                        counts[user]["afterRevalidate"] = []
+                        session["bump"] = True
                 elif user and session["copied"]:
                     counts[user]["afterCopy"].append(" ".join(command.decode(errors="replace").split()[1:3]).upper())
                 elif user in copy_hold and re.match(rb"\S+ UID COPY ", command, re.I):
@@ -184,6 +202,10 @@ async def handle_counts(reader, writer):
         held.pop(path[9:].decode()).set()
     elif path.startswith(b"/imap/nomove/"):
         nomove.add(path[13:].decode())
+    elif path.startswith(b"/imap/revalidate/"):
+        revalidate.add(path[17:].decode())
+    elif path.startswith(b"/imap/norevalidate/"):
+        revalidate.discard(path[19:].decode())
     elif path.startswith(b"/imap/holdcopy/"):
         copy_hold[path[15:].decode()] = released[path[15:].decode()] = asyncio.Event()
     elif path.startswith(b"/imap/releasecopy/"):

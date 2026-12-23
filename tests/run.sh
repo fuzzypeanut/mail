@@ -553,7 +553,16 @@ as_owner >/dev/null <<SQL
 UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '20 seconds' WHERE email='crash@example.test';
 SQL
 run_phase sync_move_lost
+run_phase sync_move_revalidated
 run_phase sync_move_finished
+# A pass recorded its move and stopped before the COPY.
+rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
+holder=$!
+sleep 1
+run_phase sync_twin_start
+run_phase sync_request
+wait "$holder"
+run_phase sync_twin_kept
 docker rm -f "$project-mail" >/dev/null
 forget_syncs
 start_mail

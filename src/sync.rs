@@ -227,7 +227,7 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
         }
     };
     apply_flags(app, held, folder.id, uidvalidity, &flag_updates).await?;
-    if folder.role.as_deref() == Some("inbox") { crate::rules::apply(app, held, folder.id, connection).await?; }
+    if folder.role.as_deref() == Some("inbox") { crate::rules::apply(app, held, folder.id, uidvalidity, connection).await?; }
     let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE folder SET uidvalidity=$2, uidnext=$3, highest_modseq=$4, total=$5, unread=$6, last_sync_at=clock_timestamp(),
         full_flags_at=CASE WHEN $7 OR full_flags_at IS NULL THEN clock_timestamp() ELSE full_flags_at END WHERE id=$1")

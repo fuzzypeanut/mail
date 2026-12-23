@@ -1789,13 +1789,46 @@ def sync_move_lost():
     assert not any(c.startswith(("UID STORE", "STORE", "UID EXPUNGE", "EXPUNGE")) for c in after), after
     assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the message left the Inbox"
     print("PASS a synchronization that lost its claim during a COPY sent neither the deleted flag nor EXPUNGE")
+    relay_control("/imap/revalidate/crash@example.test")
+
+def sync_move_revalidated():
+    """The next pass checks the target for the copy, then finds the Inbox rebuilt when it selects it again."""
+    wait(lambda: relay_control("/counts")["crash@example.test"].get("revalidated", 0) >= 1, "a changed UIDVALIDITY", 60)
+    time.sleep(3)
+    relay_control("/imap/norevalidate/crash@example.test")
+    after = relay_control("/counts")["crash@example.test"]["afterRevalidate"]
+    assert not any(c.startswith(("UID COPY", "UID STORE", "STORE", "UID EXPUNGE", "EXPUNGE", "UID MOVE")) for c in after), after
+    assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the message left the Inbox"
+    print("PASS a retried move whose Inbox changed its UIDVALIDITY changed nothing on the server")
 
 def sync_move_finished():
-    wait(lambda: not any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the move", 60)
+    sync(load_state()["crash"])
+    wait(lambda: not any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the move", 180)
     copies = [m for m in server_messages("crash", folder="Moved") if m[2]["Subject"] == "Sync move"]
     assert len(copies) == 1, len(copies)
     settled(load_state()["crash"])
     print("PASS the next synchronization completed the move without MOVE and without a second copy")
+
+def sync_twin_start():
+    """The target already holds a different message with the same Message-ID when a move is retried."""
+    original = message("Sync move twin", to=("crash",), body="Original")
+    twin = message("Sync move twin", to=("crash",), body="Unrelated")
+    twin.replace_header("Message-ID", original["Message-ID"])
+    connection = imap_login("crash")
+    try:
+        assert connection.append('"Moved"', None, None, twin.as_bytes())[0] == "OK"
+    finally:
+        connection.logout()
+    save_state(lookups=relay_control("/counts")["crash@example.test"]["lookups"])
+    smtp_send("bob", original)
+
+def sync_twin_kept():
+    wait(lambda: not any(m[2]["Subject"] == "Sync move twin" for m in server_messages("crash")), "the move", 60)
+    bodies = sorted(m[2].get_content().strip() for m in server_messages("crash", folder="Moved") if m[2]["Subject"] == "Sync move twin")
+    assert bodies == ["Original", "Unrelated"], bodies
+    assert relay_control("/counts")["crash@example.test"]["lookups"] > load_state()["lookups"], "the move was not treated as retried"
+    settled(load_state()["crash"])
+    print("PASS a retried move copied a message whose Message-ID a different message in the target already had, and both remain")
 
 def restarted():
     wait(ready, "Mail")
@@ -2138,7 +2171,7 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
               sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,
-              sync_taken_over=sync_taken_over, sync_move_start=sync_move_start, sync_move_lost=sync_move_lost, sync_move_finished=sync_move_finished, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
+              sync_taken_over=sync_taken_over, sync_move_start=sync_move_start, sync_move_lost=sync_move_lost, sync_move_finished=sync_move_finished, sync_move_revalidated=sync_move_revalidated, sync_twin_start=sync_twin_start, sync_twin_kept=sync_twin_kept, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,

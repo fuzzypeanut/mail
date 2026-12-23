@@ -184,8 +184,8 @@ fn searchable(message_id: &str) -> bool {
 
 fn database(error: sqlx::Error) -> Failure { eprintln!("mail rules database error: {error}"); Failure::Protocol }
 
-/// Apply rules to pending Inbox messages. The Inbox must be selected on `connection`.
-pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection: &mut imap::Connection) -> Result<(), Failure> {
+/// Apply rules to pending Inbox messages. The Inbox must be selected on `connection`, with `uidvalidity`.
+pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity: i64, connection: &mut imap::Connection) -> Result<(), Failure> {
     let account = held.account.id;
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
@@ -233,15 +233,32 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection:
         let (retried, mut fresh): (Vec<_>, Vec<_>) = items.iter().copied().partition(|i| earlier[&i.0].1 == Some(*folder));
         let mut copied = Vec::new();
         if !retried.is_empty() {
+            // A target message counts as the copy only if it has the same Message-ID and the same content.
             imap::select(connection, target).await?;
-            for item in &retried {
-                match earlier[&item.0].0.as_deref().filter(|m| searchable(m)) {
-                    Some(message_id) if !imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.is_empty() => copied.push(*item),
-                    Some(_) => fresh.push(*item),
-                    None => eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox"),
+            let mut candidates = Vec::new();
+            for item in retried {
+                let Some(message_id) = earlier[&item.0].0.as_deref().filter(|m| searchable(m)) else {
+                    eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox");
+                    continue;
+                };
+                let uids: Vec<u32> = imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.into_iter().collect();
+                let bodies: Vec<Vec<u8>> = imap::fetch(connection, &uids, "BODY.PEEK[]").await?.iter().filter_map(|f| f.body().map(<[u8]>::to_vec)).collect();
+                candidates.push((item, bodies));
+            }
+            // The Inbox UIDs are only meaningful in the validity epoch this pass read them in.
+            if imap::select(connection, folders.get(&inbox).ok_or(Failure::Protocol)?).await?.uidvalidity as i64 != uidvalidity {
+                return Err(Failure::Protocol)
+            }
+            let sources: BTreeMap<u32, Vec<u8>> = imap::fetch(connection, &candidates.iter().filter(|c| !c.1.is_empty()).map(|c| c.0.1).collect::<Vec<_>>(),
+                "BODY.PEEK[]").await?.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec()))).collect();
+            for (item, bodies) in candidates {
+                match (sources.get(&item.1), bodies.is_empty()) {
+                    (_, true) => fresh.push(item),
+                    (Some(source), false) if bodies.contains(source) => copied.push(item),
+                    (Some(_), false) => fresh.push(item),
+                    (None, false) => {} // The message left the Inbox meanwhile.
                 }
             }
-            imap::select(connection, folders.get(&inbox).ok_or(Failure::Protocol)?).await?;
         }
         let mut tx = held.begin(app).await?;
         sqlx::query("UPDATE message SET move_target=$2 WHERE id = ANY($1)").bind(fresh.iter().map(|i| i.0).collect::<Vec<_>>()).bind(folder)
