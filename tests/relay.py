@@ -11,7 +11,8 @@ holds the message body. A message to "sink-x@example.test" is accepted by the re
 messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
-before the server sees them, and /release/LOGIN ends that."""
+before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
+SMTP logins that were waiting."""
 import asyncio
 import base64
 import json
@@ -23,6 +24,7 @@ state = {"cut": False}
 counts = {}
 events = []
 held = {}
+refusing = set()
 imap_open = asyncio.Event()
 imap_open.set()
 
@@ -62,7 +64,13 @@ async def handle(client_reader, client_writer):
         while data := await client_reader.read(65536):
             if not in_data:
                 if found := re.match(rb"AUTH PLAIN (\S+)", data, re.I):
-                    await wait_for_release(base64.b64decode(found[1]).split(b"\0")[1].decode())
+                    login = base64.b64decode(found[1]).split(b"\0")[1].decode()
+                    await wait_for_release(login)
+                    if login in refusing:
+                        refusing.discard(login)
+                        client_writer.write(b"535 5.7.8 Refused\r\n")
+                        await client_writer.drain()
+                        continue
                 if found := re.search(rb"MAIL FROM:<([^>]+)>", data, re.I):
                     sender = found[1].decode()
                     note("start")
@@ -158,6 +166,9 @@ async def handle_counts(reader, writer):
         held[path[6:].decode()] = asyncio.Event()
     elif path.startswith(b"/release/"):
         held.pop(path[9:].decode()).set()
+    elif path.startswith(b"/refuse/"):
+        refusing.add(path[8:].decode())
+        held.pop(path[8:].decode()).set()
     body = json.dumps(events if path == b"/events" else counts).encode()
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     await writer.drain()

@@ -526,6 +526,8 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
         // because the server has only now received the copy that the next lookups confirm. Without the claim nothing changes.
         let mut tx = app.db.begin().await?;
+        let synchronize = matches!(state, Some("appended" | "reconciled"));
+        if synchronize { sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?; }
         // Lock the draft before the submission, in the order `retry` uses.
         sqlx::query("SELECT FROM draft WHERE id=(SELECT draft_id FROM submission WHERE id=$1) FOR UPDATE").bind(id).execute(&mut *tx).await?;
         let updated = sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), claim=NULL, lease_until=NULL,
@@ -538,7 +540,7 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
             reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
             reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND claim=$5 RETURNING status, draft_id")
             .bind(id).bind(state).bind(wait).bind(failures).bind(claim).fetch_optional(&mut *tx).await?;
-        let synchronize = updated.is_some() && matches!(state, Some("appended" | "reconciled"));
+        let synchronize = synchronize && updated.is_some();
         if synchronize { sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account.id).execute(&mut *tx).await?; }
         if let Some((status, Some(draft))) = updated.map(|r| (r.get::<String,_>(0), r.get::<Option<Uuid>,_>(1))) {
             if status == "relayed" { sqlx::query(DELETE_SENT_DRAFT).bind(draft).execute(&mut *tx).await?; }
@@ -551,11 +553,18 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
 
 /// Record on the account that the server refused its credentials, so that the member is asked for new ones. Only the holder
 /// of the claim may, and only for the credentials that it used: they may have been replaced since.
+///
+/// Both rows are locked before the claim is read, so it can't change until the refusal is recorded. The order is account,
+/// draft, submission, as in `reconcile` and when an account is deleted.
 async fn refused(app: &App, account: &accounts::Account, submission: Uuid, claim: Uuid) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query("UPDATE account SET status='credentials', status_code=$2 WHERE id=$1 AND revision=$3
-            AND EXISTS (SELECT FROM submission WHERE id=$4 AND claim=$5)")
-        .bind(account.id).bind(Failure::Authentication.code()).bind(account.revision).bind(submission).bind(claim)
-        .execute(&app.db).await?.rows_affected() == 1)
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?;
+    let held = sqlx::query("SELECT FROM submission WHERE id=$1 AND claim=$2 FOR UPDATE").bind(submission).bind(claim).fetch_optional(&mut *tx).await?;
+    if held.is_none() { return Ok(false) }
+    let recorded = sqlx::query("UPDATE account SET status='credentials', status_code=$2 WHERE id=$1 AND revision=$3")
+        .bind(account.id).bind(Failure::Authentication.code()).bind(account.revision).execute(&mut *tx).await?.rows_affected() == 1;
+    tx.commit().await?;
+    Ok(recorded)
 }
 
 #[allow(clippy::too_many_arguments)]
