@@ -417,13 +417,14 @@ expect 'both replicas delivered at most one message per account at a time' "$(as
 SELECT count(*) FROM (SELECT account_id FROM submission WHERE status='sending' GROUP BY account_id HAVING count(*) > 1) x;
 SQL
 )" 0
-run_phase replicas_done
-# Whatever the killed replica was transmitting is unknown once its claim expires, and is not sent again.
-sleep 25
+# Whatever the killed replica was transmitting keeps its claim, and its account waiting, for six minutes. Then it is
+# unknown and is not sent again. The other replica's bodies take far less than five seconds.
+sleep 5
 as_owner <<'SQL'
-UPDATE submission SET lease_until=clock_timestamp() WHERE status='sending' AND phase='data' AND lease_until > clock_timestamp() + interval '1 minute';
+UPDATE submission SET lease_until=clock_timestamp() WHERE status='sending' AND phase='data' AND updated_at < clock_timestamp() - interval '5 seconds';
 SQL
-sleep 10
+run_phase replicas_done
+sleep 20
 expect 'unfinished messages after the killed replica' "$(as_owner <<'SQL'
 SELECT count(*) FROM submission WHERE subject LIKE 'Replica %' AND status NOT IN ('relayed','unknown');
 SQL
