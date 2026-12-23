@@ -8,6 +8,11 @@ on:
   pull_request:
   push:
     branches: [main]
+# A new push to a pull request cancels the runs of its earlier commits, which can no longer be merged. Runs on main
+# each have their own group, so none is cancelled or skipped.
+concurrency:
+  group: history-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
