@@ -216,8 +216,7 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, connection:
     }
     let mut moved = Vec::new();
     for (target, items) in &moves {
-        held.confirm(app).await?;
-        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target).await?;
+        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
         moved.extend(items.iter().map(|i| i.0));
     }
     // Recording completion after the server operations makes a retried pass idempotent.

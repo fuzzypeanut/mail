@@ -1768,6 +1768,34 @@ def sync_taken_over():
     settled(load_state()["crash"])
     print("PASS a synchronization that lost its claim changed neither the mail server nor the account, and the next one finished the work")
 
+def sync_move_start():
+    """Without MOVE, a rule's move is a COPY, the deleted flag and EXPUNGE. The relay holds the COPY."""
+    account = load_state()["crash"]
+    moved = api("POST", "/folders", dict(account=account, name="Moved"))["id"]
+    revision = api("GET", "/rules", params={"account": account})["revision"]
+    api("PUT", "/rules", dict(rules=[dict(id=str(uuid4()), name="Move", conditions=[dict(field="subject", op="contains", value="Sync move")],
+        actions=dict(folder=moved))]), params={"account": account}, headers={"If-Match": f'"{revision}"'})
+    settled(account)
+    relay_control("/imap/nomove/crash@example.test")
+    relay_control("/imap/holdcopy/crash@example.test")
+    smtp_send("bob", message("Sync move", to=("crash",)))
+    sync(account)
+    wait(lambda: relay_control("/counts").get("crash@example.test", {}).get("copies", 0) >= 1, "a held COPY", 45, 0.2)
+
+def sync_move_lost():
+    relay_control("/imap/releasecopy/crash@example.test")
+    time.sleep(5)
+    after = relay_control("/counts")["crash@example.test"]["afterCopy"]
+    assert not any(c.startswith(("UID STORE", "STORE", "UID EXPUNGE", "EXPUNGE")) for c in after), after
+    assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the message left the Inbox"
+    print("PASS a synchronization that lost its claim during a COPY sent neither the deleted flag nor EXPUNGE")
+
+def sync_move_finished():
+    wait(lambda: not any(m[2]["Subject"] == "Sync move" for m in server_messages("crash")), "the move", 60)
+    assert any(m[2]["Subject"] == "Sync move" for m in server_messages("crash", folder="Moved"))
+    settled(load_state()["crash"])
+    print("PASS the next synchronization completed the move without MOVE")
+
 def restarted():
     wait(ready, "Mail")
 
@@ -2109,7 +2137,7 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
               sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,
-              sync_taken_over=sync_taken_over, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
+              sync_taken_over=sync_taken_over, sync_move_start=sync_move_start, sync_move_lost=sync_move_lost, sync_move_finished=sync_move_finished, isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,

@@ -12,7 +12,9 @@ messages do not fill the mail server. GET /events lists [seconds, sender, event]
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
 before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
-SMTP logins that were waiting."""
+SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions, and
+/imap/holdcopy/LOGIN holds their next UID COPY before the server sees it until /imap/releasecopy/LOGIN; the commands
+that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]."""
 import asyncio
 import base64
 import json
@@ -25,6 +27,9 @@ counts = {}
 events = []
 held = {}
 refusing = set()
+nomove = set()
+copy_hold = {}
+released = {}
 imap_open = asyncio.Event()
 imap_open.set()
 
@@ -39,11 +44,11 @@ async def wait_for_release(login):
         counts["held"] = counts.get("held", 0) + 1
         await held[login].wait()
 
-async def pipe_server_to_client(reader, writer, gate):
+async def pipe_server_to_client(reader, writer, gate, rewrite=lambda data: data):
     while data := await reader.read(65536):
         if gate.is_set():
             return
-        writer.write(data)
+        writer.write(rewrite(data))
         await writer.drain()
 
 async def handle(client_reader, client_writer):
@@ -127,7 +132,10 @@ async def handle_imap(client_reader, client_writer):
     try:
         server_reader, server_writer = await asyncio.open_connection("mail", 3993, ssl=upstream_tls, server_hostname="mail")
         writers.append(server_writer)
-        downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event()))
+        session = {"nomove": False, "copied": False}
+        def rewrite(data):
+            return re.sub(rb" MOVE(?=[ \]\r])", b"", data) if session["nomove"] else data
+        downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event(), rewrite))
         user, line = None, b""
         while data := await client_reader.read(65536):
             *lines, line = (line + data).split(b"\n")
@@ -137,12 +145,20 @@ async def handle_imap(client_reader, client_writer):
                 if login:
                     user = login[1].decode()
                     counts.setdefault(user, dict(logins=0, lookups=0))["logins"] += 1
+                    session["nomove"] = user in nomove
                     await wait_for_release(user)
                     if not imap_open.is_set():
                         counts["stalled"] = counts.get("stalled", 0) + 1
                         await imap_open.wait()
                 elif user and re.search(rb"SEARCH .*HEADER Message-ID ", command, re.I):
                     counts[user]["lookups"] += 1
+                elif user and session["copied"]:
+                    counts[user]["afterCopy"].append(" ".join(command.decode(errors="replace").split()[1:3]).upper())
+                elif user in copy_hold and re.match(rb"\S+ UID COPY ", command, re.I):
+                    counts[user]["afterCopy"] = []
+                    counts[user]["copies"] = counts[user].get("copies", 0) + 1
+                    await copy_hold.pop(user).wait()
+                    session["copied"] = True
             server_writer.write(data)
             await server_writer.drain()
     except OSError:
@@ -166,6 +182,12 @@ async def handle_counts(reader, writer):
         held[path[6:].decode()] = asyncio.Event()
     elif path.startswith(b"/release/"):
         held.pop(path[9:].decode()).set()
+    elif path.startswith(b"/imap/nomove/"):
+        nomove.add(path[13:].decode())
+    elif path.startswith(b"/imap/holdcopy/"):
+        copy_hold[path[15:].decode()] = released[path[15:].decode()] = asyncio.Event()
+    elif path.startswith(b"/imap/releasecopy/"):
+        released[path[18:].decode()].set()
     elif path.startswith(b"/refuse/"):
         refusing.add(path[8:].decode())
         held.pop(path[8:].decode()).set()

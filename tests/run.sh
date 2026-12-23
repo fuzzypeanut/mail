@@ -547,6 +547,13 @@ run_phase sync_lost
 expect 'an account that another synchronization took over' "$(crash_account "status, sync_claim IS NOT NULL, sync_lease_until > clock_timestamp(),
     (SELECT rules_applied FROM message m WHERE m.account_id=account.id AND subject='Sync rule lost')")" 'syncing|t|t|f'
 run_phase sync_taken_over
+# Another synchronization takes the claim while the COPY of a move without MOVE is outstanding.
+run_phase sync_move_start
+as_owner >/dev/null <<SQL
+UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '20 seconds' WHERE email='crash@example.test';
+SQL
+run_phase sync_move_lost
+run_phase sync_move_finished
 docker rm -f "$project-mail" >/dev/null
 forget_syncs
 start_mail

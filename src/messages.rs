@@ -241,7 +241,8 @@ async fn per_folder(app: &App, who: &Actor, located: &[Located], operation: Oper
                 let uids: Vec<u32> = items.iter().map(|i| i.uid as u32).collect();
                 match &operation {
                     Operation::Store(changes) => for change in changes.iter() { imap::store(&mut connection, &uids, change).await? },
-                    Operation::Move(targets) => imap::move_to(&mut connection, &uids, targets.get(&account_id).ok_or(crate::net::Failure::Protocol)?).await?,
+                    Operation::Move(targets) => imap::move_to(&mut connection, &uids, targets.get(&account_id).ok_or(crate::net::Failure::Protocol)?,
+                        || async { Ok(()) }).await?,
                     Operation::Expunge => imap::expunge(&mut connection, &uids).await?,
                 }
                 done.extend(items.iter().map(|i| i.id));
