@@ -347,17 +347,22 @@ async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
     Ok(jobs)
 }
 
+/// Renew a claim. False when it has been lost.
+async fn renew(app: &App, submission: Uuid, claim: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query("UPDATE submission SET lease_until=greatest(lease_until, clock_timestamp() + make_interval(secs => $3)) WHERE id=$1 AND claim=$2")
+        .bind(submission).bind(claim).bind(app.sending.claim.as_secs_f64()).execute(&app.db).await?.rows_affected() == 1)
+}
+
 /// Keep renewing a claim. Returns only when it has been lost, so whoever holds it must stop.
 async fn hold(app: &App, submission: Uuid, claim: Uuid) {
-    let mut failing = std::time::Instant::now();
+    let mut renewed = std::time::Instant::now();
     loop {
         tokio::time::sleep(app.sending.claim / 3).await;
-        match sqlx::query("UPDATE submission SET lease_until=greatest(lease_until, clock_timestamp() + make_interval(secs => $3)) WHERE id=$1 AND claim=$2")
-            .bind(submission).bind(claim).bind(app.sending.claim.as_secs_f64()).execute(&app.db).await {
-            Ok(renewed) if renewed.rows_affected() == 0 => return,
-            Ok(_) => failing = std::time::Instant::now(),
+        match renew(app, submission, claim).await {
+            Ok(true) => renewed = std::time::Instant::now(),
+            Ok(false) => return,
             // Without the database nobody can take the claim either, but it may have expired by the time it is back.
-            Err(_) if failing.elapsed() > app.sending.claim => return,
+            Err(_) if renewed.elapsed() > app.sending.claim => return,
             Err(_) => {}
         }
     }
@@ -436,8 +441,11 @@ async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
     let mut connection = match connected {
         Ok(connection) => connection,
         Err(Failure::Authentication) => {
-            accounts::record_failure(app, account.id, Failure::Authentication).await;
-            return Ok(Some(("failed", Some(Failure::Authentication.code()), None)));
+            // Credentials that were replaced while the server refused the old ones deserve another attempt.
+            if refused(app, &account, job.id, job.claim).await? || job.attempts >= MAX_ATTEMPTS {
+                return Ok(Some(("failed", Some(Failure::Authentication.code()), None)));
+            }
+            return Ok(Some(("queued", Some(Failure::Authentication.code()), Some(5))));
         }
         Err(Failure::Policy) => return Ok(Some(("failed", Some(Failure::Policy.code()), None))),
         Err(failure) => return Ok(again(failure.code())),
@@ -481,37 +489,35 @@ pub async fn restart_reconciliation(db: impl sqlx::PgExecutor<'_>, account: Uuid
 /// after the window is missing, connection failures back off and end after a week, and refused credentials pause the
 /// account's searches until they are renewed.
 async fn reconcile(app: &App) -> anyhow::Result<()> {
-    let statement = "SELECT s.id, s.account_id, s.message_id, s.sent_copy, s.status='relayed',
-            extract(epoch FROM clock_timestamp() - s.reconcile_since)::int8, s.reconcile_failures
-        FROM submission s JOIN account ON account.id=s.account_id
-        WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')
-          AND s.reconcile_next <= clock_timestamp() AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
-          AND account.status NOT IN ('credentials','disabled') AND {BACKGROUND}
-        ORDER BY s.reconcile_next LIMIT 8".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED);
-    let rows = sqlx::query(&statement).fetch_all(&app.db).await?;
-    for row in rows {
-        let id: Uuid = row.get(0);
-        let account: Uuid = row.get(1);
-        // Lease the row while talking to the server. An earlier row of this pass may have paused the account.
-        let claim = Uuid::new_v4();
-        let leased = sqlx::query("UPDATE submission s SET claim=$2, lease_until=clock_timestamp() + make_interval(secs => $3) FROM account a
-            WHERE s.id=$1 AND s.status IN ('relayed','unknown') AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
-              AND a.id=s.account_id AND a.status NOT IN ('credentials','disabled')")
-            .bind(id).bind(claim).bind(app.sending.claim.as_secs_f64()).execute(&app.db).await?;
-        if leased.rows_affected() == 0 { continue }
-        let elapsed = row.get::<i64, _>(5).max(0);
-        let failures = row.get::<i32, _>(6).saturating_add(1);
+    // Choosing and claiming are one statement on the locked row. A row that another replica is finishing, or has put off,
+    // is therefore never taken with what it said before.
+    let next = "UPDATE submission t SET claim=gen_random_uuid(), lease_until=clock_timestamp() + make_interval(secs => $1)
+        WHERE t.id=(SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
+            WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')
+              AND s.reconcile_next <= clock_timestamp() AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
+              AND account.status NOT IN ('credentials','disabled') AND {BACKGROUND}
+            ORDER BY s.reconcile_next LIMIT 1 FOR UPDATE OF s SKIP LOCKED)
+        RETURNING id, claim, account_id, message_id, sent_copy, status='relayed',
+            extract(epoch FROM clock_timestamp() - reconcile_since)::int8, reconcile_failures".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED);
+    // A pass is bounded, so that an error is never repeated without a pause.
+    for _ in 0..8 {
+        let Some(row) = sqlx::query(&next).bind(app.sending.claim.as_secs_f64()).fetch_optional(&app.db).await? else { break };
+        let (id, claim): (Uuid, Uuid) = (row.get(0), row.get(1));
+        let elapsed = row.get::<i64, _>(6).max(0);
+        let failures = row.get::<i32, _>(7).saturating_add(1);
+        let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
+        let Some(account): Option<accounts::Account> = sqlx::query_as(&statement).bind(row.get::<Uuid, _>(2)).fetch_optional(&app.db).await? else { continue };
         // A search that is started again meanwhile (resent or renewed credentials) takes the claim away.
         let looked = tokio::select! {
-            looked = reconcile_one(app, account, id, row.get(2), row.get(3), elapsed >= RECONCILE_WINDOW, row.get(4)) => looked,
+            looked = reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5)) => looked,
             _ = hold(app, id, claim) => continue,
         };
         let (state, wait, failures) = match looked {
             Ok(Some(state)) => (Some(state), 0, 0),
             Ok(None) => (None, next_lookup(elapsed), 0),
             Err(Failure::Authentication) => {
-                accounts::record_failure(app, account, Failure::Authentication).await;
-                (None, 0, 0)
+                refused(app, &account, id, claim).await?;
+                (None, 1, 0)
             }
             Err(_) if elapsed >= RECONCILE_GIVE_UP => (Some("missing"), 0, 0),
             Err(_) => (None, next_connection(failures), failures),
@@ -532,31 +538,41 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
             reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
             reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND claim=$5 RETURNING status, draft_id")
             .bind(id).bind(state).bind(wait).bind(failures).bind(claim).fetch_optional(&mut *tx).await?;
+        let synchronize = updated.is_some() && matches!(state, Some("appended" | "reconciled"));
+        if synchronize { sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account.id).execute(&mut *tx).await?; }
         if let Some((status, Some(draft))) = updated.map(|r| (r.get::<String,_>(0), r.get::<Option<Uuid>,_>(1))) {
             if status == "relayed" { sqlx::query(DELETE_SENT_DRAFT).bind(draft).execute(&mut *tx).await?; }
         }
         tx.commit().await?;
+        if synchronize { app.wake.notify_waiters(); }
     }
     Ok(())
 }
 
-async fn reconcile_one(app: &App, account_id: Uuid, submission: Uuid, message_id: String, sent_copy: String, stale: bool, relayed: bool)
-    -> Result<Option<&'static str>, Failure>
+/// Record on the account that the server refused its credentials, so that the member is asked for new ones. Only the holder
+/// of the claim may, and only for the credentials that it used: they may have been replaced since.
+async fn refused(app: &App, account: &accounts::Account, submission: Uuid, claim: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query("UPDATE account SET status='credentials', status_code=$2 WHERE id=$1 AND revision=$3
+            AND EXISTS (SELECT FROM submission WHERE id=$4 AND claim=$5)")
+        .bind(account.id).bind(Failure::Authentication.code()).bind(account.revision).bind(submission).bind(claim)
+        .execute(&app.db).await?.rows_affected() == 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_one(app: &App, account: &accounts::Account, submission: Uuid, claim: Uuid, message_id: String, sent_copy: String, stale: bool,
+    relayed: bool) -> Result<Option<&'static str>, Failure>
 {
-    let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
-    let account: accounts::Account = sqlx::query_as(&statement).bind(account_id).fetch_optional(&app.db).await
-        .map_err(|_| Failure::Protocol)?.ok_or(Failure::Protocol)?;
-    let sent: Option<String> = sqlx::query_scalar("SELECT name FROM folder WHERE account_id=$1 AND role='sent'").bind(account_id)
+    let sent: Option<String> = sqlx::query_scalar("SELECT name FROM folder WHERE account_id=$1 AND role='sent'").bind(account.id)
         .fetch_optional(&app.db).await.map_err(|_| Failure::Protocol)?;
     let sent = match sent {
         Some(sent) => sent,
         // Without a Sent folder, keep a copy by creating one, unless the provider saves sent mail itself.
-        None if relayed && account.sent_copy == "append" => crate::folders::ensure_role(app, &account, "sent").await
+        None if relayed && account.sent_copy == "append" => crate::folders::ensure_role(app, account, "sent").await
             .map_err(|fault| if fault.1 == Failure::Authentication.code() { Failure::Authentication } else { Failure::Protocol })?,
         None => return Ok(Some("not-applicable")),
     };
     if !message_id.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\') { return Ok(Some("missing")) }
-    let mut connection = accounts::connect_imap(app, &account).await?;
+    let mut connection = accounts::connect_imap(app, account).await?;
     let result = async {
         imap::select(&mut connection, &sent).await?;
         let found = !imap::uid_search(&mut connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.is_empty();
@@ -569,6 +585,9 @@ async fn reconcile_one(app: &App, account_id: Uuid, submission: Uuid, message_id
         } else { None };
         match copy {
             Some(copy) => {
+                // The server may store the copy even if its answer is lost. The next lookup then finds it; but a search that
+                // now belongs to someone else must not add a second one.
+                if !renew(app, submission, claim).await.map_err(|_| Failure::Protocol)? { return Err(Failure::Protocol) }
                 imap::append(&mut connection, &sent, "(\\Seen)", &copy).await?;
                 Ok(Some("appended"))
             }
@@ -577,10 +596,6 @@ async fn reconcile_one(app: &App, account_id: Uuid, submission: Uuid, message_id
         }
     }.await;
     imap::logout(connection).await;
-    if matches!(result, Ok(Some("appended") | Some("reconciled"))) {
-        let _ = sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account_id).execute(&app.db).await;
-        app.wake.notify_waiters();
-    }
     result
 }
 

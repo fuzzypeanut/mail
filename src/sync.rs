@@ -78,8 +78,10 @@ async fn finish(app: &App, account: &Account, result: Result<bool, Failure>) {
             .bind(account.id).bind(more).execute(&app.db).await,
         Err(failure) => {
             let status = if failure == Failure::Authentication { "credentials" } else { "error" };
-            sqlx::query("UPDATE account SET status=$2, status_code=$3, next_sync_at=clock_timestamp()+interval '2 minutes', sync_lease_until=NULL WHERE id=$1")
-                .bind(account.id).bind(status).bind(failure.code()).execute(&app.db).await
+            // An error with settings that were replaced meanwhile says nothing about the new ones.
+            sqlx::query("UPDATE account SET status=CASE WHEN revision=$4 THEN $2 ELSE status END, status_code=CASE WHEN revision=$4 THEN $3 ELSE status_code END,
+                    next_sync_at=CASE WHEN revision=$4 THEN clock_timestamp()+interval '2 minutes' ELSE next_sync_at END, sync_lease_until=NULL WHERE id=$1")
+                .bind(account.id).bind(status).bind(failure.code()).bind(account.revision).execute(&app.db).await
         }
     };
     if let Err(error) = outcome { eprintln!("mail sync status: {error}") }
