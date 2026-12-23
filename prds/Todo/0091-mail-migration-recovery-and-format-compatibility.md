@@ -8,7 +8,7 @@ Deliver independently implemented, native Rust migration, recovery and format co
 
 ## Entry dependencies
 
-[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0083](./0083-mail-search-indexing-and-repair.md), [0085](./0085-mail-sieve-and-native-mail-automation.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0090](./0090-mail-administrative-tooling-and-diagnosis.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0079](./0079-mail-native-mailbox-storage-and-delivery.md), [0083](./0083-mail-search-indexing-and-repair.md), [0085](./0085-mail-sieve-and-native-mail-automation.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0090](./0090-mail-administrative-tooling-and-diagnosis.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow Mail's 0052 R-7 cleanup and 0062–0065 requirements before hosting implementation. This repository is the only implementation source; do not modify or synchronize the former internal Mail tree. Inventory and planning remain independent of cleanup.
 
 ## Design and boundaries
 

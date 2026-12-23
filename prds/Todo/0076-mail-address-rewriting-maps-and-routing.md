@@ -8,7 +8,7 @@ Deliver independently implemented, native Rust address rewriting, maps and routi
 
 ## Entry dependencies
 
-[0075-I ingress gate](./0075-mail-smtp-ingress-and-anti-relay-safeguards.md#stage-i--ingress-acceptance-boundary-0075-i). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0075-I ingress gate](./0075-mail-smtp-ingress-and-anti-relay-safeguards.md#stage-i--ingress-acceptance-boundary-0075-i). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow Mail's 0052 R-7 cleanup and 0062–0065 requirements before hosting implementation. This repository is the only implementation source; do not modify or synchronize the former internal Mail tree. Inventory and planning remain independent of cleanup.
 
 ## Design and boundaries
 

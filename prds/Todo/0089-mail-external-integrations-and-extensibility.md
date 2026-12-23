@@ -8,7 +8,7 @@ Deliver independently implemented, native Rust external integrations and extensi
 
 ## Entry dependencies
 
-[0084](./0084-mail-spam-analysis-core-and-policy.md), [0086](./0086-mail-mail-authentication-signing-and-reports.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0078](./0078-mail-mta-transports-and-extension-interfaces.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow 0052 transition and 0062–0065 requirements; do not develop this against the soon-to-be removed duplicate Mail tree without coordinated transition.
+[0084](./0084-mail-spam-analysis-core-and-policy.md), [0086](./0086-mail-mail-authentication-signing-and-reports.md), [0088](./0088-mail-statistical-learning-and-fuzzy-scanning.md), [0078](./0078-mail-mta-transports-and-extension-interfaces.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow Mail's 0052 R-7 cleanup and 0062–0065 requirements before hosting implementation. This repository is the only implementation source; do not modify or synchronize the former internal Mail tree. Inventory and planning remain independent of cleanup.
 
 ## Design and boundaries
 
