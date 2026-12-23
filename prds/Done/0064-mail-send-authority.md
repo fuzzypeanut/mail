@@ -1,6 +1,6 @@
 # PRD 0064 — Mail: consistent send authority
 
-Status: **Not started; proposed 2026-12-22.** A defect fix to [Mail increment 4](../Done/0046-mail-automation-and-collaboration.md) (M4-04 and M4-05). The [Mail PRD](../Done/0011-mail-proposal.md) holds the shared context and security obligations.
+Status: **Done** (2026-12-23, implemented and verified in CI). Evidence: [Mail verification](../../VERIFICATION.md#send-permission-prd-0064). A defect fix to [Mail increment 4](0046-mail-automation-and-collaboration.md) (M4-04 and M4-05). The [Mail PRD](0011-mail-proposal.md) holds the shared context and security obligations.
 
 ## Problem
 

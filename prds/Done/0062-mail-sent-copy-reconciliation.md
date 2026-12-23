@@ -1,6 +1,6 @@
 # PRD 0062 — Mail: bounded Sent-copy reconciliation
 
-Status: **Not started; proposed 2026-12-22.** A defect fix to the [Mail PRD](../Done/0011-mail-proposal.md), which holds the shared context, data and transport boundaries and security obligations. The limits below are proposals for the owner to confirm.
+Status: **Done** (2026-12-23, implemented and verified in CI). Evidence: [Mail verification](../../VERIFICATION.md#bounded-sent-copy-reconciliation-prd-0062). A defect fix to the [Mail PRD](0011-mail-proposal.md), which holds the shared context, data and transport boundaries and security obligations. The limits below were implemented as proposed; the owner has not separately confirmed them.
 
 ## Problem
 
