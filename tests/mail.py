@@ -1614,6 +1614,10 @@ def isolation_killed():
     assert submission(state["body"])["attempts"] == 1 and len(bodies("Isolation killed body")) <= 1
     print("PASS after a killed worker, a delivery before its body was sent again once and one in its body became unknown and was not repeated")
 
+def accepted(account):
+    """The account's credentials are not marked as refused. A routine synchronization shows as "syncing" while it runs."""
+    return account_status(account)["status"] in ("connected", "syncing")
+
 def isolation_refused_late():
     """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup."""
     account = load_state()["grace"]
@@ -1628,7 +1632,7 @@ def isolation_refused_late():
     readmit_grace("fence")
     relay_control(f"/release/{old}")
     done = wait_submission(identifier, {"relayed"}, 60)
-    assert done["attempts"] == 2 and account_status(account)["status"] == "connected", (done, account_status(account))
+    assert done["attempts"] == 2 and accepted(account), (done, account_status(account))
     sent_copy(identifier, "reconciled", 150)
     old = account_status(account)["username"]
     identifier = grace_sends("Isolation lookup refused late")
@@ -1640,7 +1644,7 @@ def isolation_refused_late():
     readmit_grace("fence2")
     relay_control(f"/release/{old}")
     time.sleep(8)
-    assert account_status(account)["status"] == "connected", account_status(account)
+    assert accepted(account), account_status(account)
     print("PASS credentials that were refused after they had been replaced did not mark the account, and the message was sent with the new ones")
 
 def isolation_superseded_send():
@@ -1660,7 +1664,7 @@ def isolation_superseded():
     state = load_state()["superseded"]
     done = wait_submission(state["submission"], {"relayed"}, 90)
     assert done["attempts"] == 2 and sessions("grace@example.test", state["started"]).count("body") == 1, done
-    assert len(bodies("Isolation superseded")) == 1 and account_status(load_state()["grace"])["status"] == "connected"
+    assert len(bodies("Isolation superseded")) == 1 and accepted(load_state()["grace"])
     print("PASS a refusal that a superseded worker was about to record changed neither the account nor the message")
 
 def isolation_renew():
