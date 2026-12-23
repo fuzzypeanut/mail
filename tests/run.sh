@@ -102,7 +102,20 @@ start_mail() {
         -v "$root/client/mail-destinations.json:/run/fp/application/egress/mail-destinations.json:ro" "$mail" >/dev/null
 }
 start_mail
-on_failure() { docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
+# What the worker, the database and the relay were doing. Synthetic data only.
+state_on_failure() {
+    as_owner <<'SQL' || true
+SELECT 'account', email, username, status, status_code, revision, sync_requested, sync_lease_until - clock_timestamp(), next_sync_at - clock_timestamp(),
+    clock_timestamp() - last_sync_at FROM account ORDER BY email;
+SELECT 'submission', subject, status, phase, attempts, error_code, sent_copy, lease_until - clock_timestamp(), reconcile_next - clock_timestamp()
+    FROM submission ORDER BY updated_at DESC LIMIT 12;
+SELECT 'session', pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), clock_timestamp() - query_start, left(regexp_replace(query, '\s+', ' ', 'g'), 160)
+    FROM pg_stat_activity WHERE usename=current_user OR usename LIKE 'fp_mail%';
+SQL
+    docker logs --tail 5 "$project-relay" 2>&1 || true
+    fixture relay_state || true
+}
+on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
 run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.

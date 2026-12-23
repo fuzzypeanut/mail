@@ -1504,6 +1504,9 @@ def delay(item):
     moment = lambda value: __import__("datetime").datetime.fromisoformat(value.replace("Z", "+00:00"))
     return (moment(item["updatedAt"]) - moment(item["notBefore"])).total_seconds()
 
+def relay_state():
+    print("relay:", json.dumps(relay_control("/counts")), json.dumps([[round(e[0] - time.time()), *e[1:]] for e in relay_control("/events")[-12:]]))
+
 def isolation_setup():
     wait(ready, "Mail")
     lanes = {}
@@ -2057,7 +2060,7 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered,
               authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
-              isolation_setup=isolation_setup, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
+              isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
               isolation_killed=isolation_killed, isolation_envelope=isolation_envelope, isolation_refused_late=isolation_refused_late, isolation_renew=isolation_renew, isolation_superseded_send=isolation_superseded_send,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
