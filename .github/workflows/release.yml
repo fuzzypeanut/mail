@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
 permissions: {}
 concurrency:
-  group: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || format('release-{0}', github.event_name == 'pull_request' && github.ref || github.sha) }}
+  group: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || format('release-{0}', github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # Where the source tree is served (tools/release.sh source-url): this repository's GitHub Pages, unless the
