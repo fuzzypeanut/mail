@@ -24,6 +24,7 @@ const messages: Record<string, string> = {
   MALFORMED_MESSAGE: 'This message could not be displayed safely.',
   ALREADY_SENDING: 'This message is already being sent.',
   DRAFT_SUBMITTED: 'This message is already being sent.',
+  DRAFT_CHANGED: 'You edited this message after it failed, so it was not sent again. Choose Edit to send the current version.',
   SEND_NOT_PERMITTED: 'Ask the mailbox owner for individual full access to send from this address.',
   TOO_MANY_RECIPIENTS: 'Send to at most 300 recipients.',
   STANDARD_FOLDER: 'Standard folders cannot be renamed or deleted.',

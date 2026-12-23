@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {onDestroy, onMount} from 'svelte'
+  import {onDestroy, onMount, untrack} from 'svelte'
   import type {Editor as TipTap} from '@tiptap/core'
   import Editor from './Editor.svelte'
   import Icon from './Icon.svelte'
@@ -10,11 +10,13 @@
   import type {Account, Context, Draft, DraftAttachment, Mailbox, Submission} from './types'
 
   type Upload = DraftAttachment & {progress?: number; error?: string}
-  let {api, context, filesBound = false, office = [], draftId, accounts, suggest, undoSeconds, signatureFor, templates = [], onclose, onsent}: {
+  let {api, context, filesBound = false, office = [], draftId, accounts, suggest, undoSeconds, signatureFor, templates = [], submission, onclose, onsent}: {
     api: Api; context: Context; filesBound?: boolean; office?: OfficeProvider[]
     draftId: string; accounts: Account[]; suggest?: Suggest; undoSeconds: number
     signatureFor?: (account: string) => string | undefined
     templates?: {id: string; name: string; subject: string; html: string}[]
+    /** The latest attempt to send this draft, which may have been started from the Outbox or another window. */
+    submission?: Submission
     onclose: () => void; onsent: (submission: Submission, draft: string) => void
   } = $props()
 
@@ -29,7 +31,10 @@
   let uploads = $state<Upload[]>([])
   let showCc = $state(false)
   let showBcc = $state(false)
-  let saveState = $state<'saved' | 'dirty' | 'saving' | 'conflict' | 'error'>('saved')
+  let saveState = $state<'saved' | 'dirty' | 'saving' | 'conflict' | 'error' | 'submitted' | 'sent'>('saved')
+  // Text in this window that is not part of the message being sent.
+  let unsent = $state(false)
+  const locked = $derived(saveState === 'submitted' || saveState === 'sent')
   let savedAt = $state<Date>()
   let error = $state('')
   let sending = $state(false)
@@ -43,6 +48,7 @@
   let editorKey = $state(0)
   let saving: Promise<void> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  let frame = $state<HTMLDivElement>()
   let fileInput = $state<HTMLInputElement>()
   let picking = $state(false)
   const transfers = new Map<string, AbortController>()
@@ -57,6 +63,7 @@
     showCc = showCc || value.cc.length > 0
     showBcc = showBcc || value.bcc.length > 0
     editorKey++
+    if (value.state !== 'editing') lock('submitted')
   }
 
   onMount(async () => {
@@ -64,8 +71,49 @@
   })
   onDestroy(() => { clearTimeout(timer); if (saveState === 'dirty') void save() })
 
+  $effect(() => { editor?.setEditable(!locked, false) })
+  $effect(() => {
+    const status = submission?.status
+    if (!draft || sending || !status) return
+    untrack(() => {
+      if (status === 'relayed') lock('sent')
+      else if (status === 'failed') { if (saveState === 'submitted') void reopen() }
+      else if (status !== 'cancelled') lock('submitted')
+    })
+  })
+
+  /** Keep the text visible but stop editing while the message is sent, and afterwards. */
+  function lock(state: 'submitted' | 'sent') {
+    if (saveState === state) return
+    clearTimeout(timer)
+    if (saveState === 'dirty') unsent = true
+    // A disabled control loses the focus, so keep it in the window.
+    if (frame?.contains(document.activeElement)) frame.focus()
+    error = ''
+    saveState = state
+  }
+  /** Sending failed, so the draft can be edited again. */
+  async function reopen() {
+    try {
+      const latest = await api.get<Draft>('/draft', {id: draftId})
+      if (latest.state !== 'editing' || saveState !== 'submitted') return
+      if (!unsent) { apply(latest); saveState = 'saved' }
+      else if (latest.revision === revision + 1) { revision = latest.revision; saveState = 'dirty'; void save() }
+      else saveState = 'conflict'
+      unsent = false
+    } catch (e) { error = explain(e, 'This draft could not be opened.') }
+  }
+  /** Save pending edits now, also those made meanwhile. False when the stored draft is not what this window shows. */
+  export async function flush(): Promise<boolean> {
+    clearTimeout(timer)
+    if (saving) await saving
+    if (saveState === 'error') saveState = 'dirty'
+    while (saveState === 'dirty') { clearTimeout(timer); await save() }
+    return saveState === 'saved' || locked
+  }
+
   function changed() {
-    if (saveState === 'conflict') return
+    if (saveState === 'conflict' || locked) return
     saveState = 'dirty'
     clearTimeout(timer)
     timer = setTimeout(() => void save(), 1200)
@@ -82,7 +130,8 @@
         revision = result.revision
         if (saveState === 'saving') { saveState = 'saved'; savedAt = new Date() }
       } catch (e) {
-        const {status} = failure(e)
+        const {status, code} = failure(e)
+        if (code === 'DRAFT_SUBMITTED') { saveState = 'dirty'; lock('submitted'); return }
         saveState = status === 412 ? 'conflict' : 'error'
         error = status === 412 ? '' : explain(e, 'The draft could not be saved. Your changes are kept in this window.')
       } finally { saving = undefined }
@@ -146,6 +195,7 @@
   }
 
   async function addFiles(files: FileList | File[]) {
+    if (locked) return
     for (const file of Array.from(files)) {
       await attach({name: file.name, contentType: file.type || 'application/octet-stream', size: file.size,
         async *chunks() { const step = 2 * 1024 * 1024; for (let at = 0; at < file.size; at += step) yield new Uint8Array(await file.slice(at, at + step).arrayBuffer()) }},
@@ -176,6 +226,7 @@
   }
 
   async function send(at?: Date) {
+    if (locked) return
     error = ''
     if (!to.length && !cc.length && !bcc.length) { error = 'Add at least one recipient.'; return }
     if (uploads.some(u => u.error)) { error = 'Remove the attachments that could not be added, then send.'; return }
@@ -184,7 +235,7 @@
     try {
       clearTimeout(timer)
       if (saveState === 'dirty' || saveState === 'saving') { saveState = 'dirty'; await save() }
-      if (saveState === 'conflict' || saveState === 'error') { sending = false; return }
+      if (saveState === 'conflict' || saveState === 'error' || locked) { sending = false; return }
       const sendAt = at ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : undefined)
       const submission = await api.send<Submission>('POST', '/send', {draft: draftId, revision, sendAt: sendAt?.toISOString()})
       onsent(submission, draftId)
@@ -265,11 +316,12 @@
   }
   const status = $derived(saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes'
     : saveState === 'saved' && savedAt ? `Saved ${savedAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}`
+    : saveState === 'submitted' ? 'Sending' : saveState === 'sent' ? 'Sent'
     : saveState === 'error' ? 'Not saved' : saveState === 'conflict' ? 'Changed elsewhere' : 'Draft')
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="mail-compose" class:expanded class:minimized aria-label="New message" role="dialog" aria-modal="false" tabindex="-1" onkeydown={keydown}
+<div class="mail-compose" class:expanded class:minimized aria-label="New message" role="dialog" aria-modal="false" tabindex="-1" bind:this={frame} onkeydown={keydown}
   ondragover={event => { if (event.dataTransfer?.types.includes('Files')) { event.preventDefault(); dragging = true } }}
   ondragleave={() => dragging = false}
   ondrop={event => { event.preventDefault(); dragging = false; if (event.dataTransfer?.files.length) void addFiles(event.dataTransfer.files) }}>
@@ -295,6 +347,13 @@
           <button type="button" class="fp-button mail-button" onclick={keepMine}>Keep my version</button>
         </div>
       {/if}
+      {#if locked}
+        <div class="mail-banner info" role="status">
+          {saveState === 'sent' ? 'This message was sent.' : 'This message is being sent and can’t be edited.'}
+          {#if unsent}Your latest changes here are not part of it. Copy them if you need them.{/if}
+        </div>
+      {/if}
+      <fieldset class="mail-compose-body" disabled={locked}>
       <div class="mail-compose-fields">
         {#if accounts.length > 1}
           <label class="mail-from">From
@@ -340,8 +399,10 @@
           {/each}
         </ul>
       {/if}
-      {#if dragging}<div class="mail-drop" aria-hidden="true">Drop files to attach</div>{/if}
+      </fieldset>
+      {#if dragging && !locked}<div class="mail-drop" aria-hidden="true">Drop files to attach</div>{/if}
       {#if error}<p class="mail-banner error" role="alert">{error}</p>{/if}
+      {#if !locked}
       <footer class="mail-compose-actions">
         <div class="mail-send-group">
           <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={sending} onclick={() => send()} title="Send (Ctrl+Enter)">
@@ -388,6 +449,7 @@
           </button>
         {/if}
       </footer>
+      {/if}
     {:else}
       <p class="mail-banner error mail-pad" role="alert">{error}</p>
     {/if}

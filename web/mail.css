@@ -136,6 +136,7 @@
 .mail-outbox-row { display: grid; gap: .35rem; padding: .7rem .95rem; border-bottom: 1px solid var(--divider); }
 .mail-outbox-row > div:first-child { display: grid; gap: .1rem; }
 .mail-outbox-status { font-size: .8125rem; font-weight: 600; }
+.mail-outbox-note { font-size: .8125rem; }
 .mail-outbox-row[data-status=failed] .mail-outbox-status, .mail-outbox-row[data-status=unknown] .mail-outbox-status { color: var(--danger); }
 .mail-outbox-row[data-status=relayed] .mail-outbox-status { color: var(--success); }
 .mail-outbox-row .mail-actions { margin: 0; }
@@ -213,6 +214,7 @@
   border-bottom: 1px solid var(--divider); border-radius: inherit; }
 .mail-compose-head h2 { flex: 1; min-width: 0; margin: 0; font-size: .95rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-save-state { color: var(--muted); font-size: .75rem; white-space: nowrap; }
+.mail-app .mail-compose-body { display: contents; }
 .mail-compose-fields { display: grid; padding: 0 .9rem; }
 .mail-compose-fields > * { border-bottom: 1px solid var(--divider); }
 .mail-from { display: flex !important; align-items: center; gap: .5rem; padding: .3rem 0; color: var(--muted); font-weight: 500 !important; }

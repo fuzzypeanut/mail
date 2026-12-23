@@ -45,6 +45,21 @@ Migration `0008` gives reconciliation its own start time, next-attempt time and 
 
 **Before and after.** On 2026-12-22 the old and new workers ran locally against Dovecot 2.3.21, PostgreSQL 16 and the real Authorization service, without containers. The old worker, with one `unknown` submission, made 29 lookups and 30 logins in 60 seconds and changed `updatedAt`. With the password refused it made 14 logins in 60 seconds. The new worker passed all nine reconciliation checks. This local run does not replace the container suite in CI.
 
+## Retrying a failed send (PRD 0063)
+
+**Try again** sends the version that failed, and only while its draft is unchanged. Migration `0009` records the revision that the draft has when a failure reopens it.
+
+- **Edited draft:** `/submission/retry` returns 409 `DRAFT_CHANGED` and queues nothing. The Outbox says so and offers **Edit**. This also covers failures recorded before the migration, because their draft revision is unknown.
+- **Unchanged draft:** queueing the message and locking its draft are one transaction. Saves and attachment changes are then refused with `DRAFT_SUBMITTED`. An open editor keeps its text and says that the message is being sent.
+- **Outcome:** a failure and the reopening of its draft are one transaction. A delivery deletes only a locked draft, also when the message was found in Sent.
+- **Another account:** sending the draft from another account cancels the failed attempt and removes its content.
+
+Migration `0009` also repairs four things that earlier versions could leave behind: failed attempts of messages that were sent from another account, drafts locked by a failure, hidden drafts of messages that were sent, and drafts that were being edited while a retry of them was sent.
+
+**Tests.** `tests/run.sh` covers R-1 to R-6, with the server paused to observe the locked draft a database trigger to interrupt recording a failure, and the migration applied to rows as earlier versions left them. The browser suite covers R-7 with the keyboard and saves light and dark screenshots.
+
+**Before and after.** On 2026-12-22, locally and without containers, the old worker sent the first version after the draft had been corrected, and deleted the correction. The new code passed the seven service checks and the three browser checks. This local run does not replace the container suite in CI.
+
 ## Current-baseline regression and owner-dev integration
 
 The owner accepted 320ea4f for private controlled development. The branch merged local main `4a3ba1e`, which includes Contacts, Calendar Increment 2, scoped group Authorization and Documents Increments 2 and 3, as `d193cc4`. Main's Authorization is byte-identical to the build used for group qualification, and main did not change the deployment controller or Registry.

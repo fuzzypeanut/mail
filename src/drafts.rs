@@ -12,6 +12,7 @@ use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor,
 pub const ATTACHMENT_LIMIT: i64 = 20 * 1024 * 1024;
 pub const MESSAGE_LIMIT: i64 = 25 * 1024 * 1024;
 const HTML_LIMIT: usize = 2 * 1024 * 1024;
+pub const SUBMITTED: Fault = Fault(StatusCode::CONFLICT, "DRAFT_SUBMITTED", "This message is already being sent.");
 
 #[derive(Deserialize, Serialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
@@ -214,7 +215,7 @@ pub async fn save(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     let fields: Fields = body::<Fields>(&headers, &bytes)?.validate()?;
     let mut tx = app.db.begin().await?;
     let draft = owned(&mut *tx, &who, target.id, true).await?;
-    if draft.state != "editing" { return Err(Fault(StatusCode::CONFLICT, "DRAFT_SUBMITTED", "This message is already being sent.")) }
+    if draft.state != "editing" { return Err(SUBMITTED) }
     if draft.revision != revision {
         return Ok((StatusCode::PRECONDITION_FAILED, Json(json!({"code": STALE.1, "message": STALE.2, "revision": draft.revision}))).into_response());
     }
@@ -258,7 +259,7 @@ pub async fn begin_attachment(State(app): State<Arc<App>>, headers: HeaderMap, Q
     if begin.size > ATTACHMENT_LIMIT { return Err(TOO_LARGE) }
     let mut tx = app.db.begin().await?;
     let draft = owned(&mut *tx, &who, target.draft, true).await?;
-    if draft.state != "editing" { return Err(Fault(StatusCode::CONFLICT, "DRAFT_SUBMITTED", "This message is already being sent.")) }
+    if draft.state != "editing" { return Err(SUBMITTED) }
     let used: i64 = sqlx::query_scalar("SELECT coalesce(sum(size),0)::int8 FROM draft_attachment WHERE draft_id=$1").bind(draft.id).fetch_one(&mut *tx).await?;
     if used + begin.size > MESSAGE_LIMIT { return Err(TOO_LARGE) }
     let id = Uuid::new_v4();
@@ -276,11 +277,12 @@ pub struct Chunk { id: Uuid, offset: i64 }
 #[serde(deny_unknown_fields)]
 pub struct ChunkBody { data: String }
 
+/// Lock an attachment with its draft, so a message can't start sending while its attachments change.
 async fn owned_attachment(tx: &mut sqlx::PgConnection, who: &Actor, id: Uuid) -> Result<(Uuid, i32, i32), Fault> {
-    let row = sqlx::query("SELECT a.draft_id, a.size, a.received FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
-        WHERE a.id=$1 AND d.organization=$2 AND d.actor=$3 AND d.state='editing' FOR UPDATE OF a")
-        .bind(id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-    Ok((row.get(0), row.get(1), row.get(2)))
+    let draft: Uuid = sqlx::query_scalar("SELECT draft_id FROM draft_attachment WHERE id=$1").bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    if owned(&mut *tx, who, draft, true).await?.state != "editing" { return Err(SUBMITTED) }
+    let row = sqlx::query("SELECT size, received FROM draft_attachment WHERE id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    Ok((draft, row.get(0), row.get(1)))
 }
 
 /// Append one sequential chunk. Re-sending an already received chunk is acknowledged without change.
