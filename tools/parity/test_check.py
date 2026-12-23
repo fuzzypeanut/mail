@@ -139,6 +139,14 @@ class CheckTest(unittest.TestCase):
             (lambda d: d["inventory"]["postfix"]["items"].append({"kind": "x", "id": "", "source": "s"}), "malformed item"),
             (lambda d: d["inventory"]["postfix"]["items"].append({"kind": "x", "id": "y", "source": "s", "text": "prose"}),
              "malformed item"),
+            *((lambda d, field=field, value=value: d["inventory"]["postfix"]["items"].append(
+                {"kind": "x", "id": "y", "source": d["inventory"]["postfix"]["items"][0]["source"], field: value}),
+               "malformed item")
+              for field, value in (("type", {}), ("type", ""), ("state", 7), ("state", " enabled"),
+                                   ("section", "not-a-list"), ("section", []), ("section", [""]),
+                                   ("section", ["A", "A"]), ("section", [3]))),
+            (lambda d: d["inventory"]["postfix"].update(sources={"s": ""}), "malformed sources"),
+            (lambda d: d["inventory"]["postfix"].update(sources=["s"]), "malformed sources"),
             (lambda d: d["inventory"]["postfix"]["items"].append({"kind": "x", "id": "y", "source": "nope"}),
              "undeclared source"),
             (lambda d: d["inventory"]["rspamd"]["reference"].update(version="9.9.9"), "is not the baseline"),

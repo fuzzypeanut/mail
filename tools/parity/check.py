@@ -47,6 +47,11 @@ ROW_STATUSES = {"named-initial", "pending-classification"}
 CAPABILITY = re.compile(r"^MAIL-(\d{4})-\d{2}$")
 
 
+def text(value):
+    """A non-empty string without surrounding whitespace."""
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
 def resolve(family, identifier, index):
     """Inventory keys that a crosswalk key names exactly.
 
@@ -123,12 +128,19 @@ def check(data):
             continue
         if inv.get("reference", {}).get("version") != ref["version"]:
             err(f"inventory {product}: version {inv.get('reference', {}).get('version')} is not the baseline {ref['version']}")
+        sources = inv.get("sources")
+        if not isinstance(sources, dict) or not all(text(k) and text(v) for k, v in sources.items()):
+            err(f"inventory {product}: malformed sources")
+            continue
         seen = set()
         for item in inv.get("items", []):
             if not isinstance(item, dict) or set(item) - ITEM_KEYS or not {"kind", "id", "source"} <= set(item):
                 err(f"inventory {product}: malformed item {item!r}")
                 continue
-            if not all(isinstance(item[k], str) and item[k] and item[k] == item[k].strip() for k in ("kind", "id", "source")):
+            if not all(text(item[k]) for k in item.keys() & {"kind", "id", "source", "type", "state"}) or (
+                    "section" in item and not (isinstance(item["section"], list) and item["section"]
+                                               and all(map(text, item["section"]))
+                                               and len(set(item["section"])) == len(item["section"]))):
                 err(f"inventory {product}: malformed item {item!r}")
                 continue
             if item["source"] not in inv.get("sources", {}):
