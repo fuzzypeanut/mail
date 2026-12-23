@@ -186,12 +186,13 @@ enum Earlier { Copied, Absent, Unresolved }
 
 fn unresolved(why: &str) { eprintln!("mail rules: a message whose earlier move may have been copied stays in the Inbox: {why}") }
 
-/// The target messages worth comparing: those the size of the source. None if a size is missing, or there are too many
-/// candidates, or they are too large to compare.
-fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: i32) -> Option<Vec<u32>> {
+/// The target messages worth comparing: those the size of the source. None if the source's or a candidate's size is
+/// missing, or there are too many candidates, or they are too large to compare.
+fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: Option<u32>) -> Option<Vec<u32>> {
+    let size = size?;
     if found.len() > VERIFY_CANDIDATES || found.iter().any(|u| !sizes.contains_key(u)) { return None }
-    let same: Vec<u32> = found.iter().copied().filter(|u| i64::from(sizes[u]) == i64::from(size)).collect();
-    if !same.is_empty() && (size < 0 || size as u32 > VERIFY_BYTES) { return None }
+    let same: Vec<u32> = found.iter().copied().filter(|u| sizes[u] == size).collect();
+    if !same.is_empty() && size > VERIFY_BYTES { return None }
     Some(same)
 }
 
@@ -203,11 +204,13 @@ async fn digest(connection: &mut imap::Connection, uid: u32) -> Result<Option<[u
         .and_then(|f| f.body().map(|b| Sha256::digest(b).into())))
 }
 
-/// Whether an earlier COPY reached the target. Every candidate and the source must have been read completely.
+/// Whether an earlier COPY reached the target, given the digests of the target messages of the source's size. The copy
+/// is absent only if no target message has that size. One of that size with other content may be a twin or a partial
+/// read, so the outcome is then unresolved.
 fn judge(source: Option<[u8; 32]>, candidates: &[Option<[u8; 32]>]) -> Earlier {
     if candidates.is_empty() { return Earlier::Absent }
     let (Some(source), true) = (source, candidates.iter().all(Option::is_some)) else { return Earlier::Unresolved };
-    if candidates.contains(&Some(source)) { Earlier::Copied } else { Earlier::Absent }
+    if candidates.contains(&Some(source)) { Earlier::Copied } else { Earlier::Unresolved }
 }
 
 /// A Message-ID that can be sent as an IMAP quoted string.
@@ -223,8 +226,8 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
-    let rows: Vec<(Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>, i32)> = sqlx::query_as("SELECT id, uid,
-        from_name, from_address, subject, recipients, message_id, move_target, size FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
+    let rows: Vec<(Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT id, uid,
+        from_name, from_address, subject, recipients, message_id, move_target FROM message WHERE folder_id=$1 AND NOT rules_applied ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
     if rows.is_empty() { return Ok(()) }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     if rules.is_empty() {
@@ -236,9 +239,9 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
     let mut stores: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
     let mut moves: BTreeMap<(Uuid, String), Vec<(Uuid, u32)>> = BTreeMap::new();
-    let mut earlier: BTreeMap<Uuid, (Option<String>, Option<Uuid>, i32)> = BTreeMap::new();
-    for (id, uid, from_name, from_address, subject, recipients, message_id, move_target, size) in rows {
-        earlier.insert(id, (message_id, move_target, size));
+    let mut earlier: BTreeMap<Uuid, (Option<String>, Option<Uuid>)> = BTreeMap::new();
+    for (id, uid, from_name, from_address, subject, recipients, message_id, move_target) in rows {
+        earlier.insert(id, (message_id, move_target));
         let addresses = ["to", "cc"].iter().flat_map(|k| recipients[*k].as_array().cloned().unwrap_or_default())
             .flat_map(|m| [m["address"].as_str().unwrap_or("").to_lowercase(), m["name"].as_str().unwrap_or("").to_lowercase()]).collect();
         let facts = Facts { from_name: Some(from_name.to_lowercase()), from_address: Some(from_address.to_lowercase()), subject: Some(subject.to_lowercase()),
@@ -268,15 +271,19 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
         if !retried.is_empty() {
             // A target message counts as the copy only if it has the same Message-ID and the same content. Messages are
             // compared one at a time by digest, and only when few candidates of the right size exist.
+            // The sizes of the Inbox messages, read now: a cached size may be missing.
+            let sizes: std::collections::HashMap<u32, u32> = imap::fetch(connection, &retried.iter().map(|i| i.1).collect::<Vec<_>>(), "(UID RFC822.SIZE)")
+                .await?.iter().filter_map(|f| Some((f.uid?, f.size?))).collect();
             imap::select(connection, target).await?;
             let mut pending = Vec::new();
             for item in retried {
-                let (message_id, _, size) = &earlier[&item.0];
+                let (message_id, _) = &earlier[&item.0];
+                let size = sizes.get(&item.1).copied();
                 let Some(message_id) = message_id.as_deref().filter(|m| searchable(m)) else { unresolved("no searchable Message-ID"); continue };
                 let found: Vec<u32> = imap::uid_search(connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.into_iter().collect();
                 if found.is_empty() { fresh.push(item); continue }
                 let sizes = if found.len() <= VERIFY_CANDIDATES { imap::fetch(connection, &found, "(UID RFC822.SIZE)").await? } else { Vec::new() };
-                let Some(shortlist) = shortlist(&found, &sizes.iter().filter_map(|f| Some((f.uid?, f.size?))).collect(), *size) else { unresolved("too many, too large or unsized candidates"); continue };
+                let Some(shortlist) = shortlist(&found, &sizes.iter().filter_map(|f| Some((f.uid?, f.size?))).collect(), size) else { unresolved("too many, too large or unsized candidates"); continue };
                 let mut digests = Vec::new();
                 for uid in shortlist { digests.push(digest(connection, uid).await?) }
                 pending.push((item, digests));
@@ -318,16 +325,17 @@ mod tests {
         let (a, b) = ([1u8; 32], [2u8; 32]);
         assert_eq!(judge(None, &[]), Earlier::Absent);
         assert_eq!(judge(Some(a), &[Some(b), Some(a)]), Earlier::Copied);
-        assert_eq!(judge(Some(a), &[Some(b)]), Earlier::Absent);
+        assert_eq!(judge(Some(a), &[Some(b)]), Earlier::Unresolved, "the same size, other content: a twin or a short read");
         assert_eq!(judge(Some(a), &[Some(b), None]), Earlier::Unresolved, "a missing candidate body");
         assert_eq!(judge(None, &[Some(a)]), Earlier::Unresolved, "a missing source body");
         let sizes = std::collections::HashMap::from([(1, 10), (2, 11), (3, 10)]);
-        assert_eq!(shortlist(&[1, 2, 3], &sizes, 10), Some(vec![1, 3]));
-        assert_eq!(shortlist(&[1, 2], &sizes, 12), Some(vec![]));
-        assert_eq!(shortlist(&[1, 4], &sizes, 10), None, "a missing size");
-        assert_eq!(shortlist(&[1, 2, 3, 4, 5, 6], &sizes, 10), None, "too many candidates");
+        assert_eq!(shortlist(&[1, 2, 3], &sizes, Some(10)), Some(vec![1, 3]));
+        assert_eq!(shortlist(&[1, 2], &sizes, Some(12)), Some(vec![]));
+        assert_eq!(shortlist(&[1, 2], &sizes, None), None, "a missing source size");
+        assert_eq!(shortlist(&[1, 4], &sizes, Some(10)), None, "a missing candidate size");
+        assert_eq!(shortlist(&[1, 2, 3, 4, 5, 6], &sizes, Some(10)), None, "too many candidates");
         let large = std::collections::HashMap::from([(1, VERIFY_BYTES + 1)]);
-        assert_eq!(shortlist(&[1], &large, (VERIFY_BYTES + 1) as i32), None, "too large");
+        assert_eq!(shortlist(&[1], &large, Some(VERIFY_BYTES + 1)), None, "too large");
     }
 
     #[test]
