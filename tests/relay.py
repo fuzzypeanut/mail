@@ -7,10 +7,14 @@ It also relays IMAP and counts, by login name, the logins and the Sent-copy look
 which only reconciliation makes), and the number of SMTP connections. GET /counts on port 3080 returns them.
 
 Recipients control delays: "slow8-x@example.test" holds that RCPT command for 8 seconds, and "body8-x@example.test"
-holds the message body. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
+holds the message body. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
+messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
-hang after its login, and /imap/resume ends that."""
+hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
+before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
+SMTP logins that were waiting."""
 import asyncio
+import base64
 import json
 import re
 import ssl
@@ -19,6 +23,8 @@ import time
 state = {"cut": False}
 counts = {}
 events = []
+held = {}
+refusing = set()
 imap_open = asyncio.Event()
 imap_open.set()
 
@@ -27,6 +33,11 @@ def contexts():
     server.load_cert_chain("/certs/relay.crt", "/certs/relay.key")
     client = ssl.create_default_context(cafile="/certs/ca.crt")
     return server, client
+
+async def wait_for_release(login):
+    if login in held:
+        counts["held"] = counts.get("held", 0) + 1
+        await held[login].wait()
 
 async def pipe_server_to_client(reader, writer, gate):
     while data := await reader.read(65536):
@@ -43,7 +54,7 @@ async def handle(client_reader, client_writer):
     downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate))
     in_data = False
     tail = b""
-    sender, hold_body = None, 0
+    sender, hold_body, sink = None, 0, False
     def note(event):
         if sender and not (event == "end" and events_of[-1:] == ["end"]):
             events_of.append(event)
@@ -52,6 +63,14 @@ async def handle(client_reader, client_writer):
     try:
         while data := await client_reader.read(65536):
             if not in_data:
+                if found := re.match(rb"AUTH PLAIN (\S+)", data, re.I):
+                    login = base64.b64decode(found[1]).split(b"\0")[1].decode()
+                    await wait_for_release(login)
+                    if login in refusing:
+                        refusing.discard(login)
+                        client_writer.write(b"535 5.7.8 Refused\r\n")
+                        await client_writer.drain()
+                        continue
                 if found := re.search(rb"MAIL FROM:<([^>]+)>", data, re.I):
                     sender = found[1].decode()
                     note("start")
@@ -59,6 +78,7 @@ async def handle(client_reader, client_writer):
                     await asyncio.sleep(int(found[1]))
                 if found := re.search(rb"RCPT TO:<body(\d+)-", data, re.I):
                     hold_body = int(found[1])
+                sink = sink or b"RCPT TO:<SINK-" in data.upper()
                 if data.upper().startswith(b"QUIT"):
                     note("end")
             elif hold_body:
@@ -72,6 +92,15 @@ async def handle(client_reader, client_writer):
                 ended = False
             if not in_data and not ended and b"DATA\r\n" in (tail + data).upper():
                 in_data = True
+            if sink and (in_data or ended):
+                tail = (tail + data)[-8:]
+                if b"DATA\r\n" in data.upper()[:6]:
+                    client_writer.write(b"354 Go ahead\r\n")
+                elif ended:
+                    sink = False
+                    client_writer.write(b"250 Dropped\r\n")
+                await client_writer.drain()
+                continue
             if ended and not state["cut"]:
                 state["cut"] = True
                 gate.set()
@@ -108,6 +137,7 @@ async def handle_imap(client_reader, client_writer):
                 if login:
                     user = login[1].decode()
                     counts.setdefault(user, dict(logins=0, lookups=0))["logins"] += 1
+                    await wait_for_release(user)
                     if not imap_open.is_set():
                         counts["stalled"] = counts.get("stalled", 0) + 1
                         await imap_open.wait()
@@ -132,6 +162,13 @@ async def handle_counts(reader, writer):
         imap_open.clear()
     elif path == b"/imap/resume":
         imap_open.set()
+    elif path.startswith(b"/hold/"):
+        held[path[6:].decode()] = asyncio.Event()
+    elif path.startswith(b"/release/"):
+        held.pop(path[9:].decode()).set()
+    elif path.startswith(b"/refuse/"):
+        refusing.add(path[8:].decode())
+        held.pop(path[8:].decode()).set()
     body = json.dumps(events if path == b"/events" else counts).encode()
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     await writer.drain()

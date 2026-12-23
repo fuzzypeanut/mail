@@ -85,13 +85,6 @@ pub async fn connect_smtp(app: &App, account: &Account) -> Result<lettre::transp
         credential: &credential, hello: &hello }).await
 }
 
-/// Record a connection failure so the workspace can explain the next action.
-pub async fn record_failure(app: &App, account: Uuid, failure: Failure) {
-    let status = if failure == Failure::Authentication { "credentials" } else { "error" };
-    let _ = sqlx::query("UPDATE account SET status=$2, status_code=$3 WHERE id=$1").bind(account).bind(status).bind(failure.code())
-        .execute(&app.db).await;
-}
-
 pub async fn providers(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     actor(&app, &headers).await?;
     let presets: Vec<_> = app.policy.providers.iter().map(|p| json!({

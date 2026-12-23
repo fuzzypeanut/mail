@@ -289,8 +289,13 @@ fn address_list<'a>(list: &'a [Mailbox]) -> mail_builder::headers::address::Addr
 
 /// Build the transmitted message (no Bcc header) and the Sent copy (with Bcc) sharing one Message-ID and Date.
 pub fn build(out: Outgoing<'_>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    Ok((assemble(&out, false)?, assemble(&out, true)?))
+}
+
+/// The message as it is sent, or with Bcc as it is kept in Sent. With large attachments, build one at a time.
+pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8>> {
     let text = mail_parser::html_to_text(out.html);
-    let make = |include_bcc: bool| {
+    {
         let mut builder = mail_builder::MessageBuilder::new()
             .from(mail_builder::headers::address::Address::new_address((!out.from.name.is_empty()).then(|| out.from.name.as_str()), out.from.address.as_str()))
             .subject(out.subject)
@@ -317,9 +322,12 @@ pub fn build(out: Outgoing<'_>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
             }
             mail_builder::mime::MimePart::new("multipart/mixed", parts)
         };
-        builder.body(body).write_to_vec()
-    };
-    Ok((make(false)?, make(true)?))
+        // Base64 with its line breaks takes 78 characters for 57 bytes. Growing the buffer would hold it twice.
+        let encoded: usize = out.attachments.iter().map(|a| a.2.len() / 57 * 78 + 1024).sum();
+        let mut message = Vec::with_capacity(encoded + 2 * out.html.len() + 64 * 1024);
+        builder.body(body).write_to(&mut message)?;
+        Ok(message)
+    }
 }
 
 #[cfg(test)]

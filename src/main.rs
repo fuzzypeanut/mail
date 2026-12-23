@@ -1,5 +1,6 @@
 mod access;
 mod accounts;
+mod content;
 mod drafts;
 mod groups;
 mod sharing_directory;
@@ -59,6 +60,7 @@ pub struct App {
     pub sealer: secret::Sealer,
     pub sync_slots: Arc<tokio::sync::Semaphore>,
     pub wake: tokio::sync::Notify,
+    pub sending: send::Limits,
 }
 
 #[derive(Deserialize)]
@@ -241,7 +243,7 @@ async fn main() -> Result<()> {
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, policy, sealer,
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(),
+        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(),
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());

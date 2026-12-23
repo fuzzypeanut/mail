@@ -72,6 +72,26 @@ Sending needs ownership, organization-wide full sharing or an individual full gr
 
 **Tests.** `tests/run.sh` covers each kind of individual and organization-wide access, another organization, withdrawn access, also during a delivery that the relay holds at a recipient, a message left waiting by an earlier version (with Mail stopped and started) and both expired authorizations. It counts SMTP connections at the test relay. Group access is checked in the `groups` phase, which needs an Authorization build with group membership (`FP_TEST_GROUPS=1`). The browser suite checks the disabled buttons and their description, with the account list answering as for a group member.
 
+## Independent deliveries (PRD 0065)
+
+A claim on a submission has a token (migration `0010`). Renewing it, starting the message body and recording a result all need the token, so a worker that lost its claim sends nothing and changes nothing. Sent-copy lookups use the same tokens. A lookup is chosen and claimed in one statement. Refused credentials are recorded on the account only by the holder of the claim, with both rows locked, and only while they are still the saved ones.
+
+| Limit | Value |
+| --- | --- |
+| Deliveries at once | 8 per replica; 4 per SMTP host and 1 per account across replicas |
+| Claim | 2 minutes, renewed every 40 seconds; 6 minutes once the body starts |
+| All steps before the body | 5 minutes |
+| Message body | 5 minutes, as before |
+| Content in memory | 96 MiB per replica |
+
+- **After a crash:** a delivery that was before its body is tried again within 2 minutes. One that was in its body keeps its claim for 6 minutes and then becomes `unknown`. Until then its account sends nothing else, because Mail can't tell whether the server is still receiving that message.
+- **Loops:** a free slot is filled without waiting for other deliveries. Refusals (PRD 0064) and expired claims are handled every 2 seconds, also when every slot is taken. Sent-copy lookups have their own loop.
+- **Memory:** content is read and written in parts of 1 MiB, and large messages are put together one at a time. Read whole, eight messages of the largest size took Mail to 421 MB. Before this change, queueing a single one ended Mail in CI, in its 256 MiB container.
+
+**Tests.** `tests/run.sh` holds recipients, message bodies and IMAP logins at the test relay, which records when each delivery starts and ends. It takes claims away, kills the worker in both phases, and runs two replicas on 200 messages with one killed part-way. Two variables, `FP_MAIL_TEST_CLAIM_SECONDS` and `FP_MAIL_TEST_ENVELOPE_SECONDS`, shorten the limits for these checks; they can't lengthen them. The performance suite sends eight messages of the largest size with Mail limited to 256 MiB.
+
+**Before and after.** On 2026-12-22, locally and without containers, with one server holding each delivery for 50 seconds, a message to a healthy server left 101 seconds late. It now leaves within 5 seconds. All service checks passed. Peak memory for the eight largest messages was 161 MB, in a debug build with another allocator than the released one. The local run does not replace the container suites in CI.
+
 ## Current-baseline regression and owner-dev integration
 
 The owner accepted 320ea4f for private controlled development. The branch merged local main `4a3ba1e`, which includes Contacts, Calendar Increment 2, scoped group Authorization and Documents Increments 2 and 3, as `d193cc4`. Main's Authorization is byte-identical to the build used for group qualification, and main did not change the deployment controller or Registry.
