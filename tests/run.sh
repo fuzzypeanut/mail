@@ -397,7 +397,14 @@ SQL
     run_phase authority_renewed
 done
 # PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
+# A synchronization that is running when Mail is killed keeps its account reserved for ten minutes. That is not what these
+# checks are about, so the reservations of a Mail that no longer runs are dropped.
+forget_syncs() { as_owner <<'SQL'
+UPDATE account SET sync_lease_until=NULL, sync_requested=true WHERE sync_lease_until IS NOT NULL;
+SQL
+}
 docker rm -f "$project-mail" >/dev/null
+forget_syncs
 start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20
 run_phase isolation_setup
 run_phase isolation_stalled
@@ -463,6 +470,7 @@ SQL
 run_phase isolation_claims
 run_phase isolation_kill_send
 docker kill "$project-mail" >/dev/null
+forget_syncs
 expect 'the phases in which the worker was killed' "$(as_owner <<'SQL' | tr '\n' ' '
 SELECT phase FROM submission WHERE subject LIKE 'Isolation killed %' ORDER BY subject;
 UPDATE submission SET lease_until=clock_timestamp() WHERE subject LIKE 'Isolation killed %';
@@ -471,6 +479,7 @@ SQL
 docker start "$project-mail" >/dev/null
 run_phase isolation_killed
 docker rm -f "$project-mail" >/dev/null
+forget_syncs
 start_mail mail -e FP_MAIL_TEST_CLAIM_SECONDS=20 -e FP_MAIL_TEST_ENVELOPE_SECONDS=15
 run_phase isolation_envelope
 run_phase replicas_send
@@ -496,6 +505,7 @@ SQL
 )" 0
 run_phase replicas_done
 docker rm -f "$project-replica" "$project-mail" >/dev/null
+forget_syncs
 start_mail
 run_phase restarted
 # Background permission withdrawal: a validly signed denied request stops background work.
