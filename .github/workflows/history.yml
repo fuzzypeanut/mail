@@ -6,8 +6,14 @@
 name: History
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
+# A new push to a pull request cancels the runs of its earlier commits, which can no longer be merged. Other runs are
+# grouped by event and commit, so none of them is cancelled or replaced.
+concurrency:
+  group: history-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -36,7 +42,7 @@ jobs:
       - name: Check blocked commit addresses
         env:
           BLOCKED: ${{ secrets.BLOCKED_COMMIT_EMAILS }}
-          RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('{0}..{1}', github.event.before, github.sha) }}
+          RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.event_name == 'merge_group' && format('{0}..{1}', github.event.merge_group.base_sha, github.event.merge_group.head_sha) || format('{0}..{1}', github.event.before, github.sha) }}
         run: |
           if [ -z "$BLOCKED" ]; then echo "No blocked addresses configured."; exit 0; fi
           case "$RANGE" in 0000000000000000000000000000000000000000..*) RANGE=HEAD;; esac

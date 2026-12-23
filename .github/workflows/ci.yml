@@ -1,11 +1,18 @@
 # Container builds on AMD64 and ARM64 hosted runners (the backend workload and the frontend module, each a
 # scratch image with an image-contents check), plus the license policy and inventory. Unit, service and
-# browser tests run in the Compatibility workflow against the pinned platform.
+# browser tests run in the Compatibility workflow against the pinned platform. Pull requests build on AMD64 only; the
+# merge queue and main build both.
 name: CI
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
+# A new push to a pull request cancels the runs of its earlier commits, which can no longer be merged. Other runs are
+# grouped by event and commit, so none of them is cancelled or replaced.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -13,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -56,3 +63,23 @@ jobs:
             echo "::error::THIRD_PARTY_LICENSES.md is out of date. Run bash tools/licenses.sh and commit the result."
             exit 1
           }
+
+  # The required check. On a pull request, ARM64 builds are left to the merge queue and may be skipped; in the queue every
+  # job must pass.
+  ci-required:
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: [build, licenses]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          for result in $RESULTS; do
+            case "$EVENT/$result" in
+              */success|pull_request/skipped) ;;
+              *) echo "::error::A required job ended with: $result"; exit 1 ;;
+            esac
+          done
