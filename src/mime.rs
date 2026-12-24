@@ -65,6 +65,15 @@ pub fn summarize(raw: &[u8]) -> Summary {
     }
 }
 
+/// Every address in every From field of a header block (or full message). A message can name several authors, and
+/// blocking (PRD 0067 B-2) must see all of them, so there is no cap: the header block itself is bounded by the fetch.
+pub fn senders(raw: &[u8]) -> Vec<String> {
+    let Some(message) = parser().parse_headers(raw) else { return Vec::new() };
+    message.headers().all(mail_parser::HeaderName::From).filter_map(|header| header.value().as_address())
+        .flat_map(|list| list.mailboxes().filter_map(|m| m.address().map(|a| clean_line(a, 254))).collect::<Vec<_>>())
+        .filter(|a| !a.is_empty()).collect()
+}
+
 /// Thread key from the root of the reference chain within an account.
 pub fn thread_key(summary: &Summary, fallback: &str) -> String {
     summary.refs.first().cloned().or_else(|| summary.in_reply_to.clone()).or_else(|| summary.message_id.clone())
@@ -333,6 +342,20 @@ pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn senders_are_every_from_address() {
+        assert_eq!(senders(b"From: A <a@one.example>, b@two.example\r\nFrom: =?utf-8?q?C?= <c@three.example>\r\nTo: d@four.example\r\n\r\n"),
+            ["a@one.example", "b@two.example", "c@three.example"]);
+        assert_eq!(senders(b"From: Team: x@group.example;\r\n\r\n"), ["x@group.example"]);
+        assert!(senders(b"Subject: none\r\n\r\n").is_empty());
+        // The only blocked author may come after a hundred others, in one folded field or in a later field.
+        let many = (0..100).map(|n| format!("a{n}@allowed.example")).collect::<Vec<_>>().join(",\r\n ");
+        for raw in [format!("From: {many},\r\n x@spam.example\r\nSender: s@allowed.example\r\n\r\n"),
+                    format!("From: {many}\r\nFrom: x@spam.example\r\n\r\n")] {
+            let found = senders(raw.as_bytes());
+            assert_eq!((found.len(), found.last().map(String::as_str)), (101, Some("x@spam.example")));
+        }
+    }
     #[test]
     fn sanitizes_active_content() {
         let html = r#"<p onclick="x()" style="color:red;background:url(https://t.example/p.gif)">Hi<script>alert(1)</script></p>

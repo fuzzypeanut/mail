@@ -12,12 +12,20 @@ messages do not fill the mail server. GET /events lists [seconds, sender, event]
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
 before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
-SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions, and
+SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions
+until /imap/move/LOGIN, and
 /imap/holdcopy/LOGIN holds their next UID COPY before the server sees it until /imap/releasecopy/LOGIN; the commands
 that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]. GET /imap/revalidate/LOGIN makes the server
 appear to have rebuilt the Inbox: when one of that user's sessions selects INBOX again after another folder, the reply
 carries a different UIDVALIDITY, and the commands after it are listed in counts[LOGIN]["afterRevalidate"].
-/imap/norevalidate/LOGIN ends that."""
+/imap/norevalidate/LOGIN ends that. GET /imap/refusejunk/LOGIN makes the relay itself refuse that user's CREATE, MOVE and COPY
+commands that name Junk, as a provider that refuses the folder would, until /imap/acceptjunk/LOGIN; counts[LOGIN]["refused"] counts
+them. GET /imap/cutcopy/LOGIN passes that user's next UID MOVE or UID COPY to the server and then cuts both connections
+before the client sees the answer; counts[LOGIN]["cut"] counts that. GET /imap/nouidplus/LOGIN hides the UIDPLUS capability
+from that user's later IMAP sessions until /imap/uidplus/LOGIN; counts[LOGIN]["expunges"] counts the EXPUNGE commands that
+user sends, which remove every message marked deleted, and never UID EXPUNGE. GET /imap/shortread/LOGIN makes the relay
+itself answer that user's fetch of a whole message in Junk with a single byte, as a server that returns less than the size
+it reported, until /imap/fullread/LOGIN; counts[LOGIN]["short"] counts those answers."""
 import asyncio
 import base64
 import json
@@ -32,6 +40,10 @@ held = {}
 refusing = set()
 nomove = set()
 revalidate = set()
+refuse_junk = set()
+cut_copy = set()
+no_uidplus = set()
+short_read = set()
 copy_hold = {}
 released = {}
 imap_open = asyncio.Event()
@@ -136,26 +148,51 @@ async def handle_imap(client_reader, client_writer):
     try:
         server_reader, server_writer = await asyncio.open_connection("mail", 3993, ssl=upstream_tls, server_hostname="mail")
         writers.append(server_writer)
-        session = {"nomove": False, "copied": False, "elsewhere": False, "bump": False, "bumped": False}
+        session = {"nomove": False, "nouidplus": False, "selected": b"", "copied": False, "elsewhere": False, "bump": False, "bumped": False}
         def rewrite(data):
             if session["nomove"]:
                 data = re.sub(rb" MOVE(?=[ \]\r])", b"", data)
+            if session["nouidplus"]:
+                data = re.sub(rb" UIDPLUS(?=[ \]\r])", b"", data)
             if session["bump"] and (found := re.search(rb"\[UIDVALIDITY (\d+)\]", data)):
                 session["bump"], session["bumped"] = False, True
                 counts[user]["revalidated"] = counts[user].get("revalidated", 0) + 1
                 data = data.replace(found[0], b"[UIDVALIDITY %d]" % (int(found[1]) + 1000))
             return data
         downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event(), rewrite))
-        user, line = None, b""
+        user, partial = None, b""
         while data := await client_reader.read(65536):
-            *lines, line = (line + data).split(b"\n")
-            line = line[-4096:]
+            # Only complete lines go on to the server: a client may send a command in several pieces, such as its tag
+            # first, and the relay must have seen the whole command before it decides to answer it itself.
+            *lines, partial = (partial + data).split(b"\n")
+            forward = []
+            cut = False
             for command in lines:
+                if user in refuse_junk and re.match(rb'(\S+) (?:UID (?:MOVE|COPY) \S+|CREATE) "?Junk"?\r?$', command, re.I):
+                    counts[user]["refused"] = counts[user].get("refused", 0) + 1
+                    client_writer.write(command.split(b" ", 1)[0] + b" NO [CANNOT] Refused by the fixture\r\n")
+                    await client_writer.drain()
+                    continue
+                if user in short_read and session["selected"] == b"JUNK" and (fetch := re.match(rb"(\S+) UID FETCH (\d+) \(UID BODY\.PEEK\[\]\)\r?$", command, re.I)):
+                    counts[user]["short"] = counts[user].get("short", 0) + 1
+                    client_writer.write(b"* 1 FETCH (UID %s BODY[] {1}\r\nx)\r\n%s OK Answered by the fixture\r\n" % (fetch[2], fetch[1]))
+                    await client_writer.drain()
+                    continue
+                forward.append(command + b"\n")
+                if user and re.match(rb"\S+ EXPUNGE\r?$", command, re.I):
+                    counts[user]["expunges"] = counts[user].get("expunges", 0) + 1
+                if select := re.match(rb'\S+ (?:SELECT|EXAMINE) "?([^" \r]+)', command, re.I):
+                    session["selected"] = select[1].upper()
+                if user in cut_copy and re.match(rb"\S+ UID (?:MOVE|COPY) ", command, re.I):
+                    cut_copy.discard(user)
+                    counts[user]["cut"] = counts[user].get("cut", 0) + 1
+                    cut = True
                 login = re.match(rb'\S+ LOGIN "?([^" ]+)"? ', command, re.I)
                 if login:
                     user = login[1].decode()
                     counts.setdefault(user, dict(logins=0, lookups=0))["logins"] += 1
                     session["nomove"] = user in nomove
+                    session["nouidplus"] = user in no_uidplus
                     await wait_for_release(user)
                     if not imap_open.is_set():
                         counts["stalled"] = counts.get("stalled", 0) + 1
@@ -177,8 +214,11 @@ async def handle_imap(client_reader, client_writer):
                     counts[user]["copies"] = counts[user].get("copies", 0) + 1
                     await copy_hold.pop(user).wait()
                     session["copied"] = True
-            server_writer.write(data)
+            server_writer.write(b"".join(forward))
             await server_writer.drain()
+            if cut:
+                await asyncio.sleep(1.5)  # The server carries out the command meanwhile.
+                break
     except OSError:
         pass
     finally:
@@ -202,6 +242,8 @@ async def handle_counts(reader, writer):
         held.pop(path[9:].decode()).set()
     elif path.startswith(b"/imap/nomove/"):
         nomove.add(path[13:].decode())
+    elif path.startswith(b"/imap/move/"):
+        nomove.discard(path[11:].decode())
     elif path.startswith(b"/imap/revalidate/"):
         revalidate.add(path[17:].decode())
     elif path.startswith(b"/imap/norevalidate/"):
@@ -210,6 +252,20 @@ async def handle_counts(reader, writer):
         copy_hold[path[15:].decode()] = released[path[15:].decode()] = asyncio.Event()
     elif path.startswith(b"/imap/releasecopy/"):
         released[path[18:].decode()].set()
+    elif path.startswith(b"/imap/refusejunk/"):
+        refuse_junk.add(path[17:].decode())
+    elif path.startswith(b"/imap/acceptjunk/"):
+        refuse_junk.discard(path[17:].decode())
+    elif path.startswith(b"/imap/cutcopy/"):
+        cut_copy.add(path[14:].decode())
+    elif path.startswith(b"/imap/nouidplus/"):
+        no_uidplus.add(path[16:].decode())
+    elif path.startswith(b"/imap/uidplus/"):
+        no_uidplus.discard(path[14:].decode())
+    elif path.startswith(b"/imap/shortread/"):
+        short_read.add(path[16:].decode())
+    elif path.startswith(b"/imap/fullread/"):
+        short_read.discard(path[15:].decode())
     elif path.startswith(b"/refuse/"):
         refusing.add(path[8:].decode())
         held.pop(path[8:].decode()).set()

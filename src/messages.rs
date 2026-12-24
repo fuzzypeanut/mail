@@ -78,7 +78,8 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap, query: Result
     }
     let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {ITEM} FROM message m JOIN folder f ON f.id=m.folder_id"));
     scope(&mut query, &who);
-    query.push(" WHERE true");
+    // Mail from a blocked sender waits for its move to Junk unseen, so it causes no notification (PRD 0067 B-2).
+    query.push(" WHERE NOT m.blocked");
     match (&listing.folder, listing.view.as_deref()) {
         (Some(folder), None) => { query.push(" AND m.folder_id=").push_bind(*folder); }
         (None, Some("inbox")) => { query.push(" AND f.role='inbox' AND (m.snoozed_until IS NULL OR m.snoozed_until <= clock_timestamp())"); }
@@ -180,7 +181,7 @@ pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {ITEM} FROM message m JOIN folder f ON f.id=m.folder_id"));
     scope(&mut query, &who);
     query.push(" JOIN message seed ON seed.account_id=m.account_id AND seed.thread_key=m.thread_key WHERE seed.id=").push_bind(target.id)
-        .push(" AND (coalesce(f.role,'') NOT IN ('trash','junk') OR m.id=seed.id) ORDER BY m.sent_at, m.id LIMIT 200");
+        .push(" AND (coalesce(f.role,'') NOT IN ('trash','junk') OR m.id=seed.id) AND NOT m.blocked ORDER BY m.sent_at, m.id LIMIT 200");
     let rows = query.build().fetch_all(&app.db).await?;
     if rows.is_empty() { return Err(MISSING) }
     // The same message can appear in several folders (for example Inbox and All Mail); show it once.
@@ -242,7 +243,7 @@ async fn per_folder(app: &App, who: &Actor, located: &[Located], operation: Oper
                 match &operation {
                     Operation::Store(changes) => for change in changes.iter() { imap::store(&mut connection, &uids, change).await? },
                     Operation::Move(targets) => imap::move_to(&mut connection, &uids, targets.get(&account_id).ok_or(crate::net::Failure::Protocol)?,
-                        || async { Ok(()) }).await?,
+                        imap::Removal::Mailbox, || async { Ok(()) }).await?,
                     Operation::Expunge => imap::expunge(&mut connection, &uids).await?,
                 }
                 done.extend(items.iter().map(|i| i.id));
