@@ -243,7 +243,7 @@ async fn per_folder(app: &App, who: &Actor, located: &[Located], operation: Oper
                 match &operation {
                     Operation::Store(changes) => for change in changes.iter() { imap::store(&mut connection, &uids, change).await? },
                     Operation::Move(targets) => imap::move_to(&mut connection, &uids, targets.get(&account_id).ok_or(crate::net::Failure::Protocol)?,
-                        || async { Ok(()) }).await?,
+                        imap::Removal::Mailbox, || async { Ok(()) }).await?,
                     Operation::Expunge => imap::expunge(&mut connection, &uids).await?,
                 }
                 done.extend(items.iter().map(|i| i.id));

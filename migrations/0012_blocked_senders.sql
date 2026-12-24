@@ -34,3 +34,6 @@ CREATE INDEX setting_request_age ON setting_request (created_at);
 -- A message whose From was blocked when it arrived in the Inbox. It waits there, hidden, until it has been moved to Junk,
 -- and it is never passed to Calendar.
 ALTER TABLE message ADD COLUMN blocked boolean NOT NULL DEFAULT false;
+-- When Mail last tried to move a blocked message to Junk and it stayed in the Inbox (B-11). Pending blocked mail is tried
+-- again in this order, so that messages that can't move do not hold up the ones that arrived after them.
+ALTER TABLE message ADD COLUMN junk_tried_at timestamptz;

@@ -2428,6 +2428,152 @@ def blocking_cut():
     settled(account)
     print("PASS a move to Junk whose connection was cut after the COPY finished at the next synchronization, without a second copy")
 
+def junk_counts():
+    return relay_control("/counts")["junk@example.test"]
+
+def junk_flagged(subject, folder="INBOX"):
+    return any(m[2]["Subject"] == subject for m in server_messages("junk", folder, "FLAGGED"))
+
+def junk_listed():
+    return {i["subject"] for i in all_pages({"view": "inbox", "account": load_state()["junk"]})}
+
+def blocking_incomplete():
+    """B-11: a COPY to Junk is cut, and the next synchronization can't read the copy in Junk completely. It can't tell
+    whether the message was copied, so the message stays pending: not copied again, not removed, not finished."""
+    account = load_state()["junk"]
+    filed = api("POST", "/folders", dict(account=account, name="Filed"))["id"]
+    api("PUT", "/rules", dict(rules=[
+        dict(id=str(uuid4()), name="Star", conditions=[dict(field="subject", op="contains", value="urgent")], actions=dict(star=True)),
+        dict(id=str(uuid4()), name="File", conditions=[dict(field="subject", op="contains", value="Filed")], actions=dict(folder=filed))]),
+        params={"account": account}, headers={"If-Match": '"0"'})
+    submit_raw(raw_message("URGENT junk control", ["Bob Example <bob@example.test>"], to="junk@example.test"), "junk@example.test")
+    wait(lambda: junk_flagged("URGENT junk control") or settled(account) and None, "the rule on other mail", 120)
+    cuts = junk_counts().get("cut", 0)
+    relay_control("/imap/shortread/junk@example.test")
+    relay_control("/imap/cutcopy/junk@example.test")
+    submit_raw(reply_from("Spam <x@spam.test>", "URGENT short read", "junk@example.test", "blocked-short@example.test"), "junk@example.test")
+    wait(lambda: on_server("junk", {"URGENT short read"}), "the message at the server")
+    sync(account)
+    wait(lambda: junk_counts().get("cut", 0) > cuts, "a cut COPY", 60, 0.2)
+    wait(lambda: junk_counts().get("short", 0) >= 1 or settled(account, allow_error=True) and None, "an incomplete read of the copy", 180)
+    # Two more complete synchronizations: the message is tried again, and nothing ends the attempts.
+    settled(account)
+    short = junk_counts()["short"]
+    settled(account)
+    assert junk_counts()["short"] > short, "the unresolved move was not tried again"
+    assert folder_subjects("junk").count("URGENT short read") == 1, "the message left the Inbox before its copy was confirmed"
+    assert folder_subjects("junk", "Junk").count("URGENT short read") == 1, "a move that could not be confirmed was copied again"
+    assert not junk_flagged("URGENT short read") and not junk_flagged("URGENT short read", "Junk"), "a rule ran on blocked mail"
+    assert "URGENT short read" not in junk_listed() and "blocked-short@example.test" not in reply_uids()
+    print("PASS a move to Junk that was cut after the COPY, and whose copy could not be read completely afterwards, was neither"
+          " copied again nor removed; the message stayed hidden and was tried again, without rules or Calendar")
+
+def blocking_completed():
+    account = load_state()["junk"]
+    relay_control("/imap/fullread/junk@example.test")
+    wait(lambda: "URGENT short read" not in folder_subjects("junk") or settled(account) and None, "the move after a complete read", 180)
+    assert folder_subjects("junk", "Junk").count("URGENT short read") == 1
+    settled(account)
+    assert not junk_flagged("URGENT short read", "Junk") and "blocked-short@example.test" not in reply_uids()
+    print("PASS once the copy could be read completely, the message left the Inbox, with one copy in Junk and still no rule or Calendar reply")
+
+def marked_deleted():
+    return server_subjects("junk", "DELETED") or []
+
+def blocking_untargeted():
+    """A server with neither MOVE nor UIDPLUS can only expunge every message marked deleted. Mail does not do that on its
+    own: blocked mail waits, a rule's move is left out, and a message another client marked deleted stays."""
+    account = load_state()["junk"]
+    submit_raw(raw_message("Marked elsewhere", ["Bob Example <bob@example.test>"], to="junk@example.test"), "junk@example.test")
+    wait(lambda: on_server("junk", {"Marked elsewhere"}), "the message at the server")
+    settled(account)
+    connection = imap_login("junk")
+    try:
+        connection.select("INBOX")
+        _, data = connection.uid("SEARCH", None, 'SUBJECT "Marked elsewhere"')
+        assert len(data[0].split()) == 1, data
+        assert connection.uid("STORE", data[0].split()[0], "+FLAGS", "(\\Deleted)")[0] == "OK"
+    finally:
+        connection.logout()
+    assert "Marked elsewhere" in marked_deleted()
+    relay_control("/imap/nouidplus/junk@example.test")  # MOVE is already hidden from this mailbox.
+    expunges = junk_counts().get("expunges", 0)
+    submit_raw(raw_message("No exact removal", ["Spam <x@spam.test>"], to="junk@example.test"), "junk@example.test")
+    submit_raw(raw_message("Filed without removal", ["Bob Example <bob@example.test>"], to="junk@example.test"), "junk@example.test")
+    wait(lambda: on_server("junk", {"No exact removal", "Filed without removal"}), "the messages at the server")
+    settled(account)
+    settled(account)
+    assert "Marked elsewhere" in marked_deleted(), "an automatic move expunged a message that another client had marked deleted"
+    assert junk_counts().get("expunges", 0) == expunges, "Mail sent EXPUNGE on its own"
+    inbox, junk, filed = folder_subjects("junk"), folder_subjects("junk", "Junk"), folder_subjects("junk", "Filed")
+    assert inbox.count("No exact removal") == 1 and "No exact removal" not in junk, (inbox, junk)
+    assert inbox.count("Filed without removal") == 1 and "Filed without removal" not in filed, (inbox, filed)
+    listed = junk_listed()
+    assert "No exact removal" not in listed and "Filed without removal" in listed, listed
+    print("PASS on a server with neither MOVE nor UIDPLUS, Mail sent no EXPUNGE: a message another client had marked deleted stayed,"
+          " blocked mail waited in the Inbox, hidden and uncopied, and a rule's move was left out")
+
+def blocking_targeted():
+    account = load_state()["junk"]
+    relay_control("/imap/uidplus/junk@example.test")
+    wait(lambda: "No exact removal" not in folder_subjects("junk") or settled(account) and None, "the move with UID EXPUNGE", 180)
+    assert folder_subjects("junk", "Junk").count("No exact removal") == 1
+    settled(account)
+    assert "Marked elsewhere" in marked_deleted(), "UID EXPUNGE removed a message that another client had marked deleted"
+    assert "Filed without removal" in folder_subjects("junk") and "Filed without removal" not in folder_subjects("junk", "Filed")
+    print("PASS once the server offered UID EXPUNGE, the blocked message moved to Junk once, and the message marked deleted was still there")
+
+BACKLOG = [f"Backlog {n:03d}" for n in range(500)]
+
+def backlog_in(folder="INBOX"):
+    return sorted(s for s in folder_subjects("junk", folder) if s.startswith("Backlog "))
+
+def blocking_backlog():
+    """B-11: 500 blocked messages that the provider refuses to move must not keep the rules from later mail."""
+    account = load_state()["junk"]
+    relay_control("/imap/refusejunk/junk@example.test")
+    refused = junk_counts().get("refused", 0)
+    connection = imap_login("junk")
+    try:
+        for subject in BACKLOG:
+            assert connection.append("INBOX", None, None, raw_message(subject, ["Spam <x@spam.test>"], to="junk@example.test"))[0] == "OK"
+    finally:
+        connection.logout()
+    settled(account)
+    settled(account)
+    assert junk_counts().get("refused", 0) > refused
+    submit_raw(raw_message("URGENT after the backlog", ["Bob Example <bob@example.test>"], to="junk@example.test"), "junk@example.test")
+    wait(lambda: on_server("junk", {"URGENT after the backlog"}), "the message at the server")
+    settled(account)
+    settled(account)
+    assert junk_flagged("URGENT after the backlog"), "500 blocked messages that could not move kept the rules from later mail"
+    assert backlog_in() == BACKLOG and not backlog_in("Junk")
+    listed = junk_listed()
+    assert "URGENT after the backlog" in listed and not any(s.startswith("Backlog ") for s in listed)
+    print("PASS 500 blocked messages whose move to Junk the provider refused stayed in the Inbox, hidden, and a rule still ran on later mail")
+
+def blocking_behind():
+    """The runner has made the 500 look like moves whose earlier copy can't be looked for. They must not hold up later blocked mail."""
+    account = load_state()["junk"]
+    # Any pass that read the 500 before the runner changed them has ended once this one has.
+    settled(account)
+    relay_control("/imap/acceptjunk/junk@example.test")
+    submit_raw(raw_message("Behind the backlog", ["Spam <x@spam.test>"], to="junk@example.test"), "junk@example.test")
+    wait(lambda: on_server("junk", {"Behind the backlog"}), "the message at the server")
+    wait(lambda: "Behind the backlog" not in folder_subjects("junk") or settled(account) and None, "the move behind the backlog", 120)
+    assert folder_subjects("junk", "Junk").count("Behind the backlog") == 1
+    settled(account)
+    assert backlog_in() == BACKLOG and not backlog_in("Junk"), "an unresolved move was copied or removed"
+    print("PASS 500 blocked messages whose earlier move could not be resolved stayed in the Inbox, uncopied, and later blocked mail still moved to Junk")
+
+def blocking_drained():
+    account = load_state()["junk"]
+    wait(lambda: not backlog_in() or settled(account) and None, "the 500 moves", 300)
+    assert backlog_in("Junk") == BACKLOG, "a blocked message was lost or copied twice"
+    settled(account)
+    assert "Marked elsewhere" in marked_deleted()
+    print("PASS once the moves could be resolved, all 500 blocked messages reached Junk, each once")
+
 def blocking_lost_send():
     submit_raw(raw_message("Blocked claim lost", ["Spam <x@spam.test>"], to="crash@example.test"), "crash@example.test")
     wait(lambda: on_server("crash", {"Blocked claim lost"}), "the message at the server")
@@ -2501,7 +2647,9 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load,
-              blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_lost_send=blocking_lost_send,
+              blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_incomplete=blocking_incomplete,
+              blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
+              blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

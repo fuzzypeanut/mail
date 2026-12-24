@@ -222,9 +222,39 @@ docker restart "$project-mail" >/dev/null
 run_phase scheduling_persisted
 run_phase credentials
 # PRD 0067: personal blocked senders. The relay refuses Junk for one mailbox, then cuts a connection after a COPY.
+expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; exit 1; }; }
+# junk_inbox COLUMNS CONDITION: Inbox messages of the mailbox whose Junk the relay controls.
+junk_inbox() { as_owner <<SQL
+SELECT $1 FROM message m JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id
+    WHERE a.email='junk@example.test' AND f.role='inbox' AND $2;
+SQL
+}
 run_phase blocking
 run_phase blocking_refused
 run_phase blocking_cut
+# A cut COPY whose copy can't be read completely afterwards: the move stays pending, with its target, until it can.
+run_phase blocking_incomplete
+expect 'a blocked message whose earlier copy could not be confirmed' "$(junk_inbox 'm.blocked, m.rules_applied, m.move_target IS NOT NULL' "m.subject='URGENT short read'")" 't|f|t'
+run_phase blocking_completed
+# Neither MOVE nor UIDPLUS: Mail never sends EXPUNGE on its own. Blocked mail waits; a rule's move is left out.
+run_phase blocking_untargeted
+expect 'a blocked message that can not be removed exactly' "$(junk_inbox 'm.blocked, m.rules_applied, m.move_target IS NOT NULL' "m.subject='No exact removal'")" 't|f|f'
+expect 'a message whose rule could not move it' "$(junk_inbox 'm.blocked, m.rules_applied, m.move_target IS NOT NULL' "m.subject='Filed without removal'")" 'f|t|f'
+run_phase blocking_targeted
+# 500 blocked messages that can't move hold up neither the rules nor later blocked mail.
+run_phase blocking_backlog
+expect 'pending blocked messages' "$(junk_inbox 'count(*)' "m.blocked AND NOT m.rules_applied AND m.subject LIKE 'Backlog %'")" 500
+# Each of the 500 becomes a move that may have been copied and can't be looked for: its Message-ID can't be searched.
+as_owner >/dev/null <<'SQL'
+UPDATE message m SET message_id='"' || m.message_id, move_target=(SELECT id FROM folder f WHERE f.account_id=m.account_id AND f.role='junk')
+    WHERE m.subject LIKE 'Backlog %' AND m.blocked AND NOT m.rules_applied;
+SQL
+run_phase blocking_behind
+expect 'blocked messages whose move is unresolved' "$(junk_inbox 'count(*)' "m.blocked AND NOT m.rules_applied AND m.move_target IS NOT NULL AND m.subject LIKE 'Backlog %'")" 500
+as_owner >/dev/null <<'SQL'
+UPDATE message SET message_id=substr(message_id, 2) WHERE subject LIKE 'Backlog %' AND message_id LIKE '"%';
+SQL
+run_phase blocking_drained
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -237,7 +267,6 @@ UPDATE submission SET reconcile_since=clock_timestamp() - interval '11 minutes',
 SQL
 }
 stored() { submission_row "$1" "(raw IS NOT NULL)::text || ' ' || (copy IS NOT NULL)::text"; }
-expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; exit 1; }; }
 docker restart "$project-relay" >/dev/null
 run_phase reconcile_folderless
 expect 'content of a delivered message with a confirmed copy' "$(stored Folderless)" 'false false'

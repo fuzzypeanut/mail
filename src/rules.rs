@@ -177,6 +177,9 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     Ok(([(header::ETAG, format!("\"{next}\""))], Json(json!({"revision": next, "rules": input.rules}))).into_response())
 }
 
+/// At most this many messages for the rules, and as many blocked ones, in one pass.
+const PASS: usize = 500;
+
 /// At most this many target messages with the Message-ID are examined, each at most this large.
 const VERIFY_CANDIDATES: usize = 5;
 const VERIFY_BYTES: u32 = 32 * 1024 * 1024;
@@ -242,29 +245,37 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
         .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
-    let rows: Vec<Pending> = sqlx::query_as("SELECT id, uid,
-        from_name, from_address, subject, recipients, message_id, move_target, blocked FROM message WHERE folder_id=$1 AND NOT rules_applied
-        ORDER BY uid LIMIT 500").bind(inbox).fetch_all(&app.db).await.map_err(database)?;
-    if rows.is_empty() { return Ok(()) }
+    // Mail for the rules and blocked mail on its way to Junk are bounded separately, so that neither holds up the other:
+    // blocked mail that can't move yet stays pending. It is tried again oldest attempt first, so that messages that stay
+    // behind do not hold up later blocked mail either.
+    const COLUMNS: &str = "id, uid, from_name, from_address, subject, recipients, message_id, move_target, blocked";
+    let rows: Vec<Pending> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM message WHERE folder_id=$1 AND NOT rules_applied AND NOT blocked
+        ORDER BY uid LIMIT {PASS}")).bind(inbox).fetch_all(&app.db).await.map_err(database)?;
+    let blocked: Vec<Pending> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM message WHERE folder_id=$1 AND NOT rules_applied AND blocked
+        ORDER BY junk_tried_at NULLS FIRST, uid LIMIT {PASS}")).bind(inbox).fetch_all(&app.db).await.map_err(database)?;
+    if rows.is_empty() && blocked.is_empty() { return Ok(()) }
     let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
     let inbox_name = folders.get(&inbox).ok_or(Failure::Protocol)?.clone();
-    let prior: Prior = rows.iter().map(|r| (r.0, (r.6.clone(), r.7))).collect();
-    let (blocked, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.8);
+    let prior: Prior = rows.iter().chain(&blocked).map(|r| (r.0, (r.6.clone(), r.7))).collect();
     // Messages whose arrival has been handled, and those of them that left the Inbox.
     let mut done: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     let mut moved = Vec::new();
 
-    // PRD 0067 B-2: blocked mail moves to Junk before rules run, and rules never run on it. If Junk can't be made or the
-    // provider refuses the move, the messages stay in the Inbox, hidden, and the next synchronization tries again (B-11).
-    if !blocked.is_empty() {
+    // PRD 0067 B-2: blocked mail moves to Junk before rules run, and rules never run on it. If Junk can't be made, the
+    // provider refuses the move, or it can't be told whether an earlier copy arrived, the messages stay in the Inbox,
+    // hidden and pending, and the next synchronization tries again (B-11). Only a message that has left the Inbox is done.
+    if !blocked.is_empty() && !connection.moves_exactly() {
+        // Junk is not even created: nothing could be moved to it (see `move_items`).
+        eprintln!("mail blocking: blocked messages stay in the Inbox: the server has neither MOVE nor UIDPLUS");
+    } else if !blocked.is_empty() {
         let items: Vec<(Uuid, u32)> = blocked.iter().map(|r| (r.0, r.1 as u32)).collect();
         let result = async {
             let (junk, name) = junk(app, held, connection).await?;
             move_items(app, held, connection, &inbox_name, uidvalidity, junk, &name, &items, &prior).await
         }.await;
         match result {
-            Ok(left) => { done.extend(items.iter().map(|i| i.0)); moved.extend(left) }
+            Ok(left) => { done.extend(&left); moved.extend(left) }
             // The server answered, but refused. Whatever is selected now, the rules need the Inbox of this epoch.
             Err(Failure::Protocol) => {
                 eprintln!("mail blocking: blocked messages stay in the Inbox until the next synchronization");
@@ -300,6 +311,8 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
     // Recording completion after the server operations makes a retried pass idempotent.
     let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE message SET rules_applied=true WHERE id = ANY($1)").bind(&done).execute(&mut *tx).await.map_err(database)?;
+    let waiting: Vec<Uuid> = blocked.iter().map(|r| r.0).filter(|id| !done.contains(id)).collect();
+    sqlx::query("UPDATE message SET junk_tried_at=clock_timestamp() WHERE id = ANY($1)").bind(&waiting).execute(&mut *tx).await.map_err(database)?;
     sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&moved).execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)
 }
@@ -321,13 +334,21 @@ async fn junk(app: &App, held: &crate::sync::Held, connection: &mut imap::Connec
 
 /// Move Inbox messages to one folder and return those that left the Inbox. Every change on the server is confirmed with the
 /// synchronization's claim first. On return the Inbox of `uidvalidity` is selected again.
+///
+/// Mail moves these messages on its own, so it removes exactly them from the Inbox or nothing. On a server with neither
+/// MOVE nor UIDPLUS that is not possible: EXPUNGE would also remove what another client marked deleted. Nothing is copied
+/// there, and every message stays in the Inbox.
 #[expect(clippy::too_many_arguments, reason = "one pass's state, passed down unchanged")]
 async fn move_items(app: &App, held: &crate::sync::Held, connection: &mut imap::Connection, inbox_name: &str, uidvalidity: i64,
     folder: Uuid, target: &str, items: &[(Uuid, u32)], prior: &Prior) -> Result<Vec<Uuid>, Failure>
 {
     if connection.move_supported {
-        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
+        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, imap::Removal::Targeted, || held.confirm(app)).await?;
         return Ok(items.iter().map(|i| i.0).collect());
+    }
+    if !connection.moves_exactly() {
+        eprintln!("mail rules: {} messages stay in the Inbox: the server has neither MOVE nor UIDPLUS", items.len());
+        return Ok(Vec::new());
     }
     // Without MOVE, a COPY whose pass did not finish may already have reached the target. Such messages are only removed
     // from the Inbox if the target holds their Message-ID; if that can't be established they stay in the Inbox.
@@ -370,7 +391,7 @@ async fn move_items(app: &App, held: &crate::sync::Held, connection: &mut imap::
     sqlx::query("UPDATE message SET move_target=$2 WHERE id = ANY($1)").bind(fresh.iter().map(|i| i.0).collect::<Vec<_>>()).bind(folder)
         .execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)?;
-    imap::move_to(connection, &fresh.iter().map(|i| i.1).collect::<Vec<_>>(), target, || held.confirm(app)).await?;
+    imap::move_to(connection, &fresh.iter().map(|i| i.1).collect::<Vec<_>>(), target, imap::Removal::Targeted, || held.confirm(app)).await?;
     imap::delete_confirmed(connection, &copied.iter().map(|i| i.1).collect::<Vec<_>>(), || held.confirm(app)).await?;
     Ok(fresh.iter().chain(&copied).map(|i| i.0).collect())
 }
