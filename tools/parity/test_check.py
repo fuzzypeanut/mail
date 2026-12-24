@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check  # noqa: E402
+import normalize  # noqa: E402
 
 
 def markdown(catalog):
@@ -184,6 +185,22 @@ class CheckTest(unittest.TestCase):
         data = fixture()
         data["links"] = data["links"].replace("postmap.1", "postmap.8")
         self.assertError(data, "crosswalk-links.json is out of date")
+
+
+class LiveReplies(unittest.TestCase):
+    clear = "220 mail.example.test ready\r\n250-mail.example.test\r\n250-STARTTLS\r\n250 PIPELINING\r\n221 Bye\r\n"
+    tls = "250-mail.example.test\r\n250-AUTH PLAIN\r\n250 PIPELINING\r\n221 Bye\r\n"
+
+    def test_union_of_complete_replies(self):
+        found = normalize.live_keywords({"clear": self.clear, "tls": self.tls}, "fixture")
+        self.assertEqual(found, [("STARTTLS", []), ("PIPELINING", []), ("AUTH", ["PLAIN"]), ("PIPELINING", [])])
+
+    def test_missing_or_cut_transcript_fails(self):
+        for name, broken in (("empty", ""), ("cut", "250-mail.example.test\r\n250-AUTH PLAIN\r\n"),
+                             ("refused", "220 mail.example.test ready\r\n")):
+            with self.assertRaises(SystemExit, msg=name) as caught:
+                normalize.live_keywords({"clear": self.clear, "tls": broken}, "fixture")
+            self.assertIn("no complete reply in tls", str(caught.exception))
 
 
 if __name__ == "__main__":

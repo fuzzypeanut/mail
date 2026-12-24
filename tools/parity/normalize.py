@@ -88,6 +88,19 @@ def smtp_keywords(lines):
     return found
 
 
+def live_keywords(replies, what):
+    """Keywords of several transcripts of one service, each of which must hold a complete multi-line 250 reply. The probes
+    tolerate a client that fails, so a transcript that is empty or cut short must stop the run, not shrink the result."""
+    found = []
+    for name, text in sorted(replies.items()):
+        lines = [line.rstrip("\r") for line in text.splitlines()]
+        keywords = smtp_keywords(lines)
+        codes = [line[:4] for line in lines if re.match(r"^250[- ]", line)]
+        expect(keywords and codes[-1] == "250 ", f"{what}: no complete reply in {name}")
+        found += keywords
+    return found
+
+
 def key_paths(node, path):
     """Dotted paths of the keys of nested objects; values and arrays are not read."""
     if isinstance(node, dict):
@@ -345,14 +358,13 @@ def dovecot(baseline, raw):
             if words[0] == "SASL":
                 for mechanism in words[1:]:
                     inv.add("sasl-mechanism", mechanism, src_mech)
-    for name, kind, what in (("submission", "submission-ehlo-keyword", "EHLO replies of the running submission service "
-                              "before and after STARTTLS"),
-                             ("lmtp", "lmtp-lhlo-keyword", "LHLO reply of the running LMTP service on its TLS listener")):
+    for name, kind, what, files in (
+            ("submission", "submission-ehlo-keyword", "EHLO replies of the running submission service before and after "
+             "STARTTLS", ("live-submission-clear.txt", "live-submission-tls.txt")),
+            ("lmtp", "lmtp-lhlo-keyword", "LHLO reply of the running LMTP service on its TLS listener",
+             ("live-lmtp-tls.txt",))):
         src = inv.source(kind, what)
-        text = "".join(read(raw, f.name) for f in sorted(raw.glob(f"live-{name}-*.txt")))
-        keywords = smtp_keywords(text.splitlines())
-        expect(keywords, f"dovecot: no {name} keywords")
-        for keyword, arguments in keywords:
+        for keyword, arguments in live_keywords({f: read(raw, f) for f in files}, f"dovecot {name}"):
             inv.add(kind, keyword, src)
             if keyword == "AUTH":
                 for mechanism in arguments:

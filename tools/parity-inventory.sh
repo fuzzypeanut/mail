@@ -28,8 +28,15 @@ cleanup() {
   rmdir "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
+# $work stays private to this account (mktemp makes it 0700): it holds a live auth socket and the TLS fixture, and
+# --network none does not cover a bind-mounted socket. The oracles write as their own users, so only the directories
+# mounted into them are opened up; nobody else on the host can reach those through the private parent.
 mkdir -p "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/raw/public" "$work/out" "$work/shared"
-chmod -R a+rwX "$work"
+chmod a+rwx "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/shared"
+private() {
+  [ "$(stat -c %a "$work")" = 700 ] || { echo "FAIL the oracle workspace $work is not private to this account" >&2; exit 1; }
+}
+private
 
 docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity >/dev/null
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
@@ -51,6 +58,7 @@ docker exec "$server" /bin/sh /introspect.sh probe
 docker run --rm --platform "$platform" --network none -v "$PWD/tools/parity/introspect-postfix.sh:/introspect.sh:ro" \
   -v "$work/raw/postfix:/out" -v "$work/shared:/shared:ro" "$postfix" bash /introspect.sh
 docker rm -f "$server" >/dev/null; server=
+private
 container=$(docker create --platform "$platform" "$dovecot")
 docker export "$container" | docker run -i --rm --network none "$python" python -I -c '
 import sys, tarfile
