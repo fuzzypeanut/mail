@@ -2709,6 +2709,26 @@ def append_load(mailbox, subject, count=500, blocked=()):
             f"Subject: {subject} {m:03d}\r\nMessage-ID: <{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
     connection.logout()
 
+def unsynchronized_load(account, mailbox, subject, who, inbox, blocked=(), junk=None, org="org-second"):  # noqa: PLR0913
+    """Append 500 new messages that no synchronization has seen, for a timed one to take in. The counts of the Inbox and
+    of Junk in Mail before them. Mail synchronizes every account each minute by itself. If that happens while the messages
+    are appended it takes some of them in: the timed synchronization would have less to do than it is timed for, and a
+    count that starts from what Mail has after the append would never be reached. Such a load is synchronized to its end
+    and replaced by a new one."""
+    for attempt in range(5):
+        settled(account, who=who, org=org)
+        before, before_junk = inbox(), junk() if junk else 0
+        append_load(mailbox, f"{subject} load {attempt}" if attempt else subject, blocked=blocked)
+        status = account_status(account, who=who, org=org)
+        if not status["syncPending"] and status["status"] != "syncing" and inbox() == before:
+            return before, before_junk
+        print(f"NOTE Mail synchronized {mailbox} by itself while its load was appended, so the load is replaced (attempt {attempt + 1})", flush=True)
+        settled(account, who=who, org=org)
+        if junk:
+            # Blocked senders of the replaced load reach Junk before the next count of it.
+            wait(lambda: inbox() + junk() == before + before_junk + 500, "the replaced load in the Inbox and in Junk")
+    raise AssertionError(f"Mail synchronized {mailbox} by itself during each of five loads")
+
 def timed_sync(account, done, who, org="org-second"):
     """Ask for a synchronization and wait until none is pending and `done()` holds. Seconds from the request."""
     started = time.time()
@@ -2728,11 +2748,9 @@ def sync_followup():
     org, who, mailbox = "org-second", LOAD_ACTORS[2], "load02@example.test"
     account = api("GET", "/accounts", who=who, org=org)["items"][0]["id"]
     inbox = lambda: folder(account, role="inbox", who=who, org=org)["cached"]
-    settled(account, who=who, org=org)
     seconds = []
     for round_ in range(3):
-        append_load(mailbox, f"Follow-up {round_}")
-        before = inbox()
+        before, _ = unsynchronized_load(account, mailbox, f"Follow-up {round_}", who, inbox)
         started = time.time()
         sync(account, who=who, org=org)
         # A second request while the first pass runs.
@@ -2769,9 +2787,8 @@ def blocking_load():
     cached = lambda role: (folder(account, role=role, who=who, org=org) or {"cached": 0})["cached"]
     def timed(round_, on):
         lists(on)
-        settled(account, who=who, org=org)
-        append_load(mailbox, f"Blocking load {round_} {'with' if on else 'without'}", blocked=caught)
-        inbox, junk = cached("inbox"), cached("junk")
+        inbox, junk = unsynchronized_load(account, mailbox, f"Blocking load {round_} {'with' if on else 'without'}", who,
+                                          lambda: cached("inbox"), blocked=caught, junk=lambda: cached("junk"))
         moved = len(caught) if on else 0
         seconds = timed_sync(account, lambda: cached("inbox") >= inbox + 500 - moved, who)
         assert cached("inbox") == inbox + 500 - moved, (on, cached("inbox"), inbox)
