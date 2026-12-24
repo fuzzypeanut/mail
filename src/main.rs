@@ -66,7 +66,14 @@ pub struct App {
 }
 
 #[derive(Deserialize)]
-struct Claims { sub: Uuid, organization_id: String }
+pub struct Claims { pub sub: Uuid, pub organization_id: String }
+
+/// What a delegation says about itself. Nothing in it counts until Authorization has verified this same proof.
+pub fn claimed(token: &str) -> Result<Claims, Fault> {
+    let claims = token.split('.').nth(1).ok_or(UNAUTHORIZED)?;
+    let bytes = URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?;
+    serde_json::from_slice(&bytes).map_err(|_| UNAUTHORIZED)
+}
 
 /// The verified canonical actor of a request.
 #[derive(Clone)]
@@ -137,9 +144,7 @@ pub fn route_resource(organization: &str) -> ResourceReference {
 
 pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
     let token = bearer(headers)?;
-    let claims = token.split('.').nth(1).ok_or(UNAUTHORIZED)?;
-    let bytes = URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?;
-    let claims: Claims = serde_json::from_slice(&bytes).map_err(|_| UNAUTHORIZED)?;
+    let claims = claimed(token)?;
     let resource = route_resource(&claims.organization_id);
     // The Authorization authority validates the signature and exact claims of this same proof.
     match app.authorization.authorization(ACTION, &resource, token).await {
@@ -280,6 +285,13 @@ async fn main() -> Result<()> {
         .route(&route("/settings/personal"), get(settings::personal).put(settings::write_personal)
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
         .route(&route("/settings/effective"), get(settings::effective))
+        // The server and organization levels and the diagnosis of a member's settings each need their own platform
+        // settings permission, which Authorization checks on every request.
+        .route(&route("/settings/server"), get(settings::server).put(settings::write_server)
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
+        .route(&route("/settings/organization"), get(settings::organization).put(settings::write_organization)
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
+        .route(&route("/settings/diagnosis/{member}"), get(settings::diagnosis))
         .route(&route("/send"), post(send::send))
         .route(&route("/submissions"), get(send::list))
         .route(&route("/submission/cancel"), post(send::cancel))

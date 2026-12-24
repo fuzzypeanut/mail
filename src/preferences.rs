@@ -21,7 +21,9 @@ pub struct Preferences {
     #[serde(default = "yes")] mark_read: bool,
     #[serde(default = "yes")] advance_after_action: bool,
     #[serde(default = "undo")] undo_seconds: u8,
-    #[serde(default)] notifications: bool,
+    /// The member's own choice of new-mail notifications. None until the member has made one; the effective value also
+    /// depends on the server and the organization (PRD 0067).
+    #[serde(default)] notifications: Option<bool>,
     #[serde(default)] default_account: Option<Uuid>,
     #[serde(default)] signatures: Vec<Signature>,
     /// Account id to signature id. The key "*" applies to accounts without their own default.
@@ -33,7 +35,7 @@ fn undo() -> u8 { 10 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Preferences { mark_read: true, advance_after_action: true, undo_seconds: 10, notifications: false, default_account: None,
+        Preferences { mark_read: true, advance_after_action: true, undo_seconds: 10, notifications: None, default_account: None,
             signatures: Vec::new(), account_signatures: BTreeMap::new(), templates: Vec::new() }
     }
 }
@@ -56,20 +58,34 @@ impl Preferences {
     }
 }
 
+/// The document as the member's client uses it: `notifications` is the effective value, which the server or the
+/// organization may have set or locked. The stored document keeps the member's own choice.
+async fn shown(app: &App, organization: &str, revision: i64, value: &Preferences) -> Reply {
+    let effective = crate::settings::notifications_for(&app.db, organization, value.notifications).await?;
+    let mut document = serde_json::to_value(value).map_err(|_| crate::UNAVAILABLE)?;
+    document["notifications"] = json!(effective.and_then(|resolved| resolved.value.as_bool()).unwrap_or(false));
+    Ok(([(header::ETAG, format!("\"{revision}\""))], Json(json!({"revision": revision, "value": document}))).into_response())
+}
+
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let row: Option<(i64, sqlx::types::Json<Preferences>)> = sqlx::query_as("SELECT revision, value FROM preference WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
     let (revision, value) = row.map(|(r, v)| (r, v.0)).unwrap_or((0, Preferences::default()));
-    Ok(([(header::ETAG, format!("\"{revision}\""))], Json(json!({"revision": revision, "value": value}))).into_response())
+    shown(&app, &who.organization, revision, &value).await
 }
 
-/// Replace the preferences document. Revision 0 creates it.
+/// Replace the preferences document. Revision 0 creates it. While the server or the organization locks notifications, the
+/// member's stored choice is kept as it is: the document a client sends back holds the locked value, not that choice.
 pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let revision = crate::single(&headers, "if-match").and_then(|v| v.trim_matches('"').parse::<i64>().ok()).filter(|v| *v >= 0)
         .ok_or(crate::REVISION)?;
-    let value: Preferences = body::<Preferences>(&headers, &bytes)?.validate().ok_or(INVALID)?;
+    let mut value: Preferences = body::<Preferences>(&headers, &bytes)?.validate().ok_or(INVALID)?;
+    if crate::settings::notifications_for(&app.db, &who.organization, None).await?.is_some_and(|resolved| resolved.locked) {
+        value.notifications = sqlx::query_scalar("SELECT (value->>'notifications')::boolean FROM preference WHERE organization=$1 AND actor=$2")
+            .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?.flatten();
+    }
     let next = revision + 1;
     let updated = if revision == 0 {
         sqlx::query("INSERT INTO preference (organization,actor,revision,value) VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING")
@@ -79,5 +95,5 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
             .bind(&who.organization).bind(who.id).bind(sqlx::types::Json(&value)).bind(next).bind(revision).execute(&app.db).await?
     };
     if updated.rows_affected() == 0 { return Err(STALE) }
-    Ok(([(header::ETAG, format!("\"{next}\""))], Json(json!({"revision": next, "value": value}))).into_response())
+    shown(&app, &who.organization, next, &value).await
 }

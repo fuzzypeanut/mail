@@ -1,6 +1,6 @@
 //! Blocked senders (PRD 0067): what an entry matches, which lists apply to a mailbox, and which levels block an address.
-//! Only the personal level is stored so far (`settings`); the server and organization levels join `levels` once Mail can
-//! verify the platform's settings permissions. Synchronization and the effective settings both read the lists from `levels`.
+//! All three levels are stored (`settings`). The server and organization lists apply only to a mailbox whose address is
+//! in the mail domains set at those levels (B-4); the personal list applies to every mailbox its owner has.
 
 use std::collections::BTreeSet;
 use fuzzypeanut_sdk::settings::Layers;
@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub enum Level { Server, Organization, Personal }
 
 /// The domain in its ASCII form, lower case. None if it can't be a mail domain.
-fn domain(value: &str) -> Option<String> {
+pub fn domain(value: &str) -> Option<String> {
     // IDNA maps other full stops, such as the ideographic one, so the root dot can appear only afterwards.
     let ascii = idna::domain_to_ascii(value.trim()).ok()?;
     let ascii = ascii.trim_end_matches('.').to_owned();
@@ -57,10 +57,26 @@ pub async fn personal<'e>(db: impl sqlx::PgExecutor<'e>, organization: &str, mem
     Ok(row.and_then(|(set, entries)| set.then_some(entries)))
 }
 
-/// The stored lists of every level that apply to the mailboxes `owner` owns in `organization`. In a shared mailbox that is
-/// the owner's personal list, never a delegate's (B-5). The server and organization levels are not stored yet.
-pub async fn levels(db: &sqlx::PgPool, organization: &str, owner: Uuid) -> Result<Layers<Vec<String>>, sqlx::Error> {
-    Ok(Layers { server: None, organization: None, personal: personal(db, organization, owner).await? })
+/// Whether a mailbox address is in one of the mail domains: the domain itself or a name below it, as for an entry (B-1).
+pub fn in_domains<'a>(domains: impl IntoIterator<Item = &'a String>, address: &str) -> bool {
+    let domains: BTreeSet<&str> = domains.into_iter().map(String::as_str).collect();
+    candidates(address).iter().skip(1).any(|name| domains.contains(name.as_str()))
+}
+
+/// The stored lists of every level that apply to the mailbox `address`, which `owner` owns in `organization`. In a shared
+/// mailbox the personal list is the owner's, never a delegate's (B-5). The server's and the organization's lists apply only
+/// if the address is in the mail domains of either level; without a domain they have no effect (B-4). Another
+/// organization's rows are never read.
+pub async fn levels(db: &sqlx::PgPool, organization: &str, owner: Uuid, address: &str) -> Result<Layers<Vec<String>>, sqlx::Error> {
+    use crate::settings::{Upper, stored};
+    let mut connection = db.acquire().await?;
+    let server = stored(&mut connection, Upper::Server, "", "").await?;
+    let own = stored(&mut connection, Upper::Organization, organization, "").await?;
+    let covered = in_domains(server.domains.iter().flatten().chain(own.domains.iter().flatten()), address);
+    Ok(Layers {
+        server: server.blocked.filter(|_| covered), organization: own.blocked.filter(|_| covered),
+        personal: personal(&mut *connection, organization, owner).await?,
+    })
 }
 
 /// The lists that apply to a mailbox, one for each level.
@@ -122,6 +138,18 @@ mod tests {
             ("bücher.example", "a@bucher.example"), ("bücher.example", "a@xn--a.notbücher.example"), ("spammer.com", "a@xn--a.spammer.com\u{3002}example"),
             ("spammer.com", "a@notspammer\u{3002}com"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
         ] { assert!(!blocks(value, sender), "{value} must not match {sender}") }
+    }
+
+    #[test]
+    fn a_mailbox_is_in_a_mail_domain_or_below_it_and_nowhere_else() {
+        let domains = vec!["example.test".to_owned(), "xn--bcher-kva.example".into()];
+        for address in ["a@example.test", "A@Mail.Example.TEST", "a@bücher.example", "a@example.test."] {
+            assert!(in_domains(&domains, address), "{address}");
+        }
+        for address in ["a@notexample.test", "a@example.test.other", "example.test", "a@test", "", "example.test@private.test"] {
+            assert!(!in_domains(&domains, address), "{address}");
+        }
+        assert!(!in_domains(&Vec::new(), "a@example.test"), "no domain is set");
     }
 
     #[test]

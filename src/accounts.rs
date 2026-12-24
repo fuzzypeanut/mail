@@ -202,6 +202,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let settings: Settings = body(&headers, &bytes)?;
     let checked = check(&app, &settings)?;
+    crate::settings::retention_allowed(&app.db, &who.organization, checked.retention_days).await?;
     let password = settings.password.as_deref().ok_or(INVALID)?;
     let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM account WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
@@ -241,6 +242,10 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let current = owned(&app, &who, target.id).await?;
     if current.revision != revision { return Err(STALE) }
     if checked.email != current.email { return Err(INVALID) }
+    // A choice stored before a lower limit was set stays stored and is clamped when it is used; only a new choice is refused.
+    if checked.retention_days != current.retention_days {
+        crate::settings::retention_allowed(&app.db, &who.organization, checked.retention_days).await?;
+    }
     let servers_changed = checked.imap != current.imap() || checked.smtp != current.smtp() || checked.username != current.username
         || checked.provider != current.provider;
     let sealed = match settings.password.as_deref() {

@@ -21,6 +21,8 @@ network="${project}_postgres"
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
+# Authorization's own database, as its migration role: only to make its policy unreadable for a while (PRD 0067).
+as_authority() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/first-migration)" psql -X -Atq -U fp_authorization_migration -d fp_authorization -v ON_ERROR_STOP=1'; }
 cleanup() {
     docker rm -f "$project-browser" "$project-mail" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
@@ -72,6 +74,7 @@ docker run -d --name "$project-authorization" --network "$network" --network-ali
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
     -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
     -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key "$authorization" >/dev/null
@@ -258,6 +261,59 @@ as_owner >/dev/null <<'SQL'
 UPDATE message SET message_id=substr(message_id, 2) WHERE subject LIKE 'Backlog %' AND message_id LIKE '"%';
 SQL
 run_phase blocking_drained
+# PRD 0067: the server and organization levels and diagnosis need the platform's settings permissions, which Authorization
+# checks for Mail on every request. First nobody has one.
+run_phase levels_refused
+base_policy=policy-org-first
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then base_policy=policy-org-first-groups-withdrawn; fi
+run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-settings
+run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-settings
+run_phase levels
+run_phase levels_blocking
+run_phase levels_limit
+run_phase levels_lock
+run_phase levels_diagnosis
+# Authorization can't read its policy and answers 503 until the session that holds the table is ended.
+as_authority >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE organization_policy IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(300);
+SQL
+holder=$!
+for _ in $(seq 1 30); do
+    held=$(as_authority <<'SQL'
+SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='organization_policy' AND l.mode='AccessExclusiveLock' AND l.granted;
+SQL
+    )
+    [ "$held" = 0 ] || break
+    sleep 1
+done
+expect 'the lock on the Authorization policy' "$held" 1
+run_phase levels_unavailable
+as_authority >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='organization_policy' AND l.mode='AccessExclusiveLock' AND l.pid <> pg_backend_pid();
+SQL
+wait "$holder" || true
+run_phase levels_available
+# The permissions are withdrawn while Alice and Olivia stay members of Mail: a retry is checked like any other request.
+run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/policy-org-first-settings-withdrawn
+run_phase levels_withdrawn
+run_authority install-policy mail-test org-first "$((revision + 2))" /fixture/policy-org-first-settings
+run_phase levels_cleared
+run_authority install-policy mail-test org-first "$((revision + 3))" "/fixture/$base_policy"
+run_authority install-policy mail-test org-second 2 /fixture/policy-org-second
+revision=$((revision + 4))
+expect 'audited server, organization and diagnosis requests without a value' "$(as_owner <<'SQL'
+SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update','settings.organization.update') AND target IS NOT NULL),
+    (SELECT count(*) > 0 FROM mail_audit WHERE action='settings.server.update' AND outcome='success'),
+    (SELECT count(*) > 0 FROM mail_audit WHERE action='settings.organization.update' AND organization='org-second'),
+    (SELECT count(*) FROM mail_audit WHERE action='settings.diagnosis.read' AND target IS NULL),
+    (SELECT count(DISTINCT target) FROM mail_audit WHERE action='settings.diagnosis.read' AND organization='org-first'),
+    (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (action ~ 'test|SYNTHETIC' OR outcome <> 'success'));
+SQL
+)" '0|t|t|0|1|0'
+echo 'PASS each server and organization write and each diagnosis was audited with its actor, and a diagnosis with the member it looked at, never a value'
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -654,6 +710,12 @@ SQL
 SELECT count(*) FROM mail_audit WHERE action ~ '@|secret' OR outcome ~ '@|secret';
 SQL
 )" = 0 ] || { echo "FAIL audit contains content"; exit 1; }
+for statement in 'ALTER TABLE level_setting ADD COLUMN extra integer' 'DROP TABLE level_entry' 'CREATE TABLE level_other (id integer)' \
+    'ALTER TABLE level_setting DROP CONSTRAINT level_setting_check'; do
+    if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the schema: $statement"; exit 1; fi
+done
+[ "$(echo "SELECT count(*) FROM level_setting WHERE level='server';" | as_runtime)" = 1 ] || { echo 'FAIL the runtime role can not read the settings levels'; exit 1; }
+echo 'PASS the runtime role reads and writes the settings levels and can not change their schema'
 echo 'PASS independent PostgreSQL ownership, append-only audit, sealed credentials and content-free audit'
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action IN ('scheduling.submit','scheduling.resubmit');
@@ -663,6 +725,6 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 5 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 9 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'

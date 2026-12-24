@@ -214,7 +214,7 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     // PRD 0067: new Inbox mail is checked against the blocked senders that apply now, once, as it arrives (B-6). The lists
     // are the mailbox owner's, also in a shared mailbox (B-5).
     let blocked = if pending_rules && !new.is_empty() {
-        crate::blocking::Lists::from_levels(crate::blocking::levels(&app.db, &held.account.organization, held.account.actor).await.map_err(database)?)
+        crate::blocking::Lists::from_levels(crate::blocking::levels(&app.db, &held.account.organization, held.account.actor, &held.account.email).await.map_err(database)?)
     } else {
         crate::blocking::Lists::default()
     };
@@ -396,13 +396,17 @@ async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Remove cached message content older than each account's retention period. Headers stay listed and
-/// content is fetched again from the server on demand.
+/// Remove cached message content older than each account's retention period: the owner's choice, within the most days
+/// that the server and the account's organization allow (PRD 0067, rule limit). An account without a choice keeps content
+/// for as long as those levels allow. Headers stay listed and content is fetched again from the server on demand; nothing
+/// is ever removed from the mail server.
 async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
     sqlx::query("WITH expired AS (
             DELETE FROM message_body b USING message m, account a
-            WHERE b.message_id=m.id AND m.account_id=a.id AND a.retention_days IS NOT NULL
-              AND m.sent_at < clock_timestamp() - make_interval(days => a.retention_days)
+                LEFT JOIN level_setting s ON s.level='server' AND s.organization=''
+                LEFT JOIN level_setting o ON o.level='organization' AND o.organization=a.organization
+            WHERE b.message_id=m.id AND m.account_id=a.id
+              AND m.sent_at < clock_timestamp() - make_interval(days => least(a.retention_days, s.retention_max, o.retention_max))
             RETURNING b.message_id)
         UPDATE message SET body_state='expired', body_text=NULL,
             search=setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||recipients::text),'B')
