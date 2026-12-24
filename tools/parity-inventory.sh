@@ -21,8 +21,9 @@ work=$(mktemp -d)
 container=
 server=
 cleanup() {
-  [ -n "$container" ] && docker rm -f "$container" >/dev/null 2>&1 || true
-  [ -n "$server" ] && docker rm -f "$server" >/dev/null 2>&1 || true
+  # -v also removes the anonymous volume that the Dovecot image declares.
+  [ -n "$container" ] && docker rm -fv "$container" >/dev/null 2>&1 || true
+  [ -n "$server" ] && docker rm -fv "$server" >/dev/null 2>&1 || true
   # The oracles write as their own users; remove their files from inside a container.
   docker run --rm --network none -v "$work:/work" "$python" sh -c 'rm -rf /work/* /work/.[!.]*' >/dev/null 2>&1 || true
   rmdir "$work" 2>/dev/null || true
@@ -57,7 +58,7 @@ if [ -z "$ready" ]; then docker logs "$server" >&2 || true; echo "FAIL the Dovec
 docker exec "$server" /bin/sh /introspect.sh probe
 docker run --rm --platform "$platform" --network none -v "$PWD/tools/parity/introspect-postfix.sh:/introspect.sh:ro" \
   -v "$work/raw/postfix:/out" -v "$work/shared:/shared:ro" "$postfix" bash /introspect.sh
-docker rm -f "$server" >/dev/null; server=
+docker rm -fv "$server" >/dev/null; server=
 private
 container=$(docker create --platform "$platform" "$dovecot")
 docker export "$container" | docker run -i --rm --network none "$python" python -I -c '
@@ -65,7 +66,7 @@ import sys, tarfile
 with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
     for member in archive:
         if member.isfile(): print(member.name)' >"$work/raw/dovecot/files.txt"
-docker rm "$container" >/dev/null; container=
+docker rm -v "$container" >/dev/null; container=
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
   -v "$PWD/tools/parity/introspect-rspamd.sh:/introspect.sh:ro" -v "$work/raw/rspamd:/out" "$rspamd" /introspect.sh
 docker run --rm --network bridge --user "$(id -u):$(id -g)" -v "$PWD:/mail:ro" -v "$work/raw/public:/out" "$python" \
