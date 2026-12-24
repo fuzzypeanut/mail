@@ -4,11 +4,53 @@
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
   import {PreferenceConflict, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
+  import {BlockedFull, type BlockedSenders, type Changed} from './blocking'
+  import {onMount, tick} from 'svelte'
 
-  let {api, accounts, folders, current, notify, onchange, onclose, notice}: {
+  let {api, accounts, folders, current, notify, blocked, entry, onchange, onclose, notice}: {
     api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications; onchange: (next: Preferences, baseline: Loaded) => Promise<Loaded>; onclose: () => void
     notice: (text: string) => void
+    // The member's own blocked senders, and the entry to show when the reader's link opened the settings.
+    blocked: BlockedSenders; entry?: string
   } = $props()
+
+  // PRD 0067: the member's own blocked senders. Each change is stored at once, apart from the form below.
+  let senders = $state<string[]>()
+  let sendersError = $state('')
+  let sendersBusy = $state(false)
+  let newSender = $state('')
+  let list = $state<HTMLUListElement>()
+  onMount(async () => {
+    try { senders = await blocked.list() } catch (e) { sendersError = explain(e, 'Your blocked senders could not be loaded.'); return }
+    if (!entry) return
+    await tick()
+    const shown = [...list?.querySelectorAll<HTMLElement>('li[aria-current="true"] button') ?? []][0]
+    shown?.scrollIntoView({block: 'center'})
+    shown?.focus()
+  })
+  async function changeSenders(change: () => Promise<Changed>, done: (changed: Changed) => string, failed: string) {
+    sendersBusy = true
+    sendersError = ''
+    try {
+      const changed = await change()
+      senders = changed.after
+      notice(done(changed))
+      return true
+    } catch (e) {
+      sendersError = e instanceof BlockedFull ? 'Your blocked senders list is full. Remove an entry first.' : explain(e, failed)
+      return false
+    } finally { sendersBusy = false }
+  }
+  async function addSender(event: SubmitEvent) {
+    event.preventDefault()
+    const value = newSender.trim()
+    if (!value) return
+    if (await changeSenders(() => blocked.add(value), changed => changed.after.length > changed.before.length ? `${value} is blocked.` : `${value} was already blocked.`,
+      `${value} could not be blocked. Enter an address such as person@example.com or a domain such as example.com.`)) newSender = ''
+  }
+  function removeSender(value: string) {
+    void changeSenders(() => blocked.remove([value]), () => `${value} is no longer blocked.`, `${value} could not be removed.`)
+  }
 
   // What the form was loaded with: the document and the revision that belongs to it, always together. A save sends what
   // differs from this document, and names this revision first. Only a successful save or a reported conflict replaces
@@ -173,6 +215,25 @@
       <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={saving} onclick={save}>{saving ? 'Saving…' : 'Save settings'}</button>
       <button type="button" class="fp-button mail-button" onclick={onclose}>Close</button>
     </div>
+    <fieldset>
+      <legend>Blocked senders</legend>
+      <p class="mail-hint">Mail from these senders that arrives in a mailbox you own is moved to Junk. It is not refused, and the sender is not told.
+        Blocking applies to mail that arrives from now on: messages you already have stay where they are, and removing a sender does not move
+        earlier messages back from Junk. Changes here are saved at once.</p>
+      {#if senders}
+        <ul class="mail-template-list" aria-label="Your blocked senders" bind:this={list}>
+          {#each senders as sender (sender)}
+            <li aria-current={sender === entry ? 'true' : undefined}><span>{sender}</span>
+              <button type="button" class="mail-link-button" disabled={sendersBusy} aria-label={`Remove ${sender}`} onclick={() => removeSender(sender)}>Remove</button></li>
+          {:else}<li class="mail-muted">You have not blocked anyone.</li>{/each}
+        </ul>
+        <form class="mail-template-form" onsubmit={addSender}>
+          <label>Address or domain to block <input bind:value={newSender} maxlength="320" autocomplete="off" spellcheck="false" placeholder="person@example.com or example.com" /></label>
+          <div class="mail-actions"><button type="submit" class="fp-button mail-button" disabled={sendersBusy || !newSender.trim()}>Block</button></div>
+        </form>
+      {:else if !sendersError}<p class="mail-muted">Loading…</p>{/if}
+      {#if sendersError}<p class="mail-banner error" role="alert">{sendersError}</p>{/if}
+    </fieldset>
     {#if accounts.length}<Rules {api} {accounts} {folders} {notice} />{/if}
   </div>
 </section>

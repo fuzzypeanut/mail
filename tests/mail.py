@@ -398,9 +398,9 @@ def setup():
     assert {"inbox", "sent", "drafts", "archive", "trash"} <= roles, roles
     print("PASS initial synchronization identified standard folders and cached the Inbox")
 
-def find(account, subject, role="inbox"):
-    target = folder(account, role=role)
-    for item in all_pages({"folder": target["id"]}):
+def find(account, subject, role="inbox", who=alice_actor, org="org-first"):
+    target = folder(account, role=role, who=who, org=org)
+    for item in all_pages({"folder": target["id"]}, who=who, org=org):
         if item["subject"] == subject:
             return item
     return None
@@ -2912,6 +2912,54 @@ def levels_blocking():
     print("PASS in a mailbox in the mail domain each level alone, all three and a second From moved new mail to Junk; in the member's private"
           " mailbox only the personal list did; another organization's entry moved nothing; mail from before the domain was set stayed (B-2, B-4, B-6)")
 
+def levels_shown():
+    """B-8: a message in Junk names every level that blocks it now, by the rules of live blocking (B-4, B-5), and nothing of
+    the lists above the member's own. Runs on the mailboxes that levels_blocking filled."""
+    state = load_state()
+    account, home = state["account"], state["home"]
+    def shown(mailbox, subject, role="junk", **who):
+        found = wait(lambda: find(mailbox, subject, role, **who), f"{subject} in {role}", 60)
+        return api("GET", "/message", params={"id": found["id"]}, **who).get("blockedBy")
+    by = lambda levels, entries=(): {"levels": list(levels), "entries": list(entries)}
+    # levels_blocking took both.test off the organization's list again: it is the server's alone now, and that is what counts.
+    expected = {"Server level": by(["server"]), "Organization level": by(["organization"]), "Both levels": by(["server"]),
+                "Personal level": by(["personal"], ["spam.test"]), "All levels": by(["server", "organization", "personal"], ["spam.test"]),
+                "Two From": by(["server"])}
+    got = {subject: shown(account, f"{subject} (domain)") for subject in expected}
+    assert got == expected, got
+    print("PASS a message in Junk names each level that blocks it, alone and together, also for a second From field, and of the entries only the member's own")
+    # B-4: in the member's private mailbox the lists above do not apply, so they are not named either.
+    assert shown(home, "All levels (private)") == by(["personal"], ["spam.test"])
+    assert shown(home, "Personal level (private)") == by(["personal"], ["spam.test"])
+    # Outside Junk nothing is said, whoever the sender is.
+    assert shown(account, "No level (domain)", "inbox") is None and shown(home, "Server level (private)", "inbox") is None
+    print("PASS in a mailbox outside the mail domains only the personal level is named, and a message outside Junk says nothing about blocking")
+    # B-5: in a shared mailbox the personal list is the owner's. A delegate is told nothing about it, and the delegate's own list never counts.
+    delegate = dict(who=other_actor)
+    granted = any(grant["actor"] == other_actor for grant in api("GET", "/accounts/access", params={"account": account})["grants"])
+    if not granted:
+        api("POST", "/accounts/grants", dict(granteeId=other_actor, access="full", label="Olivia"), params={"account": account})
+    earlier = api("GET", "/settings/personal", **delegate)["values"].get(BLOCKED)
+    change("/settings/personal", {BLOCKED: ["erin@example.test"]}, **delegate)
+    assert shown(account, "All levels (domain)", **delegate) == by(["server", "organization"])
+    assert shown(account, "Personal level (domain)", **delegate) == by([])
+    submit_raw(raw_message("Delegate list only", ["Erin Example <erin@example.test>"]), "alice@example.test")
+    arrived = wait(lambda: find(account, "Delegate list only") or settled(account) and None, "mail from a sender on the delegate's list", 120)
+    api("POST", "/messages/move", dict(ids=[arrived["id"]], role="junk"))
+    assert shown(account, "Delegate list only", **delegate) == by([]) and shown(account, "Delegate list only") == by([])
+    change("/settings/personal", {BLOCKED: earlier}, **delegate)
+    if not granted:
+        api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+        assert account not in [a["id"] for a in api("GET", "/accounts", **delegate)["items"]]
+    print("PASS a delegate of a shared mailbox sees the server's and the organization's level but nothing of the owner's personal list, and the"
+          " delegate's own list names nothing there")
+    # B-6: the answer is about the lists as they are now.
+    change("/settings/personal", {BLOCKED: []})
+    assert shown(account, "Personal level (domain)") == by([]) and shown(account, "All levels (domain)") == by(["server", "organization"])
+    change("/settings/personal", {BLOCKED: ["spam.test"]})
+    assert shown(account, "Personal level (domain)") == by(["personal"], ["spam.test"])
+    print("PASS after the member removed an entry the message no longer names the personal level, and names it again once the entry is back")
+
 def levels_limit():
     """The most days to keep downloaded content (rule limit), and B-14 for a new organization limit."""
     state = load_state()
@@ -3847,7 +3895,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking_regained=blocking_regained, blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load, sync_followup=sync_followup,
-              levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
+              levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_shown=levels_shown, levels_limit=levels_limit, levels_lock=levels_lock,
               levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,

@@ -172,6 +172,8 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
 fi
 if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     run_phase ui_seed
+    # PRD 0067 B-8: the fixture host sets the server's and the organization's blocked senders as Alice, who administers both.
+    run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-settings
     start_host
     mkdir -p "$evidence"
     rm -f "$evidence/withdraw-requested" "$evidence/withdrawn"
@@ -182,7 +184,7 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     # The notification check asks for Alice's Mail permission to be withdrawn with a real Authorization policy.
     while kill -0 "$browser" 2>/dev/null && [ ! -e "$evidence/withdraw-requested" ]; do sleep 1; done
     if [ -e "$evidence/withdraw-requested" ]; then
-        run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-revoked
+        run_authority install-policy mail-test org-first 2 /fixture/policy-org-first-revoked
         touch "$evidence/withdrawn"
     fi
     wait "$browser" || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
@@ -274,6 +276,7 @@ run_authority install-policy mail-test org-first "$revision" /fixture/policy-org
 run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-settings
 run_phase levels
 run_phase levels_blocking
+run_phase levels_shown
 run_phase levels_limit
 run_phase levels_inherited
 run_phase levels_personal
@@ -903,6 +906,6 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 33 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 37 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'

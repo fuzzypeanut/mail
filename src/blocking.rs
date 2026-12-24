@@ -109,9 +109,36 @@ impl Lists {
     }
 }
 
+/// What the reader of a message in Junk is told (B-8): the levels that block it now, and nothing else about the lists
+/// of the server and the organization. The personal list is the mailbox owner's (B-5): only the owner is told that it
+/// blocks the message, with the owner's own entries that do. Another reader of a shared mailbox learns nothing about it.
+pub fn shown(found: &[(Level, String)], owner: bool) -> serde_json::Value {
+    let has = |level| found.iter().any(|(at, _)| *at == level);
+    let mut levels = Vec::new();
+    if has(Level::Server) { levels.push("server") }
+    if has(Level::Organization) { levels.push("organization") }
+    if owner && has(Level::Personal) { levels.push("personal") }
+    let entries: Vec<&str> = found.iter().filter(|(level, _)| owner && *level == Level::Personal).map(|(_, entry)| entry.as_str()).collect();
+    serde_json::json!({"levels": levels, "entries": entries})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-8: the answer names levels; of the entries it holds only the owner's own.
+    #[test]
+    fn a_reader_is_told_the_levels_and_only_the_owners_own_entries() {
+        let lists = Lists::new(vec!["server.example".into(), "both.example".into()], vec!["organization.example".into(), "both.example".into()],
+            vec!["x@server.example".into(), "mine.example".into()]);
+        let all = lists.blocking(["x@server.example", "y@mail.organization.example", "z@mine.example"]);
+        assert_eq!(shown(&all, true), serde_json::json!({"levels": ["server", "organization", "personal"], "entries": ["mine.example", "x@server.example"]}));
+        // A delegate of a shared mailbox: the owner's personal list is not theirs to see.
+        assert_eq!(shown(&all, false), serde_json::json!({"levels": ["server", "organization"], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["z@mine.example"]), false), serde_json::json!({"levels": [], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["q@both.example"]), true), serde_json::json!({"levels": ["server", "organization"], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["q@other.example"]), true), serde_json::json!({"levels": [], "entries": []}));
+    }
 
     /// B-13: the check itself, for 500 new messages against 10,000 server, 10,000 organization and 1,000 personal entries.
     /// A synchronization builds the lists once and then looks every From address up in them.

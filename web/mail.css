@@ -203,6 +203,8 @@
 .mail-template-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .25rem; }
 .mail-template-list li { display: flex; gap: .5rem; align-items: center; }
 .mail-template-list li span { flex: 1; }
+.mail-template-list li[aria-current="true"] { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius); }
+.mail-blocked-by { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem 1rem; font-weight: 580; flex-basis: 100%; }
 .mail-template-form { display: grid; gap: .5rem; }
 
 /* Compose */
