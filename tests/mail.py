@@ -196,19 +196,26 @@ def smtp_send(user, message):
         smtp.login(f"{user}@example.test", PASSWORDS[user])
         smtp.send_message(message)
 
+def fetched_messages(connection, uids):
+    """The messages with these UIDs that are still there. One that was expunged or moved between the search and its FETCH
+    has no answer (imaplib gives [None]) and is left out: it is no longer in the folder."""
+    messages = []
+    for uid in uids:
+        _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
+        if not fetched or not isinstance(fetched[0], tuple):
+            continue
+        raw = fetched[0][1]
+        flags = fetched[0][0].decode()
+        messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
+    return messages
+
 def server_messages(user, folder="INBOX", search="ALL"):
     connection = imap_login(user)
     try:
         status, _ = connection.select(f'"{folder}"')
         assert status == "OK", folder
         _, data = connection.uid("SEARCH", None, search)
-        messages = []
-        for uid in data[0].split():
-            _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
-            raw = fetched[0][1]
-            flags = fetched[0][0].decode()
-            messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
-        return messages
+        return fetched_messages(connection, data[0].split())
     finally:
         try:
             connection.logout()
@@ -1975,6 +1982,14 @@ def harness():
             continue
         raise AssertionError(f"a {why} delivery passed")
     print("PASS the replica check refuses a partial answer and a duplicate delivery")
+    # A message that is expunged between UID SEARCH and its FETCH: imaplib answers [None] for it.
+    class Expunging:
+        def uid(self, command, uid, *_):
+            assert command == "FETCH"
+            return ("OK", [None]) if uid == b"2" else ("OK", [(b"%s (UID %s FLAGS (\\Seen) BODY[] {22}" % (uid, uid), b"Subject: Kept %s\r\n\r\n" % uid), b")"])
+    kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
+    assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
+    print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
