@@ -20,6 +20,7 @@ const messages: Record<string, string> = {
   TOO_LARGE: 'This is larger than Mail allows.',
   ACCOUNT_EXISTS: 'This email address is already connected.',
   PASSWORD_REQUIRED: 'Enter the password to change mail servers.',
+  LIMIT_CONFLICT: 'Your administrator allows a shorter time for downloaded content.',
   MESSAGE_GONE: 'This message is no longer on the server.',
   MALFORMED_MESSAGE: 'This message could not be displayed safely.',
   ALREADY_SENDING: 'This message is already being sent.',

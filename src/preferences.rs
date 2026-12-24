@@ -143,6 +143,16 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     sqlx::query("SELECT 1 FROM personal_setting WHERE organization=$1 AND actor=$2 FOR UPDATE")
         .bind(&who.organization).bind(who.id).execute(&mut *tx).await.map_err(stale)?;
     let before = own(&mut tx, &who.organization, who.id).await?;
+    // A reference is checked against what the member can use now, before it is stored: their own account, one shared with
+    // the organization or one they have a grant for. Anything else is refused like a malformed document, whether it is
+    // another member's account, another organization's or no account at all, so the answer says nothing about what
+    // exists. The reference that is already stored may stay as it is, also when it no longer resolves: it is then
+    // reported as no choice (settings::levels), and the rest of the document can still be saved.
+    if let Some(account) = value.default_account {
+        let kept: Option<Option<String>> = sqlx::query_scalar("SELECT value->>'defaultAccount' FROM preference WHERE organization=$1 AND actor=$2")
+            .bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
+        if kept.flatten().as_deref() != Some(account.to_string().as_str()) && !crate::access::usable(&mut tx, &who, account).await? { return Err(INVALID) }
+    }
     if settings::notifications_in(&mut tx, &who.organization, None).await?.1.is_some_and(|resolved| resolved.locked) {
         value.notifications = before.notifications;
     }

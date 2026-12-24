@@ -48,6 +48,21 @@ pub async fn account(app: &App, who: &Actor, id: Uuid, need: Level) -> Result<Ac
         .fetch_optional(&app.db).await?.ok_or(MISSING)
 }
 
+/// Whether `member` can use the account now, at any level: their own, one shared with the organization, or one they
+/// have a grant for. The answer is the same for an account of another member, of another organization and for an ID
+/// that is no account.
+pub async fn usable(db: &mut sqlx::PgConnection, who: &Actor, id: Uuid) -> Result<bool, sqlx::Error> {
+    let statement = format!("SELECT EXISTS (SELECT FROM account a WHERE a.id=$3 AND {})", predicate("a", "$1", "$2", "$4", Level::Read));
+    sqlx::query_scalar(&statement).bind(&who.organization).bind(who.id).bind(id).bind(&who.groups).fetch_one(db).await
+}
+
+/// The default account stored in the member's preferences, if it is an account the member can use now (`usable`).
+pub async fn default_account(db: &mut sqlx::PgConnection, organization: &str, member: Uuid, groups: &[String]) -> Result<Option<Uuid>, sqlx::Error> {
+    let statement = format!("SELECT a.id FROM preference p JOIN account a ON a.id::text = p.value->>'defaultAccount'
+        WHERE p.organization=$1 AND p.actor=$2 AND {}", predicate("a", "$1", "$2", "$3", Level::Read));
+    sqlx::query_scalar(&statement).bind(organization).bind(member).bind(groups).fetch_optional(db).await
+}
+
 pub async fn require_send(db: impl sqlx::PgExecutor<'_>, who: &Actor, account: Uuid) -> Result<(), Fault> {
     let statement = format!("SELECT {} FROM account a WHERE a.id=$1", send_sql("a", "$2", "$3"));
     let allowed: Option<bool> = sqlx::query_scalar(&statement).bind(account).bind(&who.organization).bind(who.id).fetch_optional(db).await?;

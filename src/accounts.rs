@@ -202,7 +202,8 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let settings: Settings = body(&headers, &bytes)?;
     let checked = check(&app, &settings)?;
-    crate::settings::retention_allowed(&app.db, &who.organization, checked.retention_days).await?;
+    // Before the connection test, only to save it: the check that counts is made with the write.
+    if let Some(refused) = crate::settings::retention_refused_now(&app.db, &who.organization, checked.retention_days).await? { return Ok(refused) }
     let password = settings.password.as_deref().ok_or(INVALID)?;
     let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM account WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
@@ -214,16 +215,21 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     }
     let id = Uuid::new_v4();
     let sealed = app.sealer.seal(password, &who.organization, who.id, id).map_err(|_| crate::UNAVAILABLE)?;
+    // The limits are checked and the choice is stored in one transaction that holds both levels, after the connection
+    // test: no transaction is open across network I/O, and a limit cannot be lowered between the check and the write.
+    let mut tx = app.db.begin().await?;
+    if let Some(refused) = crate::settings::retention_held(&mut tx, &who.organization, checked.retention_days).await? { return Ok(refused) }
     let inserted = sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,
         smtp_host,smtp_port,smtp_security,username,sealed_credential,sent_copy,status,retention_days) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'connected',$16)
         ON CONFLICT (organization,actor,email) DO NOTHING")
         .bind(&who.organization).bind(who.id).bind(id).bind(&checked.display_name).bind(&checked.email).bind(&checked.provider)
         .bind(&checked.imap.host).bind(checked.imap.port as i32).bind(checked.imap.security.as_str())
         .bind(&checked.smtp.host).bind(checked.smtp.port as i32).bind(checked.smtp.security.as_str())
-        .bind(&checked.username).bind(sealed).bind(&checked.sent_copy).bind(checked.retention_days).execute(&app.db).await?;
+        .bind(&checked.username).bind(sealed).bind(&checked.sent_copy).bind(checked.retention_days).execute(&mut *tx).await?;
     if inserted.rows_affected() == 0 {
         return Err(Fault(StatusCode::CONFLICT, "ACCOUNT_EXISTS", "This email address is already connected."));
     }
+    tx.commit().await?;
     audit(&app.db, &who, "account.create", Some(id), "success").await?;
     app.wake.notify_waiters();
     let account = owned(&app, &who, id).await?;
@@ -243,8 +249,9 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     if current.revision != revision { return Err(STALE) }
     if checked.email != current.email { return Err(INVALID) }
     // A choice stored before a lower limit was set stays stored and is clamped when it is used; only a new choice is refused.
+    // Here only to save a connection test: the check that counts is made with the write.
     if checked.retention_days != current.retention_days {
-        crate::settings::retention_allowed(&app.db, &who.organization, checked.retention_days).await?;
+        if let Some(refused) = crate::settings::retention_refused_now(&app.db, &who.organization, checked.retention_days).await? { return Ok(refused) }
     }
     let servers_changed = checked.imap != current.imap() || checked.smtp != current.smtp() || checked.username != current.username
         || checked.provider != current.provider;
@@ -261,6 +268,15 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
         None if servers_changed => return Err(Fault(StatusCode::BAD_REQUEST, "PASSWORD_REQUIRED", "Enter the password to change mail servers.")),
         None => None,
     };
+    // The limits are checked and the choice is stored in one transaction, after the connection test. It holds both
+    // levels first, as the level writes take them, and then this account's row at the revision the request names. The
+    // choice that is stored in that row is the one a new choice is compared with, not what was read before the test.
+    let mut tx = app.db.begin().await?;
+    let refused = crate::settings::retention_held(&mut tx, &who.organization, checked.retention_days).await?;
+    let stored: Option<Option<i32>> = sqlx::query_scalar("SELECT retention_days FROM account WHERE id=$1 AND organization=$2 AND actor=$3 AND revision=$4 FOR UPDATE")
+        .bind(current.id).bind(&who.organization).bind(who.id).bind(revision).fetch_optional(&mut *tx).await?;
+    let Some(stored) = stored else { return Err(STALE) };
+    if let Some(refused) = refused.filter(|_| stored != checked.retention_days) { return Ok(refused) }
     let updated = sqlx::query("UPDATE account SET display_name=$4, provider=$5, imap_host=$6, imap_port=$7, imap_security=$8, smtp_host=$9,
         smtp_port=$10, smtp_security=$11, username=$12, sealed_credential=coalesce($13,sealed_credential), sent_copy=$14, retention_days=$16, revision=revision+1,
         status=CASE WHEN $13 IS NULL THEN status ELSE 'connected' END, status_code=CASE WHEN $13 IS NULL THEN status_code ELSE NULL END,
@@ -268,8 +284,9 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
         .bind(current.id).bind(&who.organization).bind(who.id).bind(&checked.display_name).bind(&checked.provider)
         .bind(&checked.imap.host).bind(checked.imap.port as i32).bind(checked.imap.security.as_str())
         .bind(&checked.smtp.host).bind(checked.smtp.port as i32).bind(checked.smtp.security.as_str()).bind(&checked.username)
-        .bind(sealed).bind(&checked.sent_copy).bind(revision).bind(checked.retention_days).execute(&app.db).await?;
+        .bind(sealed).bind(&checked.sent_copy).bind(revision).bind(checked.retention_days).execute(&mut *tx).await?;
     if updated.rows_affected() == 0 { return Err(STALE) }
+    tx.commit().await?;
     if settings.password.is_some() { crate::send::restart_reconciliation(&app.db, current.id).await?; }
     audit(&app.db, &who, "account.update", Some(current.id), "success").await?;
     app.wake.notify_waiters();

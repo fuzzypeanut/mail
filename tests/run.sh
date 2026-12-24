@@ -390,6 +390,78 @@ SELECT (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (targ
     (SELECT count(DISTINCT challenge) = count(*) FROM level_setting);
 SQL
 )" '0|0|t'
+# A member's choice of days to keep content, against a limit that an administrator lowers at the same moment. Mail checks
+# the limits and stores the choice in one transaction that holds both levels, so one of the two is first. Nothing here
+# depends on timing: each step waits for the lock state that the step before it produces.
+# retention_race KIND LEVEL GATE: the member creates or updates an account (KIND) with 45 days, an administrator sets a
+# LEVEL limit of 20 days, and meanwhile this script holds GATE:
+#   account  the account table, against writes. The member's write has checked the limits and waits to store its choice;
+#            then the limit is lowered through the API. That write has to wait for the member's, or the member's has to fail.
+#   server   the server's row. The limit write waits for it first and the member's write behind it: the limit wins.
+# With LEVEL organization the organization has no row yet, so the limit write is also the one that creates it.
+# Statements of Mail's runtime role that wait for a lock (a role sees the statements of its own sessions).
+race_waiting() { as_runtime <<SQL
+SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '$1' AND pid <> pg_backend_pid();
+SQL
+}
+race_gate() { as_owner <<'SQL'
+SELECT count(*) FROM pg_stat_activity WHERE application_name='retention-race-gate' AND query LIKE 'SELECT pg_sleep%';
+SQL
+}
+race_gate_held() { [ "$(race_gate)" = 1 ]; }
+# race_settled PID PATTERN COUNT: the request has been answered, or that many statements like PATTERN wait for a lock.
+race_settled() { ! kill -0 "$1" 2>/dev/null || [ "$(race_waiting "$2")" -ge "$3" ]; }
+retention_race() {
+    local kind=$1 level=$2 gate=$3 hold member limit order holder
+    fixture retention_race_setup "$kind" "$level" "$gate" || { on_failure; exit 1; }
+    if [ "$level" = organization ]; then
+        echo "DELETE FROM level_setting WHERE level='organization' AND organization='org-first';" | as_owner >/dev/null
+    fi
+    if [ "$gate" = account ]; then hold='LOCK TABLE account IN SHARE MODE'; else hold="SELECT 1 FROM level_setting WHERE level='server' FOR UPDATE"; fi
+    as_owner >/dev/null 2>&1 <<SQL &
+SET application_name='retention-race-gate';
+BEGIN;
+$hold;
+SELECT pg_sleep(600);
+SQL
+    holder=$!
+    await_state 'the lock that holds the race' race_gate_held
+    if [ "$gate" = account ]; then
+        fixture retention_race_member "$kind" "$level" "$gate" &
+        member=$!
+        if [ "$kind" = update ]; then
+            await_state "the member's write to wait for the account table" race_settled "$member" 'UPDATE account SET display_name%' 1
+        else
+            await_state "the member's write to wait for the account table" race_settled "$member" 'INSERT INTO account (organization,actor,id,%' 1
+        fi
+        kill -0 "$member" 2>/dev/null || { echo "FAIL the member's write did not wait for the account table"; exit 1; }
+        fixture retention_race_limit "$kind" "$level" "$gate" &
+        limit=$!
+        await_state 'the limit write to finish or to wait' race_settled "$limit" '%level_setting%' 1
+        if kill -0 "$limit" 2>/dev/null; then order=member-first; else order=limit-first; fi
+    else
+        fixture retention_race_limit "$kind" "$level" "$gate" &
+        limit=$!
+        await_state 'the limit write to wait for the server row' race_settled "$limit" '%level_setting%' 1
+        kill -0 "$limit" 2>/dev/null || { echo 'FAIL the limit write did not wait for the server row'; exit 1; }
+        fixture retention_race_member "$kind" "$level" "$gate" &
+        member=$!
+        await_state "the member's write to finish or to wait behind the limit write" race_settled "$member" '%level_setting%' 2
+        if kill -0 "$member" 2>/dev/null; then order=limit-first; else order=member-first; fi
+    fi
+    echo "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='retention-race-gate' AND pid <> pg_backend_pid();" | as_owner >/dev/null
+    wait "$holder" || true
+    wait "$member" || { echo "FAIL the member's write"; on_failure; exit 1; }
+    wait "$limit" || { echo 'FAIL the limit write'; on_failure; exit 1; }
+    fixture retention_race_check "$kind" "$level" "$gate" "$order" || { on_failure; exit 1; }
+}
+for kind in update create; do
+    retention_race "$kind" server account
+    retention_race "$kind" server server
+    retention_race "$kind" organization account
+done
+# References in the settings: the default account, and the accounts that rules and days are listed for.
+run_phase levels_references
 run_authority install-policy mail-test org-first "$((revision + 4))" "/fixture/$base_policy"
 run_authority install-policy mail-test org-second 2 /fixture/policy-org-second
 revision=$((revision + 5))

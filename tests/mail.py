@@ -2876,7 +2876,7 @@ def levels_limit():
 
     settings = dict(displayName="Alice at home", email=HOME, provider="fixture", username=HOME)
     revision = lambda: {"If-Match": f'"{account_status(home)["revision"]}"'}
-    assert api("PUT", "/accounts", dict(settings, retentionDays=21), params={"id": home}, headers=revision(), expected=409)["code"] == "LIMIT_CONFLICT"
+    assert api("PUT", "/accounts", dict(settings, retentionDays=21), params={"id": home}, headers=revision(), expected=409) == {"code": "LIMIT_CONFLICT", "min": None, "max": 20}
     assert api("PUT", "/accounts", dict(settings, retentionDays=20), params={"id": home}, headers=revision())["retentionDays"] == 20
     assert api("PUT", "/accounts", dict(settings), params={"id": home}, headers=revision())["retentionDays"] is None
     # The choice of 30 days was made before the limit. It stays stored, and saving the account again does not refuse it.
@@ -3369,6 +3369,180 @@ def levels_conformance():
     assert change(ORGANIZATION, everything, **olivia)["values"] == {} and change(ORGANIZATION, {RETENTION: None}, **second)["values"] == {}
     assert change(SERVER, everything)["values"] == {}
 
+def remove_account(account, **who):
+    """Remove an account at its current revision, which a synchronization may move meanwhile."""
+    for _ in range(20):
+        current = [a for a in api("GET", "/accounts", **who)["items"] if a["id"] == account]
+        if not current:
+            return
+        if api("DELETE", "/accounts", params={"id": account}, headers={"If-Match": f'"{current[0]["revision"]}"'}, expected=(200, 412), **who).get("deleted"):
+            return
+    raise AssertionError(f"account {account} could not be removed")
+
+def connect(address, days=None, expected=201, **who):
+    """A mailbox on the fixture mail server and an account for it."""
+    greenmail("POST", "/api/user", dict(email=address, login=address, password="race-secret"))
+    settings = dict(displayName="Fixture", email=address, provider="fixture", username=address, password="race-secret")
+    if days is not None:
+        settings["retentionDays"] = days
+    return api("POST", "/accounts", settings, expected=expected, **who)
+
+# A member's choice of days to keep content against a limit that is lowered at the same moment (tests/run.sh,
+# retention_race). The phases get the scenario as arguments: update or create, the level of the limit, and what run.sh
+# holds meanwhile.
+def race_address():
+    return "race-" + "-".join(sys.argv[2:5]) + "@private.test"
+
+def race_limit_path():
+    return SERVER if sys.argv[3] == "server" else ORGANIZATION
+
+def race_accounts():
+    return [a for a in api("GET", "/accounts")["items"] if a.get("email") == race_address()]
+
+def retention_race_setup():
+    """No limit at either level, and for an update an account without a choice of days."""
+    for stale in ("race-member.json", "race-limit.json"):
+        (root / stale).unlink(missing_ok=True)
+    for path in (SERVER, ORGANIZATION):
+        change(path, {RETENTION: None})
+    for account in race_accounts():
+        remove_account(account["id"])
+    if sys.argv[2] == "update":
+        created = connect(race_address())
+        settled(created["id"])
+        assert account_status(created["id"])["retentionDays"] is None
+
+def retention_race_member():
+    """The member chooses 45 days: for a new account, or for the account that has no choice yet."""
+    if sys.argv[2] == "create":
+        answer = connect(race_address(), days=45, expected=(201, 409))
+    else:
+        account = race_accounts()[0]
+        settings = dict(displayName="Fixture", email=race_address(), provider="fixture", username=race_address(), retentionDays=45)
+        answer = api("PUT", "/accounts", settings, params={"id": account["id"]}, headers={"If-Match": f'"{account["revision"]}"'}, expected=(200, 409))
+    write("race-member.json", answer)
+
+def retention_race_limit():
+    """An administrator lowers the limit to 20 days."""
+    write("race-limit.json", change(race_limit_path(), {RETENTION: {"max": 20}}))
+
+def retention_race_check():
+    """Exactly one of two outcomes. Either the member saved first: the choice is stored, and the limit that follows applies
+    to it by its own rules (it stays stored, and 20 days are in effect). Or the limit was first: the member is refused
+    with the permitted range, and no choice is stored."""
+    kind, level, gate, order = sys.argv[2:6]
+    member, limit = (json.loads((root / name).read_text()) for name in ("race-member.json", "race-limit.json"))
+    assert limit["values"][RETENTION] == {"max": 20}, limit
+    accounts = race_accounts()
+    stored = accounts[0]["retentionDays"] if accounts else None
+    scenario = f"{kind} against a limit of the {level} while run.sh held the {gate} {'table' if gate == 'account' else 'row'}"
+    if "code" in member:
+        assert member == {"code": "LIMIT_CONFLICT", "min": None, "max": 20}, (scenario, member)
+        assert stored is None and len(accounts) == (1 if kind == "update" else 0), f"{scenario}: the member was refused, and yet {stored} days are stored"
+        outcome = "the limit was first: the member was refused with the permitted range, and no choice was stored"
+    else:
+        assert order == "member-first", (f"{scenario}: a choice of {stored} days was stored after the limit of 20 days was in force:"
+                                         f" the limit write had finished while the member's write was still waiting ({member})")
+        assert stored == 45 and member["retentionDays"] == 45 and len(accounts) == 1, (scenario, member, accounts)
+        days = effective(RETENTION)["byResource"][accounts[0]["id"]]
+        assert days == {"min": None, "max": 20, "minSource": None, "maxSource": level, "value": 20}, (scenario, days)
+        outcome = "the member saved first: the choice is stored, and of the limit that followed 20 days are in effect"
+    assert order == "member-first" or "code" in member, f"{scenario}: the limit was in force first, and the member's write went through"
+    for account in accounts:
+        remove_account(account["id"])
+    for path in (SERVER, ORGANIZATION):
+        change(path, {RETENTION: None})
+    print(f"PASS {scenario}: {outcome}")
+
+def levels_references():
+    """A reference in the settings is to something the member can use now: checked when it is saved and when it is read."""
+    account = load_state()["account"]
+    default, rules = "org.fuzzypeanut.mail.default-account", "org.fuzzypeanut.mail.rules"
+    hers, elsewhere = dict(who=other_actor), dict(org="org-second")
+    def save(value, expected=200, raw=False, **who):
+        """Save the document with this default account. With raw: the refusal as it was sent, without the ID that every
+        answer to a request carries and that differs for every request."""
+        current = preferences(**who)
+        answer = api("PUT", "/preferences", dict(current["value"], defaultAccount=value), headers={"If-Match": f'"{current["revision"]}"'},
+                     expected=expected, raw=raw, **who)
+        if not raw:
+            return answer
+        request = json.loads(answer).get("requestId", "")
+        assert request and answer.count(request.encode()) == 1, answer
+        return answer.replace(request.encode(), b"")
+    def shown(member=alice_actor, **who):
+        """What the member sees and what an administrator's diagnosis of the member shows."""
+        return effective(default, who=member, **who), api("GET", diagnosis_of(member))["values"][default]
+    def resources(setting, member=alice_actor):
+        own, diagnosed = effective(setting, who=member)["byResource"], api("GET", diagnosis_of(member))["values"][setting]["byResource"]
+        assert set(own) == set(diagnosed), (own, diagnosed)
+        return set(own)
+    original = preferences()["value"].get("defaultAccount")
+    for stale in [a for a in api("GET", "/accounts")["items"] if a.get("email") == "refs@private.test"]:
+        remove_account(stale["id"])
+    spare = connect("refs@private.test")["id"]
+    theirs = connect("refs-olivia@private.test", **hers)["id"]
+    abroad = connect("refs-second@private.test", **elsewhere)["id"]
+    is_ = lambda value: {"value": value, "source": "personal"}
+
+    # A valid reference: the member's own account.
+    assert save(spare)["value"]["defaultAccount"] == spare and shown() == (is_(spare), is_(spare))
+    assert spare in resources(RETENTION) and spare in resources(rules) and account in resources(rules)
+    assert theirs not in resources(RETENTION) and resources(RETENTION, other_actor) == resources(rules, other_actor) == {theirs}
+    print("PASS a member's own account was saved as the default account, and the member and a diagnosis both see it")
+
+    # Not the member's to use: no account at all, another member's in the same organization, one in another organization,
+    # and something that is no ID. One refusal for all of them: the same status and, apart from the request's own ID, the
+    # same bytes.
+    before = preferences()
+    refusals = {name: save(value, expected=400, raw=True) for name, value in
+                dict(invented=str(uuid4()), another=theirs, abroad=abroad, malformed="not-an-account").items()}
+    assert len(set(refusals.values())) == 1, f"a refused reference tells what exists: {refusals}"
+    assert save(spare, expected=400, raw=True, **hers) == save(account, expected=400, raw=True, **hers) == refusals["invented"]
+    assert save(spare, expected=400, raw=True, **elsewhere) == refusals["invented"]
+    assert preferences() == before and shown() == (is_(spare), is_(spare))
+    assert shown(other_actor) == (None, None)
+    print("PASS an invented ID, another member's account, an account of another organization and a malformed ID were refused as the default"
+          " account with one and the same answer, and nothing was stored")
+
+    # The account is removed: the reference no longer resolves and is reported as no choice. The stored document is not
+    # rewritten by a read, and saving it again with other changes is not refused for the reference it already held.
+    remove_account(spare)
+    assert shown() == (None, None), f"a removed account is still reported as the default account: {shown()}"
+    assert spare not in resources(RETENTION) and spare not in resources(rules)
+    kept = preferences()
+    assert kept["value"]["defaultAccount"] == spare and kept["revision"] == before["revision"]
+    again = api("PUT", "/preferences", dict(kept["value"], undoSeconds=20), headers={"If-Match": f'"{kept["revision"]}"'})
+    assert again["value"]["defaultAccount"] == spare and again["value"]["undoSeconds"] == 20 and shown() == (None, None)
+    assert save(str(uuid4()), expected=400, raw=True) == refusals["invented"]
+    assert save(None)["value"]["defaultAccount"] is None
+    assert save(spare, expected=400, raw=True) == refusals["invented"], "a removed account was accepted as a new choice"
+    api("PUT", "/preferences", dict(preferences()["value"], undoSeconds=kept["value"].get("undoSeconds", 10)), headers={"If-Match": f'"{preferences()["revision"]}"'})
+    print("PASS after its account was removed the default account read as unset for the member and in a diagnosis, the rules and days of that"
+          " account were gone from both, the stored document was left as it was and could still be saved, and the removed ID was no new choice")
+
+    # A shared mailbox is a supported choice while the access lasts: shared with the organization, then granted to one member.
+    api("PUT", "/accounts/access", dict(shared="read"), params={"account": account})
+    assert save(account, **hers)["value"]["defaultAccount"] == account and shown(other_actor) == (is_(account), is_(account))
+    assert resources(RETENTION, other_actor) == {theirs}, "the days of a shared mailbox are its owner's"
+    api("PUT", "/accounts/access", dict(shared="none"), params={"account": account})
+    assert shown(other_actor) == (None, None), f"a mailbox that is no longer shared is still reported as the default account: {shown(other_actor)}"
+    assert preferences(**hers)["value"]["defaultAccount"] == account
+    code = api("POST", "/accounts/invitations", dict(access="read"), params={"account": account})["code"]
+    api("POST", "/accounts/join", dict(code=code, label="Olivia"), **hers)
+    assert shown(other_actor) == (is_(account), is_(account))
+    api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+    assert shown(other_actor) == (None, None), f"a mailbox whose grant was withdrawn is still reported as the default account: {shown(other_actor)}"
+    assert save(theirs, **hers)["value"]["defaultAccount"] == theirs and shown(other_actor) == (is_(theirs), is_(theirs))
+    assert save(account, expected=400, raw=True, **hers) == refusals["invented"]
+    print("PASS a mailbox shared with the organization, and one granted to the member, was a default account for exactly as long as the access"
+          " lasted: afterwards it read as unset for the member and in a diagnosis, and could not be chosen again")
+
+    save(None, **hers)
+    remove_account(theirs, **hers)
+    remove_account(abroad, **elsewhere)
+    save(original if original in {a["id"] for a in api("GET", "/accounts")["items"]} else None)
+
 def levels_confirm():
     """A server limit below what organizations have stored: the server administrator is shown which organizations and has
     to confirm exactly that change (settings v1; the owner's decision of 2026-12-24). Alice and Olivia are both server
@@ -3519,7 +3693,9 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load,
               levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
-              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
+              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references,
+              retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
+              retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
               levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
               levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
 if __name__ == "__main__":

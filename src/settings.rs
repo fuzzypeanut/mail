@@ -49,7 +49,6 @@ pub const SIGNATURES: &str = "org.fuzzypeanut.mail.signatures";
 pub const TEMPLATES: &str = "org.fuzzypeanut.mail.templates";
 /// The same range as an account's own retention period.
 const RETENTION_DAYS: std::ops::RangeInclusive<i64> = 7..=3650;
-const LIMIT_CONFLICT: Fault = Fault(StatusCode::CONFLICT, "LIMIT_CONFLICT", "Your administrator allows a shorter time for downloaded content.");
 /// The most entries in one stored list (settings v1). PRD 0067 B-13 measures 1,000 personal entries.
 pub const MAX_ENTRIES: usize = 10_000;
 /// The longest entry before normalization: a 64-character local part, `@` and a 253-character domain, with some room.
@@ -206,8 +205,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() {
         if notifications.is_some() {
             // Both levels stay as they are until this write is complete: a lock can't appear beside it.
-            let server = stored(&mut tx, Upper::Server, "", " FOR SHARE").await?;
-            let own = stored(&mut tx, Upper::Organization, &who.organization, " FOR SHARE").await?;
+            let (server, own) = held(&mut tx, &who.organization).await?;
             if notifications_of(&server, &own, None).is_some_and(|resolved| resolved.locked) { return Err(INVALID) }
         }
         let mut own = preferences::own(&mut tx, &who.organization, who.id).await?;
@@ -230,7 +228,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let mut tx = consistent(&app.db).await?;
-    let (server, organization, member) = levels(&mut tx, &who.organization, who.id).await?;
+    let (server, organization, member) = levels(&mut tx, &who.organization, who.id, &who.groups).await?;
     tx.commit().await?;
     ok(json!({"values": resolve(&server, &organization, &member)}))
 }
@@ -304,6 +302,21 @@ pub async fn stored(db: &mut sqlx::PgConnection, level: Upper, organization: &st
     let of = |list: &str| entries.iter().filter(|(kind, _)| kind == list).map(|(_, entry)| entry.clone()).collect::<Vec<_>>();
     Ok(Stored { revision, blocked: blocked_set.then(|| of("blocked")), domains: domains_set.then(|| of("domain")), retention_max,
         notifications: notifications.map(|value| (value, locked)) })
+}
+
+/// Both levels above a member, held as they are until the caller's transaction ends, for a member's write that depends
+/// on them. The locks and their order are those of the level writes: the server's row first, then the organization's.
+/// - A server write takes the server's row `FOR UPDATE`: it waits for this transaction, or this one waits for it.
+/// - An organization write takes its own row `FOR UPDATE`: the same.
+/// - An organization without a row yet gets one here, empty, exactly as its first write makes it (`ON CONFLICT DO
+///   NOTHING`, which waits for another transaction that is inserting the same row). So there is always a row to hold, and
+///   a first organization write that runs beside this transaction waits for it or is waited for like any later one. An
+///   empty row is what an organization without settings reads as anyway: revision 0 and no values.
+pub async fn held(tx: &mut sqlx::PgConnection, organization: &str) -> Result<(Stored, Stored), sqlx::Error> {
+    let server = stored(&mut *tx, Upper::Server, "", " FOR SHARE").await?;
+    sqlx::query("INSERT INTO level_setting (level,organization) VALUES ('organization',$1) ON CONFLICT DO NOTHING").bind(organization).execute(&mut *tx).await?;
+    let own = stored(&mut *tx, Upper::Organization, organization, " FOR SHARE").await?;
+    Ok((server, own))
 }
 
 /// One validated change to a server or organization setting. None clears the level's value.
@@ -497,20 +510,33 @@ pub struct Member {
     templates: bool,
     /// The choices kept in the preferences document.
     own: Own,
+    /// The default account, if the stored reference is to an account that the member can use now.
     default_account: Option<Uuid>,
     /// The IDs of the rules of each of the member's accounts that has a stored rule list, in their order.
     rules: BTreeMap<Uuid, Vec<String>>,
 }
 
 /// The server's and the organization's stored values and the member's own choices in that organization.
-async fn levels(db: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<(Stored, Stored, Member), sqlx::Error> {
+///
+/// Every reference is resolved against what `member` can use in `organization` at this moment, never taken from the stored
+/// document as it is:
+/// - The default account is reported only while it is an account the member owns, one shared with the organization, or
+///   one the member has a grant for, individually or through one of `groups`. A reference that does not resolve (the
+///   account was removed, the access ended, or the ID never was one) is reported as no choice. The stored document is
+///   not rewritten by a read.
+/// - `groups` are the member's groups as Authorization matched them for this request. They are known only for the member
+///   who asks: a diagnosis of another member passes none, so a default account that the member reaches only through a
+///   group is not shown there.
+/// - Days to keep content and rules are listed for the accounts the member owns, which are read by owner here, and the
+///   rules of an account are those stored for that account.
+async fn levels(db: &mut sqlx::PgConnection, organization: &str, member: Uuid, groups: &[String]) -> Result<(Stored, Stored, Member), sqlx::Error> {
     let server = stored(&mut *db, Upper::Server, "", "").await?;
     let own_level = stored(&mut *db, Upper::Organization, organization, "").await?;
-    let preference: Option<(Option<bool>, bool, bool, Option<Uuid>)> = sqlx::query_as("SELECT (value->>'notifications')::boolean,
-        coalesce(jsonb_array_length(value->'signatures'), 0) > 0, coalesce(jsonb_array_length(value->'templates'), 0) > 0,
-        (value->>'defaultAccount')::uuid
+    let preference: Option<(Option<bool>, bool, bool)> = sqlx::query_as("SELECT (value->>'notifications')::boolean,
+        coalesce(jsonb_array_length(value->'signatures'), 0) > 0, coalesce(jsonb_array_length(value->'templates'), 0) > 0
         FROM preference WHERE organization=$1 AND actor=$2").bind(organization).bind(member).fetch_optional(&mut *db).await?;
-    let (notifications, signatures, templates, default_account) = preference.unwrap_or_default();
+    let (notifications, signatures, templates) = preference.unwrap_or_default();
+    let default_account = crate::access::default_account(&mut *db, organization, member, groups).await?;
     let rules: Vec<(Uuid, Vec<String>)> = sqlx::query_as("SELECT a.id, ARRAY(SELECT r.rule->>'id' FROM jsonb_array_elements(s.rules)
             WITH ORDINALITY AS r(rule, position) ORDER BY r.position)
         FROM account a JOIN rule_set s ON s.account_id=a.id WHERE a.organization=$1 AND a.actor=$2")
@@ -573,13 +599,29 @@ pub async fn notifications_in(db: &mut sqlx::PgConnection, organization: &str, p
     Ok((notifications_of(&server, &own, personal), notifications_of(&server, &own, None)))
 }
 
-/// Refuse a new choice of days to keep downloaded content that is above what the server and the organization allow. Both
-/// limits are read by one statement.
-pub async fn retention_allowed(db: &sqlx::PgPool, organization: &str, days: Option<i32>) -> Result<(), Fault> {
-    let Some(days) = days else { return Ok(()) };
+/// The answer to a choice of days to keep downloaded content that is above `longest`, the lower of the server's and the
+/// organization's limits: settings v1's limit conflict with the permitted range and nothing else. None if it is allowed.
+fn over_limit(longest: Option<i32>, days: Option<i32>) -> Option<axum::response::Response> {
+    let (longest, days) = (longest?, days?);
+    (days > longest).then(|| (StatusCode::CONFLICT, Json(json!({"code": "LIMIT_CONFLICT", "min": null, "max": longest}))).into_response())
+}
+
+/// An early refusal of a choice above the limits as they are now, before Mail spends a connection test on the request.
+/// It decides nothing: the limits can change before the write, which checks them again with `retention_held`.
+pub async fn retention_refused_now(db: &sqlx::PgPool, organization: &str, days: Option<i32>) -> Result<Option<axum::response::Response>, Fault> {
+    if days.is_none() { return Ok(None) }
     let longest: Option<i32> = sqlx::query_scalar("SELECT min(retention_max) FROM level_setting
         WHERE (level='server' AND organization='') OR (level='organization' AND organization=$1)").bind(organization).fetch_one(db).await?;
-    if longest.is_some_and(|longest| days > longest) { Err(LIMIT_CONFLICT) } else { Ok(()) }
+    Ok(over_limit(longest, days))
+}
+
+/// The check that counts, inside the transaction that stores the choice: both levels are held (`held`) until that
+/// transaction ends, so a limit cannot be lowered between this check and the write. A lower limit is either committed
+/// before, and then refuses the choice here, or waits until the choice is stored. Call it after any network I/O.
+pub async fn retention_held(tx: &mut sqlx::PgConnection, organization: &str, days: Option<i32>) -> Result<Option<axum::response::Response>, Fault> {
+    if days.is_none() { return Ok(None) }
+    let (server, own) = held(tx, organization).await?;
+    Ok(over_limit([server.retention_max, own.retention_max].into_iter().flatten().min(), days))
 }
 
 /// What diagnosis may show of a member's settings: the effective values of the settings with several levels, and for a
@@ -600,7 +642,7 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     let who = permitted(&app, &headers, SettingsPermission::Diagnose, Some(member)).await?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
-    let (server, organization, target) = levels(&mut tx, &who.organization, member).await?;
+    let (server, organization, target) = levels(&mut tx, &who.organization, member, &[]).await?;
     audit(&mut *tx, &who, "settings.diagnosis.read", Some(member), "success").await?;
     tx.commit().await?;
     ok(json!({"values": diagnosed(&server, &organization, &target)}))
@@ -788,6 +830,12 @@ mod tests {
         assert_eq!(value(Some((false, true)), Some((true, true)), Some(true)), json!({"value": false, "source": "server", "locked": true}));
         // False is a value, not an absence.
         assert_eq!(value(None, None, Some(false)), json!({"value": false, "source": "personal", "locked": false}));
+    }
+
+    #[test]
+    fn a_choice_above_the_limit_is_answered_with_the_permitted_range_only() {
+        assert!(over_limit(None, Some(3650)).is_none() && over_limit(Some(20), None).is_none() && over_limit(Some(20), Some(20)).is_none());
+        assert_eq!(over_limit(Some(20), Some(21)).map(|response| response.status()), Some(StatusCode::CONFLICT));
     }
 
     #[test]

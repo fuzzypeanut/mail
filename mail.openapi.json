@@ -120,6 +120,54 @@
      },
      "default": {
       "$ref": "#/components/responses/Error"
+     },
+     "409": {
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. (ACCOUNT_EXISTS and other conflicts use the Error shape.)",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "min",
+            "max"
+           ],
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFLICT"
+            },
+            "min": {
+             "type": [
+              "number",
+              "null"
+             ]
+            },
+            "max": {
+             "type": [
+              "number",
+              "null"
+             ]
+            }
+           }
+          },
+          {
+           "type": "object",
+           "required": [
+            "code"
+           ],
+           "properties": {
+            "code": {
+             "type": "string"
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
      }
     },
     "requestBody": {
@@ -155,6 +203,54 @@
      },
      "default": {
       "$ref": "#/components/responses/Error"
+     },
+     "409": {
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. (ACCOUNT_EXISTS and other conflicts use the Error shape.)",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "min",
+            "max"
+           ],
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFLICT"
+            },
+            "min": {
+             "type": [
+              "number",
+              "null"
+             ]
+            },
+            "max": {
+             "type": [
+              "number",
+              "null"
+             ]
+            }
+           }
+          },
+          {
+           "type": "object",
+           "required": [
+            "code"
+           ],
+           "properties": {
+            "code": {
+             "type": "string"
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
      }
     },
     "parameters": [
@@ -1334,7 +1430,7 @@
    },
    "put": {
     "operationId": "writePreferences",
-    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction or undoSeconds also advances the revision of the personal settings",
+    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction or undoSeconds also advances the revision of the personal settings. defaultAccount must be null or an account the member can use now (their own, one shared with the organization or one granted to them); any other value is refused with 400 INVALID_REQUEST, the same answer whether or not the account exists. The value that is already stored may be sent again unchanged",
     "security": [
      {
       "platformDelegation": []
@@ -2376,7 +2472,7 @@
              "required": [
               "byResource"
              ],
-             "description": "For each of the member's own accounts, by account ID",
+             "description": "For each account the member owns now, by account ID",
              "properties": {
               "byResource": {
                "type": "object",
@@ -2551,7 +2647,7 @@
              ]
             },
             "org.fuzzypeanut.mail.default-account": {
-             "description": "A reference: the ID of the member's default account, or null without one",
+             "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended).",
              "oneOf": [
               {
                "type": "object",
@@ -2580,7 +2676,7 @@
              "required": [
               "byResource"
              ],
-             "description": "For each of the member's own accounts, by account ID: the IDs of its rules in their order, or null without a stored rule list",
+             "description": "For each account the member owns now, by account ID: the IDs of that account's rules in their order, or null without a stored rule list",
              "properties": {
               "byResource": {
                "type": "object",
@@ -3458,7 +3554,7 @@
              "required": [
               "byResource"
              ],
-             "description": "For each of the member's own accounts, by account ID",
+             "description": "For each account the member owns now, by account ID",
              "properties": {
               "byResource": {
                "type": "object",
@@ -3665,7 +3761,7 @@
              ]
             },
             "org.fuzzypeanut.mail.default-account": {
-             "description": "A reference: the ID of the member's default account, or null without one",
+             "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended). Access through a group is not known for another member and reads as null here.",
              "oneOf": [
               {
                "type": "object",
@@ -3694,7 +3790,7 @@
              "required": [
               "byResource"
              ],
-             "description": "For each of the member's own accounts, by account ID: the IDs of its rules in their order, or null without a stored rule list",
+             "description": "For each account the member owns now, by account ID: the IDs of that account's rules in their order, or null without a stored rule list",
              "properties": {
               "byResource": {
                "type": "object",
