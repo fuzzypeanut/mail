@@ -2468,6 +2468,24 @@ def blocking_incomplete():
     print("PASS a move to Junk that was cut after the COPY, and whose copy could not be read completely afterwards, was neither"
           " copied again nor removed; the message stayed hidden and was tried again, without rules or Calendar")
 
+def blocking_regained():
+    """The server offers MOVE again while a COPY from a session without it is still unresolved. Mail goes by what it
+    recorded for the message, not by this session's capabilities: a MOVE now would put a second copy in Junk."""
+    account = load_state()["junk"]
+    relay_control("/imap/move/junk@example.test")
+    try:
+        short = junk_counts()["short"]
+        settled(account)
+        settled(account)
+        assert junk_counts()["short"] > short, "the earlier copy was not looked for once the server offered MOVE"
+        assert folder_subjects("junk", "Junk").count("URGENT short read") == 1, "a server that offers MOVE again got a second copy in Junk"
+        assert folder_subjects("junk").count("URGENT short read") == 1, "the message left the Inbox before its copy was confirmed"
+        assert "URGENT short read" not in junk_listed() and not junk_flagged("URGENT short read")
+    finally:
+        relay_control("/imap/nomove/junk@example.test")
+    print("PASS a server that offered MOVE again while an earlier COPY was unresolved got no second copy in Junk; the message"
+          " stayed hidden and pending")
+
 def blocking_completed():
     account = load_state()["junk"]
     relay_control("/imap/fullread/junk@example.test")
@@ -2648,7 +2666,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
               labels=labels, labels_verify=labels_verify, accounts_load=accounts_load,
               blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_incomplete=blocking_incomplete,
-              blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
+              blocking_regained=blocking_regained, blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load)
 if __name__ == "__main__":

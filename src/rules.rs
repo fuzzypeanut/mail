@@ -342,16 +342,14 @@ async fn junk(app: &App, held: &crate::sync::Held, connection: &mut imap::Connec
 async fn move_items(app: &App, held: &crate::sync::Held, connection: &mut imap::Connection, inbox_name: &str, uidvalidity: i64,
     folder: Uuid, target: &str, items: &[(Uuid, u32)], prior: &Prior) -> Result<Vec<Uuid>, Failure>
 {
-    if connection.move_supported {
-        imap::move_to(connection, &items.iter().map(|i| i.1).collect::<Vec<_>>(), target, imap::Removal::Targeted, || held.confirm(app)).await?;
-        return Ok(items.iter().map(|i| i.0).collect());
-    }
     if !connection.moves_exactly() {
         eprintln!("mail rules: {} messages stay in the Inbox: the server has neither MOVE nor UIDPLUS", items.len());
         return Ok(Vec::new());
     }
-    // Without MOVE, a COPY whose pass did not finish may already have reached the target. Such messages are only removed
-    // from the Inbox if the target holds their Message-ID; if that can't be established they stay in the Inbox.
+    // A COPY whose pass did not finish may already have reached the target. Such messages are only removed from the Inbox
+    // if the target holds their Message-ID; if that can't be established they stay in the Inbox. This is decided from what
+    // was recorded for the message, before this session's capabilities are looked at: the earlier session may have had no
+    // MOVE where this one has it, and a MOVE now would put a second copy in the target.
     let (retried, mut fresh): (Vec<_>, Vec<_>) = items.iter().copied().partition(|i| prior[&i.0].1 == Some(folder));
     let mut copied = Vec::new();
     if !retried.is_empty() {
@@ -387,18 +385,36 @@ async fn move_items(app: &App, held: &crate::sync::Held, connection: &mut imap::
             }
         }
     }
-    let mut tx = held.begin(app).await?;
-    sqlx::query("UPDATE message SET move_target=$2 WHERE id = ANY($1)").bind(fresh.iter().map(|i| i.0).collect::<Vec<_>>()).bind(folder)
-        .execute(&mut *tx).await.map_err(database)?;
-    tx.commit().await.map_err(database)?;
+    if !connection.move_supported {
+        // MOVE is one command at the server. COPY is not, so the target is recorded before it is sent.
+        let mut tx = held.begin(app).await?;
+        sqlx::query("UPDATE message SET move_target=$2 WHERE id = ANY($1)").bind(fresh.iter().map(|i| i.0).collect::<Vec<_>>()).bind(folder)
+            .execute(&mut *tx).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
+    }
     imap::move_to(connection, &fresh.iter().map(|i| i.1).collect::<Vec<_>>(), target, imap::Removal::Targeted, || held.confirm(app)).await?;
+    // A message whose copy is confirmed only has to leave the Inbox. That takes UID EXPUNGE; a server with MOVE but
+    // without UIDPLUS can't do it exactly, and the message stays pending there.
+    if !removes_copied(connection.uidplus) {
+        if !copied.is_empty() { eprintln!("mail rules: {} copied messages stay in the Inbox: the server has no UIDPLUS", copied.len()) }
+        copied.clear();
+    }
     imap::delete_confirmed(connection, &copied.iter().map(|i| i.1).collect::<Vec<_>>(), || held.confirm(app)).await?;
     Ok(fresh.iter().chain(&copied).map(|i| i.0).collect())
 }
 
+/// Whether the Inbox original of a message that is already in its target can be removed, and nothing else with it.
+fn removes_copied(uidplus: bool) -> bool { uidplus }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confirmed_copy_is_only_removed_exactly() {
+        assert!(removes_copied(true));
+        assert!(!removes_copied(false), "without UIDPLUS the original stays pending, whether or not the server has MOVE");
+    }
 
     #[test]
     fn retried_moves_are_judged_only_on_complete_reads() {

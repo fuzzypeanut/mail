@@ -12,7 +12,8 @@ messages do not fill the mail server. GET /events lists [seconds, sender, event]
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
 before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
-SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions, and
+SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions
+until /imap/move/LOGIN, and
 /imap/holdcopy/LOGIN holds their next UID COPY before the server sees it until /imap/releasecopy/LOGIN; the commands
 that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]. GET /imap/revalidate/LOGIN makes the server
 appear to have rebuilt the Inbox: when one of that user's sessions selects INBOX again after another folder, the reply
@@ -241,6 +242,8 @@ async def handle_counts(reader, writer):
         held.pop(path[9:].decode()).set()
     elif path.startswith(b"/imap/nomove/"):
         nomove.add(path[13:].decode())
+    elif path.startswith(b"/imap/move/"):
+        nomove.discard(path[11:].decode())
     elif path.startswith(b"/imap/revalidate/"):
         revalidate.add(path[17:].decode())
     elif path.startswith(b"/imap/norevalidate/"):

@@ -235,6 +235,9 @@ run_phase blocking_cut
 # A cut COPY whose copy can't be read completely afterwards: the move stays pending, with its target, until it can.
 run_phase blocking_incomplete
 expect 'a blocked message whose earlier copy could not be confirmed' "$(junk_inbox 'm.blocked, m.rules_applied, m.move_target IS NOT NULL' "m.subject='URGENT short read'")" 't|f|t'
+# The server offers MOVE again meanwhile: still one copy in Junk, and the message still pending.
+run_phase blocking_regained
+expect 'an unconfirmed copy on a server that offers MOVE again' "$(junk_inbox 'm.blocked, m.rules_applied, m.move_target IS NOT NULL' "m.subject='URGENT short read'")" 't|f|t'
 run_phase blocking_completed
 # Neither MOVE nor UIDPLUS: Mail never sends EXPUNGE on its own. Blocked mail waits; a rule's move is left out.
 run_phase blocking_untargeted
