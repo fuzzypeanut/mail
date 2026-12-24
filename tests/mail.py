@@ -113,6 +113,8 @@ def prepare():
     write("policy-org-first-revoked", policy("org-first", [other_actor]))
     write("policy-org-second", policy("org-second", [alice_actor]))
     write("policy-org-second-load", policy("org-second", [alice_actor, *LOAD_ACTORS]))
+    # B-13 in the performance suite: Alice sets the server's and org-second's blocked senders.
+    write("policy-org-second-load-settings", settings_policy("org-second", [alice_actor, *LOAD_ACTORS], {alice_actor: list(SETTINGS)}))
     # Scoped group membership (Calendar Increment 2 Authorization contract): mail-team is admitted for Mail.
     for name, groups in (("policy-org-first-groups", ["mail-team"]), ("policy-org-first-groups-withdrawn", [])):
         grouped = policy("org-first", [alice_actor, other_actor])
@@ -2701,44 +2703,51 @@ def sync_followup():
           " the scheduler's five-second tick")
 
 def blocking_load():
-    """B-13, personal part: 1,000 personal entries add less than a second to synchronizing 500 new messages (Dovecot)."""
+    """B-13: with 10,000 server, 10,000 organization and 1,000 personal entries, checking 500 new messages adds less than a
+    second to a synchronization (Dovecot). The same mailbox synchronizes 500 new messages with all three lists set and
+    with none, in turn. Three of the 500 are from senders on one list each: with the lists they end in Junk, which shows
+    that the timed synchronization really checked every level. (The check itself is timed by a unit test in
+    src/blocking.rs.)"""
     import statistics
-    org = "org-second"
-    listed, plain = LOAD_ACTORS[0], LOAD_ACTORS[1]
-    entries = [f"blocked{n}.example" for n in range(999)] + ["nobody@example.test"]
-    api("PUT", "/settings/personal", dict(revision=0, requestId=str(uuid4()), values={BLOCKED: entries}), who=listed, org=org)
-    assert len(api("GET", "/settings/effective", who=listed, org=org)["values"][BLOCKED]) == 1000
-    assert api("GET", "/settings/effective", who=plain, org=org)["values"][BLOCKED] == []
-    accounts = {who: api("GET", "/accounts", who=who, org=org)["items"][0]["id"] for who in (listed, plain)}
-    mailboxes = {listed: "load00@example.test", plain: "load01@example.test"}
-    def cached(who):
-        return folder(accounts[who], role="inbox", who=who, org=org)["cached"]
-    def timed(who, round_):
-        connection = dovecot_login(mailboxes[who])
-        for m in range(500):
-            connection.append("INBOX", None, None, (f"From: Sender {m % 13} <sender{m % 13}@example.test>\r\nTo: {mailboxes[who]}\r\n"
-                f"Subject: Blocking load {round_} {m:03d}\r\nMessage-ID: <block-{round_}-{m}-{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
-        connection.logout()
-        before = cached(who)
-        started = time.time()
-        sync(accounts[who], who=who, org=org)
-        while True:
-            status = account_status(accounts[who], who=who, org=org)
-            if not status["syncPending"] and status["status"] != "syncing" and cached(who) >= before + 500:
-                return time.time() - started
-            assert time.time() - started < 300, "synchronizing 500 messages took more than five minutes"
-            time.sleep(0.05)
-    for who in (listed, plain):
-        settled(accounts[who], who=who, org=org)
-    timings = {listed: [], plain: []}
-    for round_ in range(3):
-        for who in (listed, plain):
-            timings[who].append(timed(who, round_))
-    added = statistics.median(timings[listed]) - statistics.median(timings[plain])
-    print("MEASURE " + json.dumps(dict(personal_entries=1000, new_messages=500, with_list_seconds=[round(t, 2) for t in timings[listed]],
-                                       without_list_seconds=[round(t, 2) for t in timings[plain]], added_median_seconds=round(added, 2))))
-    assert added < 1.0, f"1,000 personal entries added {added:.2f} s to synchronizing 500 messages"
-    print("PASS 1,000 personal blocked senders added less than one second to synchronizing 500 new messages")
+    org, who, mailbox = "org-second", LOAD_ACTORS[0], "load00@example.test"
+    admin = dict(org=org)
+    account = api("GET", "/accounts", who=who, org=org)["items"][0]["id"]
+    caught = ["caught@serverlist.example", "caught@organizationlist.example", "caught@personallist.example"]
+    entries = lambda level, count, last: [f"{level}{n}.blocked.example" for n in range(count - 1)] + [last]
+    def lists(on):
+        change(SERVER, {BLOCKED: entries("server", 10000, caught[0]) if on else None})
+        change(ORGANIZATION, {BLOCKED: entries("organization", 10000, caught[1]) if on else None, DOMAINS: ["example.test"]}, **admin)
+        change("/settings/personal", {BLOCKED: entries("personal", 1000, caught[2]) if on else None}, who=who, org=org)
+        found = effective(BLOCKED, who=who, org=org)
+        assert [sum(1 for entry in found if entry["source"] == level) for level in ("server", "organization", "personal")] == \
+            ([10000, 10000, 1000] if on else [0, 0, 0]), len(found)
+    cached = lambda role: (folder(account, role=role, who=who, org=org) or {"cached": 0})["cached"]
+    def timed(round_, on):
+        lists(on)
+        settled(account, who=who, org=org)
+        append_load(mailbox, f"Blocking load {round_} {'with' if on else 'without'}", blocked=caught)
+        inbox, junk = cached("inbox"), cached("junk")
+        moved = len(caught) if on else 0
+        seconds = timed_sync(account, lambda: cached("inbox") >= inbox + 500 - moved, who)
+        assert cached("inbox") == inbox + 500 - moved, (on, cached("inbox"), inbox)
+        if on:
+            wait(lambda: cached("junk") == junk + moved, "the three blocked messages in Junk")
+        else:
+            assert cached("junk") == junk
+        return seconds
+    timings = {True: [], False: []}
+    for round_ in range(5):
+        for on in (False, True):
+            timings[on].append(timed(round_, on))
+    lists(False)
+    change(ORGANIZATION, {DOMAINS: None}, **admin)
+    added = statistics.median(timings[True]) - statistics.median(timings[False])
+    print("MEASURE " + json.dumps(dict(phase="blocking_load", server_entries=10000, organization_entries=10000, personal_entries=1000, new_messages=500,
+                                       with_lists_seconds=[round(t, 2) for t in timings[True]], without_lists_seconds=[round(t, 2) for t in timings[False]],
+                                       added_median_seconds=round(added, 2))))
+    assert added < 1.0, f"10,000 server, 10,000 organization and 1,000 personal entries added {added:.2f} s to synchronizing 500 messages"
+    print("PASS 10,000 server, 10,000 organization and 1,000 personal blocked senders added less than one second to synchronizing 500 new"
+          " messages, and a sender on each list was moved to Junk in the timed synchronization")
 
 # ---- PRD 0067: the server and organization levels, and diagnosis (settings v1) ----
 SERVER, ORGANIZATION = "/settings/server", "/settings/organization"

@@ -113,6 +113,24 @@ impl Lists {
 mod tests {
     use super::*;
 
+    /// B-13: the check itself, for 500 new messages against 10,000 server, 10,000 organization and 1,000 personal entries.
+    /// A synchronization builds the lists once and then looks every From address up in them.
+    #[test]
+    fn checking_500_messages_against_21000_entries_takes_far_less_than_a_second() {
+        let list = |level: &str, entries: usize| (0..entries).map(|n| format!("{level}{n}.blocked.example")).collect::<Vec<_>>();
+        let levels = Layers { server: Some(list("server", 10_000)), organization: Some(list("organization", 10_000)), personal: Some(list("personal", 1_000)) };
+        // Two From addresses each, with names several labels deep; every 50th message is from a blocked domain.
+        let messages: Vec<[String; 2]> = (0..500).map(|m| [format!("sender{m}@mail.news.sender{}.example", m % 97),
+            if m % 50 == 0 { format!("x@deep.organization{m}.blocked.example") } else { format!("second{m}@other{m}.example") }]).collect();
+        let started = std::time::Instant::now();
+        let lists = Lists::from_levels(levels);
+        let blocked = messages.iter().filter(|from| !lists.blocking(from.iter().map(String::as_str)).is_empty()).count();
+        let elapsed = started.elapsed();
+        assert_eq!(blocked, 10);
+        println!("MEASURE checking 500 messages against 21,000 entries took {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "checking 500 messages against 21,000 entries took {elapsed:?}");
+    }
+
     fn blocks(value: &str, sender: &str) -> bool {
         !Lists::new(vec![], vec![], vec![entry(value).expect(value)]).blocking([sender]).is_empty()
     }

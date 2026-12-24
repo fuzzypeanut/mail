@@ -160,6 +160,9 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
     run_phase labels
     measured accounts_load
     run_phase sync_followup
+    # B-13 needs all three levels: Alice gets the settings permissions for the server (in org-first) and for org-second.
+    run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-settings
+    run_authority install-policy mail-test org-second 2 /fixture/policy-org-second-load-settings
     run_phase blocking_load
     start_host
     browse scroll.mjs
