@@ -23,7 +23,8 @@ case $mode in write | --check) ;; *) echo "usage: $0 [--check]" >&2; exit 2 ;; e
 work=$(mktemp -d)
 container=
 cleanup() {
-  [ -n "$container" ] && docker rm -f "$container" >/dev/null 2>&1 || true
+  # -v also removes the anonymous volumes that the Dovecot and Rspamd images declare.
+  [ -n "$container" ] && docker rm -fv "$container" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -35,25 +36,26 @@ private() {
 }
 private
 
-docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity >/dev/null
-build_file=$(sha256sum tools/parity/postfix.Dockerfile | cut -d' ' -f1)
-package_hashes=$(sha256sum tools/parity/postfix-debs.sha256 | cut -d' ' -f1)
+# The build prints the ID of the image it made. Everything below uses that ID, never the shared tag, so another
+# worktree that moves the tag between the build and the export cannot change what is read.
+postfix_image=$(docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity)
+case $postfix_image in sha256:[0-9a-f]*) ;; *) echo "FAIL the Postfix build did not report an image ID" >&2; exit 1 ;; esac
 inspect() { # name image
-  local labels
-  labels=$(docker inspect -f '{{json .Config.Labels}}' "$2")
-  printf '{"reference": "%s", "labels": %s, "build_file_sha256": "%s", "package_hashes_sha256": "%s"}\n' \
-    "$2" "$labels" "$build_file" "$package_hashes" >"$work/meta/$1.json"
+  # What Docker says about the image: its labels, platform and registry digests. The reader compares them, the
+  # installed packages and the build inputs with parity/baseline.json and fails on any difference.
+  docker inspect -f '{"labels": {{json .Config.Labels}}, "platform": "{{.Os}}/{{.Architecture}}", "repo_digests": {{json .RepoDigests}}, "reference": "'"$2"'"}' \
+    "$2" >"$work/meta/$1.json"
   # The image is created, never started, and would have no network if it were.
   container=$(docker create --platform "$platform" --network none "$2")
   docker export "$container" | docker run -i --rm --network none --user "$(id -u):$(id -g)" \
-    -v "$PWD/tools/parity/engine_licences.py:/engine_licences.py:ro" -v "$PWD/parity/baseline.json:/baseline.json:ro" \
-    -v "$work/meta:/meta:ro" "$python" python -I -B /engine_licences.py inventory "$1" "/meta/$1.json" /baseline.json \
+    -v "$PWD/tools/parity:/mail/tools/parity:ro" -v "$PWD/parity/baseline.json:/mail/parity/baseline.json:ro" \
+    -v "$work/meta:/meta:ro" "$python" python -I -B /mail/tools/parity/engine_licences.py inventory "$1" "/meta/$1.json" /mail \
     >"$work/out/$1.json"
-  docker rm "$container" >/dev/null; container=
+  docker rm -v "$container" >/dev/null; container=
 }
 docker pull -q --platform "$platform" "$dovecot" >/dev/null
 docker pull -q --platform "$platform" "$rspamd" >/dev/null
-inspect postfix "$postfix"
+inspect postfix "$postfix_image"
 inspect dovecot "$dovecot"
 inspect rspamd "$rspamd"
 private

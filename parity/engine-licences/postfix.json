@@ -15769,7 +15769,16 @@
   "kind": "built from pinned inputs; no registry digest exists",
   "labels": {},
   "package_hashes": "tools/parity/postfix-debs.sha256",
-  "package_hashes_sha256": "d5a40cefcab3955046185d9bfcb18d4bc6589c1b0c5ff9daaacc19a66720019e"
+  "package_hashes_sha256": "d5a40cefcab3955046185d9bfcb18d4bc6589c1b0c5ff9daaacc19a66720019e",
+  "pinned_packages": {
+   "postfix": "3.11.8-2",
+   "postfix-ldap": "3.11.8-2",
+   "postfix-mongodb": "3.11.8-2",
+   "postfix-mysql": "3.11.8-2",
+   "postfix-pcre": "3.11.8-2",
+   "postfix-pgsql": "3.11.8-2",
+   "postfix-sqlite": "3.11.8-2"
+  }
  },
  "statement": "Evidence for the PRD 0093 licence review. Declared names, fixed markers and hashes only. This file approves nothing.",
  "version": "3.11.8"

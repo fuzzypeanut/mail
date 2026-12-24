@@ -11,6 +11,8 @@ python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404
 case ${1:-} in "" | --no-reproduce) ;; *) echo "usage: bash tests/parity.sh [--no-reproduce]" >&2; exit 2 ;; esac
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/test_check.py
 echo "PASS traceability checker self-tests"
+docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/test_engine_licences.py
+echo "PASS licence inventory self-tests: an image that differs from the baseline pins is refused"
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/check.py /mail
 if [ "${1:-}" != --no-reproduce ]; then
   bash tools/parity-inventory.sh --check

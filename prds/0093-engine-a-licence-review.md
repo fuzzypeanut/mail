@@ -1,6 +1,6 @@
 # PRD 0093: Engine A licence review (evidence, not approval)
 
-Status: **evidence recorded 2026-12-23. Nothing here is approved.** This document supports the gate in [PRD 0093, "Licence review is a gate"](Todo/0093-mail-hosting-engines.md#licence-review-is-a-gate). It states what the pinned artifacts say about their own licences, what the platform policy says, and what is still open. The owner decides. This is not legal advice. Where a lawyer's reading is needed, it says so. No engine image may be built into a release, published or recommended to operators on the strength of this document.
+Status: **evidence recorded 2026-12-23. Nothing here is approved.** The owner's 18 decisions of 2026-12-23 are taken as decided and are not reopened here. This document supports the gate in [PRD 0093, "Licence review is a gate"](Todo/0093-mail-hosting-engines.md#licence-review-is-a-gate). It states what the pinned artifacts say about their own licences, what the platform policy says, and what is still open. The owner decides. This is not legal advice. Where a lawyer's reading is needed, it says so. No engine image may be built into a release, published or recommended to operators on the strength of this document.
 
 ## What was inspected, and how
 
@@ -10,8 +10,9 @@ Status: **evidence recorded 2026-12-23. Nothing here is approved.** This documen
 | Dovecot CE 2.4.5 with Pigeonhole 2.4.5 | `dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd` | 116 | 1,017 |
 | Rspamd 4.3.4 | `rspamd/rspamd:4.3.4@sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8` | 101 | 463 |
 
-All three are `linux/amd64` only, as in [parity/baseline.json](../parity/baseline.json). No other processor type was inspected.
+**Scope limit.** All three are `linux/amd64` only, as in [parity/baseline.json](../parity/baseline.json). That matches [owner decision 14](Todo/0093-mail-hosting-engines.md#owner-decision-register-2026-12-23): Engine A is amd64-only in the first slice. Follow-up, already decided there: arm64 gets its own pins and its own run of this inventory before qualification. An arm64 image is a different image, and nothing here covers it.
 
+- The script refuses an image that is not the pinned one. It fails when a package pinned in the baseline or in the package hash file is absent or has another version, when the platform or the registry digest differs, when the Dovecot, Pigeonhole or Rspamd version in the image differs, or when the Postfix build file does not match the base image, snapshot and package pins that the result claims. `tools/parity/test_engine_licences.py` tests this with synthetic input.
 - `bash tools/engine-licences.sh` writes [parity/engine-licences/](../parity/engine-licences/): one JSON file for each image and [summary.generated.md](../parity/engine-licences/summary.generated.md). `--check` regenerates and fails on any difference. `bash tests/parity.sh` runs the check with the other reproducibility check. It takes about 12 seconds once the images are present.
 - No image is started. Each is created without a network and its file system is exported to a pinned Python container that runs with `--network none`. Only the image pulls and the Postfix build use the network.
 - The inventory holds names, versions, declared licence names, fixed markers and SHA-256 hashes. It holds no licence text, rule or upstream prose.
@@ -29,7 +30,8 @@ From PRD 0093 ("Engine A"), not from the artifacts. This is the design, and none
 - Mail configures them only through generated configuration. A small first-party agent runs beside each program and "holds no upstream code".
 - Mail talks to them over network protocols (SMTP, LMTP, IMAP, milter, the controller). Nothing is linked into a Mail binary. No upstream source, rule or data file is copied into this repository. This review checked the last point only for its own output.
 - The engine is optional and separately deployed. The default is no engine.
-- On 2026-12-23 the owner accepted the PRD's recommended answers, including: the pinned versions are used for the first slice, FuzzyPeanut builds its own Postfix image from the pinned packages, and no engine image is published until the licence review passes. So FuzzyPeanut would be the distributor of the Postfix image and of everything in it. For Dovecot and Rspamd the operator would pull the upstream image by digest.
+- The [owner decision register](Todo/0093-mail-hosting-engines.md#owner-decision-register-2026-12-23) of 2026-12-23 is taken as decided here and is not reopened. Decision 1: the pinned versions are used for the first slice. Decision 2: FuzzyPeanut builds the Postfix image in tests now, and publishes it, with its digest fixed in the engine image lock, "only after the licence review passes". Decision 12: third-party lookups "are off by default, and each needs operator approval". Decision 14: amd64 only in the first slice.
+- So FuzzyPeanut will be the distributor of the Postfix image and of everything in it once it is published. For Dovecot and Rspamd the operator pulls the upstream image by digest.
 
 ## What the platform policy says
 
@@ -71,7 +73,7 @@ The inventory shows the marker `GPL` for this file. The only place the GPL is na
 
 **What the policy says.** EPL-2.0 is named in rule 2 (weak copyleft), with three conditions: no mature permissive alternative, used unmodified and isolated, and recorded with the reason. The IBM Public License 1.0 is not named anywhere in the policy. Rule 4 expects the permissive option of a dual licence, and neither option here is in rule 1.
 
-**What distributing a FuzzyPeanut-built image would oblige.** Questions, not conclusions:
+**What publishing the FuzzyPeanut-built image would oblige.** Decision 2 settles that FuzzyPeanut builds and, after this review passes, publishes the image. The points below are conditions to settle before that publication, written as questions because this review cannot answer them. They are collected under [Conditions before the Postfix image is published](#conditions-before-the-postfix-image-is-published).
 
 - Which of the two licences does FuzzyPeanut take? Rule 4 wants the choice recorded.
 - Under the EPL-2.0 text in the file, section 3.1 begins "If a Contributor Distributes the Program in any form, then:" and section 3.3 forbids removing "any copyright, patent, trademark, attribution notices". Does publishing an image with unmodified Debian binaries make FuzzyPeanut a distributor who must make the source available and say how to get it? Is a pointer to the pinned Debian snapshot enough, or must FuzzyPeanut keep and offer the source itself? Lawyer's reading needed.
@@ -80,7 +82,7 @@ The inventory shows the marker `GPL` for this file. The only place the GPL is na
 - The licence text and the notices in the copyright file are in the image already. Would the platform's notice bundle have to repeat them?
 - The legacy TLS text asks for acknowledgement. Is that a condition, and does it apply to anything in the package? The packager could not tell.
 
-**The rest of the image.** Of 117 packages, 94 declare at least one name in rule 3 (GPL family), 52 declare an LGPL name, 7 a weak-copyleft name, 83 a name the policy does not list, and 5 declare only names from rule 1 (`debconf`, `libcdb1`, `libjson-c5`, `libutf8proc3`, `zlib1g`). 101 copyright files are machine-readable and 16 are free-form. The full list, with every declared name, is in [summary.generated.md](../parity/engine-licences/summary.generated.md#postfix). Examples of what a FuzzyPeanut-built image would distribute: `bash`, `coreutils`, `dpkg`, `apt`, `libc6`, `libmariadb3`, `libdb5.3t64` (declared "Sleepycat", not in the policy) and `perl-base`. This is the ordinary content of a Debian base. It is still content that FuzzyPeanut would publish.
+**The rest of the image.** Of 117 packages, 94 declare at least one name in rule 3 (GPL family), 52 declare an LGPL name, 7 a weak-copyleft name, 83 a name the policy does not list, and 5 declare only names from rule 1 (`debconf`, `libcdb1`, `libjson-c5`, `libutf8proc3`, `zlib1g`). 101 copyright files are machine-readable and 16 are free-form. The full list, with every declared name, is in [summary.generated.md](../parity/engine-licences/summary.generated.md#postfix). Examples of what a FuzzyPeanut-built image would distribute: `bash`, `coreutils`, `dpkg`, `apt`, `libc6`, `libmariadb3`, `libdb5.3t64` (declared "Sleepycat", not in the policy) and `perl-base`. This is the ordinary content of a Debian base. It is still content that FuzzyPeanut will publish under decision 2.
 
 ## Dovecot CE 2.4.5
 
@@ -177,7 +179,7 @@ These paths are source paths. The image holds binaries, so the inventory cannot 
 
 Whether `Files: *` reaches the maps and language data is the open question that PRD 0072 already records as OQ-6, "Rule and data licenses". The artifact gives no more than that stanza.
 
-**Data the image does not ship but is set up to fetch.** The packaged configuration names `maps.rspamd.com` 31 times and also `bl.rspamd.com`, `uribl.rspamd.com` and `updates.rspamd.com`. Those are services and data outside the image. Their terms were not read. PRD 0093 denies outbound traffic unless the operator approves the destination, and its first slice enables only a few modules. Whether Engine A may use these services at all is a product decision with licence and terms-of-use sides (see also OQ-2 on fuzzy-hash exchange).
+**Data the image does not ship but is set up to fetch.** The packaged configuration names `maps.rspamd.com` 31 times and also `bl.rspamd.com`, `uribl.rspamd.com` and `updates.rspamd.com`. Those are services and data outside the image. Their terms were not read. Owner decision 12 already settles the product side: block lists and shared fuzzy hashes are off by default, and each needs operator approval. What is missing is an assessment of each service's terms of use, so that an operator who is asked to approve one knows what they agree to. That assessment is needed before Mail offers any of them for approval. It is not needed for the first slice, which enables none.
 
 **How Engine A uses it.** The upstream image, unmodified, pulled by digest by the operator. Mail renders configuration for a few modules. The PRD forbids exposing a third-party administration interface, so the bundled web interface would not be shown to members, but it is in the image. No rule, map or Lua file is copied into this repository.
 
@@ -210,7 +212,7 @@ These are observations with a severity for the gate. None is a legal conclusion.
 **High: the gate cannot pass while these are open**
 
 1. **The Dovecot image states no licence for Dovecot or Pigeonhole.** It has no licence file, its headers point to a COPYING file that is not shipped, and its label says `CC-BY-SA-4.0`. Under rule 5 the licence is unverifiable from the artifact. The upstream COPYING files at tag 2.4.5 say MIT and LGPLv2.1, but nothing ties the image to them.
-2. **A FuzzyPeanut-built Postfix image would be a first-party artifact with a Debian base.** 94 of its 117 packages declare a GPL-family name. Rule 3 says such licences "must not be shipped in first-party artifacts". The policy has a precedent for upstream images pulled by digest. It has none for an image FuzzyPeanut builds and publishes on a distribution base.
+2. **The published Postfix image will be a first-party artifact with a Debian base.** 94 of its 117 packages declare a GPL-family name. Rule 3 says such licences "must not be shipped in first-party artifacts". The policy has a precedent for upstream images pulled by digest. It has none for an image FuzzyPeanut builds and publishes on a distribution base. Decision 2 stands. What is open is the set of conditions under which publication fits the policy.
 3. **Postfix is dual-licensed EPL-2.0 or IPL-1.0, and neither is a rule 1 licence.** Rule 2 allows EPL-2.0 on three conditions and wants the reason recorded. Rule 4 wants the choice recorded. Neither record exists. The IPL-1.0 is not in the policy.
 
 **Medium**
@@ -218,7 +220,7 @@ These are observations with a severity for the gate. None is a legal conclusion.
 4. **The policy does not place the LGPL.** It decides the class of Dovecot and Pigeonhole (if the upstream statement is accepted), of the LGPL parts declared inside Rspamd, and of 45 to 52 packages in each image.
 5. **Rspamd ships 13 maps and 48 language data files with no licence statement of their own**, covered at most by the general `Files: *` Apache-2.0 stanza. This is OQ-6 of PRD 0072, still open.
 6. **Rspamd's copyright file may be incomplete.** It names no licence for three of the five bundled shared libraries, and nine bundled web libraries carry no licence statement. The icon set is CC BY 4.0.
-7. **The packaged Rspamd configuration fetches maps and uses lists from `rspamd.com` services.** Their terms were not read.
+7. **The packaged Rspamd configuration fetches maps and uses lists from `rspamd.com` services.** They are off by default under decision 12. Their terms were not read, and an operator cannot approve one knowingly until they are.
 8. **"Bundled by default" is undecided** for the two upstream images that the shipped Compose file and chart would name by digest.
 9. **The upstream source releases were not checked**, although the PRD's table asks for it. For Postfix the Debian copyright file was the only source. For Rspamd likewise. For Dovecot and Pigeonhole one file each was fetched by hand.
 
@@ -229,21 +231,48 @@ These are observations with a severity for the gate. None is a legal conclusion.
 12. All three images hold packages a runtime does not need (`apt` in Postfix and Rspamd; `curl` in Dovecot; `binutils` libraries and debug symbols in Rspamd). They widen what a distributor must account for.
 13. Dovecot's stop-word lists and a few headers carry third-party terms (BSD, Apache-2.0, MIT, GPL with the parser generator's exception). One refers to a NOTICE file that is not in the image.
 14. The use of the names Postfix, Dovecot, Pigeonhole and Rspamd in the interface and documentation was not reviewed. Nothing in the three images was found that states trademark terms.
-15. Only `linux/amd64` was inspected. Any other processor type is a different image and needs its own inventory.
+15. Only `linux/amd64` was inspected, which is the decided scope of the first slice (decision 14). The arm64 inventory is a recorded follow-up, not an open question.
 
-## Decisions the owner must make
+## Conditions before the Postfix image is published
 
-1. **Upstream images by digest.** Does naming an unmodified upstream image by digest in the shipped Compose file and Helm chart count as "shipped in first-party artifacts or bundled by default"? If not, record Dovecot and Rspamd beside the existing infrastructure images in the platform policy, with the reason.
-2. **The Postfix image.** Given rule 3 and the earlier decision that FuzzyPeanut builds it, choose one: (a) approve a rule 6 exception for a Debian-based first-party image, with notice bundle, SBOM and a source arrangement; (b) keep it test-built only and have each operator build it from the pinned inputs, so that FuzzyPeanut publishes no image; (c) build Postfix on a base that carries far fewer packages; (d) something else. This review does not recommend among them.
-3. **Postfix licence choice.** EPL-2.0 or IPL-1.0, and the rule 2 record: why no permissive alternative is suitable, and that it runs unmodified and isolated.
-4. **The LGPL.** Say whether the policy treats LGPL as rule 2 (library-level weak copyleft) or rule 3, for a separately running, unmodified service.
-5. **Dovecot and Pigeonhole evidence.** Accept the upstream COPYING files at the tag as the licence statement, or require more: a statement from upstream about the image, or an image built from the source release so that the licence files can be included.
-6. **The `CC-BY-SA-4.0` label on the Dovecot image.** Ask upstream what it covers before relying on the image.
-7. **Rspamd rules and data.** Accept the general Apache-2.0 stanza for the maps and language data for running the unmodified image, or ask upstream. Separately, confirm that none of it may be copied into Mail or Engine B without its own review (OQ-6).
-8. **Rspamd online services.** Whether Engine A may fetch maps from or query `rspamd.com` services at all. If yes, someone must read their terms.
-9. **A lawyer.** Whether to ask a lawyer about: source obligations for a published Debian-based image (GPL, LGPL, EPL); the commercial distribution and patent clauses of EPL-2.0 and IPL-1.0; the share-alike label; and the use of the three names. This review marks those points and answers none of them.
-10. **Where the result is recorded.** The PRD says the result goes "under the platform's licence documents, with any exception approved there". That is a change in the platform repository, which this work did not touch.
-11. **Other processor types.** Whether Engine A is `linux/amd64` only for the first slice. If not, the baseline and this inventory need the other images first.
+Owner decision 2 is not reopened: FuzzyPeanut builds the Postfix image in tests now and publishes it only after this review passes. These are the distribution conditions that must be met, or explicitly judged not to apply, before that publication. Each needs the owner's sign-off, and those marked need a lawyer's reading first.
+
+1. **A rule 6 exception is recorded in the platform policy** for a first-party image on a Debian base, since rule 3 as written forbids shipping GPL-family packages in first-party artifacts. It states the scope (this one image), the reason and the effect on redistribution.
+2. **The Postfix licence choice is recorded**: EPL-2.0 or IPL-1.0 (rule 4), with the rule 2 reason: why no permissive alternative is suitable, and that Postfix runs unmodified and isolated.
+3. **A source arrangement exists** for the packages whose licences ask for one (GPL, LGPL, EPL): either a pointer to the pinned Debian snapshot is judged enough, or FuzzyPeanut keeps and offers the corresponding source. Lawyer's reading needed.
+4. **The EPL-2.0 and IPL-1.0 commercial distribution and patent clauses have been read** for their effect on FuzzyPeanut and on anyone who ships FuzzyPeanut commercially. Lawyer's reading needed.
+5. **A notice bundle and an SBOM are produced for the image**, as the policy requires for each published image, and it is decided whether the bundle must repeat the licence texts already in the image.
+6. **The legacy TLS text** in the Postfix copyright file is judged: whether it applies to anything shipped and whether its request for acknowledgement is a condition.
+7. **The not-listed names are read or accepted as a class.** 83 packages declare a name outside the policy's lists. Either someone reads them, or the owner records that Debian `main` is acceptable in the base layer of this image.
+8. **The upstream Postfix source release is compared** with the Debian copyright file, as the PRD's table asks.
+
+## Change request, not an open question
+
+Three alternatives would each **change owner decision 2**. They are listed only so that the record is complete. This review does not ask for any of them, and none is needed to answer the conditions above.
+
+- Operators build the Postfix image themselves from the pinned inputs, and FuzzyPeanut publishes none.
+- Postfix is built on a base with far fewer packages than Debian's.
+- An image published by someone else is used in place of a FuzzyPeanut build.
+
+If the conditions above cannot be met, the owner would have to raise one of these as a change to decision 2.
+
+## Points still open for the owner
+
+These are not covered by the decision register.
+
+1. **Upstream images by digest.** Does naming an unmodified upstream image by digest in the shipped Compose file and Helm chart count as "shipped in first-party artifacts or bundled by default"? This is the question the PRD's own licence table asks. If not, record Dovecot and Rspamd beside the existing infrastructure images in the platform policy, with the reason.
+2. **The LGPL.** Say whether the policy treats LGPL as rule 2 (library-level weak copyleft) or rule 3, for a separately running, unmodified service.
+3. **Dovecot and Pigeonhole evidence.** Accept the upstream COPYING files at the tag as the licence statement, or require more: a statement from upstream about the image, or some other proof that ties the image to the source release.
+4. **The `CC-BY-SA-4.0` label on the Dovecot image.** Ask upstream what it covers before relying on the image.
+5. **Rspamd bundled maps and data.** Decision 4 accepts Rspamd's own bundled rules inside Engine A. It does not speak to their licence. Accept the general Apache-2.0 stanza for the maps and language data when running the unmodified image, or ask upstream. Separately, confirm that none of it may be copied into Mail or Engine B without its own review (OQ-6).
+6. **A lawyer.** Whether to ask one about the points marked above, the share-alike label and the use of the three names. This review marks those points and answers none of them.
+7. **Where the result is recorded.** The PRD says the result goes "under the platform's licence documents, with any exception approved there". That is a change in the platform repository, which this work did not touch.
+
+## Follow-ups already decided
+
+- **arm64** (decision 14): its own pins in the baseline and its own run of `bash tools/engine-licences.sh` before qualification.
+- **Third-party lookups** (decision 12): before Mail offers a block list, a map service or shared fuzzy hashes for operator approval, the terms of that service are assessed and the result is shown with the approval.
+- **A new pin** (decision 1, security-update rule): a new digest or package version needs a new inventory. The script now fails until the baseline and the image agree.
 
 ## Reproducing this
 

@@ -1,7 +1,11 @@
 """Licence inventory of one pinned Engine A image (PRD 0093, "Licence review is a gate").
 
-  engine_licences.py inventory NAME META.json BASELINE.json   reads the exported image file system on stdin, prints JSON
+  engine_licences.py inventory NAME META.json ROOT            reads the exported image file system on stdin, prints JSON;
+                                                              ROOT holds parity/baseline.json and the Postfix build inputs
   engine_licences.py summary DIR                              reads DIR/{postfix,dovecot,rspamd}.json, prints Markdown
+
+The inventory fails when the image is not the one parity/baseline.json pins: a pinned package that is absent or has
+another version, another platform, another digest, or a build input that differs from what the result claims.
 
 The image is never started: its file system arrives as a tar stream and nothing in it is executed. Only names, versions,
 licence identifiers, fixed markers and SHA-256 hashes are recorded. No licence text, rule or prose is copied. The output
@@ -156,6 +160,10 @@ class Image:
         if not self.members:
             raise SystemExit("FAIL the exported image is empty")
 
+    def close(self):
+        self.archive.close()
+        self.spool.close()
+
     def resolve(self, path, depth=0):
         """Follow symbolic and hard links, in any path component, to a regular file. None when there is none."""
         if depth > 20:
@@ -259,24 +267,102 @@ def category(name, path):
     return "other"
 
 
-def inventory(name, meta, baseline):
+DEB_ARCHITECTURE = {"linux/amd64": "amd64", "linux/arm64": "arm64"}
+
+
+def upstream_version(version):
+    """A Debian version without its epoch and revision: "1:2.4.5-3+b1" gives "2.4.5"."""
+    version = version.split(":", 1)[-1]
+    return version.rsplit("-", 1)[0] if "-" in version else version
+
+
+def pin_failures(name, baseline, meta, inputs, installed, found):
+    """Every way the inspected image differs from what parity/baseline.json pins and from what the result claims.
+
+    installed: {package: (version, architecture)} from the image's dpkg database. found: versions read from files in
+    the image. inputs: for Postfix, the bytes of the build file and of the package hash file. An empty list means the
+    image is the pinned one as far as its contents can show.
+    """
+    reference, failures = baseline["references"][name], []
+    architecture = DEB_ARCHITECTURE.get(baseline["platform"])
+    if architecture is None:
+        failures.append("the baseline platform %s is not known to this script" % baseline["platform"])
+    if meta.get("platform") != baseline["platform"]:
+        failures.append("the image platform is %s, the baseline pins %s" % (meta.get("platform"), baseline["platform"]))
+    for package, (version, built_for) in sorted(installed.items()):
+        if built_for not in (architecture, "all"):
+            failures.append("package %s is built for %s, not for %s" % (package, built_for, architecture))
+
+    def pinned(package, version, what):
+        if package not in installed:
+            failures.append("%s %s=%s is not installed in the image" % (what, package, version))
+        elif installed[package][0] != version:
+            failures.append("%s %s=%s, but the image has %s" % (what, package, version, installed[package][0]))
+
+    if name == "postfix":
+        for package, version in sorted(reference["packages"].items()):
+            pinned(package, version, "the baseline pins")
+        if "postfix" in installed and upstream_version(installed["postfix"][0]) != reference["version"]:
+            failures.append("the baseline says Postfix %s, the image has %s" % (reference["version"], installed["postfix"][0]))
+        build_file = inputs["build_file"].decode("utf-8")
+        base = re.findall(r"(?m)^FROM\s+(\S+)", build_file)
+        if base != [reference["base_image"]]:
+            failures.append("the build file starts from %s, the baseline pins %s" % (base, reference["base_image"]))
+        snapshots = re.findall(r"https?://snapshot\.debian\.org/\S+", build_file)
+        if snapshots != [reference["apt_snapshot"]]:
+            failures.append("the build file uses the snapshot %s, the baseline pins %s" % (snapshots, reference["apt_snapshot"]))
+        requested = re.search(r"pkgs='([^']*)'", build_file)
+        requested = dict(item.split("=", 1) for item in requested.group(1).split()) if requested else {}
+        if requested != reference["packages"]:
+            failures.append("the build file installs %s, the baseline pins %s" % (sorted(requested.items()), sorted(reference["packages"].items())))
+        if "postfix-debs.sha256" not in build_file or "sha256sum --strict -c" not in build_file:
+            failures.append("the build file does not check the package hash file")
+        for line in inputs["package_hashes"].decode("utf-8").split("\n"):
+            if not line.strip():
+                continue
+            match = re.match(r"^[0-9a-f]{64}  ([^_ ]+)_([^_ ]+)_([^_ ]+)\.deb$", line)
+            if not match:
+                failures.append("the package hash file has a line that is not a package: %r" % line)
+                continue
+            package, version, built_for = match.group(1), match.group(2).replace("%3a", ":"), match.group(3)
+            pinned(package, version, "the package hash file pins")
+            if package in installed and installed[package][1] != built_for:
+                failures.append("the package hash file pins %s for %s, the image has it for %s" % (package, built_for, installed[package][1]))
+    else:
+        repository, digest = reference["image"].split("@", 1)
+        repository = repository.rsplit(":", 1)[0]
+        if meta.get("reference") != reference["image"]:
+            failures.append("the image asked for is %s, the baseline pins %s" % (meta.get("reference"), reference["image"]))
+        if repository + "@" + digest not in (meta.get("repo_digests") or []):
+            failures.append("the local image does not carry the pinned digest %s@%s" % (repository, digest))
+        if name == "dovecot":
+            for key, field in (("dovecot", "version"), ("pigeonhole", "pigeonhole_version")):
+                if found.get(key) != reference[field]:
+                    failures.append("the baseline says %s %s, the image says %s" % (key, reference[field], found.get(key)))
+        else:
+            if "rspamd" not in installed:
+                failures.append("the rspamd package is not installed in the image")
+            elif upstream_version(installed["rspamd"][0]) != reference["version"]:
+                failures.append("the baseline says Rspamd %s, the image has %s" % (reference["version"], installed["rspamd"][0]))
+    return failures
+
+
+def read_image(name, meta, baseline, inputs, image):
     reference = baseline["references"][name]
     if name == "postfix":
         source = {
             "kind": "built from pinned inputs; no registry digest exists",
             "base_image": reference["base_image"], "apt_snapshot": reference["apt_snapshot"],
-            "build_file": reference["oracle_build"], "build_file_sha256": meta["build_file_sha256"],
-            "package_hashes": reference["package_hashes"], "package_hashes_sha256": meta["package_hashes_sha256"],
+            "build_file": reference["oracle_build"], "build_file_sha256": sha256(inputs["build_file"]),
+            "package_hashes": reference["package_hashes"], "package_hashes_sha256": sha256(inputs["package_hashes"]),
+            "pinned_packages": dict(sorted(reference["packages"].items())),
         }
     else:
-        if meta["reference"] != reference["image"]:
-            raise SystemExit("FAIL the %s image inspected is not the one pinned in parity/baseline.json" % name)
         source = {"kind": "upstream image pulled by digest", "image": reference["image"]}
     labels = meta.get("labels") or {}
     source["labels"] = {key: labels[key] for key in sorted(labels) if key.startswith("org.opencontainers.image.")
                         and key.rsplit(".", 1)[1] in ("licenses", "source", "title", "version", "revision", "vendor")}
 
-    image = Image(sys.stdin.buffer)
     release = {}
     for line in (text_of(image.read("etc/os-release") or b"") or "").split("\n"):
         if "=" in line:
@@ -317,6 +403,15 @@ def inventory(name, meta, baseline):
             "copyright": record, "policy_classes": package_classes(record),
         })
     packages.sort(key=lambda item: (item["name"], item["architecture"]))
+    found = {}
+    for key, path, pattern in (("dovecot", "dovecot/include/dovecot/config.h", r'#define DOVECOT_VERSION "([^"]+)"'),
+                               ("pigeonhole", "dovecot/include/dovecot/sieve/pigeonhole-config.h", r'#define PIGEONHOLE_VERSION "([^"]+)"')):
+        match = re.search(pattern, text_of(image.read(path) or b"") or "")
+        if match:
+            found[key] = match.group(1)
+    failures = pin_failures(name, baseline, meta, inputs, {item["name"]: (item["version"], item["architecture"]) for item in packages}, found)
+    if failures:
+        raise SystemExit("FAIL %s: the image is not the one pinned in parity/baseline.json:\n  " % name + "\n  ".join(failures))
 
     def in_program(path):
         package = owner.get(path)
@@ -390,6 +485,14 @@ def inventory(name, meta, baseline):
         "program_files": program_files,
         "licence_named_files_elsewhere": other_named,
     }
+
+
+def inventory(name, meta, baseline, inputs, stream):
+    image = Image(stream)
+    try:
+        return read_image(name, meta, baseline, inputs, image)
+    finally:
+        image.close()
 
 
 def cell(value):
@@ -494,11 +597,17 @@ def summary(directory):
 
 def main():
     if len(sys.argv) == 5 and sys.argv[1] == "inventory" and sys.argv[2] in IMAGES:
+        name, root = sys.argv[2], sys.argv[4]
         with open(sys.argv[3], encoding="utf-8") as handle:
             meta = json.load(handle)
-        with open(sys.argv[4], encoding="utf-8") as handle:
+        with open(root + "/parity/baseline.json", encoding="utf-8") as handle:
             baseline = json.load(handle)
-        json.dump(inventory(sys.argv[2], meta, baseline), sys.stdout, indent=1, sort_keys=True, ensure_ascii=True)
+        inputs = {}
+        if name == "postfix":
+            for key, field in (("build_file", "oracle_build"), ("package_hashes", "package_hashes")):
+                with open(root + "/" + baseline["references"][name][field], "rb") as handle:
+                    inputs[key] = handle.read()
+        json.dump(inventory(name, meta, baseline, inputs, sys.stdin.buffer), sys.stdout, indent=1, sort_keys=True, ensure_ascii=True)
         sys.stdout.write("\n")
     elif len(sys.argv) == 3 and sys.argv[1] == "summary":
         sys.stdout.write(summary(sys.argv[2]))

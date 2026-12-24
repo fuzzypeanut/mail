@@ -325,7 +325,7 @@ No engine image is built into a release, published or recommended to operators b
 
 The review also checks the use of the three names in the interface and documentation. Its result is recorded under the platform's licence documents, with any exception approved there.
 
-Evidence so far, with nothing approved: [Engine A licence review](../0093-engine-a-licence-review.md) and the generated inventory in [parity/engine-licences](../../parity/engine-licences/summary.generated.md) (`bash tools/engine-licences.sh --check`). The gate stays closed until the owner has decided the points listed there.
+Evidence so far, with nothing approved: [Engine A licence review](../0093-engine-a-licence-review.md) and the generated inventory in [parity/engine-licences](../../parity/engine-licences/summary.generated.md) (`bash tools/engine-licences.sh --check`). The gate stays closed until the conditions listed there are met and the owner has decided the points it leaves open.
 
 ## Requirements
 
