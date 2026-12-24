@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "status": "inventory-baseline",
-  "statement": "Reference versions for the PRD 0072 source inventory (MAIL-0072-01). These pins are the inventory baseline only, not an owner decision: the owner's minimum patch releases and optional build flags are still open questions in PRD 0072. The reference programs are disposable test oracles, never part of a Mail image or the Mail runtime.",
+  "statement": "Reference versions for the PRD 0072 source inventory (MAIL-0072-01). These pins are the inventory baseline only, not an owner decision: the owner's minimum patch releases and optional build flags are still open questions in PRD 0072. The reference programs are test oracles for the native implementation and are never part of a Mail image. Engine A (PRD 0093) deploys them as separate containers at these versions.",
   "platform": "linux/amd64",
   "references": {
     "postfix": {
