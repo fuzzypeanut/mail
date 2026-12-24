@@ -184,6 +184,7 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+run_phase harness
 run_phase setup
 run_phase increment1
 # Restart recovery: the service resumes from persisted state without duplicates.

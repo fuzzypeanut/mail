@@ -10,6 +10,7 @@ import imaplib
 import json
 import os
 from pathlib import Path
+import re
 import smtplib
 import ssl
 import subprocess
@@ -182,20 +183,34 @@ def server_messages(user, folder="INBOX", search="ALL"):
         except (imaplib.IMAP4.error, OSError):
             pass  # A failure inside the block is the one worth reporting.
 
+def subjects_of(connection, search):
+    """Subjects of the Inbox messages SEARCH finds, one per UID found, in one FETCH of their Subject headers. None if a
+    command failed or the FETCH did not answer for every UID found, so an incomplete answer never counts."""
+    if connection.select("INBOX")[0] != "OK":
+        return None
+    status, data = connection.uid("SEARCH", None, search)
+    if status != "OK":
+        return None
+    uids = set(data[0].split())
+    if not uids:
+        return []
+    status, fetched = connection.uid("FETCH", b",".join(sorted(uids)), "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+    if status != "OK":
+        return None
+    subjects = {}
+    for part in fetched:
+        if isinstance(part, tuple) and (uid := re.search(rb"\bUID (\d+)", part[0])):
+            subjects[uid[1]] = email.message_from_bytes(part[1], policy=email.policy.default)["Subject"]
+    return list(subjects.values()) if set(subjects) == uids else None
+
 def server_subjects(user, search):
-    """Subjects of the messages SEARCH finds, in one FETCH of their Subject headers. None if the fixture dropped the
-    connection, which a polling caller retries."""
+    """subjects_of for USER. None if the fixture dropped the connection, which a polling caller retries."""
     try:
         connection = imap_login(user)
     except (imaplib.IMAP4.abort, OSError):
         return None
     try:
-        connection.select("INBOX")
-        _, data = connection.uid("SEARCH", None, search)
-        if not data[0]:
-            return []
-        _, fetched = connection.uid("FETCH", b",".join(data[0].split()), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
-        return [email.message_from_bytes(part[1], policy=email.policy.default)["Subject"] for part in fetched if isinstance(part, tuple)]
+        return subjects_of(connection, search)
     except (imaplib.IMAP4.abort, OSError):
         return None
     finally:
@@ -1893,11 +1908,41 @@ def replicas_part():
     wait(lambda: sum(s.startswith("Replica ") for s in server_subjects("bob", 'SUBJECT "Replica"') or ()) >= 40, "part of the messages", 240, 0.2)
 
 def replicas_done():
-    wait(lambda: len(set(server_subjects("bob", 'SUBJECT "Replica"') or ())) >= 200 - 8, "the messages", 240)
+    wait(lambda: len(set(server_subjects("bob", 'SUBJECT "Replica"') or ()) & REPLICAS) >= 200 - 8, "the messages", 240)
     time.sleep(10)
     subjects = wait(lambda: server_subjects("bob", 'SUBJECT "Replica"'), "the delivered messages", 60)
-    assert len(subjects) == len(set(subjects)), "a message was delivered twice"
+    check_replicas(subjects)
     print(f"PASS two replicas delivered {len(subjects)} of 200 messages, none of them twice, with one replica killed part-way")
+
+REPLICAS = {f"Replica {n:03d}" for n in range(200)}
+
+def check_replicas(subjects):
+    """One complete snapshot: at least 192 of the expected messages, and none of them twice."""
+    assert len(subjects) == len(set(subjects)), "a message was delivered twice"
+    assert len(set(subjects) & REPLICAS) >= 200 - 8, f"only {len(set(subjects) & REPLICAS)} of the messages"
+
+def harness():
+    """The harness's own checks, without fixtures: an incomplete or duplicated answer never passes."""
+    class Fake:
+        def __init__(self, uids, parts):
+            self.uids, self.parts = uids, parts
+        def select(self, _):
+            return "OK", [b"200"]
+        def uid(self, command, *_):
+            return ("OK", [b" ".join(self.uids)]) if command == "SEARCH" else ("OK", self.parts)
+    part = lambda uid, subject: (b"%d (UID %d BODY[HEADER.FIELDS (SUBJECT)] {9}" % (uid, uid), f"Subject: {subject}\r\n\r\n".encode())
+    every = [part(n + 1, f"Replica {n:03d}") for n in range(200)]
+    uids = [b"%d" % (n + 1) for n in range(200)]
+    assert len(subjects_of(Fake(uids, every), "ALL")) == 200
+    assert subjects_of(Fake(uids, every[:1]), "ALL") is None, "a partial FETCH counted"
+    check_replicas(subjects_of(Fake(uids, every), "ALL"))
+    for subjects, why in ((["Replica 000"], "partial"), ([f"Replica {n:03d}" for n in range(200)] + ["Replica 007"], "duplicate")):
+        try:
+            check_replicas(subjects)
+        except AssertionError:
+            continue
+        raise AssertionError(f"a {why} delivery passed")
+    print("PASS the replica check refuses a partial answer and a duplicate delivery")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
@@ -2434,7 +2479,7 @@ def blocking_load():
     assert added < 1.0, f"1,000 personal entries added {added:.2f} s to synchronizing 500 messages"
     print("PASS 1,000 personal blocked senders added less than one second to synchronizing 500 new messages")
 
-phases = dict(sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,
