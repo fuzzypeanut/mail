@@ -6,6 +6,10 @@ Product requirements for Mail. They were moved here from the [platform repositor
 
 - [0067 Mail: settings levels and blocked senders](Todo/0067-mail-settings-and-blocked-senders.md), after [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
 
+### Hosting engines (proposed)
+
+- [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. It proposes changes to recorded decisions and waits for the owner's answers. The number is not yet in the platform index.
+
 ### Native hosting parity roadmap (proposed)
 
 [Feature matrix](mail-native-parity-matrix.md) · [Catalog crosswalk](mail-native-parity-catalog.md) · [Machine-readable matrix](mail-native-parity-matrix.json). These 21 increments implement optional native Rust hosting with Postfix, Dovecot CE and Rspamd functional parity, not third-party runtime daemons. They depend on the owner-directed platform 0058 architecture and its shared-number index; all implementation PRDs remain proposed. Complete 0072, including the compatibility questions still open, before 0073. The [confirmed dispositions](Todo/0072-mail-baseline-and-parity-contract.md#owner-compatibility-decision-register) limit the parity target. Execute 0077 **stage A** after 0074 and before 0075 (real durable acceptance prerequisite); complete 0077 **stage B** after 0076. 0075-I is the ingress gate for 0076, 0077-B and 0084; finish full 0075 integration after the downstream dependencies in the stage graph. See the [stage dependency graph](mail-native-parity-matrix.md#prd-roadmap) and [0077 acceptance gates](Todo/0077-mail-durable-outbound-delivery-and-queue-engine.md#stage-a--durable-acceptance-prerequisite-before-0075).
