@@ -1,5 +1,6 @@
 # Mail backend workload image: a static musl binary in an empty (scratch) image.
-# Builds natively for the runner's architecture; CI builds linux/amd64 and linux/arm64.
+# Builds natively for the runner's architecture; CI builds linux/amd64, and linux/arm64 again after stable 1.0
+# (fuzzypeanut/fuzzypeanut#246).
 # Rust 1.100.1 (trixie): mail-parser 1.0 requires rustc 1.98 or later.
 FROM rust@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools=1.2.5-3.1~deb13u1 && rm -rf /var/lib/apt/lists/*

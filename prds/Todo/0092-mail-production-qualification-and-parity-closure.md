@@ -2,6 +2,8 @@
 
 Status: **Not started; proposed 2026-12-22.** Part of the [native feature parity matrix](../mail-native-parity-matrix.md), the [catalog crosswalk](../mail-native-parity-catalog.md) and [platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) companion amendment.
 
+**[Owner decision of 2026-12-24](https://github.com/fuzzypeanut/fuzzypeanut/issues/246).** ARM64 builds and qualification are paused until stable 1.0. Pre-1.0 work under this PRD qualifies Linux AMD64 artifacts only, with signature, SBOM, provenance and Trivy checks kept for every shipped artifact. The ARM64 half of MAIL-0092-01 resumes with native builds after 1.0, and ARM64 support is not claimed before both platforms are qualified.
+
 ## Goal
 
 Deliver independently implemented, native Rust production qualification and parity closure capabilities to FP Mail as part of the owner-directed full Postfix, Dovecot CE and Rspamd parity target (this implementation PRD is proposed). Preserve the existing native Mail client and its external-provider workflow.
