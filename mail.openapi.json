@@ -2265,19 +2265,23 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object",
-         "additionalProperties": false,
-         "required": [
-          "code"
-         ],
-         "properties": {
-          "code": {
-           "enum": [
-            "STALE_REVISION",
-            "REQUEST_ID_REUSED"
-           ]
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code"
+           ],
+           "properties": {
+            "code": {
+             "enum": [
+              "STALE_REVISION",
+              "REQUEST_ID_REUSED"
+             ]
+            }
+           }
           }
-         }
+         ]
         }
        }
       }
@@ -2545,15 +2549,83 @@
                "type": "null"
               }
              ]
+            },
+            "org.fuzzypeanut.mail.default-account": {
+             "description": "A reference: the ID of the member's default account, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "string"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.rules": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "byResource"
+             ],
+             "description": "For each of the member's own accounts, by account ID: the IDs of its rules in their order, or null without a stored rule list",
+             "properties": {
+              "byResource": {
+               "type": "object",
+               "maxProperties": 10000,
+               "additionalProperties": {
+                "description": "The rule IDs",
+                "oneOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "value",
+                   "source"
+                  ],
+                  "properties": {
+                   "value": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                     "type": "string"
+                    }
+                   },
+                   "source": {
+                    "const": "personal"
+                   }
+                  }
+                 },
+                 {
+                  "type": "null"
+                 }
+                ]
+               }
+              }
+             }
             }
            },
            "required": [
             "org.fuzzypeanut.mail.advance-after-action",
             "org.fuzzypeanut.mail.blocked-senders",
+            "org.fuzzypeanut.mail.default-account",
             "org.fuzzypeanut.mail.domains",
             "org.fuzzypeanut.mail.mark-read",
             "org.fuzzypeanut.mail.notifications",
             "org.fuzzypeanut.mail.retention-days",
+            "org.fuzzypeanut.mail.rules",
             "org.fuzzypeanut.mail.undo-seconds"
            ]
           }
@@ -2683,7 +2755,7 @@
          "requestId",
          "values"
         ],
-        "description": "Settings v1 Write for the server level. Omitted settings are unchanged; null clears the level's value. Mail issues no confirmation, so a write that carries one is refused.",
+        "description": "Settings v1 Write for the server level. Omitted settings are unchanged; null clears the level's value. confirmation is the value of a LIMIT_CONFIRMATION_REQUIRED answer to the same change: same administrator, revision and values, sent as a new request with a fresh request ID. Any other is not accepted, and one that the write does not need is refused with 400.",
         "properties": {
          "revision": {
           "type": "integer",
@@ -2780,6 +2852,11 @@
             ]
            }
           }
+         },
+         "confirmation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
          }
         }
        }
@@ -2868,7 +2945,7 @@
       }
      },
      "409": {
-      "description": "Stale revision; the request ID was used for a different payload; an organization limit above the server's (LIMIT_CONFLICT with the permitted range); or a server limit below an organization's stored one, which Mail refuses without naming the organization (CONFLICT, in the common error shape)",
+      "description": "Stale revision; the request ID was used for a different payload; or a limit on the days to keep content that is below one or more organizations' stored limits: LIMIT_CONFIRMATION_REQUIRED with the affected organizations and a confirmation that fits only this change. Nothing was changed. Send the same change again with the confirmation, under a fresh request ID, to apply it; the organizations keep their stored limits and the server's lower one is in effect.",
       "content": {
        "application/json": {
         "schema": {
@@ -2893,35 +2970,27 @@
            "additionalProperties": false,
            "required": [
             "code",
-            "min",
-            "max"
+            "confirmation",
+            "organizations"
            ],
+           "description": "Only on the server route, only to a caller Authorization allowed platform.settings.server.manage for this request.",
            "properties": {
             "code": {
-             "const": "LIMIT_CONFLICT"
+             "const": "LIMIT_CONFIRMATION_REQUIRED"
             },
-            "min": {
-             "type": [
-              "number",
-              "null"
-             ]
+            "confirmation": {
+             "type": "string",
+             "minLength": 1
             },
-            "max": {
-             "type": [
-              "number",
-              "null"
-             ]
-            }
-           }
-          },
-          {
-           "type": "object",
-           "required": [
-            "code"
-           ],
-           "properties": {
-            "code": {
-             "const": "CONFLICT"
+            "organizations": {
+             "type": "array",
+             "minItems": 1,
+             "uniqueItems": true,
+             "items": {
+              "type": "string",
+              "minLength": 1
+             },
+             "description": "The organizations whose stored limit is above the proposed one, sorted"
             }
            }
           }
@@ -3051,7 +3120,7 @@
          "requestId",
          "values"
         ],
-        "description": "Settings v1 Write for the organization level. Omitted settings are unchanged; null clears the level's value. Mail issues no confirmation, so a write that carries one is refused.",
+        "description": "Settings v1 Write for the organization level. Omitted settings are unchanged; null clears the level's value. An organization write takes no confirmation: one that carries it is refused with 400.",
         "properties": {
          "revision": {
           "type": "integer",
@@ -3236,7 +3305,7 @@
       }
      },
      "409": {
-      "description": "Stale revision; the request ID was used for a different payload; an organization limit above the server's (LIMIT_CONFLICT with the permitted range); or a server limit below an organization's stored one, which Mail refuses without naming the organization (CONFLICT, in the common error shape)",
+      "description": "Stale revision; the request ID was used for a different payload; or a limit above the server's (LIMIT_CONFLICT with the permitted range only). Never names an organization.",
       "content": {
        "application/json": {
         "schema": {
@@ -3279,17 +3348,6 @@
               "number",
               "null"
              ]
-            }
-           }
-          },
-          {
-           "type": "object",
-           "required": [
-            "code"
-           ],
-           "properties": {
-            "code": {
-             "const": "CONFLICT"
             }
            }
           }
@@ -3336,7 +3394,7 @@
          "required": [
           "values"
          ],
-         "description": "Settings v1 Diagnosis: the member's effective settings. A private setting shows only whether it is set.",
+         "description": "Settings v1 Diagnosis: the member's effective settings. A private setting shows only whether it is set. Every declared setting is present.",
          "properties": {
           "values": {
            "type": "object",
@@ -3533,8 +3591,159 @@
                "type": "boolean"
               }
              }
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "integer"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.default-account": {
+             "description": "A reference: the ID of the member's default account, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "string"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.rules": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "byResource"
+             ],
+             "description": "For each of the member's own accounts, by account ID: the IDs of its rules in their order, or null without a stored rule list",
+             "properties": {
+              "byResource": {
+               "type": "object",
+               "maxProperties": 10000,
+               "additionalProperties": {
+                "description": "The rule IDs",
+                "oneOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "value",
+                   "source"
+                  ],
+                  "properties": {
+                   "value": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                     "type": "string"
+                    }
+                   },
+                   "source": {
+                    "const": "personal"
+                   }
+                  }
+                 },
+                 {
+                  "type": "null"
+                 }
+                ]
+               }
+              }
+             }
             }
-           }
+           },
+           "required": [
+            "org.fuzzypeanut.mail.advance-after-action",
+            "org.fuzzypeanut.mail.blocked-senders",
+            "org.fuzzypeanut.mail.default-account",
+            "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.mark-read",
+            "org.fuzzypeanut.mail.notifications",
+            "org.fuzzypeanut.mail.retention-days",
+            "org.fuzzypeanut.mail.rules",
+            "org.fuzzypeanut.mail.signatures",
+            "org.fuzzypeanut.mail.templates",
+            "org.fuzzypeanut.mail.undo-seconds"
+           ]
           }
          }
         }

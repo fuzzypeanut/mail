@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use crate::{ACTION, Actor, App, CONFLICT, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, ok};
+use crate::{ACTION, Actor, App, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, ok};
 use crate::preferences::{self, Own};
 
 /// The ID of the blocked senders. A settings declaration must give it the levels server, organization and personal, the
@@ -40,6 +40,10 @@ pub const NOTIFICATIONS: &str = "org.fuzzypeanut.mail.notifications";
 pub const MARK_READ: &str = "org.fuzzypeanut.mail.mark-read";
 pub const ADVANCE: &str = "org.fuzzypeanut.mail.advance-after-action";
 pub const UNDO: &str = "org.fuzzypeanut.mail.undo-seconds";
+/// Personal only and references to the member's own records, which are edited through Mail's API: the default account
+/// (type text, an account ID) and, for each account, its rules in their order (type list, rule IDs).
+pub const DEFAULT_ACCOUNT: &str = "org.fuzzypeanut.mail.default-account";
+pub const RULES: &str = "org.fuzzypeanut.mail.rules";
 /// Personal and private: diagnosis says only whether they are set.
 pub const SIGNATURES: &str = "org.fuzzypeanut.mail.signatures";
 pub const TEMPLATES: &str = "org.fuzzypeanut.mail.templates";
@@ -335,6 +339,19 @@ fn change(setting: &str, value: &Value) -> Option<Change> {
     })
 }
 
+/// The confirmation of a server limit that overrides organizations' stored limits: a digest that fits only this change.
+/// It binds what settings v1 names: the actor (the administrator and the organization they act from), the scope (this
+/// application's server level), the proposed values, the revisions (the server's, which the write names, and that of
+/// each affected organization's settings) and the impact (the affected organizations). It does not bind the request
+/// ID: the confirming write is a new request with a fresh one. `secret` is the server row's challenge value, which
+/// stays in the database and is replaced by every write. So a confirmation can't be made up, and it does not fit
+/// another administrator, other values, a later revision, or a set of affected organizations that changed in any way
+/// (also one that changed and changed back).
+fn challenge(secret: Uuid, who: &Actor, revision: i64, values: &Map<String, Value>, impact: &BTreeMap<&str, i64>) -> String {
+    let bound = json!(["org.fuzzypeanut.mail/settings/server/limit-confirmation/v1", secret, who.id, who.organization, revision, values, impact]);
+    Sha256::digest(bound.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 async fn read_upper(app: &App, headers: &HeaderMap, level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
     let mut tx = consistent(&app.db).await?;
@@ -368,10 +385,18 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
     let who = permitted(app, headers, level.permission(), None).await?;
     let input: Write = body(headers, bytes)?;
     let id = request_id(&input.request_id).ok_or(INVALID)?;
-    // Mail issues no confirmation (see the server's limit below), so a write that carries one is not one of its own.
-    if !(0..=MAX_REVISION).contains(&input.revision) || input.confirmation.is_some() || input.values.is_empty() { return Err(INVALID) }
+    if !(0..=MAX_REVISION).contains(&input.revision) || input.values.is_empty() { return Err(INVALID) }
+    // Only a server write can carry a confirmation: only the server's limit can need one.
+    let confirmation = match (&input.confirmation, level) {
+        (None, _) => None,
+        (Some(Value::String(text)), Upper::Server) if !text.is_empty() && text.len() <= 128 => Some(text.as_str()),
+        _ => return Err(INVALID),
+    };
     let changes: Vec<Change> = input.values.iter().map(|(setting, value)| change(setting, value)).collect::<Option<_>>().ok_or(INVALID)?;
-    let digest = Sha256::digest(serde_json::to_vec(&json!({"revision": input.revision, "values": input.values})).map_err(|_| INVALID)?).to_vec();
+    // The confirmation is part of the payload: a retry is exact only with the same one.
+    let mut payload = json!({"revision": input.revision, "values": input.values});
+    if let Some(confirmation) = confirmation { payload["confirmation"] = json!(confirmation) }
+    let digest = Sha256::digest(serde_json::to_vec(&payload).map_err(|_| INVALID)?).to_vec();
     let scope = level.scope(&who);
 
     let mut tx = app.db.begin().await?;
@@ -394,6 +419,7 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
     // A stale or refused write changes nothing: the transaction is dropped.
     if input.revision != current.revision { return conflict("STALE_REVISION") }
     let mut next = Stored { revision: current.revision + 1, ..current.clone() };
+    let mut confirmed = false;
     for change in changes {
         match change {
             Change::Blocked(entries) => { save_list(&mut tx, level, scope, "blocked", &entries).await?; next.blocked = entries }
@@ -409,15 +435,30 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
                             return Ok((StatusCode::CONFLICT, Json(json!(refusal))).into_response());
                         }
                     }
-                    // A server limit below an organization's stored one needs a confirmation that names the affected
-                    // organizations (settings v1). Whether a server administrator may learn them is not decided, so Mail
-                    // names none and refuses the change.
+                    // A server limit below an organization's stored one overrides that organization's choice. The server
+                    // administrator is shown which organizations (the owner's decision of 2026-12-24), never their limits,
+                    // and has to confirm exactly this change, in a new request with the confirmation. Their stored limits can't move meanwhile: an organization write waits for the
+                    // server's row, which this transaction holds. The impact is computed and the write applied here, in
+                    // one transaction, so what was confirmed is what is in effect when it commits.
                     Upper::Server => {
-                        let limits: Vec<(String, i32)> = sqlx::query_as("SELECT organization, retention_max FROM level_setting
+                        let limits: Vec<(String, i32, i64)> = sqlx::query_as("SELECT organization, retention_max, revision FROM level_setting
                             WHERE level='organization' AND retention_max IS NOT NULL").fetch_all(&mut *tx).await?;
-                        let limits: BTreeMap<String, Bounds> = limits.into_iter()
-                            .map(|(organization, max)| (organization, Bounds { min: None, max: Some(max.into()) })).collect();
-                        if !affected_organizations(&proposed, &limits).map_err(|_| INVALID)?.is_empty() { return Err(CONFLICT) }
+                        let bounds: BTreeMap<String, Bounds> = limits.iter()
+                            .map(|(organization, max, _)| (organization.clone(), Bounds { min: None, max: Some((*max).into()) })).collect();
+                        let affected = affected_organizations(&proposed, &bounds).map_err(|_| INVALID)?;
+                        if !affected.is_empty() {
+                            let impact: BTreeMap<&str, i64> = limits.iter().filter(|(organization, ..)| affected.contains(organization.as_str()))
+                                .map(|(organization, _, revision)| (organization.as_str(), *revision)).collect();
+                            let secret: Uuid = sqlx::query_scalar("SELECT challenge FROM level_setting WHERE level='server' AND organization=''")
+                                .fetch_one(&mut *tx).await?;
+                            let expected = challenge(secret, &who, input.revision, &input.values, &impact);
+                            if confirmation != Some(expected.as_str()) {
+                                // Exactly the contract's shape. Nothing is changed or recorded: the transaction is dropped.
+                                return Ok((StatusCode::CONFLICT, Json(json!({"code": "LIMIT_CONFIRMATION_REQUIRED", "confirmation": expected,
+                                    "organizations": affected}))).into_response());
+                            }
+                            confirmed = true;
+                        }
                     }
                 }
                 next.retention_max = max;
@@ -429,8 +470,11 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
             }
         }
     }
+    // A confirmation that this write did not need confirms something else: it is never accepted.
+    if confirmation.is_some() && !confirmed { return Err(INVALID) }
+    // Every write replaces the row's challenge value, so no earlier confirmation fits afterwards.
     sqlx::query("UPDATE level_setting SET revision=$3, blocked_senders_set=$4, domains_set=$5, retention_max=$6, notifications=$7,
-        notifications_locked=$8 WHERE level=$1 AND organization=$2")
+        notifications_locked=$8, challenge=gen_random_uuid() WHERE level=$1 AND organization=$2")
         .bind(level.name()).bind(scope).bind(next.revision).bind(next.blocked.is_some()).bind(next.domains.is_some()).bind(next.retention_max)
         .bind(next.notifications.map(|(value, _)| value)).bind(next.notifications.is_some_and(|(_, locked)| locked)).execute(&mut *tx).await?;
     let response = next.snapshot();
@@ -453,21 +497,30 @@ pub struct Member {
     templates: bool,
     /// The choices kept in the preferences document.
     own: Own,
+    default_account: Option<Uuid>,
+    /// The IDs of the rules of each of the member's accounts that has a stored rule list, in their order.
+    rules: BTreeMap<Uuid, Vec<String>>,
 }
 
 /// The server's and the organization's stored values and the member's own choices in that organization.
 async fn levels(db: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<(Stored, Stored, Member), sqlx::Error> {
     let server = stored(&mut *db, Upper::Server, "", "").await?;
     let own_level = stored(&mut *db, Upper::Organization, organization, "").await?;
-    let preference: Option<(Option<bool>, bool, bool)> = sqlx::query_as("SELECT (value->>'notifications')::boolean,
-        coalesce(jsonb_array_length(value->'signatures'), 0) > 0, coalesce(jsonb_array_length(value->'templates'), 0) > 0
+    let preference: Option<(Option<bool>, bool, bool, Option<Uuid>)> = sqlx::query_as("SELECT (value->>'notifications')::boolean,
+        coalesce(jsonb_array_length(value->'signatures'), 0) > 0, coalesce(jsonb_array_length(value->'templates'), 0) > 0,
+        (value->>'defaultAccount')::uuid
         FROM preference WHERE organization=$1 AND actor=$2").bind(organization).bind(member).fetch_optional(&mut *db).await?;
-    let (notifications, signatures, templates) = preference.unwrap_or_default();
+    let (notifications, signatures, templates, default_account) = preference.unwrap_or_default();
+    let rules: Vec<(Uuid, Vec<String>)> = sqlx::query_as("SELECT a.id, ARRAY(SELECT r.rule->>'id' FROM jsonb_array_elements(s.rules)
+            WITH ORDINALITY AS r(rule, position) ORDER BY r.position)
+        FROM account a JOIN rule_set s ON s.account_id=a.id WHERE a.organization=$1 AND a.actor=$2")
+        .bind(organization).bind(member).fetch_all(&mut *db).await?;
+    let rules = rules.into_iter().collect();
     let own = preferences::own(&mut *db, organization, member).await?;
     let accounts = sqlx::query_as("SELECT id, email, retention_days FROM account WHERE organization=$1 AND actor=$2 ORDER BY created_at, id")
         .bind(organization).bind(member).fetch_all(&mut *db).await?;
     let blocked = blocking::personal(&mut *db, organization, member).await?;
-    Ok((server, own_level, Member { blocked, notifications, accounts, signatures, templates, own }))
+    Ok((server, own_level, Member { blocked, notifications, accounts, signatures, templates, own, default_account, rules }))
 }
 
 /// The effective notifications value: the lowest level that set one, unless a level above locked its own.
@@ -502,6 +555,11 @@ fn resolve(server: &Stored, organization: &Stored, member: &Member) -> Map<Strin
     values.insert(MARK_READ.into(), single(member.own.mark_read.map(Value::from)));
     values.insert(ADVANCE.into(), single(member.own.advance_after_action.map(Value::from)));
     values.insert(UNDO.into(), single(member.own.undo_seconds.map(Value::from)));
+    // References to the member's own records: which account, and for each account which rules in which order. The
+    // records themselves are read through Mail's API by those who have access to them.
+    values.insert(DEFAULT_ACCOUNT.into(), single(member.default_account.map(|id| json!(id.to_string()))));
+    let rules: Map<String, Value> = member.accounts.iter().map(|(id, _, _)| (id.to_string(), single(member.rules.get(id).map(|ids| json!(ids))))).collect();
+    values.insert(RULES.into(), json!({"byResource": rules}));
     values
 }
 
@@ -579,6 +637,33 @@ mod tests {
     fn level(blocked: Option<&[&str]>, domains: Option<&[&str]>, retention_max: Option<i32>, notifications: Option<(bool, bool)>) -> Stored {
         let owned = |entries: &[&str]| entries.iter().map(|entry| entry.to_string()).collect::<Vec<_>>();
         Stored { revision: 1, blocked: blocked.map(owned), domains: domains.map(owned), retention_max, notifications }
+    }
+
+    #[test]
+    fn a_limit_confirmation_fits_only_the_change_it_was_issued_for() {
+        let who = |id: u128, organization: &str| Actor { organization: organization.into(), id: Uuid::from_u128(id), groups: Vec::new() };
+        let values = |max: i64| json!({RETENTION: {"max": max}}).as_object().unwrap().clone();
+        let impact = |entries: &[(&'static str, i64)]| entries.iter().copied().collect::<BTreeMap<&str, i64>>();
+        let secret = Uuid::from_u128(7);
+        let both = [("org-a", 2), ("org-b", 5)];
+        let issued = challenge(secret, &who(1, "org-a"), 4, &values(14), &impact(&both));
+        assert_eq!(issued.len(), 64);
+        assert!(issued.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(issued, challenge(secret, &who(1, "org-a"), 4, &values(14), &impact(&[("org-b", 5), ("org-a", 2)])));
+        let others = [
+            challenge(Uuid::from_u128(8), &who(1, "org-a"), 4, &values(14), &impact(&both)),
+            challenge(secret, &who(2, "org-a"), 4, &values(14), &impact(&both)),
+            challenge(secret, &who(1, "org-b"), 4, &values(14), &impact(&both)),
+            challenge(secret, &who(1, "org-a"), 5, &values(14), &impact(&both)),
+            challenge(secret, &who(1, "org-a"), 4, &values(15), &impact(&both)),
+            challenge(secret, &who(1, "org-a"), 4, &values(14), &impact(&[("org-a", 2)])),
+            challenge(secret, &who(1, "org-a"), 4, &values(14), &impact(&[("org-a", 3), ("org-b", 5)])),
+            challenge(secret, &who(1, "org-a"), 4, &values(14), &impact(&[("org-a", 2), ("org-b", 5), ("org-c", 1)])),
+        ];
+        for (index, other) in others.iter().enumerate() {
+            assert_ne!(&issued, other, "case {index}");
+            assert!(others.iter().skip(index + 1).all(|later| later != other));
+        }
     }
 
     #[test]
@@ -713,6 +798,14 @@ mod tests {
         let values = diagnosed(&Stored::default(), &Stored::default(), &who);
         assert_eq!(values[SIGNATURES], json!({"private": true, "set": true}));
         assert_eq!(values[TEMPLATES], json!({"private": true, "set": false}));
-        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DOMAINS, MARK_READ, NOTIFICATIONS, RETENTION, SIGNATURES, TEMPLATES, UNDO]);
+        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
+        // A reference is a value of the declared type with its source, and rules are listed for each account.
+        who.default_account = Some(Uuid::nil());
+        who.rules.insert(Uuid::nil(), vec!["rule-1".into(), "rule-2".into()]);
+        let values = diagnosed(&Stored::default(), &Stored::default(), &who);
+        assert_eq!(values[DEFAULT_ACCOUNT], json!({"value": Uuid::nil().to_string(), "source": "personal"}));
+        assert_eq!(values[RULES], json!({"byResource": {Uuid::nil().to_string(): {"value": ["rule-1", "rule-2"], "source": "personal"}}}));
+        who.rules.clear();
+        assert_eq!(diagnosed(&Stored::default(), &Stored::default(), &who)[RULES], json!({"byResource": {Uuid::nil().to_string(): null}}));
     }
 }

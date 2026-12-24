@@ -49,6 +49,12 @@ print("PASS Mail contributes Compose email to contacts contact-actions 1.0.0 wit
 # The declared schema revision is the newest migration the binary applies (sqlx::migrate! embeds migrations/).
 import os
 latest = max(name.split("_", 1)[0] for name in os.listdir("/mail/migrations") if name.endswith(".sql"))
+# The service suite checks the settings answers of Mail against these declarations (tests/mail.py, levels_conformance), as
+# the administrative Gateway of the platform will against the signed ones. So its list has to be what the manifest declares.
+fields = ("id", "levels", "type", "rule", "choices", "private", "referenceType", "perResource")
+expected = json.load(open("/mail/tests/settings-declared.json"))
+assert [{name: setting[name] for name in fields if name in setting} for setting in manifest["settings"]] == expected, manifest["settings"]
+print(f"PASS the manifest declares the {len(expected)} settings that the service suite checks the settings answers against")
 declared = manifest["services"][0]["migration"]["targetRevision"]
 assert declared == latest, f"package.py declares migration {declared}, the newest is {latest}"
 print(f"PASS the manifest declares the newest migration, {latest}, as its target revision")

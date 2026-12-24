@@ -99,6 +99,8 @@ def prepare():
     # PRD 0067: Alice administers the server (org-first is the installation's administrative organization) and both
     # organizations, and may diagnose; Olivia administers only org-first. The withdrawn policy keeps both as members of Mail.
     write("policy-org-first-settings", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]}))
+    # A second server administrator, for the confirmation of a server limit.
+    write("policy-org-first-settings-two", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: list(SETTINGS)}))
     write("policy-org-first-settings-withdrawn", settings_policy("org-first", [alice_actor, other_actor], {}))
     write("policy-org-second-settings", settings_policy("org-second", [alice_actor], {alice_actor: list(SETTINGS)}))
     write("policy-org-first", policy("org-first", [alice_actor, other_actor]))
@@ -2859,17 +2861,18 @@ def levels_limit():
     time.sleep(40)
     assert cached(), "content within the limit was removed"
     assert change(ORGANIZATION, {RETENTION: {"max": 20}}, **olivia)["values"][RETENTION] == {"max": 20}
-    # A server limit below an organization's stored one would need a confirmation naming that organization. Mail names none.
+    # A server limit below an organization's stored one needs the server administrator's confirmation (levels_confirm).
     before = api("GET", SERVER)
     refused = change(SERVER, {RETENTION: {"max": 14}}, expected=409)
-    assert refused["code"] == "CONFLICT" and "org-" not in json.dumps(refused) and api("GET", SERVER) == before, refused
+    assert set(refused) == {"code", "confirmation", "organizations"} and refused["code"] == "LIMIT_CONFIRMATION_REQUIRED", refused
+    assert refused["organizations"] == ["org-first"] and api("GET", SERVER) == before, refused
     assert change(SERVER, {RETENTION: {"max": 25}})["values"][RETENTION] == {"max": 25}
     assert days(account) == {"min": None, "max": 20, "minSource": None, "maxSource": "organization", "value": 20}
     assert days(home) == {"min": None, "max": 20, "minSource": None, "maxSource": "organization", "value": 20}
     # Another organization has only the server's limit.
     assert RETENTION not in api("GET", ORGANIZATION, **second)["values"]
     print("PASS limits combine from the server down: an organization limit above the server's is refused with the permitted range, an equal or"
-          " lower one is saved, a server limit below an organization's is refused without naming it, and each account's days stay within both")
+          " lower one is saved, a server limit below an organization's is not applied without a confirmation, and each account's days stay within both")
 
     settings = dict(displayName="Alice at home", email=HOME, provider="fixture", username=HOME)
     revision = lambda: {"If-Match": f'"{account_status(home)["revision"]}"'}
@@ -3107,7 +3110,7 @@ def levels_diagnosis():
     api("PUT", "/settings/personal", dict(revision=personal["revision"], requestId=str(uuid4()), values={BLOCKED: ["diagnosed.test"]}), **olivia)
     text = api("GET", path, raw=True).decode()
     answer = json.loads(text)
-    assert set(answer) == {"values"} and set(answer["values"]) == {BLOCKED, DOMAINS, RETENTION, NOTIFY, MARK, ADVANCE, UNDO, SIGNATURES, TEMPLATES}, text
+    assert set(answer) == {"values"} and set(answer["values"]) == {setting["id"] for setting in declared()}, text
     assert answer["values"][SIGNATURES] == {"private": True, "set": True} and answer["values"][TEMPLATES] == {"private": True, "set": True}, text
     for private in ("SYNTHETIC", "Synthetic", signature["id"], template["id"]):
         assert private not in text, f"the diagnosis shows {private}"
@@ -3198,6 +3201,287 @@ def levels_race():
     print("PASS a synchronization held between its reads of the levels, while a sender was unblocked at the server and then the mail domain added,"
           " moved nothing: it decided on one consistent view of the levels")
 
+def declared():
+    """Mail's settings declarations. tests/manifest.sh checks that the signed manifest declares exactly these."""
+    with open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "settings-declared.json")) as file:
+        return json.load(file)
+
+# The checks that the platform's administrative Gateway makes on an application's settings answers before it passes them on
+# (components/gateway/src/browser/settings.rs: scalar, layer, valid_document, valid_conflict, resolved_item,
+# diagnostic_value, diagnostic_reply). An answer that fails one is turned into 503 there.
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+def gw_scalar(field, value):
+    kind = field["type"]
+    return {"boolean": lambda: isinstance(value, bool), "text": lambda: isinstance(value, str), "number": lambda: is_number(value),
+            "choice": lambda: isinstance(value, str) and value in field.get("choices", []),
+            "list": lambda: isinstance(value, list) and len(value) <= 10000 and all(isinstance(item, str) for item in value)}[kind]()
+
+def gw_layer(field, value):
+    rule = field.get("rule")
+    if rule in (None, "merge"):
+        return gw_scalar(field, value)
+    if not isinstance(value, dict):
+        return False
+    if rule == "override":
+        return set(value) <= {"value", "locked"} and isinstance(value.get("locked", False), bool) and "value" in value and gw_scalar(field, value["value"])
+    if rule == "limit":
+        return bool(value) and set(value) <= {"min", "max"} and all(is_number(bound) for bound in value.values()) \
+            and ("min" not in value or "max" not in value or value["min"] <= value["max"])
+    return False
+
+def gw_document(body, level):
+    """A snapshot of the server or organization level: exactly revision and values, each value a declared setting of that level."""
+    fields = {field["id"]: field for field in declared() if level in field["levels"]}
+    return isinstance(body, dict) and set(body) == {"revision", "values"} and isinstance(body["revision"], int) and not isinstance(body["revision"], bool) \
+        and 0 <= body["revision"] <= 9007199254740991 and isinstance(body["values"], dict) \
+        and all(setting in fields and gw_layer(fields[setting], value) for setting, value in body["values"].items())
+
+def gw_conflict(body, level):
+    if not isinstance(body, dict):
+        return False
+    code = body.get("code")
+    if code in ("STALE_REVISION", "REQUEST_ID_REUSED"):
+        return len(body) == 1
+    if code == "LIMIT_CONFLICT":
+        return set(body) == {"code", "min", "max"} and all(body[bound] is None or is_number(body[bound]) for bound in ("min", "max"))
+    if code == "LIMIT_CONFIRMATION_REQUIRED" and level == "server":
+        organizations = body.get("organizations")
+        return set(body) == {"code", "confirmation", "organizations"} and isinstance(body["confirmation"], str) and bool(body["confirmation"]) \
+            and isinstance(organizations, list) and bool(organizations) and all(isinstance(item, str) and item for item in organizations) \
+            and len(set(organizations)) == len(organizations)
+    return False
+
+def gw_resolved(field, item):
+    if item is None:
+        return True
+    source = lambda level: isinstance(level, str) and level in field["levels"]
+    rule = field.get("rule")
+    if rule == "merge":
+        return isinstance(item, list) and len(item) <= 30000 and all(isinstance(entry, dict) and set(entry) == {"value", "source"}
+                                                                     and isinstance(entry["value"], str) and source(entry["source"]) for entry in item)
+    if not isinstance(item, dict):
+        return False
+    if rule == "limit":
+        if set(item) != {"min", "max", "minSource", "maxSource", "value"} or not is_number(item["value"]):
+            return False
+        def bound(name, origin, minimum):
+            if item[name] is None:
+                return item[origin] is None
+            return source(item[origin]) and is_number(item[name]) and (item[name] <= item["value"] if minimum else item["value"] <= item[name])
+        return bound("min", "minSource", True) and bound("max", "maxSource", False)
+    return set(item) <= {"source", "value", "locked"} and isinstance(item.get("locked", False), bool) and source(item.get("source")) \
+        and "value" in item and gw_scalar(field, item["value"])
+
+def gw_diagnostic_value(field, item):
+    if field.get("private") is True:
+        return isinstance(item, dict) and set(item) == {"private", "set"} and item["private"] is True and isinstance(item["set"], bool)
+    if "perResource" in field:
+        return isinstance(item, dict) and set(item) == {"byResource"} and isinstance(item["byResource"], dict) and len(item["byResource"]) <= 10000 \
+            and all(resource and len(resource) <= 256 and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in resource) and gw_resolved(field, value)
+                    for resource, value in item["byResource"].items())
+    return gw_resolved(field, item)
+
+def gw_diagnosis(body):
+    """Exactly values, with every declared setting, each in the shape of its declaration."""
+    fields = declared()
+    return isinstance(body, dict) and set(body) == {"values"} and isinstance(body["values"], dict) and len(body["values"]) == len(fields) \
+        and all(field["id"] in body["values"] and gw_diagnostic_value(field, body["values"][field["id"]]) for field in fields)
+
+def levels_conformance():
+    """Mail's settings answers in exactly the shapes that the platform's administrative Gateway passes on."""
+    account = load_state()["account"]
+    by_id = {field["id"]: field for field in declared()}
+    assert len(by_id) == 11
+    # The checks themselves refuse what must not pass.
+    assert not gw_diagnostic_value(by_id[MARK], True) and gw_diagnostic_value(by_id[MARK], {"value": True, "source": "personal"})
+    assert not gw_diagnostic_value(by_id[MARK], {"value": True, "source": "server"}) and not gw_diagnostic_value(by_id[UNDO], {"value": "5", "source": "personal"})
+    assert not gw_diagnostic_value(by_id[SIGNATURES], {"private": True, "set": True, "value": []}) and not gw_diagnostic_value(by_id[SIGNATURES], None)
+    assert not gw_diagnostic_value(by_id[RETENTION], {"min": None, "max": 5, "minSource": None, "maxSource": "server", "value": 5})
+    assert not gw_diagnostic_value(by_id[RETENTION], {"byResource": {"a": {"min": None, "max": 5, "minSource": None, "maxSource": "server", "value": 6}}})
+    assert not gw_document({"revision": 1, "values": {MARK: True}}, "server") and not gw_document({"revision": 1, "values": {}, "inherited": {}}, "organization")
+    assert not gw_document({"revision": 1, "values": {RETENTION: {"byResource": {}}}}, "server") and not gw_document({"revision": 1, "values": {NOTIFY: True}}, "server")
+    assert not gw_conflict({"code": "STALE_REVISION", "message": "x"}, "server") and not gw_conflict({"code": "CONFLICT"}, "server")
+    assert not gw_conflict({"code": "LIMIT_CONFIRMATION_REQUIRED", "confirmation": "x", "organizations": ["a"]}, "organization")
+
+    # Values at every level, of every rule.
+    answers = [("server", change(SERVER, {BLOCKED: ["conform-server.test"], DOMAINS: ["example.test"], RETENTION: {"max": 90}, NOTIFY: {"value": True}})),
+               ("organization", change(ORGANIZATION, {BLOCKED: ["conform-organization.test"], DOMAINS: ["example.test"], RETENTION: {"max": 60},
+                                                      NOTIFY: {"value": False, "locked": True}}, **olivia)),
+               ("organization", change(ORGANIZATION, {RETENTION: {"max": 30}}, **second))]
+    change(MINE, {MARK: False})
+    change(MINE, {UNDO: 5})
+    mine = preferences()
+    preferences(value=dict(mine["value"], defaultAccount=account), revision=mine["revision"])
+    answers += [("server", api("GET", SERVER)), ("organization", api("GET", ORGANIZATION)), ("organization", api("GET", ORGANIZATION, **olivia)),
+                ("organization", api("GET", ORGANIZATION, **second))]
+    for level, body in answers:
+        assert gw_document(body, level), (level, body)
+    # (D) The inherited server layers are not built: with the header the organization read is the ordinary snapshot.
+    assert api("GET", ORGANIZATION, headers={"X-FP-Include-Inherited": "server"}) == api("GET", ORGANIZATION)
+    print(f"PASS {len(answers)} answers to reads and writes of the server and organization levels are exactly a revision and the values of settings"
+          " declared at that level, each in the shape of its rule")
+
+    server, organization = api("GET", SERVER), api("GET", ORGANIZATION, **olivia)
+    used = dict(revision=server["revision"], requestId=str(uuid4()), values={BLOCKED: ["conform-server.test"]})
+    api("PUT", SERVER, used)
+    conflicts = [("server", api("PUT", SERVER, dict(used, requestId=str(uuid4())), expected=409)),
+                 ("server", api("PUT", SERVER, dict(used, values={BLOCKED: []}), expected=409)),
+                 ("server", change(SERVER, {RETENTION: {"max": 45}}, expected=409)),
+                 ("organization", api("PUT", ORGANIZATION, dict(revision=organization["revision"] + 7, requestId=str(uuid4()), values={BLOCKED: []}), expected=409, **olivia)),
+                 ("organization", change(ORGANIZATION, {RETENTION: {"max": 91}}, expected=409, **olivia))]
+    assert [body["code"] for _, body in conflicts] == ["STALE_REVISION", "REQUEST_ID_REUSED", "LIMIT_CONFIRMATION_REQUIRED", "STALE_REVISION", "LIMIT_CONFLICT"], conflicts
+    for level, body in conflicts:
+        assert gw_conflict(body, level), (level, body)
+    print("PASS every conflict of the server and organization routes is exactly its contract shape: a code alone, a code with the permitted range,"
+          " or at the server level a code with a confirmation and the affected organizations")
+
+    # Diagnosis: every declared setting, in the shape of its declaration. The effective settings use the same shapes.
+    table = {}
+    for member in (alice_actor, other_actor):
+        body = api("GET", diagnosis_of(member))
+        for field in declared():
+            item = body.get("values", {}).get(field["id"], "missing")
+            assert item != "missing" and gw_diagnostic_value(field, item), (member, field["id"], item)
+            table.setdefault(field["id"], item)
+        assert gw_diagnosis(body), body
+        own = api("GET", "/settings/effective", who=member)["values"]
+        assert all(setting in by_id and gw_diagnostic_value(by_id[setting], item) for setting, item in own.items()), own
+        assert {setting: body["values"][setting] for setting in own} == own
+    hers = api("GET", diagnosis_of(alice_actor))["values"]
+    assert hers[MARK] == {"value": False, "source": "personal"} and hers[UNDO] == {"value": 5, "source": "personal"} and hers[ADVANCE] is None, hers
+    assert hers["org.fuzzypeanut.mail.default-account"] == {"value": account, "source": "personal"}, hers
+    assert hers[NOTIFY] == {"value": False, "source": "organization", "locked": True}
+    rules = [rule["id"] for rule in api("GET", "/rules", params={"account": account})["rules"]]
+    listed = hers["org.fuzzypeanut.mail.rules"]["byResource"]
+    assert account in listed and set(listed) == set(hers[RETENTION]["byResource"]), listed
+    assert (listed[account] or {"value": [], "source": "personal"}) == {"value": rules, "source": "personal"}, (listed, rules)
+    for setting in sorted(table):
+        print(f"SHAPE {setting} {json.dumps(table[setting])[:160]}")
+    print("PASS a diagnosis holds every one of the 11 declared settings in the shape of its declaration: a private one only as a marker, one"
+          " kept for each account by account, a setting without a rule as a value with its source or null, never a bare value")
+
+    preferences(value=dict(preferences()["value"], defaultAccount=mine["value"].get("defaultAccount")), revision=preferences()["revision"])
+    change(MINE, {MARK: None})
+    change(MINE, {UNDO: None})
+    everything = {BLOCKED: None, DOMAINS: None, RETENTION: None, NOTIFY: None}
+    assert change(ORGANIZATION, everything, **olivia)["values"] == {} and change(ORGANIZATION, {RETENTION: None}, **second)["values"] == {}
+    assert change(SERVER, everything)["values"] == {}
+
+def levels_confirm():
+    """A server limit below what organizations have stored: the server administrator is shown which organizations and has
+    to confirm exactly that change (settings v1; the owner's decision of 2026-12-24). Alice and Olivia are both server
+    administrators here."""
+    state = load_state()
+    # The private mailbox exists once the levels phase has run; a run of this phase alone has only the first account.
+    account, home = state["account"], state.get("home")
+    days = lambda mailbox, **who: effective(RETENTION, **who)["byResource"][mailbox]
+    snapshots = lambda: (api("GET", SERVER), api("GET", ORGANIZATION), api("GET", ORGANIZATION, **second))
+    limit = lambda value: {RETENTION: {"max": value}}
+    def challenged(body, organizations, **who):
+        """The write is answered with a challenge in exactly the contract's shape, for these organizations."""
+        answer = api("PUT", SERVER, body, expected=(200, 409), **who)
+        assert set(answer) == {"code", "confirmation", "organizations"} and answer["code"] == "LIMIT_CONFIRMATION_REQUIRED", \
+            f"a server limit that overrides organizations was not held for confirmation: {answer}"
+        assert answer["organizations"] == organizations, answer
+        assert isinstance(answer["confirmation"], str) and answer["confirmation"], answer
+        return answer["confirmation"]
+    assert change(SERVER, limit(90))["values"][RETENTION] == {"max": 90}
+    assert change(ORGANIZATION, limit(60), **olivia)["values"][RETENTION] == {"max": 60}
+    assert change(ORGANIZATION, limit(30), **second)["values"][RETENTION] == {"max": 30}
+    # A server limit that is below no organization's needs no confirmation: equal to one, and above the other.
+    assert change(SERVER, limit(60))["values"][RETENTION] == {"max": 60}
+    before = snapshots()
+
+    request = dict(revision=before[0]["revision"], requestId=str(uuid4()), values=limit(45))
+    issued = challenged(request, ["org-first"])
+    assert challenged(request, ["org-first"]) == issued, "the same request gets the same challenge: it was not recorded as answered"
+    # The challenge belongs to the change, not to the request: another request for the same change gets the same one.
+    assert challenged(dict(request, requestId=str(uuid4())), ["org-first"]) == issued
+    # Every organization with a higher limit, sorted, each once.
+    assert challenged(dict(request, requestId=str(uuid4()), values=limit(20)), ["org-first", "org-second"]) != issued
+    assert snapshots() == before, "a write that needs a confirmation changed something"
+    print("PASS a server limit below an organization's stored limit was answered with exactly code, confirmation and the affected organizations,"
+          " sorted, and changed nothing; a limit below none needed no confirmation")
+
+    # Only the server route discloses organizations. An organization's own conflict names the permitted range and no more,
+    # and neither the organization nor the personal route takes a confirmation.
+    assert change(ORGANIZATION, limit(61), expected=409, **olivia) == {"code": "LIMIT_CONFLICT", "min": None, "max": 60}
+    assert change(ORGANIZATION, limit(61), expected=409, **second) == {"code": "LIMIT_CONFLICT", "min": None, "max": 60}
+    for path, values, who in ((ORGANIZATION, limit(50), olivia), (ORGANIZATION, limit(61), olivia), (MINE, {MARK: True}, {})):
+        revision = api("GET", path, **who)["revision"]
+        api("PUT", path, dict(revision=revision, requestId=str(uuid4()), values=values, confirmation=issued), expected=400, **who)
+    for text in (api("GET", ORGANIZATION, raw=True, **olivia), api("GET", ORGANIZATION, raw=True, **second)):
+        assert b"organizations" not in text and b"org-" not in text, text
+    assert snapshots() == before
+    print("PASS the organization route named no organization: its limit conflict held only the permitted range, and a confirmation was refused"
+          " on the organization and personal routes")
+
+    # The confirmation fits one change only.
+    confirmed = dict(request, confirmation=issued)
+    reuse = "a confirmation was accepted for a change it was not issued for: "
+    def not_accepted(body, organizations, why, fresh=True, **who):
+        answer = api("PUT", SERVER, body, expected=(200, 409), **who)
+        assert answer.get("code") == "LIMIT_CONFIRMATION_REQUIRED" and answer["organizations"] == organizations, reuse + why + f" {answer}"
+        assert set(answer) == {"code", "confirmation", "organizations"} and (answer["confirmation"] != issued) == fresh, reuse + why + f" {answer}"
+    not_accepted(dict(confirmed, values=limit(44)), ["org-first"], "another value")
+    not_accepted(dict(confirmed, values=dict(limit(45), **{BLOCKED: ["more.test"]})), ["org-first"], "more values")
+    not_accepted(confirmed, ["org-first"], "another administrator", **olivia)
+    not_accepted(dict(request, confirmation="0" * 64), ["org-first"], "a made-up confirmation", fresh=False)
+    for malformed in ("", 5, ["x"], {"confirmation": issued}, "x" * 129):
+        api("PUT", SERVER, dict(request, confirmation=malformed), expected=400)
+    # A confirmation that a write does not need confirms something else.
+    api("PUT", SERVER, dict(request, requestId=str(uuid4()), values=limit(60), confirmation=issued), expected=400)
+    api("PUT", SERVER, dict(request, requestId=str(uuid4()), values={BLOCKED: ["more.test"]}, confirmation=issued), expected=400)
+    assert snapshots() == before
+    # The affected organization lowered its limit, still above the proposal: the set is the same, its settings are not.
+    assert change(ORGANIZATION, limit(50), **olivia)["values"][RETENTION] == {"max": 50}
+    not_accepted(confirmed, ["org-first"], "after the affected organization changed its limit")
+    # Another organization raised its limit above the proposal: the set changed.
+    assert change(ORGANIZATION, limit(50), **second)["values"][RETENTION] == {"max": 50}
+    not_accepted(confirmed, ["org-first", "org-second"], "after another organization raised its limit")
+    assert change(ORGANIZATION, limit(30), **second)["values"][RETENTION] == {"max": 30}
+    not_accepted(confirmed, ["org-first"], "after the set of affected organizations changed and changed back")
+    assert api("GET", SERVER) == before[0]
+    # The server's revision moved: the write is stale before anything else, with or without the confirmation.
+    moved = change(SERVER, {BLOCKED: ["moved.test"]})
+    assert api("PUT", SERVER, confirmed, expected=409) == {"code": "STALE_REVISION"}
+    assert api("PUT", SERVER, request, expected=409) == {"code": "STALE_REVISION"}
+    not_accepted(dict(confirmed, revision=moved["revision"]), ["org-first"], "after the server's revision moved")
+    assert api("GET", SERVER) == moved
+    print("PASS a confirmation was not accepted for other values, from another administrator, after an organization"
+          " changed its limit, after the affected set changed, or after the server's revision moved; a made-up one neither; nothing was written")
+
+    # Confirmed: the limit applies. The confirming write is a new request, with a fresh request ID, for the same revision
+    # and values (settings v1). The organization's stored limit stays as it chose it; the server's lower one is in effect.
+    request = dict(revision=moved["revision"], requestId=str(uuid4()), values=limit(45))
+    confirmed = dict(request, requestId=str(uuid4()), confirmation=challenged(request, ["org-first"]))
+    applied = api("PUT", SERVER, confirmed)
+    assert applied == {"revision": moved["revision"] + 1, "values": dict(moved["values"], **limit(45))}, applied
+    assert api("GET", SERVER) == applied
+    assert api("GET", ORGANIZATION)["values"][RETENTION] == {"max": 50}, "the organization's stored limit was changed"
+    chosen = account_status(account)["retentionDays"]
+    assert days(account) == {"min": None, "max": 45, "minSource": None, "maxSource": "server", "value": min(chosen or 45, 45)}, days(account)
+    assert home is None or days(home) == {"min": None, "max": 45, "minSource": None, "maxSource": "server", "value": 45}, days(home)
+    # An organization below the server's limit keeps its own.
+    assert api("GET", ORGANIZATION, **second)["values"][RETENTION] == {"max": 30}
+    # A new organization limit has to be within the server's again.
+    assert change(ORGANIZATION, limit(50), expected=409, **olivia) == {"code": "LIMIT_CONFLICT", "min": None, "max": 45}
+    # Replay: the exact request, confirmation included, gets the stored answer, also from now on.
+    assert api("PUT", SERVER, confirmed) == applied
+    assert api("PUT", SERVER, dict(request, requestId=confirmed["requestId"]), expected=409) == {"code": "REQUEST_ID_REUSED"}
+    assert api("PUT", SERVER, dict(confirmed, confirmation="0" * 64), expected=409) == {"code": "REQUEST_ID_REUSED"}
+    assert api("PUT", SERVER, request, expected=409) == {"code": "STALE_REVISION"}, "the request that was only challenged was never recorded"
+    assert api("PUT", SERVER, dict(confirmed, requestId=str(uuid4())), expected=409) == {"code": "STALE_REVISION"}
+    assert api("GET", SERVER) == applied
+    print("PASS with its confirmation, under a fresh request ID, the server limit was applied: a member of the affected organization has the server's limit in effect, the"
+          " organization's stored limit is unchanged, and an exact retry got the stored answer")
+
+    everything = {BLOCKED: None, RETENTION: None}
+    assert change(ORGANIZATION, everything, **olivia)["values"] == {} and change(ORGANIZATION, everything, **second)["values"] == {}
+    assert change(SERVER, everything)["values"] == {}
+
 def levels_cleared():
     """Granted again: nothing changed meanwhile. Then every level is cleared, so that the phases after this one start without them."""
     state = load_state()
@@ -3235,7 +3519,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load,
               levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
-              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
+              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
               levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
               levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
 if __name__ == "__main__":
