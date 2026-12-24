@@ -17,6 +17,7 @@ mod rules;
 mod scheduling;
 mod secret;
 mod send;
+mod settings;
 mod smtp;
 mod sync;
 
@@ -275,6 +276,10 @@ async fn main() -> Result<()> {
             .layer(DefaultBodyLimit::max(3 * 1024 * 1024)))
         .route(&route("/rules"), get(rules::read).put(rules::write))
         .route(&route("/preferences"), get(preferences::read).put(preferences::write))
+        // Settings v1: the member's own personal level (up to 10,000 entries per list) and own effective settings.
+        .route(&route("/settings/personal"), get(settings::personal).put(settings::write_personal)
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
+        .route(&route("/settings/effective"), get(settings::effective))
         .route(&route("/send"), post(send::send))
         .route(&route("/submissions"), get(send::list))
         .route(&route("/submission/cancel"), post(send::cancel))

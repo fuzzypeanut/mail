@@ -194,37 +194,60 @@ pub async fn store(connection: &mut Connection, uids: &[u32], change: &str) -> R
     within(async { connection.session.uid_store(&set, change).await?.try_collect::<Vec<_>>().await }).await.map(|_| ())
 }
 
+/// How messages may leave a mailbox once they carry the deleted flag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Removal {
+    /// These messages and no others: UID EXPUNGE, which needs UIDPLUS. Without it the call fails before it changes
+    /// anything. For everything Mail does on its own, such as rules and blocked senders.
+    Targeted,
+    /// Without UIDPLUS, EXPUNGE, which removes every message in the mailbox that is marked deleted, whoever marked it
+    /// (RFC 4315, section 2.1). Only for what a member asked for.
+    Mailbox,
+}
+
+/// Whether the server can remove messages in the way asked for.
+fn removable(uidplus: bool, removal: Removal) -> bool { uidplus || removal == Removal::Mailbox }
+
+impl Connection {
+    /// Whether a move can take exactly the moved messages out of the source mailbox: with MOVE, or with UID EXPUNGE.
+    pub fn moves_exactly(&self) -> bool { self.move_supported || removable(self.uidplus, Removal::Targeted) }
+}
+
 /// Move messages. `confirm` runs before each command that changes the server: MOVE, or without it COPY, the deleted flag
-/// and EXPUNGE, so that a caller that has lost the right to change the mailbox stops between them.
-pub async fn move_to<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32], target: &str,
+/// and the expunge, so that a caller that has lost the right to change the mailbox stops between them. A move that
+/// `removal` does not allow on this server fails before the COPY.
+pub async fn move_to<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32], target: &str, removal: Removal,
     mut confirm: impl FnMut() -> F) -> Result<(), Failure>
 {
     if uids.is_empty() { return Ok(()) }
     let set = uid_set(uids);
+    if !connection.move_supported && !removable(connection.uidplus, removal) { return Err(Failure::Protocol) }
     confirm().await?;
     if connection.move_supported {
         return within(connection.session.uid_mv(&set, target)).await;
     }
     within(connection.session.uid_copy(&set, target)).await?;
-    remove(connection, uids, confirm).await
+    remove(connection, uids, removal, confirm).await
 }
 
-/// Mark deleted and expunge only these UIDs where UIDPLUS allows it.
+/// What a member asked for: mark deleted and expunge these UIDs, and only these where UIDPLUS allows it.
 pub async fn expunge(connection: &mut Connection, uids: &[u32]) -> Result<(), Failure> {
-    remove(connection, uids, || async { Ok(()) }).await
+    remove(connection, uids, Removal::Mailbox, || async { Ok(()) }).await
 }
 
-/// Mark deleted and expunge these UIDs, running `confirm` before each command.
+/// Mark deleted and expunge exactly these UIDs, running `confirm` before each command. Fails, with nothing changed, on a
+/// server without UIDPLUS.
 pub async fn delete_confirmed<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32],
     confirm: impl FnMut() -> F) -> Result<(), Failure>
 {
     if uids.is_empty() { return Ok(()) }
-    remove(connection, uids, confirm).await
+    remove(connection, uids, Removal::Targeted, confirm).await
 }
 
-async fn remove<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32],
+async fn remove<F: Future<Output = Result<(), Failure>>>(connection: &mut Connection, uids: &[u32], removal: Removal,
     mut confirm: impl FnMut() -> F) -> Result<(), Failure>
 {
+    if !removable(connection.uidplus, removal) { return Err(Failure::Protocol) }
     let set = uid_set(uids);
     confirm().await?;
     store(connection, uids, "+FLAGS.SILENT (\\Deleted)").await?;
@@ -332,6 +355,11 @@ mod tests {
             assert_eq!(decode_utf7(&encode_utf7(name)), name);
         }
         assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+    }
+    #[test]
+    fn only_a_members_own_request_may_expunge_the_mailbox() {
+        assert!(removable(true, Removal::Targeted) && removable(true, Removal::Mailbox) && removable(false, Removal::Mailbox));
+        assert!(!removable(false, Removal::Targeted), "without UIDPLUS, EXPUNGE would remove other messages marked deleted");
     }
     #[test]
     fn uid_sets() {

@@ -219,13 +219,14 @@ pub async fn replies(State(app): State<Arc<App>>, headers: HeaderMap, Query(page
     ok(json!({"items": items, "next": next.to_string()}))
 }
 
-/// Record attendance claims from a cached Inbox message, inside the caller's body-caching transaction.
+/// Record attendance claims from a cached Inbox message, inside the caller's body-caching transaction. A message from a
+/// blocked sender is never passed to Calendar, even while its move to Junk is still outstanding (PRD 0067 B-12).
 pub async fn record(tx: &mut sqlx::PgConnection, message: Uuid, raw: &[u8]) -> Result<(), sqlx::Error> {
     let Some(parsed) = mime::parse(raw) else { return Ok(()) };
     let Some(text) = parsed.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text()) else { return Ok(()) };
     if text.len() > invite::MAX_INCOMING { return Ok(()) }
     let Some((account, email)) = sqlx::query_as::<_, (Uuid, String)>("SELECT m.account_id, a.email FROM message m
-        JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id WHERE m.id=$1 AND f.role='inbox'")
+        JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id WHERE m.id=$1 AND f.role='inbox' AND NOT m.blocked")
         .bind(message).fetch_optional(&mut *tx).await? else { return Ok(()) };
     let from = mime::summarize(raw).from.address.trim().to_ascii_lowercase();
     let organizer = email.to_ascii_lowercase();

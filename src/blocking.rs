@@ -1,8 +1,10 @@
-//! Blocked senders (PRD 0067): what an entry matches, and which levels block an address. Storage, permissions and moving
-//! mail to Junk follow with the settings contract of PRD 0066.
-#![cfg_attr(not(test), expect(dead_code, reason = "used once settings v1 (PRD 0066) stores the lists"))]
+//! Blocked senders (PRD 0067): what an entry matches, which lists apply to a mailbox, and which levels block an address.
+//! Only the personal level is stored so far (`settings`); the server and organization levels join `levels` once Mail can
+//! verify the platform's settings permissions. Synchronization and the effective settings both read the lists from `levels`.
 
 use std::collections::BTreeSet;
+use fuzzypeanut_sdk::settings::Layers;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level { Server, Organization, Personal }
@@ -45,6 +47,22 @@ fn candidates(address: &str) -> Vec<String> {
     }
 }
 
+/// The member's personal list in an organization, in the member's order. None if the member has not set it.
+pub async fn personal<'e>(db: impl sqlx::PgExecutor<'e>, organization: &str, member: Uuid) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let row: Option<(bool, Vec<String>)> = sqlx::query_as("SELECT s.blocked_senders_set,
+            coalesce(array_agg(b.entry ORDER BY b.position) FILTER (WHERE b.entry IS NOT NULL), '{}')
+        FROM personal_setting s LEFT JOIN personal_blocked_sender b ON b.organization=s.organization AND b.actor=s.actor
+        WHERE s.organization=$1 AND s.actor=$2 GROUP BY s.blocked_senders_set")
+        .bind(organization).bind(member).fetch_optional(db).await?;
+    Ok(row.and_then(|(set, entries)| set.then_some(entries)))
+}
+
+/// The stored lists of every level that apply to the mailboxes `owner` owns in `organization`. In a shared mailbox that is
+/// the owner's personal list, never a delegate's (B-5). The server and organization levels are not stored yet.
+pub async fn levels(db: &sqlx::PgPool, organization: &str, owner: Uuid) -> Result<Layers<Vec<String>>, sqlx::Error> {
+    Ok(Layers { server: None, organization: None, personal: personal(db, organization, owner).await? })
+}
+
 /// The lists that apply to a mailbox, one for each level.
 #[derive(Default)]
 pub struct Lists { server: BTreeSet<String>, organization: BTreeSet<String>, personal: BTreeSet<String> }
@@ -54,6 +72,12 @@ impl Lists {
     pub fn new(server: Vec<String>, organization: Vec<String>, personal: Vec<String>) -> Lists {
         Lists { server: server.into_iter().collect(), organization: organization.into_iter().collect(), personal: personal.into_iter().collect() }
     }
+
+    pub fn from_levels(levels: Layers<Vec<String>>) -> Lists {
+        Lists::new(levels.server.unwrap_or_default(), levels.organization.unwrap_or_default(), levels.personal.unwrap_or_default())
+    }
+
+    pub fn is_empty(&self) -> bool { self.server.is_empty() && self.organization.is_empty() && self.personal.is_empty() }
 
     /// Every entry that blocks one of the From addresses, with its level. All levels add together.
     pub fn blocking<'a>(&self, from: impl IntoIterator<Item = &'a str>) -> Vec<(Level, String)> {
