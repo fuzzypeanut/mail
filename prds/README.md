@@ -9,6 +9,7 @@ Product requirements for Mail. They were moved here from the [platform repositor
 ### Hosting engines (proposed)
 
 - [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. It proposes changes to recorded decisions and waits for the owner's answers. The number is not yet in the platform index.
+  - [Engine A licence review](0093-engine-a-licence-review.md): evidence for the 0093 licence gate from the three pinned images, with findings and the owner's open decisions. It approves nothing.
 
 ### Native hosting parity roadmap (proposed)
 

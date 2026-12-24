@@ -2,7 +2,8 @@
 # PRD 0072 traceability (MAIL-0072-01 inventory, structural half of MAIL-0072-04). Everything runs in pinned
 # containers; the host needs only Docker and bash.
 #   bash tests/parity.sh              checker self-tests, the traceability checker, and the reproducibility check
-#   bash tests/parity.sh --no-reproduce   skip regenerating the inventory from the reference oracles
+#   bash tests/parity.sh --no-reproduce   skip regenerating the inventory and the PRD 0093 licence inventory from the
+#                                         pinned reference images
 # The checker prints COUNT and GATE lines. GATE items (the PRD 0072 completion gate) are reported, not enforced here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,4 +14,6 @@ echo "PASS traceability checker self-tests"
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/check.py /mail
 if [ "${1:-}" != --no-reproduce ]; then
   bash tools/parity-inventory.sh --check
+  # PRD 0093 licence gate evidence: the licence inventory of the three pinned Engine A images. It records, it approves nothing.
+  bash tools/engine-licences.sh --check
 fi
