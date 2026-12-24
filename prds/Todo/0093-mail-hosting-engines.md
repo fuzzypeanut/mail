@@ -19,8 +19,8 @@ Everything below this section is *proposed* unless it repeats one of these four 
 
 - Mail connects members to mailboxes hosted elsewhere, over IMAP and SMTP. It runs no mail server.
 - The recorded direction of 2026-12-22 is native Rust hosting with "no runtime dependency on their daemons". The three programs are allowed only as disposable test oracles. This PRD reverses that for Engine A.
-- [parity/baseline.json](../../parity/baseline.json) pins the reference versions: Postfix 3.11.8, Dovecot CE 2.4.5 with Pigeonhole 2.4.5, and Rspamd 4.3.4, for `linux/amd64`. The file says these pins are the inventory baseline, not an owner decision.
-- [parity/inventory](../../parity/inventory) lists 3,644 identifiers taken from those pinned programs: 1,197 for Postfix, 1,186 for Dovecot and 1,261 for Rspamd. Only names, kinds and value types are recorded.
+- [parity/baseline.json](../../parity/baseline.json) pins the reference versions: Postfix 3.11.8, Dovecot CE 2.4.5 with Pigeonhole 2.4.5, and Rspamd 4.3.4, for `linux/amd64`. Owner decision 1 chose these versions for Engine A's first slice. For Engine B they are the inventory baseline only, until the open PRD 0072 questions are answered.
+- [parity/inventory](../../parity/inventory) lists 5,122 identifiers taken from those pinned programs: 1,237 for Postfix, 1,399 for Dovecot and 2,486 for Rspamd. Only names, kinds and value types are recorded.
 - [0067](0067-mail-settings-and-blocked-senders.md) defines blocked senders at server, organization and personal level for external mailboxes. It files blocked mail in Junk, because the provider has already accepted it.
 - [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) defines the three settings levels. It keeps secrets, network access and approved providers in the operator's configuration.
 - The platform adds no public listener for an ordinary plugin. SMTP and IMAP need explicit authorized configuration ([ADR 015](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/networking-adr.md)). Outbound traffic is denied unless the operator approves the destination ([security baseline](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/security.md)).
@@ -324,6 +324,8 @@ No engine image is built into a release, published or recommended to operators b
 | Each image's base system and packages | The image's package list | Whether pulling an unmodified upstream image by digest counts as "shipped in first-party artifacts or bundled by default" under the [dependency licensing policy](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/licenses/README.md#dependency-licensing-policy) |
 
 The review also checks the use of the three names in the interface and documentation. Its result is recorded under the platform's licence documents, with any exception approved there.
+
+Evidence so far, with nothing approved: [Engine A licence review](../0093-engine-a-licence-review.md) and the generated inventory in [parity/engine-licences](../../parity/engine-licences/summary.generated.md) (`bash tools/engine-licences.sh --check`). The gate stays closed until the conditions listed there are met and the owner has decided the points it leaves open.
 
 ## Requirements
 
