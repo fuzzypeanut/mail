@@ -119,8 +119,23 @@ try {
   await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
   await shell.getByText(`Disabled ${plugin.name}.`, {exact: true}).waitFor()
   await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
-  await shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
-    .getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
+  const uninstallDialog = shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
+  const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})
+  const rejected = shell.getByText('Uninstall was rejected. Review the current plugin status.', {exact: true})
+  // Confirms in the dialog and returns what identifies the command, so that a replay can be compared with the original.
+  async function confirmUninstall() {
+    const [request] = await Promise.all([
+      shell.waitForRequest(r => r.method() === 'PUT' && r.url() === `${admin}/api/v1/admin/plugins/uninstall`),
+      uninstallDialog.getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
+    ])
+    const headers = request.headers()
+    assert.equal(headers['x-fp-organization'], organization)
+    assert.deepEqual(request.postDataJSON(), {pluginId: plugin.pluginId})
+    assert.ok(headers['idempotency-key'] && headers['if-match'])
+    return {key: headers['idempotency-key'], generation: headers['if-match']}
+  }
+  const original = await confirmUninstall()
+  let retried = false
   // Until the controller has removed the workload, the Registry reports the uninstall's cleanup as pending.
   const retained = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: plugin.pluginId})
   const deadline = Date.now() + 600_000
@@ -130,6 +145,15 @@ try {
       throw new Error('Mail was not uninstalled. Manage plugins shows: ' + await shell.locator('body').innerText())
     }
     await new Promise(resolve => setTimeout(resolve, 3000))
+    assert.equal(await rejected.isVisible(), false, 'uninstall rejected')
+    if (await uncertain.isVisible()) {
+      // A lost response leaves the command in the dialog and no cleanup row appears. The same command is sent once more,
+      // as a person would with the dialog's own button. A second unconfirmed result fails.
+      assert.equal(retried, false, 'uninstall still unconfirmed after replay')
+      retried = true
+      assert.deepEqual(await confirmUninstall(), original, 'replay must reuse the key and generation')
+      continue
+    }
     const check = retained.getByRole('button', {name: `Check uninstall for ${plugin.pluginId}`, exact: true})
     if (await check.count()) await check.click()
     else if (!await retained.count()) {
@@ -137,7 +161,7 @@ try {
       await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
     }
   }
-  assert.equal(await shell.getByText('Uninstall was rejected. Review the current plugin status.').count(), 0)
+  assert.equal(await rejected.count(), 0)
   pass(`the platform's own Mail build was disabled and uninstalled with its data retained in the Administrative Shell`)
 
   await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
