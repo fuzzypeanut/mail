@@ -2338,12 +2338,14 @@ def blocking():
     arrivals = [("Blocked domain", ["Spam <offers@mail.spam.test>"]), ("Blocked address", ["Carol Example <CAROL@example.test>"]),
                 ("URGENT blocked", ["Spam <x@spam.test>"]), ("Two authors", ["Bob Example <bob@example.test>, Spam <x@spam.test>"]),
                 ("Second From", ["Bob Example <bob@example.test>", "Spam <y@spam.test>"]),
-                ("URGENT allowed", ["Not spam <x@notspam.test>"]), ("Delegate block", ["Erin Example <erin@example.test>"])]
+                ("URGENT allowed", ["Not spam <x@notspam.test>"]), ("Delegate block", ["Erin Example <erin@example.test>"]),
+                ("URGENT author 101", [",\r\n ".join([f"a{n}@notspam.test" for n in range(100)] + ["x@spam.test"])]),
+                ("URGENT hundred authors", [",\r\n ".join(f"a{n}@notspam.test" for n in range(101))])]
     for subject, senders in arrivals:
         submit_raw(raw_message(subject, senders), "alice@example.test")
     submit_raw(reply_from("Spam <x@spam.test>", "Accepted: blocked planning", "alice@example.test", "blocked-moved@example.test"), "alice@example.test")
-    blocked = {"Blocked domain", "Blocked address", "URGENT blocked", "Two authors", "Second From", "Accepted: blocked planning"}
-    kept = {"URGENT allowed", "Delegate block", "Before the block"}
+    blocked = {"Blocked domain", "Blocked address", "URGENT blocked", "Two authors", "Second From", "Accepted: blocked planning", "URGENT author 101"}
+    kept = {"URGENT allowed", "Delegate block", "Before the block", "URGENT hundred authors"}
     wait(lambda: on_server("alice", blocked | kept), "the messages at the server")
     settled(account)
     settled(account)
@@ -2352,8 +2354,9 @@ def blocking():
     assert sorted(s for s in junk if s in blocked) == sorted(blocked) and not blocked & set(inbox), (inbox, junk)
     assert kept <= set(inbox) and not kept & set(junk), (inbox, junk)
     flags = {m[2]["Subject"]: m[1] for m in server_messages("alice", "Junk")}
-    assert "\\Flagged" not in flags["URGENT blocked"], "a rule ran on blocked mail"
-    assert "\\Flagged" in {m[2]["Subject"]: m[1] for m in server_messages("alice")}["URGENT allowed"], "rules stopped for other mail"
+    assert "\\Flagged" not in flags["URGENT blocked"] and "\\Flagged" not in flags["URGENT author 101"], "a rule ran on blocked mail"
+    inbox_flags = {m[2]["Subject"]: m[1] for m in server_messages("alice")}
+    assert "\\Flagged" in inbox_flags["URGENT allowed"] and "\\Flagged" in inbox_flags["URGENT hundred authors"], "rules stopped for other mail"
     assert not blocked & {i["subject"] for i in all_pages({"view": "inbox"})}
     assert "blocked-moved@example.test" not in reply_uids()
     print("PASS new Inbox mail with any From on the owner's list moved to a newly created Junk before rules, rules ran only on other mail,"
