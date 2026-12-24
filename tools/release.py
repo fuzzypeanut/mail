@@ -2,7 +2,8 @@
 plus openssl.
 
 Run through tools/release.sh, in the pinned Python container. The formats are the platform's:
-PRD 0040 (a two-platform OCI index with BuildKit SBOM and provenance attestations, notice and Trivy referrers)
+PRD 0040 (a two-platform OCI index with BuildKit SBOM and provenance attestations, notice and Trivy referrers;
+during the pre-1.0 ARM64 pause, fuzzypeanut/fuzzypeanut#246, an explicit --architectures amd64 makes it AMD64 only)
 and the source index v1 of PRD 0031 (contracts/sources/v1.md), signed like plugin manifests: Ed25519 over the
 RFC 8785 (JCS) canonical bytes with only integrity.signature omitted, base64url without padding.
 
@@ -12,9 +13,14 @@ RFC 8785 (JCS) canonical bytes with only integrity.signature omitted, base64url 
       named by --image must be in the OCI layout --layout (release.sh stage merges it there).
   verify --package DIR --public-key PUB
       Recompute every file digest and verify the manifest signature, as the Registry does at admission.
-  merge AMD64_ARCHIVE ARM64_ARCHIVE LAYOUT TAG
-      Combine the two single-platform OCI archives of `release.sh image` into one OCI image layout whose index lists
-      both platforms with their SBOM and provenance attestations, tagged TAG. Prints the index digest.
+  --architectures amd64,arm64|amd64   (before the command; default amd64,arm64)
+      The platforms a release must hold, exactly: merge, referrers, source and mirrored refuse a missing platform and
+      an extra one. `amd64` is the temporary scope of fuzzypeanut/fuzzypeanut#246 and is accepted only for a
+      pre-1.0 development version (0.Y.Z-dev.N, or the dry run's 1.0.0-dryrun.N); any other value fails.
+  merge AMD64_ARCHIVE [ARM64_ARCHIVE] LAYOUT TAG
+      Combine the single-platform OCI archives of `release.sh image`, one per required architecture, into one OCI
+      image layout whose index lists each platform with its SBOM and provenance attestations, tagged TAG. Prints the
+      index digest.
   referrers [--missing] DISCOVERED
       Check `oras discover --format json` output: per platform, one notice bundle and one Trivy report. With
       --missing, print each one that is absent as "ARTIFACT_TYPE ARCH" instead.
@@ -24,6 +30,10 @@ RFC 8785 (JCS) canonical bytes with only integrity.signature omitted, base64url 
       (the signed package in --package, its image in --layout) after every version of --previous, a verified copy of
       the earlier tree, and DIR/blobs/sha256/<hex> holding every package file the index lists. A plugin keeps its
       newest 32 versions. Image blobs stay in the registry; `release.sh mirror` adds them for an offline copy.
+  mirrored --site DIR --layout DIR
+      Check the offline copy `release.sh mirror` made: DIR/blobs/sha256 holds the staged image index, which lists
+      exactly the required platforms, and every manifest, attestation, configuration and layer under it, each
+      matching its digest; and the source index lists that image with the same platforms.
   resign --site DIR --previous DIR --serial N --index-key KEY [--days N]
       Re-sign the previous tree with a new serial and expiry, changing nothing else.
   fetch URL DIR
@@ -37,6 +47,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +58,11 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHITECTURES = ("amd64", "arm64")
+# fuzzypeanut/fuzzypeanut#246: ARM64 builds are paused until stable 1.0. The default stays both architectures; only
+# an explicit scope narrows a release to AMD64, and only for a pre-1.0 development version, so a partial build can
+# never narrow a release by itself. After 1.0, delete the "amd64" scope and DEVELOPMENT.
+SCOPES = {"amd64,arm64": ARCHITECTURES, "amd64": ("amd64",)}
+DEVELOPMENT = re.compile(r"(0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev|1\.0\.0-dryrun)\.(0|[1-9][0-9]*)")
 INDEX = "application/vnd.oci.image.index.v1+json"
 NOTICES_TYPE = "application/vnd.fuzzypeanut.notices.v1+tar"
 TRIVY_TYPE = "application/vnd.fuzzypeanut.trivy.v1+json"
@@ -98,6 +114,26 @@ def blob(layout, descriptor):
     return content
 
 
+def scope(value, version=None):
+    """The architectures a release must hold, exactly. The reduced scope needs a pre-1.0 development version."""
+    if value not in SCOPES:
+        fail("the architectures must be amd64 or amd64,arm64 (FP_RELEASE_ARCHITECTURES)")
+    if version is not None and SCOPES[value] != ARCHITECTURES and not DEVELOPMENT.fullmatch(version):
+        fail(f"version {version} is not a pre-1.0 development release, so it needs both architectures "
+             "(fuzzypeanut/fuzzypeanut#246)")
+    return SCOPES[value]
+
+
+def linux_platforms(children, architectures, where):
+    """The digest of each linux platform among an index's children, which must be exactly the architectures."""
+    images = [(child["platform"].get("architecture"), child["digest"]) for child in children
+              if child.get("platform", {}).get("os") == "linux"]
+    if sorted(str(arch) for arch, _ in images) != sorted(architectures):
+        fail(f"{where}: expected exactly the platforms {', '.join('linux/' + a for a in architectures)}, found "
+             f"{', '.join(sorted('linux/' + str(arch) for arch, _ in images)) or 'none'}")
+    return dict(images)
+
+
 def platform_children(layout, archive, arch):
     with tarfile.open(archive) as source:
         top = json.loads(source.extractfile("index.json").read())
@@ -129,11 +165,15 @@ def platform_children(layout, archive, arch):
 
 
 def merge(args):
+    architectures = scope(args.architectures, args.tag)
+    if len(args.archives) != len(architectures):
+        fail(f"merge needs exactly one archive for each of {', '.join(architectures)}, got {len(args.archives)}")
     layout = Path(args.layout)
     (layout / "blobs" / "sha256").mkdir(parents=True)
     children = []
-    for arch, archive in zip(ARCHITECTURES, (args.amd64, args.arm64)):
+    for arch, archive in zip(architectures, args.archives, strict=True):
         children += platform_children(layout, archive, arch)
+    linux_platforms(children, architectures, "the merged index")
     content = json.dumps({"schemaVersion": 2, "mediaType": INDEX, "manifests": children,
                           "annotations": {"org.opencontainers.image.version": args.tag}},
                          separators=(",", ":")).encode()
@@ -150,7 +190,8 @@ def merge(args):
 def referrers(args):
     found = json.loads(Path(args.discovered).read_text()).get("referrers") or []
     seen = sorted((r.get("artifactType"), r.get("annotations", {}).get(PLATFORM)) for r in found)
-    expected = sorted((kind, f"linux/{arch}") for kind in (NOTICES_TYPE, TRIVY_TYPE) for arch in ARCHITECTURES)
+    expected = sorted((kind, f"linux/{arch}") for kind in (NOTICES_TYPE, TRIVY_TYPE)
+                      for arch in scope(args.architectures))
     if args.missing:
         for kind, platform in expected:
             if (kind, platform) not in seen:
@@ -254,6 +295,7 @@ def source(args):
     package = Path(args.package)
     manifest_bytes = (package / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
+    architectures = scope(args.architectures, manifest["version"])
     if args.previous:
         document = carried(args.previous, args.index_key, site, args.serial)
     else:
@@ -268,9 +310,7 @@ def source(args):
     top, = json.loads((layout / "index.json").read_text())["manifests"]
     if top["digest"] != service["image"]["digest"]:
         fail("the manifest does not name the staged image index")
-    children = json.loads(blob(layout, top))["manifests"]
-    platforms = {child["platform"]["architecture"]: child["digest"] for child in children
-                 if child.get("platform", {}).get("os") == "linux"}
+    platforms = linux_platforms(json.loads(blob(layout, top))["manifests"], architectures, "the staged image index")
     entry = {"version": manifest["version"], "manifest": store(site, manifest_bytes), "revoked": False,
              "images": [{"service": service["id"], "repository": service["image"]["repository"],
                          "index": {"digest": top["digest"], "size": top["size"]}, "platforms": platforms}],
@@ -294,6 +334,35 @@ def source(args):
     plugin["versions"] = (plugin["versions"] + [entry])[-VERSIONS:]
     document["plugins"].sort(key=lambda item: item["id"])
     sign(document, args.index_key, site, args.serial, args.days)
+
+
+def mirrored(args):
+    site, layout = Path(args.site), Path(args.layout)
+    top, = json.loads((layout / "index.json").read_text())["manifests"]
+    entries = [(version, image) for plugin in json.loads((site / "index.json").read_text())["plugins"]
+               for version in plugin["versions"] for image in version["images"]
+               if image["index"]["digest"] == top["digest"]]
+    if not entries:
+        fail("the source index does not list the staged image index")
+    architectures = scope(args.architectures)
+    for version, _ in entries:
+        scope(args.architectures, version["version"])
+
+    def held(descriptor):
+        stored(site, descriptor["digest"])
+        return blob(site, descriptor)
+    children = json.loads(held(top))["manifests"]
+    platforms = linux_platforms(children, architectures, "the offline copy")
+    for _, image in entries:
+        if image["platforms"] != platforms:
+            fail("the source index and the offline copy name different platforms")
+    count = 1
+    for child in children:
+        manifest = json.loads(held(child))
+        for descriptor in [manifest["config"], *manifest["layers"]]:
+            held(descriptor)
+        count += 2 + len(manifest["layers"])
+    print(f"PASS the offline copy holds {', '.join('linux/' + a for a in architectures)}: {count} blobs match")
 
 
 def resign(args):
@@ -398,6 +467,8 @@ def verify(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--architectures", default="amd64,arm64",
+                        help="the platforms the release must hold, exactly: amd64,arm64 (default) or amd64")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("package")
     for name in ("--image", "--frontend", "--version", "--key", "--key-id", "--layout", "--out"):
@@ -406,7 +477,8 @@ def main():
     command.add_argument("--package", required=True)
     command.add_argument("--public-key", required=True)
     command = commands.add_parser("merge")
-    for name in ("amd64", "arm64", "layout", "tag"):
+    command.add_argument("archives", nargs="+", metavar="ARCHIVE")
+    for name in ("layout", "tag"):
         command.add_argument(name)
     command = commands.add_parser("referrers")
     command.add_argument("--missing", action="store_true", help="print the missing referrers instead of checking")
@@ -425,12 +497,15 @@ def main():
             command.add_argument("--host", action="append", default=[])
         else:
             command.add_argument("--previous", required=True)
+    command = commands.add_parser("mirrored")
+    command.add_argument("--site", required=True)
+    command.add_argument("--layout", required=True)
     command = commands.add_parser("fetch")
     command.add_argument("url")
     command.add_argument("dir")
     args = parser.parse_args()
     {"package": package, "verify": verify, "merge": merge, "referrers": referrers, "source": source, "resign": resign,
-     "fetch": fetch}[args.command](args)
+     "mirrored": mirrored, "fetch": fetch}[args.command](args)
 
 
 if __name__ == "__main__":

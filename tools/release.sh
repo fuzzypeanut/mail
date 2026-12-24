@@ -10,15 +10,17 @@
 #       license notice bundle and a Trivy report (fails on HIGH or CRITICAL, except tools/trivy-exceptions.txt):
 #       OUT/ARCH.oci.tar, .notices.tar, .vulnerabilities.json. Run once per architecture, natively.
 #   stage ARTIFACTS VERSION SERIAL OUT
-#       From both architectures' outputs in ARTIFACTS: merge one image index tagged VERSION, push it by digest with
+#       From the outputs of every required architecture in ARTIFACTS (both, unless FP_RELEASE_ARCHITECTURES below
+#       narrows it): merge one image index tagged VERSION, push it by digest with
 #       its referrers, build the frontend module (Web.Dockerfile), sign the package (package.py through
 #       tools/release.py package), verify it, and write the signed source tree OUT/site (tools/release.py source) and
 #       the package files OUT/package.
 #   resign PREVIOUS SERIAL OUT
 #       Re-sign the source tree in PREVIOUS with a new serial and expiry; OUT/site is the new tree.
 #   mirror OUT
-#       Copy the pushed image (both architectures) from the registry into OUT/site, making it a complete offline
-#       copy that a local directory source serves without registry access.
+#       Copy the pushed image (every required architecture) from the registry into OUT/site, making it a complete
+#       offline copy that a local directory source serves without registry access, and check that copy
+#       (tools/release.py mirrored): exactly the required platforms, every blob matching its digest.
 #   dry-run ARTIFACTS N OUT
 #       CI only: stage releases 1.0.0-dryrun.N and 1.0.0-dryrun.N+1 with test-only keys made here and a throwaway
 #       local registry, check the published-version and re-signing rules, mirror the result and write
@@ -33,6 +35,12 @@
 # tools/release.py fetch), FP_PUBLISHER_KEY_ID (default org.fuzzypeanut.release-1, the platform's official release
 # key ID), FP_SOURCE_DAYS (index validity, default 30) and FP_SOURCE_HOSTS (extra HTTPS hosts for registry
 # redirects, space-separated).
+#
+# FP_RELEASE_ARCHITECTURES: the architectures a release must hold, exactly. Unset, it is amd64,arm64 and a missing
+# ARM64 output fails. The Release workflow sets it to amd64 while ARM64 builds are paused until stable 1.0
+# (https://github.com/fuzzypeanut/fuzzypeanut/issues/246): then stage, the referrers, the source index and the
+# mirror each require exactly the AMD64 set and refuse an ARM64 output, and only a pre-1.0 development version
+# (0.Y.Z-dev.N, or the dry run's 1.0.0-dryrun.N) is accepted. Any other value fails.
 set -euo pipefail
 umask 022
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -55,6 +63,18 @@ volume() {
 
 say() { printf '==> %s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+# fuzzypeanut/fuzzypeanut#246. Only this explicit setting narrows a release; a partial build never does.
+release_arches=${FP_RELEASE_ARCHITECTURES-amd64,arm64}
+case "$release_arches" in
+    amd64,arm64) architectures=(amd64 arm64) ;;
+    amd64) architectures=(amd64) ;;
+    *) fail 'FP_RELEASE_ARCHITECTURES must be amd64 or amd64,arm64.' ;;
+esac
+# The reduced scope is for a pre-1.0 development version only (tools/release.py scope checks it again).
+scoped_version() {
+    [[ "$release_arches" == amd64,arm64 || "$1" =~ ^(0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev|1\.0\.0-dryrun)\.(0|[1-9][0-9]*)$ ]] ||
+        fail "Version $1 is not a pre-1.0 development release, so it needs both architectures; unset FP_RELEASE_ARCHITECTURES (fuzzypeanut/fuzzypeanut#246)"
+}
 py() { docker run --rm --network none --user "$(id -u):$(id -g)" "${mounts[@]}" -w "$PWD" "$python" python -B "$@"; }
 field() { py -c 'import json, sys; value = json.load(open(sys.argv[1]))
 for key in sys.argv[2:]: value = value[int(key)] if isinstance(value, list) else value[key]
@@ -168,7 +188,8 @@ print(json.dumps({"pluginId": manifest["id"], "name": manifest["name"], "version
 
 stage() {
     [[ $# == 4 && "$3" =~ ^[1-9][0-9]*$ ]] || fail 'Usage: release.sh stage ARTIFACTS VERSION SERIAL OUT'
-    local artifacts version=$2 serial=$3 push digest arch previous=() hosts=() host
+    local artifacts version=$2 serial=$3 push digest arch previous=() hosts=() host archives=() extra
+    scoped_version "$version"
     artifacts=$(realpath "$1")
     mkdir -p "$4"
     out=$(realpath "$4")
@@ -176,14 +197,22 @@ stage() {
     volume "$artifacts" ro; volume "$out"
     keys publisher.key index.key
     push=${FP_PUSH_REPOSITORY:-$repository}
-    for arch in amd64 arm64; do
+    for arch in "${architectures[@]}"; do
         for file in oci.tar notices.tar vulnerabilities.json; do
             [[ -s "$artifacts/$arch.$file" ]] || fail "Missing $arch.$file in $artifacts"
         done
+        archives+=("$artifacts/$arch.oci.tar")
+    done
+    # Exactly the required set: an output of an architecture outside the scope is refused, not dropped.
+    for arch in amd64 arm64; do
+        [[ " ${architectures[*]} " == *" $arch "* ]] && continue
+        for extra in "$artifacts/$arch".*; do
+            [[ ! -e "$extra" ]] || fail "$(basename "$extra") in $artifacts is outside FP_RELEASE_ARCHITECTURES=$release_arches"
+        done
     done
 
-    say "Merging both architectures into one image index ($version)"
-    digest=$(py tools/release.py merge "$artifacts/amd64.oci.tar" "$artifacts/arm64.oci.tar" "$out/layout" "$version")
+    say "Merging $release_arches into one image index ($version)"
+    digest=$(py tools/release.py --architectures "$release_arches" merge "${archives[@]}" "$out/layout" "$version")
     printf '%s %s\n' "$push" "$digest" >"$out/image.txt"
     say "Pushing $push:$version ($digest) with its notice and Trivy referrers"
     if absent "$push:$version" "$digest"; then
@@ -203,10 +232,10 @@ stage() {
         # shellcheck disable=SC2046
         (cd "$artifacts" && oras attach $(plain --plain-http) --artifact-type "$type" \
             --annotation "org.fuzzypeanut.platform=linux/$arch" "$push@$digest" "$file" >/dev/null)
-    done < <(py tools/release.py referrers --missing "$out/referrers.json")
+    done < <(py tools/release.py --architectures "$release_arches" referrers --missing "$out/referrers.json")
     # shellcheck disable=SC2046
     oras discover $(plain --plain-http) --format json "$push@$digest" >"$out/referrers.json"
-    py tools/release.py referrers "$out/referrers.json"
+    py tools/release.py --architectures "$release_arches" referrers "$out/referrers.json"
 
     say 'Building the frontend module'
     docker build -q -t "fp-release-web:$$" -f Web.Dockerfile . >/dev/null
@@ -232,7 +261,7 @@ stage() {
         previous=(--previous "$before")
     fi
     for host in ${FP_SOURCE_HOSTS:-}; do hosts+=(--host "$host"); done
-    py tools/release.py source --site "$out/site" --package "$out/package" --layout "$out/layout" --serial "$serial" \
+    py tools/release.py --architectures "$release_arches" source --site "$out/site" --package "$out/package" --layout "$out/layout" --serial "$serial" \
         --index-key "$keys/index.key" --days "${FP_SOURCE_DAYS:-30}" --name "$(basename "$repository")" \
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
@@ -265,6 +294,7 @@ mirror() {
     oras cp $(plain --from-plain-http) "$push@$digest" --to-oci-layout "$out/mirror" >/dev/null
     cp -n "$out"/mirror/blobs/sha256/* "$out/site/blobs/sha256/"
     rm -rf "$out/mirror"
+    py tools/release.py --architectures "$release_arches" mirrored --site "$out/site" --layout "$out/layout"
     say "Mirrored $push@$digest into $out/site"
 }
 
