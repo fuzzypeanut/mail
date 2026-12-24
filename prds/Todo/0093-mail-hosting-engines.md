@@ -1,6 +1,6 @@
 # PRD 0093 — Mail: two hosting engines behind one interface
 
-Status: **Not started; proposed 2026-12-23 from the owner's direction of the same day.** Nothing here is implemented or verified. Items marked *proposed* need the owner's confirmation. This PRD proposes changes to recorded decisions; they are listed under [Changes this needs elsewhere](#changes-this-needs-elsewhere) and none of them is made by this PRD. [Platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) stays the charter for hosted mail. [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) stay the roadmap for the native implementation.
+Status: **Direction and the 18 owner decisions approved by the owner on 2026-12-23; implementation not started.** Nothing here is implemented or verified. The decisions are in the [owner decision register](#owner-decision-register-2026-12-23). Items still marked *proposed* are outside the register and still need the owner's confirmation. The owner also approved the wording under [Changes this needs elsewhere](#changes-this-needs-elsewhere) on 2026-12-23: the Mail items 9 to 15 are applied, and the platform items are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184). No production listener, release or dependency exception is approved. [Platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) stays the charter for hosted mail. [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) stay the roadmap for the native implementation.
 
 ## Decision
 
@@ -13,7 +13,7 @@ The owner then agreed to this shape:
 - **Engine B, someday.** The native Rust implementation of PRDs 0072 to 0092. It replaces Engine A piece by piece behind the same interface. Engine A is its test oracle.
 - **The external-provider client is unaffected and stays the default.** An installation that hosts no mail runs neither engine.
 
-Everything below this section is *proposed* unless it repeats one of these four points or an earlier recorded decision.
+Everything below this section is *proposed* unless it repeats one of these four points, an earlier recorded decision or a decision in the [owner decision register](#owner-decision-register-2026-12-23).
 
 ## Current state
 
@@ -49,7 +49,7 @@ The **engine interface** is what the Mail service asks of whichever engine is se
 
 Rules for the interface:
 
-- It is internal to Mail and versioned. Publishing it as a platform capability under [ADR 009](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/infrastructure-providers.md) is [question 11](#open-questions-for-the-owner).
+- It is internal to Mail and versioned. It stays internal until both engines pass it, and is not published as a platform capability under [ADR 009](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/infrastructure-providers.md) before then ([decision 11](#owner-decision-register-2026-12-23)).
 - Every operation is checked with platform Authorization first, as today. An engine never decides who may do something.
 - Mail's PostgreSQL schema is the authority for domains, mailboxes, aliases, quotas and settings. An engine holds mail and working state, never the list of who exists.
 - The Mail client reads a hosted mailbox through the same account model it uses for an external provider (0058 M-1). Engine A is, to the client, one more IMAP and SMTP provider that Mail provisions itself.
@@ -58,12 +58,12 @@ Rules for the interface:
 
 ### Engine A
 
-**Programs and images.** Three workloads, each pinned by image digest at the versions in [parity/baseline.json](../../parity/baseline.json): Rspamd 4.3.4 and Dovecot CE 2.4.5 from the digests recorded there, and Postfix 3.11.8. The baseline has no upstream Postfix image and records no digest of a built one. For Postfix it records only build inputs: the Debian base image digest, the package snapshot, the package hashes and the build file. Who builds and publishes the production Postfix image is [question 2](#open-questions-for-the-owner). The images are used unmodified. No Mail code is added to them.
+**Programs and images.** Three workloads, each pinned by image digest at the versions in [parity/baseline.json](../../parity/baseline.json): Rspamd 4.3.4 and Dovecot CE 2.4.5 from the digests recorded there, and Postfix 3.11.8. The baseline has no upstream Postfix image and records no digest of a built one. For Postfix it records only build inputs: the Debian base image digest, the package snapshot, the package hashes and the build file. FuzzyPeanut builds the Postfix image from the pinned packages, and publishes it only after the licence review passes ([decision 2](#owner-decision-register-2026-12-23)). The images are used unmodified. No Mail code is added to them.
 
 **Engine image lock** (*proposed*). One file in this repository, *proposed* `parity/engine-images.json`, is the only source of engine image references.
 
 - For each program it holds the image repository and the digest of the image manifest for each processor type. For an image FuzzyPeanut builds, it also holds a hash of the build inputs: the base image digest, the package hash file and the build file.
-- An entry is *published* or *test-built*. A published entry has a fixed digest of an image in a registry. A test-built entry has fixed build inputs and no fixed digest. Postfix is test-built until question 2 is answered and the licence review passes.
+- An entry is *published* or *test-built*. A published entry has a fixed digest of an image in a registry. A test-built entry has fixed build inputs and no fixed digest. Postfix is test-built until the licence review passes ([decision 2](#owner-decision-register-2026-12-23)).
 - **In tests.** CI builds the test-built image from the pinned inputs. The build fails if the base image digest or any package hash differs from the baseline. CI pushes the image to a registry inside the test network and writes its digest to the run's image record, which is kept with the test evidence. Compose and Helm deploy by that digest. The test reads the digest of every running workload from the runtime and compares it with the lock and the image record.
 - **In a release.** A release may be approved only if every entry is published. The lock is part of the signed Mail release. The shipped Compose file and Helm chart are generated from it and name each image as repository and digest, never by tag. The operator approves those digests. A production digest is therefore fixed by the signed release, and cannot move without a new release.
 - **Admission.** The Compose file and the chart offer no value that changes an image repository, tag, digest, base image or build. A check shipped with the release compares the files to be deployed with the lock and stops before any workload starts if they differ. Changing a digest needs a new lock, a new release and the migration rule under "Mail data and state".
@@ -84,7 +84,7 @@ Rules for the interface:
 - A revision is *active* when all three agents have confirmed that their programs run it, with the same number and hash. Until then it is *pending*. Pending is a display state. It never counts as enforcement.
 - **The 5-second rule.** Within 5 seconds of a change, every new request and every new piece of background work either runs under the new value or is deferred ([0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) S-10). After 5 seconds nothing new runs under the old value.
 - **A partial rollout.** If the switch has not finished on all three programs within 5 seconds, new work that the change governs is deferred until the programs agree. Inbound SMTP gets a temporary failure, so the sender retries. IMAP and submission sign-in are refused. Mail holds submissions and its own background work. If Mail cannot tell which work a change governs, it defers all new engine work for the affected domains. A server-level change affects every domain.
-- **Ending a partial rollout.** Mail keeps trying to finish the new revision on the lagging programs. Deferral ends only when one revision is active on all three. Whether Mail may instead return all three to the previous revision is [question 15](#open-questions-for-the-owner). A change that withdraws access or tightens a limit is never undone automatically.
+- **Ending a partial rollout.** Mail keeps trying to finish the new revision on the lagging programs. Deferral ends only when one revision is active on all three. Mail does not return all three to the previous revision automatically. It keeps deferring and alerts the administrator, who may withdraw the change ([decision 15](#owner-decision-register-2026-12-23)). A change that withdraws access or tightens a limit is never undone automatically.
 - **A stalled agent.** Each agent holds a lease on the active revision, renewed at least every 2 seconds (*proposed*). A program whose lease has lapsed takes no new work. This must hold when the agent itself is stopped or hung, so the check cannot live only in the agent. *Proposed:* a second small first-party process in each workload closes the program's listeners when the lease lapses. The mechanism is settled in the first increment, and E-29 is its test.
 - Deferred work is never dropped. It runs when one revision is active again.
 
@@ -134,11 +134,11 @@ The first slice needs some identifiers that the inventory does not hold yet: the
   - Mail then confirms from the engine that sign-in fails and that no session for the mailbox remains. Only that confirmation counts. A pending revision does not.
   - If the confirmation does not arrive within 5 seconds, the engine takes no new IMAP or submission sign-in and ends open sessions until it does (the lease rule above). Access fails closed.
 - Sign-in methods excluded by decision D-6 are never offered: `auth_mechanisms` is fixed by the template.
-- Phones and desktop mail programs need per-device credentials checked by Identity (0058 M-4). That is a later slice and [question 5](#open-questions-for-the-owner).
+- Phones and desktop mail programs need per-device credentials checked by Identity (0058 M-4). That is a later slice, and it needs a platform PRD for device credentials ([decision 5](#owner-decision-register-2026-12-23)).
 
 **Several organizations.**
 
-- One engine serves the installation (*proposed*, [question 6](#open-questions-for-the-owner)).
+- One shared engine serves the installation ([decision 6](#owner-decision-register-2026-12-23)).
 - A domain belongs to exactly one organization. Two organizations cannot claim the same domain or overlapping ones (MAIL-0073-02).
 - Each mailbox has its own directory, named by immutable organization and mailbox identifiers, never by address.
 - Organization and personal blocked-sender lists are applied per recipient at delivery. A message to recipients in two organizations is never refused or filed for one because of the other's list.
@@ -153,12 +153,12 @@ The first slice needs some identifiers that the inventory does not hold yet: the
 | --- | --- | --- |
 | The three images, by digest | Only the digests in the engine image lock of a signed release | Yes, with a test-built Postfix image |
 | Volumes and resource limits | Operator-owned, declared | Yes |
-| Workload hardening exceptions | The platform requires non-root, a read-only root file system and no capabilities. Each exception a program needs is listed, measured and approved ([question 7](#open-questions-for-the-owner)). | Yes |
+| Workload hardening exceptions | The platform requires non-root, a read-only root file system and no capabilities. Each exception a program needs is listed, measured and approved ([decision 7](#owner-decision-register-2026-12-23)). | Yes |
 | Public listeners: SMTP 25, submission 465 and 587, IMAP 993 | Each is a separate approval (0058 M-5, ADR 015). None exists outside the two stages under "Exposure stages". | **No listener** |
 | DNS records: MX, SPF, DKIM, DMARC, reverse DNS | Mail shows the records. The domain's owner publishes them. Mail checks them and never edits DNS. | Shown and checked against a test resolver |
-| Outbound SMTP | Default deny. An approved relay host first (`relayhost`), direct delivery later ([question 8](#open-questions-for-the-owner)). Never to private address ranges. | A synthetic peer only |
+| Outbound SMTP | Default deny. An approved relay host first (`relayhost`), direct delivery later ([decision 8](#owner-decision-register-2026-12-23)). Never to private address ranges. | A synthetic peer only |
 | DNS resolver for SPF, DKIM and DMARC checks | The operator's resolver | A test resolver |
-| Third-party lookups by the spam filter (the `rbl` and `fuzzy_check` modules, and any module that calls out, such as `gpt`, `url_redirector` and `external_services`) | Off unless the operator approves each one ([question 12](#open-questions-for-the-owner)). No message content goes to an external AI service. | Off |
+| Third-party lookups by the spam filter (the `rbl` and `fuzzy_check` modules, and any module that calls out, such as `gpt`, `url_redirector` and `external_services`) | Off unless the operator approves each one ([decision 12](#owner-decision-register-2026-12-23)). No message content goes to an external AI service. | Off |
 | TLS certificates and DKIM keys | Operator secret references | Test keys only |
 
 ### The first slice
@@ -186,9 +186,9 @@ Listed briefly. Each gets its own PRD or increment.
 - More than one domain for one organization, and guided DNS setup with MTA-STS and TLS-RPT (0058 M-3).
 - Spam learning from Junk and Not Junk, and greylisting. These need a state store.
 - Member rules run on the server (Sieve generated from Mail's rules, never typed by hand).
-- Refusing mail at the server for server-level blocks ([question 3](#open-questions-for-the-owner)).
+- Refusing mail at the server for server-level blocks ([decision 3](#owner-decision-register-2026-12-23)).
 - Queue and delivery diagnosis in the interface.
-- **Engine A qualification**: the qualification deployment, then production exposure. See "Exposure stages" and [question 9](#open-questions-for-the-owner).
+- **Engine A qualification**: the qualification deployment, then production exposure. See "Exposure stages" and [decision 9](#owner-decision-register-2026-12-23).
 - Migrating external mailboxes into a hosted domain.
 
 ### How Engine B replaces Engine A
@@ -203,9 +203,9 @@ Engine A is made of three parts joined by standard protocols. Each joint is a pl
 
 - A native part replaces one program at a time. The other two keep running. The selection is per part, in operator configuration.
 - A part is replaced only when its conformance transcripts pass, a mixed installation (native part plus the two remaining programs) passes the first-slice tests, and migration for that part passes.
-- *Proposed order:* transport first, then filter, then store. Postfix checks submission sign-in through Dovecot's own protocol, which decision D-3 excludes from the native store. Replacing the store while Postfix remains would need that protocol. Replacing transport first avoids it. See [question 13](#open-questions-for-the-owner).
-- The decisions D-1 to D-9 of 0072 keep defining what Engine B offers. For Engine A see [question 4](#open-questions-for-the-owner).
-- 0072 to 0092 keep their numbers, capability identifiers and gates. Their open owner questions gate Engine B, not the first slice of Engine A ([question 10](#open-questions-for-the-owner)).
+- The order is transport first, then filter, then store ([decision 13](#owner-decision-register-2026-12-23)). Postfix checks submission sign-in through Dovecot's own protocol, which decision D-3 excludes from the native store. Replacing the store while Postfix remains would need that protocol. Replacing transport first avoids it.
+- The decisions D-1 to D-9 of 0072 keep defining what Engine B offers. Engine A exposes none of the excluded features through Mail, and the pinned programs keep their own internals ([decision 4](#owner-decision-register-2026-12-23)).
+- 0072 to 0092 keep their numbers, capability identifiers and gates. Their open owner questions gate Engine B, not the first slice of Engine A ([decision 10](#owner-decision-register-2026-12-23)).
 
 **Conformance transcripts.** A transcript is a recorded exchange with expected results: an SMTP session, an IMAP session, a delivery with its filing outcome, a settings change with its effect. MAIL-0072-02 already requires transcripts against the reference versions.
 
@@ -225,7 +225,7 @@ The same steps apply to one part or to all three. Detailed formats belong to [00
 
 An engine's own queue identifier is only a way to find the message in that engine. Mail records it beside the delivery ID, together with the engine and the fence number, and never compares deliveries by it. A Postfix queue identifier can repeat within one instance and across instances, so two engines may use the same one for the same recipient.
 
-The delivery ID travels with the message in a header that the engine adds at acceptance. The synthetic peer in the tests counts deliveries by that header, not by any queue identifier. Whether the header stays on mail leaving the installation is open question 18.
+The delivery ID travels with the message in a header that the engine adds at acceptance. The synthetic peer in the tests counts deliveries by that header, not by any queue identifier. The header is removed on mail leaving the installation. The test peer is inside the installation and still sees it ([decision 18](#owner-decision-register-2026-12-23)).
 
 **The hold covers every writer.** A hold that stops only inbound SMTP is not enough: a member could still add, flag, delete or send after the final copy.
 
@@ -265,7 +265,7 @@ The delivery ID travels with the message in a header that the engine adds at acc
 **Outstanding queue recipients.**
 
 - Each recipient outstanding at the hold is delivered exactly once after the switch. The count is taken at the receiving server, by delivery ID.
-- SMTP cannot tell a lost reply from a failed delivery. A recipient whose state is unknown after an interruption or a restore is held and reported. It is not retried automatically (*proposed*, [question 16](#open-questions-for-the-owner)).
+- SMTP cannot tell a lost reply from a failed delivery. A recipient whose state is unknown after an interruption or a restore is held and reported. It is not retried automatically ([decision 16](#owner-decision-register-2026-12-23)).
 - The same rule applies after a restore. A restored queue starts held. Mail lists its outstanding recipients, and the operator releases them. A backup cannot know what was delivered after it was taken, so releasing without a look could send twice.
 
 ### Security
@@ -281,7 +281,7 @@ The delivery ID travels with the message in a header that the engine adds at acc
 
 ### Exposure stages
 
-[0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) acceptance item 1 needs a public test host that exchanges mail with outside providers. That host cannot wait for the acceptance it is needed to prove. So there are two stages, and both are *proposed* ([question 9](#open-questions-for-the-owner)).
+[0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) acceptance item 1 needs a public test host that exchanges mail with outside providers. That host cannot wait for the acceptance it is needed to prove. So there are two stages ([decision 9](#owner-decision-register-2026-12-23)).
 
 | | Qualification deployment | Production exposure |
 | --- | --- | --- |
@@ -289,7 +289,7 @@ The delivery ID travels with the message in a header that the engine adds at acc
 | Data | Synthetic accounts and test messages only. No member and no real mailbox. | Real |
 | Who authorizes | The owner, in a recorded decision that names the host, the domain, each listener, the outside providers and an end date | The operator, one approval for each listener (0058 M-5, ADR 015) |
 | What is public | Only the mail listeners named in the authorization. The Gateway and Shell stay private. Listeners close at the end date. | Each approved listener |
-| Outbound | Only to the named providers, or through an approved relay | By operator policy ([question 8](#open-questions-for-the-owner)) |
+| Outbound | Only to the named providers, or through an approved relay | By operator policy ([decision 8](#owner-decision-register-2026-12-23)) |
 
 Prerequisites of a qualification deployment, all recorded before a listener opens:
 
@@ -298,7 +298,7 @@ Prerequisites of a qualification deployment, all recorded before a listener open
 3. The licence review is approved (E-26), and every image is a published digest in the engine image lock (E-34).
 4. The open-relay, rate-limit and revocation tests pass on the deployment itself (E-18, E-21, E-16).
 5. A security review of each listener to be opened is recorded, and every hardening exception is approved.
-6. The security-update rule of [question 1](#open-questions-for-the-owner) is set.
+6. The security-update rule of [decision 1](#owner-decision-register-2026-12-23) is set.
 7. Third-party lookups are off unless each is approved.
 8. The owner's authorization is recorded.
 
@@ -369,10 +369,10 @@ Every row is *proposed* and unimplemented. "Both engines" means Engine A now and
 
 ## Order
 
-1. The owner answers the [open questions](#open-questions-for-the-owner) and approves or changes the [wording elsewhere](#changes-this-needs-elsewhere).
-2. The platform index reserves 0093, and the approved wording changes land in both repositories.
+1. The owner answers the questions and approves or changes the [wording elsewhere](#changes-this-needs-elsewhere). Done on 2026-12-23: see the [owner decision register](#owner-decision-register-2026-12-23).
+2. The platform index reserves 0093, and the approved wording changes land in both repositories. The Mail items 9 to 15 are applied. The platform items are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
 3. Licence review (E-26). Work on the interface and tests may proceed; no image is published.
-4. **Mail's repository transition, [platform 0052](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md) R-7.** The former internal copy of Mail is removed from the platform after R-6 passes. No hosting implementation starts before this: it gates steps 7 to 11 for both engines, as 0058's status line and the decision log already say for native hosting ([question 17](#open-questions-for-the-owner)). Steps 1 to 3, 5 and 6 are planning, review and inventory, and do not wait for it. The delivery fixes Mail 0062 to 0065, named in the same gate, are done.
+4. **Mail's repository transition, [platform 0052](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md) R-7.** The former internal copy of Mail is removed from the platform after R-6 passes. No hosting implementation starts before this: it gates steps 7 to 11 for both engines, as 0058's status line and the decision log already say for native hosting ([decision 17](#owner-decision-register-2026-12-23)). Steps 1 to 3, 5 and 6 are planning, review and inventory, and do not wait for it. The delivery fixes Mail 0062 to 0065, named in the same gate, are done.
 5. Settings v1 ([0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)) and [0067](0067-mail-settings-and-blocked-senders.md), which the first slice uses.
 6. Inventory extension for the identifiers the template needs (E-4).
 7. The engine interface and its contract fixtures (E-1, E-2).
@@ -391,36 +391,40 @@ Every row is *proposed* and unimplemented. "Both engines" means Engine A now and
 - Virus scanning, spam learning, greylisting and third-party block lists in the first slice.
 - Running two engines for the same domain at once, except during a move.
 - Importing mail from other mail systems (0091).
-- Any implementation, dependency exception, release or production approval. This PRD is a proposal.
+- Any implementation, dependency exception, release or production approval. The owner's decisions of 2026-12-23 approve the direction and the answers in the register, and nothing in this list.
 
-## Open questions for the owner
+## Owner decision register (2026-12-23)
 
-Each has a recommended answer. "Yes" to a number accepts the recommendation.
+On 2026-12-23 the owner answered the 18 open questions of this PRD with the words "all recommended". Each question is decided as its recommended answer said. The entries below state each decision. The numbers are the question numbers and stay stable.
 
-1. **Versions.** Should Engine A use the pinned versions in parity/baseline.json as they are? *Recommended: yes for the first slice. Set a security-update rule (new digest, inventory diff, transcripts re-run) before any public listener.*
-2. **Postfix image.** There is no upstream Postfix image in the baseline, and no digest of a built one. Should FuzzyPeanut build and publish one from the pinned packages, with its digest recorded in the engine image lock of each signed release? *Recommended: yes. Build it in tests now, with the digest kept in each run's image record. Publish it, and fix its digest in the lock, only after the licence review passes. Until then no release can carry Engine A.*
-3. **Blocked senders on hosted mail.** File in Junk at all three levels, as 0067 does, or refuse at the server? *Recommended: Junk at all three in the first slice. Refusal later, as a separate server-level choice.*
-4. **Decisions D-1 to D-9 and Engine A.** Rspamd's own bundled rules are written in Lua, and Dovecot stores mail in its own format. Accept that inside Engine A, while exposing none of the excluded features? *Recommended: yes. Nobody can add Lua, programs, old sign-in methods or excluded protocols through Mail.*
-5. **Phones and desktop mail programs.** Not in the first slice; later, with per-device credentials checked by Identity? *Recommended: yes. It needs a platform PRD for device credentials.*
-6. **Several organizations.** One shared engine per installation, or one per organization? *Recommended: one shared engine, with the two-organization tests of E-15 in the first slice.*
-7. **Hardening.** Postfix and Dovecot may need a root parent process or some capabilities. Accept a measured, listed exception that the operator approves? *Recommended: yes, after trying to run them without root first.*
-8. **Outbound mail.** Direct to the internet, or through a relay the operator approves? *Recommended: synthetic peer only in the first slice, an approved relay next, direct delivery at qualification.*
-9. **Public listener gate.** 0058 acceptance item 1 needs a public test host, but 0058 also blocks public exposure until the production gates pass. May an isolated qualification deployment open mail listeners before those gates, under the limits in "Exposure stages"? *Recommended: yes, with the owner's recorded authorization for a named host, domain, listeners and end date, synthetic accounts only, and the Gateway and Shell kept private. Production exposure then needs 0058 acceptance items 1 to 5, the 0061 gates and the operator's approval of each listener. Not 0092, which closes native parity.*
-10. **Order against 0072.** May the Engine A first slice start before 0072's remaining open questions are answered? *Recommended: yes. Those questions gate Engine B only.*
-11. **The interface.** Keep it internal to Mail, or publish it as a platform capability? *Recommended: internal until both engines pass it.*
-12. **Third-party lookups.** Block lists and shared fuzzy hashes send data about mail to other companies. Off by default, each needing operator approval? *Recommended: yes. SPF, DKIM and DMARC checks stay on, through the operator's resolver.*
-13. **Replacement order.** Transport first, then filter, then store? *Recommended: yes, for the reason given under "How Engine B replaces Engine A".*
-14. **Processor types.** The baseline pins `linux/amd64` only. Is Engine A amd64-only in the first slice? *Recommended: yes. Add arm64 with its own pins and inventory run before qualification.*
-15. **A rollout that cannot finish.** When a settings change reaches only some of the three programs, Mail defers the affected work until they agree. May Mail also give up after a set time and return all three to the previous revision, marking the setting as not applied? *Recommended: no automatic return. Keep deferring and alert the administrator, who may withdraw the change. A change that withdraws access or tightens a limit is never returned automatically.*
-16. **Queue recipients in an unknown state.** After a restore or an interrupted move, some recipients may or may not have received the message. Hold them for the operator, or retry them automatically? *Recommended: hold and report. A second copy cannot be recalled. A restored queue starts held.*
-17. **Repository transition.** Does platform 0052 R-7 gate Engine A's implementation as it gates native hosting? *Recommended: yes, as order step 4 says. Planning, licence review and the inventory extension do not wait.*
-18. **Delivery ID on outbound mail.** The delivery ID is a random UUID carried in a header so that deliveries can be counted without queue identifiers. Should that header stay on mail sent to other servers, or be removed at the last hop and used only inside the installation and its tests? *Recommended:* remove it on mail leaving the installation; the test peer is inside it and still sees the header.
+These decisions approve no implementation, dependency exception, production listener or release. Platform 0052 R-7 still gates Engine A implementation (decision 17). The licence review still gates any published or bundled engine image. Decision 9 allows the qualification stage. It is not the recorded authorization that a qualification deployment needs.
+
+1. **Versions.** Engine A uses the pinned versions in parity/baseline.json as they are for the first slice. A security-update rule (new digest, inventory diff, transcripts re-run) is set before any public listener.
+2. **Postfix image.** FuzzyPeanut builds and publishes a Postfix image from the pinned packages, with its digest recorded in the engine image lock of each signed release. It is built in tests now, with the digest kept in each run's image record. It is published, and its digest fixed in the lock, only after the licence review passes. Until then no release can carry Engine A.
+3. **Blocked senders on hosted mail.** Blocked mail is filed in Junk at all three levels in the first slice, as 0067 does. Refusal at the server comes later, as a separate server-level choice.
+4. **Decisions D-1 to D-9 and Engine A.** Rspamd's own bundled rules, which are written in Lua, and Dovecot's own storage format are accepted inside Engine A. Engine A exposes none of the excluded features. Nobody can add Lua, programs, old sign-in methods or excluded protocols through Mail.
+5. **Phones and desktop mail programs.** They are not in the first slice. They come later, with per-device credentials checked by Identity. That needs a platform PRD for device credentials.
+6. **Several organizations.** One shared engine serves the installation, with the two-organization tests of E-15 in the first slice.
+7. **Hardening.** Postfix and Dovecot may need a root parent process or some capabilities. A measured, listed exception that the operator approves is accepted, after trying to run them without root first.
+8. **Outbound mail.** Synthetic peer only in the first slice, an approved relay next, direct delivery at qualification.
+9. **Public listener gate.** An isolated qualification deployment may open mail listeners before the production gates of 0058, under the limits in "Exposure stages". It needs the owner's recorded authorization for a named host, domain, listeners and end date, synthetic accounts only, and the Gateway and Shell kept private. Production exposure then needs 0058 acceptance items 1 to 5, the 0061 gates and the operator's approval of each listener. It does not need 0092, which closes native parity.
+10. **Order against 0072.** The Engine A first slice may start before 0072's remaining open questions are answered. Those questions gate Engine B only.
+11. **The interface.** The engine interface is internal to Mail until both engines pass it.
+12. **Third-party lookups.** Block lists and shared fuzzy hashes are off by default, and each needs operator approval. SPF, DKIM and DMARC checks stay on, through the operator's resolver.
+13. **Replacement order.** Transport first, then filter, then store, for the reason given under "How Engine B replaces Engine A".
+14. **Processor types.** Engine A is amd64-only in the first slice. arm64 is added with its own pins and inventory run before qualification.
+15. **A rollout that cannot finish.** There is no automatic return to the previous revision. Mail keeps deferring and alerts the administrator, who may withdraw the change. A change that withdraws access or tightens a limit is never returned automatically.
+16. **Queue recipients in an unknown state.** They are held and reported, not retried automatically. A second copy cannot be recalled. A restored queue starts held.
+17. **Repository transition.** Platform 0052 R-7 gates Engine A's implementation as it gates native hosting, as order step 4 says. Planning, licence review and the inventory extension do not wait.
+18. **Delivery ID on outbound mail.** The delivery ID header is removed on mail leaving the installation. The test peer is inside the installation and still sees the header.
 
 ## Changes this needs elsewhere
 
-This PRD edits none of these files. Each entry gives where the recorded statement is, what it says now, and *proposed* replacement wording for the owner to approve. Text not quoted stays as it is.
+The owner approved the wording below on 2026-12-23 with the word "yes". Each entry gives where the recorded statement is, what it said when this PRD was written ("Now"), and the approved replacement wording, still headed "Proposed" as it was when the owner approved it. Text not quoted stays as it is.
 
 ### Platform repository
+
+Items 1 to 8, 16 and 17 are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184). The change that records the owner's decisions here does not make them.
 
 **1. PRD 0058, requirement M-2** (`prds/Todo/0058-integrated-mail-hosting.md`). Now: "These applications may serve as isolated pinned reference/test oracles, never as a required runtime."
 
@@ -477,9 +481,11 @@ and, for "The PRD 0058 exception applies to complete reference mail daemons, not
 
 > The one exception is the qualification deployment of acceptance item 1. It opens only its authorized mail listeners, holds synthetic accounts only, and keeps the Gateway and Shell private.
 
-Items 16 and 17 depend on the answer to question 9. They are numbered after 15 so that the earlier numbers stay stable.
+Items 16 and 17 follow from [decision 9](#owner-decision-register-2026-12-23). They are numbered after 15 so that the earlier numbers stay stable.
 
 ### Mail repository
+
+Items 9 to 15 are applied by the change that records the owner's decisions here. "Now" quotes the text before that change.
 
 **9. `AGENTS.md`, first paragraph.** Now: "PRD 0058 defines a separately gated, owner-directed optional native Rust mail-hosting capability here (Postfix, Dovecot CE/Pigeonhole and Rspamd functional parity); the existing external provider client remains independent. The proposed Mail roadmap 0072–0092 must not bypass the platform transition, owner compatibility decisions, security qualification or production exposure gates." Proposed:
 
@@ -503,19 +509,19 @@ This removes the words "no MVP substitution", because Engine A is a first delive
 
 > These dispositions define Engine B. Engine A (PRD 0093) exposes none of the excluded or replaced features through Mail, but the pinned programs keep their own internals, such as Rspamd's bundled rules and Dovecot's storage format.
 
-This sentence depends on the answer to question 4.
+This sentence follows from [decision 4](#owner-decision-register-2026-12-23).
 
 **14. `parity/baseline.json`, `statement`.** Now: "The reference programs are disposable test oracles, never part of a Mail image or the Mail runtime." Proposed:
 
 > The reference programs are test oracles for the native implementation and are never part of a Mail image. Engine A (PRD 0093) deploys them as separate containers at these versions.
 
-Whether the pins are also the production versions depends on the answer to question 1. The baseline keeps recording Postfix build inputs only. Image digests for deployment live in the proposed engine image lock, a new file, which depends on the answer to question 2.
+By [decision 1](#owner-decision-register-2026-12-23), Engine A uses these pins as they are for the first slice, and a security-update rule is set before any public listener. The baseline keeps recording Postfix build inputs only. Image digests for deployment live in the proposed engine image lock, a new file ([decision 2](#owner-decision-register-2026-12-23)).
 
 **15. `prds/README.md`, roadmap paragraph.** Now: "These 21 increments implement optional native Rust hosting with Postfix, Dovecot CE and Rspamd functional parity, not third-party runtime daemons." Proposed:
 
 > These 21 increments implement Engine B: optional native Rust hosting with Postfix, Dovecot CE and Rspamd functional parity, which replaces Engine A ([0093](https://github.com/fuzzypeanut/mail/blob/main/prds/Todo/0093-mail-hosting-engines.md)) part by part.
 
-and "Complete 0072, including the compatibility questions still open, before 0073." stays, with the answer to question 10 deciding whether it also gates 0093.
+and "Complete 0072, including the compatibility questions still open, before 0073." stays. By [decision 10](#owner-decision-register-2026-12-23) it gates 0073 and Engine B, not 0093, and the roadmap paragraph now says so.
 
 ### No change needed
 
