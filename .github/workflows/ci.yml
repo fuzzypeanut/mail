@@ -1,7 +1,7 @@
 # Container builds on AMD64 and ARM64 hosted runners (the backend workload and the frontend module, each a
-# scratch image with an image-contents check), plus the license policy and inventory. Unit, service and
-# browser tests run in the Compatibility workflow against the pinned platform. Pull requests build on AMD64 only; the
-# merge queue and main build both.
+# scratch image with an image-contents check), plus the license policy and inventory, and the PRD 0072 parity inventory
+# and traceability check (tests/parity.sh). Unit, service and browser tests run in the Compatibility workflow against
+# the pinned platform. Pull requests build on AMD64 only; the merge queue and main build both.
 name: CI
 on:
   pull_request:
@@ -64,11 +64,23 @@ jobs:
             exit 1
           }
 
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: PRD 0072 inventory and traceability
+        # The checker fails on unknown identifiers, duplicate keys or edges and malformed entries, then the
+        # inventory is regenerated from the pinned reference oracles and compared with the committed files.
+        run: bash tests/parity.sh
+
   # The required check. On a pull request, ARM64 builds are left to the merge queue and may be skipped; in the queue every
   # job must pass.
   ci-required:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    needs: [build, licenses]
+    needs: [build, licenses, parity]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

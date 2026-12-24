@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "status": "inventory-baseline",
+  "statement": "Reference versions for the PRD 0072 source inventory (MAIL-0072-01). These pins are the inventory baseline only, not an owner decision: the owner's minimum patch releases and optional build flags are still open questions in PRD 0072. The reference programs are disposable test oracles, never part of a Mail image or the Mail runtime.",
+  "platform": "linux/amd64",
+  "references": {
+    "postfix": {
+      "version": "3.11.8",
+      "release_metadata": "https://www.postfix.org/announcements.html",
+      "distribution": "Debian sid package 3.11.8-2",
+      "base_image": "debian@sha256:519babd7eb8bea95d110bfcd2c322c1a4ddb453dcba0aec454073917eec5d28a",
+      "apt_snapshot": "http://snapshot.debian.org/archive/debian/20261222T000000Z/",
+      "packages": {
+        "postfix": "3.11.8-2",
+        "postfix-ldap": "3.11.8-2",
+        "postfix-mongodb": "3.11.8-2",
+        "postfix-mysql": "3.11.8-2",
+        "postfix-pcre": "3.11.8-2",
+        "postfix-pgsql": "3.11.8-2",
+        "postfix-sqlite": "3.11.8-2"
+      },
+      "package_hashes": "tools/parity/postfix-debs.sha256",
+      "oracle_build": "tools/parity/postfix.Dockerfile"
+    },
+    "dovecot": {
+      "version": "2.4.5",
+      "pigeonhole_version": "2.4.5",
+      "release_metadata": "https://hub.docker.com/r/dovecot/dovecot",
+      "image": "dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd"
+    },
+    "rspamd": {
+      "version": "4.3.4",
+      "release_metadata": "https://hub.docker.com/r/rspamd/rspamd",
+      "image": "rspamd/rspamd:4.3.4@sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8"
+    }
+  },
+  "public_metadata": [
+    {
+      "id": "dovecot-rfc-summary",
+      "product": "dovecot",
+      "url": "https://raw.githubusercontent.com/dovecot/documentation/97dd841067ca34a9d5fe29cdbaf8e08de622ed08/docs/core/summaries/rfc.md",
+      "sha256": "9f4b97d31051338e88be24785ed3957358d74afecd05c154cf5da8d0e46862a7",
+      "extract": "RFC numbers ([[rfc,N]]) and level-3 extension headings, with their section headings; no prose"
+    }
+  ],
+  "tooling": {
+    "python": "python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+  },
+  "open_owner_questions": [
+    {
+      "id": "OQ-1",
+      "topic": "NFS storage",
+      "capabilities": [
+        "MAIL-0079-12"
+      ]
+    },
+    {
+      "id": "OQ-2",
+      "topic": "Fuzzy-hash exchange with Rspamd servers",
+      "capabilities": [
+        "MAIL-0088-05"
+      ]
+    },
+    {
+      "id": "OQ-3",
+      "topic": "Supported platforms and container profiles",
+      "capabilities": []
+    },
+    {
+      "id": "OQ-4",
+      "topic": "Optional build flags and minimum patch releases of the reference programs",
+      "capabilities": [
+        "MAIL-0072-01"
+      ]
+    },
+    {
+      "id": "OQ-5",
+      "topic": "Vendor-only features",
+      "capabilities": []
+    },
+    {
+      "id": "OQ-6",
+      "topic": "Rule and data licenses",
+      "capabilities": []
+    },
+    {
+      "id": "OQ-7",
+      "topic": "Capacity targets",
+      "capabilities": []
+    }
+  ]
+}
