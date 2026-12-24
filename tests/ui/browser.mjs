@@ -657,6 +657,110 @@ try {
       assert.equal(await preference(), null, 'saving another setting left the notification choice unset')
     }
     pass('saving another setting left the notification choice unset')
+
+    // PRD 0067: the settings routes write the same preferences document as this form. A save from the form never
+    // sends its old copy of the document over a change that another editor made in the meantime.
+    const plugin = 'org.fuzzypeanut.mail.'
+    const stored = () => watch.evaluate(async () => {
+      const read = async path => (await fetch('/api/v1/plugins/org.fuzzypeanut.mail' + path, {headers: {'X-FP-Organization': 'org-first'}})).json()
+      return {document: (await read('/preferences')).value, personal: (await read('/settings/personal')).values}
+    })
+    // Another editor, such as the Shell's: one key through /settings/personal at the current revision.
+    const elsewhere = values => watch.evaluate(async values => {
+      const path = '/api/v1/plugins/org.fuzzypeanut.mail/settings/personal', headers = {'X-FP-Organization': 'org-first'}
+      const {revision} = await (await fetch(path, {headers})).json()
+      const response = await fetch(path, {method: 'PUT', headers: {...headers, 'Content-Type': 'application/json'},
+        body: JSON.stringify({revision, requestId: crypto.randomUUID(), values})})
+      return response.status
+    }, values)
+    // Click Save and return the status of every preferences write it made.
+    const answers = []
+    watch.on('response', response => {
+      if (response.request().method() === 'PUT' && response.url().endsWith('/plugins/org.fuzzypeanut.mail/preferences')) answers.push(response.status())
+    })
+    const saved = () => watch.locator('.mail-toast', {hasText: 'Settings saved.'})
+    const save = async () => {
+      await saved().waitFor({state: 'hidden', timeout: 15000})
+      answers.length = 0
+      await watch.getByRole('button', {name: 'Save settings'}).click()
+      await watch.getByRole('button', {name: 'Save settings'}).and(watch.locator(':enabled')).waitFor()
+      await Promise.race([saved().waitFor(), watch.locator('.mail-sheet').getByRole('alert').waitFor()])
+      return [...answers]
+    }
+    const markRead = watch.getByRole('checkbox', {name: /Mark messages as read/})
+    const notifyBox = watch.getByRole('checkbox', {name: /Notify me about new Inbox mail/})
+    const undo = watch.getByLabel('Undo send window')
+    const conflict = watch.locator('.mail-sheet').getByRole('alert').filter({hasText: 'changed somewhere else'})
+
+    // (a) The form is open with notifications unset; the member unticks only "mark as read". Meanwhile the
+    //     notification choice is made through /settings/personal. Saving the form keeps both.
+    await watch.getByRole('button', {name: 'Mail settings'}).click()
+    await markRead.uncheck()
+    assert.equal(await elsewhere({[plugin + 'notifications']: {value: true, locked: false}}), 200)
+    assert.deepEqual(await save(), [412, 200], 'the stale document was refused, and the change was saved once on top of the latest')
+    assert.equal(await saved().count(), 1)
+    let now = await stored()
+    assert.equal(now.document.markRead, false, 'the change made in the form is stored')
+    assert.equal(now.document.notifications, true, 'the notification choice made through /settings/personal survived the save of the open form')
+    assert.equal(now.personal[plugin + 'mark-read'], false)
+    assert.deepEqual(now.personal[plugin + 'notifications'], {value: true, locked: false},
+      'the notification choice made through /settings/personal survived the save of the open form')
+    assert.equal(await notifyBox.isChecked(), true, 'the open form shows the choice made elsewhere')
+    pass('a save from an open settings form kept a notification choice that /settings/personal stored meanwhile: both changes are at both endpoints')
+
+    // (c) A second save from the same open form works and still loses nothing.
+    await watch.getByRole('checkbox', {name: /Open the next message/}).uncheck()
+    assert.deepEqual(await save(), [200])
+    now = await stored()
+    assert.deepEqual([now.document.markRead, now.document.advanceAfterAction, now.document.notifications], [false, false, true])
+    assert.deepEqual(now.personal[plugin + 'notifications'], {value: true, locked: false})
+    assert.equal(now.personal[plugin + 'advance-after-action'], false)
+    pass('a second save from the same open form was saved at once and lost nothing')
+
+    // (b) The same field changed in the form and elsewhere: nothing is saved, the member is told, the form shows the latest.
+    assert.equal(now.document.undoSeconds, 10)
+    await undo.selectOption('20')
+    await markRead.check()
+    assert.equal(await elsewhere({[plugin + 'undo-seconds']: 5}), 200)
+    assert.deepEqual(await save(), [412], 'an overlapping edit is not saved, and not retried')
+    await conflict.waitFor()
+    assert.equal(await saved().count(), 0, 'no success is reported')
+    now = await stored()
+    assert.deepEqual([now.document.undoSeconds, now.document.markRead, now.document.notifications], [5, false, true], 'nothing was overwritten')
+    assert.equal(now.personal[plugin + 'undo-seconds'], 5)
+    assert.equal(await undo.inputValue(), '5', 'the form shows the latest value')
+    assert.equal(await markRead.isChecked(), false, 'the form shows what is stored')
+    // The member decides again on the latest values, and that save goes through.
+    await undo.selectOption('20')
+    assert.deepEqual(await save(), [200])
+    assert.equal(await conflict.count(), 0)
+    assert.equal((await stored()).document.undoSeconds, 20)
+    pass('a field changed in the form and through /settings/personal at once was not overwritten: the form reported the conflict, showed the latest value and saved only when asked again')
+
+    // (d) The other things this form saves take the same path: a new signature, with another setting changed elsewhere.
+    const signatures = now.document.signatures.map(signature => signature.text)
+    await watch.getByRole('button', {name: 'Add signature'}).click()
+    await watch.locator('.mail-signature').last().getByLabel('Text').fill('Synthetic signature')
+    assert.equal(await elsewhere({[plugin + 'undo-seconds']: 30}), 200)
+    assert.deepEqual(await save(), [412, 200])
+    now = await stored()
+    assert.deepEqual(now.document.signatures.map(signature => signature.text), [...signatures, 'Synthetic signature'])
+    assert.deepEqual([now.document.undoSeconds, now.document.notifications, now.document.markRead], [30, true, false])
+    assert.equal(await undo.inputValue(), '30')
+    pass('a signature added in the open form was saved beside an undo time that /settings/personal stored meanwhile')
+
+    // Back to where this part began: no notification choice, no signature.
+    await watch.getByRole('button', {name: 'Remove signature'}).last().click()
+    await watch.getByRole('button', {name: 'Use the default setting'}).click()
+    await markRead.check()
+    await watch.getByRole('checkbox', {name: /Open the next message/}).check()
+    await undo.selectOption('10')
+    assert.deepEqual(await save(), [200])
+    await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+    now = await stored()
+    assert.deepEqual([now.document.notifications, now.document.signatures.map(signature => signature.text), now.document.markRead, now.document.undoSeconds],
+      [null, signatures, true, 10])
+    assert.deepEqual(await applies(), {value: false, source: null, locked: false, default: false})
     await browserState({permission: 'granted', hidden: true})
     await arrive('Notify without opt-in')
     assert.deepEqual(await shown(), [], 'no notification without opt-in, even with browser permission granted')

@@ -9,7 +9,7 @@
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
   import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
-  import {PreferenceStore, defaults, signatureText, silent, type Notifications, type Preferences} from './preferences'
+  import {PreferenceConflict, PreferenceStore, defaults, signatureText, silent, type Notifications, type Preferences} from './preferences'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -516,7 +516,13 @@
     }
   }
 
-  async function updatePrefs(next: Preferences) { prefs = await store.save(next); notify = store.notifications }
+  // `baseline` is what the settings form was loaded with. A conflict brings the latest stored preferences with it.
+  async function updatePrefs(next: Preferences, baseline: Preferences) {
+    // The plain value is returned: the form copies it.
+    try { const saved = await store.save(next, baseline); prefs = saved; return saved }
+    catch (error) { if (error instanceof PreferenceConflict) prefs = error.latest; throw error }
+    finally { notify = store.notifications }
+  }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
   function statusText(account: Account) {
     if (account.status === 'credentials') return 'Password needed'

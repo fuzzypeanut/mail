@@ -3,15 +3,23 @@
   import Rules from './Rules.svelte'
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
-  import type {Notifications, Preferences, Signature, Template} from './preferences'
+  import {PreferenceConflict, type Notifications, type Preferences, type Signature, type Template} from './preferences'
 
   let {api, accounts, folders, prefs, notify, onchange, onclose, notice}: {
-    api: Api; accounts: Account[]; folders: Folder[]; prefs: Preferences; notify: Notifications; onchange: (next: Preferences) => Promise<void>; onclose: () => void
+    api: Api; accounts: Account[]; folders: Folder[]; prefs: Preferences; notify: Notifications; onchange: (next: Preferences, baseline: Preferences) => Promise<Preferences>; onclose: () => void
     notice: (text: string) => void
   } = $props()
 
   // svelte-ignore state_referenced_locally
   let draft = $state<Preferences>(structuredClone($state.snapshot(prefs)))
+  // What the form was loaded with: a save sends what differs from it, on top of whatever is stored by then.
+  // svelte-ignore state_referenced_locally
+  let baseline = structuredClone($state.snapshot(prefs))
+  function loaded(stored: Preferences) {
+    baseline = structuredClone(stored)
+    draft = structuredClone(stored)
+    editingTemplate = undefined
+  }
   let saving = $state(false)
   let error = $state('')
   let editingTemplate = $state<Template>()
@@ -19,8 +27,14 @@
   async function save() {
     saving = true
     error = ''
-    try { await onchange($state.snapshot(draft)); notice('Settings saved.') }
-    catch (e) { error = explain(e, 'Settings could not be saved.') }
+    try { loaded(await onchange($state.snapshot(draft), baseline)); notice('Settings saved.') }
+    catch (e) {
+      if (e instanceof PreferenceConflict) {
+        // Nothing was saved. The form now shows what is stored, and the member decides again.
+        loaded(e.latest)
+        error = 'These settings were changed somewhere else while you were editing, so nothing was saved. The form now shows the latest settings. Make your change again and save.'
+      } else error = explain(e, 'Settings could not be saved.')
+    }
     finally { saving = false }
   }
   function addSignature() {
