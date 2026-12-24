@@ -27,6 +27,8 @@ state_file = root / "mail-state.json"
 action = "org.fuzzypeanut.mail.mailbox"
 alice_actor = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
 other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
+# A third member of org-first, in no group and without a settings permission (levels_references_groups).
+third_actor = "7d1c0e52-3b5e-4a40-9c57-2f4f7a1b6e03"
 WORKLOAD = "fp.workload." + "0" * 64
 base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
@@ -101,6 +103,10 @@ def prepare():
     write("policy-org-first-settings", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]}))
     # A second server administrator, for the confirmation of a server limit.
     write("policy-org-first-settings-two", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: list(SETTINGS)}))
+    # Olivia is in mail-team and both may diagnose; a third member is in no group.
+    grouped = settings_policy("org-first", [alice_actor, other_actor, third_actor], {alice_actor: list(SETTINGS), other_actor: list(SETTINGS)})
+    grouped["members"][other_actor]["groupIds"] = ["mail-team"]
+    write("policy-org-first-settings-groups", grouped)
     write("policy-org-first-settings-withdrawn", settings_policy("org-first", [alice_actor, other_actor], {}))
     write("policy-org-second-settings", settings_policy("org-second", [alice_actor], {alice_actor: list(SETTINGS)}))
     write("policy-org-first", policy("org-first", [alice_actor, other_actor]))
@@ -3543,6 +3549,84 @@ def levels_references():
     remove_account(abroad, **elsewhere)
     save(original if original in {a["id"] for a in api("GET", "/accounts")["items"]} else None)
 
+def levels_references_groups():
+    """A default account that a member reaches only through a group. Authorization tells Mail a member's groups only for
+    that member's own request: the member sees it, also in a diagnosis of themselves, and nobody else's groups stand in."""
+    account = load_state()["account"]
+    default = "org.fuzzypeanut.mail.default-account"
+    hers, third = dict(who=other_actor), dict(who=third_actor)
+    is_ = {"value": account, "source": "personal"}
+    def save(value, **who):
+        current = preferences(**who)
+        return api("PUT", "/preferences", dict(current["value"], defaultAccount=value), headers={"If-Match": f'"{current["revision"]}"'}, **who)
+    diagnosed = lambda member, by: api("GET", diagnosis_of(member), who=by)["values"][default]
+    api("POST", "/accounts/grants", dict(groupId="mail-team", access="read"), params={"account": account})
+    assert account in {a["id"] for a in api("GET", "/accounts", **hers)["items"]} and account not in {a["id"] for a in api("GET", "/accounts", **third)["items"]}
+    assert save(account, **hers)["value"]["defaultAccount"] == account
+    assert effective(default, **hers) == is_
+    assert diagnosed(other_actor, other_actor) == is_, f"a member's diagnosis of themselves differs from their effective settings: {diagnosed(other_actor, other_actor)}"
+    assert diagnosed(other_actor, alice_actor) is None, "another administrator's diagnosis showed an account that the member reaches only through a group"
+    print("PASS a default account reached only through a group shows in the member's effective settings and in the member's diagnosis of"
+          " themselves, and reads as unset in another administrator's diagnosis of that member")
+
+    # A third member holds a reference to the same mailbox from a time when it was shared with everyone, and has no access
+    # now. Olivia, who diagnoses, is in the group that has access; Alice, who diagnoses, owns the mailbox. Neither's access
+    # makes it the third member's.
+    api("PUT", "/accounts/access", dict(shared="read"), params={"account": account})
+    assert save(account, **third)["value"]["defaultAccount"] == account and effective(default, **third) == is_
+    api("PUT", "/accounts/access", dict(shared="none"), params={"account": account})
+    assert effective(default, **third) is None and preferences(**third)["value"]["defaultAccount"] == account
+    assert diagnosed(third_actor, other_actor) is None, "the diagnosing administrator's group gave another member an account"
+    assert diagnosed(third_actor, alice_actor) is None, "the diagnosing administrator's own mailbox was shown as another member's"
+    assert diagnosed(other_actor, other_actor) == is_
+    print("PASS an administrator in a group with access to a mailbox, and the mailbox's owner, each saw it as unset in the diagnosis of a member"
+          " who has no access to it")
+
+    api("DELETE", "/accounts/access", params={"account": account, "group": "mail-team"})
+    assert effective(default, **hers) is None and diagnosed(other_actor, other_actor) is None and diagnosed(other_actor, alice_actor) is None
+    assert preferences(**hers)["value"]["defaultAccount"] == account
+    save(None, **hers)
+    save(None, **third)
+    print("PASS after the group's grant was withdrawn the default account read as unset in the member's effective settings, in the member's own"
+          " diagnosis and in another administrator's")
+
+def openapi_conflicts():
+    """Every kind of 409 that creating and updating an account and the three settings writes answer, as the service sent
+    it, recorded with its operation. tests/openapi.sh validates the record against mail.openapi.json."""
+    account = load_state()["account"]
+    records = []
+    def record(method, path, body):
+        records.append(dict(method=method.lower(), path=path, status=409, body=body))
+        return body
+    def reused(path, values, **who):
+        """A stale write and a request ID used again for another change."""
+        current = api("GET", path, **who)
+        used = dict(revision=current["revision"], requestId=str(uuid4()), values=values)
+        api("PUT", path, used, **who)
+        assert record("PUT", path, api("PUT", path, dict(used, requestId=str(uuid4())), expected=409, **who))["code"] == "STALE_REVISION"
+        other = {name: None for name in values}
+        assert record("PUT", path, api("PUT", path, dict(used, values=other), expected=409, **who))["code"] == "REQUEST_ID_REUSED"
+        change(path, other, **who)
+    for path in (ORGANIZATION, SERVER):
+        change(path, {RETENTION: None})
+    change(SERVER, {RETENTION: {"max": 20}})
+    current = account_status(account)
+    mine = dict(displayName=current["displayName"], email=current["email"], provider="fixture", username=current["email"], retentionDays=45)
+    assert current.get("retentionDays") != 45
+    body = record("PUT", "/accounts", api("PUT", "/accounts", mine, params={"id": account}, headers={"If-Match": f'"{current["revision"]}"'}, expected=409))
+    assert body == {"code": "LIMIT_CONFLICT", "min": None, "max": 20}, body
+    assert record("POST", "/accounts", connect("openapi@private.test", days=45, expected=409)) == body
+    assert record("POST", "/accounts", api("POST", "/accounts", ACCOUNT, expected=409))["code"] == "ACCOUNT_EXISTS"
+    assert record("PUT", ORGANIZATION, change(ORGANIZATION, {RETENTION: {"max": 25}}, expected=409)) == {"code": "LIMIT_CONFLICT", "min": None, "max": 20}
+    change(ORGANIZATION, {RETENTION: {"max": 15}})
+    assert record("PUT", SERVER, change(SERVER, {RETENTION: {"max": 10}}, expected=409))["code"] == "LIMIT_CONFIRMATION_REQUIRED"
+    for path in (ORGANIZATION, SERVER):
+        change(path, {RETENTION: None})
+    reused(SERVER, {BLOCKED: ["openapi.test"]})
+    reused(ORGANIZATION, {BLOCKED: ["openapi.test"]})
+    reused(MINE, {MARK: True})
+    write("openapi-conflicts.json", records)
+
 def levels_confirm():
     """A server limit below what organizations have stored: the server administrator is shown which organizations and has
     to confirm exactly that change (settings v1; the owner's decision of 2026-12-24). Alice and Olivia are both server
@@ -3693,7 +3777,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load,
               levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
-              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references,
+              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
               levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,

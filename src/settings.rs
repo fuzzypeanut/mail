@@ -526,7 +526,7 @@ pub struct Member {
 ///   not rewritten by a read.
 /// - `groups` are the member's groups as Authorization matched them for this request. They are known only for the member
 ///   who asks: a diagnosis of another member passes none, so a default account that the member reaches only through a
-///   group is not shown there.
+///   group is not shown there. A diagnosis of oneself passes one's own.
 /// - Days to keep content and rules are listed for the accounts the member owns, which are read by owner here, and the
 ///   rules of an account are those stored for that account.
 async fn levels(db: &mut sqlx::PgConnection, organization: &str, member: Uuid, groups: &[String]) -> Result<(Stored, Stored, Member), sqlx::Error> {
@@ -640,9 +640,16 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     // The same canonical form as a request ID.
     let member = request_id(&member).ok_or(INVALID)?;
     let who = permitted(&app, &headers, SettingsPermission::Diagnose, Some(member)).await?;
+    // Whose groups: Authorization matches groups only for the member who makes the request. Someone who diagnoses
+    // themselves gets their own groups for this request, as their effective settings do, so both show the same. For any
+    // other member there are none to ask for: the list is empty, and the asking administrator's own groups are never
+    // used in the member's place. A default account that the other member reaches only through a group reads as unset.
+    let groups = if member == who.id {
+        crate::groups::current(&app, &who, &crate::route_resource(&who.organization), crate::bearer(&headers)?).await?
+    } else { Vec::new() };
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
-    let (server, organization, target) = levels(&mut tx, &who.organization, member, &[]).await?;
+    let (server, organization, target) = levels(&mut tx, &who.organization, member, &groups).await?;
     audit(&mut *tx, &who, "settings.diagnosis.read", Some(member), "success").await?;
     tx.commit().await?;
     ok(json!({"values": diagnosed(&server, &organization, &target)}))

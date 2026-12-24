@@ -122,7 +122,7 @@
       "$ref": "#/components/responses/Error"
      },
      "409": {
-      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. (ACCOUNT_EXISTS and other conflicts use the Error shape.)",
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. ACCOUNT_EXISTS (the address is already connected) and CONFLICT (the member has the most accounts allowed) have the Error shape. The two alternatives exclude each other by their code.",
       "content": {
        "application/json": {
         "schema": {
@@ -156,11 +156,23 @@
           {
            "type": "object",
            "required": [
-            "code"
+            "code",
+            "message",
+            "requestId"
            ],
            "properties": {
             "code": {
+             "enum": [
+              "ACCOUNT_EXISTS",
+              "CONFLICT"
+             ]
+            },
+            "message": {
              "type": "string"
+            },
+            "requestId": {
+             "type": "string",
+             "format": "uuid"
             }
            }
           }
@@ -205,49 +217,34 @@
       "$ref": "#/components/responses/Error"
      },
      "409": {
-      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. (ACCOUNT_EXISTS and other conflicts use the Error shape.)",
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. This operation has no other conflict.",
       "content": {
        "application/json": {
         "schema": {
-         "oneOf": [
-          {
-           "type": "object",
-           "additionalProperties": false,
-           "required": [
-            "code",
-            "min",
-            "max"
-           ],
-           "properties": {
-            "code": {
-             "const": "LIMIT_CONFLICT"
-            },
-            "min": {
-             "type": [
-              "number",
-              "null"
-             ]
-            },
-            "max": {
-             "type": [
-              "number",
-              "null"
-             ]
-            }
-           }
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "code",
+          "min",
+          "max"
+         ],
+         "properties": {
+          "code": {
+           "const": "LIMIT_CONFLICT"
           },
-          {
-           "type": "object",
-           "required": [
-            "code"
-           ],
-           "properties": {
-            "code": {
-             "type": "string"
-            }
-           }
+          "min": {
+           "type": [
+            "number",
+            "null"
+           ]
+          },
+          "max": {
+           "type": [
+            "number",
+            "null"
+           ]
           }
-         ]
+         }
         }
        }
       }
@@ -2361,23 +2358,19 @@
       "content": {
        "application/json": {
         "schema": {
-         "oneOf": [
-          {
-           "type": "object",
-           "additionalProperties": false,
-           "required": [
-            "code"
-           ],
-           "properties": {
-            "code": {
-             "enum": [
-              "STALE_REVISION",
-              "REQUEST_ID_REUSED"
-             ]
-            }
-           }
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "code"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "STALE_REVISION",
+            "REQUEST_ID_REUSED"
+           ]
           }
-         ]
+         }
         }
        }
       }

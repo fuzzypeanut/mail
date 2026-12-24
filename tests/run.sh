@@ -462,9 +462,22 @@ for kind in update create; do
 done
 # References in the settings: the default account, and the accounts that rules and days are listed for.
 run_phase levels_references
-run_authority install-policy mail-test org-first "$((revision + 4))" "/fixture/$base_policy"
+# The 409 answers of the account and settings writes, as the service sent them, against mail.openapi.json.
+run_phase openapi_conflicts
+bash "$tests/openapi.sh" "$root/client/openapi-conflicts.json" || { on_failure; exit 1; }
+next=$((revision + 4))
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then
+    # A default account reached only through a group: Olivia is in mail-team, and a third member is in no group.
+    run_authority install-policy mail-test org-first "$next" /fixture/policy-org-first-settings-groups
+    run_phase levels_references_groups
+    next=$((next + 1))
+fi
+run_authority install-policy mail-test org-first "$next" "/fixture/$base_policy"
 run_authority install-policy mail-test org-second 2 /fixture/policy-org-second
-revision=$((revision + 5))
+revision=$((next + 1))
+# Diagnosed members: Alice and Olivia, and with the group phase the third member.
+diagnosed=2
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then diagnosed=3; fi
 expect 'audited server, organization and diagnosis requests without a value' "$(as_owner <<'SQL'
 SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update','settings.organization.update') AND target IS NOT NULL),
     (SELECT count(*) > 0 FROM mail_audit WHERE action='settings.server.update' AND outcome='success'),
@@ -473,7 +486,7 @@ SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update
     (SELECT count(DISTINCT target) FROM mail_audit WHERE action='settings.diagnosis.read' AND organization='org-first'),
     (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (action ~ 'test|SYNTHETIC' OR outcome <> 'success'));
 SQL
-)" '0|t|t|0|2|0'
+)" "0|t|t|0|$diagnosed|0"
 echo 'PASS each server and organization write and each diagnosis was audited with its actor, and a diagnosis with the member it looked at, never a value'
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
@@ -886,6 +899,6 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 31 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 33 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'
