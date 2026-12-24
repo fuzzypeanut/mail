@@ -926,7 +926,8 @@ def scheduling():
     for user in ("bob", "carol"):
         [(_, _, delivered, raw)] = wait(lambda: received(user, "Invitation: Synthetic planning"), f"invitation at {user}")
         headers = raw.split(b"\r\n\r\n", 1)[0].lower()
-        assert delivered["To"] is None and delivered["Cc"] is None and b"bcc" not in headers and b"carol" not in headers and b"bob@" not in headers, headers
+        # The boundary is random hexadecimal and can contain "bcc", so look for a Bcc field, not the letters.
+        assert delivered["To"] is None and delivered["Cc"] is None and b"\r\nbcc:" not in b"\r\n" + headers and b"carol" not in headers and b"bob@" not in headers, headers
         parts = {p.get_content_type(): p for p in delivered.walk()}
         assert parts["text/calendar"].get_param("method") == "REQUEST" and "UID:sched-1@example.test" in parts["text/calendar"].get_content()
         body = parts["text/plain"].get_content()
