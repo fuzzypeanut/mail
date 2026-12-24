@@ -17,42 +17,47 @@ export type Notifications = {value: boolean; source: 'server' | 'organization' |
 export const silent: Notifications = {value: false, source: null, locked: false, default: false}
 type Stored = {revision: number; value: Preferences; effective?: {notifications?: Notifications}}
 
+// The preferences document as one read or write returned it. The revision belongs to this document and to no other: the
+// two are kept and passed on together, and a write names the revision of the document it was made from.
+export type Loaded = {readonly revision: number; readonly value: Preferences; readonly notifications: Notifications}
+export const unloaded: Loaded = {revision: 0, value: defaults, notifications: silent}
+function taken(result: Stored): Loaded {
+  return {revision: result.revision, value: {...defaults, ...result.value}, notifications: result.effective?.notifications ?? silent}
+}
+
+// Reads and writes the document. It keeps nothing between calls, so a failed attempt can't leave a newer revision behind
+// for an older document.
 export class PreferenceStore {
-  revision = 0
-  notifications: Notifications = silent
-  private taken(result: Stored): Preferences {
-    this.revision = result.revision
-    this.notifications = result.effective?.notifications ?? silent
-    return {...defaults, ...result.value}
-  }
   constructor(private readonly api: Api) {}
-  async load(): Promise<Preferences> {
-    return this.taken(await this.api.get<Stored>('/preferences'))
+  async load(): Promise<Loaded> {
+    return taken(await this.api.get<Stored>('/preferences'))
   }
   // Save what the member changed in a form that was loaded with `baseline`. The document has other editors: another
-  // device, and the settings routes, which write the same document. So when the server answers that the revision is
-  // old, the form's document is never sent again as it is. Only the fields the member changed are put on top of the
-  // latest document, once. If one of those fields was also changed elsewhere, or the document moved again, nothing is
-  // saved and the caller gets the latest document to show (PreferenceConflict).
-  async save(value: Preferences, baseline: Preferences): Promise<Preferences> {
-    try { return await this.put(value) } catch (error) { if ((error as {status?: number}).status !== 412) throw error }
+  // device, and the settings routes, which write the same document. The first write names the baseline's revision. When
+  // the server answers that it is old, the form's document is never sent again as it is: only the fields the member
+  // changed are put on top of the latest document, under that document's revision, once. If one of those fields was
+  // also changed elsewhere, or the document moved again, nothing is saved and the caller gets the latest document to
+  // show (PreferenceConflict). The latest document and its revision are used for that one attempt only. Whatever
+  // fails, the caller's baseline is as it was, so its next save starts from the same place.
+  async save(value: Preferences, baseline: Loaded): Promise<Loaded> {
+    try { return await this.put(value, baseline.revision) } catch (error) { if ((error as {status?: number}).status !== 412) throw error }
     const latest = await this.load()
-    const changed = fields.filter(field => !same(value[field], baseline[field]))
-    if (changed.some(field => !same(latest[field], baseline[field]) && !same(latest[field], value[field]))) throw new PreferenceConflict(latest)
-    const merged = {...latest, ...Object.fromEntries(changed.map(field => [field, value[field]]))} as Preferences
-    try { return await this.put(merged) } catch (error) {
+    const changed = fields.filter(field => !same(value[field], baseline.value[field]))
+    if (changed.some(field => !same(latest.value[field], baseline.value[field]) && !same(latest.value[field], value[field]))) throw new PreferenceConflict(latest)
+    const merged = {...latest.value, ...Object.fromEntries(changed.map(field => [field, value[field]]))} as Preferences
+    try { return await this.put(merged, latest.revision) } catch (error) {
       if ((error as {status?: number}).status !== 412) throw error
       throw new PreferenceConflict(await this.load())
     }
   }
-  private async put(value: Preferences): Promise<Preferences> {
-    return this.taken(await this.api.send<Stored>('PUT', '/preferences', value, {'If-Match': `"${this.revision}"`}))
+  private async put(value: Preferences, revision: number): Promise<Loaded> {
+    return taken(await this.api.send<Stored>('PUT', '/preferences', value, {'If-Match': `"${revision}"`}))
   }
 }
 
-// The preferences changed elsewhere in a way that this save can't be combined with. `latest` is the stored document.
+// The preferences changed elsewhere in a way that this save can't be combined with. `latest` is the stored document with its revision.
 export class PreferenceConflict extends Error {
-  constructor(readonly latest: Preferences) { super('The preferences changed elsewhere.') }
+  constructor(readonly latest: Loaded) { super('The preferences changed elsewhere.') }
 }
 
 const fields = Object.keys(defaults) as (keyof Preferences)[]

@@ -3,21 +3,22 @@
   import Rules from './Rules.svelte'
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
-  import {PreferenceConflict, type Notifications, type Preferences, type Signature, type Template} from './preferences'
+  import {PreferenceConflict, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
 
-  let {api, accounts, folders, prefs, notify, onchange, onclose, notice}: {
-    api: Api; accounts: Account[]; folders: Folder[]; prefs: Preferences; notify: Notifications; onchange: (next: Preferences, baseline: Preferences) => Promise<Preferences>; onclose: () => void
+  let {api, accounts, folders, current, notify, onchange, onclose, notice}: {
+    api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications; onchange: (next: Preferences, baseline: Loaded) => Promise<Loaded>; onclose: () => void
     notice: (text: string) => void
   } = $props()
 
+  // What the form was loaded with: the document and the revision that belongs to it, always together. A save sends what
+  // differs from this document, and names this revision first. Only a successful save or a reported conflict replaces
+  // it, with what the server stored; a save that fails in any other way leaves it, and the draft, as they were.
   // svelte-ignore state_referenced_locally
-  let draft = $state<Preferences>(structuredClone($state.snapshot(prefs)))
-  // What the form was loaded with: a save sends what differs from it, on top of whatever is stored by then.
-  // svelte-ignore state_referenced_locally
-  let baseline = structuredClone($state.snapshot(prefs))
-  function loaded(stored: Preferences) {
+  let baseline: Loaded = structuredClone($state.snapshot(current))
+  let draft = $state<Preferences>(structuredClone(baseline.value))
+  function loaded(stored: Loaded) {
     baseline = structuredClone(stored)
-    draft = structuredClone(stored)
+    draft = structuredClone(stored.value)
     editingTemplate = undefined
   }
   let saving = $state(false)

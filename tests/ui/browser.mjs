@@ -749,6 +749,61 @@ try {
     assert.equal(await undo.inputValue(), '30')
     pass('a signature added in the open form was saved beside an undo time that /settings/personal stored meanwhile')
 
+    // A save that fails part-way leaves the form where it was: its document and the revision it was loaded with stay
+    // together, so a later save can't send the old document under a newer revision.
+    const failed = watch.locator('.mail-sheet').getByRole('alert').filter({hasText: 'Settings could not be saved.'})
+    const preferencesRoute = '**/plugins/org.fuzzypeanut.mail/preferences'
+    await watch.getByRole('button', {name: 'Use the default setting'}).click()
+    assert.deepEqual(await save(), [200])
+    assert.equal((await stored()).document.notifications, null)
+    // 1. The first write is stale (412); the one retry on top of the latest document fails before it reaches the
+    //    service (503). Saving again, with no further edit, must not lose the choice made elsewhere.
+    await markRead.check()
+    assert.equal(await elsewhere({[plugin + 'notifications']: {value: true, locked: false}}), 200)
+    let writes = 0
+    const unavailableOnce = async route => {
+      if (route.request().method() === 'PUT' && ++writes === 2) return route.fulfill({status: 503, contentType: 'application/json', body: '{}'})
+      return route.fallback()
+    }
+    await watch.route(preferencesRoute, unavailableOnce)
+    assert.deepEqual(await save(), [412, 503])
+    await failed.waitFor()
+    assert.equal(await saved().count(), 0, 'no success is reported for a save that failed')
+    await watch.unroute(preferencesRoute, unavailableOnce)
+    now = await stored()
+    assert.deepEqual([now.document.markRead, now.document.notifications], [false, true], 'the failed save stored nothing')
+    assert.equal(await markRead.isChecked(), true, 'the form keeps what the member entered')
+    assert.deepEqual(await save(), [412, 200], 'the next save starts from the revision the form was loaded with, and reconciles')
+    now = await stored()
+    assert.equal(now.document.markRead, true, 'the change made in the form is stored')
+    assert.equal(now.document.notifications, true, 'the notification choice made through /settings/personal survived a failed retry and the save after it')
+    assert.equal(now.personal[plugin + 'mark-read'], true)
+    assert.deepEqual(now.personal[plugin + 'notifications'], {value: true, locked: false},
+      'the notification choice made through /settings/personal survived a failed retry and the save after it')
+    pass('after a stale write and a failed retry, saving the same form again kept the notification choice that /settings/personal stored meanwhile')
+
+    // 2. The first write does not reach the service at all. Saving again reconciles in the same way.
+    await watch.getByRole('checkbox', {name: /Open the next message/}).check()
+    assert.equal(await elsewhere({[plugin + 'undo-seconds']: 5}), 200)
+    writes = 0
+    const cutOnce = async route => {
+      if (route.request().method() === 'PUT' && ++writes === 1) return route.abort('connectionfailed')
+      return route.fallback()
+    }
+    await watch.route(preferencesRoute, cutOnce)
+    assert.deepEqual(await save(), [], 'the write was cut before any answer')
+    await failed.waitFor()
+    assert.equal(await saved().count(), 0)
+    await watch.unroute(preferencesRoute, cutOnce)
+    now = await stored()
+    assert.deepEqual([now.document.advanceAfterAction, now.document.undoSeconds], [false, 5])
+    assert.deepEqual(await save(), [412, 200])
+    now = await stored()
+    assert.deepEqual([now.document.advanceAfterAction, now.document.undoSeconds, now.document.notifications, now.document.markRead], [true, 5, true, true],
+      'the undo time stored through /settings/personal survived a cut write and the save after it')
+    assert.equal(now.personal[plugin + 'undo-seconds'], 5)
+    pass('after a write that was cut before it reached the service, saving the same form again kept the undo time that /settings/personal stored meanwhile')
+
     // Back to where this part began: no notification choice, no signature.
     await watch.getByRole('button', {name: 'Remove signature'}).last().click()
     await watch.getByRole('button', {name: 'Use the default setting'}).click()

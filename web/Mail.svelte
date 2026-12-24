@@ -9,7 +9,7 @@
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
   import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
-  import {PreferenceConflict, PreferenceStore, defaults, signatureText, silent, type Notifications, type Preferences} from './preferences'
+  import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -40,9 +40,12 @@
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
   const store = new PreferenceStore(api)
-  let prefs = $state<Preferences>({...defaults})
+  // The preferences as they were last read or written, with the revision that belongs to them. A settings form takes
+  // its own copy of this when it opens.
+  let current = $state.raw<Loaded>(unloaded)
+  const prefs = $derived(current.value)
   // The effective new-mail notifications: the member's choice, or what the organization or the server set.
-  let notify = $state<Notifications>(silent)
+  const notify = $derived(current.notifications)
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
   let filtersOpen = $state(false)
   let searchInput = $state<HTMLInputElement>()
@@ -189,7 +192,7 @@
     void (async () => {
       try {
         await (initialAccounts = refreshAccounts())
-        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => { prefs = value; notify = store.notifications })])
+        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => current = value)])
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
@@ -516,12 +519,11 @@
     }
   }
 
-  // `baseline` is what the settings form was loaded with. A conflict brings the latest stored preferences with it.
-  async function updatePrefs(next: Preferences, baseline: Preferences) {
-    // The plain value is returned: the form copies it.
-    try { const saved = await store.save(next, baseline); prefs = saved; return saved }
-    catch (error) { if (error instanceof PreferenceConflict) prefs = error.latest; throw error }
-    finally { notify = store.notifications }
+  // `baseline` is what the settings form was loaded with, document and revision. A conflict brings the latest stored
+  // preferences with it. Any other failure changes nothing here or in the form.
+  async function updatePrefs(next: Preferences, baseline: Loaded) {
+    try { return current = await store.save(next, baseline) }
+    catch (error) { if (error instanceof PreferenceConflict) current = error.latest; throw error }
   }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
   function statusText(account: Account) {
@@ -731,7 +733,7 @@
           onremoved={async () => { sheet = undefined; notice('Account removed.'); await refreshAccounts(); await select({kind: 'unified', name: 'inbox'}) }} />
       {/key}
     {:else if sheet?.kind === 'settings'}
-      <Settings {api} {accounts} {folders} {prefs} {notify} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+      <Settings {api} {accounts} {folders} {current} {notify} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
     {:else if opened}
       {#key opened.id}
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened} markRead={prefs.markRead}
