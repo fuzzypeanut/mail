@@ -4,9 +4,9 @@
 # No image is started. Each one is created without a network, its file system is exported, and a pinned Python container
 # with --network none reads that stream: every installed package with its version and declared licence names, the main
 # program's licence files, and for Rspamd the bundled rules, Lua libraries, maps and data. Only the image pulls and the
-# Postfix build (a fixed Debian snapshot with hash-checked packages) use the network. Nothing is pushed, and nothing is
-# tagged beyond the local oracle tag that tools/parity-inventory.sh already uses. The result records evidence. It
-# approves nothing.
+# Postfix build (a fixed Debian snapshot with hash-checked packages) use the network. Nothing is pushed. The Postfix build gets a local tag of
+# this run's own, removed on exit, so a build in another worktree cannot move or remove the image while it is read. The
+# result records evidence. It approves nothing.
 #
 #   bash tools/engine-licences.sh           regenerate parity/engine-licences/
 #   bash tools/engine-licences.sh --check   regenerate into a temporary directory and fail if the committed files differ
@@ -15,16 +15,19 @@ cd "$(dirname "$0")/.."
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
 rspamd=rspamd/rspamd:4.3.4@sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8
-postfix=fp-parity-postfix:3.11.8-2
 platform=linux/amd64
 mode=${1:-write}
 case $mode in write | --check) ;; *) echo "usage: $0 [--check]" >&2; exit 2 ;; esac
 
 work=$(mktemp -d)
 container=
+# A tag that only this run uses. An image is kept while it has a tag, so the shared oracle tag would not do: a build
+# elsewhere that moves it could remove the image between this build and the export.
+postfix="fp-engine-licences-postfix:$(basename "$work" | tr 'A-Z.' 'a-z-')"
 cleanup() {
   # -v also removes the anonymous volumes that the Dovecot and Rspamd images declare.
   [ -n "$container" ] && docker rm -fv "$container" >/dev/null 2>&1 || true
+  docker image rm "$postfix" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -36,8 +39,7 @@ private() {
 }
 private
 
-# The build prints the ID of the image it made. Everything below uses that ID, never the shared tag, so another
-# worktree that moves the tag between the build and the export cannot change what is read.
+# The build prints the ID of the image it made. Everything below uses that ID, so what is read is what was built.
 postfix_image=$(docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity)
 case $postfix_image in sha256:[0-9a-f]*) ;; *) echo "FAIL the Postfix build did not report an image ID" >&2; exit 1 ;; esac
 inspect() { # name image
