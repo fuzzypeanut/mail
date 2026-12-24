@@ -51,6 +51,12 @@ pub fn spawn(app: Arc<App>) {
     tokio::spawn(async move {
         let mut housekeeping = tokio::time::Instant::now();
         loop {
+            // Listen before looking for work. A wake that arrives while this pass is still looking (a request for a
+            // synchronization, or one that has just ended with more to do) is then kept for the wait below. A listener
+            // that starts only after the pass would miss it, and the work would wait for the next five-second tick.
+            let woken = app.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
             if let Err(error) = claim(&app).await { eprintln!("mail sync scheduler: {error}") }
             if housekeeping.elapsed() >= Duration::from_secs(30) {
                 housekeeping = tokio::time::Instant::now();
@@ -59,7 +65,7 @@ pub fn spawn(app: Arc<App>) {
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                _ = app.wake.notified() => {}
+                _ = &mut woken => {}
             }
         }
     });
@@ -87,39 +93,50 @@ async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
         };
         let app = app.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             // A synchronization that has lost its claim is dropped with its connection. Its account belongs to another one.
-            tokio::select! {
-                result = sync_account(&app, &held) => if let Err(error) = finish(&app, &held, result).await { eprintln!("mail sync status: {error}") },
-                _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => {}
-            }
+            let again = tokio::select! {
+                result = sync_account(&app, &held) => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
+                _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => false,
+            };
+            // An account that is due again at once (more to download, or asked for while this pass ran) is taken up now,
+            // not at the scheduler's next tick. So is an account that found every slot taken: the scheduler claims
+            // nothing while none is free, and this one is free before it looks again.
+            let full = app.sync_slots.available_permits() == 0;
+            drop(permit);
+            if again || full { app.wake.notify_waiters() }
         });
     }
     Ok(())
 }
 
-/// Record the result and give the account back. Only the holder of the claim changes anything.
-async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result<(), sqlx::Error> {
+/// Record the result and give the account back. Only the holder of the claim changes anything. True if the account is
+/// due again at once: a synchronization that succeeded has more to do, or another one was asked for while it ran. After a
+/// failure the account waits for its next time.
+async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result<bool, sqlx::Error> {
     let account = &held.account;
-    let recorded = match &result {
-        Ok(more) => sqlx::query(&format!("UPDATE account SET status='connected', status_code=NULL, last_sync_at=clock_timestamp(),
-            next_sync_at=clock_timestamp()+interval '{POLL}', sync_claim=NULL, sync_lease_until=NULL, sync_requested=sync_requested OR $2
-            WHERE id=$1 AND sync_claim=$3"))
-            .bind(account.id).bind(more).bind(held.claim).execute(&app.db).await?,
+    let (recorded, again) = match &result {
+        Ok(more) => {
+            let due: Option<bool> = sqlx::query_scalar(&format!("UPDATE account SET status='connected', status_code=NULL, last_sync_at=clock_timestamp(),
+                next_sync_at=clock_timestamp()+interval '{POLL}', sync_claim=NULL, sync_lease_until=NULL, sync_requested=sync_requested OR $2
+                WHERE id=$1 AND sync_claim=$3 RETURNING sync_requested"))
+                .bind(account.id).bind(more).bind(held.claim).fetch_optional(&app.db).await?;
+            (due.is_some(), due.unwrap_or(false))
+        }
         Err(failure) => {
             let status = if *failure == Failure::Authentication { "credentials" } else { "error" };
             // An error with settings that were replaced meanwhile says nothing about the new ones.
             sqlx::query("UPDATE account SET status=CASE WHEN revision=$4 THEN $2 ELSE status END, status_code=CASE WHEN revision=$4 THEN $3 ELSE status_code END,
                     next_sync_at=CASE WHEN revision=$4 THEN clock_timestamp()+interval '2 minutes' ELSE next_sync_at END, sync_claim=NULL, sync_lease_until=NULL
                     WHERE id=$1 AND sync_claim=$5")
-                .bind(account.id).bind(status).bind(failure.code()).bind(account.revision).bind(held.claim).execute(&app.db).await?
+                .bind(account.id).bind(status).bind(failure.code()).bind(account.revision).bind(held.claim).execute(&app.db).await?;
+            (false, false)
         }
     };
     // Refused credentials that work again also resume the account's paused Sent-copy searches.
-    if recorded.rows_affected() == 1 && result.is_ok() && account.status == "credentials" {
+    if recorded && account.status == "credentials" {
         crate::send::restart_reconciliation(&app.db, account.id).await?;
     }
-    Ok(())
+    Ok(again)
 }
 
 #[derive(sqlx::FromRow)]

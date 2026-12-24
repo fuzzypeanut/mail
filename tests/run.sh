@@ -159,6 +159,7 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
     [ "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$project-mail")" = 'false 0 true' ] || { echo 'FAIL Mail ran out of memory'; exit 1; }
     run_phase labels
     measured accounts_load
+    run_phase sync_followup
     run_phase blocking_load
     start_host
     browse scroll.mjs

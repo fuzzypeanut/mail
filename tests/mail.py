@@ -2653,6 +2653,53 @@ def blocking_taken_over():
     settled(load_state()["crash"])
     print("PASS a synchronization that lost its claim neither created Junk nor moved blocked mail, and the next one did")
 
+def append_load(mailbox, subject, count=500, blocked=()):
+    """New Inbox mail for a Dovecot mailbox of the load fixture; the first messages are from the `blocked` addresses."""
+    connection = dovecot_login(mailbox)
+    for m in range(count):
+        sender = blocked[m] if m < len(blocked) else f"sender{m % 13}@example.test"
+        connection.append("INBOX", None, None, (f"From: Sender {m % 13} <{sender}>\r\nTo: {mailbox}\r\n"
+            f"Subject: {subject} {m:03d}\r\nMessage-ID: <{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
+    connection.logout()
+
+def timed_sync(account, done, who, org="org-second"):
+    """Ask for a synchronization and wait until none is pending and `done()` holds. Seconds from the request."""
+    started = time.time()
+    sync(account, who=who, org=org)
+    while True:
+        status = account_status(account, who=who, org=org)
+        if not status["syncPending"] and status["status"] != "syncing" and done():
+            return time.time() - started
+        assert time.time() - started < 300, "the synchronization took more than five minutes"
+        time.sleep(0.05)
+
+def sync_followup():
+    """A synchronization that ends with more to do continues at once. 500 new messages are more than the bodies of one
+    pass (400), so a second pass is needed; the scheduler otherwise looks for work every five seconds. And a request made
+    while a pass runs is served when it ends."""
+    import statistics
+    org, who, mailbox = "org-second", LOAD_ACTORS[2], "load02@example.test"
+    account = api("GET", "/accounts", who=who, org=org)["items"][0]["id"]
+    inbox = lambda: folder(account, role="inbox", who=who, org=org)["cached"]
+    settled(account, who=who, org=org)
+    seconds = []
+    for round_ in range(3):
+        append_load(mailbox, f"Follow-up {round_}")
+        before = inbox()
+        started = time.time()
+        sync(account, who=who, org=org)
+        # A second request while the first pass runs.
+        time.sleep(0.1)
+        timed_sync(account, lambda: inbox() >= before + 500, who)
+        seconds.append(time.time() - started)
+    print("MEASURE " + json.dumps(dict(phase="sync_followup", new_messages=500, seconds=[round(s, 2) for s in seconds])))
+    # Without the follow-up every round takes more than five seconds. The median leaves room for one round that shares the
+    # four synchronization slots with the other load accounts' periodic passes.
+    assert statistics.median(seconds) < 4.0, (f"synchronizing 500 new messages took {[round(s, 2) for s in seconds]} s: the pass that follows a pass"
+                                              " with more to do waited for the scheduler's five-second tick")
+    print("PASS a synchronization with more to do than one pass, asked for twice, went on at once: 500 new messages were complete within"
+          " the scheduler's five-second tick")
+
 def blocking_load():
     """B-13, personal part: 1,000 personal entries add less than a second to synchronizing 500 new messages (Dovecot)."""
     import statistics
@@ -3790,7 +3837,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_incomplete=blocking_incomplete,
               blocking_regained=blocking_regained, blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
-              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load,
+              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load, sync_followup=sync_followup,
               levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
               levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
