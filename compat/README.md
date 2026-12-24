@@ -18,7 +18,8 @@ builds the platform's Authorization, and runs:
 - `performance`: Dovecot with 10,200 messages and 20 accounts, and Chromium frame timing while scrolling
   (`FP_TEST_SUITE=performance tests/run.sh`).
 
-CI runs all three on every pull request and push on AMD64 and ARM64. `bash tests/compat.sh latest` does the
+CI runs all three in the merge queue and on every push to `main`, on AMD64; ARM64 is
+[paused until stable 1.0](https://github.com/fuzzypeanut/fuzzypeanut/issues/246) and ran natively before that. `bash tests/compat.sh latest` does the
 same against the newest platform (its latest release tag, or `main` until the platform publishes releases);
 CI runs it weekly so a platform change that breaks Mail is reported before a release depends on it.
 
