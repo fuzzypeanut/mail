@@ -34,7 +34,7 @@ FAMILY_KINDS = {
     "Dovecot / delivery RFCs": ("rfc", "documented-extension"),
     "Dovecot / auth RFCs": ("rfc", "documented-extension"),
     "Dovecot / message RFCs": ("rfc", "documented-extension"),
-    "Dovecot / formats": (),
+    "Dovecot / formats": ("mail-storage-driver",),
     "Dovecot / admin commands": ("manual-page", "program"),
     "Rspamd / modules": ("module",),
     "Rspamd / workers": ("worker-type",),

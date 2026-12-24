@@ -93,6 +93,15 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(check.resolve("Dovecot / plugins", "imap-acl", index), ["dovecot:plugin:imap_acl"])
         self.assertEqual(check.resolve("Postfix / extensions", "postmap", index), [])
 
+    def test_formats_link_only_to_probed_storage_drivers(self):
+        index = {("dovecot", "mail-storage-driver"): ["maildir", "mbox"], ("dovecot", "default-block"): ["sdbox"],
+                 ("dovecot", "setting"): ["mdbox_rotate_size"], ("postfix", "mail-storage-driver"): ["imapc"]}
+        self.assertEqual(check.resolve("Dovecot / formats", "mbox", index), ["dovecot:mail-storage-driver:mbox"])
+        self.assertEqual(check.resolve("Dovecot / formats", "Maildir", index), [])
+        self.assertEqual(check.resolve("Dovecot / formats", "sdbox", index), [])
+        self.assertEqual(check.resolve("Dovecot / formats", "mdbox", index), [])
+        self.assertEqual(check.resolve("Dovecot / formats", "imapc", index), [])
+
     def test_unknown_identifier_fails(self):
         data = fixture()
         data["pending"]["pending"] = []
