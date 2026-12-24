@@ -279,6 +279,7 @@ run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-s
 run_phase levels
 run_phase levels_blocking
 run_phase levels_shown
+run_phase levels_lookup
 run_phase levels_limit
 run_phase levels_inherited
 run_phase levels_personal
@@ -394,7 +395,7 @@ run_authority install-policy mail-test org-first "$((revision + 3))" /fixture/po
 run_phase levels_confirm
 run_phase levels_conformance
 expect 'the confirmation of a server limit in the audit and the replay records' "$(as_owner <<'SQL'
-SELECT (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (target IS NOT NULL AND action <> 'settings.diagnosis.read' OR outcome <> 'success')),
+SELECT (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (target IS NOT NULL AND action NOT IN ('settings.diagnosis.read','settings.lookup.read') OR outcome <> 'success' AND NOT (action='settings.lookup.read' AND outcome='no-mailbox'))),
     (SELECT count(*) FROM setting_request WHERE response::text ~ 'LIMIT_CONFIRMATION_REQUIRED|organizations'),
     (SELECT count(DISTINCT challenge) = count(*) FROM level_setting);
 SQL
@@ -493,10 +494,12 @@ SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update
     (SELECT count(*) > 0 FROM mail_audit WHERE action='settings.organization.update' AND organization='org-second'),
     (SELECT count(*) FROM mail_audit WHERE action='settings.diagnosis.read' AND target IS NULL),
     (SELECT count(DISTINCT target) FROM mail_audit WHERE action='settings.diagnosis.read' AND organization='org-first'),
-    (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (action ~ 'test|SYNTHETIC' OR outcome <> 'success'));
+    (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (action ~ 'test|SYNTHETIC' OR outcome <> 'success' AND NOT (action='settings.lookup.read' AND outcome='no-mailbox'))),
+    (SELECT count(*) FROM mail_audit WHERE action='settings.lookup.read' AND (target IS NULL OR organization <> 'org-first' OR outcome NOT IN ('success','no-mailbox'))),
+    (SELECT count(*) FILTER (WHERE outcome='success') > 0 AND count(*) FILTER (WHERE outcome='no-mailbox') = 2 FROM mail_audit WHERE action='settings.lookup.read');
 SQL
-)" "0|t|t|0|$diagnosed|0"
-echo 'PASS each server and organization write and each diagnosis was audited with its actor, and a diagnosis with the member it looked at, never a value'
+)" "0|t|t|0|$diagnosed|0|0|t"
+echo 'PASS each server and organization write, each diagnosis and each lookup of a sender was audited with its actor, a diagnosis and a lookup with the member it looked at, never a value, a mailbox or a sender'
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -908,6 +911,6 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 37 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 39 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'

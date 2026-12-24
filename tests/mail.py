@@ -2835,6 +2835,9 @@ def levels_refused():
     for who in ({}, olivia, second):
         for path in (SERVER, ORGANIZATION, diagnosis_of(other_actor), diagnosis_of(alice_actor)):
             assert api("GET", path, expected=403, **who)["code"] == "ACCESS_DENIED"
+        for member in (other_actor, alice_actor):
+            asked = dict(mailbox="alice@example.test", sender="a@spam.test")
+            assert api("POST", diagnosis_of(member) + "/sender", asked, expected=403, **who)["code"] == "ACCESS_DENIED"
         for path in (SERVER, ORGANIZATION):
             api("PUT", path, dict(revision=0, requestId=str(uuid4()), values={BLOCKED: ["refused.test"]}), expected=403, **who)
     assert api("GET", "/settings/personal")["values"] == {BLOCKED: ["spam.test"]}
@@ -3332,6 +3335,7 @@ def levels_unavailable():
     state = load_state()
     fresh = dict(revision=state["levels_server"]["revision"], requestId=state["levels_unapplied"], values={BLOCKED: ["unavailable.test"]})
     for method, path, body in (("GET", SERVER, None), ("GET", ORGANIZATION, None), ("GET", diagnosis_of(other_actor), None),
+                               ("POST", diagnosis_of(alice_actor) + "/sender", dict(mailbox="alice@example.test", sender="a@spam.test")),
                                ("PUT", SERVER, state["levels_replay"]), ("PUT", SERVER, fresh),
                                ("PUT", ORGANIZATION, dict(fresh, revision=state["levels_organization"]["revision"]))):
         refused = api(method, path, body, expected=503)
@@ -3934,6 +3938,160 @@ def levels_cleared():
     print("PASS null cleared every setting of the server and of both organizations, and only the member's own choices remained")
 
 
+# ---- PRD 0067 B-9 and B-10: the administrator's check of a sender, and the member's view of who looked ----
+
+def lookup_of(member):
+    return diagnosis_of(member) + "/sender"
+
+def levels_lookup():
+    """B-9: an administrator with the diagnosis permission asks where mail from a sender to a member's mailbox goes. B-10: each
+    lookup is audited, and the member sees who looked. Runs after levels_shown: the server blocks serverblock.test and
+    both.test, org-first blocks orgblock.test, and its mail domain is example.test."""
+    started = time.time()
+    inside, outside = "lookup-olivia@example.test", "lookup-olivia@private.test"
+    box, private = connect(inside, **olivia)["id"], connect(outside, **olivia)["id"]
+    for mailbox in (box, private):
+        settled(mailbox, other_actor)
+    earlier = api("GET", "/settings/personal", **olivia)["values"].get(BLOCKED)
+    before = {who: api("GET", "/settings/viewed", **member)["views"] for who, member in (("olivia", olivia), ("alice", {}))}
+    there = api("GET", "/settings/viewed", **second)["views"]
+    change("/settings/personal", {BLOCKED: ["Lookup.Test", "pest@lookup.test", "serverblock.test"]}, **olivia)
+    looked = []
+    def ask(mailbox, sender, name=None, member=other_actor, expected=200, **who):
+        """One lookup, as Alice unless stated otherwise. The raw answer never holds message data, the mailbox or what was entered."""
+        body = dict(mailbox=mailbox, sender=sender)
+        if name is not None:
+            body["senderName"] = name
+        text = api("POST", lookup_of(member), body, expected=expected, raw=True, **who).decode()
+        if expected in (200, 404) and member == other_actor:
+            looked.append(expected)
+        for hidden in ("SYNTHETIC", "invoice", "lookup-olivia", "bob@example.test", "Subject", "messageId", "preview", "recipients", box, private):
+            assert hidden not in text, f"the lookup shows {hidden}: {text}"
+        answer = json.loads(text)
+        if expected == 200:
+            assert set(answer) == {"blocked", "rules"} and set(answer["rules"]) <= {"checked", "moves", "rules", "folder", "rule", "missing"}, text
+        return answer
+    def blocked(mailbox, sender, **who):
+        answer = ask(mailbox, sender, **who)
+        assert set(answer) == {"blocked", "rules"} and all(set(entry) == {"entry", "level", "addedAt"} for entry in answer["blocked"]), answer
+        return answer
+    names = lambda answer: [(entry["level"], entry["entry"]) for entry in answer["blocked"]]
+    import calendar
+    when = lambda entry: calendar.timegm(time.strptime(entry["addedAt"][:19], "%Y-%m-%dT%H:%M:%S"))
+
+    # Mail from these senders is in the mailbox while the administrator asks.
+    target = api("POST", "/folders", dict(account=box, name="Lookup target"), **olivia)
+    other = api("POST", "/folders", dict(account=box, name="Lookup other"), **olivia)
+    path = [f["path"] for f in api("GET", "/folders", params={"account": box}, **olivia)["items"] if f["id"] == target["id"]][0]
+    def rules(*listed):
+        revision = api("GET", "/rules", params={"account": box}, **olivia)["revision"]
+        api("PUT", "/rules", dict(rules=[dict(id=str(uuid4()), name=name, matching=matching, conditions=[dict(field=f, op=o, value=v) for f, o, v in conditions],
+            actions=actions) for name, matching, conditions, actions in listed]), params={"account": box}, headers={"If-Match": f'"{revision}"'}, **olivia)
+    alice_is, bob_is, invoice = ("from", "is", "alice@example.test"), ("from", "is", "bob@example.test"), ("subject", "contains", "invoice")
+    move, elsewhere = dict(folder=target["id"]), dict(folder=other["id"])
+    rules(("Rule A", "any", [alice_is, invoice], move))
+    for subject, sender in (("SYNTHETIC-LOOKUP-SUBJECT invoice", "Alice <alice@example.test>"), ("SYNTHETIC-LOOKUP-SUBJECT pest", "Pest <pest@lookup.test>"),
+                            ("SYNTHETIC-LOOKUP-SUBJECT server", "Server <a@serverblock.test>")):
+        submit_raw(raw_message(subject, [sender], to=inside), inside)
+    def arrived():
+        settled(box, other_actor)
+        junk = folder(box, role="junk", **olivia)
+        return junk and {m["subject"] for m in all_pages({"folder": target["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT invoice"} and \
+            {m["subject"] for m in all_pages({"folder": junk["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT pest", "SYNTHETIC-LOOKUP-SUBJECT server"}
+    wait(arrived, "live mail to follow the rule and the blocked senders", 180)
+
+    # Each matching entry with its level and when it was added.
+    answer = blocked(inside, "Pest@Lookup.Test")
+    assert names(answer) == [("personal", "lookup.test"), ("personal", "pest@lookup.test")] and answer["rules"] == {"checked": False}, answer
+    assert all(started - 5 <= when(entry) <= time.time() + 5 for entry in answer["blocked"]), (answer, started)
+    answer = blocked(inside, "a@mail.serverblock.test")
+    assert names(answer) == [("server", "serverblock.test"), ("personal", "serverblock.test")] and answer["rules"] == {"checked": False}, answer
+    assert when(answer["blocked"][0]) < started <= when(answer["blocked"][1]) + 5, answer
+    assert names(blocked(inside, "b@orgblock.test")) == [("organization", "orgblock.test")]
+    assert names(blocked(inside, "c@both.test")) == [("server", "both.test")]
+    # B-4: in the member's private mailbox the lists above do not apply, and the answer does not name them.
+    assert names(blocked(outside, "a@serverblock.test")) == [("personal", "serverblock.test")]
+    answer = blocked(outside, "b@orgblock.test")
+    assert answer == {"blocked": [], "rules": {"checked": True, "moves": "no"}}, answer
+    # Another organization's entry, and a domain that only ends in the same text (B-1).
+    for sender in ("d@second.test", "x@notlookup.test"):
+        assert blocked(outside, sender) == {"blocked": [], "rules": {"checked": True, "moves": "no"}}
+    print("PASS a lookup named each matching blocked entry with its level and when it was added, for the personal, organization and server"
+          " levels and two at once; in a private mailbox only the personal entry; and for a blocked sender it said that rules do not run")
+
+    # The rule check, with the cases the PRD requires. Live mail followed "Rule A" above, into the folder the lookup names.
+    yes = lambda *named: {"checked": True, "moves": "yes", "rules": list(named), "folder": path}
+    unknown = lambda rule, *missing: {"checked": True, "moves": "unknown", "rule": rule, "missing": list(missing)}
+    no = {"checked": True, "moves": "no"}
+    def check(expected, name="Alice"):
+        answer = ask(inside, "Alice@Example.TEST", name)
+        assert answer == {"blocked": [], "rules": expected}, (answer, expected)
+    check(yes("Rule A"))
+    rules(("Rule A", "all", [alice_is, invoice], move)); check(unknown("Rule A", "subject"))
+    rules(("Rule A", "all", [bob_is, invoice], move)); check(no)
+    rules(("Rule A", "any", [bob_is, invoice], move)); check(unknown("Rule A", "subject"))
+    rules(("Rule A", "all", [("from", "contains", "Alice Smith")], move))
+    check(unknown("Rule A", "sender name"), None); check(unknown("Rule A", "sender name"), "  "); check(no); check(yes("Rule A"), "alice smith")
+    rules(("Rule A", "all", [invoice], dict(star=True, stop=True)), ("Rule B", "all", [alice_is], move)); check(unknown("Rule A", "subject"))
+    rules(("Rule A", "all", [alice_is], move), ("Rule B", "all", [invoice], elsewhere)); check(yes("Rule A"))
+    rules(("Rule A", "all", [("to", "contains", "lookup"), invoice], move)); check(unknown("Rule A", "recipient", "subject"))
+    # A blocked sender: the rules do not run, whatever they say.
+    rules(("Rule A", "any", [("from", "contains", "pest")], move))
+    assert ask(inside, "pest@lookup.test", "Pest")["rules"] == {"checked": False}
+    # The private mailbox has no rules.
+    assert ask(outside, "alice@example.test", "Alice") == {"blocked": [], "rules": no}
+    print("PASS without a blocked entry the lookup said whether the member's rules move the message: yes with the rule and the folder that live"
+          " mail used, no, or can't tell with the rule and what is missing, in each case the PRD requires; the raw answers held no subject,"
+          " recipient, mailbox or other message data while matching messages were in the mailbox")
+
+    # Who may ask, and about whom. Every refusal is the same and comes before the request is looked at.
+    good = dict(mailbox=inside, sender="pest@lookup.test")
+    refusals = [api("POST", lookup_of(other_actor), good, expected=403, **olivia), api("POST", lookup_of(alice_actor), good, expected=403, **olivia),
+                api("POST", lookup_of(LOAD_ACTORS[0]), good, expected=403), api("POST", lookup_of(str(uuid4())), good, expected=403),
+                api("POST", lookup_of(other_actor), good, expected=403, **second), api("POST", lookup_of(other_actor), dict(subject="x"), expected=403, **olivia),
+                api("POST", lookup_of(other_actor), dict(subject="x"), expected=403, **second)]
+    assert all(set(refusal) == {"code", "message", "requestId"} and refusal["code"] == "ACCESS_DENIED" and refusal["message"] == refusals[0]["message"]
+               for refusal in refusals), refusals
+    for malformed in ("not-a-member", other_actor.upper()):
+        api("POST", lookup_of(malformed), good, expected=400)
+    for bad in (dict(mailbox=inside), dict(sender="a@b.test"), dict(good, subject="invoice"), dict(good, recipient="x@example.test"), dict(good, message=str(uuid4())),
+                dict(good, sender="no-address"), dict(good, sender="a b@lookup.test"), dict(good, mailbox="not a mailbox"), dict(good, senderName="x" * 201),
+                dict(good, senderName="Alice\nBcc: x"), dict(good, sender=["pest@lookup.test"]), dict(good, member=alice_actor), dict(good, organization="org-second")):
+        api("POST", lookup_of(other_actor), bad, expected=400)
+    api("GET", lookup_of(other_actor), expected=405)
+    # Only a mailbox the member owns in this organization: not the administrator's own, and not one that does not exist.
+    missing = [ask("alice@example.test", "x@spam.test", expected=404), ask("nobody@example.test", "x@spam.test", expected=404)]
+    assert all(set(answer) == {"code", "message", "requestId"} and answer["code"] == "NOT_FOUND" for answer in missing), missing
+    # The administrator's own mailbox, as its own member: the administrator's own list.
+    assert names(ask("alice@example.test", "x@spam.test", member=alice_actor)) == [("personal", "spam.test")]
+    print("PASS a lookup was refused alike without the diagnosis permission, for a member of no or another organization and from another"
+          " organization, before its body counted; it took no subject, recipient, message, member or organization in the body; and it answered"
+          " only for a mailbox that the member owns")
+
+    # B-10: the member sees who looked and when, and nothing else; refused requests left no record.
+    text = api("GET", "/settings/viewed", raw=True, **olivia).decode()
+    views = json.loads(text)["views"][:len(json.loads(text)["views"]) - len(before["olivia"])]
+    assert set(json.loads(text)) == {"views"} and all(set(view) == {"by", "at", "kind"} for view in views), text
+    assert len(views) == len(looked) and {view["by"] for view in views} == {alice_actor} and {view["kind"] for view in views} == {"sender"}, (len(views), len(looked))
+    assert [view["at"] for view in views] == sorted((view["at"] for view in views), reverse=True)
+    for hidden in ("lookup", "pest", "serverblock", "example.test", "Rule", "SYNTHETIC"):
+        assert hidden not in text, f"the member's view shows {hidden}"
+    api("GET", diagnosis_of(other_actor))
+    latest = api("GET", "/settings/viewed", **olivia)["views"][0]
+    assert latest["kind"] == "settings" and latest["by"] == alice_actor, latest
+    mine = api("GET", "/settings/viewed")["views"]
+    assert len(mine) == len(before["alice"]) + 1 and mine[0]["by"] == alice_actor and mine[0]["kind"] == "sender", mine
+    assert api("GET", "/settings/viewed", **second)["views"] == there, "a view in org-first shows in org-second"
+    assert api("GET", "/settings/viewed", who=third_actor, expected=403)["code"] == "ACCESS_DENIED"
+    api("POST", "/settings/viewed", {}, expected=405, **olivia)
+    print("PASS the member saw each lookup and diagnosis of their settings with the administrator, the time and the kind, newest first, and"
+          " nothing of what was asked; a refused request left no record; the administrator's own records and another organization's stayed apart")
+
+    change("/settings/personal", {BLOCKED: earlier}, **olivia)
+    for mailbox in (box, private):
+        revision = [a for a in api("GET", "/accounts", **olivia)["items"] if a["id"] == mailbox][0]["revision"]
+        api("DELETE", "/accounts", params={"id": mailbox}, headers={"If-Match": f'"{revision}"'}, **olivia)
+
 phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
@@ -3961,7 +4119,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
-              levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
+              levels_lookup=levels_lookup, levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
               levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
 if __name__ == "__main__":
     phases[sys.argv[1]]()
