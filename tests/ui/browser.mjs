@@ -1057,6 +1057,20 @@ try {
       await tab.getByRole('list', {name: 'Views of your settings'}).getByRole('listitem').first().getByText('You viewed your Mail settings').waitFor()
       await tab.locator('.mail-sheet').getByRole('button', {name: 'Close', exact: true}).first().click()
       await rules(earlier.rules)
+      // Regression: the settings are closed before the member's blocked senders have loaded. The load used to read the
+      // entry to show from the sheet, which was gone by then, and failed with a page error.
+      const errors = []
+      const noted = error => errors.push(error.message)
+      tab.on('pageerror', noted)
+      const slow = async held => { await new Promise(done => setTimeout(done, 1500)); await held.fallback() }
+      await tab.route('**' + route, slow)
+      await tab.getByRole('button', {name: 'Mail settings'}).click()
+      await tab.locator('.mail-sheet').getByRole('button', {name: 'Close', exact: true}).first().click()
+      await tab.waitForTimeout(3000)
+      await tab.unroute('**' + route, slow)
+      tab.off('pageerror', noted)
+      assert.deepEqual(errors, [], 'closing the settings before the blocked senders loaded raised no error')
+      pass('closing Mail settings before the blocked senders had loaded raised no page error')
       pass('Mail settings told the member that administrators can view the settings but no signature, template or message, and listed each check of a sender and each view of the settings with who made it and when, without what was asked; a refused check left no record')
     }
     assert.equal((await tab.request.post(origin + '/fixture/levels', {data: {server: null, organization: null, domains: null}})).status(), 204)
@@ -1303,8 +1317,11 @@ try {
     await box.click()
     await watch.waitForFunction(() => window.__fpNotify.prompts === 2)
     assert.equal(await box.isChecked(), true)
+    // Wait for this save's own answer: the toast of the save before it can still be showing.
+    const optedIn = watch.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith('/preferences') && response.ok())
     await watch.getByRole('button', {name: 'Save settings'}).click()
-    await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
+    await optedIn
+    await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).last().waitFor()
     await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
     assert.equal(await preference(), true)
     assert.equal(await watch.evaluate(() => window.__fpNotify.prompts), 2, 'opting in asked the browser for permission')

@@ -25,8 +25,10 @@
   let newSender = $state('')
   let list = $state<HTMLUListElement>()
   onMount(async () => {
+    // Read now: after the list has loaded the sheet may be closed, and the entry with it.
+    const wanted = entry
     try { senders = await blocked.list() } catch (e) { sendersError = explain(e, 'Your blocked senders could not be loaded.'); return }
-    if (!entry) return
+    if (!wanted) return
     await tick()
     const shown = [...list?.querySelectorAll<HTMLElement>('li[aria-current="true"] button') ?? []][0]
     shown?.scrollIntoView({block: 'center'})
