@@ -174,7 +174,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: image
+    needs: [scope, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -189,6 +189,12 @@ jobs:
           pattern: image-*
           merge-multiple: true
           path: ${{ runner.temp }}/image
+      # Before any key or registry credential exists in this job. A rehearsal version (the dry run's "dryrun" label)
+      # is never published, and the reduced scope publishes only a pre-1.0 development version.
+      - name: Refuse a tag that may not be published
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash tools/release.sh publishable "$TAG"
       # Each key exists only as a mode-0600 file under RUNNER_TEMP while this job runs; the GHCR credential is in a
       # private Docker configuration, removed with the keys.
       - name: Write the keys and sign in to GHCR

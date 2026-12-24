@@ -16,7 +16,8 @@ RFC 8785 (JCS) canonical bytes with only integrity.signature omitted, base64url 
   --architectures amd64,arm64|amd64   (before the command; default amd64,arm64)
       The platforms a release must hold, exactly: merge, referrers, source and mirrored refuse a missing platform and
       an extra one. `amd64` is the temporary scope of fuzzypeanut/fuzzypeanut#246 and is accepted only for a
-      pre-1.0 development version (0.Y.Z-dev.N, or the dry run's 1.0.0-dryrun.N); any other value fails.
+      pre-1.0 development version, 0.Y.Z-dev.N; any other value fails. With --rehearsal, which only the dry run of
+      release.sh passes, it is accepted for the dry run's 1.0.0-dryrun.N instead, a version that is never published.
   merge AMD64_ARCHIVE [ARM64_ARCHIVE] LAYOUT TAG
       Combine the single-platform OCI archives of `release.sh image`, one per required architecture, into one OCI
       image layout whose index lists each platform with its SBOM and provenance attestations, tagged TAG. Prints the
@@ -62,7 +63,9 @@ ARCHITECTURES = ("amd64", "arm64")
 # an explicit scope narrows a release to AMD64, and only for a pre-1.0 development version, so a partial build can
 # never narrow a release by itself. After 1.0, delete the "amd64" scope and DEVELOPMENT.
 SCOPES = {"amd64,arm64": ARCHITECTURES, "amd64": ("amd64",)}
-DEVELOPMENT = re.compile(r"(0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev|1\.0\.0-dryrun)\.(0|[1-9][0-9]*)")
+DEVELOPMENT = re.compile(r"0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.(0|[1-9][0-9]*)")
+# The dry run's versions, accepted only with --rehearsal, which release.sh passes inside its dry run alone.
+REHEARSAL = re.compile(r"1\.0\.0-dryrun\.(0|[1-9][0-9]*)")
 INDEX = "application/vnd.oci.image.index.v1+json"
 NOTICES_TYPE = "application/vnd.fuzzypeanut.notices.v1+tar"
 TRIVY_TYPE = "application/vnd.fuzzypeanut.trivy.v1+json"
@@ -114,11 +117,13 @@ def blob(layout, descriptor):
     return content
 
 
-def scope(value, version=None):
-    """The architectures a release must hold, exactly. The reduced scope needs a pre-1.0 development version."""
+def scope(value, version=None, rehearsal=False):
+    """The architectures a release must hold, exactly. The reduced scope needs a pre-1.0 development version, or
+    in a rehearsal the dry run's version."""
     if value not in SCOPES:
         fail("the architectures must be amd64 or amd64,arm64 (FP_RELEASE_ARCHITECTURES)")
-    if version is not None and SCOPES[value] != ARCHITECTURES and not DEVELOPMENT.fullmatch(version):
+    if version is not None and SCOPES[value] != ARCHITECTURES and not (
+            REHEARSAL if rehearsal else DEVELOPMENT).fullmatch(version):
         fail(f"version {version} is not a pre-1.0 development release, so it needs both architectures "
              "(fuzzypeanut/fuzzypeanut#246)")
     return SCOPES[value]
@@ -165,7 +170,7 @@ def platform_children(layout, archive, arch):
 
 
 def merge(args):
-    architectures = scope(args.architectures, args.tag)
+    architectures = scope(args.architectures, args.tag, args.rehearsal)
     if len(args.archives) != len(architectures):
         fail(f"merge needs exactly one archive for each of {', '.join(architectures)}, got {len(args.archives)}")
     layout = Path(args.layout)
@@ -295,7 +300,7 @@ def source(args):
     package = Path(args.package)
     manifest_bytes = (package / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
-    architectures = scope(args.architectures, manifest["version"])
+    architectures = scope(args.architectures, manifest["version"], args.rehearsal)
     if args.previous:
         document = carried(args.previous, args.index_key, site, args.serial)
     else:
@@ -346,7 +351,7 @@ def mirrored(args):
         fail("the source index does not list the staged image index")
     architectures = scope(args.architectures)
     for version, _ in entries:
-        scope(args.architectures, version["version"])
+        scope(args.architectures, version["version"], args.rehearsal)
 
     def held(descriptor):
         stored(site, descriptor["digest"])
@@ -469,6 +474,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--architectures", default="amd64,arm64",
                         help="the platforms the release must hold, exactly: amd64,arm64 (default) or amd64")
+    parser.add_argument("--rehearsal", action="store_true",
+                        help="the dry run: with the amd64 scope, accept its 1.0.0-dryrun.N instead of 0.Y.Z-dev.N")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("package")
     for name in ("--image", "--frontend", "--version", "--key", "--key-id", "--layout", "--out"):

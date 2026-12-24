@@ -25,7 +25,12 @@
 #       CI only: stage releases 1.0.0-dryrun.N and 1.0.0-dryrun.N+1 with test-only keys made here and a throwaway
 #       local registry, check the published-version and re-signing rules, mirror the result and write
 #       OUT/install.json, the values an operator confirms, for tests/install.sh. No key leaves this command.
-#       The "dryrun" label keeps these versions apart from every real Mail version.
+#       The "dryrun" label keeps these versions apart from every real Mail version: stage accepts such a version
+#       only inside this rehearsal, pushing to its loopback registry, never from a tag.
+#   publishable TAG
+#       The first step of the real release, before any key or registry credential exists: print the version of the
+#       v* tag TAG, or fail if it may not be published (a rehearsal-only "dryrun" version, or, with the reduced
+#       scope below, anything but 0.Y.Z-dev.N).
 #   source-url
 #       Print where the source tree is served: FP_SOURCE_URL, else this GitHub repository's Pages address.
 #
@@ -40,7 +45,7 @@
 # ARM64 output fails. The Release workflow sets it to amd64 while ARM64 builds are paused until stable 1.0
 # (https://github.com/fuzzypeanut/fuzzypeanut/issues/246): then stage, the referrers, the source index and the
 # mirror each require exactly the AMD64 set and refuse an ARM64 output, and only a pre-1.0 development version
-# (0.Y.Z-dev.N, or the dry run's 1.0.0-dryrun.N) is accepted. Any other value fails.
+# (0.Y.Z-dev.N; inside the dry run, its 1.0.0-dryrun.N) is accepted. Any other value fails.
 set -euo pipefail
 umask 022
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -70,10 +75,32 @@ case "$release_arches" in
     amd64) architectures=(amd64) ;;
     *) fail 'FP_RELEASE_ARCHITECTURES must be amd64 or amd64,arm64.' ;;
 esac
-# The reduced scope is for a pre-1.0 development version only (tools/release.py scope checks it again).
+# A rehearsal is the dry run only: dry_run marks it, and it counts only while the push target is a loopback
+# plain-HTTP registry, so the mark alone can never carry a rehearsal version to a real registry.
+rehearsal=()
+rehearsing() {
+    [[ "${FP_RELEASE_REHEARSAL:-}" == 1 && "${FP_PLAIN_HTTP:-0}" == 1 &&
+        "${FP_PUSH_REPOSITORY:-}" =~ ^localhost:[0-9]+/ ]]
+}
+# Checked by stage before it reads a key, and by publishable. A "dryrun" version exists only in a rehearsal,
+# whatever the scope. The reduced scope is for a pre-1.0 development version only: 0.Y.Z-dev.N, or the rehearsal's
+# 1.0.0-dryrun.N (tools/release.py scope checks it again).
 scoped_version() {
-    [[ "$release_arches" == amd64,arm64 || "$1" =~ ^(0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev|1\.0\.0-dryrun)\.(0|[1-9][0-9]*)$ ]] ||
+    local development='^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.(0|[1-9][0-9]*)$'
+    if rehearsing; then
+        rehearsal=(--rehearsal)
+        development='^1\.0\.0-dryrun\.(0|[1-9][0-9]*)$'
+    elif [[ "$1" == *dryrun* ]]; then
+        fail "Version $1 is a rehearsal version: only release.sh dry-run stages it, to its loopback registry, and it is never published"
+    fi
+    [[ "$release_arches" == amd64,arm64 || "$1" =~ $development ]] ||
         fail "Version $1 is not a pre-1.0 development release, so it needs both architectures; unset FP_RELEASE_ARCHITECTURES (fuzzypeanut/fuzzypeanut#246)"
+}
+publishable() {
+    [[ $# == 1 && "$1" == v?* ]] || fail 'Usage: release.sh publishable TAG (a v* tag)'
+    [[ -z "${FP_RELEASE_REHEARSAL:-}" ]] || fail 'FP_RELEASE_REHEARSAL is set: a rehearsal publishes nothing'
+    scoped_version "${1#v}"
+    printf '%s\n' "${1#v}"
 }
 py() { docker run --rm --network none --user "$(id -u):$(id -g)" "${mounts[@]}" -w "$PWD" "$python" python -B "$@"; }
 field() { py -c 'import json, sys; value = json.load(open(sys.argv[1]))
@@ -212,7 +239,7 @@ stage() {
     done
 
     say "Merging $release_arches into one image index ($version)"
-    digest=$(py tools/release.py --architectures "$release_arches" merge "${archives[@]}" "$out/layout" "$version")
+    digest=$(py tools/release.py --architectures "$release_arches" "${rehearsal[@]}" merge "${archives[@]}" "$out/layout" "$version")
     printf '%s %s\n' "$push" "$digest" >"$out/image.txt"
     say "Pushing $push:$version ($digest) with its notice and Trivy referrers"
     if absent "$push:$version" "$digest"; then
@@ -261,7 +288,7 @@ stage() {
         previous=(--previous "$before")
     fi
     for host in ${FP_SOURCE_HOSTS:-}; do hosts+=(--host "$host"); done
-    py tools/release.py --architectures "$release_arches" source --site "$out/site" --package "$out/package" --layout "$out/layout" --serial "$serial" \
+    py tools/release.py --architectures "$release_arches" "${rehearsal[@]}" source --site "$out/site" --package "$out/package" --layout "$out/layout" --serial "$serial" \
         --index-key "$keys/index.key" --days "${FP_SOURCE_DAYS:-30}" --name "$(basename "$repository")" \
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
@@ -294,7 +321,8 @@ mirror() {
     oras cp $(plain --from-plain-http) "$push@$digest" --to-oci-layout "$out/mirror" >/dev/null
     cp -n "$out"/mirror/blobs/sha256/* "$out/site/blobs/sha256/"
     rm -rf "$out/mirror"
-    py tools/release.py --architectures "$release_arches" mirrored --site "$out/site" --layout "$out/layout"
+    ! rehearsing || rehearsal=(--rehearsal)
+    py tools/release.py --architectures "$release_arches" "${rehearsal[@]}" mirrored --site "$out/site" --layout "$out/layout"
     say "Mirrored $push@$digest into $out/site"
 }
 
@@ -316,6 +344,7 @@ dry_run() {
         openssl genpkey -algorithm ED25519 -out /keys/publisher.key
         openssl genpkey -algorithm ED25519 -out /keys/index.key'
     export FP_RELEASE_KEYS=$work/keys FP_PLAIN_HTTP=1 FP_PUSH_REPOSITORY=localhost:$port/${repository#*/}
+    export FP_RELEASE_REHEARSAL=1
     (stage "$artifacts" "$base.$n" "$n" "$work/first")
     FP_PREVIOUS_SOURCE=$work/first/site stage "$artifacts" "$base.$((n + 1))" "$((n + 1))" "$out"
     [[ "$(py -c 'import json, sys; print(" ".join(v["version"] for p in json.load(open(sys.argv[1]))["plugins"] for v in p["versions"]))' \
@@ -346,7 +375,7 @@ assert after["plugins"] == before["plugins"] and after["source"]["serial"] == be
 }
 
 case "${1:-}" in
-    image | stage | resign | mirror) command=$1; shift; "$command" "$@" ;;
+    image | stage | resign | mirror | publishable) command=$1; shift; "$command" "$@" ;;
     dry-run) shift; dry_run "$@" ;;
     source-url)
         if [[ -n "${FP_SOURCE_URL:-}" ]]; then echo "$FP_SOURCE_URL"; else
