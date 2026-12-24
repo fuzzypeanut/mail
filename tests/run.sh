@@ -271,6 +271,8 @@ run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-s
 run_phase levels
 run_phase levels_blocking
 run_phase levels_limit
+run_phase levels_inherited
+run_phase levels_personal
 run_phase levels_lock
 run_phase levels_diagnosis
 # Authorization can't read its policy and answers 503 until the session that holds the table is ended.
@@ -301,6 +303,82 @@ run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/po
 run_phase levels_withdrawn
 run_authority install-policy mail-test org-first "$((revision + 2))" /fixture/policy-org-first-settings
 run_phase levels_cleared
+# A synchronization decides about new mail on one consistent view of the levels. It is held between its reads while a
+# sender is unblocked at the server and then, in a second transaction, the mailbox's domain is added by the organization.
+# Nothing here depends on timing: each step waits for the lock state that the step before it produces.
+# level_locks TABLE CONDITION: lock requests on a table of Mail's database.
+level_locks() { as_owner <<SQL
+SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='$1' AND $2;
+SQL
+}
+# await_state WHAT COMMAND...: wait until the command succeeds.
+await_state() {
+    local what=$1
+    shift
+    for _ in $(seq 1 120); do
+        if "$@"; then return 0; fi
+        sleep 1
+    done
+    echo "FAIL timed out waiting for $what"; exit 1
+}
+entries_locked() { [ "$(level_locks level_entry "l.mode='AccessExclusiveLock' AND l.granted")" = 1 ]; }
+reader_waits() { [ "$(level_locks level_entry "l.mode='AccessShareLock' AND NOT l.granted")" = 1 ]; }
+# A writer is done, or waits for the rows that a reader still holds.
+first_settled() { ! kill -0 "$first" 2>/dev/null || [ "$(level_locks level_setting "l.mode='AccessExclusiveLock' AND NOT l.granted")" = 1 ]; }
+# The second writer waits: for the entries, behind the reader, or for the rows, behind the first writer.
+second_settled() {
+    [ "$(level_locks level_entry "l.mode='RowExclusiveLock' AND NOT l.granted")" = 1 ] \
+        || [ "$(level_locks level_setting "l.mode='AccessExclusiveLock' AND NOT l.granted")" = 2 ]
+}
+run_phase levels_race_setup
+# 1. The reader can read the rows of the levels and then has to wait for the server's entries.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE level_entry IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(600);
+SQL
+gate=$!
+await_state 'the lock on the entries' entries_locked
+run_phase levels_race_send
+await_state 'the synchronization to wait for the entries' reader_waits
+# 2. The server no longer blocks the sender. This writer changes only the server's row, which a reader that reads level by
+#    level has read and released: it commits at once. A reader with one view of the levels still holds the rows, and the
+#    writer waits for it. (The entry itself stays behind an unset list until the phase clears it, so that this step needs
+#    nothing that the held reader is waiting for.)
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE level_setting IN ACCESS EXCLUSIVE MODE;
+UPDATE level_setting SET blocked_senders_set=false, revision=revision+1 WHERE level='server';
+COMMIT;
+SQL
+first=$!
+await_state 'the first writer' first_settled
+# 3. Then the organization names the mailbox's domain. This writer keeps the rows locked until it commits, so the reader
+#    can't read the organization's level before this change is complete.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE level_setting IN ACCESS EXCLUSIVE MODE;
+INSERT INTO level_setting (level,organization,revision,domains_set) VALUES ('organization','org-first',1,true)
+    ON CONFLICT (level,organization) DO UPDATE SET domains_set=true, revision=level_setting.revision+1;
+INSERT INTO level_entry (level,organization,list,position,entry) VALUES ('organization','org-first','domain',1,'example.test');
+COMMIT;
+SQL
+second=$!
+await_state 'the second writer' second_settled
+# 4. The reader goes on.
+as_owner >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='level_entry' AND l.mode='AccessExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid();
+SQL
+wait "$gate" || true
+wait "$first" || { echo 'FAIL the first writer'; exit 1; }
+wait "$second" || { echo 'FAIL the second writer'; exit 1; }
+expect 'the levels after both writers' "$(as_owner <<'SQL'
+SELECT (SELECT blocked_senders_set FROM level_setting WHERE level='server'),
+    (SELECT count(*) FROM level_entry WHERE level='organization' AND organization='org-first' AND list='domain' AND entry='example.test');
+SQL
+)" 'f|1'
+run_phase levels_race
 run_authority install-policy mail-test org-first "$((revision + 3))" "/fixture/$base_policy"
 run_authority install-policy mail-test org-second 2 /fixture/policy-org-second
 revision=$((revision + 4))
@@ -725,6 +803,6 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 9 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 27 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'

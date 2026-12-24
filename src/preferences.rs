@@ -5,7 +5,8 @@ use axum::{body::Bytes, extract::State, http::{HeaderMap, header}, response::Int
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use crate::{App, Reply, INVALID, STALE, actor, body, drafts, mime};
+use fuzzypeanut_sdk::settings::OverrideResult;
+use crate::{App, Reply, INVALID, STALE, actor, body, drafts, mime, settings};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -18,11 +19,12 @@ pub struct Template { id: Uuid, name: String, subject: String, html: String }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Preferences {
-    #[serde(default = "yes")] mark_read: bool,
-    #[serde(default = "yes")] advance_after_action: bool,
-    #[serde(default = "undo")] undo_seconds: u8,
-    /// The member's own choice of new-mail notifications. None until the member has made one; the effective value also
-    /// depends on the server and the organization (PRD 0067).
+    /// Absent while the member has made no choice: then Mail's clients use their own default (on, on and 10 seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")] mark_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] advance_after_action: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] undo_seconds: Option<u8>,
+    /// The member's own choice of new-mail notifications. None, written as null, while the member has made none: then the
+    /// server's or the organization's value applies (PRD 0067).
     #[serde(default)] notifications: Option<bool>,
     #[serde(default)] default_account: Option<Uuid>,
     #[serde(default)] signatures: Vec<Signature>,
@@ -30,21 +32,52 @@ pub struct Preferences {
     #[serde(default)] account_signatures: BTreeMap<String, Uuid>,
     #[serde(default)] templates: Vec<Template>,
 }
-fn yes() -> bool { true }
-fn undo() -> u8 { 10 }
-
 impl Default for Preferences {
     fn default() -> Self {
-        Preferences { mark_read: true, advance_after_action: true, undo_seconds: 10, notifications: None, default_account: None,
+        Preferences { mark_read: None, advance_after_action: None, undo_seconds: None, notifications: None, default_account: None,
             signatures: Vec::new(), account_signatures: BTreeMap::new(), templates: Vec::new() }
     }
+}
+
+/// The longest time to undo an action, in seconds.
+pub const MAX_UNDO: u8 = 30;
+
+/// The member's choices that are also settings of the personal level (settings v1, `/settings/personal`). They are
+/// stored only here, in the preferences document: both routes read and write these same values.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Own { pub mark_read: Option<bool>, pub advance_after_action: Option<bool>, pub undo_seconds: Option<u8>, pub notifications: Option<bool> }
+
+/// The member's stored choices; none without a document.
+pub async fn own(db: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<Own, sqlx::Error> {
+    let row: Option<sqlx::types::Json<Preferences>> = sqlx::query_scalar("SELECT value FROM preference WHERE organization=$1 AND actor=$2")
+        .bind(organization).bind(member).fetch_optional(db).await?;
+    Ok(row.map(|value| value.0.own()).unwrap_or_default())
+}
+
+/// Store the member's choices in the preferences document, which gets its next revision (and is created at revision 1
+/// if there was none): a preferences write that still names the earlier revision is stale. The caller holds the member's
+/// `personal_setting` row, which every writer of the document takes first.
+pub async fn set_own(db: &mut sqlx::PgConnection, organization: &str, member: Uuid, own: Own) -> Result<(), sqlx::Error> {
+    let row: Option<sqlx::types::Json<Preferences>> = sqlx::query_scalar("SELECT value FROM preference WHERE organization=$1 AND actor=$2 FOR UPDATE")
+        .bind(organization).bind(member).fetch_optional(&mut *db).await?;
+    let mut value = row.map(|value| value.0).unwrap_or_default();
+    (value.mark_read, value.advance_after_action, value.undo_seconds, value.notifications) =
+        (own.mark_read, own.advance_after_action, own.undo_seconds, own.notifications);
+    sqlx::query("INSERT INTO preference (organization,actor,revision,value) VALUES ($1,$2,1,$3)
+        ON CONFLICT (organization,actor) DO UPDATE SET value=excluded.value, revision=preference.revision+1")
+        .bind(organization).bind(member).bind(sqlx::types::Json(&value)).execute(db).await?;
+    Ok(())
 }
 
 fn named(name: &str) -> bool { !name.trim().is_empty() && mime::header_safe(name, 80) }
 
 impl Preferences {
+    fn own(&self) -> Own {
+        Own { mark_read: self.mark_read, advance_after_action: self.advance_after_action, undo_seconds: self.undo_seconds, notifications: self.notifications }
+    }
+
     fn validate(mut self) -> Option<Self> {
-        if self.undo_seconds > 30 || self.signatures.len() > 20 || self.templates.len() > 50 || self.account_signatures.len() > 25 { return None }
+        if self.undo_seconds.is_some_and(|seconds| seconds > MAX_UNDO) || self.signatures.len() > 20 || self.templates.len() > 50 || self.account_signatures.len() > 25 { return None }
         for signature in &self.signatures {
             if !named(&signature.name) || signature.text.len() > 2000 || signature.text.chars().any(|c| c.is_control() && c != '\n') { return None }
         }
@@ -58,42 +91,75 @@ impl Preferences {
     }
 }
 
-/// The document as the member's client uses it: `notifications` is the effective value, which the server or the
-/// organization may have set or locked. The stored document keeps the member's own choice.
-async fn shown(app: &App, organization: &str, revision: i64, value: &Preferences) -> Reply {
-    let effective = crate::settings::notifications_for(&app.db, organization, value.notifications).await?;
-    let mut document = serde_json::to_value(value).map_err(|_| crate::UNAVAILABLE)?;
-    document["notifications"] = json!(effective.and_then(|resolved| resolved.value.as_bool()).unwrap_or(false));
-    Ok(([(header::ETAG, format!("\"{revision}\""))], Json(json!({"revision": revision, "value": document}))).into_response())
+/// The stored document and, beside it, what applies. `value.notifications` is the member's own choice: true, false, or
+/// null while the member has made none. `effective.notifications` is read-only and no part of what a client sends back,
+/// so saving the document never turns an inherited value into a choice of the member's (PRD 0067):
+/// - `value`, `source` and `locked`: the effective value, the level it comes from (null if no level set one) and whether
+///   a level above the member locked it.
+/// - `default`: what applies while the member has no choice of their own.
+fn shown(revision: i64, value: &Preferences, (effective, inherited): (Option<OverrideResult>, Option<OverrideResult>)) -> Reply {
+    let on = |resolved: &Option<OverrideResult>| resolved.as_ref().and_then(|resolved| resolved.value.as_bool()).unwrap_or(false);
+    let notifications = json!({"value": on(&effective), "source": effective.as_ref().map(|resolved| resolved.source),
+        "locked": effective.as_ref().is_some_and(|resolved| resolved.locked), "default": on(&inherited)});
+    Ok(([(header::ETAG, format!("\"{revision}\""))],
+        Json(json!({"revision": revision, "value": value, "effective": {"notifications": notifications}}))).into_response())
+}
+
+/// Two writes of the same document at once: the later one is stale, as if it had named an old revision.
+fn stale(error: sqlx::Error) -> crate::Fault {
+    if error.as_database_error().and_then(|database| database.code()).as_deref() == Some("40001") { STALE } else { error.into() }
 }
 
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    // The document and the levels above it, as they were at one moment.
+    let mut tx = settings::consistent(&app.db).await?;
     let row: Option<(i64, sqlx::types::Json<Preferences>)> = sqlx::query_as("SELECT revision, value FROM preference WHERE organization=$1 AND actor=$2")
-        .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
+        .bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
     let (revision, value) = row.map(|(r, v)| (r, v.0)).unwrap_or((0, Preferences::default()));
-    shown(&app, &who.organization, revision, &value).await
+    let resolved = settings::notifications_in(&mut tx, &who.organization, value.notifications).await?;
+    tx.commit().await?;
+    shown(revision, &value, resolved)
 }
 
-/// Replace the preferences document. Revision 0 creates it. While the server or the organization locks notifications, the
-/// member's stored choice is kept as it is: the document a client sends back holds the locked value, not that choice.
+/// Replace the preferences document. Revision 0 creates it. `notifications` is stored as it is sent: true, false, or null
+/// (or left out) for no choice of the member's own. While the server or the organization locks notifications, the member's
+/// stored choice is kept as it is. The lock, the stored choice, the write and the answer all belong to one view of the
+/// database.
+///
+/// Four values of the document are also the member's personal settings (`Own`). When a write changes one of them, the
+/// personal settings get their next revision too, so a settings write that still names the earlier one is stale. A write
+/// that changes none of them leaves that revision alone.
 pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let revision = crate::single(&headers, "if-match").and_then(|v| v.trim_matches('"').parse::<i64>().ok()).filter(|v| *v >= 0)
         .ok_or(crate::REVISION)?;
     let mut value: Preferences = body::<Preferences>(&headers, &bytes)?.validate().ok_or(INVALID)?;
-    if crate::settings::notifications_for(&app.db, &who.organization, None).await?.is_some_and(|resolved| resolved.locked) {
-        value.notifications = sqlx::query_scalar("SELECT (value->>'notifications')::boolean FROM preference WHERE organization=$1 AND actor=$2")
-            .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?.flatten();
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
+    // The member's settings row first, as a settings write takes it: the two kinds of write wait for each other here.
+    sqlx::query("INSERT INTO personal_setting (organization,actor) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(&who.organization).bind(who.id).execute(&mut *tx).await.map_err(stale)?;
+    sqlx::query("SELECT 1 FROM personal_setting WHERE organization=$1 AND actor=$2 FOR UPDATE")
+        .bind(&who.organization).bind(who.id).execute(&mut *tx).await.map_err(stale)?;
+    let before = own(&mut tx, &who.organization, who.id).await?;
+    if settings::notifications_in(&mut tx, &who.organization, None).await?.1.is_some_and(|resolved| resolved.locked) {
+        value.notifications = before.notifications;
     }
     let next = revision + 1;
     let updated = if revision == 0 {
         sqlx::query("INSERT INTO preference (organization,actor,revision,value) VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING")
-            .bind(&who.organization).bind(who.id).bind(sqlx::types::Json(&value)).execute(&app.db).await?
+            .bind(&who.organization).bind(who.id).bind(sqlx::types::Json(&value)).execute(&mut *tx).await.map_err(stale)?
     } else {
         sqlx::query("UPDATE preference SET value=$3, revision=$4 WHERE organization=$1 AND actor=$2 AND revision=$5")
-            .bind(&who.organization).bind(who.id).bind(sqlx::types::Json(&value)).bind(next).bind(revision).execute(&app.db).await?
+            .bind(&who.organization).bind(who.id).bind(sqlx::types::Json(&value)).bind(next).bind(revision).execute(&mut *tx).await.map_err(stale)?
     };
     if updated.rows_affected() == 0 { return Err(STALE) }
-    shown(&app, &who.organization, next, &value).await
+    if value.own() != before {
+        sqlx::query("UPDATE personal_setting SET revision=revision+1 WHERE organization=$1 AND actor=$2")
+            .bind(&who.organization).bind(who.id).execute(&mut *tx).await.map_err(stale)?;
+    }
+    let resolved = settings::notifications_in(&mut tx, &who.organization, value.notifications).await?;
+    tx.commit().await.map_err(stale)?;
+    shown(next, &value, resolved)
 }

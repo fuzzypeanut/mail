@@ -54,6 +54,8 @@ office_resources = (here / "office-resources.openapi.json").read_bytes()
 # PRD 0067: every Mail setting with its levels and combining rule (platform contracts/settings and plugin-manifest.md).
 # Public metadata only: a declaration holds no value and grants nothing. The service applies the same IDs and rules
 # (src/settings.rs). Accounts, rules, signatures and templates stay Mail's own records, edited through Mail's API.
+# A declaration with the personal level and without private, referenceType or perResource is one that a generic editor
+# reads and writes through /settings/personal and /settings/effective: the service must serve every such setting there.
 def setting(name, title, description, kind, levels=("personal",), **more):
     return {"id": f"{plugin}.{name}", "title": title, "description": description, "levels": list(levels), "type": kind, **more}
 

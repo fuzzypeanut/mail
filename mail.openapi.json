@@ -1237,7 +1237,92 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "required": [
+          "revision",
+          "value",
+          "effective"
+         ],
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "value": {
+           "type": "object",
+           "description": "The stored preferences document. notifications is the member's own choice: true, false, or null while the member has made none.",
+           "properties": {
+            "notifications": {
+             "type": [
+              "boolean",
+              "null"
+             ]
+            },
+            "markRead": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "advanceAfterAction": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "undoSeconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30,
+             "description": "Absent while the member has made no choice"
+            }
+           }
+          },
+          "effective": {
+           "type": "object",
+           "required": [
+            "notifications"
+           ],
+           "description": "Read-only, and no part of the document a client sends back: what applies to the member (PRD 0067).",
+           "properties": {
+            "notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value",
+              "source",
+              "locked",
+              "default"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean",
+               "description": "The effective value"
+              },
+              "source": {
+               "oneOf": [
+                {
+                 "enum": [
+                  "server",
+                  "organization",
+                  "personal"
+                 ]
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "The level the value comes from; null if no level set one"
+              },
+              "locked": {
+               "type": "boolean",
+               "description": "A level above the member locked the value"
+              },
+              "default": {
+               "type": "boolean",
+               "description": "What applies while the member has no choice of their own"
+              }
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
@@ -1249,7 +1334,7 @@
    },
    "put": {
     "operationId": "writePreferences",
-    "summary": "Replace preferences; revision 0 creates them",
+    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction or undoSeconds also advances the revision of the personal settings",
     "security": [
      {
       "platformDelegation": []
@@ -1261,7 +1346,92 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "required": [
+          "revision",
+          "value",
+          "effective"
+         ],
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "value": {
+           "type": "object",
+           "description": "The stored preferences document. notifications is the member's own choice: true, false, or null while the member has made none.",
+           "properties": {
+            "notifications": {
+             "type": [
+              "boolean",
+              "null"
+             ]
+            },
+            "markRead": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "advanceAfterAction": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "undoSeconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30,
+             "description": "Absent while the member has made no choice"
+            }
+           }
+          },
+          "effective": {
+           "type": "object",
+           "required": [
+            "notifications"
+           ],
+           "description": "Read-only, and no part of the document a client sends back: what applies to the member (PRD 0067).",
+           "properties": {
+            "notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value",
+              "source",
+              "locked",
+              "default"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean",
+               "description": "The effective value"
+              },
+              "source": {
+               "oneOf": [
+                {
+                 "enum": [
+                  "server",
+                  "organization",
+                  "personal"
+                 ]
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "The level the value comes from; null if no level set one"
+              },
+              "locked": {
+               "type": "boolean",
+               "description": "A level above the member locked the value"
+              },
+              "default": {
+               "type": "boolean",
+               "description": "What applies while the member has no choice of their own"
+              }
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
@@ -1276,7 +1446,29 @@
       "application/json": {
        "schema": {
         "type": "object",
-        "description": "Preferences document"
+        "description": "Preferences document: the value of the answer, without effective",
+        "properties": {
+         "notifications": {
+          "type": [
+           "boolean",
+           "null"
+          ]
+         },
+         "markRead": {
+          "type": "boolean",
+          "description": "Absent while the member has made no choice"
+         },
+         "advanceAfterAction": {
+          "type": "boolean",
+          "description": "Absent while the member has made no choice"
+         },
+         "undoSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30,
+          "description": "Absent while the member has made no choice"
+         }
+        }
        }
       }
      }
@@ -1798,7 +1990,7 @@
   "/api/v1/plugins/org.fuzzypeanut.mail/settings/personal": {
    "get": {
     "operationId": "readPersonalSettings",
-    "summary": "The member's own personal settings (settings v1): the personal blocked senders (PRD 0067)",
+    "summary": "The member's own personal settings (settings v1): only what the member has chosen (PRD 0067)",
     "security": [
      {
       "platformDelegation": []
@@ -1816,7 +2008,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -1838,6 +2030,33 @@
               "minLength": 1,
               "maxLength": 320
              }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "description": "The member's own choice. Only a level above can lock.",
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "const": false
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30
             }
            },
            "additionalProperties": false
@@ -1872,7 +2091,7 @@
          "requestId",
          "values"
         ],
-        "description": "Settings v1 Write. Omitted settings are unchanged; null clears the member's list. A personal write takes no confirmation.",
+        "description": "Settings v1 Write. Omitted settings are unchanged; null clears the member's choice. A personal write takes no confirmation. A notification value is refused with 400 while a level above locks it. Settings kept for each account, references, private settings and unknown settings are refused with 400. A change of a value of the preferences document also advances that document's revision.",
         "properties": {
          "revision": {
           "type": "integer",
@@ -1908,6 +2127,61 @@
               "type": "null"
              }
             ]
+           },
+           "org.fuzzypeanut.mail.notifications": {
+            "oneOf": [
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value"
+              ],
+              "description": "The member's own choice. Only a level above can lock.",
+              "properties": {
+               "value": {
+                "type": "boolean"
+               },
+               "locked": {
+                "const": false
+               }
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.mark-read": {
+            "oneOf": [
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.advance-after-action": {
+            "oneOf": [
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.undo-seconds": {
+            "oneOf": [
+             {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30
+             },
+             {
+              "type": "null"
+             }
+            ]
            }
           }
          }
@@ -1928,7 +2202,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -1950,6 +2224,33 @@
               "minLength": 1,
               "maxLength": 320
              }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "description": "The member's own choice. Only a level above can lock.",
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "const": false
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30
             }
            },
            "additionalProperties": false
@@ -2172,8 +2473,89 @@
                "type": "null"
               }
              ]
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "integer"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
             }
-           }
+           },
+           "required": [
+            "org.fuzzypeanut.mail.advance-after-action",
+            "org.fuzzypeanut.mail.blocked-senders",
+            "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.mark-read",
+            "org.fuzzypeanut.mail.notifications",
+            "org.fuzzypeanut.mail.retention-days",
+            "org.fuzzypeanut.mail.undo-seconds"
+           ]
           }
          }
         }

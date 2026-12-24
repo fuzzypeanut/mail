@@ -640,7 +640,23 @@ try {
       assert.equal(await preference(), checked)
     }
 
-    assert.equal(await preference(), false, 'notifications are off by default')
+    const applies = () => watch.evaluate(async () => (await (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/preferences',
+      {headers: {'X-FP-Organization': 'org-first'}})).json()).effective.notifications)
+    const saveSettings = async () => {
+      await watch.getByRole('button', {name: 'Save settings'}).click()
+      await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
+      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+    }
+    assert.equal(await preference(), null, 'the member has made no choice by default')
+    assert.deepEqual(await applies(), {value: false, source: null, locked: false, default: false}, 'notifications are off by default')
+    // PRD 0067: saving another setting makes no notification choice, so a value set above the member keeps reaching them.
+    for (const checked of [false, true]) {
+      await watch.getByRole('button', {name: 'Mail settings'}).click()
+      await watch.getByRole('checkbox', {name: /Mark messages as read/}).setChecked(checked)
+      await saveSettings()
+      assert.equal(await preference(), null, 'saving another setting left the notification choice unset')
+    }
+    pass('saving another setting left the notification choice unset')
     await browserState({permission: 'granted', hidden: true})
     await arrive('Notify without opt-in')
     assert.deepEqual(await shown(), [], 'no notification without opt-in, even with browser permission granted')
@@ -682,7 +698,14 @@ try {
     await settings(false)
     await arrive('Notify after opt-out')
     assert.equal((await shown()).length, 1)
+    // The member's choice can be given up again: the default applies, which is off here.
+    await watch.getByRole('button', {name: 'Mail settings'}).click()
+    await watch.getByRole('button', {name: 'Use the default setting'}).click()
+    await saveSettings()
+    assert.equal(await preference(), null, 'the choice was cleared')
+    assert.equal((await applies()).source, null)
     await settings(true)
+    assert.deepEqual(await applies(), {value: true, source: 'personal', locked: false, default: false})
     assert.equal(await watch.evaluate(() => window.__fpNotify.prompts), 2, 'permission already granted: no new prompt')
     await arrive('Notify after opting in again')
     await watch.waitForFunction(() => window.__fpNotify.shown.length === 2)

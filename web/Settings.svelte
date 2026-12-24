@@ -3,10 +3,10 @@
   import Rules from './Rules.svelte'
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
-  import type {Preferences, Signature, Template} from './preferences'
+  import type {Notifications, Preferences, Signature, Template} from './preferences'
 
-  let {api, accounts, folders, prefs, onchange, onclose, notice}: {
-    api: Api; accounts: Account[]; folders: Folder[]; prefs: Preferences; onchange: (next: Preferences) => Promise<void>; onclose: () => void
+  let {api, accounts, folders, prefs, notify, onchange, onclose, notice}: {
+    api: Api; accounts: Account[]; folders: Folder[]; prefs: Preferences; notify: Notifications; onchange: (next: Preferences) => Promise<void>; onclose: () => void
     notice: (text: string) => void
   } = $props()
 
@@ -91,8 +91,15 @@
     </fieldset>
     <fieldset>
       <legend>Notifications</legend>
-      <label class="mail-check"><input type="checkbox" checked={draft.notifications} onchange={event => notifications(event.currentTarget)} />
+      <!-- The box shows what applies. Only changing it makes a choice of the member's own; saving other settings does not. -->
+      <label class="mail-check"><input type="checkbox" checked={notify.locked ? notify.value : draft.notifications ?? notify.default}
+        disabled={notify.locked} onchange={event => notifications(event.currentTarget)} />
         Notify me about new Inbox mail while Mail is open in the background</label>
+      {#if notify.locked}
+        <p class="mail-hint">Your administrator has set this.</p>
+      {:else if draft.notifications !== null}
+        <button type="button" class="mail-link-button" onclick={() => draft.notifications = null}>Use the default setting</button>
+      {/if}
       <p class="mail-hint">Notifications show only the sender and subject, and stay on this device.</p>
     </fieldset>
     <fieldset>

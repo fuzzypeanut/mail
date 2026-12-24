@@ -9,7 +9,7 @@
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
   import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
-  import {PreferenceStore, defaults, signatureText, type Preferences} from './preferences'
+  import {PreferenceStore, defaults, signatureText, silent, type Notifications, type Preferences} from './preferences'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -41,6 +41,8 @@
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
   const store = new PreferenceStore(api)
   let prefs = $state<Preferences>({...defaults})
+  // The effective new-mail notifications: the member's choice, or what the organization or the server set.
+  let notify = $state<Notifications>(silent)
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
   let filtersOpen = $state(false)
   let searchInput = $state<HTMLInputElement>()
@@ -151,7 +153,7 @@
     const fresh = page.filter(i => !i.seen && !knownUnread.has(i.id))
     page.filter(i => !i.seen).forEach(i => knownUnread.add(i.id))
     if (firstInboxLoad) { firstInboxLoad = false; return }
-    if (!prefs.notifications || typeof Notification === 'undefined' || Notification.permission !== 'granted' || !document.hidden) return
+    if (!notify.value || typeof Notification === 'undefined' || Notification.permission !== 'granted' || !document.hidden) return
     // Notifications disclose only the sender and subject, and only after explicit opt-in.
     for (const item of fresh.slice(0, 3)) {
       try { new Notification(item.from.name || item.from.address, {body: item.subject || '(no subject)', tag: item.id}) } catch { /* unsupported */ }
@@ -187,7 +189,7 @@
     void (async () => {
       try {
         await (initialAccounts = refreshAccounts())
-        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => prefs = value)])
+        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => { prefs = value; notify = store.notifications })])
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
@@ -514,7 +516,7 @@
     }
   }
 
-  async function updatePrefs(next: Preferences) { prefs = {...defaults, ...await store.save(next)} }
+  async function updatePrefs(next: Preferences) { prefs = await store.save(next); notify = store.notifications }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
   function statusText(account: Account) {
     if (account.status === 'credentials') return 'Password needed'
@@ -723,7 +725,7 @@
           onremoved={async () => { sheet = undefined; notice('Account removed.'); await refreshAccounts(); await select({kind: 'unified', name: 'inbox'}) }} />
       {/key}
     {:else if sheet?.kind === 'settings'}
-      <Settings {api} {accounts} {folders} {prefs} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+      <Settings {api} {accounts} {folders} {prefs} {notify} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
     {:else if opened}
       {#key opened.id}
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened} markRead={prefs.markRead}

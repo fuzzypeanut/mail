@@ -7,6 +7,13 @@
 //! Four settings have a server and an organization level: blocked senders and mail domains (rule merge), the most days to
 //! keep downloaded content (rule limit) and new-mail notifications (rule override, with a lock). The personal choice of
 //! the last two stays where it always was: an account's retention period and the member's preferences.
+//!
+//! The personal route serves the settings that a generic editor can handle: blocked senders, and four values of the
+//! member's preferences document (notifications, mark as read, next message after an action, undo time). Those four are
+//! stored only in that document (`preferences::Own`); this route and the preferences route read and write the same row.
+//! The personal settings have one revision, which a change of any of the five advances, through either route. The
+//! document has its own revision, which any change of the document advances, through either route. So a stale write is
+//! refused on both. Settings that are private, a reference or kept for each account are not served here.
 
 use std::{collections::BTreeMap, sync::Arc};
 use axum::{body::Bytes, extract::{Path, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
@@ -18,6 +25,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use crate::{ACTION, Actor, App, CONFLICT, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, ok};
+use crate::preferences::{self, Own};
 
 /// The ID of the blocked senders. A settings declaration must give it the levels server, organization and personal, the
 /// type list and the rule merge.
@@ -28,6 +36,10 @@ pub const DOMAINS: &str = "org.fuzzypeanut.mail.domains";
 pub const RETENTION: &str = "org.fuzzypeanut.mail.retention-days";
 /// New-mail notifications: all three levels, type boolean, rule override.
 pub const NOTIFICATIONS: &str = "org.fuzzypeanut.mail.notifications";
+/// Personal only, type boolean, boolean and number: values of the member's preferences document.
+pub const MARK_READ: &str = "org.fuzzypeanut.mail.mark-read";
+pub const ADVANCE: &str = "org.fuzzypeanut.mail.advance-after-action";
+pub const UNDO: &str = "org.fuzzypeanut.mail.undo-seconds";
 /// Personal and private: diagnosis says only whether they are set.
 pub const SIGNATURES: &str = "org.fuzzypeanut.mail.signatures";
 pub const TEMPLATES: &str = "org.fuzzypeanut.mail.templates";
@@ -45,11 +57,43 @@ const PERSONAL: &str = "personal";
 /// A settings conflict, in the contract's exact shape.
 fn conflict(code: &'static str) -> Reply { Ok((StatusCode::CONFLICT, Json(json!({"code": code}))).into_response()) }
 
-/// The explicitly stored values of the member's personal level.
-fn snapshot(revision: i64, blocked: Option<Vec<String>>) -> Value {
+/// The explicitly stored values of the member's personal level: a setting without a choice of the member's is left out.
+fn snapshot(revision: i64, blocked: Option<Vec<String>>, own: Own) -> Value {
     let mut values = Map::new();
     if let Some(entries) = blocked { values.insert(BLOCKED_SENDERS.into(), json!(entries)); }
+    if let Some(value) = own.notifications { values.insert(NOTIFICATIONS.into(), json!({"value": value, "locked": false})); }
+    if let Some(value) = own.mark_read { values.insert(MARK_READ.into(), json!(value)); }
+    if let Some(value) = own.advance_after_action { values.insert(ADVANCE.into(), json!(value)); }
+    if let Some(value) = own.undo_seconds { values.insert(UNDO.into(), json!(value)); }
     json!({"revision": revision, "values": values})
+}
+
+/// The personal level as it is stored now.
+async fn personal_snapshot(db: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<Value, sqlx::Error> {
+    let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM personal_setting WHERE organization=$1 AND actor=$2")
+        .bind(organization).bind(member).fetch_optional(&mut *db).await?;
+    let blocked = blocking::personal(&mut *db, organization, member).await?;
+    Ok(snapshot(revision.unwrap_or(0), blocked, preferences::own(db, organization, member).await?))
+}
+
+/// A personal on-or-off value: null clears the choice.
+fn flag(value: &Value) -> Option<Option<bool>> {
+    match value { Value::Null => Some(None), Value::Bool(on) => Some(Some(*on)), _ => None }
+}
+
+/// The personal undo time: null, or whole seconds up to the most the preferences allow.
+fn seconds(value: &Value) -> Option<Option<u8>> {
+    if value.is_null() { return Some(None) }
+    value.as_u64().and_then(|seconds| u8::try_from(seconds).ok()).filter(|seconds| *seconds <= preferences::MAX_UNDO).map(Some)
+}
+
+/// The personal notification choice in the shape of the rule override: null, or a value that is not locked. Only a level
+/// above the member can lock.
+fn choice(value: &Value) -> Option<Option<bool>> {
+    let Value::Object(layer) = value else { return value.is_null().then_some(None) };
+    let known = layer.keys().all(|key| key == "value" || key == "locked");
+    let unlocked = layer.get("locked").is_none_or(|locked| locked == &Value::Bool(false));
+    layer.get("value").and_then(Value::as_bool).filter(|_| known && unlocked).map(Some)
 }
 
 /// The request ID in its canonical form: lower-case hexadecimal with hyphens.
@@ -75,36 +119,52 @@ fn list(value: &Value, normalize: fn(&str) -> Option<String>) -> Option<Option<V
     Some(Some(entries))
 }
 
+/// One consistent view of the stored settings: a read-only transaction whose statements all see the database as it was
+/// at the first of them. A level takes two statements and a decision usually takes several levels, so every reader of
+/// settings reads inside one of these, and ends it before it does anything else, such as talking to a mail server.
+/// Without it a reader could combine one level from before a change with another from after it: a policy that was never
+/// in effect.
+pub async fn consistent(db: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+    Ok(tx)
+}
+
 pub async fn personal(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
-    let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM personal_setting WHERE organization=$1 AND actor=$2")
-        .bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
-    let blocked = blocking::personal(&mut *tx, &who.organization, who.id).await?;
+    let mut tx = consistent(&app.db).await?;
+    let stored = personal_snapshot(&mut tx, &who.organization, who.id).await?;
     tx.commit().await?;
-    ok(snapshot(revision.unwrap_or(0), blocked))
+    ok(stored)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Write { revision: i64, request_id: String, values: Map<String, Value>, #[serde(default)] confirmation: Option<Value> }
 
-/// Change the member's own personal settings. Only the named settings change, atomically. An exact retry under the same
-/// request ID returns the stored answer; a different payload under it is refused. A write must name the current revision.
+/// Change the member's own personal settings. Only the named settings change, atomically; null clears the member's
+/// choice. An exact retry under the same request ID returns the stored answer; a different payload under it is refused. A
+/// write must name the current revision. A notification choice is refused while a level above locks the value, as is
+/// clearing one: the stored choice stays as it is for the time after the lock.
 pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let input: Write = body(&headers, &bytes)?;
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     // A personal write never needs a confirmation: only a higher level's conflicting limit does.
     if !(0..=MAX_REVISION).contains(&input.revision) || input.confirmation.is_some() || input.values.is_empty() { return Err(INVALID) }
-    let mut blocked = None;
+    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo) = (None, None, None, None, None);
     for (setting, value) in &input.values {
-        // Mail has no other personal setting under settings v1.
-        if setting != BLOCKED_SENDERS { return Err(INVALID) }
-        blocked = Some(blocked_senders(value).ok_or(INVALID)?);
+        match setting.as_str() {
+            BLOCKED_SENDERS => blocked = Some(blocked_senders(value).ok_or(INVALID)?),
+            NOTIFICATIONS => notifications = Some(choice(value).ok_or(INVALID)?),
+            MARK_READ => mark_read = Some(flag(value).ok_or(INVALID)?),
+            ADVANCE => advance = Some(flag(value).ok_or(INVALID)?),
+            UNDO => undo = Some(seconds(value).ok_or(INVALID)?),
+            // Not served here: a setting of the levels above only, one kept for each account (days to keep content,
+            // rules), a reference (default account) or a private one (signatures, templates), and anything unknown.
+            _ => return Err(INVALID),
+        }
     }
-    let blocked = blocked.ok_or(INVALID)?;
     let digest = Sha256::digest(serde_json::to_vec(&json!({"revision": input.revision, "values": input.values})).map_err(|_| INVALID)?).to_vec();
 
     let mut tx = app.db.begin().await?;
@@ -123,10 +183,11 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     if input.revision != current { return conflict("STALE_REVISION") }
     let next = current + 1;
     match &blocked {
-        None => {
+        None => {}
+        Some(None) => {
             sqlx::query("DELETE FROM personal_blocked_sender WHERE organization=$1 AND actor=$2").bind(&who.organization).bind(who.id).execute(&mut *tx).await?;
         }
-        Some(entries) => {
+        Some(Some(entries)) => {
             // Entries that stay keep when they were added.
             sqlx::query("DELETE FROM personal_blocked_sender WHERE organization=$1 AND actor=$2 AND NOT (entry = ANY($3))")
                 .bind(&who.organization).bind(who.id).bind(entries).execute(&mut *tx).await?;
@@ -136,9 +197,23 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
                 .bind(&who.organization).bind(who.id).bind(entries).execute(&mut *tx).await?;
         }
     }
-    sqlx::query("UPDATE personal_setting SET revision=$3, blocked_senders_set=$4 WHERE organization=$1 AND actor=$2")
-        .bind(&who.organization).bind(who.id).bind(next).bind(blocked.is_some()).execute(&mut *tx).await?;
-    let response = snapshot(next, blocked);
+    sqlx::query("UPDATE personal_setting SET revision=$3, blocked_senders_set=coalesce($4, blocked_senders_set) WHERE organization=$1 AND actor=$2")
+        .bind(&who.organization).bind(who.id).bind(next).bind(blocked.as_ref().map(Option::is_some)).execute(&mut *tx).await?;
+    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() {
+        if notifications.is_some() {
+            // Both levels stay as they are until this write is complete: a lock can't appear beside it.
+            let server = stored(&mut tx, Upper::Server, "", " FOR SHARE").await?;
+            let own = stored(&mut tx, Upper::Organization, &who.organization, " FOR SHARE").await?;
+            if notifications_of(&server, &own, None).is_some_and(|resolved| resolved.locked) { return Err(INVALID) }
+        }
+        let mut own = preferences::own(&mut tx, &who.organization, who.id).await?;
+        if let Some(value) = notifications { own.notifications = value }
+        if let Some(value) = mark_read { own.mark_read = value }
+        if let Some(value) = advance { own.advance_after_action = value }
+        if let Some(value) = undo { own.undo_seconds = value }
+        preferences::set_own(&mut tx, &who.organization, who.id, own).await?;
+    }
+    let response = personal_snapshot(&mut tx, &who.organization, who.id).await?;
     sqlx::query("INSERT INTO setting_request (organization,actor,route,request_id,digest,response) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(&who.organization).bind(who.id).bind(PERSONAL).bind(id).bind(&digest).bind(sqlx::types::Json(&response)).execute(&mut *tx).await?;
     // Content-free, like the rest of Mail's audit: neither the entries nor their number.
@@ -150,8 +225,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
 /// The member's own effective settings: every level combined by the SDK's rules, each value with the level it comes from.
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+    let mut tx = consistent(&app.db).await?;
     let (server, organization, member) = levels(&mut tx, &who.organization, who.id).await?;
     tx.commit().await?;
     ok(json!({"values": resolve(&server, &organization, &member)}))
@@ -214,7 +288,8 @@ impl Stored {
     fn layer(&self) -> Option<OverrideLayer> { self.notifications.map(|(value, locked)| OverrideLayer { value: json!(value), locked }) }
 }
 
-/// The stored values of one level. `lock` is empty, or the row lock a write takes (` FOR UPDATE`, ` FOR SHARE`).
+/// The stored values of one level, in two statements: call it inside `consistent`, or with the row lock a write takes
+/// (` FOR UPDATE`, ` FOR SHARE`), which keeps the level's writers out until the caller's transaction ends.
 pub async fn stored(db: &mut sqlx::PgConnection, level: Upper, organization: &str, lock: &'static str) -> Result<Stored, sqlx::Error> {
     let row: Option<(i64, bool, bool, Option<i32>, Option<bool>, bool)> = sqlx::query_as(&format!("SELECT revision, blocked_senders_set, domains_set,
         retention_max, notifications, notifications_locked FROM level_setting WHERE level=$1 AND organization=$2{lock}"))
@@ -262,8 +337,7 @@ fn change(setting: &str, value: &Value) -> Option<Change> {
 
 async fn read_upper(app: &App, headers: &HeaderMap, level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+    let mut tx = consistent(&app.db).await?;
     let current = stored(&mut tx, level, level.scope(&who), "").await?;
     tx.commit().await?;
     ok(current.snapshot())
@@ -377,20 +451,23 @@ pub struct Member {
     accounts: Vec<(Uuid, String, Option<i32>)>,
     signatures: bool,
     templates: bool,
+    /// The choices kept in the preferences document.
+    own: Own,
 }
 
 /// The server's and the organization's stored values and the member's own choices in that organization.
 async fn levels(db: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<(Stored, Stored, Member), sqlx::Error> {
     let server = stored(&mut *db, Upper::Server, "", "").await?;
-    let own = stored(&mut *db, Upper::Organization, organization, "").await?;
+    let own_level = stored(&mut *db, Upper::Organization, organization, "").await?;
     let preference: Option<(Option<bool>, bool, bool)> = sqlx::query_as("SELECT (value->>'notifications')::boolean,
         coalesce(jsonb_array_length(value->'signatures'), 0) > 0, coalesce(jsonb_array_length(value->'templates'), 0) > 0
         FROM preference WHERE organization=$1 AND actor=$2").bind(organization).bind(member).fetch_optional(&mut *db).await?;
     let (notifications, signatures, templates) = preference.unwrap_or_default();
+    let own = preferences::own(&mut *db, organization, member).await?;
     let accounts = sqlx::query_as("SELECT id, email, retention_days FROM account WHERE organization=$1 AND actor=$2 ORDER BY created_at, id")
         .bind(organization).bind(member).fetch_all(&mut *db).await?;
     let blocked = blocking::personal(&mut *db, organization, member).await?;
-    Ok((server, own, Member { blocked, notifications, accounts, signatures, templates }))
+    Ok((server, own_level, Member { blocked, notifications, accounts, signatures, templates, own }))
 }
 
 /// The effective notifications value: the lowest level that set one, unless a level above locked its own.
@@ -420,18 +497,26 @@ fn resolve(server: &Stored, organization: &Stored, member: &Member) -> Map<Strin
     values.insert(DOMAINS.into(), json!(merge_lists(&domains)));
     values.insert(RETENTION.into(), json!({"byResource": by_account}));
     values.insert(NOTIFICATIONS.into(), json!(notifications_of(server, organization, member.notifications)));
+    // Settings of the personal level only: the member's choice, or null without one.
+    let single = |value: Option<Value>| json!(value.map(|value| json!({"value": value, "source": "personal"})));
+    values.insert(MARK_READ.into(), single(member.own.mark_read.map(Value::from)));
+    values.insert(ADVANCE.into(), single(member.own.advance_after_action.map(Value::from)));
+    values.insert(UNDO.into(), single(member.own.undo_seconds.map(Value::from)));
     values
 }
 
-/// The effective new-mail notifications of a member whose own choice is `personal`, for the preferences document.
-pub async fn notifications_for(db: &sqlx::PgPool, organization: &str, personal: Option<bool>) -> Result<Option<OverrideResult>, sqlx::Error> {
-    let mut connection = db.acquire().await?;
-    let server = stored(&mut connection, Upper::Server, "", "").await?;
-    let own = stored(&mut connection, Upper::Organization, organization, "").await?;
-    Ok(notifications_of(&server, &own, personal))
+/// New-mail notifications for the preferences document: the effective value of a member whose own choice is `personal`,
+/// and what would apply without a choice of their own. The caller's transaction decides what both are read against.
+pub async fn notifications_in(db: &mut sqlx::PgConnection, organization: &str, personal: Option<bool>)
+    -> Result<(Option<OverrideResult>, Option<OverrideResult>), sqlx::Error>
+{
+    let server = stored(&mut *db, Upper::Server, "", "").await?;
+    let own = stored(&mut *db, Upper::Organization, organization, "").await?;
+    Ok((notifications_of(&server, &own, personal), notifications_of(&server, &own, None)))
 }
 
-/// Refuse a new choice of days to keep downloaded content that is above what the server and the organization allow.
+/// Refuse a new choice of days to keep downloaded content that is above what the server and the organization allow. Both
+/// limits are read by one statement.
 pub async fn retention_allowed(db: &sqlx::PgPool, organization: &str, days: Option<i32>) -> Result<(), Fault> {
     let Some(days) = days else { return Ok(()) };
     let longest: Option<i32> = sqlx::query_scalar("SELECT min(retention_max) FROM level_setting
@@ -494,6 +579,36 @@ mod tests {
     fn level(blocked: Option<&[&str]>, domains: Option<&[&str]>, retention_max: Option<i32>, notifications: Option<(bool, bool)>) -> Stored {
         let owned = |entries: &[&str]| entries.iter().map(|entry| entry.to_string()).collect::<Vec<_>>();
         Stored { revision: 1, blocked: blocked.map(owned), domains: domains.map(owned), retention_max, notifications }
+    }
+
+    #[test]
+    fn personal_values_of_the_preferences() {
+        assert_eq!(flag(&json!(null)), Some(None));
+        assert_eq!(flag(&json!(true)), Some(Some(true)));
+        for invalid in [json!("true"), json!(1), json!({"value": true})] { assert_eq!(flag(&invalid), None) }
+        assert_eq!(seconds(&json!(null)), Some(None));
+        assert_eq!(seconds(&json!(0)), Some(Some(0)));
+        assert_eq!(seconds(&json!(30)), Some(Some(30)));
+        for invalid in [json!(31), json!(-1), json!(2.5), json!("10"), json!(300), json!(true)] { assert_eq!(seconds(&invalid), None) }
+        assert_eq!(choice(&json!(null)), Some(None));
+        assert_eq!(choice(&json!({"value": false})), Some(Some(false)));
+        assert_eq!(choice(&json!({"value": true, "locked": false})), Some(Some(true)));
+        // A member can't lock, and a plain value is not the shape of the rule.
+        for invalid in [json!(true), json!({"value": true, "locked": true}), json!({"locked": false}), json!({"value": "on"}),
+            json!({"value": true, "source": "personal"})] { assert_eq!(choice(&invalid), None) }
+    }
+
+    #[test]
+    fn personal_snapshot_and_effective_values_of_the_preferences() {
+        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), notifications: Some(true) };
+        assert_eq!(snapshot(3, None, Own::default()), json!({"revision": 3, "values": {}}));
+        assert_eq!(snapshot(4, Some(vec!["a@b.test".into()]), own), json!({"revision": 4, "values": {BLOCKED_SENDERS: ["a@b.test"],
+            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5}}));
+        let values = resolve(&Stored::default(), &Stored::default(), &Member { own, notifications: own.notifications, ..Member::default() });
+        assert_eq!(values[MARK_READ], json!({"value": false, "source": "personal"}));
+        assert_eq!(values[ADVANCE], json!(null));
+        assert_eq!(values[UNDO], json!({"value": 5, "source": "personal"}));
+        assert_eq!(values[NOTIFICATIONS]["source"], json!("personal"));
     }
 
     fn member(address: &str, chosen: Option<i32>) -> Member {
@@ -598,6 +713,6 @@ mod tests {
         let values = diagnosed(&Stored::default(), &Stored::default(), &who);
         assert_eq!(values[SIGNATURES], json!({"private": true, "set": true}));
         assert_eq!(values[TEMPLATES], json!({"private": true, "set": false}));
-        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [BLOCKED_SENDERS, DOMAINS, NOTIFICATIONS, RETENTION, SIGNATURES, TEMPLATES]);
+        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DOMAINS, MARK_READ, NOTIFICATIONS, RETENTION, SIGNATURES, TEMPLATES, UNDO]);
     }
 }

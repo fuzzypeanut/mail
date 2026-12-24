@@ -2889,12 +2889,175 @@ def levels_limit():
     assert api("GET", "/message", params={"id": target["id"]})["body"]["text"].startswith("Synthetic marmalade figures")
     print("PASS downloaded content older than a new organization limit was removed from Mail only; the message stayed on the mail server")
 
+def levels_inherited():
+    """A value set above a member reaches them until they make a choice of their own, and saving the preferences document
+    for another reason is not such a choice. No level is locked here."""
+    source = lambda: (effective(NOTIFY, **olivia) or {}).get("source")
+    def save(**changes):
+        """As a client does: read the document, change something, and send the whole of it back."""
+        current = preferences(**olivia)
+        return preferences(value=dict(current["value"], **changes), revision=current["revision"], **olivia)
+    save(notifications=None)
+    assert change(SERVER, {NOTIFY: {"value": True}})["values"][NOTIFY] == {"value": True, "locked": False}
+    assert effective(NOTIFY, **olivia) == {"value": True, "source": "server", "locked": False}
+    # 1. A save that has nothing to do with notifications leaves the choice unset and the source where it was.
+    for mark_read in (False, True):
+        save(markRead=mark_read)
+        assert source() == "server", "saving another preference made the inherited notification value the member's own"
+    # 4. So a later change at the level above still reaches the member.
+    change(SERVER, {NOTIFY: {"value": False}})
+    assert effective(NOTIFY, **olivia) == {"value": False, "source": "server", "locked": False}
+    seen = preferences(**olivia)
+    assert seen["value"]["notifications"] is None and seen["effective"] == {"notifications": {"value": False, "source": "server", "locked": False, "default": False}}, seen
+    print("PASS saving another preference left the notification choice unset and its source the server, and a later change at the server reached the member")
+    # 2. An intentional choice is the member's own, also when it equals what they inherit, and stays when the level above changes.
+    chosen = save(notifications=False)
+    assert chosen["value"]["notifications"] is False and chosen["effective"]["notifications"] == {"value": False, "source": "personal", "locked": False, "default": False}
+    assert effective(NOTIFY, **olivia) == {"value": False, "source": "personal", "locked": False}
+    change(SERVER, {NOTIFY: {"value": True}})
+    assert effective(NOTIFY, **olivia) == {"value": False, "source": "personal", "locked": False}
+    assert preferences(**olivia)["effective"]["notifications"] == {"value": False, "source": "personal", "locked": False, "default": True}
+    save(markRead=False)
+    save(markRead=True)
+    assert effective(NOTIFY, **olivia) == {"value": False, "source": "personal", "locked": False}, "saving another preference lost the member's choice"
+    print("PASS a choice equal to the inherited value was stored as the member's own and outlasted a change at the server and an unrelated save")
+    # 3. Clearing the choice, with null or by leaving it out, returns to what the levels above say, now and later.
+    cleared = save(notifications=None)
+    assert cleared["value"]["notifications"] is None and cleared["effective"]["notifications"] == {"value": True, "source": "server", "locked": False, "default": True}
+    assert effective(NOTIFY, **olivia) == {"value": True, "source": "server", "locked": False}
+    save(notifications=True)
+    current = preferences(**olivia)
+    without = {name: value for name, value in current["value"].items() if name != "notifications"}
+    assert preferences(value=without, revision=current["revision"], **olivia)["value"]["notifications"] is None
+    assert source() == "server"
+    change(ORGANIZATION, {NOTIFY: {"value": False}}, **olivia)
+    assert effective(NOTIFY, **olivia) == {"value": False, "source": "organization", "locked": False}
+    change(ORGANIZATION, {NOTIFY: None}, **olivia)
+    change(SERVER, {NOTIFY: None})
+    assert effective(NOTIFY, **olivia) is None and preferences(**olivia)["effective"]["notifications"] == {"value": False, "source": None, "locked": False, "default": False}
+    print("PASS clearing the choice returned the member to the inherited value, and a later change above reached them again")
+
+MARK, ADVANCE, UNDO = (f"org.fuzzypeanut.mail.{name}" for name in ("mark-read", "advance-after-action", "undo-seconds"))
+MINE = "/settings/personal"
+# The settings a generic editor of personal settings handles, with their names in the preferences document.
+DOCUMENT = {MARK: "markRead", ADVANCE: "advanceAfterAction", UNDO: "undoSeconds", NOTIFY: "notifications"}
+
+def both_routes(**who):
+    """Every editable personal setting read through the settings routes and through the preferences route: the same value.
+    Returns the personal snapshot and the preferences answer."""
+    mine, applied, document = api("GET", MINE, **who), api("GET", "/settings/effective", **who)["values"], preferences(**who)
+    assert set(mine) == {"revision", "values"} and set(mine["values"]) <= {BLOCKED, *DOCUMENT}, mine
+    assert {BLOCKED, *DOCUMENT} <= set(applied), applied
+    value = document["value"]
+    for setting in (MARK, ADVANCE, UNDO):
+        stored = value.get(DOCUMENT[setting])
+        assert mine["values"].get(setting) == stored, (setting, mine, value)
+        assert applied[setting] == (None if stored is None else {"value": stored, "source": "personal"}), (setting, applied[setting])
+    chosen, notify = value["notifications"], document["effective"]["notifications"]
+    assert mine["values"].get(NOTIFY) == (None if chosen is None else {"value": chosen, "locked": False}), (mine, chosen)
+    assert applied[NOTIFY] == (None if notify["source"] is None else {name: notify[name] for name in ("value", "source", "locked")}), (applied[NOTIFY], notify)
+    assert mine["values"].get(BLOCKED, []) == [entry["value"] for entry in applied[BLOCKED] if entry["source"] == "personal"]
+    return mine, document
+
+def levels_personal():
+    """The personal settings that are values of the preferences document: one store, two routes. Each is written through
+    /settings/personal with a single key, as a generic editor does, and read back through the preferences route."""
+    for setting in DOCUMENT:
+        change(MINE, {setting: None})
+    start, _ = both_routes()
+    assert set(start["values"]) <= {BLOCKED}, start
+    for setting, value in ((MARK, False), (ADVANCE, False), (UNDO, 5), (NOTIFY, {"value": True, "locked": False}), (UNDO, 0), (UNDO, 30), (MARK, True)):
+        before, document = both_routes()
+        saved = change(MINE, {setting: value})
+        assert saved == {"revision": before["revision"] + 1, "values": dict(before["values"], **{setting: value})}, saved
+        after, read = both_routes()
+        assert after == saved
+        plain = value["value"] if setting == NOTIFY else value
+        assert read["value"] == dict(document["value"], **{DOCUMENT[setting]: plain}) and read["revision"] == document["revision"] + 1, read
+    print("PASS each editable personal setting was written through /settings/personal with a single key and read back, with the same value,"
+          " through the preferences route; the settings routes and the preferences route agree on every one")
+
+    # One store, and two revisions that each cover what their route shows.
+    mine, document = both_routes()
+    stale_settings = dict(revision=mine["revision"], requestId=str(uuid4()), values={ADVANCE: True})
+    # 1. A preferences write that changes one of these values: the personal settings move on, and a settings write that
+    #    names the earlier revision is stale.
+    document = preferences(value=dict(document["value"], undoSeconds=7), revision=document["revision"])
+    assert api("GET", MINE) == {"revision": mine["revision"] + 1, "values": dict(mine["values"], **{UNDO: 7})}
+    assert api("PUT", MINE, stale_settings, expected=409) == {"code": "STALE_REVISION"}
+    # 2. A preferences write that changes none of them leaves the personal settings' revision alone.
+    mine, _ = both_routes()
+    document = preferences(value=document["value"], revision=document["revision"])
+    assert api("GET", MINE) == mine
+    # 3. A settings write of one of these values: the document moves on, and a preferences write that names the earlier
+    #    revision is stale. A settings write of the blocked senders leaves the document alone.
+    request = dict(revision=mine["revision"], requestId=str(uuid4()), values={ADVANCE: True})
+    saved = api("PUT", MINE, request)
+    assert preferences(value=dict(document["value"], undoSeconds=9), revision=document["revision"], expected=412)["code"] == "STALE_REVISION"
+    assert preferences()["revision"] == document["revision"] + 1 and preferences()["value"]["undoSeconds"] == 7
+    assert api("PUT", MINE, request) == saved, "an exact retry returns the stored answer"
+    assert api("PUT", MINE, dict(request, values={ADVANCE: False}), expected=409) == {"code": "REQUEST_ID_REUSED"}
+    assert api("PUT", MINE, dict(request, requestId=str(uuid4())), expected=409) == {"code": "STALE_REVISION"}
+    document = preferences()
+    change(MINE, {BLOCKED: saved["values"].get(BLOCKED)})
+    assert preferences()["revision"] == document["revision"]
+    both_routes()
+    print("PASS a change of one of these values through either route advanced both revisions: a stale write was refused on the settings route"
+          " and on the preferences route, and an exact retry was answered from the record")
+
+    # Refused: a value outside the limits or of the wrong shape, and a setting this route does not serve.
+    before, document = both_routes()
+    account = load_state()["account"]
+    plugin = "org.fuzzypeanut.mail."
+    refused = [{UNDO: 31}, {UNDO: -1}, {UNDO: 2.5}, {UNDO: "5"}, {UNDO: 300}, {UNDO: {"max": 5}}, {MARK: "yes"}, {MARK: 1}, {MARK: {"value": True}},
+               {ADVANCE: []}, {NOTIFY: True}, {NOTIFY: {"value": True, "locked": True}}, {NOTIFY: {"value": "on"}}, {NOTIFY: {"locked": False}},
+               {NOTIFY: {"value": True, "source": "personal"}},
+               # Kept for each account, a reference, private, of the levels above only, and unknown.
+               {RETENTION: 30}, {RETENTION: {"byResource": {account: 30}}}, {RETENTION: None}, {plugin + "rules": []}, {plugin + "rules": None},
+               {plugin + "default-account": account}, {plugin + "default-account": None}, {SIGNATURES: []}, {SIGNATURES: None}, {TEMPLATES: []},
+               {DOMAINS: ["example.test"]}, {DOMAINS: None}, {plugin + "unknown": True}, {"markRead": False},
+               # One refused key refuses the whole write.
+               {MARK: False, plugin + "default-account": account}, {UNDO: 5, MARK: "no"}]
+    for values in refused:
+        change(MINE, values, expected=400)
+    assert both_routes() == (before, document), "a refused write changed something"
+    print(f"PASS {len(refused)} writes were refused whole and changed nothing: values outside their limits or shape, a member's lock, and settings"
+          " that are kept for each account, a reference, private, of another level or unknown")
+
+    # A value that a level above locked is refused, also clearing it; the member's stored choice stays for afterwards.
+    assert before["values"][NOTIFY] == {"value": True, "locked": False}
+    change(SERVER, {NOTIFY: {"value": False, "locked": True}})
+    locked, document = both_routes()
+    assert locked == before and document["effective"]["notifications"] == {"value": False, "source": "server", "locked": True, "default": False}
+    for values in ({NOTIFY: {"value": False, "locked": False}}, {NOTIFY: {"value": True, "locked": False}}, {NOTIFY: None}, {NOTIFY: None, MARK: False}):
+        change(MINE, values, expected=400)
+    assert both_routes()[0] == before
+    # The other settings are not locked.
+    assert change(MINE, {MARK: False})["values"][MARK] is False
+    change(SERVER, {NOTIFY: None})
+    assert effective(NOTIFY) == {"value": True, "source": "personal", "locked": False}
+    print("PASS while the server locked notifications a personal write of them, and clearing them, was refused and the stored choice stayed")
+
+    # null clears the member's choice, one key at a time.
+    for setting in DOCUMENT:
+        before, document = both_routes()
+        cleared = change(MINE, {setting: None})
+        assert cleared == {"revision": before["revision"] + 1, "values": {name: value for name, value in before["values"].items() if name != setting}}
+        after, read = both_routes()
+        assert after == cleared and read["revision"] == document["revision"] + 1
+        expected = dict(document["value"], notifications=None) if setting == NOTIFY else {k: v for k, v in document["value"].items() if k != DOCUMENT[setting]}
+        assert read["value"] == expected, read
+        assert api("GET", "/settings/effective")["values"][setting] is None
+    assert set(both_routes()[0]["values"]) <= {BLOCKED}
+    print("PASS null cleared each personal choice: it left the personal settings and the preferences document, and the effective value is unset")
+
 def levels_lock():
     """New-mail notifications (rule override): the lowest level decides unless a level above locked its value."""
     def choose(value, **who):
         current = preferences(**who)
-        return preferences(value=dict(current["value"], notifications=value), revision=current["revision"], **who)["value"]["notifications"]
-    shown = lambda **who: preferences(**who)["value"]["notifications"]
+        return preferences(value=dict(current["value"], notifications=value), revision=current["revision"], **who)["effective"]["notifications"]["value"]
+    shown = lambda **who: preferences(**who)["effective"]["notifications"]["value"]
+    own = lambda **who: preferences(**who)["value"]["notifications"]
     assert choose(True) is True and choose(None, **olivia) is False
     assert effective(NOTIFY) == {"value": True, "source": "personal", "locked": False} and effective(NOTIFY, **olivia) is None
     assert change(SERVER, {NOTIFY: {"value": True}})["values"][NOTIFY] == {"value": True, "locked": False}
@@ -2908,8 +3071,9 @@ def levels_lock():
     locked = {"value": False, "source": "organization", "locked": True}
     assert effective(NOTIFY) == locked and shown() is False
     # The member's write does not get past the lock, and does not lose the member's own choice either.
-    assert choose(True) is False and effective(NOTIFY) == locked
-    assert choose(False) is False
+    assert choose(True) is False and effective(NOTIFY) == locked and own() is True
+    assert choose(False) is False and own() is True
+    assert preferences()["effective"]["notifications"] == {"value": False, "source": "organization", "locked": True, "default": False}
     # Another organization is not locked by this one.
     assert effective(NOTIFY, **second)["source"] != "organization" and effective(NOTIFY, **second)["locked"] is False
     change(SERVER, {NOTIFY: {"value": True, "locked": True}})
@@ -2943,7 +3107,7 @@ def levels_diagnosis():
     api("PUT", "/settings/personal", dict(revision=personal["revision"], requestId=str(uuid4()), values={BLOCKED: ["diagnosed.test"]}), **olivia)
     text = api("GET", path, raw=True).decode()
     answer = json.loads(text)
-    assert set(answer) == {"values"} and set(answer["values"]) == {BLOCKED, DOMAINS, RETENTION, NOTIFY, SIGNATURES, TEMPLATES}, text
+    assert set(answer) == {"values"} and set(answer["values"]) == {BLOCKED, DOMAINS, RETENTION, NOTIFY, MARK, ADVANCE, UNDO, SIGNATURES, TEMPLATES}, text
     assert answer["values"][SIGNATURES] == {"private": True, "set": True} and answer["values"][TEMPLATES] == {"private": True, "set": True}, text
     for private in ("SYNTHETIC", "Synthetic", signature["id"], template["id"]):
         assert private not in text, f"the diagnosis shows {private}"
@@ -2998,11 +3162,41 @@ def levels_withdrawn():
         for path in (SERVER, ORGANIZATION, diagnosis_of(other_actor)):
             api("GET", path, expected=403, **who)
         api("PUT", ORGANIZATION, dict(revision=state["levels_organization"]["revision"], requestId=str(uuid4()), values={BLOCKED: []}), expected=403, **who)
-    assert api("GET", "/settings/personal")["values"] == {BLOCKED: ["spam.test"]}
+    assert api("GET", "/settings/personal")["values"][BLOCKED] == ["spam.test"]
     # What the levels hold still applies to the member, who needs no permission to see their own effective settings.
     assert {"value": "serverblock.test", "source": "server"} in effective(BLOCKED)
     print("PASS after the permission was withdrawn an exact retry of an earlier successful write was refused like every other request,"
           " while the stored settings kept applying")
+
+def levels_race_setup():
+    """Blocker scenario: the server blocks a sender and no mail domain is set, so the block applies to no mailbox."""
+    account = load_state()["account"]
+    assert change(SERVER, {BLOCKED: ["racex.test"]})["values"] == {BLOCKED: ["racex.test"]}
+    assert api("GET", ORGANIZATION)["values"] == {} and effective(DOMAINS) == []
+    settled(account)
+
+def levels_race_send():
+    """New mail from that sender, and a synchronization that will read the levels to decide about it. run.sh holds that
+    reader between two of its reads."""
+    account = load_state()["account"]
+    submit_raw(raw_message("Race block", ["Racer <a@racex.test>"]), "alice@example.test")
+    wait(lambda: on_server("alice", {"Race block"}), "the message at the server")
+    sync(account)
+
+def levels_race():
+    """Meanwhile the sender was removed at the server and then the mailbox's domain added by the organization, in that
+    order. Before, between and after those two changes no settings blocked the sender."""
+    account = load_state()["account"]
+    settled(account)
+    settled(account)
+    assert all(entry["source"] == "personal" for entry in effective(BLOCKED)) and effective(DOMAINS) == [{"value": "example.test", "source": "organization"}]
+    inbox, junk = folder_subjects("alice"), folder_subjects("alice", "Junk") or []
+    assert "Race block" in inbox and "Race block" not in junk, "mail was moved by a combination of settings that was never in effect"
+    assert "Race block" in {i["subject"] for i in all_pages({"view": "inbox"})}, "the message is hidden"
+    everything = {BLOCKED: None, DOMAINS: None}
+    assert change(SERVER, everything)["values"] == {} and change(ORGANIZATION, everything)["values"] == {}
+    print("PASS a synchronization held between its reads of the levels, while a sender was unblocked at the server and then the mail domain added,"
+          " moved nothing: it decided on one consistent view of the levels")
 
 def levels_cleared():
     """Granted again: nothing changed meanwhile. Then every level is cleared, so that the phases after this one start without them."""
@@ -3041,6 +3235,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load,
               levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
+              levels_inherited=levels_inherited, levels_personal=levels_personal, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
               levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
               levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
 if __name__ == "__main__":

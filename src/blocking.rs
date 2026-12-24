@@ -66,17 +66,19 @@ pub fn in_domains<'a>(domains: impl IntoIterator<Item = &'a String>, address: &s
 /// The stored lists of every level that apply to the mailbox `address`, which `owner` owns in `organization`. In a shared
 /// mailbox the personal list is the owner's, never a delegate's (B-5). The server's and the organization's lists apply only
 /// if the address is in the mail domains of either level; without a domain they have no effect (B-4). Another
-/// organization's rows are never read.
+/// organization's rows are never read. The levels are read in one consistent view (`settings::consistent`).
 pub async fn levels(db: &sqlx::PgPool, organization: &str, owner: Uuid, address: &str) -> Result<Layers<Vec<String>>, sqlx::Error> {
-    use crate::settings::{Upper, stored};
-    let mut connection = db.acquire().await?;
-    let server = stored(&mut connection, Upper::Server, "", "").await?;
-    let own = stored(&mut connection, Upper::Organization, organization, "").await?;
+    use crate::settings::{Upper, consistent, stored};
+    // All three levels as they were at one moment. Reading them one after the other could pair a server list from before
+    // a change with an organization's domains from after it, and move mail that no committed settings ever blocked.
+    let mut tx = consistent(db).await?;
+    let server = stored(&mut tx, Upper::Server, "", "").await?;
+    let own = stored(&mut tx, Upper::Organization, organization, "").await?;
+    let personal = personal(&mut *tx, organization, owner).await?;
+    // The view ends here, before the caller talks to the mail server.
+    tx.commit().await?;
     let covered = in_domains(server.domains.iter().flatten().chain(own.domains.iter().flatten()), address);
-    Ok(Layers {
-        server: server.blocked.filter(|_| covered), organization: own.blocked.filter(|_| covered),
-        personal: personal(&mut *connection, organization, owner).await?,
-    })
+    Ok(Layers { server: server.blocked.filter(|_| covered), organization: own.blocked.filter(|_| covered), personal })
 }
 
 /// The lists that apply to a mailbox, one for each level.
