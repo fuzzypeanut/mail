@@ -124,7 +124,7 @@ async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result
 
 #[derive(sqlx::FromRow)]
 struct FolderRow { id: Uuid, name: String, role: Option<String>, uidvalidity: Option<i64>, uidnext: Option<i64>,
-    highest_modseq: Option<i64>, total: i32, unread: i32, full_flags_due: bool, cached: i64 }
+    highest_modseq: Option<i64>, total: i32, unread: i32, full_flags_due: bool, cached: i64, pending: bool }
 
 /// Returns whether more work remains for an immediate follow-up cycle.
 async fn sync_account(app: &App, held: &Held) -> Result<bool, Failure> {
@@ -151,7 +151,8 @@ async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connectio
 
     let folders: Vec<FolderRow> = sqlx::query_as("SELECT id,name,role,uidvalidity,uidnext,highest_modseq,total,unread,
         (full_flags_at IS NULL OR full_flags_at < clock_timestamp() - interval '1 hour') AS full_flags_due,
-        (SELECT count(*) FROM message m WHERE m.folder_id=folder.id) AS cached
+        (SELECT count(*) FROM message m WHERE m.folder_id=folder.id) AS cached,
+        EXISTS (SELECT FROM message m WHERE m.folder_id=folder.id AND NOT m.rules_applied) AS pending
         FROM folder WHERE account_id=$1 AND selectable ORDER BY (role='inbox') DESC NULLS LAST, role NULLS LAST, name LIMIT 500")
         .bind(account.id).fetch_all(&app.db).await.map_err(database)?;
     let mut more = false;
@@ -167,7 +168,9 @@ async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connectio
             && folder.total == status.messages as i32 && folder.unread == status.unseen as i32
             && status.highest_modseq.map(|m| m as i64) == folder.highest_modseq && !folder.full_flags_due
             // A partially downloaded folder keeps going until the cache holds every server message.
-            && folder.cached == status.messages as i64;
+            && folder.cached == status.messages as i64
+            // New mail that still waits, such as blocked mail whose move to Junk failed, is retried (PRD 0067 B-11).
+            && !folder.pending;
         if unchanged { continue }
         let (folder_more, folder_keywords) = sync_folder(app, held, connection, &folder, &status).await?;
         more |= folder_more;
@@ -208,9 +211,16 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     new.sort_unstable_by(|a, b| b.cmp(a));
     let more = new.len() > NEW_PER_CYCLE;
     new.truncate(NEW_PER_CYCLE);
+    // PRD 0067: new Inbox mail is checked against the blocked senders that apply now, once, as it arrives (B-6). The lists
+    // are the mailbox owner's, also in a shared mailbox (B-5).
+    let blocked = if pending_rules && !new.is_empty() {
+        crate::blocking::Lists::from_levels(crate::blocking::levels(&app.db, &held.account.organization, held.account.actor).await.map_err(database)?)
+    } else {
+        crate::blocking::Lists::default()
+    };
     for batch in new.chunks(HEADER_BATCH) {
         let fetched = imap::fetch(connection, batch, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?;
-        insert_headers(app, held, folder.id, uidvalidity, &fetched, pending_rules).await?;
+        insert_headers(app, held, folder.id, uidvalidity, &fetched, pending_rules, &blocked).await?;
     }
     // Flag changes: CONDSTORE deltas when available, otherwise a bounded recent window plus an hourly full pass.
     let previous_modseq = if reset { None } else { folder.highest_modseq };
@@ -237,12 +247,14 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     Ok((more, selected.keywords))
 }
 
-async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], pending_rules: bool) -> Result<(), Failure> {
+async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], pending_rules: bool,
+    lists: &crate::blocking::Lists) -> Result<(), Failure>
+{
     let mut ids = Vec::new(); let mut uids = Vec::new(); let mut message_ids: Vec<Option<String>> = Vec::new();
     let mut threads = Vec::new(); let mut subjects = Vec::new(); let mut from_names = Vec::new(); let mut from_addresses = Vec::new();
     let mut recipients = Vec::new(); let mut dates = Vec::new(); let mut sizes = Vec::new(); let mut seen = Vec::new();
     let mut flagged = Vec::new(); let mut answered = Vec::new(); let mut keywords = Vec::new(); let mut attachments = Vec::new();
-    let mut modseqs: Vec<Option<i64>> = Vec::new(); let mut states = Vec::new();
+    let mut modseqs: Vec<Option<i64>> = Vec::new(); let mut states = Vec::new(); let mut blocked = Vec::new();
     for item in fetched {
         let Some(uid) = item.uid else { continue };
         let header = item.header().unwrap_or_default();
@@ -258,19 +270,21 @@ async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, 
         sizes.push(size); seen.push(is_seen); flagged.push(is_flagged); answered.push(is_answered); keywords.push(json!(words));
         attachments.push(summary.has_attachments); modseqs.push(item.modseq.map(|m| m as i64));
         states.push(if size > BODY_CACHE_LIMIT { "large" } else { "pending" });
+        // Any From address on a list blocks the message (B-2).
+        blocked.push(pending_rules && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty());
     }
     if ids.is_empty() { return Ok(()) }
     let mut tx = held.begin(app).await?;
     sqlx::query("INSERT INTO message (account_id,folder_id,uidvalidity,id,uid,message_id,thread_key,subject,from_name,from_address,recipients,
-            sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,search,rules_applied)
+            sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked,search,rules_applied)
         SELECT $1,$2,$3,u.*, setweight(to_tsvector('simple', coalesce(u.subject,'')),'A') || setweight(to_tsvector('simple', u.from_name||' '||u.from_address||' '||u.recipients::text),'B'), NOT $21
         FROM UNNEST($4::uuid[],$5::int8[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::timestamptz[],$13::int4[],
-            $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[])
-            AS u(id,uid,message_id,thread_key,subject,from_name,from_address,recipients,sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state)
+            $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[],$22::bool[])
+            AS u(id,uid,message_id,thread_key,subject,from_name,from_address,recipients,sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked)
         ON CONFLICT (folder_id,uidvalidity,uid) DO NOTHING")
         .bind(held.account.id).bind(folder).bind(uidvalidity).bind(&ids).bind(&uids).bind(&message_ids).bind(&threads).bind(&subjects)
         .bind(&from_names).bind(&from_addresses).bind(&recipients).bind(&dates).bind(&sizes).bind(&seen).bind(&flagged).bind(&answered)
-        .bind(&keywords).bind(&attachments).bind(&modseqs).bind(&states).bind(pending_rules).execute(&mut *tx).await.map_err(database)?;
+        .bind(&keywords).bind(&attachments).bind(&modseqs).bind(&states).bind(pending_rules).bind(&blocked).execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)
 }
 
@@ -394,5 +408,7 @@ async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
             search=setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||recipients::text),'B')
         WHERE id IN (SELECT message_id FROM expired)").execute(&app.db).await?;
     sqlx::query("DELETE FROM scheduling_reply WHERE received_at < clock_timestamp() - interval '180 days'").execute(&app.db).await?;
+    // A settings write retried after a week is checked against the revision alone.
+    sqlx::query("DELETE FROM setting_request WHERE created_at < clock_timestamp() - interval '7 days'").execute(&app.db).await?;
     Ok(())
 }

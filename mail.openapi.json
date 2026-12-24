@@ -1794,6 +1794,265 @@
      }
     }
    }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/personal": {
+   "get": {
+    "operationId": "readPersonalSettings",
+    "summary": "The member's own personal settings (settings v1): the personal blocked senders (PRD 0067)",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Snapshot",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "revision",
+          "values"
+         ],
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values.",
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            }
+           },
+           "additionalProperties": false
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "put": {
+    "operationId": "writePersonalSettings",
+    "summary": "Change the member's own personal settings atomically, with a revision check and safe replay by request ID",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "revision",
+         "requestId",
+         "values"
+        ],
+        "description": "Settings v1 Write. Omitted settings are unchanged; null clears the member's list. A personal write takes no confirmation.",
+        "properties": {
+         "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+         },
+         "requestId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+         },
+         "values": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+           "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+           "maxLength": 128
+          },
+          "additionalProperties": false,
+          "properties": {
+           "org.fuzzypeanut.mail.blocked-senders": {
+            "oneOf": [
+             {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 320
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Snapshot, or the stored answer to an exact retry",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "revision",
+          "values"
+         ],
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values.",
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            }
+           },
+           "additionalProperties": false
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Stale revision, or the request ID was used for a different payload",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "code"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "STALE_REVISION",
+            "REQUEST_ID_REUSED"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/effective": {
+   "get": {
+    "operationId": "readEffectiveSettings",
+    "summary": "The member's own effective settings, each list entry with its source level",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Effective",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "values"
+         ],
+         "description": "Settings v1 Effective: the merged lists that apply to the member's own mailboxes.",
+         "properties": {
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "additionalProperties": false,
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 30000,
+             "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value",
+               "source"
+              ],
+              "properties": {
+               "value": {
+                "type": "string"
+               },
+               "source": {
+                "enum": [
+                 "server",
+                 "organization",
+                 "personal"
+                ]
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
   }
  },
  "components": {

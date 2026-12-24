@@ -29,7 +29,7 @@ other_actor = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 WORKLOAD = "fp.workload." + "0" * 64
 base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.mail"
 CA = "/mailserver/ca.crt"
-PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf", "crash")}
+PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf", "crash", "junk")}
 # Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
 LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
 
@@ -2206,6 +2206,234 @@ def ui_verify():
     assert not [m for m in server_messages("bob") if m[2]["Subject"] == "Undo me"]
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
+# ---- PRD 0067: personal blocked senders (settings v1, personal level) ----
+
+BLOCKED = "org.fuzzypeanut.mail.blocked-senders"
+
+def raw_message(subject, senders, to="alice@example.test", body="Hello"):
+    """A message with one From field per item of senders, written by hand: EmailMessage allows only one."""
+    fields = "".join(f"From: {sender}\r\n" for sender in senders)
+    return (f"{fields}To: {to}\r\nSubject: {subject}\r\nMessage-ID: <{uuid4()}@example.test>\r\nDate: {email.utils.formatdate()}\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n").encode()
+
+def submit_raw(raw, to):
+    """Submit as Bob with an explicit envelope, whatever the From fields say."""
+    with smtplib.SMTP_SSL("mail", 3465, context=server_tls(), timeout=30) as smtp:
+        smtp.login("bob@example.test", PASSWORDS["bob"])
+        smtp.sendmail("bob@example.test", [to], raw)
+
+def reply_from(sender, subject, organizer, uid):
+    """An incoming iTIP REPLY whose From and attendee are sender."""
+    m = message(subject, sender="bob", to=(organizer.split("@")[0],), body="Calendar reply")
+    m.add_alternative(calendar("REPLY", organizer, [sender.split("<")[-1].rstrip(">")], uid=uid, partstat="ACCEPTED"), subtype="calendar", params={"method": "REPLY"})
+    m.replace_header("From", sender)
+    return m.as_bytes()
+
+def folder_subjects(user, folder="INBOX"):
+    """Subjects in a server folder, as a list so that a copy shows twice. None if the folder does not exist."""
+    connection = imap_login(user)
+    try:
+        if connection.select(f'"{folder}"')[0] != "OK":
+            return None
+        _, data = connection.uid("SEARCH", None, "ALL")
+        if not data[0]:
+            return []
+        _, fetched = connection.uid("FETCH", b",".join(data[0].split()), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        return [email.message_from_bytes(part[1], policy=email.policy.default)["Subject"] for part in fetched if isinstance(part, tuple)]
+    finally:
+        try:
+            connection.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+
+def on_server(user, subjects, folder="INBOX"):
+    return set(subjects) <= set(folder_subjects(user, folder) or ())
+
+def reply_uids():
+    return {i["uid"] for i in api("GET", "/scheduling/replies", params={"limit": 100})["items"]}
+
+def blocking():
+    """Settings v1 personal routes, and B-2, B-5 and B-6 on Alice's GreenMail mailbox, which has no Junk folder yet."""
+    account = load_state()["account"]
+    other = dict(who=other_actor, org="org-first")
+    assert api("GET", "/settings/personal") == {"revision": 0, "values": {}}
+    assert api("GET", "/settings/effective") == {"values": {BLOCKED: []}}
+    for values in ({"org.fuzzypeanut.mail.other": ["x.example"]}, {BLOCKED: "spam.test"}, {BLOCKED: {"value": ["spam.test"], "locked": True}},
+                   {BLOCKED: ["com"]}, {BLOCKED: ["spam.test", 7]}, {BLOCKED: [f"s{n}.example" for n in range(10001)]}, {}):
+        api("PUT", "/settings/personal", dict(revision=0, requestId=str(uuid4()), values=values), expected=400)
+    for body in (dict(revision=0, requestId=str(uuid4()).upper(), values={BLOCKED: []}), dict(revision=-1, requestId=str(uuid4()), values={BLOCKED: []}),
+                 dict(revision=0, requestId=str(uuid4()), values={BLOCKED: []}, confirmation="x"), dict(revision=0, values={BLOCKED: []}),
+                 dict(revision=0, requestId=str(uuid4()), values={BLOCKED: []}, organization="org-second")):
+        api("PUT", "/settings/personal", body, expected=400)
+    assert api("GET", "/settings/personal") == {"revision": 0, "values": {}}
+    print("PASS personal settings refuse other settings, locks, invalid entries, more than 10,000 entries, a tenant field and malformed writes")
+
+    # B-6: mail that arrived before the block stays where it is.
+    submit_raw(raw_message("Before the block", ["Carol Example <carol@example.test>"]), "alice@example.test")
+    wait(lambda: find(account, "Before the block") or settled(account) and None, "mail before the block", 120)
+    request = str(uuid4())
+    first = dict(revision=0, requestId=request, values={BLOCKED: ["SPAM.test.", "carol@example.test", "spam.test"]})
+    saved = api("PUT", "/settings/personal", first)
+    assert saved == {"revision": 1, "values": {BLOCKED: ["spam.test", "carol@example.test"]}}, saved
+    assert api("PUT", "/settings/personal", first) == saved
+    assert api("PUT", "/settings/personal", dict(first, values={BLOCKED: ["other.test"]}), expected=409) == {"code": "REQUEST_ID_REUSED"}
+    assert api("PUT", "/settings/personal", dict(first, requestId=str(uuid4())), expected=409) == {"code": "STALE_REVISION"}
+    assert api("GET", "/settings/personal") == saved
+    # The same request ID is another member's own, and the same member has separate settings in another organization.
+    olivia = api("PUT", "/settings/personal", dict(revision=0, requestId=request, values={BLOCKED: ["erin@example.test"]}), **other)
+    assert olivia == {"revision": 1, "values": {BLOCKED: ["erin@example.test"]}}, olivia
+    assert api("GET", "/settings/personal", who=alice_actor, org="org-second") == {"revision": 0, "values": {}}
+    assert api("GET", "/settings/effective") == {"values": {BLOCKED: [{"value": "spam.test", "source": "personal"},
+                                                                       {"value": "carol@example.test", "source": "personal"}]}}
+    print("PASS personal blocked senders are normalized and saved with revision checks; an exact retry gets the stored answer, a changed one is refused,"
+          " and request IDs and settings are the member's own in each organization")
+
+    # B-5: Olivia is a full delegate of Alice's mailbox; her list does not move mail there.
+    api("POST", "/accounts/grants", dict(granteeId=other_actor, access="full", label="Olivia"), params={"account": account})
+    arrivals = [("Blocked domain", ["Spam <offers@mail.spam.test>"]), ("Blocked address", ["Carol Example <CAROL@example.test>"]),
+                ("URGENT blocked", ["Spam <x@spam.test>"]), ("Two authors", ["Bob Example <bob@example.test>, Spam <x@spam.test>"]),
+                ("Second From", ["Bob Example <bob@example.test>", "Spam <y@spam.test>"]),
+                ("URGENT allowed", ["Not spam <x@notspam.test>"]), ("Delegate block", ["Erin Example <erin@example.test>"])]
+    for subject, senders in arrivals:
+        submit_raw(raw_message(subject, senders), "alice@example.test")
+    submit_raw(reply_from("Spam <x@spam.test>", "Accepted: blocked planning", "alice@example.test", "blocked-moved@example.test"), "alice@example.test")
+    blocked = {"Blocked domain", "Blocked address", "URGENT blocked", "Two authors", "Second From", "Accepted: blocked planning"}
+    kept = {"URGENT allowed", "Delegate block", "Before the block"}
+    wait(lambda: on_server("alice", blocked | kept), "the messages at the server")
+    settled(account)
+    settled(account)
+    inbox, junk = folder_subjects("alice"), folder_subjects("alice", "Junk")
+    assert junk is not None and folder(account, role="junk"), "Junk was not created"
+    assert sorted(s for s in junk if s in blocked) == sorted(blocked) and not blocked & set(inbox), (inbox, junk)
+    assert kept <= set(inbox) and not kept & set(junk), (inbox, junk)
+    flags = {m[2]["Subject"]: m[1] for m in server_messages("alice", "Junk")}
+    assert "\\Flagged" not in flags["URGENT blocked"], "a rule ran on blocked mail"
+    assert "\\Flagged" in {m[2]["Subject"]: m[1] for m in server_messages("alice")}["URGENT allowed"], "rules stopped for other mail"
+    assert not blocked & {i["subject"] for i in all_pages({"view": "inbox"})}
+    assert "blocked-moved@example.test" not in reply_uids()
+    print("PASS new Inbox mail with any From on the owner's list moved to a newly created Junk before rules, rules ran only on other mail,"
+          " a delegate's list did not apply, and a blocked meeting reply did not reach Calendar")
+
+    # B-6: removing an entry moves nothing back, and later mail from that sender arrives.
+    removed = api("PUT", "/settings/personal", dict(revision=saved["revision"], requestId=str(uuid4()), values={BLOCKED: ["spam.test"]}))
+    assert removed == {"revision": 2, "values": {BLOCKED: ["spam.test"]}}, removed
+    assert api("PUT", "/settings/personal", first) == saved, "an exact retry is answered before the revision is compared"
+    submit_raw(raw_message("After the unblock", ["Carol Example <carol@example.test>"]), "alice@example.test")
+    wait(lambda: on_server("alice", {"After the unblock"}), "the message at the server")
+    settled(account)
+    settled(account)
+    inbox, junk = folder_subjects("alice"), folder_subjects("alice", "Junk")
+    assert "After the unblock" in inbox and "Blocked address" in junk and "Blocked address" not in inbox and "Before the block" in inbox, (inbox, junk)
+    print("PASS blocking applied only to mail that arrived afterwards, and removing an entry moved nothing back")
+
+    api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+    most = [f"s{n}.example" for n in range(10000)]
+    full = api("PUT", "/settings/personal", dict(revision=1, requestId=str(uuid4()), values={BLOCKED: most}), **other)
+    assert full["revision"] == 2 and full["values"][BLOCKED] == most
+    assert len(api("GET", "/settings/effective", **other)["values"][BLOCKED]) == 10000
+    assert api("PUT", "/settings/personal", dict(revision=2, requestId=str(uuid4()), values={BLOCKED: None}), **other) == {"revision": 3, "values": {}}
+    assert api("GET", "/settings/effective", **other) == {"values": {BLOCKED: []}}
+    print("PASS a member's list holds 10,000 entries, and null clears it")
+
+def blocking_refused():
+    """B-11 and B-12: the provider refuses Junk. Blocked mail stays in the Inbox, hidden, is never passed to Calendar, and moves
+    once the provider accepts."""
+    greenmail("POST", "/api/user", dict(email="junk@example.test", login="junk@example.test", password=PASSWORDS["junk"]))
+    account = api("POST", "/accounts", dict(displayName="Junk", email="junk@example.test", provider="counted", username="junk@example.test",
+                  password=PASSWORDS["junk"]), expected=201)["id"]
+    save_state(junk=account)
+    settled(account)
+    relay_control("/imap/refusejunk/junk@example.test")
+    submit_raw(raw_message("Refused junk", ["Spam <x@spam.test>"], to="junk@example.test"), "junk@example.test")
+    submit_raw(reply_from("Spam <x@spam.test>", "Accepted: pending planning", "junk@example.test", "blocked-pending@example.test"), "junk@example.test")
+    submit_raw(reply_from("Bob Example <bob@example.test>", "Accepted: control planning", "junk@example.test", "control-pending@example.test"), "junk@example.test")
+    blocked = {"Refused junk", "Accepted: pending planning"}
+    wait(lambda: on_server("junk", blocked | {"Accepted: control planning"}), "the messages at the server")
+    settled(account)
+    # The control reply shows that bodies were cached and replies recorded meanwhile.
+    wait(lambda: "control-pending@example.test" in reply_uids() or settled(account) and None, "the control reply", 120)
+    settled(account)
+    assert relay_control("/counts")["junk@example.test"].get("refused", 0) >= 2, relay_control("/counts")["junk@example.test"]
+    assert folder_subjects("junk", "Junk") is None and blocked <= set(folder_subjects("junk"))
+    assert account_status(account)["status"] == "connected"
+    listed = {i["subject"] for i in all_pages({"view": "inbox"})}
+    assert "Accepted: control planning" in listed and not blocked & listed, listed
+    assert "blocked-pending@example.test" not in reply_uids()
+    print("PASS a provider that refused Junk kept blocked mail in its Inbox, hidden and not passed to Calendar, while other mail synchronized")
+    relay_control("/imap/acceptjunk/junk@example.test")
+    wait(lambda: (lambda inbox, junk: junk is not None and sorted(s for s in junk if s in blocked) == sorted(blocked) and not blocked & set(inbox))(
+        folder_subjects("junk"), folder_subjects("junk", "Junk")) or settled(account) and None, "the retried move", 180)
+    assert "blocked-pending@example.test" not in reply_uids()
+    print("PASS the next synchronization created Junk and moved the blocked mail, once")
+
+def blocking_cut():
+    """B-11: the connection is cut after a COPY to Junk reached the server, on a server without MOVE."""
+    account = load_state()["junk"]
+    relay_control("/imap/nomove/junk@example.test")
+    relay_control("/imap/cutcopy/junk@example.test")
+    submit_raw(raw_message("Cut junk", ["Spam <x@spam.test>"], to="junk@example.test"), "junk@example.test")
+    wait(lambda: on_server("junk", {"Cut junk"}), "the message at the server")
+    sync(account)
+    wait(lambda: relay_control("/counts")["junk@example.test"].get("cut", 0) >= 1, "a cut COPY", 60, 0.2)
+    wait(lambda: "Cut junk" not in folder_subjects("junk") or settled(account, allow_error=True) and None, "the move after the cut", 180)
+    assert folder_subjects("junk", "Junk").count("Cut junk") == 1
+    settled(account)
+    print("PASS a move to Junk whose connection was cut after the COPY finished at the next synchronization, without a second copy")
+
+def blocking_lost_send():
+    submit_raw(raw_message("Blocked claim lost", ["Spam <x@spam.test>"], to="crash@example.test"), "crash@example.test")
+    wait(lambda: on_server("crash", {"Blocked claim lost"}), "the message at the server")
+
+def blocking_lost():
+    assert folder_subjects("crash", "Junk") is None, "a synchronization without its claim created Junk"
+    assert "Blocked claim lost" in folder_subjects("crash"), "a synchronization without its claim moved blocked mail"
+
+def blocking_taken_over():
+    wait(lambda: (folder_subjects("crash", "Junk") or []).count("Blocked claim lost") == 1, "the move to Junk", 90)
+    assert "Blocked claim lost" not in folder_subjects("crash")
+    settled(load_state()["crash"])
+    print("PASS a synchronization that lost its claim neither created Junk nor moved blocked mail, and the next one did")
+
+def blocking_load():
+    """B-13, personal part: 1,000 personal entries add less than a second to synchronizing 500 new messages (Dovecot)."""
+    import statistics
+    org = "org-second"
+    listed, plain = LOAD_ACTORS[0], LOAD_ACTORS[1]
+    entries = [f"blocked{n}.example" for n in range(999)] + ["nobody@example.test"]
+    api("PUT", "/settings/personal", dict(revision=0, requestId=str(uuid4()), values={BLOCKED: entries}), who=listed, org=org)
+    assert len(api("GET", "/settings/effective", who=listed, org=org)["values"][BLOCKED]) == 1000
+    assert api("GET", "/settings/effective", who=plain, org=org) == {"values": {BLOCKED: []}}
+    accounts = {who: api("GET", "/accounts", who=who, org=org)["items"][0]["id"] for who in (listed, plain)}
+    mailboxes = {listed: "load00@example.test", plain: "load01@example.test"}
+    def cached(who):
+        return folder(accounts[who], role="inbox", who=who, org=org)["cached"]
+    def timed(who, round_):
+        connection = dovecot_login(mailboxes[who])
+        for m in range(500):
+            connection.append("INBOX", None, None, (f"From: Sender {m % 13} <sender{m % 13}@example.test>\r\nTo: {mailboxes[who]}\r\n"
+                f"Subject: Blocking load {round_} {m:03d}\r\nMessage-ID: <block-{round_}-{m}-{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
+        connection.logout()
+        before = cached(who)
+        started = time.time()
+        sync(accounts[who], who=who, org=org)
+        while True:
+            status = account_status(accounts[who], who=who, org=org)
+            if not status["syncPending"] and status["status"] != "syncing" and cached(who) >= before + 500:
+                return time.time() - started
+            assert time.time() - started < 300, "synchronizing 500 messages took more than five minutes"
+            time.sleep(0.05)
+    for who in (listed, plain):
+        settled(accounts[who], who=who, org=org)
+    timings = {listed: [], plain: []}
+    for round_ in range(3):
+        for who in (listed, plain):
+            timings[who].append(timed(who, round_))
+    added = statistics.median(timings[listed]) - statistics.median(timings[plain])
+    print("MEASURE " + json.dumps(dict(personal_entries=1000, new_messages=500, with_list_seconds=[round(t, 2) for t in timings[listed]],
+                                       without_list_seconds=[round(t, 2) for t in timings[plain]], added_median_seconds=round(added, 2))))
+    assert added < 1.0, f"1,000 personal entries added {added:.2f} s to synchronizing 500 messages"
+    print("PASS 1,000 personal blocked senders added less than one second to synchronizing 500 new messages")
+
 phases = dict(sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
@@ -2224,6 +2452,8 @@ phases = dict(sharing=sharing, automation=automation, productivity=productivity,
               isolation_superseded_refuse=isolation_superseded_refuse, isolation_superseded=isolation_superseded,
               isolation_outage_send=isolation_outage_send, isolation_outage=isolation_outage, replicas_send=replicas_send, restarted=restarted, largest=largest, largest_due=largest_due,
               replicas_part=replicas_part, replicas_done=replicas_done, withdrawn=withdrawn, reinstated=reinstated, performance=performance,
-              labels=labels, labels_verify=labels_verify, accounts_load=accounts_load)
+              labels=labels, labels_verify=labels_verify, accounts_load=accounts_load,
+              blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_lost_send=blocking_lost_send,
+              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

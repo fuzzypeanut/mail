@@ -17,7 +17,10 @@ SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability 
 that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]. GET /imap/revalidate/LOGIN makes the server
 appear to have rebuilt the Inbox: when one of that user's sessions selects INBOX again after another folder, the reply
 carries a different UIDVALIDITY, and the commands after it are listed in counts[LOGIN]["afterRevalidate"].
-/imap/norevalidate/LOGIN ends that."""
+/imap/norevalidate/LOGIN ends that. GET /imap/refusejunk/LOGIN makes the relay itself refuse that user's CREATE, MOVE and COPY
+commands that name Junk, as a provider that refuses the folder would, until /imap/acceptjunk/LOGIN; counts[LOGIN]["refused"] counts
+them. GET /imap/cutcopy/LOGIN passes that user's next UID MOVE or UID COPY to the server and then cuts both connections
+before the client sees the answer; counts[LOGIN]["cut"] counts that."""
 import asyncio
 import base64
 import json
@@ -32,6 +35,8 @@ held = {}
 refusing = set()
 nomove = set()
 revalidate = set()
+refuse_junk = set()
+cut_copy = set()
 copy_hold = {}
 released = {}
 imap_open = asyncio.Event()
@@ -150,7 +155,18 @@ async def handle_imap(client_reader, client_writer):
         while data := await client_reader.read(65536):
             *lines, line = (line + data).split(b"\n")
             line = line[-4096:]
+            refused = cut = False
             for command in lines:
+                if user in refuse_junk and re.match(rb'(\S+) (?:UID (?:MOVE|COPY) \S+|CREATE) "?Junk"?\r?$', command, re.I):
+                    counts[user]["refused"] = counts[user].get("refused", 0) + 1
+                    client_writer.write(command.split(b" ", 1)[0] + b" NO [CANNOT] Refused by the fixture\r\n")
+                    await client_writer.drain()
+                    refused = True
+                    continue
+                if user in cut_copy and re.match(rb"\S+ UID (?:MOVE|COPY) ", command, re.I):
+                    cut_copy.discard(user)
+                    counts[user]["cut"] = counts[user].get("cut", 0) + 1
+                    cut = True
                 login = re.match(rb'\S+ LOGIN "?([^" ]+)"? ', command, re.I)
                 if login:
                     user = login[1].decode()
@@ -177,8 +193,14 @@ async def handle_imap(client_reader, client_writer):
                     counts[user]["copies"] = counts[user].get("copies", 0) + 1
                     await copy_hold.pop(user).wait()
                     session["copied"] = True
+            if refused:
+                # The refused command is the whole chunk: the client waits for its answer before it sends another.
+                continue
             server_writer.write(data)
             await server_writer.drain()
+            if cut:
+                await asyncio.sleep(1.5)  # The server carries out the command meanwhile.
+                break
     except OSError:
         pass
     finally:
@@ -210,6 +232,12 @@ async def handle_counts(reader, writer):
         copy_hold[path[15:].decode()] = released[path[15:].decode()] = asyncio.Event()
     elif path.startswith(b"/imap/releasecopy/"):
         released[path[18:].decode()].set()
+    elif path.startswith(b"/imap/refusejunk/"):
+        refuse_junk.add(path[17:].decode())
+    elif path.startswith(b"/imap/acceptjunk/"):
+        refuse_junk.discard(path[17:].decode())
+    elif path.startswith(b"/imap/cutcopy/"):
+        cut_copy.add(path[14:].decode())
     elif path.startswith(b"/refuse/"):
         refusing.add(path[8:].decode())
         held.pop(path[8:].decode()).set()

@@ -156,6 +156,7 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
     [ "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$project-mail")" = 'false 0 true' ] || { echo 'FAIL Mail ran out of memory'; exit 1; }
     run_phase labels
     measured accounts_load
+    run_phase blocking_load
     start_host
     browse scroll.mjs
     run_phase labels_verify
@@ -219,6 +220,10 @@ docker unpause "$project-server" >/dev/null
 docker restart "$project-mail" >/dev/null
 run_phase scheduling_persisted
 run_phase credentials
+# PRD 0067: personal blocked senders. The relay refuses Junk for one mailbox, then cuts a connection after a COPY.
+run_phase blocking
+run_phase blocking_refused
+run_phase blocking_cut
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -570,6 +575,20 @@ run_phase sync_crowd_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_crowd_kept
+# PRD 0067: blocked mail is moved, and Junk created, only by the holder of the claim.
+run_phase blocking_lost_send
+rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
+holder=$!
+sleep 1
+run_phase sync_request
+wait "$holder"
+sleep 5
+run_phase blocking_lost
+expect 'blocked mail after a lost claim' "$(as_owner <<'SQL'
+SELECT blocked, rules_applied FROM message WHERE subject='Blocked claim lost';
+SQL
+)" 't|f'
+run_phase blocking_taken_over
 docker rm -f "$project-mail" >/dev/null
 forget_syncs
 start_mail
@@ -608,4 +627,9 @@ SELECT count(*) FROM mail_audit WHERE action IN ('scheduling.submit','scheduling
 SQL
 )" -ge 6 ] || { echo "FAIL scheduling operations were not audited"; exit 1; }
 echo 'PASS scheduling submissions and resubmissions audited with identifiers and outcomes only'
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
+SQL
+)" = 5 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'
