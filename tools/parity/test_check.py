@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check  # noqa: E402
+import normalize  # noqa: E402
 
 
 def markdown(catalog):
@@ -93,6 +94,15 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(check.resolve("Dovecot / plugins", "imap-acl", index), ["dovecot:plugin:imap_acl"])
         self.assertEqual(check.resolve("Postfix / extensions", "postmap", index), [])
 
+    def test_formats_link_only_to_probed_storage_drivers(self):
+        index = {("dovecot", "mail-storage-driver"): ["maildir", "mbox"], ("dovecot", "default-block"): ["sdbox"],
+                 ("dovecot", "setting"): ["mdbox_rotate_size"], ("postfix", "mail-storage-driver"): ["imapc"]}
+        self.assertEqual(check.resolve("Dovecot / formats", "mbox", index), ["dovecot:mail-storage-driver:mbox"])
+        self.assertEqual(check.resolve("Dovecot / formats", "Maildir", index), [])
+        self.assertEqual(check.resolve("Dovecot / formats", "sdbox", index), [])
+        self.assertEqual(check.resolve("Dovecot / formats", "mdbox", index), [])
+        self.assertEqual(check.resolve("Dovecot / formats", "imapc", index), [])
+
     def test_unknown_identifier_fails(self):
         data = fixture()
         data["pending"]["pending"] = []
@@ -175,6 +185,22 @@ class CheckTest(unittest.TestCase):
         data = fixture()
         data["links"] = data["links"].replace("postmap.1", "postmap.8")
         self.assertError(data, "crosswalk-links.json is out of date")
+
+
+class LiveReplies(unittest.TestCase):
+    clear = "220 mail.example.test ready\r\n250-mail.example.test\r\n250-STARTTLS\r\n250 PIPELINING\r\n221 Bye\r\n"
+    tls = "250-mail.example.test\r\n250-AUTH PLAIN\r\n250 PIPELINING\r\n221 Bye\r\n"
+
+    def test_union_of_complete_replies(self):
+        found = normalize.live_keywords({"clear": self.clear, "tls": self.tls}, "fixture")
+        self.assertEqual(found, [("STARTTLS", []), ("PIPELINING", []), ("AUTH", ["PLAIN"]), ("PIPELINING", [])])
+
+    def test_missing_or_cut_transcript_fails(self):
+        for name, broken in (("empty", ""), ("cut", "250-mail.example.test\r\n250-AUTH PLAIN\r\n"),
+                             ("refused", "220 mail.example.test ready\r\n")):
+            with self.assertRaises(SystemExit, msg=name) as caught:
+                normalize.live_keywords({"clear": self.clear, "tls": broken}, "fixture")
+            self.assertIn("no complete reply in tls", str(caught.exception))
 
 
 if __name__ == "__main__":

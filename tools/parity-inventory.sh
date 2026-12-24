@@ -2,7 +2,8 @@
 # Rebuild the PRD 0072 source inventory (parity/inventory/*.json) by runtime introspection of the pinned reference
 # programs in parity/baseline.json. The reference programs run as disposable oracles with --network none; only the image
 # pulls, the Postfix oracle build (a fixed Debian snapshot with hash-checked packages) and the pinned public-metadata
-# download use the network. Nothing here is part of a Mail image.
+# download use the network. Listeners are probed on loopback inside the oracle's own container, with a test certificate
+# and a random password generated at run time and discarded. Nothing here is part of a Mail image.
 #
 #   bash tools/parity-inventory.sh           regenerate parity/inventory/*.json
 #   bash tools/parity-inventory.sh --check   regenerate into a temporary directory and fail if the committed files differ
@@ -18,21 +19,46 @@ case $mode in write | --check) ;; *) echo "usage: $0 [--check]" >&2; exit 2 ;; e
 
 work=$(mktemp -d)
 container=
+server=
 cleanup() {
   [ -n "$container" ] && docker rm -f "$container" >/dev/null 2>&1 || true
+  [ -n "$server" ] && docker rm -f "$server" >/dev/null 2>&1 || true
   # The oracles write as their own users; remove their files from inside a container.
   docker run --rm --network none -v "$work:/work" "$python" sh -c 'rm -rf /work/* /work/.[!.]*' >/dev/null 2>&1 || true
   rmdir "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
-mkdir -p "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/raw/public" "$work/out"
-chmod -R a+rwX "$work"
+# $work stays private to this account (mktemp makes it 0700): it holds a live auth socket and the TLS fixture, and
+# --network none does not cover a bind-mounted socket. The oracles write as their own users, so only the directories
+# mounted into them are opened up; nobody else on the host can reach those through the private parent.
+mkdir -p "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/raw/public" "$work/out" "$work/shared"
+chmod a+rwx "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/shared"
+private() {
+  [ "$(stat -c %a "$work")" = 700 ] || { echo "FAIL the oracle workspace $work is not private to this account" >&2; exit 1; }
+}
+private
 
 docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity >/dev/null
-docker run --rm --platform "$platform" --network none -v "$PWD/tools/parity/introspect-postfix.sh:/introspect.sh:ro" \
-  -v "$work/raw/postfix:/out" "$postfix" bash /introspect.sh
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
-  -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" "$dovecot" /introspect.sh
+  -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" "$dovecot" /introspect.sh static
+# A Dovecot instance with TLS and sign-in enabled in a throwaway configuration. It generates a test certificate and key
+# in $work/shared, which is removed on exit, and offers its auth socket there to the Postfix oracle. Neither container
+# has a network; they share only that directory.
+server=$(docker run -d --platform "$platform" --network none --entrypoint /bin/sh \
+  -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" -v "$work/shared:/shared" \
+  "$dovecot" /introspect.sh serve)
+ready=
+for _ in $(seq 150); do
+  if [ -S "$work/shared/auth" ] && docker exec "$server" nc -z 127.0.0.1 31143 2>/dev/null; then ready=1; break; fi
+  [ "$(docker inspect -f '{{.State.Running}}' "$server" 2>/dev/null)" = true ] || break
+  sleep 0.2
+done
+if [ -z "$ready" ]; then docker logs "$server" >&2 || true; echo "FAIL the Dovecot oracle did not start" >&2; exit 1; fi
+docker exec "$server" /bin/sh /introspect.sh probe
+docker run --rm --platform "$platform" --network none -v "$PWD/tools/parity/introspect-postfix.sh:/introspect.sh:ro" \
+  -v "$work/raw/postfix:/out" -v "$work/shared:/shared:ro" "$postfix" bash /introspect.sh
+docker rm -f "$server" >/dev/null; server=
+private
 container=$(docker create --platform "$platform" "$dovecot")
 docker export "$container" | docker run -i --rm --network none "$python" python -I -c '
 import sys, tarfile

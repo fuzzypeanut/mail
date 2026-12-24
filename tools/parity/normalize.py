@@ -43,6 +43,11 @@ class Inventory:
             return
         self.items[key] = item
 
+    def add_new(self, kind, ident, source, **extra):
+        """Add an identifier unless an earlier source already gave it; the earlier source stays its locator."""
+        if (kind, ident.strip()) not in self.items:
+            self.add(kind, ident, source, **extra)
+
     def write(self, path):
         items = sorted(self.items.values(), key=lambda i: (i["kind"], i["id"]))
         lines = ["{",
@@ -68,6 +73,43 @@ def expect(condition, message):
         raise SystemExit(message)
 
 
+def smtp_keywords(lines):
+    """Keywords, with their arguments, of every multi-line 250 reply; the first line of a reply names the server."""
+    found, first = [], True
+    for line in lines:
+        match = re.match(r"^250([- ])(.*)$", line.rstrip("\r"))
+        if not match:
+            first = True
+            continue
+        if not first:
+            words = match.group(2).split()
+            found.append((words[0], words[1:]))
+        first = match.group(1) == " "
+    return found
+
+
+def live_keywords(replies, what):
+    """Keywords of several transcripts of one service, each of which must hold a complete multi-line 250 reply. The probes
+    tolerate a client that fails, so a transcript that is empty or cut short must stop the run, not shrink the result."""
+    found = []
+    for name, text in sorted(replies.items()):
+        lines = [line.rstrip("\r") for line in text.splitlines()]
+        keywords = smtp_keywords(lines)
+        codes = [line[:4] for line in lines if re.match(r"^250[- ]", line)]
+        expect(keywords and codes[-1] == "250 ", f"{what}: no complete reply in {name}")
+        found += keywords
+    return found
+
+
+def key_paths(node, path):
+    """Dotted paths of the keys of nested objects; values and arrays are not read."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            name = f"{path}.{key}"
+            yield name
+            yield from key_paths(value, name)
+
+
 def postfix(baseline, raw):
     ref = baseline["references"]["postfix"]
     version = read(raw, "mail_version.txt").strip()
@@ -91,10 +133,49 @@ def postfix(baseline, raw):
     for token in read(raw, "postconf-T-public-key-algorithms.txt").split():
         inv.add("tls-public-key-algorithm", token, src)
     src = inv.source("postconf-M", "postconf -M of the packaged master.cf.dist (service name and type)")
+    src_type = inv.source("postconf-M-types", "postconf -M (service types used by the packaged master.cf.dist, "
+                          "including its commented-out entries)")
     for line in read(raw, "postconf-M.txt").splitlines():
         fields = line.split()
         if len(fields) >= 2:
             inv.add("master-service", f"{fields[0]}/{fields[1]}", src)
+            inv.add("master-service-type", fields[1], src_type)
+    expect(not read(raw, "postconf-M-examples.err").strip(), "postfix: postconf rejected the enabled example entries")
+    src = inv.source("postconf-M-examples", "postconf -M of the packaged master.cf.dist with its commented-out service "
+                     "entries enabled (service name and type; entries not active by default)")
+    for line in read(raw, "postconf-M-examples.txt").splitlines():
+        fields = line.split()
+        if len(fields) >= 2:
+            inv.add("master-service-type", fields[1], src_type)
+            if ("master-service", f"{fields[0]}/{fields[1]}") not in inv.items:
+                inv.add("master-service-example", f"{fields[0]}/{fields[1]}", src)
+    src = inv.source("postconf-F", "postconf -F (master.cf field names)")
+    for line in read(raw, "postconf-F.txt").splitlines():
+        match = re.match(r"^[^/\s]+/[^/\s]+/([a-z_]+) =", line)
+        expect(match, f"postfix: unparsed postconf -F line {line[:60]!r}")
+        inv.add("master-field", match.group(1), src)
+    src = inv.source("postconf-t", "postconf -t (bounce template names; the template text is not kept)")
+    names = read(raw, "postconf-t-names.txt").split()
+    expect(names, "postfix: no bounce template names")
+    for name in names:
+        inv.add("bounce-template", name, src)
+    # Restriction names are taken only where the oracle prints them as the value of a *_restrictions parameter.
+    src = inv.source("postconf-d-restrictions", "postconf -d (names in the default values of smtpd_*_restrictions)")
+    for line in read(raw, "postconf-d.txt").splitlines():
+        match = re.match(r"^smtpd_[a-z_]+_restrictions = (.*)$", line)
+        if match:
+            for group in re.findall(r"\{([^{}]*)\}", match.group(1)):
+                for token in re.split(r"[,\s]+", group):
+                    if re.fullmatch(r"[a-z]+(_[a-z0-9]+)+", token):
+                        inv.add("restriction-name", token, src)
+    src = inv.source("postconf-P-examples-restrictions", "postconf -P of the packaged master.cf.dist with its "
+                     "commented-out service entries enabled (names in the values of smtpd_*_restrictions overrides)")
+    for line in read(raw, "postconf-P-examples.txt").splitlines():
+        match = re.match(r"^\S+/smtpd_[a-z_]+_restrictions = (.*)$", line)
+        if match:
+            for token in re.split(r"[,\s]+", match.group(1)):
+                if re.fullmatch(r"[a-z]+(_[a-z0-9]+)*", token):
+                    inv.add_new("restriction-name", token, src)
     src_man = inv.source("manual-pages", "manual pages installed by the pinned packages (dpkg -L)")
     src_cmd = inv.source("programs", "programs installed by the pinned packages in /usr/sbin, /usr/bin (dpkg -L)")
     src_daemon = inv.source("daemon-programs", "programs in daemon_directory /usr/lib/postfix/sbin (dpkg -L)")
@@ -111,6 +192,20 @@ def postfix(baseline, raw):
     expect(lines and lines[-1].startswith("250 "), "postfix: incomplete EHLO reply")
     for line in lines[1:]:
         inv.add("ehlo-keyword", line[4:].split()[0], src)
+    src = inv.source("ehlo-tls-sasl", "EHLO replies of the same smtpd before and after STARTTLS, with a test certificate "
+                     "and smtpd_sasl_type=dovecot against the pinned Dovecot oracle (posttls-finger chat log)")
+    src_mech = inv.source("ehlo-auth", "AUTH line of those EHLO replies (mechanisms offered by the pinned Dovecot oracle "
+                          "with its default auth_mechanisms)")
+    chat = read(raw, "ehlo-tls.txt")
+    expect(re.search(r"^posttls-finger: \S+ TLS connection established", chat, re.M), "postfix: no TLS session")
+    replies = [m.group(1) for m in re.finditer(r"^posttls-finger: < (.*)$", chat, re.M)]
+    keywords = smtp_keywords(replies)
+    expect({"STARTTLS", "AUTH"} <= {k for k, _ in keywords}, "postfix: STARTTLS or AUTH not advertised")
+    for keyword, arguments in keywords:
+        inv.add_new("ehlo-keyword", keyword, src)
+        if keyword == "AUTH":
+            for mechanism in arguments:
+                inv.add("sasl-mechanism", mechanism, src_mech)
     return inv
 
 
@@ -142,6 +237,26 @@ def dovecot(baseline, raw):
             expect(match, f"dovecot: unparsed doveconf line {stripped[:60]!r}")
             inv.add("setting", match.group(1), src_set)
     expect(depth == 0, "dovecot: unbalanced doveconf output")
+    src = inv.source("doveconf-a-minimal", "doveconf -a of a configuration that sets only dovecot_config_version and "
+                     "dovecot_storage_version (top-level setting names not shown as such by the image's configuration)")
+    for line in read(raw, "doveconf-a-minimal.txt").splitlines():
+        match = re.match(r"^([A-Za-z0-9_]+) =", line)
+        if match:
+            inv.add_new("setting", match.group(1), src)
+    src = inv.source("doveconf-d", "doveconf -d of that configuration (built-in default blocks: nested block headers "
+                     "joined with ' > '; the settings inside are not recorded)")
+    stack = []
+    for line in read(raw, "doveconf-d.txt").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.endswith(" {"):
+            stack.append(stripped[:-2].strip())
+            inv.add("default-block", " > ".join(stack), src)
+        elif stripped == "}":
+            expect(stack, "dovecot: unbalanced doveconf -d output")
+            stack.pop()
+    expect(not stack, "dovecot: unbalanced doveconf -d output")
     src = inv.source("doveadm-help", "doveadm help (command words and listed sub-commands)")
     for line in read(raw, "doveadm-help.txt").splitlines():
         match = re.match(r"^  ([a-z0-9-]+)(?:\s+(.*))?$", line)
@@ -152,6 +267,24 @@ def dovecot(baseline, raw):
         if re.fullmatch(r"[a-z0-9-]+(\|[a-z0-9-]+)*", args):
             for sub in args.split("|"):
                 inv.add("doveadm-command", f"{command} {sub}", src)
+    src = inv.source("doveadm-usage", "usage printed by each doveadm command that lists sub-commands (command words)")
+    for path in sorted(raw.glob("doveadm-usage-*.txt")):
+        command = path.name[len("doveadm-usage-"):-len(".txt")]
+        expect(("doveadm-command", command) in inv.items, f"dovecot: usage file for unknown command {command}")
+        for line in path.read_text().splitlines():
+            match = re.match(r"^  ([a-z0-9-]+)(?:\s+(.*))?$", line)
+            if not match:
+                continue
+            sub, args = match.group(1), (match.group(2) or "").strip()
+            inv.add_new("doveadm-command", f"{command} {sub}", src)
+            if re.fullmatch(r"[a-z0-9-]+(\|[a-z0-9-]+)*", args):
+                for word in args.split("|"):
+                    inv.add_new("doveadm-command", f"{command} {sub} {word}", src)
+    src = inv.source("doveadm-dump-types", "doveadm dump -t with an unknown type (the types it lists)")
+    match = re.search(r"^Available dump types: (.*)$", read(raw, "doveadm-dump-types.txt"), re.M)
+    expect(match, "dovecot: doveadm dump did not list its types")
+    for token in match.group(1).split():
+        inv.add("doveadm-dump-type", token, src)
     build = read(raw, "build-options.txt")
     for label, kind in (("SQL driver plugins", "sql-driver"), ("Passdb", "passdb-driver"), ("Userdb", "userdb-driver")):
         match = re.search(rf"^{label}: (.*)$", build, re.M)
@@ -183,6 +316,25 @@ def dovecot(baseline, raw):
     expect(match, "dovecot: no IMAP CAPABILITY reply")
     for token in match.group(1).split():
         inv.add("imap-capability", token, src)
+    src_mech = inv.source("advertised-mechanisms", "sign-in mechanisms advertised by the running instance (IMAP AUTH=, "
+                          "POP3 and ManageSieve SASL, submission AUTH) with the default auth_mechanisms")
+    src = inv.source("imap-capability-plugins", "IMAP CAPABILITY of a pre-authenticated synthetic session with every "
+                     "installed mail plug-in that such a session can load (added in file order, kept if it starts)")
+    match = re.search(r"^\* CAPABILITY (.*)$", read(raw, "imap-all-plugins.txt"), re.M)
+    expect(match, "dovecot: no IMAP CAPABILITY reply with plug-ins loaded")
+    for token in match.group(1).split():
+        inv.add_new("imap-capability", token, src)
+    src = inv.source("imap-capability-live", "IMAP CAPABILITY of a running instance (the image's configuration with a "
+                     "test certificate): before STARTTLS, after STARTTLS and after LOGIN")
+    live = read(raw, "live-imap-clear.txt") + read(raw, "live-imap-tls.txt")
+    expect(re.search(r"^b OK", read(raw, "live-imap-tls.txt"), re.M), "dovecot: IMAP LOGIN over TLS failed")
+    lists = re.findall(r"^\* (?:OK \[)?CAPABILITY ([^\]\r\n]*)", live, re.M)
+    expect(len(lists) >= 4, "dovecot: incomplete live IMAP capability replies")
+    for tokens in lists:
+        for token in tokens.split():
+            inv.add_new("imap-capability", token, src)
+            if token.startswith("AUTH="):
+                inv.add("sasl-mechanism", token[5:], src_mech)
     src = inv.source("pop3-capability", "POP3 CAPA of a pre-authenticated synthetic session (doveadm exec pop3)")
     capa = read(raw, "pop3.txt").replace("\r", "").split("\n")
     start = capa.index("CAPA") if "CAPA" in capa else capa.index("+OK") + 1
@@ -191,6 +343,32 @@ def dovecot(baseline, raw):
             break
         if line and not line.startswith("+OK"):
             inv.add("pop3-capability", line.split()[0], src)
+    src = inv.source("pop3-capability-live", "POP3 CAPA of the running instance: before STLS, after STLS and after sign-in")
+    live = (read(raw, "live-pop3-clear.txt") + read(raw, "live-pop3-tls.txt")).replace("\r", "").split("\n")
+    expect(live.count("CAPA") >= 3 and "+OK Logged in." in live, "dovecot: incomplete live POP3 replies")
+    listing = False
+    for line in live:
+        if line == "CAPA":
+            listing = True
+        elif line == "." or line.startswith("+OK"):
+            listing = False
+        elif listing and line:
+            words = line.split()
+            inv.add_new("pop3-capability", words[0], src)
+            if words[0] == "SASL":
+                for mechanism in words[1:]:
+                    inv.add("sasl-mechanism", mechanism, src_mech)
+    for name, kind, what, files in (
+            ("submission", "submission-ehlo-keyword", "EHLO replies of the running submission service before and after "
+             "STARTTLS", ("live-submission-clear.txt", "live-submission-tls.txt")),
+            ("lmtp", "lmtp-lhlo-keyword", "LHLO reply of the running LMTP service on its TLS listener",
+             ("live-lmtp-tls.txt",))):
+        src = inv.source(kind, what)
+        for keyword, arguments in live_keywords({f: read(raw, f) for f in files}, f"dovecot {name}"):
+            inv.add(kind, keyword, src)
+            if keyword == "AUTH":
+                for mechanism in arguments:
+                    inv.add("sasl-mechanism", mechanism, src_mech)
     sieve = read(raw, "managesieve.txt").replace("\r", "")
     src_cap = inv.source("managesieve-capability", "ManageSieve CAPABILITY of a pre-authenticated synthetic session")
     src_ext = inv.source("sieve-extensions", "SIEVE line of the ManageSieve CAPABILITY reply (extensions enabled by default)")
@@ -203,6 +381,36 @@ def dovecot(baseline, raw):
         elif name == "NOTIFY":
             for token in value.split():
                 inv.add("sieve-notify-method", token, src_notify)
+    src_cap = inv.source("managesieve-capability-live", "ManageSieve capabilities of the running instance before and "
+                         "after STARTTLS")
+    src_ext = inv.source("sieve-extensions-plugins", "SIEVE line of the ManageSieve CAPABILITY reply with every installed "
+                         "Sieve plug-in that such a session can load")
+    live = (read(raw, "live-managesieve-clear.txt") + read(raw, "live-managesieve-tls.txt")
+            + read(raw, "managesieve-all-plugins.txt")).replace("\r", "")
+    expect('"STARTTLS"' in live and "TLS negotiation successful" in live, "dovecot: incomplete live ManageSieve replies")
+    for name, value in re.findall(r'^"([A-Z0-9-]+)"(?: "([^"]*)")?$', live, re.M):
+        inv.add_new("managesieve-capability", name, src_cap)
+        if name == "SIEVE":
+            for token in value.split():
+                inv.add_new("sieve-extension", token, src_ext)
+        elif name == "SASL":
+            for mechanism in value.split():
+                inv.add("sasl-mechanism", mechanism, src_mech)
+    src = inv.source("sieve-compiler-probe", "sievec accepts the name with -x +NAME and a script that requires it; "
+                     "candidates are the underscore-separated words of sieve_* setting names, so the list is partial")
+    verdicts = [line.split() for line in read(raw, "sieve-candidates.txt").splitlines()]
+    expect(verdicts and all(len(v) == 2 and v[0] in ("known", "unknown") for v in verdicts), "dovecot: bad Sieve probe")
+    for verdict, name in verdicts:
+        if verdict == "known":
+            inv.add_new("sieve-extension", name, src)
+    src = inv.source("mail-driver-probe", "imap accepts the name as mail_driver (it does not answer Unknown mail storage "
+                     "driver); candidates are the nameless top-level blocks of doveconf -d and the first words of "
+                     "setting names, so the list is partial")
+    verdicts = [line.split() for line in read(raw, "mail-drivers.txt").splitlines()]
+    expect(verdicts and all(len(v) == 2 and v[0] in ("known", "unknown") for v in verdicts), "dovecot: bad driver probe")
+    for verdict, name in verdicts:
+        if verdict == "known":
+            inv.add("mail-storage-driver", name, src)
     meta = next(m for m in baseline["public_metadata"] if m["id"] == "dovecot-rfc-summary")
     src = inv.source("rfc-summary", f"{meta['url']} (sha256 {meta['sha256']}): RFC numbers and extension headings")
     section = None
@@ -257,6 +465,22 @@ def rspamd(baseline, raw):
     for worker in help_tree["workers"]:
         if isinstance(help_tree["workers"][worker], dict):
             inv.add("worker-type", worker, src)
+    dynamic = json.loads(read(raw, "dynamic.json"))["modules"]
+    src_default = inv.source("configdump-dynamic-defaults", "rspamadm configdump --dynamic -j (key paths of the defaults "
+                             "each module registers; values are not recorded)")
+    src_dynamic = inv.source("configdump-dynamic-names", "rspamadm configdump --dynamic -j (option names each module "
+                             "lists as dynamic)")
+    src_static = inv.source("configdump-dynamic-static", "rspamadm configdump --dynamic -j (key paths the packaged "
+                            "configuration sets in each module section, rule names included; values are not recorded)")
+    for module in sorted(dynamic):
+        state = dynamic[module]
+        for path in key_paths(state.get("defaults"), module):
+            inv.add("module-option", path, src_default)
+        for name in state.get("dynamic") or []:
+            if isinstance(name, str) and name != "*":
+                inv.add_new("module-option", f"{module}.{name}", src_dynamic)
+        for path in key_paths(state.get("static"), module):
+            inv.add("packaged-config-key", path, src_static)
     src = inv.source("rspamadm-help", "rspamadm help (command names)")
     for line in read(raw, "rspamadm-help.txt").splitlines():
         command = re.match(r"^  ([a-z0-9_]+)\s", line)
