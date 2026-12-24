@@ -267,6 +267,8 @@ as_owner >/dev/null <<'SQL'
 UPDATE message SET message_id=substr(message_id, 2) WHERE subject LIKE 'Backlog %' AND message_id LIKE '"%';
 SQL
 run_phase blocking_drained
+# A folder whose bodies the provider refuses for good must not make Mail synchronize its account without end.
+run_phase sync_stuck
 # PRD 0067: the server and organization levels and diagnosis need the platform's settings permissions, which Authorization
 # checks for Mail on every request. First nobody has one.
 run_phase levels_refused

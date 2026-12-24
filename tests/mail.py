@@ -2432,6 +2432,51 @@ def blocking():
     assert api("GET", "/settings/effective", **other)["values"][BLOCKED] == []
     print("PASS a member's list holds 10,000 entries, and null clears it")
 
+def sync_stuck():
+    """A folder whose bodies the provider never gives: Mail lists it, counts it and reads its headers, and every later SELECT
+    is refused. More than one pass's worth of bodies stay pending there for good. Mail must not synchronize the account
+    again and again because of them, and they must not keep the bodies of other folders from being downloaded."""
+    login, password = "stuck@example.test", "synthetic"
+    greenmail("POST", "/api/user", dict(email=login, login=login, password=password))
+    connection = imaplib.IMAP4_SSL("mail", 3993, ssl_context=server_tls())
+    connection.login(login, password)
+    for name in ("Stuck", "Zlast"):
+        assert connection.create(name)[0] == "OK"
+    for n in range(450):
+        connection.append("Stuck", None, None, (f"From: Bob Example <bob@example.test>\r\nTo: {login}\r\nSubject: Stuck {n:03d}\r\n"
+                          f"Message-ID: <{uuid4()}@example.test>\r\nDate: {email.utils.formatdate()}\r\n\r\nSynthetic\r\n").encode())
+    connection.logout()
+    relay_control("/imap/stuck/" + login)
+    account = api("POST", "/accounts", dict(displayName="Stuck", email=login, provider="counted", username=login, password=password), expected=201)["id"]
+    wait(lambda: (folder(account, name="Stuck") or {}).get("cached") == 450, "the headers of the folder", 120)
+    seen = lambda: (lambda c: (c.get("stuck", 0), c["logins"]))(relay_control("/counts")[login])
+    wait(lambda: seen()[0] >= 1, "the first refused SELECT", 60)
+    # Mail has learned that the bodies are refused. From here it has nothing new to do for this account.
+    time.sleep(3)
+    before = seen()
+    time.sleep(12)
+    refusals, logins = (now - then for now, then in zip(seen(), before))
+    print("MEASURE " + json.dumps(dict(phase="sync_stuck", pending_bodies=450, window_seconds=12, refused_selects=refusals, logins=logins)))
+    assert refusals <= 2 and logins <= 2, (f"Mail opened the account {logins} times and asked for the refused folder {refusals} times in 12 seconds"
+                                           " although no pass could download anything")
+    status = account_status(account)
+    assert status["status"] == "connected" and not status["syncPending"], status
+    print("PASS with more than 400 bodies that the provider never gives, Mail did not synchronize the account again at once: at most two passes in 12 seconds")
+    # A message that is older than every stuck one, in another folder: its body is behind them in the order of download.
+    old = (f"From: Bob Example <bob@example.test>\r\nTo: {login}\r\nSubject: Behind the stuck folder\r\nMessage-ID: <{uuid4()}@example.test>\r\n"
+           "Date: Wed, 01 Jan 2020 10:00:00 +0000\r\n\r\nThe body behind the stuck ones\r\n")
+    submit_raw(old, login)
+    def downloaded():
+        sync(account)
+        found = find(account, "Behind the stuck folder")
+        return found and "The body behind the stuck ones" in found["preview"]
+    wait(downloaded, "the body of a message that is older than the stuck ones", 60, 2)
+    assert (folder(account, name="Stuck") or {}).get("cached") == 450
+    print("PASS the body of an older message in another folder was downloaded although the 450 newest pending bodies are in a folder that refuses")
+    relay_control("/imap/unstuck/" + login)
+    remove_account(account)
+    greenmail("DELETE", "/api/user/" + login)
+
 def blocking_refused():
     """B-11 and B-12: the provider refuses Junk. Blocked mail stays in the Inbox, hidden, is never passed to Calendar, and moves
     once the provider accepts."""
@@ -3894,7 +3939,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_incomplete=blocking_incomplete,
               blocking_regained=blocking_regained, blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
-              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load, sync_followup=sync_followup,
+              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load, sync_followup=sync_followup, sync_stuck=sync_stuck,
               levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_shown=levels_shown, levels_limit=levels_limit, levels_lock=levels_lock,
               levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
