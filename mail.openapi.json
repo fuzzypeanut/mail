@@ -120,6 +120,66 @@
      },
      "default": {
       "$ref": "#/components/responses/Error"
+     },
+     "409": {
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. ACCOUNT_EXISTS (the address is already connected) and CONFLICT (the member has the most accounts allowed) have the Error shape. The two alternatives exclude each other by their code.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "min",
+            "max"
+           ],
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFLICT"
+            },
+            "min": {
+             "type": [
+              "number",
+              "null"
+             ]
+            },
+            "max": {
+             "type": [
+              "number",
+              "null"
+             ]
+            }
+           }
+          },
+          {
+           "type": "object",
+           "required": [
+            "code",
+            "message",
+            "requestId"
+           ],
+           "properties": {
+            "code": {
+             "enum": [
+              "ACCOUNT_EXISTS",
+              "CONFLICT"
+             ]
+            },
+            "message": {
+             "type": "string"
+            },
+            "requestId": {
+             "type": "string",
+             "format": "uuid"
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
      }
     },
     "requestBody": {
@@ -155,6 +215,39 @@
      },
      "default": {
       "$ref": "#/components/responses/Error"
+     },
+     "409": {
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. This operation has no other conflict.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "code",
+          "min",
+          "max"
+         ],
+         "properties": {
+          "code": {
+           "const": "LIMIT_CONFLICT"
+          },
+          "min": {
+           "type": [
+            "number",
+            "null"
+           ]
+          },
+          "max": {
+           "type": [
+            "number",
+            "null"
+           ]
+          }
+         }
+        }
+       }
+      }
      }
     },
     "parameters": [
@@ -1237,7 +1330,92 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "required": [
+          "revision",
+          "value",
+          "effective"
+         ],
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "value": {
+           "type": "object",
+           "description": "The stored preferences document. notifications is the member's own choice: true, false, or null while the member has made none.",
+           "properties": {
+            "notifications": {
+             "type": [
+              "boolean",
+              "null"
+             ]
+            },
+            "markRead": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "advanceAfterAction": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "undoSeconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30,
+             "description": "Absent while the member has made no choice"
+            }
+           }
+          },
+          "effective": {
+           "type": "object",
+           "required": [
+            "notifications"
+           ],
+           "description": "Read-only, and no part of the document a client sends back: what applies to the member (PRD 0067).",
+           "properties": {
+            "notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value",
+              "source",
+              "locked",
+              "default"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean",
+               "description": "The effective value"
+              },
+              "source": {
+               "oneOf": [
+                {
+                 "enum": [
+                  "server",
+                  "organization",
+                  "personal"
+                 ]
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "The level the value comes from; null if no level set one"
+              },
+              "locked": {
+               "type": "boolean",
+               "description": "A level above the member locked the value"
+              },
+              "default": {
+               "type": "boolean",
+               "description": "What applies while the member has no choice of their own"
+              }
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
@@ -1249,7 +1427,7 @@
    },
    "put": {
     "operationId": "writePreferences",
-    "summary": "Replace preferences; revision 0 creates them",
+    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction or undoSeconds also advances the revision of the personal settings. defaultAccount must be null or an account the member can use now (their own, one shared with the organization or one granted to them); any other value is refused with 400 INVALID_REQUEST, the same answer whether or not the account exists. The value that is already stored may be sent again unchanged",
     "security": [
      {
       "platformDelegation": []
@@ -1261,7 +1439,92 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "required": [
+          "revision",
+          "value",
+          "effective"
+         ],
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "value": {
+           "type": "object",
+           "description": "The stored preferences document. notifications is the member's own choice: true, false, or null while the member has made none.",
+           "properties": {
+            "notifications": {
+             "type": [
+              "boolean",
+              "null"
+             ]
+            },
+            "markRead": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "advanceAfterAction": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
+            },
+            "undoSeconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30,
+             "description": "Absent while the member has made no choice"
+            }
+           }
+          },
+          "effective": {
+           "type": "object",
+           "required": [
+            "notifications"
+           ],
+           "description": "Read-only, and no part of the document a client sends back: what applies to the member (PRD 0067).",
+           "properties": {
+            "notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value",
+              "source",
+              "locked",
+              "default"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean",
+               "description": "The effective value"
+              },
+              "source": {
+               "oneOf": [
+                {
+                 "enum": [
+                  "server",
+                  "organization",
+                  "personal"
+                 ]
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "The level the value comes from; null if no level set one"
+              },
+              "locked": {
+               "type": "boolean",
+               "description": "A level above the member locked the value"
+              },
+              "default": {
+               "type": "boolean",
+               "description": "What applies while the member has no choice of their own"
+              }
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
@@ -1276,7 +1539,29 @@
       "application/json": {
        "schema": {
         "type": "object",
-        "description": "Preferences document"
+        "description": "Preferences document: the value of the answer, without effective",
+        "properties": {
+         "notifications": {
+          "type": [
+           "boolean",
+           "null"
+          ]
+         },
+         "markRead": {
+          "type": "boolean",
+          "description": "Absent while the member has made no choice"
+         },
+         "advanceAfterAction": {
+          "type": "boolean",
+          "description": "Absent while the member has made no choice"
+         },
+         "undoSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30,
+          "description": "Absent while the member has made no choice"
+         }
+        }
        }
       }
      }
@@ -1798,7 +2083,7 @@
   "/api/v1/plugins/org.fuzzypeanut.mail/settings/personal": {
    "get": {
     "operationId": "readPersonalSettings",
-    "summary": "The member's own personal settings (settings v1): the personal blocked senders (PRD 0067)",
+    "summary": "The member's own personal settings (settings v1): only what the member has chosen (PRD 0067)",
     "security": [
      {
       "platformDelegation": []
@@ -1816,7 +2101,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -1838,6 +2123,33 @@
               "minLength": 1,
               "maxLength": 320
              }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "description": "The member's own choice. Only a level above can lock.",
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "const": false
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30
             }
            },
            "additionalProperties": false
@@ -1872,7 +2184,7 @@
          "requestId",
          "values"
         ],
-        "description": "Settings v1 Write. Omitted settings are unchanged; null clears the member's list. A personal write takes no confirmation.",
+        "description": "Settings v1 Write. Omitted settings are unchanged; null clears the member's choice. A personal write takes no confirmation. A notification value is refused with 400 while a level above locks it. Settings kept for each account, references, private settings and unknown settings are refused with 400. A change of a value of the preferences document also advances that document's revision.",
         "properties": {
          "revision": {
           "type": "integer",
@@ -1908,6 +2220,61 @@
               "type": "null"
              }
             ]
+           },
+           "org.fuzzypeanut.mail.notifications": {
+            "oneOf": [
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value"
+              ],
+              "description": "The member's own choice. Only a level above can lock.",
+              "properties": {
+               "value": {
+                "type": "boolean"
+               },
+               "locked": {
+                "const": false
+               }
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.mark-read": {
+            "oneOf": [
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.advance-after-action": {
+            "oneOf": [
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.undo-seconds": {
+            "oneOf": [
+             {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30
+             },
+             {
+              "type": "null"
+             }
+            ]
            }
           }
          }
@@ -1928,7 +2295,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -1950,6 +2317,33 @@
               "minLength": 1,
               "maxLength": 320
              }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "description": "The member's own choice. Only a level above can lock.",
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "const": false
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "type": "boolean"
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "type": "integer",
+             "minimum": 0,
+             "maximum": 30
             }
            },
            "additionalProperties": false
@@ -1990,7 +2384,7 @@
   "/api/v1/plugins/org.fuzzypeanut.mail/settings/effective": {
    "get": {
     "operationId": "readEffectiveSettings",
-    "summary": "The member's own effective settings, each list entry with its source level",
+    "summary": "The member's own effective settings: every level combined, each value with its source level",
     "security": [
      {
       "platformDelegation": []
@@ -2007,7 +2401,7 @@
          "required": [
           "values"
          ],
-         "description": "Settings v1 Effective: the merged lists that apply to the member's own mailboxes.",
+         "description": "Settings v1 Effective. The server's and the organization's blocked senders are part of the list only if one of the member's mailboxes is in the mail domains.",
          "properties": {
           "values": {
            "type": "object",
@@ -2040,8 +2434,1405 @@
                }
               }
              }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 30000,
+             "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value",
+               "source"
+              ],
+              "properties": {
+               "value": {
+                "type": "string"
+               },
+               "source": {
+                "enum": [
+                 "server",
+                 "organization",
+                 "personal"
+                ]
+               }
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "byResource"
+             ],
+             "description": "For each account the member owns now, by account ID",
+             "properties": {
+              "byResource": {
+               "type": "object",
+               "maxProperties": 10000,
+               "additionalProperties": {
+                "oneOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "min",
+                   "max",
+                   "minSource",
+                   "maxSource",
+                   "value"
+                  ],
+                  "properties": {
+                   "min": {
+                    "type": [
+                     "number",
+                     "null"
+                    ]
+                   },
+                   "max": {
+                    "type": [
+                     "number",
+                     "null"
+                    ]
+                   },
+                   "minSource": {
+                    "oneOf": [
+                     {
+                      "enum": [
+                       "server",
+                       "organization",
+                       "personal"
+                      ]
+                     },
+                     {
+                      "type": "null"
+                     }
+                    ]
+                   },
+                   "maxSource": {
+                    "oneOf": [
+                     {
+                      "enum": [
+                       "server",
+                       "organization",
+                       "personal"
+                      ]
+                     },
+                     {
+                      "type": "null"
+                     }
+                    ]
+                   },
+                   "value": {
+                    "type": "number"
+                   }
+                  }
+                 },
+                 {
+                  "type": "null"
+                 }
+                ]
+               }
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source",
+                "locked"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "enum": [
+                  "server",
+                  "organization",
+                  "personal"
+                 ]
+                },
+                "locked": {
+                 "type": "boolean"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "integer"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.default-account": {
+             "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended).",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "string"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.rules": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "byResource"
+             ],
+             "description": "For each account the member owns now, by account ID: the IDs of that account's rules in their order, or null without a stored rule list",
+             "properties": {
+              "byResource": {
+               "type": "object",
+               "maxProperties": 10000,
+               "additionalProperties": {
+                "description": "The rule IDs",
+                "oneOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "value",
+                   "source"
+                  ],
+                  "properties": {
+                   "value": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                     "type": "string"
+                    }
+                   },
+                   "source": {
+                    "const": "personal"
+                   }
+                  }
+                 },
+                 {
+                  "type": "null"
+                 }
+                ]
+               }
+              }
+             }
+            }
+           },
+           "required": [
+            "org.fuzzypeanut.mail.advance-after-action",
+            "org.fuzzypeanut.mail.blocked-senders",
+            "org.fuzzypeanut.mail.default-account",
+            "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.mark-read",
+            "org.fuzzypeanut.mail.notifications",
+            "org.fuzzypeanut.mail.retention-days",
+            "org.fuzzypeanut.mail.rules",
+            "org.fuzzypeanut.mail.undo-seconds"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/server": {
+   "get": {
+    "operationId": "readServerSettings",
+    "summary": "The server level of Mail's settings (settings v1, PRD 0067). Needs platform.settings.server.manage, which Authorization grants only in the installation's administrative organization; Authorization checks it on every request, also for a retry, and Mail refuses on anything but an explicit allow.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Snapshot",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "revision",
+          "values"
+         ],
+         "description": "Settings v1 Snapshot of the server level: only explicitly stored values.",
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "max"
+             ],
+             "properties": {
+              "max": {
+               "type": "integer",
+               "minimum": 7,
+               "maximum": 3650
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "type": "boolean"
+              }
+             }
+            }
+           },
+           "additionalProperties": false
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "put": {
+    "operationId": "writeServerSettings",
+    "summary": "Change the server level atomically, with a revision check and safe replay by request ID. Needs platform.settings.server.manage, which Authorization grants only in the installation's administrative organization; Authorization checks it on every request, also for a retry, and Mail refuses on anything but an explicit allow.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "revision",
+         "requestId",
+         "values"
+        ],
+        "description": "Settings v1 Write for the server level. Omitted settings are unchanged; null clears the level's value. confirmation is the value of a LIMIT_CONFIRMATION_REQUIRED answer to the same change: same administrator, revision and values, sent as a new request with a fresh request ID. Any other is not accepted, and one that the write does not need is refused with 400.",
+        "properties": {
+         "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+         },
+         "requestId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+         },
+         "values": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+           "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+           "maxLength": 128
+          },
+          "additionalProperties": false,
+          "properties": {
+           "org.fuzzypeanut.mail.blocked-senders": {
+            "oneOf": [
+             {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 320
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.domains": {
+            "oneOf": [
+             {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 320
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.retention-days": {
+            "oneOf": [
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "max"
+              ],
+              "properties": {
+               "max": {
+                "type": "integer",
+                "minimum": 7,
+                "maximum": 3650
+               }
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.notifications": {
+            "oneOf": [
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value"
+              ],
+              "properties": {
+               "value": {
+                "type": "boolean"
+               },
+               "locked": {
+                "type": "boolean"
+               }
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           }
+          }
+         },
+         "confirmation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Snapshot, or the stored answer to an exact retry",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "revision",
+          "values"
+         ],
+         "description": "Settings v1 Snapshot of the server level: only explicitly stored values.",
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "max"
+             ],
+             "properties": {
+              "max": {
+               "type": "integer",
+               "minimum": 7,
+               "maximum": 3650
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "type": "boolean"
+              }
+             }
+            }
+           },
+           "additionalProperties": false
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Stale revision; the request ID was used for a different payload; or a limit on the days to keep content that is below one or more organizations' stored limits: LIMIT_CONFIRMATION_REQUIRED with the affected organizations and a confirmation that fits only this change. Nothing was changed. Send the same change again with the confirmation, under a fresh request ID, to apply it; the organizations keep their stored limits and the server's lower one is in effect.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code"
+           ],
+           "properties": {
+            "code": {
+             "enum": [
+              "STALE_REVISION",
+              "REQUEST_ID_REUSED"
+             ]
             }
            }
+          },
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "confirmation",
+            "organizations"
+           ],
+           "description": "Only on the server route, only to a caller Authorization allowed platform.settings.server.manage for this request.",
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFIRMATION_REQUIRED"
+            },
+            "confirmation": {
+             "type": "string",
+             "minLength": 1
+            },
+            "organizations": {
+             "type": "array",
+             "minItems": 1,
+             "uniqueItems": true,
+             "items": {
+              "type": "string",
+              "minLength": 1
+             },
+             "description": "The organizations whose stored limit is above the proposed one, sorted"
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/organization": {
+   "get": {
+    "operationId": "readOrganizationSettings",
+    "summary": "The organization level of Mail's settings (settings v1, PRD 0067). Needs platform.settings.organization.manage in the delegated organization; Authorization checks it on every request, also for a retry, and Mail refuses on anything but an explicit allow.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Snapshot",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "revision",
+          "values"
+         ],
+         "description": "Settings v1 Snapshot of the organization level: only explicitly stored values.",
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "max"
+             ],
+             "properties": {
+              "max": {
+               "type": "integer",
+               "minimum": 7,
+               "maximum": 3650
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "type": "boolean"
+              }
+             }
+            }
+           },
+           "additionalProperties": false
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "put": {
+    "operationId": "writeOrganizationSettings",
+    "summary": "Change the organization level atomically, with a revision check and safe replay by request ID. Needs platform.settings.organization.manage in the delegated organization; Authorization checks it on every request, also for a retry, and Mail refuses on anything but an explicit allow.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "revision",
+         "requestId",
+         "values"
+        ],
+        "description": "Settings v1 Write for the organization level. Omitted settings are unchanged; null clears the level's value. An organization write takes no confirmation: one that carries it is refused with 400.",
+        "properties": {
+         "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+         },
+         "requestId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+         },
+         "values": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+           "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+           "maxLength": 128
+          },
+          "additionalProperties": false,
+          "properties": {
+           "org.fuzzypeanut.mail.blocked-senders": {
+            "oneOf": [
+             {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 320
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.domains": {
+            "oneOf": [
+             {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 320
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.retention-days": {
+            "oneOf": [
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "max"
+              ],
+              "properties": {
+               "max": {
+                "type": "integer",
+                "minimum": 7,
+                "maximum": 3650
+               }
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           },
+           "org.fuzzypeanut.mail.notifications": {
+            "oneOf": [
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value"
+              ],
+              "properties": {
+               "value": {
+                "type": "boolean"
+               },
+               "locked": {
+                "type": "boolean"
+               }
+              }
+             },
+             {
+              "type": "null"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Snapshot, or the stored answer to an exact retry",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "revision",
+          "values"
+         ],
+         "description": "Settings v1 Snapshot of the organization level: only explicitly stored values.",
+         "properties": {
+          "revision": {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "max"
+             ],
+             "properties": {
+              "max": {
+               "type": "integer",
+               "minimum": 7,
+               "maximum": 3650
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "type": "boolean"
+              }
+             }
+            }
+           },
+           "additionalProperties": false
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Stale revision; the request ID was used for a different payload; or a limit above the server's (LIMIT_CONFLICT with the permitted range only). Never names an organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code"
+           ],
+           "properties": {
+            "code": {
+             "enum": [
+              "STALE_REVISION",
+              "REQUEST_ID_REUSED"
+             ]
+            }
+           }
+          },
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "min",
+            "max"
+           ],
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFLICT"
+            },
+            "min": {
+             "type": [
+              "number",
+              "null"
+             ]
+            },
+            "max": {
+             "type": [
+              "number",
+              "null"
+             ]
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/diagnosis/{member}": {
+   "get": {
+    "operationId": "readDiagnosisSettings",
+    "summary": "The settings of another member of the delegated organization. Needs platform.settings.diagnose; Authorization checks it and the member's membership on every request. Every refusal is the same, whoever the member is. Each diagnosis is audited.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "member",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Diagnosis",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "values"
+         ],
+         "description": "Settings v1 Diagnosis: the member's effective settings. A private setting shows only whether it is set. Every declared setting is present.",
+         "properties": {
+          "values": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "additionalProperties": false,
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 30000,
+             "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value",
+               "source"
+              ],
+              "properties": {
+               "value": {
+                "type": "string"
+               },
+               "source": {
+                "enum": [
+                 "server",
+                 "organization",
+                 "personal"
+                ]
+               }
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 30000,
+             "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "value",
+               "source"
+              ],
+              "properties": {
+               "value": {
+                "type": "string"
+               },
+               "source": {
+                "enum": [
+                 "server",
+                 "organization",
+                 "personal"
+                ]
+               }
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "byResource"
+             ],
+             "description": "For each account the member owns now, by account ID",
+             "properties": {
+              "byResource": {
+               "type": "object",
+               "maxProperties": 10000,
+               "additionalProperties": {
+                "oneOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "min",
+                   "max",
+                   "minSource",
+                   "maxSource",
+                   "value"
+                  ],
+                  "properties": {
+                   "min": {
+                    "type": [
+                     "number",
+                     "null"
+                    ]
+                   },
+                   "max": {
+                    "type": [
+                     "number",
+                     "null"
+                    ]
+                   },
+                   "minSource": {
+                    "oneOf": [
+                     {
+                      "enum": [
+                       "server",
+                       "organization",
+                       "personal"
+                      ]
+                     },
+                     {
+                      "type": "null"
+                     }
+                    ]
+                   },
+                   "maxSource": {
+                    "oneOf": [
+                     {
+                      "enum": [
+                       "server",
+                       "organization",
+                       "personal"
+                      ]
+                     },
+                     {
+                      "type": "null"
+                     }
+                    ]
+                   },
+                   "value": {
+                    "type": "number"
+                   }
+                  }
+                 },
+                 {
+                  "type": "null"
+                 }
+                ]
+               }
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source",
+                "locked"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "enum": [
+                  "server",
+                  "organization",
+                  "personal"
+                 ]
+                },
+                "locked": {
+                 "type": "boolean"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.signatures": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "private",
+              "set"
+             ],
+             "properties": {
+              "private": {
+               "const": true
+              },
+              "set": {
+               "type": "boolean"
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.templates": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "private",
+              "set"
+             ],
+             "properties": {
+              "private": {
+               "const": true
+              },
+              "set": {
+               "type": "boolean"
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.mark-read": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.advance-after-action": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.undo-seconds": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "integer"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.default-account": {
+             "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended). Access through a group is not known for another member and reads as null here.",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "string"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
+            "org.fuzzypeanut.mail.rules": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "byResource"
+             ],
+             "description": "For each account the member owns now, by account ID: the IDs of that account's rules in their order, or null without a stored rule list",
+             "properties": {
+              "byResource": {
+               "type": "object",
+               "maxProperties": 10000,
+               "additionalProperties": {
+                "description": "The rule IDs",
+                "oneOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "value",
+                   "source"
+                  ],
+                  "properties": {
+                   "value": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                     "type": "string"
+                    }
+                   },
+                   "source": {
+                    "const": "personal"
+                   }
+                  }
+                 },
+                 {
+                  "type": "null"
+                 }
+                ]
+               }
+              }
+             }
+            }
+           },
+           "required": [
+            "org.fuzzypeanut.mail.advance-after-action",
+            "org.fuzzypeanut.mail.blocked-senders",
+            "org.fuzzypeanut.mail.default-account",
+            "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.mark-read",
+            "org.fuzzypeanut.mail.notifications",
+            "org.fuzzypeanut.mail.retention-days",
+            "org.fuzzypeanut.mail.rules",
+            "org.fuzzypeanut.mail.signatures",
+            "org.fuzzypeanut.mail.templates",
+            "org.fuzzypeanut.mail.undo-seconds"
+           ]
           }
          }
         }

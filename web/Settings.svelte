@@ -3,15 +3,24 @@
   import Rules from './Rules.svelte'
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
-  import type {Preferences, Signature, Template} from './preferences'
+  import {PreferenceConflict, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
 
-  let {api, accounts, folders, prefs, onchange, onclose, notice}: {
-    api: Api; accounts: Account[]; folders: Folder[]; prefs: Preferences; onchange: (next: Preferences) => Promise<void>; onclose: () => void
+  let {api, accounts, folders, current, notify, onchange, onclose, notice}: {
+    api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications; onchange: (next: Preferences, baseline: Loaded) => Promise<Loaded>; onclose: () => void
     notice: (text: string) => void
   } = $props()
 
+  // What the form was loaded with: the document and the revision that belongs to it, always together. A save sends what
+  // differs from this document, and names this revision first. Only a successful save or a reported conflict replaces
+  // it, with what the server stored; a save that fails in any other way leaves it, and the draft, as they were.
   // svelte-ignore state_referenced_locally
-  let draft = $state<Preferences>(structuredClone($state.snapshot(prefs)))
+  let baseline: Loaded = structuredClone($state.snapshot(current))
+  let draft = $state<Preferences>(structuredClone(baseline.value))
+  function loaded(stored: Loaded) {
+    baseline = structuredClone(stored)
+    draft = structuredClone(stored.value)
+    editingTemplate = undefined
+  }
   let saving = $state(false)
   let error = $state('')
   let editingTemplate = $state<Template>()
@@ -19,8 +28,14 @@
   async function save() {
     saving = true
     error = ''
-    try { await onchange($state.snapshot(draft)); notice('Settings saved.') }
-    catch (e) { error = explain(e, 'Settings could not be saved.') }
+    try { loaded(await onchange($state.snapshot(draft), baseline)); notice('Settings saved.') }
+    catch (e) {
+      if (e instanceof PreferenceConflict) {
+        // Nothing was saved. The form now shows what is stored, and the member decides again.
+        loaded(e.latest)
+        error = 'These settings were changed somewhere else while you were editing, so nothing was saved. The form now shows the latest settings. Make your change again and save.'
+      } else error = explain(e, 'Settings could not be saved.')
+    }
     finally { saving = false }
   }
   function addSignature() {
@@ -91,8 +106,15 @@
     </fieldset>
     <fieldset>
       <legend>Notifications</legend>
-      <label class="mail-check"><input type="checkbox" checked={draft.notifications} onchange={event => notifications(event.currentTarget)} />
+      <!-- The box shows what applies. Only changing it makes a choice of the member's own; saving other settings does not. -->
+      <label class="mail-check"><input type="checkbox" checked={notify.locked ? notify.value : draft.notifications ?? notify.default}
+        disabled={notify.locked} onchange={event => notifications(event.currentTarget)} />
         Notify me about new Inbox mail while Mail is open in the background</label>
+      {#if notify.locked}
+        <p class="mail-hint">Your administrator has set this.</p>
+      {:else if draft.notifications !== null}
+        <button type="button" class="mail-link-button" onclick={() => draft.notifications = null}>Use the default setting</button>
+      {/if}
       <p class="mail-hint">Notifications show only the sender and subject, and stay on this device.</p>
     </fieldset>
     <fieldset>

@@ -21,6 +21,8 @@ network="${project}_postgres"
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
+# Authorization's own database, as its migration role: only to make its policy unreadable for a while (PRD 0067).
+as_authority() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/first-migration)" psql -X -Atq -U fp_authorization_migration -d fp_authorization -v ON_ERROR_STOP=1'; }
 cleanup() {
     docker rm -f "$project-browser" "$project-mail" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
@@ -72,6 +74,7 @@ docker run -d --name "$project-authorization" --network "$network" --network-ali
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
     -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
     -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key "$authorization" >/dev/null
@@ -258,6 +261,233 @@ as_owner >/dev/null <<'SQL'
 UPDATE message SET message_id=substr(message_id, 2) WHERE subject LIKE 'Backlog %' AND message_id LIKE '"%';
 SQL
 run_phase blocking_drained
+# PRD 0067: the server and organization levels and diagnosis need the platform's settings permissions, which Authorization
+# checks for Mail on every request. First nobody has one.
+run_phase levels_refused
+base_policy=policy-org-first
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then base_policy=policy-org-first-groups-withdrawn; fi
+run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-settings
+run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-settings
+run_phase levels
+run_phase levels_blocking
+run_phase levels_limit
+run_phase levels_inherited
+run_phase levels_personal
+run_phase levels_lock
+run_phase levels_diagnosis
+# Authorization can't read its policy and answers 503 until the session that holds the table is ended.
+as_authority >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE organization_policy IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(300);
+SQL
+holder=$!
+for _ in $(seq 1 30); do
+    held=$(as_authority <<'SQL'
+SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='organization_policy' AND l.mode='AccessExclusiveLock' AND l.granted;
+SQL
+    )
+    [ "$held" = 0 ] || break
+    sleep 1
+done
+expect 'the lock on the Authorization policy' "$held" 1
+run_phase levels_unavailable
+as_authority >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='organization_policy' AND l.mode='AccessExclusiveLock' AND l.pid <> pg_backend_pid();
+SQL
+wait "$holder" || true
+run_phase levels_available
+# The permissions are withdrawn while Alice and Olivia stay members of Mail: a retry is checked like any other request.
+run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/policy-org-first-settings-withdrawn
+run_phase levels_withdrawn
+run_authority install-policy mail-test org-first "$((revision + 2))" /fixture/policy-org-first-settings
+run_phase levels_cleared
+# A synchronization decides about new mail on one consistent view of the levels. It is held between its reads while a
+# sender is unblocked at the server and then, in a second transaction, the mailbox's domain is added by the organization.
+# Nothing here depends on timing: each step waits for the lock state that the step before it produces.
+# level_locks TABLE CONDITION: lock requests on a table of Mail's database.
+level_locks() { as_owner <<SQL
+SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='$1' AND $2;
+SQL
+}
+# await_state WHAT COMMAND...: wait until the command succeeds.
+await_state() {
+    local what=$1
+    shift
+    for _ in $(seq 1 120); do
+        if "$@"; then return 0; fi
+        sleep 1
+    done
+    echo "FAIL timed out waiting for $what"; exit 1
+}
+entries_locked() { [ "$(level_locks level_entry "l.mode='AccessExclusiveLock' AND l.granted")" = 1 ]; }
+reader_waits() { [ "$(level_locks level_entry "l.mode='AccessShareLock' AND NOT l.granted")" = 1 ]; }
+# A writer is done, or waits for the rows that a reader still holds.
+first_settled() { ! kill -0 "$first" 2>/dev/null || [ "$(level_locks level_setting "l.mode='AccessExclusiveLock' AND NOT l.granted")" = 1 ]; }
+# The second writer waits: for the entries, behind the reader, or for the rows, behind the first writer.
+second_settled() {
+    [ "$(level_locks level_entry "l.mode='RowExclusiveLock' AND NOT l.granted")" = 1 ] \
+        || [ "$(level_locks level_setting "l.mode='AccessExclusiveLock' AND NOT l.granted")" = 2 ]
+}
+run_phase levels_race_setup
+# 1. The reader can read the rows of the levels and then has to wait for the server's entries.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE level_entry IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(600);
+SQL
+gate=$!
+await_state 'the lock on the entries' entries_locked
+run_phase levels_race_send
+await_state 'the synchronization to wait for the entries' reader_waits
+# 2. The server no longer blocks the sender. This writer changes only the server's row, which a reader that reads level by
+#    level has read and released: it commits at once. A reader with one view of the levels still holds the rows, and the
+#    writer waits for it. (The entry itself stays behind an unset list until the phase clears it, so that this step needs
+#    nothing that the held reader is waiting for.)
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE level_setting IN ACCESS EXCLUSIVE MODE;
+UPDATE level_setting SET blocked_senders_set=false, revision=revision+1 WHERE level='server';
+COMMIT;
+SQL
+first=$!
+await_state 'the first writer' first_settled
+# 3. Then the organization names the mailbox's domain. This writer keeps the rows locked until it commits, so the reader
+#    can't read the organization's level before this change is complete.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE level_setting IN ACCESS EXCLUSIVE MODE;
+INSERT INTO level_setting (level,organization,revision,domains_set) VALUES ('organization','org-first',1,true)
+    ON CONFLICT (level,organization) DO UPDATE SET domains_set=true, revision=level_setting.revision+1;
+INSERT INTO level_entry (level,organization,list,position,entry) VALUES ('organization','org-first','domain',1,'example.test');
+COMMIT;
+SQL
+second=$!
+await_state 'the second writer' second_settled
+# 4. The reader goes on.
+as_owner >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='level_entry' AND l.mode='AccessExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid();
+SQL
+wait "$gate" || true
+wait "$first" || { echo 'FAIL the first writer'; exit 1; }
+wait "$second" || { echo 'FAIL the second writer'; exit 1; }
+expect 'the levels after both writers' "$(as_owner <<'SQL'
+SELECT (SELECT blocked_senders_set FROM level_setting WHERE level='server'),
+    (SELECT count(*) FROM level_entry WHERE level='organization' AND organization='org-first' AND list='domain' AND entry='example.test');
+SQL
+)" 'f|1'
+run_phase levels_race
+# A server limit below organizations' stored limits needs a confirmation that fits one administrator's one change. Olivia is
+# a second server administrator for this.
+run_authority install-policy mail-test org-first "$((revision + 3))" /fixture/policy-org-first-settings-two
+run_phase levels_confirm
+run_phase levels_conformance
+expect 'the confirmation of a server limit in the audit and the replay records' "$(as_owner <<'SQL'
+SELECT (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (target IS NOT NULL AND action <> 'settings.diagnosis.read' OR outcome <> 'success')),
+    (SELECT count(*) FROM setting_request WHERE response::text ~ 'LIMIT_CONFIRMATION_REQUIRED|organizations'),
+    (SELECT count(DISTINCT challenge) = count(*) FROM level_setting);
+SQL
+)" '0|0|t'
+# A member's choice of days to keep content, against a limit that an administrator lowers at the same moment. Mail checks
+# the limits and stores the choice in one transaction that holds both levels, so one of the two is first. Nothing here
+# depends on timing: each step waits for the lock state that the step before it produces.
+# retention_race KIND LEVEL GATE: the member creates or updates an account (KIND) with 45 days, an administrator sets a
+# LEVEL limit of 20 days, and meanwhile this script holds GATE:
+#   account  the account table, against writes. The member's write has checked the limits and waits to store its choice;
+#            then the limit is lowered through the API. That write has to wait for the member's, or the member's has to fail.
+#   server   the server's row. The limit write waits for it first and the member's write behind it: the limit wins.
+# With LEVEL organization the organization has no row yet, so the limit write is also the one that creates it.
+# Statements of Mail's runtime role that wait for a lock (a role sees the statements of its own sessions).
+race_waiting() { as_runtime <<SQL
+SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '$1' AND pid <> pg_backend_pid();
+SQL
+}
+race_gate() { as_owner <<'SQL'
+SELECT count(*) FROM pg_stat_activity WHERE application_name='retention-race-gate' AND query LIKE 'SELECT pg_sleep%';
+SQL
+}
+race_gate_held() { [ "$(race_gate)" = 1 ]; }
+# race_settled PID PATTERN COUNT: the request has been answered, or that many statements like PATTERN wait for a lock.
+race_settled() { ! kill -0 "$1" 2>/dev/null || [ "$(race_waiting "$2")" -ge "$3" ]; }
+retention_race() {
+    local kind=$1 level=$2 gate=$3 hold member limit order holder
+    fixture retention_race_setup "$kind" "$level" "$gate" || { on_failure; exit 1; }
+    if [ "$level" = organization ]; then
+        echo "DELETE FROM level_setting WHERE level='organization' AND organization='org-first';" | as_owner >/dev/null
+    fi
+    if [ "$gate" = account ]; then hold='LOCK TABLE account IN SHARE MODE'; else hold="SELECT 1 FROM level_setting WHERE level='server' FOR UPDATE"; fi
+    as_owner >/dev/null 2>&1 <<SQL &
+SET application_name='retention-race-gate';
+BEGIN;
+$hold;
+SELECT pg_sleep(600);
+SQL
+    holder=$!
+    await_state 'the lock that holds the race' race_gate_held
+    if [ "$gate" = account ]; then
+        fixture retention_race_member "$kind" "$level" "$gate" &
+        member=$!
+        if [ "$kind" = update ]; then
+            await_state "the member's write to wait for the account table" race_settled "$member" 'UPDATE account SET display_name%' 1
+        else
+            await_state "the member's write to wait for the account table" race_settled "$member" 'INSERT INTO account (organization,actor,id,%' 1
+        fi
+        kill -0 "$member" 2>/dev/null || { echo "FAIL the member's write did not wait for the account table"; exit 1; }
+        fixture retention_race_limit "$kind" "$level" "$gate" &
+        limit=$!
+        await_state 'the limit write to finish or to wait' race_settled "$limit" '%level_setting%' 1
+        if kill -0 "$limit" 2>/dev/null; then order=member-first; else order=limit-first; fi
+    else
+        fixture retention_race_limit "$kind" "$level" "$gate" &
+        limit=$!
+        await_state 'the limit write to wait for the server row' race_settled "$limit" '%level_setting%' 1
+        kill -0 "$limit" 2>/dev/null || { echo 'FAIL the limit write did not wait for the server row'; exit 1; }
+        fixture retention_race_member "$kind" "$level" "$gate" &
+        member=$!
+        await_state "the member's write to finish or to wait behind the limit write" race_settled "$member" '%level_setting%' 2
+        if kill -0 "$member" 2>/dev/null; then order=limit-first; else order=member-first; fi
+    fi
+    echo "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='retention-race-gate' AND pid <> pg_backend_pid();" | as_owner >/dev/null
+    wait "$holder" || true
+    wait "$member" || { echo "FAIL the member's write"; on_failure; exit 1; }
+    wait "$limit" || { echo 'FAIL the limit write'; on_failure; exit 1; }
+    fixture retention_race_check "$kind" "$level" "$gate" "$order" || { on_failure; exit 1; }
+}
+for kind in update create; do
+    retention_race "$kind" server account
+    retention_race "$kind" server server
+    retention_race "$kind" organization account
+done
+# References in the settings: the default account, and the accounts that rules and days are listed for.
+run_phase levels_references
+# The 409 answers of the account and settings writes, as the service sent them, against mail.openapi.json.
+run_phase openapi_conflicts
+bash "$tests/openapi.sh" "$root/client/openapi-conflicts.json" || { on_failure; exit 1; }
+next=$((revision + 4))
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then
+    # A default account reached only through a group: Olivia is in mail-team, and a third member is in no group.
+    run_authority install-policy mail-test org-first "$next" /fixture/policy-org-first-settings-groups
+    run_phase levels_references_groups
+    next=$((next + 1))
+fi
+run_authority install-policy mail-test org-first "$next" "/fixture/$base_policy"
+run_authority install-policy mail-test org-second 2 /fixture/policy-org-second
+revision=$((next + 1))
+# Diagnosed members: Alice and Olivia, and with the group phase the third member.
+diagnosed=2
+if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then diagnosed=3; fi
+expect 'audited server, organization and diagnosis requests without a value' "$(as_owner <<'SQL'
+SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update','settings.organization.update') AND target IS NOT NULL),
+    (SELECT count(*) > 0 FROM mail_audit WHERE action='settings.server.update' AND outcome='success'),
+    (SELECT count(*) > 0 FROM mail_audit WHERE action='settings.organization.update' AND organization='org-second'),
+    (SELECT count(*) FROM mail_audit WHERE action='settings.diagnosis.read' AND target IS NULL),
+    (SELECT count(DISTINCT target) FROM mail_audit WHERE action='settings.diagnosis.read' AND organization='org-first'),
+    (SELECT count(*) FROM mail_audit WHERE action LIKE 'settings.%' AND (action ~ 'test|SYNTHETIC' OR outcome <> 'success'));
+SQL
+)" "0|t|t|0|$diagnosed|0"
+echo 'PASS each server and organization write and each diagnosis was audited with its actor, and a diagnosis with the member it looked at, never a value'
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -654,6 +884,12 @@ SQL
 SELECT count(*) FROM mail_audit WHERE action ~ '@|secret' OR outcome ~ '@|secret';
 SQL
 )" = 0 ] || { echo "FAIL audit contains content"; exit 1; }
+for statement in 'ALTER TABLE level_setting ADD COLUMN extra integer' 'DROP TABLE level_entry' 'CREATE TABLE level_other (id integer)' \
+    'ALTER TABLE level_setting DROP CONSTRAINT level_setting_check'; do
+    if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the schema: $statement"; exit 1; fi
+done
+[ "$(echo "SELECT count(*) FROM level_setting WHERE level='server';" | as_runtime)" = 1 ] || { echo 'FAIL the runtime role can not read the settings levels'; exit 1; }
+echo 'PASS the runtime role reads and writes the settings levels and can not change their schema'
 echo 'PASS independent PostgreSQL ownership, append-only audit, sealed credentials and content-free audit'
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action IN ('scheduling.submit','scheduling.resubmit');
@@ -663,6 +899,6 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 5 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 33 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 echo 'PASS Mail verification'

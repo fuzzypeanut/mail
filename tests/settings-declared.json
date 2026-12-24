@@ -1,0 +1,98 @@
+[
+ {
+  "id": "org.fuzzypeanut.mail.blocked-senders",
+  "levels": [
+   "server",
+   "organization",
+   "personal"
+  ],
+  "type": "list",
+  "rule": "merge"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.domains",
+  "levels": [
+   "server",
+   "organization"
+  ],
+  "type": "list",
+  "rule": "merge"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.retention-days",
+  "levels": [
+   "server",
+   "organization",
+   "personal"
+  ],
+  "type": "number",
+  "rule": "limit",
+  "perResource": "org.fuzzypeanut.mail.account"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.notifications",
+  "levels": [
+   "server",
+   "organization",
+   "personal"
+  ],
+  "type": "boolean",
+  "rule": "override"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.mark-read",
+  "levels": [
+   "personal"
+  ],
+  "type": "boolean"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.advance-after-action",
+  "levels": [
+   "personal"
+  ],
+  "type": "boolean"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.undo-seconds",
+  "levels": [
+   "personal"
+  ],
+  "type": "number"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.default-account",
+  "levels": [
+   "personal"
+  ],
+  "type": "text",
+  "referenceType": "org.fuzzypeanut.mail.account"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.rules",
+  "levels": [
+   "personal"
+  ],
+  "type": "list",
+  "referenceType": "org.fuzzypeanut.mail.rule",
+  "perResource": "org.fuzzypeanut.mail.account"
+ },
+ {
+  "id": "org.fuzzypeanut.mail.signatures",
+  "levels": [
+   "personal"
+  ],
+  "type": "list",
+  "referenceType": "org.fuzzypeanut.mail.signature",
+  "private": true
+ },
+ {
+  "id": "org.fuzzypeanut.mail.templates",
+  "levels": [
+   "personal"
+  ],
+  "type": "list",
+  "referenceType": "org.fuzzypeanut.mail.template",
+  "private": true
+ }
+]
