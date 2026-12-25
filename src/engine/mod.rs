@@ -27,7 +27,9 @@ use crate::{blocking, secret::Credential};
 
 pub mod a;
 mod proof;
-pub use proof::{Checked, Scope, ServerChecked};
+pub use proof::{Checked, Intended, Scope, ServerChecked};
+mod ledger;
+pub use ledger::Ledger;
 #[cfg(test)]
 mod contract;
 #[cfg(test)]

@@ -29,8 +29,16 @@ use super::Refusal;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope<'a> { Organization(&'a str), Server }
 
+/// One change of the hosting layer, as an engine is told of it: the identifier of the committed intent, which is random
+/// and says nothing, and a hash that stands for what is asked (the organization, the kind of change, its target and the
+/// content Mail wants after it). An engine remembers the operations it applied by these two. Asked again for the same
+/// identifier with the same hash, it has applied that change already and says so; the same identifier with another
+/// hash, or for another organization, is not that change and is refused. Without one, nothing is ever a repetition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intended { pub id: Uuid, pub content: [u8; 32] }
+
 /// Proof that Authorization admitted this request to manage hosting for one organization.
-pub struct Checked { organization: String, actor: Uuid, permission: SettingsPermission }
+pub struct Checked { organization: String, actor: Uuid, permission: SettingsPermission, intended: Option<Intended> }
 impl Checked {
     /// Provisional: the permission that admits managing an organization's hosting.
     pub const PERMISSION: SettingsPermission = SettingsPermission::Organization;
@@ -39,17 +47,23 @@ impl Checked {
     /// decision was made for, never one the request names elsewhere.
     pub async fn admit(app: &App, headers: &HeaderMap) -> Result<Checked, Fault> {
         let admitted = settings::permitted(app, headers, Checked::PERMISSION, None).await?;
-        Ok(Checked { organization: admitted.organization, actor: admitted.id, permission: Checked::PERMISSION })
+        Ok(Checked { organization: admitted.organization, actor: admitted.id, permission: Checked::PERMISSION, intended: None })
     }
     /// The proof under which a committed intent of the hosting layer is told to the engine again (`hosting::Intent`).
     /// The intent is the durable record of a decision made by `admit`: the hosting layer writes one only in a change it
     /// opened with that proof, and only that layer can make the value this takes. The proof is for the intent's own
-    /// organization and administrator, and for nothing else.
+    /// organization and administrator, and for that one change (`intended`), and for nothing else.
     pub fn replayed(intent: &hosting::Intent) -> Checked {
-        Checked { organization: intent.organization().to_owned(), actor: intent.actor(), permission: Checked::PERMISSION }
+        Checked { organization: intent.organization().to_owned(), actor: intent.actor(), permission: Checked::PERMISSION, intended: Some(intent.intended()) }
     }
     #[cfg(test)]
-    pub fn synthetic(organization: &str, actor: Uuid) -> Checked { Checked { organization: organization.to_owned(), actor, permission: Checked::PERMISSION } }
+    pub fn synthetic(organization: &str, actor: Uuid) -> Checked { Checked { organization: organization.to_owned(), actor, permission: Checked::PERMISSION, intended: None } }
+    /// For tests of an engine: a proof that names one operation, as the hosting layer's does.
+    #[cfg(test)]
+    pub fn operating(organization: &str, actor: Uuid, intended: Intended) -> Checked { Checked { intended: Some(intended), ..Checked::synthetic(organization, actor) } }
+
+    /// The one change this proof is for, if the hosting layer made it from a committed intent.
+    pub fn intended(&self) -> Option<Intended> { self.intended }
 
     pub fn organization(&self) -> &str { &self.organization }
     pub fn actor(&self) -> Uuid { self.actor }
@@ -158,11 +172,11 @@ mod tests {
         let outside_tests = compiled(own).join("\n");
         // The fields are private, so only this module can write a proof down. (That is what makes the rest of this test
         // a check of this one file: `Checked { .. }` anywhere else does not compile.)
-        for declared in ["pub struct Checked { organization: String, actor: Uuid, permission: SettingsPermission }", "pub struct ServerChecked { actor: Uuid, permission: SettingsPermission }"] {
+        for declared in ["pub struct Checked { organization: String, actor: Uuid, permission: SettingsPermission, intended: Option<Intended> }", "pub struct ServerChecked { actor: Uuid, permission: SettingsPermission }"] {
             assert!(outside_tests.contains(declared), "{declared}");
         }
         // Nothing here derives a way to copy or build one, and nothing takes an actor, claims or a token it did not check.
-        assert_eq!(outside_tests.matches("Clone").count(), 1, "only Scope is copied");
+        assert_eq!(outside_tests.matches("Clone").count(), 2, "only Scope and the name of an operation are copied");
         for generic in ["Actor", "Claims", "impl Default", "impl From", "Deserialize", "pub fn new", "fn after"] {
             assert!(!outside_tests.contains(generic), "a proof can be made from {generic}");
         }
@@ -171,7 +185,7 @@ mod tests {
         assert_eq!(makers(own), MAKERS, "another way to make a proof");
         assert!(outside_tests.contains("pub fn replayed(intent: &hosting::Intent) -> Checked {"));
         let layer = compiled(include_str!("../hosting/mod.rs")).join("\n");
-        assert!(layer.contains("pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid }"), "an intent can be written down outside the hosting layer");
+        assert!(layer.contains("pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid, desired: Vec<u8> }"), "an intent can be written down outside the hosting layer");
         // The hosting layer makes an intent in two places: where a change opened with a proof commits one, and
         // where it reads back a row of its own table.
         assert_eq!(layer.matches("Intent { organization").count(), 3, "the declaration, the commit and the row");

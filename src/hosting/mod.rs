@@ -17,9 +17,12 @@
 //! - What Mail refuses itself writes nothing. What the engine refuses is taken back: the rows as they were, the
 //!   revision recorded as refused and never in force, and an audit record that says so.
 //! - A crash or a failed commit at any point leaves either nothing, or an intent that `reconcile` replays: at the
-//!   start of the service and whenever it is asked. Replaying asks the engine again. An engine that answers that it
-//!   is already in the state asked for has the change; the generation then in force is recorded for it. Replaying an
-//!   intent that is acknowledged does nothing, so the reconciler can run twice, or beside a request.
+//!   start of the service and whenever it is asked. Replaying asks the engine again, for the same operation: the proof
+//!   names the intent's identifier and a hash of what is asked (`Intent::intended`), and an engine remembers the
+//!   operations it applied (`engine::Ledger`). So the engine itself answers a repetition as applied, with the revision
+//!   it runs. A refusal is never read as "already done": a conflict or "not found" is a refusal on the first question
+//!   and on any later one, and the change is taken back. Replaying an intent that is acknowledged does nothing, so
+//!   the reconciler can run twice, or beside a request.
 //! - Each revision records the generation the engine acknowledged for it: the engine's own number for the change and
 //!   the content hash of the revision that was made for it (`engine::Change`). The revision is active only while the
 //!   engine's status shows in force, on every part, exactly that number with exactly that hash (`generation`,
@@ -50,7 +53,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use crate::{App, Fault, secret::{Credential, Sealer}};
-use crate::engine::{Address, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
+use crate::engine::{Address, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Intended, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
     SignIn, Status};
 
 #[cfg(test)]
@@ -151,16 +154,6 @@ impl Kind {
         }
     }
     fn named(action: &str) -> Option<Kind> { Kind::ALL.into_iter().find(|kind| kind.action() == action) }
-    /// How an engine says that it is already in the state the change asks for. The interface's changes are not
-    /// idempotent, so this is what a replayed change is answered with by an engine that has it. Verifying and
-    /// disabling a domain can be asked twice. A credential is not replayed at all (`withdraw`).
-    fn already(self) -> Option<Refusal> {
-        match self {
-            Kind::DomainAdd | Kind::MailboxCreate | Kind::MailboxDisable | Kind::MailboxRestore => Some(Refusal::Conflict),
-            Kind::DomainRemove | Kind::MailboxRemove => Some(Refusal::NotFound),
-            Kind::DomainVerify | Kind::DomainDisable | Kind::CredentialIssue | Kind::CredentialRevoke => None,
-        }
-    }
     /// Takes the change back in Mail's tables, for an engine that refused it: the row as it was before ($1 the
     /// organization, $2 the domain or mailbox). A credential is withdrawn instead.
     fn undo(self) -> Option<&'static str> {
@@ -183,15 +176,32 @@ impl Kind {
 /// whom Authorization admitted for it. No name, address, secret, hash or content: what the engine is told is read
 /// from Mail's tables by the identifier when it is told. Only this module makes one, from a row it wrote under an
 /// `Admitted` proof, which is why a replay may ask the engine in that administrator's name (`Checked::replayed`).
-pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid }
+///
+/// `desired` is the content hash of the organization's tables as the change left them, the one its revision records.
+pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid, desired: Vec<u8> }
 impl Intent {
     pub fn organization(&self) -> &str { &self.organization }
     pub fn actor(&self) -> Uuid { self.actor }
+    /// The operation as an engine is told of it: the intent's identifier, and one hash over the organization, the kind
+    /// of change, its target, its revision and the content Mail wants after it. Every part is read from the committed
+    /// rows, so a replay names exactly the operation the first question named, and an engine can tell that it is the
+    /// same one (`engine::Ledger`). The hash gives away no name, address or secret.
+    pub fn intended(&self) -> Intended {
+        let mut hash = Sha256::new().chain_update(b"org.fuzzypeanut.mail.hosting.operation\0");
+        let revision = self.revision.to_be_bytes();
+        let parts: [&[u8]; 5] = [self.organization.as_bytes(), self.kind.action().as_bytes(), self.target.as_bytes(), &revision, &self.desired];
+        for part in parts {
+            hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hash.update(part);
+        }
+        Intended { id: self.id, content: hash.finalize().into() }
+    }
 }
-type IntentRow = (String, Uuid, i64, String, Uuid, Uuid);
-const INTENT: &str = "organization, id, revision, operation, target, actor";
-fn intent_of((organization, id, revision, operation, target, actor): IntentRow) -> Result<Intent, Refused> {
-    Ok(Intent { organization, id, revision, kind: Kind::named(&operation).ok_or(Refusal::Unavailable)?, target, actor })
+type IntentRow = (String, Uuid, i64, String, Uuid, Uuid, Vec<u8>);
+const INTENT: &str = "hosting_intent.organization, hosting_intent.id, hosting_intent.revision, hosting_intent.operation, hosting_intent.target, hosting_intent.actor,
+    (SELECT content_hash FROM hosting_revision WHERE hosting_revision.organization=hosting_intent.organization AND hosting_revision.revision=hosting_intent.revision)";
+fn intent_of((organization, id, revision, operation, target, actor, desired): IntentRow) -> Result<Intent, Refused> {
+    Ok(Intent { organization, id, revision, kind: Kind::named(&operation).ok_or(Refusal::Unavailable)?, target, actor, desired })
 }
 
 /// What became of an intent when the engine was asked.
@@ -225,26 +235,21 @@ pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer:
 struct Open<'a> { tx: Transaction<'static, Postgres>, checked: &'a Checked }
 
 /// Records the next revision of an organization from what its tables say now, as a target: not in force.
-async fn revise(db: &mut sqlx::PgConnection, organization: &str, operation: &str) -> Result<i64, Refused> {
+async fn revise(db: &mut sqlx::PgConnection, organization: &str, operation: &str) -> Result<(i64, Vec<u8>), Refused> {
     let hash = content_hash(&mut *db, organization).await?;
     let revision: i64 = sqlx::query_scalar("UPDATE hosting_organization SET revision=revision+1 WHERE organization=$1 RETURNING revision")
         .bind(organization).fetch_one(&mut *db).await?;
     sqlx::query("INSERT INTO hosting_revision (organization,revision,state,content_hash,operation) VALUES ($1,$2,'target',$3,$4)")
-        .bind(organization).bind(revision).bind(hash).bind(operation).execute(&mut *db).await?;
-    Ok(revision)
+        .bind(organization).bind(revision).bind(&hash).bind(operation).execute(&mut *db).await?;
+    Ok((revision, hash))
 }
 
-/// The generation to record for a change the engine has, and whether it is in force now. `change` is the engine's
-/// answer, or None if it answered that it was already in the state asked for. In force means: the engine said active
-/// and its status shows exactly the number and the hash it acknowledged. An engine that was already there gave no
-/// number of its own: the generation in force once it said so is the one recorded, and without one nothing is.
-fn acknowledgement(change: Option<crate::engine::Change>, generation: Option<(u64, [u8; 32])>) -> Option<((u64, Option<[u8; 32]>), bool)> {
-    match (change, generation) {
-        (Some(change), generation) => Some(((change.revision, change.hash),
-            change.state == RevisionState::Active && change.hash.is_some_and(|hash| generation == Some((change.revision, hash))))),
-        (None, Some((number, hash))) => Some(((number, Some(hash)), true)),
-        (None, None) => None,
-    }
+/// The generation to record for a change the engine answered as applied, and whether it is in force now: the engine
+/// said active and its status shows exactly the number and the hash it acknowledged. Only the engine's own answer for
+/// this operation gives a generation. A refusal never does, whatever it is: a conflict on the first question is a
+/// conflict, and an engine that is asked twice for one operation answers the second time as applied (`engine::Ledger`).
+fn acknowledgement(change: crate::engine::Change, generation: Option<(u64, [u8; 32])>) -> ((u64, Option<[u8; 32]>), bool) {
+    ((change.revision, change.hash), change.state == RevisionState::Active && change.hash.is_some_and(|hash| generation == Some((change.revision, hash))))
 }
 
 /// Creates or locks the organization's row, which orders its changes.
@@ -392,8 +397,8 @@ impl Open<'_> {
     /// audit record. Nothing is committed here. `audited` is the domain or mailbox the audit record names.
     async fn intend(&mut self, kind: Kind, target: Uuid, audited: Uuid, outstanding: bool) -> Result<Intent, Refused> {
         let organization = self.checked.organization();
-        let revision = revise(&mut self.tx, organization, kind.action()).await?;
-        let intent = Intent { organization: organization.to_owned(), id: Uuid::new_v4(), revision, kind, target, actor: self.checked.actor() };
+        let (revision, desired) = revise(&mut self.tx, organization, kind.action()).await?;
+        let intent = Intent { organization: organization.to_owned(), id: Uuid::new_v4(), revision, kind, target, actor: self.checked.actor(), desired };
         sqlx::query("INSERT INTO hosting_intent (organization,id,revision,operation,target,actor,outstanding) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(organization).bind(intent.id).bind(revision).bind(kind.action()).bind(target).bind(intent.actor).bind(outstanding).execute(&mut *self.tx).await?;
         audit(&mut *self.tx, self.checked, kind.action(), Some(audited), "intent", Some(revision)).await?;
@@ -532,21 +537,19 @@ impl<'a> Hosting<'a> {
         let answer = if intent.kind == Kind::CredentialIssue { self.issue(engine, &checked, intent, secret).await } else { self.ask(engine, &checked, intent).await };
         self.reached(Step::AfterEngine)?;
         let change = match answer {
-            Ok(change) => Some(change),
-            // The engine is already in the state asked for: it has the change, from an attempt whose answer Mail never
-            // recorded, or because it is configured from Mail's tables and read them since.
-            Err(refusal) if Some(refusal) == intent.kind.already() => None,
+            Ok(change) => change,
             Err(refusal) if intent.kind == Kind::CredentialIssue => return self.withdraw(engine, &checked, intent, refusal).await,
             Err(Refusal::Unavailable | Refusal::Deferred) => {
                 // Not reached, or not now: the intent stays, and the reconciler asks again.
                 if direct && attempts == 0 { audit(self.db, &checked, intent.kind.action(), Some(self.audited(intent).await?), "deferred", Some(intent.revision)).await?; }
                 return Ok(Settled::Pending)
             }
+            // Every other refusal is one, also "conflict" and "not found", and also when the engine was asked before:
+            // an engine that applied this operation answers a repetition as applied, never with a refusal.
             Err(refusal) => return self.refuse(&checked, intent, refusal).await,
         };
         let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
-        // The engine has it and shows no generation in force: asked again later.
-        let Some((acknowledged, active)) = acknowledgement(change, generation) else { return Ok(Settled::Pending) };
+        let (acknowledged, active) = acknowledgement(change, generation);
         let audited = self.audited(intent).await?;
         let mut tx = self.db.begin().await?;
         lock(&mut tx, &intent.organization).await?;
@@ -583,27 +586,14 @@ impl<'a> Hosting<'a> {
     }
 
     /// Asks the engine to take a new credential, with the secret the request still holds. Without the secret (a replay)
-    /// it can not be asked. An engine that answers that it has a credential for the mailbox is believed only if it
-    /// then accepts this very secret.
+    /// it can not be asked.
     async fn issue(&self, engine: &dyn Engine, checked: &Checked, intent: &Intent, secret: Option<&Credential>) -> Result<crate::engine::Change, Refusal> {
         let Some(secret) = secret else { return Err(Refusal::Unavailable) };
         let (mailbox, hash): (Uuid, String) = sqlx::query_as("SELECT mailbox_id, hash FROM hosted_credential WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.target)
             .fetch_one(self.db).await.map_err(|_| Refusal::Unavailable)?;
         // An engine that renders the hash reads the one Mail keeps (`credential_hash`).
         let _issuing = Issuing::of(intent.target, &hash);
-        match engine.credential_issue(checked, MailboxId(mailbox), CredentialId(intent.target), secret).await {
-            Err(Refusal::Conflict) => {
-                // Engine A is configured from Mail's tables, where the credential already is. The same change is
-                // then in force, or about to be: the engine's own number for it is the one its status shows.
-                let accepted = engine.credential_check(checked, MailboxId(mailbox), secret).await.is_ok_and(|answer| answer.accepted);
-                let generation = if accepted { engine.status(Reach::Organization(checked)).await.ok().as_ref().and_then(generation) } else { None };
-                match generation {
-                    Some((revision, hash)) => Ok(crate::engine::Change { revision, state: RevisionState::Active, hash: Some(hash) }),
-                    None => Err(Refusal::Conflict),
-                }
-            }
-            answer => answer,
-        }
+        engine.credential_issue(checked, MailboxId(mailbox), CredentialId(intent.target), secret).await
     }
 
     /// A new credential that the engine did not take while Mail held its secret is never offered again: nobody holds
@@ -696,13 +686,9 @@ impl<'a> Hosting<'a> {
     /// pending. The caller holds `SETTLING`.
     async fn again(&self, engine: &dyn Engine, intent: &Intent) -> Result<(), Refused> {
         let checked = Checked::replayed(intent);
-        let change = match self.ask(engine, &checked, intent).await {
-            Ok(change) => Some(change),
-            Err(refusal) if Some(refusal) == intent.kind.already() => None,
-            Err(_) => return Ok(()),
-        };
+        let Ok(change) = self.ask(engine, &checked, intent).await else { return Ok(()) };
         let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
-        let Some((acknowledged, active)) = acknowledgement(change, generation) else { return Ok(()) };
+        let (acknowledged, active) = acknowledgement(change, generation);
         let mut tx = self.db.begin().await?;
         lock(&mut tx, &intent.organization).await?;
         let recorded = sqlx::query("UPDATE hosting_revision SET state=$3, engine_revision=$4, engine_hash=$5, activated_at=CASE WHEN $3='active' THEN clock_timestamp() END
@@ -737,10 +723,11 @@ impl<'a> Hosting<'a> {
             settle_pending(&mut tx, organization, Some(&generation)).await?;
             // The engine has moved past a change it acknowledged, to a generation this organization's record does not
             // hold (another organization's change). Its number proves nothing, so the change is asked for again: the
-            // engine answers with a generation of its own, or that it already has it. A credential is not asked again.
-            let passed: Vec<IntentRow> = sqlx::query_as("SELECT i.organization, i.id, i.revision, i.operation, i.target, i.actor FROM hosting_intent i
-                JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision WHERE i.organization=$1 AND i.state='acknowledged' AND r.state='pending'
-                AND r.engine_revision<$2 AND i.operation NOT IN ($3,$4) ORDER BY i.revision")
+            // engine answers the repetition as applied, with the generation it runs. A credential is not asked again.
+            let passed: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent
+                JOIN hosting_revision r ON r.organization=hosting_intent.organization AND r.revision=hosting_intent.revision
+                WHERE hosting_intent.organization=$1 AND hosting_intent.state='acknowledged' AND r.state='pending'
+                AND r.engine_revision<$2 AND hosting_intent.operation NOT IN ($3,$4) ORDER BY hosting_intent.revision"))
                 .bind(organization).bind(stored(generation.0)?).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
             tx.commit().await?;
             let _turn = SETTLING.lock().await;
@@ -1058,7 +1045,10 @@ pub async fn credential_hash(credential: CredentialId, secret: &Credential) -> R
 }
 
 /// What Mail's tables hold for one organization, for an engine that is configured from them.
-pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox> }
+pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox>, pub resumed: Vec<Resumed> }
+/// A change that these tables include and whose intent is not settled: Mail will ask the engine for it, by this name.
+/// `users` are the addresses whose sessions the change ends, for a change that takes access away.
+pub struct Resumed { pub intended: Intended, pub users: Vec<String> }
 pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool }
 /// `credential` is the one in use, with its hash. `revoking` are credentials whose revocation is recorded and that the
 /// engine has not confirmed yet.
@@ -1075,10 +1065,24 @@ pub async fn held(db: &PgPool) -> Result<Vec<Held>, sqlx::Error> {
         JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.removed_at IS NULL ORDER BY 1,3").fetch_all(&mut *tx).await?;
     let credentials: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as("SELECT mailbox_id, id, hash, revoked_at IS NOT NULL FROM hosted_credential WHERE confirmed_at IS NULL ORDER BY issued_at, id")
         .fetch_all(&mut *tx).await?;
+    // A revocation is not among them: the mailbox's `revoking` says it, and it is asked for as often as needed.
+    let unsettled: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE state='pending' AND operation<>$1 ORDER BY 1,3"))
+        .bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
+    let mut ended: Vec<(Uuid, Vec<String>)> = Vec::new();
+    for (_, id, _, operation, target, ..) in &unsettled {
+        let users: Vec<String> = match Kind::named(operation) {
+            Some(Kind::MailboxDisable | Kind::MailboxRemove) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.id=$1").bind(target).fetch_all(&mut *tx).await?,
+            Some(Kind::DomainDisable) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE d.id=$1 AND m.removed_at IS NULL ORDER BY 1").bind(target).fetch_all(&mut *tx).await?,
+            _ => Vec::new(),
+        };
+        ended.push((*id, users));
+    }
     tx.commit().await?;
     let mut held: Vec<Held> = Vec::new();
     let of = |held: &mut Vec<Held>, organization: &str| -> usize {
-        held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new() }); held.len() - 1 })
+        held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new(), resumed: Vec::new() }); held.len() - 1 })
     };
     for (organization, name, verification, disabled) in domains { let at = of(&mut held, &organization); held[at].domains.push(HeldDomain { name, verified: verification == "verified", disabled }); }
     for (organization, id, address, account, disabled) in mailboxes {
@@ -1086,6 +1090,12 @@ pub async fn held(db: &PgPool) -> Result<Vec<Held>, sqlx::Error> {
         let credential = credentials.iter().find(|(mailbox, _, _, revoked)| *mailbox == id && !revoked).map(|(_, credential, hash, _)| (*credential, hash.clone()));
         let revoking = credentials.iter().filter(|(mailbox, _, _, revoked)| *mailbox == id && *revoked).map(|(_, credential, _, _)| *credential).collect();
         held[at].mailboxes.push(HeldMailbox { id, address, account, disabled, credential, revoking });
+    }
+    for row in unsettled {
+        let Ok(intent) = intent_of(row) else { continue };
+        let at = of(&mut held, &intent.organization);
+        let users = ended.iter().find(|(id, _)| *id == intent.id).map(|(_, users)| users.clone()).unwrap_or_default();
+        held[at].resumed.push(Resumed { intended: intent.intended(), users });
     }
     Ok(held)
 }

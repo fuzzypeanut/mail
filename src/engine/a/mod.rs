@@ -109,6 +109,8 @@ struct Inner {
     /// What each part last reported, for a part that does not answer.
     seen: [(u64, String); 3],
     deliveries: BTreeMap<DeliveryId, Delivered>,
+    /// The hosting layer's operations that the model includes, each with the users whose sessions it ends.
+    ledger: Ledger<Vec<String>>,
 }
 
 pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys>>, keep: usize, source: OnceLock<PgPool>, inner: Mutex<Inner>,
@@ -137,7 +139,7 @@ impl EngineA {
         let seen = [(); 3].map(|_| (0, NOTHING.to_owned()));
         EngineA { binding, limits, keys, keep: keep.max(1), source: OnceLock::new(), inner: Mutex::new(Inner { ready: false,
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
-            kept: VecDeque::new(), seen, deliveries: BTreeMap::new() }), introduces: None }
+            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default() }), introduces: None }
     }
     /// For the live cases: `receive` is mail from another server, and the transport is told that server's name.
     #[cfg(test)]
@@ -145,10 +147,12 @@ impl EngineA {
     /// Mail's database, the authority for what is hosted. Attached once, before the first call.
     pub fn attach(&self, db: &PgPool) { let _ = self.source.set(db.clone()); }
 
-    async fn load(&self) -> Result<Model, Refusal> {
+    async fn load(&self, ledger: &mut Ledger<Vec<String>>) -> Result<Model, Refusal> {
         let mut model = Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() };
         let Some(db) = self.source.get() else { return Ok(model) };
         for held in hosting::held(db).await.map_err(|_| Refusal::Unavailable)? {
+            // The intents Mail committed and has no answer for are part of what is read here.
+            for resumed in held.resumed { ledger.seed(&held.organization, resumed.intended, resumed.users); }
             let own = model.organizations.entry(held.organization).or_default();
             for domain in held.domains { own.domains.insert(Domain::parse(&domain.name)?, Hosted { verified: domain.verified, disabled: domain.disabled, key: None }); }
             for mailbox in held.mailboxes {
@@ -175,7 +179,7 @@ impl EngineA {
         let Some(states) = reports.iter().map(|state| state.as_ref()).collect::<Option<Vec<&State>>>() else { return Err(Refusal::Unavailable) };
         // Numbers go on from the highest any agent holds, so a revision number is never used twice in a volume.
         inner.number = states.iter().flat_map(|state| state.loaded.iter().chain(&state.current).chain(&state.staged)).map(|named| named.revision).max().unwrap_or(0).max(inner.number);
-        let model = self.load().await?;
+        let model = self.load(&mut inner.ledger).await?;
         let rendered = render::render(&model.settings(&self.binding, self.limits).map_err(refused)?).map_err(refused)?;
         let hash = rendered.hash();
         let running = states[0].loaded.clone().filter(|loaded| loaded.hash == hash && states.iter().all(|state| revision::runs(state, loaded.revision, &hash)));
@@ -206,9 +210,20 @@ impl EngineA {
     }
 
     /// One change: the model with the change is rendered and put in force, or nothing changes.
-    async fn change(&self, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
+    /// A change that is not one of an organization's hosting layer: the server's, and the blocked senders of any level.
+    async fn direct(&self, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
         let mut inner = self.inner.lock().await;
         self.changed(&mut inner, act).await
+    }
+    /// An operation of the hosting layer that the model already includes (`Ledger`) changes nothing: the model is rendered
+    /// as it is, and the answer is the revision that puts in force.
+    async fn change(&self, who: &Checked, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
+        let mut inner = self.inner.lock().await;
+        self.ready(&mut inner).await?;
+        if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(())).await }
+        let change = self.changed(&mut inner, act).await?;
+        inner.ledger.record(who, Vec::new());
+        Ok(change)
     }
     async fn changed(&self, inner: &mut Inner, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
         self.ready(inner).await?;
@@ -242,10 +257,19 @@ impl EngineA {
 
     /// A change that takes access away: once its revision is in force, the open sessions of the users are ended, and
     /// the change counts as active only if the store then reports none.
-    async fn withdrawn(&self, act: impl FnOnce(&mut Model) -> Result<Vec<String>, Refusal>) -> Result<Change, Refusal> {
+    async fn withdrawn(&self, who: &Checked, act: impl FnOnce(&mut Model) -> Result<Vec<String>, Refusal>) -> Result<Change, Refusal> {
         let mut inner = self.inner.lock().await;
+        self.ready(&mut inner).await?;
         let mut users = Vec::new();
-        let mut change = self.changed(&mut inner, |model| { users = act(model)?; Ok(()) }).await?;
+        let mut change = match inner.ledger.seen(who)?.cloned() {
+            // Asked again for an operation the model includes: the sessions of the same users are ended again.
+            Some(ended) => { users = ended; self.changed(&mut inner, |_| Ok(())).await? }
+            None => {
+                let change = self.changed(&mut inner, |model| { users = act(model)?; Ok(()) }).await?;
+                inner.ledger.record(who, users.clone());
+                change
+            }
+        };
         if self.end_sessions(&users).await != Some(0) { change.state = RevisionState::Pending }
         Ok(change)
     }
@@ -343,7 +367,7 @@ impl Engine for EngineA {
     }
 
     fn domain_add<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| {
+        Box::pin(self.change(who, move |model| {
             // A domain belongs to exactly one organization, and no other organization can claim an overlapping one.
             if model.organizations.iter().any(|(name, own)| own.domains.keys().any(|held| held == domain || (name != who.organization() && held.overlaps(domain)))) { return Err(Refusal::Conflict) }
             model.organization(who).domains.insert(domain.clone(), Hosted { verified: false, disabled: false, key: None });
@@ -351,16 +375,16 @@ impl Engine for EngineA {
         }))
     }
     fn domain_verify<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| { model.domain(who, domain)?.verified = true; Ok(()) }))
+        Box::pin(self.change(who, move |model| { model.domain(who, domain)?.verified = true; Ok(()) }))
     }
     fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(move |model| {
+        Box::pin(self.withdrawn(who, move |model| {
             model.domain(who, domain)?.disabled = true;
             Ok(model.organization(who).mailboxes.values().filter(|held| &held.address.domain() == domain).map(|held| held.address.as_str().to_owned()).collect())
         }))
     }
     fn domain_remove<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| {
+        Box::pin(self.change(who, move |model| {
             model.domain(who, domain)?;
             let own = model.organization(who);
             // Mailboxes go first: a removal never takes mail with it by accident.
@@ -371,7 +395,7 @@ impl Engine for EngineA {
     }
 
     fn mailbox_create<'a>(&'a self, who: &'a Checked, mailbox: &'a Mailbox) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| {
+        Box::pin(self.change(who, move |model| {
             model.domain(who, &mailbox.address.domain())?;
             if model.organizations.values().any(|own| own.mailboxes.iter().any(|(id, held)| *id == mailbox.id || held.address == mailbox.address)) { return Err(Refusal::Conflict) }
             model.organization(who).mailboxes.insert(mailbox.id, Held { address: mailbox.address.clone(), disabled: false, credential: None, revoking: Vec::new(), blocked: Vec::new() });
@@ -379,7 +403,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(move |model| {
+        Box::pin(self.withdrawn(who, move |model| {
             let held = model.mailbox(who, mailbox)?;
             if held.disabled { return Err(Refusal::Conflict) }
             held.disabled = true;
@@ -387,7 +411,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_restore<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| {
+        Box::pin(self.change(who, move |model| {
             let held = model.mailbox(who, mailbox)?;
             if !held.disabled { return Err(Refusal::Conflict) }
             held.disabled = false;
@@ -395,7 +419,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(move |model| {
+        Box::pin(self.withdrawn(who, move |model| {
             let address = model.mailbox(who, mailbox)?.address.as_str().to_owned();
             model.organization(who).mailboxes.remove(&mailbox);
             Ok(vec![address])
@@ -409,6 +433,7 @@ impl Engine for EngineA {
         Box::pin(async move {
             let mut inner = self.inner.lock().await;
             self.ready(&mut inner).await?;
+            if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(())).await }
             {
                 let held = inner.model.held(who, mailbox)?;
                 // One credential for each mailbox in the first slice, and an identifier is never used twice.
@@ -416,7 +441,9 @@ impl Engine for EngineA {
             }
             // The hash is the one Mail's own table keeps, in the form the store checks.
             let hash = CredentialHash::parse(&format!("{{{}}}{}", CredentialHash::SCHEME, hosting::credential_hash(credential, secret).await?)).map_err(|_| Refusal::Unavailable)?;
-            self.changed(&mut inner, move |model| { model.mailbox(who, mailbox)?.credential = Some((credential, hash)); Ok(()) }).await
+            let change = self.changed(&mut inner, move |model| { model.mailbox(who, mailbox)?.credential = Some((credential, hash)); Ok(()) }).await?;
+            inner.ledger.record(who, Vec::new());
+            Ok(change)
         })
     }
     fn credential_check<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, secret: &'a Credential) -> Asked<'a, SignIn> {
@@ -487,11 +514,11 @@ impl Engine for EngineA {
     }
 
     fn spam_sensitivity_set<'a>(&'a self, _who: &'a ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| { model.sensitivity = sensitivity; Ok(()) }))
+        Box::pin(self.direct(move |model| { model.sensitivity = sensitivity; Ok(()) }))
     }
 
     fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| {
+        Box::pin(self.direct(move |model| {
             match list {
                 Blocked::Server(_) => model.blocked = entries.to_vec(),
                 Blocked::Organization(who) => model.organization(who).blocked = entries.to_vec(),
@@ -502,7 +529,7 @@ impl Engine for EngineA {
     }
 
     fn dkim_set<'a>(&'a self, who: &'a Checked, domain: &'a Domain, key: Option<&'a KeyReference>) -> Asked<'a, Change> {
-        Box::pin(self.change(move |model| { model.domain(who, domain)?.key = key.cloned(); Ok(()) }))
+        Box::pin(self.change(who, move |model| { model.domain(who, domain)?.key = key.cloned(); Ok(()) }))
     }
 
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> { Box::pin(self.status_now(reach)) }
