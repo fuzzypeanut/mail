@@ -56,16 +56,31 @@ Mailhold ran as its container profile does, with third-party lookups and greylis
 | Web page: no secret and wrong secret refused | Pass |
 | Web page returns no credential material (0093 E-6) | **Fail**: the settings endpoint returns the whole file, with password hashes |
 | Web page refuses a cross-site request | **Fail**: an origin that only ends with the host name is accepted |
-| SIGKILL three times in each of four paced bursts: 13,558 messages acknowledged with 250, to 20,346 recipients | **No message lost. 8 recipient deliveries duplicated.** |
+| SIGKILL three times in each of four paced bursts: 13,558 messages acknowledged with 250, to 20,346 recipients | **No message lost. 8 recipient deliveries duplicated.** *Labelled after the audit: measured against an assumption, not against Engine A. See "Two observations measured against an assumption".* |
 | The same without pacing | 253,564 messages accepted from one client in 40 seconds. 0 of 273,767 acknowledged messages lost. After restart with about 255,000 queued, the process was killed for exceeding a 2 GiB memory limit. |
 | Two IMAP sessions appending, flagging and expunging while a third party delivers; then SIGKILL and a clean restart | Pass: UIDs unique and increasing, nothing lost, UIDVALIDITY stable, no UID reused. The oracle gives the same results. |
 | CONDSTORE and QRESYNC, 19 scripted checks | Pass, and identical to the oracle on every normalised observation |
 | IMAP capabilities | 26 that the oracle advertises are absent, among them IMAP4rev2, ESEARCH, LIST-STATUS, MULTIAPPEND, BINARY, NOTIFY and COMPRESS. Mailhold alone advertises ACL, METADATA and QUOTA, which the oracle image does not enable. |
 | 40 distinct keywords in one folder | **Fail**: all 40 `STORE` commands answer OK, 26 keywords are kept. The oracle keeps 40. |
 | A disabled account: new sign-in refused | Pass, after 1.7 seconds |
-| A disabled account: open session ended within 5 seconds (0093 E-16) | **Fail**: the open session still fetched and appended after 6 seconds |
+| A disabled account: open session ended within 5 seconds (0093 E-16) | **Fail**: the open session still fetched and appended after 6 seconds. *Labelled after the audit: measured against an assumption, not against Engine A. See "Two observations measured against an assumption".* |
 
 The kill test proves consistency after a process kill only. Nothing here tests power loss, and the code reading below says power loss would lose mail.
+
+### Two observations measured against an assumption
+
+Two rows of the table were judged against what the audit assumed Engine A's programs do, not against a run of them. The same cases were later run against the pinned Postfix 3.11.8 and Dovecot CE 2.4.5 with a fixture configuration ([pull request 38](https://github.com/fuzzypeanut/mail/pull/38), H-3). The rows stay as measured. They are read as follows.
+
+| Observation in the audit | What it was measured against | What the pinned programs do | What it is |
+| --- | --- | --- | --- |
+| 8 recipient deliveries duplicated after SIGKILL | The assumption that Engine A's programs deliver nothing twice after a kill | Postfix also delivers again after an interrupted delivery. Duplicates occurred in the oracle runs, and none lost an acknowledged delivery. | Not a difference from Engine A. Still a failure of H-6. |
+| An open session still fetched and appended 6 seconds after its account was disabled | The assumption that Dovecot ends the session by itself | With Dovecot alone, an open session stays open until it is disconnected on purpose (kicked). | Not a difference from Engine A. Still a failure of 0093 E-16. |
+
+**The product's acceptance objectives are unchanged.** That the pinned programs behave the same way does not weaken them, and it approves nothing:
+
+- **H-6 stays as written**: every acknowledged message is delivered to each recipient exactly once, with zero duplicates in the kill test. The zero-duplicate target is the product's objective for both engines, whatever Postfix does by itself, and 0093 E-33 counts exactly-once in the same way. The oracle's duplicates are an observation about Postfix, not a target.
+- **0093 E-16 stays as written**: access ends within 5 seconds, a new sign-in fails and open sessions are ended. It applies to both engines. Engine A meets it only if Mail disconnects the sessions; Engine B must end them itself.
+- Item 1 of the code reading below stands: the cause of Mailhold's duplicates is in its queue design, and H-6 rewrites it.
 
 ### Code reading, by severity
 
@@ -153,13 +168,22 @@ What Mailhold has that the roadmap does not ask for: the window, the web page, t
 
 Unchanged from 0093 and 0072. Stated here so that the decision above is not read as lifting any of them.
 
-1. **[Platform 0052 R-7](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md) gates implementation** (0093 order step 4 and decision 17). Importing source is implementation. The platform change that removes the frozen Mail copy was still open on 2026-12-25. This PRD is planning and does not wait. H-2 onward waits, unless the owner records otherwise.
+1. **[Platform 0052 R-7](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md) gates implementation** (0093 order step 4 and decision 17). Importing source is implementation. The platform change that removes the frozen Mail copy was still open on 2026-12-25. This PRD is planning and does not wait. H-2 onward waits, unless the owner records otherwise. That platform change is [platform pull request 179](https://github.com/fuzzypeanut/fuzzypeanut/pull/179). It is the implementation gate: no Mailhold source is imported before it is merged.
 2. **0072's open owner questions gate Engine B** (0093 decision 10): storage on NFS, fuzzy-hash exchange, supported platforms, patch floors, rule and data licences, capacity targets.
 3. **The licence review is a gate** for anything published. For Mailhold that means the three points under "Build, tests, licences".
 4. **Engine A comes first** (0093 order steps 7 to 10). Engine B is step 11. The conformance harness of step 9 is what a native part is measured with, and it does not exist yet.
 5. **A part replaces a program only** when its transcripts pass against Engine A, a mixed installation passes the first-slice tests on Compose and Helm, and migration for that part passes. The order is transport, then filter, then store (decision 13).
 6. **No public listener** outside the two exposure stages of 0093.
 7. **AMD64 only** until stable 1.0 ([platform issue 246](https://github.com/fuzzypeanut/fuzzypeanut/issues/246)).
+
+### Before any source import
+
+All four hold before a line of Mailhold source enters this repository, the quarantine included. None is met today.
+
+1. **Owner sign-off and provenance.** The owner signs off the contribution under the DCO, and the three provenance points of "Build, tests, licences" are recorded as cleared or changed (H-1). An agent's sign-off does not count.
+2. **An explicit licence grant.** Mailhold has no licence. The owner grants Apache-2.0 for the snapshot in writing, in the signed-off commit and in the licence documents (H-1). No grant is implied by the decision above or by this PRD.
+3. **Maildir against 0072 D-2.** The Maildir store conflicts with the storage decision D-2. The owner either decides that the store is rebuilt or changes D-2 with a dated entry in 0072 ("Open for the owner", 2). Until then the store is not promoted and is a development stand-in at most.
+4. **Platform pull request 179 is the implementation gate** (gate 1). It removes the frozen Mail copy under platform 0052 R-7. Importing source is implementation and waits for it.
 
 ## Import plan
 
