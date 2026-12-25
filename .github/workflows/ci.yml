@@ -1,7 +1,8 @@
-# Container builds on AMD64 and ARM64 hosted runners (the backend workload and the frontend module, each a
+# Container builds on AMD64 hosted runners (the backend workload and the frontend module, each a
 # scratch image with an image-contents check), plus the license policy and inventory, and the PRD 0072 parity inventory
 # and traceability check (tests/parity.sh). Unit, service and browser tests run in the Compatibility workflow against
-# the pinned platform. Pull requests build on AMD64 only; the merge queue and main build both.
+# the pinned platform. ARM64 builds are paused until stable 1.0 (https://github.com/fuzzypeanut/fuzzypeanut/issues/246); before
+# the pause, pull requests built on AMD64 only and the merge queue and main built both.
 name: CI
 on:
   pull_request:
@@ -20,7 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
+        # fuzzypeanut/fuzzypeanut#246, until stable 1.0. Then the merge queue and main build ubuntu-24.04-arm again.
+        runner: [ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -76,8 +78,8 @@ jobs:
         # inventory is regenerated from the pinned reference oracles and compared with the committed files.
         run: bash tests/parity.sh
 
-  # The required check. On a pull request, ARM64 builds are left to the merge queue and may be skipped; in the queue every
-  # job must pass.
+  # The required check. A job may be skipped only on a pull request; in the queue every job must pass. It reads the
+  # result of each needed job, whatever the size of its matrix.
   ci-required:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     needs: [build, licenses, parity]

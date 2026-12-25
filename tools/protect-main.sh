@@ -4,16 +4,18 @@
 # beta (owner decision, 2026-12-17).
 # Usage: bash tools/protect-main.sh [OWNER/REPOSITORY]   (default fuzzypeanut/mail)
 # The check names are this repository's job names; keep them in step when you rename or add jobs.
+# The ubuntu-24.04-arm checks are left out while ARM64 builds are paused until stable 1.0
+# (https://github.com/fuzzypeanut/fuzzypeanut/issues/246): those jobs do not run, so requiring them would block every
+# merge. Add "build (ubuntu-24.04-arm)" and the three "(pinned, ubuntu-24.04-arm)" suites back when the pause ends.
 set -euo pipefail
 repository=${1:-fuzzypeanut/mail}
 gh api -X PUT "repos/$repository/branches/main/protection" --input - <<'JSON'
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": ["build (ubuntu-24.04)", "build (ubuntu-24.04-arm)", "licenses", "sign-off", "public-history",
-                 "service (pinned, ubuntu-24.04)", "service (pinned, ubuntu-24.04-arm)",
-                 "browser (pinned, ubuntu-24.04)", "browser (pinned, ubuntu-24.04-arm)",
-                 "performance (pinned, ubuntu-24.04)", "performance (pinned, ubuntu-24.04-arm)"]
+    "contexts": ["build (ubuntu-24.04)", "licenses", "sign-off", "public-history",
+                 "service (pinned, ubuntu-24.04)", "browser (pinned, ubuntu-24.04)",
+                 "performance (pinned, ubuntu-24.04)"]
   },
   "enforce_admins": true,
   "required_pull_request_reviews": {"required_approving_review_count": 0},

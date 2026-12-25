@@ -1,5 +1,7 @@
 # Mail verification
 
+**Architecture scope.** [ARM64 builds and architecture-specific CI are paused until stable 1.0](https://github.com/fuzzypeanut/fuzzypeanut/issues/246) (owner decision of 2026-12-24). Current qualification covers Linux AMD64 only. The ARM64 results below describe earlier runs and are kept as historical evidence; they are not current ARM64 qualification, and ARM64 support is not claimed until native qualification on both platforms is repeated after 1.0.
+
 Acceptance rows are defined in the [Mail PRD](prds/Done/0011-mail-proposal.md). Evidence states are:
 
 - **Service** — `bash components/mail/tests/run.sh`: the Mail image against disposable PostgreSQL over TLS, the real Authorization service with synthetic Ed25519 proofs, GreenMail 2.1.8 over TLS (test-only) and a test relay that cuts one session after DATA. Inputs are mounted at the controller's delivery paths. [Results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/mail/service-suite.txt) (40 checks). `FP_TEST_GROUPS=1 FP_TEST_AUTHORIZATION_IMAGE=…` adds the scoped group-membership phases. It passed against the integrated main Authorization built at `d193cc4`: [results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/mail/service-suite-groups.txt) (41 checks).
@@ -259,7 +261,7 @@ One run on the shared AMD64 host exercised both targets with Registry candidate 
 - **Restricted K3s:** the agent could not read or create Secrets or change NetworkPolicies. It refused an unapproved organization. With approval but no application Secret, kubelet held the Pod on `FailedMount` and it never became ready. Admission rejected a profile policy without its label and ports. With the operator's Secret and `fp-egress-profile-mail-destinations` policy, the Pod received the Secret read-only at `/run/fp/application` (mode 0440) and the profile label, passed readiness through the K3s activator, and served the Helm-installed Shell.
 - **Chromium through the real Shell (both targets):** native enrollment and password plus authenticator sign-in; anonymous and unentitled-organization requests denied; guided setup selected the operator's provider from the egress document and synchronized over TLS IMAP; sanitized HTML with remote images fetched only after consent and refused for an unreachable host; compose, SMTP submission, Sent reconciliation and delivery observed once in the recipient mailbox; 390 px layout without horizontal scrolling; zero page errors, external requests or CSP violations; data persisted across workload replacement and Shell reload.
 
-The K3s leg reached the Compose authorities and mail server through private Services in a fixture namespace, as Calendar and Contacts did. Both targets shared one disposable Mail database, scoped by organization. ARM64 and production qualification remain open.
+The K3s leg reached the Compose authorities and mail server through private Services in a fixture namespace, as Calendar and Contacts did. Both targets shared one disposable Mail database, scoped by organization. ARM64 and production qualification remain open; ARM64 qualification is [paused until stable 1.0](https://github.com/fuzzypeanut/fuzzypeanut/issues/246).
 
 ## Increment 1 — Read and send
 
@@ -352,7 +354,7 @@ Measured by CI on a GitHub-hosted `ubuntu-24.04` runner (job `mail (mail-perform
 
 **Browser scrolling** at 10,000 messages: see M2-09.
 
-Request timings include the fixture's TLS client, Authorization proof check and JSON encoding; hosted-runner timings vary between runs (an earlier run at `9a7bbb4` measured page p95 21.7 ms and 20-account synchronization 22.8 s). An earlier local run found and fixed a defect where folders larger than one 5,000-message batch stopped downloading. ARM64/Raspberry Pi-class measurements are not yet done.
+Request timings include the fixture's TLS client, Authorization proof check and JSON encoding; hosted-runner timings vary between runs (an earlier run at `9a7bbb4` measured page p95 21.7 ms and 20-account synchronization 22.8 s). An earlier local run found and fixed a defect where folders larger than one 5,000-message batch stopped downloading. ARM64/Raspberry Pi-class measurements are not yet done and are [paused until stable 1.0](https://github.com/fuzzypeanut/fuzzypeanut/issues/246).
 
 ## Remote image review
 
