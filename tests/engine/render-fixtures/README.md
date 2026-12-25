@@ -1,0 +1,15 @@
+# Rendered configuration fixtures (PRD 0093, order step 8b)
+
+Each directory is one set of settings and the revision the Engine A renderer (`src/engine/a/render`) writes for it.
+
+| Fixture | What it holds |
+|---|---|
+| `two-organizations` | `example.test` and `second.test`, each its own organization, with blocked senders at the three levels, a disabled mailbox, a mailbox without a credential and one DKIM key |
+| `states` | Domains and mailboxes in each state the renderer knows, and a hosted subdomain |
+| `empty` | An installation that hosts nothing |
+
+- `settings.json` is the input. `expected/` is the output, byte for byte, and `expected/revision.sha256` is its hash.
+- The unit tests fail when the renderer writes anything else. After a deliberate change to the template, `bash tools/engine-render-fixtures.sh` writes the trees again; review the difference before committing it.
+- `bash tests/engine-render.sh` gives every `expected/` tree to the pinned Postfix, Dovecot and Rspamd, and `bash tests/parity.sh` compares it with the allow-list.
+
+Everything is synthetic. The names are under `.test`. The credential hashes were made in the pinned Dovecot from the text `synthetic-credential-` followed by the local part of the address (`synthetic-credential-olivia`), which the check uses to verify them; they open nothing. No key is here: a DKIM key is named, never held.

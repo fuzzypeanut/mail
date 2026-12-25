@@ -206,6 +206,25 @@ def postfix(baseline, raw):
         if keyword == "AUTH":
             for mechanism in arguments:
                 inv.add("sasl-mechanism", mechanism, src_mech)
+    # PRD 0093 E-4: restriction names beyond those postconf prints. The program decides; nothing is taken from a manual.
+    src = inv.source("smtpd-restriction-probe", "smtpd evaluates the name as the only restriction of a restriction class "
+                     "and does not log it as unknown or as removed; candidates are the words in the smtpd program that "
+                     "begin with check, defer, permit, reject, sleep or warn, so the list is partial")
+    candidates = read(raw, "restriction-candidates.txt").split()
+    replies = [line.split() for line in read(raw, "restriction-replies.txt").splitlines()]
+    expect(len(candidates) == len(set(candidates)) and [r[0] for r in replies] == candidates
+           and all(len(r) == 2 and re.fullmatch(r"[245]\d\d", r[1]) for r in replies),
+           "postfix: the restriction probe did not get a reply for every candidate")
+    refused = set(re.findall(r'^(?:unknown smtpd restriction: |support for restriction )"([a-z0-9_]+)"',
+                             read(raw, "restriction-warnings.txt"), re.M))
+    expect(refused <= set(candidates) and "inventory_no_such_restriction" in refused,
+           "postfix: the restriction probe did not refuse its control name")
+    printed = {ident for kind, ident in inv.items if kind == "restriction-name"}
+    expect(printed and printed <= set(candidates) - refused,
+           "postfix: the restriction probe refused a name that postconf prints as a restriction")
+    for name in candidates:
+        if name not in refused:
+            inv.add_new("restriction-name", name, src)
     return inv
 
 
@@ -411,6 +430,35 @@ def dovecot(baseline, raw):
     for verdict, name in verdicts:
         if verdict == "known":
             inv.add("mail-storage-driver", name, src)
+    # PRD 0093 E-4.
+    src = inv.source("doveadm-pw-l", "doveadm pw -l (password scheme names)")
+    schemes = read(raw, "password-schemes.txt").split()
+    expect(schemes and all(re.fullmatch(r"[A-Z0-9-]+", s) for s in schemes), "dovecot: bad password scheme list")
+    for scheme in schemes:
+        inv.add("password-scheme", scheme, src)
+    src = inv.source("doveconf-section-probe", "doveconf accepts a configuration with one empty section of that name, "
+                     "with or without a section name; candidates are the setting names and their leading parts that "
+                     "end before an underscore, so the list is partial")
+    verdicts = [line.split() for line in read(raw, "section-candidates.txt").splitlines()]
+    expect(verdicts and all(len(v) == 2 and v[0] in ("named", "nameless", "unknown", "crashed") for v in verdicts),
+           "dovecot: bad section probe")
+    accepted = [name for verdict, name in verdicts if verdict in ("named", "nameless")]
+    expect("namespace" in accepted and len(accepted) < len(verdicts), "dovecot: the section probe did not discriminate")
+    for name in accepted:
+        inv.add_new("config-filter", name, src)
+    src = inv.source("auth-mechanism-probe", "the auth service starts with the name as its only auth_mechanisms value, or "
+                     "stops for a reason other than an unknown mechanism; candidates are the upper-case words in the "
+                     "auth program and its modules, so the list is partial")
+    verdicts = [line.split() for line in read(raw, "auth-mechanisms.txt").splitlines()]
+    expect(verdicts and all(len(v) == 2 and v[0] in ("known", "unknown") for v in verdicts), "dovecot: bad mechanism probe")
+    expect(["unknown", "INVENTORY-NO-SUCH-MECHANISM"] in verdicts and ["known", "PLAIN"] in verdicts,
+           "dovecot: the mechanism probe did not refuse its control name or did not accept PLAIN")
+    advertised = {ident for kind, ident in inv.items if kind == "sasl-mechanism"}
+    expect(advertised <= {name for verdict, name in verdicts if verdict == "known"},
+           "dovecot: the mechanism probe refused a mechanism that the running instance advertises")
+    for verdict, name in verdicts:
+        if verdict == "known":
+            inv.add_new("sasl-mechanism", name, src)
     meta = next(m for m in baseline["public_metadata"] if m["id"] == "dovecot-rfc-summary")
     src = inv.source("rfc-summary", f"{meta['url']} (sha256 {meta['sha256']}): RFC numbers and extension headings")
     section = None
@@ -435,6 +483,28 @@ def flatten_options(node, path, inv, src):
         name = f"{path}.{key}" if path else key
         inv.add("option", name, src, type=value.get("type") if isinstance(value.get("type"), str) else None)
         flatten_options(value, name, inv, src)
+
+
+def schema_paths(node, path, found):
+    """Option paths, with the types the help gives, of one module's registered help. A choice (one_of with options named
+    variant_N) and an array (item) describe the same path, so they add no path component; every other object-valued key
+    does. Descriptions, defaults and examples are strings and are never read."""
+    for key, value in node.items():
+        if not isinstance(value, dict):
+            continue
+        if (key == "options" and node.get("type") == "one_of" and value
+                and all(re.fullmatch(r"variant_\d+", name) for name in value)):
+            for variant in value.values():
+                if isinstance(variant, dict):
+                    schema_paths(variant, path, found)
+        elif key == "item" and node.get("type") == "array":
+            schema_paths(value, path, found)
+        else:
+            name = f"{path}.{key}"
+            found.setdefault(name, set())
+            if isinstance(value.get("type"), str):
+                found[name].add(value["type"])
+            schema_paths(value, name, found)
 
 
 def rspamd(baseline, raw):
@@ -481,6 +551,36 @@ def rspamd(baseline, raw):
                 inv.add_new("module-option", f"{module}.{name}", src_dynamic)
         for path in key_paths(state.get("static"), module):
             inv.add("packaged-config-key", path, src_static)
+    # PRD 0093 E-4 (order step 8b): the key paths of the worker, actions and modules sections of the packaged configuration.
+    # The help above does not report every key of these sections: the listen address of a worker is one it leaves out.
+    src = inv.source("configdump-core-sections", "rspamadm configdump -C (key paths the packaged configuration sets in its "
+                     "actions, modules and worker sections, worker and upstream names included; values are not recorded)")
+    core = json.loads(read(raw, "configdump.json"))
+    for section in ("actions", "modules"):
+        expect(isinstance(core.get(section), dict), f"rspamd: the packaged configuration has no {section} section")
+        for path in key_paths(core[section], section):
+            inv.add("packaged-config-key", path, src)
+    expect(isinstance(core.get("worker"), list) and core["worker"], "rspamd: the packaged configuration has no worker section")
+    for worker in core["worker"]:
+        expect(isinstance(worker, dict), "rspamd: unexpected worker section in the packaged configuration")
+        for path in key_paths(worker, "worker"):
+            inv.add("packaged-config-key", path, src)
+    # PRD 0093 E-4: option paths of the modules that register their help under their own name (milter_headers among them).
+    src = inv.source("confighelp-modules", "rspamadm confighelp -j MODULE for each module of configdump -m (option paths "
+                     "and value types of the help a module registers; a path reached with more than one type has none)")
+    with_help = 0
+    for module in sorted(ident for kind, ident in inv.items if kind == "module"):
+        text = read(raw, f"confighelp-module-{module}.json").strip()
+        tree = json.loads(text) if text else {}
+        if not tree:
+            continue
+        expect(list(tree) == [module] and isinstance(tree[module], dict), f"rspamd: unexpected help for module {module}")
+        with_help += 1
+        found = {}
+        schema_paths(tree[module], module, found)
+        for path, types in sorted(found.items()):
+            inv.add_new("module-option", path, src, type=types.pop() if len(types) == 1 else None)
+    expect(with_help, "rspamd: no module printed help under its own name")
     src = inv.source("rspamadm-help", "rspamadm help (command names)")
     for line in read(raw, "rspamadm-help.txt").splitlines():
         command = re.match(r"^  ([a-z0-9_]+)\s", line)

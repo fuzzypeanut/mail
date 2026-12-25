@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# PRD 0093, Engine A first slice, piece 8b: the rendered configuration against the pinned programs themselves
+# ("Configuration is generated only by Mail", step 3), and against the allow-list (E-4, second half).
+#
+#   bash tests/engine-render.sh
+#
+# What is checked is the expected tree of every settings fixture in tests/engine/render-fixtures. The unit tests of
+# src/engine/a/render (docker build --target test .) hold those trees byte for byte to what the renderer writes, so a
+# tree that passes here is what Mail renders for those settings.
+#
+# No mail service is started. Each program's own checker reads the tree at the path the deployment definitions mount
+# (/revision/current/<program>), in the pinned image, as the user and with the capabilities of the hardening profile
+# (deploy/engine-a/hardening.json), with a read-only root file system and no network at all: nothing is published and
+# nothing is reachable. The TLS key and certificate are test material made for the run and discarded with it.
+#
+#   Postfix   postconf -n, -M and -P accept every parameter, service and override without a warning; postfix check
+#             finds nothing; every line of every table is found again by postmap -q
+#   Dovecot   doveconf accepts the file without a warning and reports the settings sign-in depends on as rendered;
+#             sievec compiles every generated script; doveadm pw verifies a rendered hash against its synthetic credential
+#   Rspamd    rspamadm configtest accepts the file; configdump -m names as enabled only the modules the template turns
+#             on, and none that the allow-list keeps off
+#
+# The host needs only Docker and bash. Linux AMD64 only. Containers are named mail-render-* and removed on exit.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
+rspamd=rspamd/rspamd:4.3.4@sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8
+postfix=fp-parity-postfix:3.11.8-2
+platform=linux/amd64
+fixtures=tests/engine/render-fixtures
+[ $# = 0 ] || { echo "usage: bash tests/engine-render.sh" >&2; exit 2; }
+
+work=$(mktemp -d)
+run=mail-render-$$
+cleanup() {
+  docker rm -f "$run-postfix" "$run-dovecot" "$run-rspamd" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+fail() { echo "FAIL $*" >&2; exit 1; }
+
+trees=()
+for tree in "$fixtures"/*/expected; do trees+=("$tree"); done
+[ "${#trees[@]}" -ge 3 ] || fail "fewer than three rendered fixtures in $fixtures"
+
+# E-4, second half: every tree sets and names only identifiers on the allow-list.
+rendered=()
+for tree in "${trees[@]}"; do rendered+=(--rendered "/mail/$tree"); done
+docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/engine_allow_list.py /mail "${rendered[@]}" | grep -E '^(ERROR|FAIL|PASS)'
+
+# The Postfix image is built from the pinned Debian snapshot and hash-checked packages, as for the inventory.
+docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity >/dev/null
+
+# Test key and certificate for this run only, at the paths the template names. Synthetic, never committed.
+mkdir -p "$work/secrets/tls" "$work/secrets/dkim"
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$work/secrets/tls:/out" "$python" \
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=mail.example.test -keyout /out/key.pem -out /out/cert.pem >/dev/null 2>&1
+chmod -R a+rX "$work/secrets"
+
+hardened=(--rm --platform "$platform" --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=16m,mode=1777)
+
+for tree in "${trees[@]}"; do
+  name=$(basename "$(dirname "$tree")")
+  out="$work/$name"
+  mkdir -p "$out"
+
+  # ---- Postfix. The files of a revision belong to root and nobody else may write them, so the tree is copied in.
+  docker run "${hardened[@]}" --name "$run-postfix" --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
+    --tmpfs /var/lib/postfix:size=32m,mode=0700,uid=995,gid=995 --tmpfs /var/spool/postfix:size=32m --tmpfs /revision:size=16m \
+    -v "$PWD/$tree/postfix:/rendered:ro" -v "$work/secrets:/secrets:ro" "$postfix" sh -euc '
+      c=/revision/current/postfix
+      mkdir -p /revision/current && cp -r /rendered "$c" && chmod -R go-w "$c"
+      postconf -c "$c" -n >/tmp/n 2>/tmp/n.err || { cat /tmp/n.err; exit 1; }
+      postconf -c "$c" -M >/tmp/m 2>/tmp/m.err || { cat /tmp/m.err; exit 1; }
+      postconf -c "$c" -P >/tmp/p 2>/tmp/p.err || { cat /tmp/p.err; exit 1; }
+      postfix -c "$c" check >/tmp/check 2>&1 || { cat /tmp/check; exit 1; }
+      grep -v "^updating " /tmp/check >/tmp/check.rest || true
+      cat /tmp/n.err /tmp/m.err /tmp/p.err /tmp/check.rest >/tmp/noise
+      [ ! -s /tmp/noise ] || { echo "postfix reported:"; cat /tmp/noise; exit 1; }
+      # Every parameter of main.cf is one the program knows and reports back, and so is every service and override.
+      sed "s/ =.*//" "$c/main.cf" | sort >/tmp/rendered.names
+      sed "s/ =.*//" /tmp/n | sort >/tmp/reported.names
+      cmp /tmp/rendered.names /tmp/reported.names || { echo "postconf -n does not report the parameters of main.cf"; exit 1; }
+      [ "$(grep -c "^[^ ]" "$c/master.cf")" = "$(wc -l </tmp/m)" ] || { echo "postconf -M does not report the services of master.cf"; exit 1; }
+      [ "$(grep -c "^  -o " "$c/master.cf")" = "$(wc -l </tmp/p)" ] || { echo "postconf -P does not report the overrides of master.cf"; exit 1; }
+      # Every table is read by the program: each key gives back its value.
+      lines=0
+      for table in virtual_domains virtual_mailboxes sender_logins held_recipients; do
+        while read -r key value; do
+          [ "$(postmap -c "$c" -q "$key" "texthash:$c/$table")" = "$value" ] || { echo "table $table: $key"; exit 1; }
+          lines=$((lines + 1))
+        done <"$c/$table"
+      done
+      # No right to relay, whatever the fixture: the values as the program expands them.
+      same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
+      same mydestination ""; same relay_domains ""; same smtpd_relay_restrictions reject_unauth_destination
+      same smtpd_tls_auth_only yes; same milter_default_action tempfail; same smtpd_sasl_auth_enable no
+      echo "$(wc -l </tmp/n) parameters, $(wc -l </tmp/m) services, $(wc -l </tmp/p) overrides, $lines table lines"
+    ' >"$out/postfix.txt" 2>&1 || { cat "$out/postfix.txt" >&2; fail "$name: Postfix does not accept the rendered configuration"; }
+  echo "PASS $name: postconf and postfix check accept the rendered Postfix configuration ($(tail -1 "$out/postfix.txt"))"
+
+  # ---- Dovecot, as the user of its image.
+  docker run "${hardened[@]}" --name "$run-dovecot" --user 1000:1000 -e HOME=/tmp --tmpfs /run:size=16m,mode=0750,uid=1000,gid=1000 \
+    -v "$PWD/$tree/dovecot:/revision/current/dovecot:ro" -v "$work/secrets:/secrets:ro" --entrypoint /bin/sh "$dovecot" -euc '
+      c=/revision/current/dovecot/dovecot.conf
+      doveconf -c "$c" -n >/tmp/n 2>/tmp/n.err || echo "doveconf failed" >>/tmp/n.err
+      [ ! -s /tmp/n.err ] || { echo "doveconf reported:"; while read -r line; do echo "$line"; done </tmp/n.err; exit 1; }
+      same() { [ "$(doveconf -c "$c" -h "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
+      same ssl required; same auth_allow_cleartext no; same auth_mechanisms plain; same protocols "imap lmtp"
+      same sieve_plugins ""; same ssl_min_protocol TLSv1.2; same sieve_extensions "fileinto mailbox imap4flags"
+      scripts=0
+      for script in /revision/current/dovecot/sieve/*.sieve /revision/current/dovecot/sieve/domain/*.sieve /revision/current/dovecot/sieve/mailbox/*.sieve; do
+        [ -e "$script" ] || continue
+        sievec -c "$c" "$script" /tmp/compiled.svbin >/tmp/sievec 2>&1 && [ ! -s /tmp/sievec ] || { echo "sievec $script:"; while read -r line; do echo "$line"; done </tmp/sievec; exit 1; }
+        scripts=$((scripts + 1))
+      done
+      # A rendered hash is one the program verifies. The credential is the synthetic one of the fixtures, by its mailbox.
+      hashes=0
+      while IFS=: read -r address hash; do
+        doveadm -c "$c" pw -t "$hash" -p "synthetic-credential-${address%%@*}" >/tmp/pw 2>&1 || { echo "the hash of $address is not verified"; exit 1; }
+        if doveadm -c "$c" pw -t "$hash" -p "another-synthetic-credential" >/tmp/pw 2>&1; then echo "the hash of $address verifies anything"; exit 1; fi
+        hashes=$((hashes + 1))
+      done </revision/current/dovecot/passwd
+      echo "$scripts scripts compiled, $hashes hashes verified"
+    ' >"$out/dovecot.txt" 2>&1 || { cat "$out/dovecot.txt" >&2; fail "$name: Dovecot does not accept the rendered configuration"; }
+  echo "PASS $name: doveconf, sievec and doveadm pw accept the rendered Dovecot configuration ($(tail -1 "$out/dovecot.txt"))"
+
+  # ---- Rspamd, as the user of its image.
+  docker run "${hardened[@]}" --name "$run-rspamd" --user 11333:11333 --tmpfs /var/lib/rspamd:size=64m,mode=0750,uid=11333,gid=11333 \
+    -v "$PWD/$tree/rspamd:/revision/current/rspamd:ro" -v "$work/secrets:/secrets:ro" --entrypoint /bin/sh "$rspamd" -euc '
+      c=/revision/current/rspamd/rspamd.conf
+      rspamadm configtest -c "$c" >/tmp/test 2>&1 || { cat /tmp/test; exit 1; }
+      grep -qx "syntax OK" /tmp/test || { cat /tmp/test; exit 1; }
+      rspamadm configdump -m -c "$c" 2>/dev/null | grep "^Modules " >/tmp/modules
+      cat /tmp/modules
+    ' >"$out/rspamd.txt" 2>&1 || { cat "$out/rspamd.txt" >&2; fail "$name: Rspamd does not accept the rendered configuration"; }
+  enabled=$(sed -n 's/^Modules enabled: *//p' "$out/rspamd.txt" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
+  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing regexp "; else expected="dkim regexp "; fi
+  [ "$enabled" = "$expected" ] || fail "$name: Rspamd enables \"$enabled\", the template turns on \"$expected\""
+  for off in rbl fuzzy_check gpt url_redirector external_services history_redis; do
+    case " $enabled" in *" $off "*) fail "$name: Rspamd enables $off, which the first slice keeps off" ;; esac
+  done
+  for state in explicitly "no Redis" experimental failed; do
+    [ -z "$(sed -n "s/^Modules disabled ($state): *//p" "$out/rspamd.txt" | tr -d ' ')" ] || fail "$name: Rspamd reports modules disabled ($state)"
+  done
+  echo "PASS $name: rspamadm configtest accepts the rendered Rspamd configuration; enabled modules: $enabled"
+done
+echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network and without starting mail service"

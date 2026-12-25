@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::{Actor, blocking, secret::Credential};
 
+pub mod a;
 #[cfg(test)]
 mod contract;
 #[cfg(test)]

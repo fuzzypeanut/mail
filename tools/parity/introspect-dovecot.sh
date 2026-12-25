@@ -4,6 +4,7 @@
 #   static  write raw introspection output to /out (no daemon)
 #   serve   write a throwaway configuration with a test certificate generated here, then run Dovecot in the foreground
 #   probe   (docker exec into the serving container) record what the listeners advertise before and after TLS and login
+#   mechanisms  ask the auth service, one candidate name at a time, whether it has that sign-in mechanism
 set -eu
 o=/out
 min=/tmp/inventory-min.conf
@@ -95,6 +96,90 @@ static() {
       echo "unknown $name"
     fi
   done </tmp/sieve-candidates.txt >"$o/sieve-candidates.txt"
+
+  # PRD 0093 E-4. Password scheme names, as doveadm lists them.
+  doveadm pw -l >"$o/password-schemes.txt" 2>/dev/null
+  # A section candidate is a setting name or any leading part of one that ends before an underscore. doveconf is given
+  # a configuration with one empty section of that name and decides: taken with a name (also when it then misses a
+  # setting such a section must have, or fails a later check after printing the section), taken only without a name, or
+  # not a section. One candidate makes doveconf abort on the section name used as a value; that is reported as crashed
+  # and nothing is concluded from it. The shell's own notice of the abort is discarded.
+  doveconf -c "$min" -a 2>/dev/null | while read -r name rest; do
+    case $name in [a-z]*) ;; *) continue ;; esac
+    case $name in *[!a-z0-9_]*) continue ;; esac
+    old=$IFS; IFS=_
+    # Split on purpose; the name holds only a-z, 0-9 and _.
+    # shellcheck disable=SC2086
+    set -- $name
+    IFS=$old
+    prefix=
+    for word; do prefix=${prefix:+${prefix}_}$word; echo "$prefix"; done
+  done >/tmp/section-candidates.txt
+  seen=" "
+  while read -r name; do
+    case $seen in *" $name "*) continue ;; esac
+    seen="$seen$name "
+    { while IFS= read -r line; do printf '%s\n' "$line"; done <"$min"; printf '%s inventory_probe {\n}\n' "$name"; } >/tmp/section.conf
+    status=0
+    reply=$(doveconf -c /tmp/section.conf -n 2>&1) || status=$?
+    if [ "$status" = 0 ]; then
+      echo "named $name"
+    elif [ "$status" -gt 128 ]; then
+      echo "crashed $name"
+    else
+      case $reply in
+        *"must not have a section name"*) echo "nameless $name" ;;
+        *"Named filter $name is required to have "*) echo "named $name" ;;
+        *"Unknown section name: $name"* | *"Setting $name cannot be used as a section"* | \
+          *"Setting $name cannot have a value for the section"* | *"$name value can't be changed once set"*) echo "unknown $name" ;;
+        *"
+$name inventory_probe {
+"*) echo "named $name" ;;
+        *) echo "failed $name" ;;
+      esac
+    fi
+  done </tmp/section-candidates.txt >"$o/section-candidates.txt" 2>/dev/null
+}
+
+mechanisms() {
+  # Candidates are the upper-case words found in the auth program and its modules (written to /out by the host from the
+  # exported image), plus one control name that must come back unknown. The auth service decides: with a name it does not
+  # have it stops with "Unknown authentication mechanism"; with one it has, the listener greets, or auth stops for
+  # another reason (a mechanism that needs configuration this throwaway instance lacks). The image has no sleep, so nc
+  # with a one-second read timeout is the wait. Loopback only, in a container without a network.
+  read -r first </etc/dovecot/dovecot.conf
+  { while read -r name; do echo "$name"; done <"$o/auth-mechanism-candidates.txt"; echo INVENTORY-NO-SUCH-MECHANISM; } >/tmp/mechanisms.txt
+  while read -r name; do
+    case $name in "" | *[!A-Z0-9-]*) continue ;; esac
+    {
+      printf '%s\n' "$first"
+      echo '!include /etc/dovecot/dovecot.conf'
+      echo 'protocols = imap'
+      echo "auth_mechanisms = $name"
+      echo "log_path = $probe.log"
+    } >"$probe.conf"
+    : >"$probe.log"
+    verdict=failed
+    if USER_PASSWORD='{PLAIN}unused' dovecot -c "$probe.conf" 2>/dev/null; then
+      # The login service holds a connection until auth answers, and only then greets with its capabilities.
+      for _ in 1 2 3 4 5 6; do
+        reply=$(nc -w 1 127.0.0.1 31143 </dev/null 2>/dev/null) || true
+        log=
+        while IFS= read -r line; do log="$log$line
+"; done <"$probe.log"
+        case $log in
+          *"auth: Fatal: Unknown authentication mechanism '$name'"*) verdict=unknown ;;
+          *"auth: Fatal: "*) verdict=known ;;
+          *) case $reply in *"[CAPABILITY "*) verdict=known ;; esac ;;
+        esac
+        [ "$verdict" = failed ] || break
+      done
+      doveadm -c "$probe.conf" stop >/dev/null 2>&1 || true
+      # Wait for the listener to go before the next instance starts.
+      while nc -z 127.0.0.1 31143 2>/dev/null; do :; done
+    fi
+    echo "$verdict $name"
+  done </tmp/mechanisms.txt >"$o/auth-mechanisms.txt"
 }
 
 serve() {
@@ -143,5 +228,6 @@ case ${1:-static} in
   static) static ;;
   serve) serve ;;
   probe) probe ;;
-  *) echo "usage: $0 [static|serve|probe]" >&2; exit 2 ;;
+  mechanisms) mechanisms ;;
+  *) echo "usage: $0 [static|serve|probe|mechanisms]" >&2; exit 2 ;;
 esac
