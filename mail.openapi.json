@@ -705,7 +705,41 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "properties": {
+          "blockedBy": {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "levels",
+            "entries"
+           ],
+           "description": "Only for a message in Junk (PRD 0067 B-8): the levels whose blocked senders match one of its From addresses now. The server's and the organization's lists count only for a mailbox in the mail domains. The personal list is the mailbox owner's: only the owner is told that it matches, with the owner's own matching entries. Entries of the server and the organization are never returned.",
+           "properties": {
+            "levels": {
+             "type": "array",
+             "uniqueItems": true,
+             "maxItems": 3,
+             "items": {
+              "enum": [
+               "server",
+               "organization",
+               "personal"
+              ]
+             }
+            },
+            "entries": {
+             "type": "array",
+             "description": "The reader's own personal entries that match. Empty unless levels has personal.",
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            }
+           }
+          }
+         }
         }
        }
       }

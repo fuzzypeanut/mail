@@ -109,9 +109,54 @@ impl Lists {
     }
 }
 
+/// What the reader of a message in Junk is told (B-8): the levels that block it now, and nothing else about the lists
+/// of the server and the organization. The personal list is the mailbox owner's (B-5): only the owner is told that it
+/// blocks the message, with the owner's own entries that do. Another reader of a shared mailbox learns nothing about it.
+pub fn shown(found: &[(Level, String)], owner: bool) -> serde_json::Value {
+    let has = |level| found.iter().any(|(at, _)| *at == level);
+    let mut levels = Vec::new();
+    if has(Level::Server) { levels.push("server") }
+    if has(Level::Organization) { levels.push("organization") }
+    if owner && has(Level::Personal) { levels.push("personal") }
+    let entries: Vec<&str> = found.iter().filter(|(level, _)| owner && *level == Level::Personal).map(|(_, entry)| entry.as_str()).collect();
+    serde_json::json!({"levels": levels, "entries": entries})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-8: the answer names levels; of the entries it holds only the owner's own.
+    #[test]
+    fn a_reader_is_told_the_levels_and_only_the_owners_own_entries() {
+        let lists = Lists::new(vec!["server.example".into(), "both.example".into()], vec!["organization.example".into(), "both.example".into()],
+            vec!["x@server.example".into(), "mine.example".into()]);
+        let all = lists.blocking(["x@server.example", "y@mail.organization.example", "z@mine.example"]);
+        assert_eq!(shown(&all, true), serde_json::json!({"levels": ["server", "organization", "personal"], "entries": ["mine.example", "x@server.example"]}));
+        // A delegate of a shared mailbox: the owner's personal list is not theirs to see.
+        assert_eq!(shown(&all, false), serde_json::json!({"levels": ["server", "organization"], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["z@mine.example"]), false), serde_json::json!({"levels": [], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["q@both.example"]), true), serde_json::json!({"levels": ["server", "organization"], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["q@other.example"]), true), serde_json::json!({"levels": [], "entries": []}));
+    }
+
+    /// B-13: the check itself, for 500 new messages against 10,000 server, 10,000 organization and 1,000 personal entries.
+    /// A synchronization builds the lists once and then looks every From address up in them.
+    #[test]
+    fn checking_500_messages_against_21000_entries_takes_far_less_than_a_second() {
+        let list = |level: &str, entries: usize| (0..entries).map(|n| format!("{level}{n}.blocked.example")).collect::<Vec<_>>();
+        let levels = Layers { server: Some(list("server", 10_000)), organization: Some(list("organization", 10_000)), personal: Some(list("personal", 1_000)) };
+        // Two From addresses each, with names several labels deep; every 50th message is from a blocked domain.
+        let messages: Vec<[String; 2]> = (0..500).map(|m| [format!("sender{m}@mail.news.sender{}.example", m % 97),
+            if m % 50 == 0 { format!("x@deep.organization{m}.blocked.example") } else { format!("second{m}@other{m}.example") }]).collect();
+        let started = std::time::Instant::now();
+        let lists = Lists::from_levels(levels);
+        let blocked = messages.iter().filter(|from| !lists.blocking(from.iter().map(String::as_str)).is_empty()).count();
+        let elapsed = started.elapsed();
+        assert_eq!(blocked, 10);
+        println!("MEASURE checking 500 messages against 21,000 entries took {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "checking 500 messages against 21,000 entries took {elapsed:?}");
+    }
 
     fn blocks(value: &str, sender: &str) -> bool {
         !Lists::new(vec![], vec![], vec![entry(value).expect(value)]).blocking([sender]).is_empty()
@@ -161,6 +206,24 @@ mod tests {
         }
         assert_eq!(entry("a@Spammer.com\u{3002}").as_deref(), Some("a@spammer.com"));
         assert_eq!(entry(" Bücher.Example. ").as_deref(), Some("xn--bcher-kva.example"));
+    }
+
+    /// The module asks before it blocks a widely used provider's domain (B-7), and asks about the stored form of what
+    /// the member chose. That holds only if every spelling of a domain has one stored form, and if the service stores
+    /// that form as it is when the module sends it.
+    #[test]
+    fn every_spelling_of_a_domain_has_one_stored_form_which_is_stored_as_it_is() {
+        for spelled in ["gmail.com", "GMAIL.COM", " Gmail.Com. ", "\u{ff47}\u{ff4d}\u{ff41}\u{ff49}\u{ff4c}.com", "\u{ff27}\u{ff2d}\u{ff21}\u{ff29}\u{ff2c}\u{3002}\u{ff43}\u{ff4f}\u{ff4d}",
+            "gmail\u{3002}com", "gmail\u{ff0e}com", "gmail\u{ff61}com", "g\u{ad}mail.com"] {
+            assert_eq!(entry(spelled).as_deref(), Some("gmail.com"), "{spelled:?}");
+        }
+        assert_eq!(entry("test@\u{ff47}\u{ff4d}\u{ff41}\u{ff49}\u{ff4c}.com").as_deref(), Some("test@gmail.com"));
+        assert_eq!(entry("Test@gmail\u{3002}com").as_deref(), Some("test@gmail.com"));
+        for stored in ["gmail.com", "mail.gmail.com", "mail.bulkmail.test", "a-b.c-d.example", "163.com", "t-online.de", "xn--bcher-kva.example"] {
+            assert_eq!(entry(stored).as_deref(), Some(stored));
+        }
+        // A Punycode label is not another way to write an ASCII name.
+        assert_eq!(entry("xn--gmail-.com"), None);
     }
 
     #[test]
