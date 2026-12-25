@@ -103,7 +103,8 @@ jobs:
             | jq '.features."containerd-snapshotter" = true' >"$RUNNER_TEMP/daemon.json"
           sudo install -m 0644 "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
           sudo systemctl restart docker
-          docker info --format '{{.DriverStatus}}'
+          # The same test the harness makes (tests/engine-a/harness.sh), so a runner that did not switch fails here.
+          docker info --format '{{.DriverStatus}}' | tee /dev/stderr | grep -q io.containerd.snapshotter
       - name: PRD 0093 Engine A test harness and smoke cases
         # The three Engine A workloads, a synthetic peer and a test resolver on one internal network with no published
         # port, with a hand-written fixture revision: refusals before start, five smoke cases, the hardening profile

@@ -133,6 +133,8 @@ case ${1:-} in
     # The Postfix image, from the pinned inputs: the build fails if a package differs from its recorded hash. It is
     # pushed from inside the test network to the registry there, and recorded for this run.
     # No attestation beside the image: what is pushed and recorded is one image manifest (push.py refuses anything else).
+    # BuildKit adds a provenance attestation by default and would write an index; the variable turns that off and,
+    # unlike --provenance=false, is also accepted by the classic builder, which never writes one.
     BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker build -q --platform "$platform" -t "$built:build" -f "$root/tools/parity/postfix.Dockerfile" "$root/tools/parity" \
       >"$state/out/build.txt" 2>&1 || { cat "$state/out/build.txt" >&2; fail "the Postfix image could not be built from the pinned inputs"; }
     docker save -o "$state/postfix.tar" "$built:build"
