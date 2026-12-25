@@ -1360,6 +1360,44 @@ try {
     assert.equal((await shown())[1].options.body, 'Notify after opting in again')
     pass('opting out stopped notifications; opting in again resumed them')
 
+    // PRD 0067 B-2: new mail from a blocked sender causes no notification. Notifications are on, the browser allows them
+    // and the page is in the background. The blocked message arrives first and is waited for until Mail has it in Junk;
+    // the notification for the message after it shows that the page kept deciding about new mail.
+    {
+      const route = '/api/v1/plugins/org.fuzzypeanut.mail', setting = 'org.fuzzypeanut.mail.blocked-senders'
+      const block = entries => watch.evaluate(async ({route, setting, entries}) => {
+        const headers = {'X-FP-Organization': 'org-first'}
+        const {revision} = await (await fetch(route + '/settings/personal', {headers})).json()
+        return (await fetch(route + '/settings/personal', {method: 'PUT', headers: {...headers, 'Content-Type': 'application/json'},
+          body: JSON.stringify({revision, requestId: crypto.randomUUID(), values: {[setting]: entries}})})).status
+      }, {route, setting, entries})
+      const inJunk = subject => watch.evaluate(async ({route, subject}) => {
+        const headers = {'X-FP-Organization': 'org-first'}
+        const junk = (await (await fetch(route + '/folders', {headers})).json()).items.find(folder => folder.role === 'junk')
+        if (!junk) return false
+        const found = await (await fetch(`${route}/messages?folder=${junk.id}&limit=100`, {headers})).json()
+        return found.items.some(item => item.subject === subject)
+      }, {route, subject})
+      assert.equal(await block(['notify-blocked.test']), 200)
+      const blocked = 'Notify from a blocked sender'
+      assert.equal((await watch.request.post(origin + '/fixture/deliver', {data: {subject: blocked, body: `Private body of ${blocked}`,
+        from: ['Blocked Sender <x@notify-blocked.test>']}})).status(), 204)
+      await wait(async () => {
+        await watch.getByRole('button', {name: 'Check for new mail'}).click()
+        await watch.waitForTimeout(1500)
+        return inJunk(blocked)
+      }, 150)
+      await arrive('Notify after the blocked sender')
+      await watch.waitForFunction(() => window.__fpNotify.shown.length === 3)
+      const all = await shown()
+      assert.equal(all[2].options.body, 'Notify after the blocked sender')
+      assert.ok(!all.some(note => note.title === 'Blocked Sender' || note.options.body === blocked),
+        'the blocked message raised no notification')
+      assert.equal(await watch.locator('.mail-row', {hasText: blocked}).count(), 0, 'the blocked message is not in the Inbox')
+      assert.equal(await block([]), 200)
+      pass('with notifications on, new mail from a blocked sender went to Junk without a notification, and the message after it raised one')
+    }
+
     // run.sh installs a real Authorization policy without Alice when asked.
     const refused = watch.waitForResponse(response => response.url().includes('/plugins/org.fuzzypeanut.mail/') && response.status() === 403,
       {timeout: 180000})
@@ -1371,7 +1409,7 @@ try {
     await refused
     await deliver('Notify after access withdrawn')
     await watch.waitForTimeout(45000)
-    assert.equal((await shown()).length, 2, 'no notification after Mail access was withdrawn')
+    assert.equal((await shown()).length, 3, 'no notification after Mail access was withdrawn')
     assert.equal(await watch.locator('.mail-row', {hasText: 'Notify after access withdrawn'}).count(), 0)
     await context.close()
     pass('after Authorization withdrew Mail access, requests were refused and new mail raised no notification')

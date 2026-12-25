@@ -3036,6 +3036,30 @@ def levels_limit():
     submit_raw(old, HOME)
     settled(home)
     target = wait(lambda: find(home, "Old private report") or settled(home) and None, "the old message", 120)
+    # B-14 for a new server limit: a mailbox of Alice's in org-second, which never has a limit of its own in this phase,
+    # holds a message of 27 days. Its content is downloaded before any limit exists.
+    elsewhere = "limit-second@private.test"
+    there = connect(elsewhere, **second)["id"]
+    submit_raw((f"From: Bob Example <bob@example.test>\r\nTo: {elsewhere}\r\nSubject: Old report elsewhere\r\nMessage-ID: <{uuid4()}@example.test>\r\n"
+                f"Date: {email.utils.format_datetime(email.utils.localtime() - __import__('datetime').timedelta(days=27))}\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n\r\nSynthetic quince figures\r\n").encode(), elsewhere)
+    settled(there, **second)
+    far = wait(lambda: find(there, "Old report elsewhere", **second) or settled(there, **second) and None, "the old message in org-second", 120)
+    cached_there = lambda: api("GET", "/messages", params={"view": "all", "q": "quince"}, **second)["items"]
+    assert api("GET", "/message", params={"id": far["id"]}, **second)["body"]["text"].startswith("Synthetic quince figures") and cached_there()
+    def at_server(address, password):
+        """Every message in the mailbox's Inbox on the mail server, with its flags: (UID, flags, size)."""
+        connection = imaplib.IMAP4_SSL("mail", 3993, ssl_context=server_tls())
+        connection.login(address, password)
+        try:
+            assert connection.select("INBOX", readonly=True)[0] == "OK"
+            _, fetched = connection.uid("FETCH", "1:*", "(FLAGS RFC822.SIZE)")
+            # \Recent belongs to an IMAP session, not to the message.
+            return sorted(part.decode().replace("\\Recent", "").replace("( ", "(").replace(" )", ")") for part in fetched if part)
+        finally:
+            connection.logout()
+    server_before = {HOME: at_server(HOME, "home-secret"), elsewhere: at_server(elsewhere, "race-secret")}
+    assert len(server_before[elsewhere]) == 1 and not any("Deleted" in line for lines in server_before.values() for line in lines), server_before
     cached = lambda: api("GET", "/messages", params={"view": "all", "q": "marmalade"})["items"]
     assert api("GET", "/message", params={"id": target["id"]})["body"]["text"].startswith("Synthetic marmalade figures") and cached()
     assert account_status(account)["retentionDays"] == 30 and account_status(home)["retentionDays"] is None
@@ -3050,6 +3074,7 @@ def levels_limit():
     assert change(ORGANIZATION, {RETENTION: {"max": 60}}, **olivia)["values"][RETENTION] == {"max": 60}
     time.sleep(40)
     assert cached(), "content within the limit was removed"
+    assert cached_there(), "content within the server's limit was removed in another organization"
     assert change(ORGANIZATION, {RETENTION: {"max": 20}}, **olivia)["values"][RETENTION] == {"max": 20}
     # A server limit below an organization's stored one needs the server administrator's confirmation (levels_confirm).
     before = api("GET", SERVER)
@@ -3081,6 +3106,19 @@ def levels_limit():
     assert "Old private report" in subjects_at(HOME, "home-secret")
     assert api("GET", "/message", params={"id": target["id"]})["body"]["text"].startswith("Synthetic marmalade figures")
     print("PASS downloaded content older than a new organization limit was removed from Mail only; the message stayed on the mail server")
+    # The server's limit is 25 days now and org-second has none: the content of 27 days goes there too, by the server's
+    # limit alone. Its header stays listed, and the message can be read again from the mail server.
+    wait(lambda: cached_there() == [], "the content older than the new server limit to be removed", 120)
+    assert find(there, "Old report elsewhere", **second)["id"] == far["id"], "the message is no longer listed"
+    # Nothing was removed, marked deleted or otherwise changed on the mail server, in either mailbox.
+    assert {HOME: at_server(HOME, "home-secret"), elsewhere: at_server(elsewhere, "race-secret")} == server_before, server_before
+    assert "Old report elsewhere" in subjects_at(elsewhere, "race-secret")
+    assert api("GET", "/message", params={"id": far["id"]}, **second)["body"]["text"].startswith("Synthetic quince figures")
+    revision = [a for a in api("GET", "/accounts", **second)["items"] if a["id"] == there][0]["revision"]
+    api("DELETE", "/accounts", params={"id": there}, headers={"If-Match": f'"{revision}"'}, **second)
+    assert "Old report elsewhere" in subjects_at(elsewhere, "race-secret"), "removing the account from Mail removed mail from the server"
+    print("PASS downloaded content older than a new server limit was removed from Mail only, in an organization without a limit of its own: the"
+          " message stayed listed and readable, and no message on the mail server was removed or changed in either mailbox")
 
 def levels_inherited():
     """A value set above a member reaches them until they make a choice of their own, and saving the preferences document

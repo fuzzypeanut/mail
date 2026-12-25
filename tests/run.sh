@@ -625,6 +625,70 @@ row sent, draft gone 2: relayed true none no draft
 row unknown elsewhere 1: cancelled false none submitted
 row unknown elsewhere 2: unknown true none submitted"
 echo 'PASS the upgrade cancels failed attempts of messages that were sent from another account, unlocks interrupted drafts and keeps edited ones apart'
+# PRD 0067 B-14: existing preferences keep their values. Every migration up to 0011 builds the schema of the version before
+# the settings levels in this session's temporary schema, rows are stored as that version left them, and the migrations
+# from 0012 on run over them, in a transaction that is rolled back.
+before_levels() { [[ "$(basename "$1")" < 0012 ]]; }
+kept=$({ cat <<'SQL'
+BEGIN;
+-- Every table of the migrations below is made in this session's temporary schema and is gone with the transaction.
+SET LOCAL search_path TO pg_temp;
+SQL
+for migration in "$tests"/../migrations/*.sql; do if before_levels "$migration"; then cat "$migration"; echo; fi; done
+cat <<'SQL'
+-- Rows as a version before PRD 0067 left them (schema 0011): two members' preferences, accounts with and without a
+-- retention period, rules, and a cached message.
+INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,username,retention_days) VALUES
+    ('org-old','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-0000000000a1','Old One','one@old.test','fixture','mail',993,'tls','mail',465,'tls','one@old.test',3650),
+    ('org-old','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-0000000000a2','Old Two','two@old.test','fixture','mail',993,'tls','mail',465,'tls','two@old.test',NULL),
+    ('org-old','00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-0000000000a3','Old Three','three@old.test','fixture','mail',993,'tls','mail',465,'tls','three@old.test',7);
+INSERT INTO preference (organization,actor,revision,value) VALUES
+    ('org-old','00000000-0000-4000-8000-000000000001',7,'{"markRead": false, "advanceAfterAction": false, "undoSeconds": 30, "notifications": true,
+        "defaultAccount": "00000000-0000-4000-8000-0000000000a2", "signatures": [{"id": "00000000-0000-4000-8000-0000000000b1", "name": "Old", "text": "SYNTHETIC OLD SIGNATURE"}],
+        "accountSignatures": {"*": "00000000-0000-4000-8000-0000000000b1"}, "templates": [{"id": "00000000-0000-4000-8000-0000000000c1", "name": "Old", "subject": "Old", "html": "<p>Old</p>"}]}'),
+    ('org-old','00000000-0000-4000-8000-000000000002',1,'{"markRead": true, "advanceAfterAction": true, "undoSeconds": 0, "notifications": false,
+        "defaultAccount": null, "signatures": [], "accountSignatures": {}, "templates": []}');
+INSERT INTO rule_set (account_id,revision,rules) VALUES ('00000000-0000-4000-8000-0000000000a1',3,
+    '[{"id": "00000000-0000-4000-8000-0000000000d1", "name": "Old rule", "enabled": true, "matching": "all", "conditions": [{"field": "from", "op": "is", "value": "x@spam.test"}], "actions": {"star": true}}]');
+INSERT INTO folder (account_id,id,name,display_name,role) VALUES ('00000000-0000-4000-8000-0000000000a1','00000000-0000-4000-8000-0000000000f1','INBOX','Inbox','inbox');
+INSERT INTO message (account_id,folder_id,id,uidvalidity,uid,thread_key,subject,from_address,sent_at,body_state) VALUES
+    ('00000000-0000-4000-8000-0000000000a1','00000000-0000-4000-8000-0000000000f1','00000000-0000-4000-8000-0000000000e1',1,1,'t','Old message','x@spam.test',clock_timestamp() - interval '3000 days','cached');
+INSERT INTO message_body (message_id,raw) VALUES ('00000000-0000-4000-8000-0000000000e1','old');
+CREATE TEMP TABLE before_preference ON COMMIT DROP AS SELECT organization, actor, revision, value::text AS value FROM preference;
+CREATE TEMP TABLE before_account ON COMMIT DROP AS SELECT id, revision, retention_days FROM account;
+CREATE TEMP TABLE before_rules ON COMMIT DROP AS SELECT account_id, revision, rules::text AS rules FROM rule_set;
+SQL
+for migration in "$tests"/../migrations/*.sql; do if ! before_levels "$migration"; then cat "$migration"; echo; fi; done
+cat <<'SQL'
+SELECT 'row preferences: ' || (SELECT count(*) FROM preference) || ' kept, ' || (SELECT count(*) FROM preference p JOIN before_preference b
+        ON b.organization=p.organization AND b.actor=p.actor AND b.revision=p.revision AND b.value=p.value::text) || ' unchanged';
+SELECT 'row values of ' || right(actor::text, 1) || ': ' || concat_ws(' ', value->>'markRead', value->>'advanceAfterAction', value->>'undoSeconds', value->>'notifications',
+        coalesce(right(value->>'defaultAccount', 2), 'none'), jsonb_array_length(value->'signatures'), jsonb_array_length(value->'templates')) FROM preference ORDER BY actor;
+SELECT 'row accounts: ' || (SELECT count(*) FROM account a JOIN before_account b ON b.id=a.id AND b.revision=a.revision AND b.retention_days IS NOT DISTINCT FROM a.retention_days)
+    || ' unchanged, days ' || (SELECT string_agg(coalesce(retention_days::text, 'none'), ' ' ORDER BY email) FROM account);
+SELECT 'row rules: ' || (SELECT count(*) FROM rule_set r JOIN before_rules b ON b.account_id=r.account_id AND b.revision=r.revision AND b.rules=r.rules::text) || ' unchanged';
+-- Nothing is set at any level after the upgrade, so nothing limits, blocks or overrides what a member had.
+SELECT 'row levels: ' || (SELECT string_agg(concat_ws(' ', level, quote_literal(organization), revision, blocked_senders_set, domains_set, coalesce(retention_max::text, 'none'),
+        coalesce(notifications::text, 'none'), notifications_locked), '; ') FROM level_setting) || ', entries ' || (SELECT count(*) FROM level_entry)
+    || ', personal ' || (SELECT count(*) FROM personal_setting) || '+' || (SELECT count(*) FROM personal_blocked_sender);
+SELECT 'row messages: ' || (SELECT concat_ws(' ', count(*), count(*) FILTER (WHERE blocked), count(*) FILTER (WHERE junk_tried_at IS NOT NULL), count(*) FILTER (WHERE rules_applied),
+        count(*) FILTER (WHERE body_state='cached')) FROM message) || ', bodies ' || (SELECT count(*) FROM message_body);
+-- The retention job's own condition (src/sync.rs): only the member's own choice counts while no level has a limit.
+SELECT 'row content past its period: ' || (SELECT count(*) FROM message m JOIN account a ON a.id=m.account_id
+        LEFT JOIN level_setting s ON s.level='server' AND s.organization='' LEFT JOIN level_setting o ON o.level='organization' AND o.organization=a.organization
+    WHERE m.sent_at < clock_timestamp() - make_interval(days => least(a.retention_days, s.retention_max, o.retention_max)));
+ROLLBACK;
+SQL
+} | as_owner | grep '^row ')
+expect 'the rows of an earlier version after the settings migrations' "$kept" "row preferences: 2 kept, 2 unchanged
+row values of 1: false false 30 true a2 1 1
+row values of 2: true true 0 false none 0 0
+row accounts: 3 unchanged, days 3650 7 none
+row rules: 1 unchanged
+row levels: server '' 0 f f none none f, entries 0, personal 0+0
+row messages: 1 0 0 1 1, bodies 1
+row content past its period: 0"
+echo 'PASS the settings migrations left existing preferences, retention periods and rules as they were, set nothing at any level, blocked no existing message and removed no downloaded content (B-14)'
 # PRD 0064: requests and the delivery worker use the same send permission.
 run_phase authority_table
 run_phase authority_withdrawn
