@@ -263,6 +263,12 @@ async fn main() -> Result<()> {
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());
+    // PRD 0093: with an engine selected, what Mail committed and the engine was not told, or did not acknowledge,
+    // before the last stop is replayed now. Without one this does nothing: no engine is the default.
+    if app.engine.is_some() {
+        let app = app.clone();
+        tokio::spawn(async move { let _ = hosting::Hosting::of(&app).reconcile().await; });
+    }
     let router = Router::new()
         .route(&route("/providers"), get(accounts::providers))
         .route(&route("/accounts"), get(accounts::list).post(accounts::create).put(accounts::update).delete(accounts::remove))

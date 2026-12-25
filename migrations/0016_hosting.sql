@@ -165,3 +165,62 @@ CREATE INDEX hosted_delivery_mailbox ON hosted_delivery (organization, mailbox_i
 -- The audit record of an engine operation also names the configuration revision (PRD 0093, "Audit"). Earlier records
 -- and those of every other operation have none.
 ALTER TABLE mail_audit ADD COLUMN revision bigint;
+
+-- Review of the hosting state (PRD 0093, the acknowledgement of a revision). The statements from here on were added
+-- after the tables above and change nothing in them but what they name.
+
+-- The generation an engine acknowledged for a revision: its own number (engine_revision, above) and the content hash of
+-- the revision it made for that change. A revision is active only while every part of the engine reports that number
+-- with that hash in force, or a later pair in this organization's own record. A higher number alone proves nothing.
+ALTER TABLE hosting_revision ADD COLUMN engine_hash bytea CHECK (octet_length(engine_hash) = 32);
+
+-- Review of the hosting state (PRD 0093, durable intent). Mail commits what it wants before it asks an engine: the rows
+-- above, the revision as a target, and one row here. The engine's answer is recorded afterwards. A crash or a failed
+-- commit in between leaves a row that the reconciler replays (hosting::reconcile).
+
+-- A revision that an engine refused and Mail took back. It was never in force and is not one of the organization's
+-- revisions any more; its row stays, so that its number is never used again.
+ALTER TABLE hosting_revision DROP CONSTRAINT hosting_revision_state_check;
+ALTER TABLE hosting_revision ADD CONSTRAINT hosting_revision_state_check CHECK (state IN ('target', 'pending', 'active', 'refused'));
+
+-- The intent to tell the engine about one change: the operation, the revision it made, the identifier of the domain,
+-- mailbox or credential (for the organization's list of blocked senders, which has none, the nil identifier), and the administrator whom Authorization admitted for it. No name, address, secret, hash or
+-- content: what the engine is told is read from the tables above by the identifier. 'pending' means the engine is not
+-- known to have the change, and nothing treats it as in force; 'acknowledged' that the engine answered that it has it
+-- (for a revocation: confirmed it); 'refused' that the engine refused and Mail took the change back. outstanding: the
+-- engine was asked and its answer was not recorded, so it may have the change.
+CREATE TABLE hosting_intent (
+    organization text NOT NULL,
+    id uuid NOT NULL UNIQUE,
+    revision bigint NOT NULL,
+    operation text NOT NULL CHECK (operation IN ('hosting.domain.add', 'hosting.domain.verify', 'hosting.domain.disable', 'hosting.domain.remove',
+        'hosting.mailbox.create', 'hosting.mailbox.disable', 'hosting.mailbox.restore', 'hosting.mailbox.remove', 'hosting.credential.issue', 'hosting.credential.revoke',
+        'hosting.blocked.organization.set', 'hosting.blocked.personal.set', 'hosting.dkim.set')),
+    target uuid NOT NULL,
+    actor uuid NOT NULL,
+    state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'acknowledged', 'refused')),
+    outstanding boolean NOT NULL DEFAULT false,
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    settled_at timestamptz,
+    PRIMARY KEY (organization, id),
+    UNIQUE (organization, revision),
+    FOREIGN KEY (organization, revision) REFERENCES hosting_revision (organization, revision),
+    CHECK ((state = 'pending') = (settled_at IS NULL))
+);
+-- What the reconciler replays, in the order of the revisions.
+CREATE INDEX hosting_intent_unsettled ON hosting_intent (organization, revision) WHERE state = 'pending';
+
+-- What a change of an organization's blocked senders, a member's blocked senders or the name of a domain's DKIM key
+-- replaced: the list in its order, or the one name at position 0 (no row: there was none). Kept with the intent while it
+-- is pending and removed when it is settled. If the engine refuses the change, Mail puts the value back from these rows.
+-- The same kind of value as the tables it was read from, for the same organization, and never in an audit record.
+-- The server's sensitivity and blocked senders have no intent: they belong to no organization (PRD 0093, piece 8c-2).
+CREATE TABLE hosting_intent_before (
+    organization text NOT NULL,
+    id uuid NOT NULL,
+    position integer NOT NULL CHECK (position >= 0 AND position < 10000),
+    value text NOT NULL CHECK (value !~ '[[:space:][:cntrl:]]' AND length(value) BETWEEN 1 AND 320),
+    PRIMARY KEY (organization, id, position),
+    FOREIGN KEY (organization, id) REFERENCES hosting_intent (organization, id)
+);
