@@ -6,9 +6,11 @@
 //!   identifiers and never of the address. `passwd` holds a salted hash for each mailbox that may sign in, and no
 //!   line at all for one that may not.
 //! - Blocked senders are three scripts that run in order for each recipient: the server's list, the list of the
-//!   organization that hosts the recipient's domain (one file for each domain), and the member's own list. The first
-//!   that matches files the message as junk with its own keyword and ends the run. The scripts run for one recipient
-//!   at a time, so a message to recipients in two organizations is filed for each by that recipient's lists only.
+//!   organization that hosts the recipient's domain (one file for each domain), and the member's own list. Each
+//!   marks a message whose sender is on its list with the keyword of its level and files nothing, so the next one
+//!   still runs. The member's script, the last, files a marked message as junk once, with every keyword it was given
+//!   (PRD 0067 B-8: the reader shows every level that blocks a sender). The scripts run for one recipient at a time,
+//!   so a message to recipients in two organizations is marked and filed for each by that recipient's lists only.
 //! - No script includes another. The pinned Pigeonhole stops with a memory fault when it loads the saved binary of a
 //!   script that includes one (seen on 2026-12-24 with 2.4.5), so the include extension is not loaded at all.
 //! - A script uses three extensions and no other is loaded: none can run a program, send mail or read a file.
@@ -137,12 +139,19 @@ fn script(tree: &mut Tree, path: &str, text: String) -> Result<(), RenderError> 
 
 const REQUIRE: &str = "require [\"fileinto\", \"mailbox\", \"imap4flags\"];\n";
 
-/// One list: a sender on it is filed as junk with the keyword of its level, and no later script runs for this recipient.
+/// One list: a sender on it is marked with the keyword of its level. Nothing is filed here and the run goes on, so
+/// that the levels after this one mark the message too. The store keeps the marks from one script to the next.
 fn level(entries: &[&str], keyword: &str) -> Result<String, RenderError> {
     Ok(match listed(entries)? {
-        Some(test) => format!("if {test} {{\n addflag \"{keyword}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"),
+        Some(test) => format!("if {test} {{\n addflag \"{keyword}\";\n}}\n"),
         None => String::new(),
     })
+}
+
+/// The end of the member's script, which every mailbox has: a message that any level marked is filed as junk, once,
+/// with all its marks, and nothing after it runs.
+fn filed() -> String {
+    format!("if hasflag :is [{}] {{\n fileinto :create \"Junk\";\n stop;\n}}\n", KEYWORDS.map(|keyword| format!("\"{keyword}\"")).join(", "))
 }
 
 pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
@@ -275,7 +284,7 @@ sieve_script level3-mailbox {{
         script(tree, &format!("sieve/domain/{domain}.sieve"), format!("{REQUIRE}{}", level(entries, KEYWORDS[1])?))?;
     }
     for slot in &plan.slots {
-        let mut text = format!("{REQUIRE}{}", level(&slot.blocked, KEYWORDS[2])?);
+        let mut text = format!("{REQUIRE}{}{}", level(&slot.blocked, KEYWORDS[2])?, filed());
         // Blocked senders are filed before the spam verdict is looked at, and before any rule of the member's own.
         text.push_str(&format!("if header :is \"X-Spam\" \"Yes\" {{\n addflag \"{SPAM_KEYWORD}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"));
         script(tree, &format!("sieve/mailbox/{}.sieve", field(slot.address)?), text)?;

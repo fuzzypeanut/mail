@@ -1,6 +1,7 @@
 require ["fileinto", "mailbox", "imap4flags"];
 if anyof (
  address :is :all "from" [
+  "pest@all-levels.test",
   "seller@shop.test"
  ],
  address :is :domain "from" [
@@ -13,6 +14,4 @@ if anyof (
  address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_organization";
- fileinto :create "Junk";
- stop;
 }

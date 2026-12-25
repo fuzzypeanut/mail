@@ -18,6 +18,8 @@
 #             finds nothing; every line of every table is found again by postmap -q
 #   Dovecot   doveconf accepts the file without a warning and reports the settings sign-in depends on as rendered;
 #             sievec compiles every generated script; doveadm pw verifies a rendered hash against its synthetic credential
+#   Levels    sieve-test runs the server's, the organization's and the member's script in order for each sender and
+#             recipient of a fixture's senders.txt: one copy, in Junk with the keyword of every level that blocks it
 #   Matching  sieve-test runs the script rendered for each entry of the blocked-senders match table on each sender of
 #             that table, and files exactly the senders that Mail's own matching blocks (and the differences it names)
 #   Rspamd    rspamadm configtest accepts the file; configdump -m names as enabled only the modules the template turns
@@ -150,6 +152,55 @@ for tree in "${trees[@]}"; do
   done
   echo "PASS $name: rspamadm configtest accepts the rendered Rspamd configuration; enabled modules: $enabled"
 done
+# ---- Blocked senders, every level (PRD 0067 B-8): the three scripts of a recipient, run by the pinned store in the
+# order the configuration gives them, for each sender and recipient of the fixture's senders.txt. A copy is filed in
+# Junk once, with the keyword of every level whose list names the sender, or stays in the inbox without one.
+for tree in "${trees[@]}"; do
+  name=$(basename "$(dirname "$tree")")
+  [ -f "$fixtures/$name/senders.txt" ] || continue
+  rm -rf "$work/levels" && mkdir -p "$work/levels" && cp -r "$tree/dovecot" "$work/levels/dovecot"
+  number=0
+  while read -r sender wanted; do
+    case $sender in "" | "#"*) continue ;; esac
+    number=$((number + 1))
+    printf 'From: Sender <%s>\nTo: undisclosed-recipients:;\nSubject: levels %s\n\nSynthetic.\n' "$sender" "$number" >"$work/levels/$number.eml"
+    for copy in $wanted; do echo "$number ${copy%%=*} ${copy#*=}"; done
+  done <"$fixtures/$name/senders.txt" >"$work/levels/table.txt"
+  chmod -R a+rwX "$work/levels"
+  docker run "${hardened[@]}" --name "$run-dovecot" --user 1000:1000 -e HOME=/tmp --tmpfs /run:size=16m,mode=0750,uid=1000,gid=1000 \
+    -v "$work/levels/dovecot:/revision/current/dovecot" -v "$work/secrets/tls:/secrets/tls:ro" -v "$work/levels:/levels:ro" --entrypoint /bin/sh "$dovecot" -euc '
+      d=/revision/current/dovecot
+      copies=0; wrong=0; several=0
+      while read -r number recipient wanted; do
+        out=$(sieve-test -c "$d/dovecot.conf" -r "$recipient" -a "$recipient" -s "$d/sieve/server.sieve" -s "$d/sieve/domain/${recipient#*@}.sieve" \
+          "$d/sieve/mailbox/$recipient.sieve" "/levels/$number.eml" 2>&1) || { echo "$recipient, message $number: sieve-test failed"; echo "$out"; exit 1; }
+        last=${out##*Performed actions:}
+        got=
+        for keyword in fp_blocked_server fp_blocked_organization fp_blocked_personal fp_spam; do
+          case $last in *"\$$keyword"*) got="$got,\$$keyword" ;; esac
+        done
+        got=${got#,}
+        case $last in
+          *"folder: Junk"*"folder: Junk"*) got="twice in Junk $got" ;;
+          *"folder: Junk"*"folder: INBOX"* | *"folder: INBOX"*"folder: Junk"* | *"folder: Junk"*" * keep"*) got="Junk and inbox $got" ;;
+          *"folder: Junk"*) [ -n "$got" ] || got="Junk without a keyword" ;;
+          *"folder: INBOX"* | *" * keep"*) [ -z "$got" ] && got=- || got="inbox $got" ;;
+          *) got=unreadable ;;
+        esac
+        copies=$((copies + 1))
+        case $wanted in *,*) several=$((several + 1)) ;; esac
+        if [ "$got" != "$wanted" ]; then
+          wrong=$((wrong + 1))
+          read -r from <"/levels/$number.eml"
+          echo "$recipient, $from: expected $wanted, the store gives $got"
+        fi
+      done </levels/table.txt
+      [ "$wrong" = 0 ] || { echo "$wrong of $copies copies differ"; exit 1; }
+      echo "$copies copies, $several of them blocked at more than one level"
+    ' >"$work/levels.txt" 2>&1 || { cat "$work/levels.txt" >&2; fail "$name: the pinned store does not mark a blocked sender with every level that blocks it"; }
+  echo "PASS $name: every level that blocks a sender marks the recipient's copy, which is filed once ($(tail -1 "$work/levels.txt"))"
+done
+
 # ---- Blocked senders: the pinned store against Mail's own matching (PRD 0067 B-1, PRD 0093 E-13).
 # Each case of the match table is one entry and one From address. The unit tests hold the table to what src/blocking.rs
 # answers and each script to what the renderer writes for a mailbox whose own list holds that entry. Here the store

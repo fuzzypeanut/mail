@@ -273,8 +273,9 @@ def signed():
 def blocked():
     """For each blocked sender of the settings fixture the peer sends one message to a recipient in each organization
     in one SMTP session. A copy whose recipient has the sender on the server's, the organization's or the own list is
-    in Junk with the keyword of that level and no other; a copy whose recipient's lists do not name the sender is in
-    the inbox, whatever the other organization's lists say."""
+    in Junk once, with the keyword of every level that blocks the sender for that recipient and no other (PRD 0067
+    B-8: three levels, two or one); a copy whose recipient's lists do not name the sender is in the inbox, whatever the
+    other organization's lists say."""
     out, levels = {}, {"$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal", "$fp_spam"}
     known = {a[0]: a for a in ACCOUNTS}
     with open("/senders.txt") as f:
@@ -290,7 +291,7 @@ def blocked():
             expect(copies(known[address], subject, folder=folder) == 1, f"{address} does not hold the mail of {sender} in {folder}")
             expect(copies(known[address], subject, folder=other, wait=0) == 0, f"{address} holds the mail of {sender} in {other} too")
             flags, header = held(known[address], subject, folder)
-            expect(levels & set(flags) == ({keyword} - {"-"}), f"the copy of {address} from {sender} carries {flags}, expected {keyword}")
+            expect(levels & set(flags) == (set(keyword.split(",")) - {"-"}), f"the copy of {address} from {sender} carries {flags}, expected {keyword}")
             out[f"{sender} -> {address}"] = f"{folder} {keyword}"
     return out
 

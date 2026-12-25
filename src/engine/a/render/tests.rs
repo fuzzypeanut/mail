@@ -364,6 +364,40 @@ fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
 }
 
 #[test]
+fn every_level_marks_a_blocked_sender_and_only_the_members_script_files_it_once() {
+    // PRD 0067 B-8: the reader shows every level that blocks a sender. The server's and the organization's script only
+    // mark, so the scripts after them still run; the member's script, which every mailbox has, files a marked message.
+    let filing = "if hasflag :is [\"$fp_blocked_server\", \"$fp_blocked_organization\", \"$fp_blocked_personal\"] {\n fileinto :create \"Junk\";\n stop;\n}\n";
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let users: Vec<&str> = text(&rendered, "dovecot/users").lines().map(|line| line.split(':').next().unwrap()).collect();
+        for user in &users {
+            // The three scripts the store runs for this mailbox, in the order of dovecot.conf.
+            let domain = user.rsplit_once('@').unwrap().1;
+            let server = text(&rendered, "dovecot/sieve/server.sieve");
+            let organization = text(&rendered, &format!("dovecot/sieve/domain/{domain}.sieve"));
+            let member = text(&rendered, &format!("dovecot/sieve/mailbox/{user}.sieve"));
+            for (script, keyword) in [(server, "$fp_blocked_server"), (organization, "$fp_blocked_organization")] {
+                assert!(!script.contains("fileinto :") && !script.contains("stop;") && !script.contains("hasflag"), "{name}: a level above the member files or ends the run");
+                for other in dovecot::KEYWORDS.iter().filter(|other| **other != keyword).chain([&dovecot::SPAM_KEYWORD]) { assert!(!script.contains(other), "{name}: {other}") }
+                assert_eq!(script.matches("addflag").count(), usize::from(script.contains(keyword)), "{name}");
+            }
+            assert_eq!(member.matches(filing).count(), 1, "{name}: {user}");
+            assert_eq!(member.matches("fileinto :create \"Junk\";").count(), 2, "{name}: {user}: once for a blocked sender, once for spam");
+            // The member's own mark comes before the filing, and the spam verdict after it.
+            let at = member.find(filing).unwrap();
+            assert!(member[..at].matches("addflag").count() <= 1 && !member[..at].contains("fileinto :") && member[at + filing.len()..].contains("\"$fp_spam\""), "{name}: {user}");
+            assert!(!member.contains("$fp_blocked_server\";") && !member.contains("$fp_blocked_organization\";"), "{name}: {user}");
+        }
+        let scripts = rendered.files().keys().filter(|path| path.starts_with("dovecot/sieve/mailbox/")).count();
+        assert_eq!(scripts, users.len(), "{name}: every mailbox has the script that files");
+    }
+    let rendered = render(&fixture("two-organizations")).unwrap();
+    let order: Vec<&str> = text(&rendered, "dovecot/dovecot.conf").lines().filter_map(|line| line.strip_prefix("sieve_script ")).collect();
+    assert_eq!(order, ["level1-server {", "level2-organization {", "level3-mailbox {"]);
+}
+
+#[test]
 fn no_rendered_file_holds_a_credential_or_a_key() {
     // The credentials these hashes were made from, in the pinned Dovecot, and what a key file starts with. Synthetic.
     let planted = ["synthetic-credential-olivia", "synthetic-credential-noah", "synthetic-credential-amara", "PRIVATE KEY", "BEGIN ", "{PLAIN}", "{CLEARTEXT}"];
