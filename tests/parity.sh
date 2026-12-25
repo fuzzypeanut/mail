@@ -14,6 +14,8 @@ docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/t
 echo "PASS traceability checker self-tests"
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/test_engine_licences.py
 echo "PASS licence inventory self-tests: an image that differs from the baseline pins is refused"
+docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/test_fetch_metadata.py
+echo "PASS metadata download self-tests: a briefly unavailable server is asked again, a wrong hash or a missing file never"
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tools/parity/check.py /mail
 # PRD 0093 E-4, first half: every identifier on the Engine A rendering allow-list (parity/engine-a-allow-list.json) is
 # in the inventory. The self-tests include a deliberately unknown identifier, which must fail. The second half, that
