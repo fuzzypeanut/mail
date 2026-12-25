@@ -223,6 +223,23 @@ Planning and inventory only. No engine, renderer, template, container definition
 
 **Checks.** `bash tests/parity.sh` runs the self-tests and the allow-list check, then regenerates the inventory from the pinned programs and fails on any difference from the committed files (`bash tools/parity-inventory.sh --check`). `bash tests/parity.sh --no-reproduce` skips the regeneration. The CI job `parity` runs the first form. Both passed locally on the commit that added this section; the regeneration takes about two minutes, most of it the two probes that start a server for each candidate.
 
+## Baseline and parity contract (PRD 0072)
+
+[PRD 0072](prds/Todo/0072-mail-baseline-and-parity-contract.md) is planning and contract work for the native hosting engine (Engine B). It adds no service code, no listener and no setting, and nothing here claims a native mail feature. `bash tests/parity.sh` is the whole check and the CI job `parity` runs it. It passed locally on Linux AMD64 on 2026-12-25 on the branch that implements the PRD. The PRD stays open until the owner confirms the provisional answers P-1 to P-7 and the classification.
+
+| ID | What is checked | Where |
+| --- | --- | --- |
+| MAIL-0072-01 | The pinned reference builds (Postfix 3.11.8, Dovecot CE 2.4.5 with Pigeonhole 2.4.5, Rspamd 4.3.4) are introspected with networking disabled, and the 5,716 identifiers and the 14 reference transcript phases they give equal the committed files. Every identifier has one capability, including the 594 that PRD 0093 order step 6 added. An identifier that no rule matches, a frozen assignment that differs from the rules and a stale assignment fail. | `tools/parity-inventory.sh --check`, `tools/parity/check.py`, `tools/parity/test_assign.py` (6 tests), `tools/parity/test_check.py` (23 tests) |
+| MAIL-0072-02 | What a native listener may advertise is derived from the assignments for seven profiles (SMTP ingress, submission, LMTP, IMAP, POP3, ManageSieve, Sieve): 123 identifiers may be advertised and ETRN never. Sign-in mechanisms are derived the same way from the assignments of the inventoried mechanisms: nine may be offered and seven never, and a mechanism that no assignment allows is refused. A native transcript has exactly five fields and nothing is defaulted. Three synthetic native transcripts are accepted and 17 are refused, each with the error `tests/parity.sh` names for it: an excluded capability, an unassigned one, a capability the organization did not select, a selection outside the profile, an unknown profile; an excluded sign-in mechanism, an unassigned one, one in the wrong case; a missing field, an unknown field, mechanisms that disagree with the `AUTH=` capabilities, mechanisms without AUTH, AUTH without mechanisms, STARTTLS inside TLS, a duplicate, an unreadable file and a transcript for another profile. A cut reference transcript stops the run. | `tools/parity/conformance.py`, `tools/parity/test_conformance.py` (18 tests), `tools/parity/fixtures` |
+| MAIL-0072-03 | Every identifier has a compatibility class: exact interoperability 215, native equivalent 4,907, import only 51, replaced 387, excluded 156. Each of the last three names a known disposition. | `tools/parity/check.py`, `parity/assignments` |
+| MAIL-0072-04 | Zero unassigned identifiers, zero crosswalk keys pending a source, zero unclassified capabilities (183 upstream-backed, 14 composite, 22 FP-specific), zero capabilities without evidence targets (4 verified, 215 planned) and zero unresolved owner questions. Each condition of the row has a failing case. | `tools/parity/check.py --completion-gate`, `tools/parity/test_check.py` |
+
+Limits of this evidence:
+
+- The seven answers P-1 to P-7 and the classification of the individual identifiers are provisional. The owner has confirmed D-1 to D-9 only.
+- MAIL-0072-02 is verified as a contract. The reference transcripts record what the pinned programs advertise, not whole protocol conversations, and no native listener exists to be tested. The listener PRDs owe their transcripts.
+- The 215 planned evidence targets are paths that do not exist yet.
+
 ## Current-baseline regression and owner-dev integration
 
 The owner accepted 320ea4f for private controlled development. The branch merged local main `4a3ba1e`, which includes Contacts, Calendar Increment 2, scoped group Authorization and Documents Increments 2 and 3, as `d193cc4`. Main's Authorization is byte-identical to the build used for group qualification, and main did not change the deployment controller or Registry.
