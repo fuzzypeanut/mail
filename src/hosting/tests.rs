@@ -2,10 +2,10 @@
 //! tests/run.sh, migrated by Mail itself, and connect to it as Mail does: over TLS, as the runtime role. tests/run.sh
 //! runs them in the service suite; `docker build --target test .` runs the others.
 
-use std::{borrow::Cow, fs, path::PathBuf, sync::atomic::{AtomicBool, AtomicU64, Ordering}, time::Duration};
+use std::{borrow::Cow, fs, path::PathBuf, sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}, time::Duration};
 use sqlx::{migrate::Migrator, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
 use super::*;
-use crate::engine::{Accepted, Asked, Blocked, Description, Entry, Inbound, KeyReference, Operation, Outbound, PartStatus, Quota, Receipt, Revocation, Sensitivity,
+use crate::engine::{Accepted, Asked, Blocked, Change, Description, Entry, Inbound, KeyReference, Operation, Outbound, PartStatus, Quota, Receipt, Revocation, Sensitivity,
     double::{Double, Fault}};
 
 const NO_ENGINE: Refused = Refused::NoEngine;
@@ -45,6 +45,7 @@ async fn snapshot(db: &PgPool, organization: &str) -> String {
         UNION ALL SELECT 'mailbox' || to_jsonb(t)::text FROM hosted_mailbox t WHERE organization=$1
         UNION ALL SELECT 'credential' || to_jsonb(t)::text FROM hosted_credential t WHERE organization=$1
         UNION ALL SELECT 'revision' || to_jsonb(t)::text FROM hosting_revision t WHERE organization=$1
+        UNION ALL SELECT 'intent' || to_jsonb(t)::text FROM hosting_intent t WHERE organization=$1
         UNION ALL SELECT 'delivery' || to_jsonb(t)::text FROM hosted_delivery t WHERE organization=$1
         UNION ALL SELECT 'audit' || to_jsonb(t)::text FROM mail_audit t WHERE organization=$1) s").bind(organization).fetch_one(db).await.expect("a snapshot")
 }
@@ -55,6 +56,7 @@ async fn rows(db: &PgPool, organization: &str, audit_only: bool) -> Vec<String> 
         UNION ALL SELECT to_jsonb(t)::text, false FROM hosted_mailbox t WHERE organization=$1
         UNION ALL SELECT to_jsonb(t)::text, false FROM hosted_credential t WHERE organization=$1
         UNION ALL SELECT to_jsonb(t)::text, false FROM hosting_revision t WHERE organization=$1
+        UNION ALL SELECT to_jsonb(t)::text, false FROM hosting_intent t WHERE organization=$1
         UNION ALL SELECT to_jsonb(t)::text, false FROM hosted_delivery t WHERE organization=$1
         UNION ALL SELECT to_jsonb(t)::text, true FROM mail_audit t WHERE organization=$1) s WHERE audit OR NOT $2")
         .bind(organization).bind(audit_only).fetch_all(db).await.expect("rows")
@@ -62,6 +64,16 @@ async fn rows(db: &PgPool, organization: &str, audit_only: bool) -> Vec<String> 
 type Record = (Uuid, String, Option<Uuid>, String, Option<i64>);
 async fn audits(db: &PgPool, organization: &str) -> Vec<Record> {
     sqlx::query_as("SELECT actor,action,target,outcome,revision FROM mail_audit WHERE organization=$1 ORDER BY id").bind(organization).fetch_all(db).await.expect("audit records")
+}
+
+/// The organization's intents in the order of their revisions: the revision, the operation, the state, whether an
+/// answer of the engine is outstanding, and how often the engine was asked.
+type IntentState = (i64, String, String, bool, i32);
+async fn intents(db: &PgPool, organization: &str) -> Vec<IntentState> {
+    sqlx::query_as("SELECT revision, operation, state, outstanding, attempts FROM hosting_intent WHERE organization=$1 ORDER BY revision").bind(organization).fetch_all(db).await.expect("intents")
+}
+fn numbers(revisions: Revisions) -> (Option<u64>, Option<u64>, Option<u64>) {
+    (revisions.target.map(|r| r.revision), revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision))
 }
 
 /// A verified domain with a mailbox for the member and its credential.
@@ -82,57 +94,109 @@ async fn delivered(engine: &dyn Engine, recipients: &[String], subject: &str, bo
     }).collect()
 }
 
-/// An engine that is the test double, slowed down on request: its changes stay pending until released, and it can
-/// stop answering revocations.
-struct Lagging { inner: Double, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool }
+/// An engine that is the test double, with what a test needs to go wrong: its changes stay pending until released
+/// (`pending`), it stops answering revocations (`deaf`) or everything (`down`, and then it does nothing), it does what
+/// it is asked and its answer is lost (`lose`), it reports a generation a test names instead of its own (`says`: the
+/// number and the content hash of every part), and another organization's change overtakes one change before Mail asks
+/// for the status (`overtaken`). It counts what it was asked (`asked`), and with a `witness` it reads, on a
+/// connection of its own, what Mail had committed at the moment it was asked (`seen`). While it has open `sessions` of a
+/// user, a change that takes access away is in its configuration and not finished: it answers pending, and a
+/// revocation reports the sessions.
+struct Lagging { inner: Double, sessions: AtomicU32, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool, down: AtomicBool, lose: AtomicBool, asked: AtomicU64,
+    says: std::sync::Mutex<Option<(u64, String)>>, overtaken: std::sync::Mutex<Option<(Checked, Domain)>>, witness: Option<PgPool>, seen: std::sync::Mutex<Vec<(i64, i64, i64)>> }
+/// The content hash the test double reports for a revision of its own.
+fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
-    fn new() -> Lagging { Lagging { inner: Double::new(), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false) } }
-    fn lag<'a>(&'a self, asked: Asked<'a, Change>) -> Asked<'a, Change> {
+    fn new() -> Lagging {
+        Lagging { inner: Double::new(), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
+            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default() }
+    }
+    fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
+    fn is(&self, flag: &AtomicBool) -> bool { flag.load(Ordering::SeqCst) }
+    /// What another connection can read of the organization when the engine is asked: its revisions, its credentials
+    /// recorded as revoked, and its intents that are not settled.
+    async fn look(&self, who: &Checked) {
+        let Some(db) = &self.witness else { return };
+        let seen = sqlx::query_as("SELECT (SELECT count(*) FROM hosting_revision WHERE organization=$1), (SELECT count(*) FROM hosted_credential WHERE organization=$1 AND revoked_at IS NOT NULL),
+            (SELECT count(*) FROM hosting_intent WHERE organization=$1 AND state='pending')").bind(who.organization()).fetch_one(db).await.expect("the witness reads");
+        self.seen.lock().unwrap().push(seen);
+    }
+    fn lag<'a>(&'a self, who: Option<&'a Checked>, ask: impl FnOnce() -> Asked<'a, Change> + Send + 'a) -> Asked<'a, Change> {
         Box::pin(async move {
-            let change = asked.await?;
+            if self.is(&self.down) { return Err(Refusal::Unavailable) }
+            if let Some(who) = who { self.look(who).await }
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let change = ask().await?;
+            let overtaking = self.overtaken.lock().unwrap().take();
+            if let Some((who, domain)) = overtaking { self.inner.domain_add(&who, &domain).await.expect("the change that overtakes"); }
+            if self.is(&self.lose) { return Err(Refusal::Unavailable) }
             if self.pending.load(Ordering::SeqCst) { return Ok(Change { state: RevisionState::Pending, ..change }) }
             self.held.store(change.revision, Ordering::SeqCst);
             Ok(change)
         })
     }
 }
+impl Lagging {
+    /// A change that takes access away: finished only when no session of the user is left.
+    fn ends<'a>(&'a self, change: Asked<'a, Change>) -> Asked<'a, Change> {
+        Box::pin(async move {
+            let change = change.await?;
+            Ok(if self.sessions.load(Ordering::SeqCst) > 0 { Change { state: RevisionState::Pending, ..change } } else { change })
+        })
+    }
+}
 impl Engine for Lagging {
     fn describe(&self) -> Description { self.inner.describe() }
     fn unsupported(&self) -> Vec<Operation> { self.inner.unsupported() }
-    fn domain_add<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(self.inner.domain_add(who, domain)) }
-    fn domain_verify<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(self.inner.domain_verify(who, domain)) }
-    fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(self.inner.domain_disable(who, domain)) }
-    fn domain_remove<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(self.inner.domain_remove(who, domain)) }
-    fn mailbox_create<'a>(&'a self, who: &'a Checked, mailbox: &'a Mailbox) -> Asked<'a, Change> { self.lag(self.inner.mailbox_create(who, mailbox)) }
-    fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> { self.lag(self.inner.mailbox_disable(who, mailbox)) }
-    fn mailbox_restore<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> { self.lag(self.inner.mailbox_restore(who, mailbox)) }
-    fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> { self.lag(self.inner.mailbox_remove(who, mailbox)) }
-    fn alias_set<'a>(&'a self, who: &'a Checked, address: &'a Address, mailboxes: &'a [MailboxId]) -> Asked<'a, Change> { self.lag(self.inner.alias_set(who, address, mailboxes)) }
-    fn alias_remove<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, Change> { self.lag(self.inner.alias_remove(who, address)) }
+    fn domain_add<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.domain_add(who, domain)) }
+    fn domain_verify<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.domain_verify(who, domain)) }
+    fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.ends(self.lag(Some(who), move || self.inner.domain_disable(who, domain))) }
+    fn domain_remove<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.domain_remove(who, domain)) }
+    fn mailbox_create<'a>(&'a self, who: &'a Checked, mailbox: &'a Mailbox) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.mailbox_create(who, mailbox)) }
+    fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> { self.ends(self.lag(Some(who), move || self.inner.mailbox_disable(who, mailbox))) }
+    fn mailbox_restore<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.mailbox_restore(who, mailbox)) }
+    fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> { self.ends(self.lag(Some(who), move || self.inner.mailbox_remove(who, mailbox))) }
+    fn alias_set<'a>(&'a self, who: &'a Checked, address: &'a Address, mailboxes: &'a [MailboxId]) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.alias_set(who, address, mailboxes)) }
+    fn alias_remove<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.alias_remove(who, address)) }
     fn credential_issue<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId, secret: &'a Credential) -> Asked<'a, Change> {
-        self.lag(self.inner.credential_issue(who, mailbox, credential, secret))
+        self.lag(Some(who), move || self.inner.credential_issue(who, mailbox, credential, secret))
     }
-    fn credential_check<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, secret: &'a Credential) -> Asked<'a, SignIn> { self.inner.credential_check(who, mailbox, secret) }
+    fn credential_check<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, secret: &'a Credential) -> Asked<'a, SignIn> {
+        if self.is(&self.down) { return Box::pin(std::future::ready(Err(Refusal::Unavailable))) }
+        self.inner.credential_check(who, mailbox, secret)
+    }
     fn credential_revoke<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId) -> Asked<'a, Revocation> {
-        if self.deaf.load(Ordering::SeqCst) { return Box::pin(std::future::ready(Err(Refusal::Unavailable))) }
-        self.inner.credential_revoke(who, mailbox, credential)
+        Box::pin(async move {
+            if self.is(&self.deaf) || self.is(&self.down) { return Err(Refusal::Unavailable) }
+            self.look(who).await;
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let answer = self.inner.credential_revoke(who, mailbox, credential).await;
+            if self.is(&self.lose) { return Err(Refusal::Unavailable) }
+            answer.map(|answer| Revocation { open_sessions: self.sessions.load(Ordering::SeqCst), ..answer })
+        })
     }
-    fn quota_set<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, limit_bytes: u64) -> Asked<'a, Change> { self.lag(self.inner.quota_set(who, mailbox, limit_bytes)) }
+    fn quota_set<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, limit_bytes: u64) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.quota_set(who, mailbox, limit_bytes)) }
     fn quota_read<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Quota> { self.inner.quota_read(who, mailbox) }
     fn receive<'a>(&'a self, mail: &'a Inbound) -> Asked<'a, Receipt> { self.inner.receive(mail) }
     fn submit<'a>(&'a self, who: &'a Checked, mail: &'a Outbound) -> Asked<'a, Receipt> { self.inner.submit(who, mail) }
     fn imap_access<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, crate::engine::Access> { self.inner.imap_access(who, mailbox) }
-    fn spam_sensitivity_set<'a>(&'a self, who: &'a crate::engine::ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> { self.lag(self.inner.spam_sensitivity_set(who, sensitivity)) }
-    fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> { self.lag(self.inner.blocked_senders_set(list, entries)) }
-    fn dkim_set<'a>(&'a self, who: &'a Checked, domain: &'a Domain, key: Option<&'a KeyReference>) -> Asked<'a, Change> { self.lag(self.inner.dkim_set(who, domain, key)) }
+    fn spam_sensitivity_set<'a>(&'a self, who: &'a crate::engine::ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> { self.lag(None, move || self.inner.spam_sensitivity_set(who, sensitivity)) }
+    fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> { self.lag(None, move || self.inner.blocked_senders_set(list, entries)) }
+    fn dkim_set<'a>(&'a self, who: &'a Checked, domain: &'a Domain, key: Option<&'a KeyReference>) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.dkim_set(who, domain, key)) }
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> {
         Box::pin(async move {
+            if self.is(&self.down) { return Err(Refusal::Unavailable) }
             let mut status = self.inner.status(reach).await?;
             if self.pending.load(Ordering::SeqCst) {
                 let held = self.held.load(Ordering::SeqCst);
                 status.pending_revision = Some(status.active_revision);
                 status.active_revision = held;
-                status.parts = status.parts.into_iter().map(|part| PartStatus { revision: held, ..part }).collect();
+                status.parts = status.parts.into_iter().map(|part| PartStatus { revision: held, hash: content(held), ..part }).collect();
+            }
+            if let Some((number, hash)) = self.says.lock().unwrap().clone() {
+                status.active_revision = number;
+                status.pending_revision = None;
+                status.parts = status.parts.into_iter().map(|part| PartStatus { revision: number, hash: hash.clone(), ..part }).collect();
             }
             Ok(status)
         })
@@ -217,12 +281,32 @@ fn a_revision_is_in_force_only_when_every_part_runs_it() {
             .map(|(part, revision)| PartStatus { part, healthy: true, revision, hash: String::new() }).collect(),
     };
     assert!(in_force(&status(4, None, [4, 4, 4], true), 4));
-    assert!(in_force(&status(5, None, [5, 5, 5], true), 4));
     assert!(in_force(&status(4, Some(5), [4, 4, 4], true), 4));
+    assert!(!in_force(&status(5, None, [5, 5, 5], true), 4), "a higher number is another revision");
     assert!(!in_force(&status(3, None, [3, 3, 3], true), 4), "an older revision is active");
     assert!(!in_force(&status(3, Some(4), [3, 3, 3], true), 4), "pending is not in force");
     assert!(!in_force(&status(4, None, [4, 3, 4], true), 4), "one part runs another revision");
     assert!(!in_force(&status(4, None, [4, 4, 4], false), 4), "the engine is not healthy");
+}
+
+#[test]
+fn a_generation_is_one_number_and_one_content_hash_on_every_part() {
+    let status = |active: u64, parts: [(u64, &str); 3]| Status {
+        interface: crate::engine::VERSION.into(), engine: Description { name: "test-double".into(), version: "1".into() }, healthy: true, active_revision: active,
+        pending_revision: None, queue: 0,
+        parts: [crate::engine::Part::Transport, crate::engine::Part::Store, crate::engine::Part::Filter].into_iter().zip(parts)
+            .map(|(part, (revision, hash))| PartStatus { part, healthy: true, revision, hash: hash.to_owned() }).collect(),
+    };
+    let (first, second) = ("ab".repeat(32), "cd".repeat(32));
+    assert_eq!(generation(&status(4, [(4, &first), (4, &first), (4, &first)])), Some((4, [0xab; 32])));
+    assert_eq!(generation(&status(4, [(4, &first), (4, &second), (4, &first)])), None, "one part runs other content under the same number");
+    assert_eq!(generation(&status(4, [(4, &first), (3, &first), (4, &first)])), None, "one part runs another revision");
+    for hash in ["", "ab", &"zz".repeat(32), &"ab".repeat(33), &"AB".repeat(31)] {
+        assert_eq!(generation(&status(4, [(4, hash), (4, hash), (4, hash)])), None, "{hash:?} is not a content hash");
+    }
+    let mut unhealthy = status(4, [(4, &first), (4, &first), (4, &first)]);
+    unhealthy.healthy = false;
+    assert_eq!(generation(&unhealthy), None);
 }
 
 /// Every operation of the layer, asked with input that would be refused for other reasons too.
@@ -263,7 +347,7 @@ async fn without_an_engine_every_operation_is_refused_alike_and_the_database_is_
     let double = Double::new();
     assert_eq!(Hosting::new(&nowhere, Some(&double), &sealer).domain_add(&who, "example.test").await, Err(because(Refusal::Unavailable)));
     // And the engine was not asked for anything either: Mail's database comes first.
-    assert_eq!(double.status(Reach::Organization(&Checked::after(who.actor()))).await.unwrap().active_revision, 0);
+    assert_eq!(double.status(Reach::Organization(who.proof())).await.unwrap().active_revision, 0);
 }
 
 const DATABASE: &str = "needs the PostgreSQL of tests/run.sh";
@@ -418,7 +502,13 @@ async fn a_refused_operation_writes_nothing_and_changes_no_revision() {
     assert!(matches!(hosting.credential_issue(&first.who, mailbox.0).await, Err(Refused::Because(Refusal::Conflict))), "a second credential");
     assert_eq!((snapshot(&db, &first.name).await, hosting.revisions(&first.who).await.unwrap()), before, "Mail refused and wrote something");
 
-    // The engine refuses what Mail's own tables allow: an engine that does not hold this organization's state.
+    // The engine refuses what Mail's own tables allow: an engine that does not hold this organization's state. Mail
+    // had committed the change before it asked, and takes it back: everything is as it was, and the revision that was
+    // never in force is recorded as refused, with the intent and two audit records.
+    let state = || async { (hosting.domains(&first.who).await.unwrap(), hosting.mailboxes(&first.who).await.unwrap(), hosting.credentials(&first.who, mailbox.0).await.unwrap(),
+        hosting.revisions(&first.who).await.unwrap()) };
+    let (held, recorded) = (state().await, audits(&db, &first.name).await.len());
+    assert_eq!(held.3, before.1);
     let empty = Double::new();
     let estranged = Hosting::new(&db, Some(&empty), &sealer);
     assert_eq!(estranged.mailbox_disable(&first.who, mailbox.0).await, missing);
@@ -430,18 +520,27 @@ async fn a_refused_operation_writes_nothing_and_changes_no_revision() {
     assert!(matches!(limited.mailbox_create(&first.who, &address("other"), other).await, Err(Refused::Because(Refusal::Unsupported))));
     assert_eq!(limited.mailbox_disable(&first.who, mailbox.0).await, Err(because(Refusal::Unsupported)));
     assert!(matches!(limited.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await, Err(Refused::Because(Refusal::Unsupported))));
-    assert_eq!((snapshot(&db, &first.name).await, hosting.revisions(&first.who).await.unwrap()), before, "the engine refused and Mail wrote something");
-    // The engine itself was not changed by any of it.
+    assert_eq!(state().await, held, "the engine refused and Mail kept the change");
+    let refused: Vec<(i64, String, Option<i64>)> = sqlx::query_as("SELECT revision, operation, engine_revision FROM hosting_revision WHERE organization=$1 AND state='refused' ORDER BY revision")
+        .bind(&first.name).fetch_all(&db).await.unwrap();
+    let expected = ["hosting.mailbox.disable", "hosting.domain.disable", "hosting.mailbox.create", "hosting.mailbox.create", "hosting.mailbox.disable"];
+    assert_eq!(refused, expected.iter().zip(5..).map(|(operation, revision)| (revision, (*operation).to_owned(), None)).collect::<Vec<_>>());
+    assert_eq!(intents(&db, &first.name).await[4..], expected.iter().zip(5..).map(|(operation, revision)| (revision, (*operation).to_owned(), "refused".to_owned(), false, 1)).collect::<Vec<_>>()[..]);
+    assert_eq!(audits(&db, &first.name).await[recorded..].iter().map(|record| (record.1.as_str(), record.3.as_str(), record.4)).collect::<Vec<_>>(),
+        expected.iter().zip(5..).flat_map(|(operation, revision)| [(*operation, "intent", Some(revision)), (*operation, "refused", Some(revision))]).collect::<Vec<_>>());
+    // The engine itself was not changed by any of it, and the next change is the organization's next revision.
     assert!(hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 10, state: RevisionState::Active }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(10), None, Some(10)));
 }
 
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
-async fn every_accepted_operation_writes_one_audit_record_without_content() {
+async fn every_accepted_operation_writes_its_audit_records_without_content() {
     let (db, sealer, double) = (database().await, sealer(), Double::new());
     let hosting = Hosting::new(&db, Some(&double), &sealer);
     let first = organization(&db, "example.test").await;
-    let admin = first.who.actor().id;
+    let admin = first.who.actor();
     let mut expected: Vec<Record> = Vec::new();
     macro_rules! audited {
         ($action:expr, $target:expr, $outcome:expr, $revision:expr) => {
@@ -449,16 +548,23 @@ async fn every_accepted_operation_writes_one_audit_record_without_content() {
             assert_eq!(audits(&db, &first.name).await, expected, "after {}", $action);
         };
     }
+    // A change has two records: one with its intent, committed with what Mail wants, and one with the engine's answer.
+    macro_rules! changed {
+        ($action:expr, $target:expr, $outcome:expr, $revision:expr) => {
+            expected.push((admin, $action.to_owned(), $target, "intent".to_owned(), $revision));
+            audited!($action, $target, $outcome, $revision);
+        };
+    }
     let address = format!("planted-local-part@{}", first.domain);
     let (domain, change) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
     assert_eq!(change, Changed { revision: 1, state: RevisionState::Active });
-    audited!("hosting.domain.add", Some(domain), "active", Some(1));
+    changed!("hosting.domain.add", Some(domain), "active", Some(1));
     hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.unwrap();
-    audited!("hosting.domain.verify", Some(domain), "active", Some(2));
+    changed!("hosting.domain.verify", Some(domain), "active", Some(2));
     let (mailbox, _) = hosting.mailbox_create(&first.who, &address, first.member).await.unwrap();
-    audited!("hosting.mailbox.create", Some(mailbox.0), "active", Some(3));
+    changed!("hosting.mailbox.create", Some(mailbox.0), "active", Some(3));
     let issued = hosting.credential_issue(&first.who, mailbox.0).await.unwrap();
-    audited!("hosting.credential.issue", Some(mailbox.0), "active", Some(4));
+    changed!("hosting.credential.issue", Some(mailbox.0), "active", Some(4));
     assert!(hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted);
     audited!("hosting.credential.check", Some(mailbox.0), "accepted", None);
     assert_eq!(hosting.status(&first.who).await.unwrap().engine.name, "test-double");
@@ -470,28 +576,32 @@ async fn every_accepted_operation_writes_one_audit_record_without_content() {
     assert_eq!(hosting.diagnose(&first.who, delivery.0).await.unwrap().delivery, delivery);
     audited!("hosting.delivery.diagnose", Some(mailbox.0), "success", None);
     hosting.mailbox_disable(&first.who, mailbox.0).await.unwrap();
-    audited!("hosting.mailbox.disable", Some(mailbox.0), "active", Some(5));
+    changed!("hosting.mailbox.disable", Some(mailbox.0), "active", Some(5));
     hosting.mailbox_restore(&first.who, mailbox.0).await.unwrap();
-    audited!("hosting.mailbox.restore", Some(mailbox.0), "active", Some(6));
+    changed!("hosting.mailbox.restore", Some(mailbox.0), "active", Some(6));
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: true, revision: 7 }));
-    audited!("hosting.credential.revoke", Some(mailbox.0), "confirmed", Some(7));
+    changed!("hosting.credential.revoke", Some(mailbox.0), "confirmed", Some(7));
     assert!(!hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted);
     audited!("hosting.credential.check", Some(mailbox.0), "refused", None);
     assert_eq!(hosting.revisions_confirm(&first.who).await.unwrap().active.map(|active| active.revision), Some(7));
     audited!("hosting.revision.confirm", None, "active", Some(7));
     hosting.mailbox_remove(&first.who, mailbox.0).await.unwrap();
-    audited!("hosting.mailbox.remove", Some(mailbox.0), "active", Some(8));
+    changed!("hosting.mailbox.remove", Some(mailbox.0), "active", Some(8));
     hosting.domain_disable(&first.who, &first.domain).await.unwrap();
-    audited!("hosting.domain.disable", Some(domain), "active", Some(9));
+    changed!("hosting.domain.disable", Some(domain), "active", Some(9));
     hosting.domain_remove(&first.who, &first.domain).await.unwrap();
-    audited!("hosting.domain.remove", Some(domain), "active", Some(10));
+    changed!("hosting.domain.remove", Some(domain), "active", Some(10));
     // Reading Mail's own tables asks no engine and writes no record.
     hosting.domains(&first.who).await.unwrap();
     hosting.mailboxes(&first.who).await.unwrap();
     hosting.credentials(&first.who, mailbox.0).await.unwrap();
     hosting.revisions(&first.who).await.unwrap();
     assert_eq!(audits(&db, &first.name).await, expected);
-    assert_eq!(expected.len(), 15);
+    assert_eq!(expected.len(), 25);
+    // Every change has its intent, acknowledged, and an intent holds identifiers only.
+    assert_eq!(intents(&db, &first.name).await.into_iter().map(|intent| (intent.0, intent.2, intent.3)).collect::<Vec<_>>(), (1..=10).map(|revision| (revision, "acknowledged".to_owned(), false)).collect::<Vec<_>>());
+    let intended: Vec<String> = sqlx::query_scalar("SELECT to_jsonb(t)::text FROM hosting_intent t WHERE organization=$1").bind(&first.name).fetch_all(&db).await.unwrap();
+    assert_eq!(intended.len(), 10);
 
     // No audit record holds an address, a domain name, a credential, a hash, message content or the engine's name.
     let secret = sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential");
@@ -501,9 +611,9 @@ async fn every_accepted_operation_writes_one_audit_record_without_content() {
     let (salt, digest) = hash.rsplit_once('$').map(|(rest, digest)| (rest.rsplit_once('$').unwrap().1.to_owned(), digest.to_owned())).unwrap();
     let secrets = [secret.expose().to_owned(), hex(secret.expose().as_bytes()), URL_SAFE_NO_PAD.encode(secret.expose())];
     let content = ["PLANTED-SUBJECT-7c1e", "PLANTED-BODY-93ab", "peer@peer.test"];
-    for record in rows(&db, &first.name, true).await {
+    for record in rows(&db, &first.name, true).await.into_iter().chain(intended) {
         for planted in secrets.iter().map(String::as_str).chain(content).chain(["planted-local-part", first.domain.as_str(), "@", &hash, &digest, &salt, "argon2", "test-double", "4bG7Yz1q2Rz"]) {
-            assert!(!record.contains(planted), "an audit record holds {planted}: {record}");
+            assert!(!record.contains(planted), "an audit record or an intent holds {planted}: {record}");
         }
     }
     // Nothing Mail keeps for hosting holds the secret or message content. The sealed value is not kept at all.
@@ -523,10 +633,10 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
     let first = organization(&db, "example.test").await;
     let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
-    let checked = Checked::after(first.who.actor());
+    let checked = first.who.proof();
     let secret = sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential");
     // What the engine itself says, asked directly with the secret: Mail's own refusal is not the evidence here.
-    let engine_accepts = || async { engine.credential_check(&checked, mailbox, &secret).await.unwrap().accepted };
+    let engine_accepts = || async { engine.credential_check(checked, mailbox, &secret).await.unwrap().accepted };
     let recorded = || async {
         sqlx::query_as::<_, (bool, Option<Uuid>, bool, Option<i64>)>("SELECT revoked_at IS NOT NULL, revoked_by, confirmed_at IS NOT NULL, revoked_revision FROM hosted_credential WHERE id=$1")
             .bind(issued.credential.0).fetch_one(&db).await.unwrap()
@@ -538,7 +648,7 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     // but it is not confirmed, its revision is a target only and the revision in force does not move.
     engine.deaf.store(true, Ordering::SeqCst);
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: false, revision: 5 }));
-    assert_eq!(recorded().await, (true, Some(first.who.actor().id), false, Some(5)));
+    assert_eq!(recorded().await, (true, Some(first.who.actor()), false, Some(5)));
     assert!(!hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted, "Mail acts first");
     assert!(engine_accepts().await, "the engine was not reached, which is why this is not confirmed");
     assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap(), [HostedCredential { id: issued.credential, revoked: Some(false) }]);
@@ -557,7 +667,7 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     engine.deaf.store(false, Ordering::SeqCst);
     let audits_before = audits(&db, &first.name).await.len();
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: true, revision: 5 }));
-    assert_eq!(recorded().await, (true, Some(first.who.actor().id), true, Some(5)));
+    assert_eq!(recorded().await, (true, Some(first.who.actor()), true, Some(5)));
     assert!(!engine_accepts().await, "the revocation took effect at the engine");
     assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap(), [HostedCredential { id: issued.credential, revoked: Some(true) }]);
     let revisions = hosting.revisions(&first.who).await.unwrap();
@@ -565,7 +675,7 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     let records = audits(&db, &first.name).await;
     assert_eq!(records.len(), audits_before + 1);
     assert_eq!(records.iter().filter(|record| record.1 == "hosting.credential.revoke").map(|record| (record.3.as_str(), record.4)).collect::<Vec<_>>(),
-        [("unconfirmed", Some(5)), ("confirmed", Some(5))]);
+        [("intent", Some(5)), ("unconfirmed", Some(5)), ("confirmed", Some(5))]);
     // A confirmed revocation can not be repeated, and it writes nothing.
     let before = snapshot(&db, &first.name).await;
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Err(because(Refusal::Conflict)));
@@ -587,7 +697,6 @@ async fn a_pending_revision_is_never_recorded_as_active() {
     let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
     let first = organization(&db, "example.test").await;
-    let numbers = |revisions: Revisions| (revisions.target.map(|r| r.revision), revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision));
     assert_eq!(hosting.revisions(&first.who).await.unwrap(), Revisions::default());
     let (_, change) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
     assert_eq!(change, Changed { revision: 1, state: RevisionState::Active });
@@ -608,8 +717,10 @@ async fn a_pending_revision_is_never_recorded_as_active() {
     assert_eq!(confirmed.active.as_ref().map(|active| active.hash.len()), Some(64));
     assert_eq!(states().await, ["active", "active", "active"]);
     assert_eq!(audits(&db, &first.name).await.into_iter().map(|record| (record.1, record.3, record.4)).collect::<Vec<_>>(), [
-        ("hosting.domain.add".to_owned(), "active".to_owned(), Some(1)), ("hosting.domain.verify".to_owned(), "pending".to_owned(), Some(2)),
-        ("hosting.mailbox.create".to_owned(), "pending".to_owned(), Some(3)), ("hosting.revision.confirm".to_owned(), "pending".to_owned(), Some(1)),
+        ("hosting.domain.add".to_owned(), "intent".to_owned(), Some(1)), ("hosting.domain.add".to_owned(), "active".to_owned(), Some(1)),
+        ("hosting.domain.verify".to_owned(), "intent".to_owned(), Some(2)), ("hosting.domain.verify".to_owned(), "pending".to_owned(), Some(2)),
+        ("hosting.mailbox.create".to_owned(), "intent".to_owned(), Some(3)), ("hosting.mailbox.create".to_owned(), "pending".to_owned(), Some(3)),
+        ("hosting.revision.confirm".to_owned(), "pending".to_owned(), Some(1)),
         ("hosting.revision.confirm".to_owned(), "active".to_owned(), Some(3))]);
 
     // An engine that calls a change active while its status does not show it in force is not believed.
@@ -678,9 +789,9 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     let added: Vec<String> = sqlx::query_scalar("SELECT table_name::text FROM information_schema.tables WHERE table_schema=$1 AND table_name<>'_sqlx_migrations'
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-    assert_eq!(added, ["hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_organization", "hosting_revision"]);
+    assert_eq!(added, ["hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_intent", "hosting_organization", "hosting_revision"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
-        + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)").fetch_one(&db).await.unwrap();
+        + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery) + (SELECT count(*) FROM hosting_intent)").fetch_one(&db).await.unwrap();
     assert_eq!(filled, 0, "the migration creates no hosting state");
     // The one change to an existing table: audit records gain a revision, and the earlier ones have none.
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mail_audit WHERE revision IS NULL").fetch_one(&db).await.unwrap(), 3);
@@ -689,4 +800,559 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(digests().await, before);
     db.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&owner).await.expect("the schema dropped");
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_is_in_force_only_by_the_generation_acknowledged_for_it_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let recorded = || async {
+        sqlx::query_as::<_, (String, Option<i64>, Option<String>)>("SELECT state, engine_revision, encode(engine_hash, 'hex') FROM hosting_revision WHERE organization=$1 ORDER BY revision")
+            .bind(&first.name).fetch_all(&db).await.unwrap()
+    };
+    let (_, change) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
+    assert_eq!(change, Changed { revision: 1, state: RevisionState::Active });
+    // What is recorded is the generation: the engine's number for the change and the content hash every part reported.
+    assert_eq!(recorded().await, [("active".to_owned(), Some(1), Some(content(1)))]);
+
+    // Two changes that the engine takes and does not put in force: its revisions 2 and 3.
+    engine.pending.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await, Ok(Changed { revision: 2, state: RevisionState::Pending }));
+    let (_, change) = hosting.mailbox_create(&first.who, &format!("olivia@{}", first.domain), first.member).await.unwrap();
+    assert_eq!(change, Changed { revision: 3, state: RevisionState::Pending });
+    engine.pending.store(false, Ordering::SeqCst);
+    let unproven = [("active".to_owned(), Some(1), Some(content(1))), ("pending".to_owned(), Some(2), Some(content(2))), ("pending".to_owned(), Some(3), Some(content(3)))];
+
+    // The engine reports a higher number with content Mail never had acknowledged. That is no proof of either change.
+    engine.say(Some((9, "ab".repeat(32))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    assert_eq!(recorded().await, unproven);
+    // The number of the later change with other content is no proof either, and neither is a hash that is no hash.
+    for other in ["cd".repeat(32), String::new(), content(2)] {
+        engine.say(Some((3, other)));
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    }
+    assert_eq!(recorded().await, unproven);
+
+    // The engine acknowledges one of the two competing changes, the earlier one. Only that one is in force.
+    engine.say(Some((2, content(2))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    let states = || async { recorded().await.into_iter().map(|(state, _, _)| state).collect::<Vec<_>>() };
+    assert_eq!(states().await, ["active", "active", "pending"]);
+    // A higher number with other content says nothing about what was acknowledged, either way.
+    engine.say(Some((3, "cd".repeat(32))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    // The acknowledged number with other content: the engine does not run what it acknowledged. Not in force any more.
+    engine.say(Some((2, "cd".repeat(32))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    engine.say(Some((2, content(2))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+
+    // The engine goes backwards, to the generation before: the change it had acknowledged is no longer in force.
+    engine.say(Some((1, content(1))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    assert_eq!(states().await, ["active", "pending", "pending"]);
+    // The later generation in force, as acknowledged, proves the later change, and the earlier one with it: Mail's own
+    // record holds that generation for a later revision of this organization.
+    engine.say(Some((3, content(3))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), None, Some(3)));
+    assert_eq!(states().await, ["active", "active", "active"]);
+    // Backwards behind all of it, and forwards again one generation: each time exactly what is proven, no more.
+    engine.say(Some((1, content(1))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    engine.say(Some((2, content(2))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    // No generation at all (the parts disagree) changes nothing.
+    engine.say(Some((3, String::new())));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    engine.say(None);
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), None, Some(3)));
+    assert_eq!(recorded().await, [("active".to_owned(), Some(1), Some(content(1))), ("active".to_owned(), Some(2), Some(content(2))), ("active".to_owned(), Some(3), Some(content(3)))]);
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_overtaken_by_another_is_not_in_force_by_the_others_revision_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    // Two changes race: the engine answers the first organization's change with its revision 1, and before Mail asks
+    // for the status another change has made revision 2. The engine acknowledges the other one's revision.
+    *engine.overtaken.lock().unwrap() = Some((Checked::synthetic(&second.name, Uuid::new_v4()), Domain::parse(&second.domain).unwrap()));
+    let (_, change) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
+    assert_eq!(change, Changed { revision: 1, state: RevisionState::Pending }, "a higher revision in force was taken for this change");
+    assert_eq!(engine.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision, 2);
+    // Asking again does not make it so: revision 2 is not one Mail had acknowledged for this organization.
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(1), Some(1), None));
+    // The organization's next change is acknowledged at its own generation, which Mail records, and which the engine
+    // made from the one before: that proves the overtaken change too.
+    assert_eq!(hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await, Ok(Changed { revision: 2, state: RevisionState::Active }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(2), Some(1), None), "a change is confirmed only when Mail asks");
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(2), None, Some(2)));
+    let recorded = || async {
+        sqlx::query_as::<_, (String, Option<i64>, Option<String>)>("SELECT state, engine_revision, encode(engine_hash, 'hex') FROM hosting_revision WHERE organization=$1 ORDER BY revision")
+            .bind(&first.name).fetch_all(&db).await.unwrap()
+    };
+    assert_eq!(recorded().await, [("active".to_owned(), Some(1), Some(content(1))), ("active".to_owned(), Some(3), Some(content(3)))], "each keeps the generation acknowledged for it");
+
+    // Overtaken again, with no later change of its own to prove it. The reconciler asks the engine for the change once
+    // more, as the same operation: the engine answers that it applied it, with the generation it runs, and that is recorded.
+    *engine.overtaken.lock().unwrap() = Some((Checked::synthetic(&second.name, Uuid::new_v4()), Domain::parse(&format!("other.{}", second.domain)).unwrap()));
+    assert_eq!(hosting.domain_add(&first.who, &format!("more.{}", first.domain)).await.map(|added| added.1), Ok(Changed { revision: 3, state: RevisionState::Pending }));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(3), None, Some(3)));
+    assert_eq!(recorded().await[2], ("active".to_owned(), Some(5), Some(content(5))), "the generation the engine runs, and no new one for the repetition");
+    // Nothing is left to do, and doing it again changes nothing.
+    let settled = snapshot(&db, &first.name).await;
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+    assert_eq!(snapshot(&db, &first.name).await, settled);
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn the_engine_is_asked_only_after_mail_committed_its_intent_hosting() {
+    let (db, sealer) = (database().await, sealer());
+    let engine = Lagging { witness: Some(db.clone()), ..Lagging::new() };
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
+    assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: true, revision: 5 }));
+    // Each time the engine was asked, another connection could already read the revision the change made and its
+    // one unsettled intent; and, for the revocation, the credential recorded as revoked.
+    assert_eq!(*engine.seen.lock().unwrap(), [(1, 0, 1), (2, 0, 1), (3, 0, 1), (4, 0, 1), (5, 1, 1)], "the engine was asked before Mail's own record was committed");
+    assert_eq!(engine.asked.load(Ordering::SeqCst), 5);
+    assert_eq!(intents(&db, &first.name).await.into_iter().map(|intent| (intent.0, intent.2)).collect::<Vec<_>>(), (1..=5).map(|revision| (revision, "acknowledged".to_owned())).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_crash_or_a_failed_commit_leaves_nothing_or_an_intent_that_is_replayed_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
+    let secret = sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential");
+    // What the engine itself does, asked directly: a disabled mailbox takes no sign-in.
+    let engine_accepts = || async { engine.inner.credential_check(first.who.proof(), mailbox, &secret).await.unwrap().accepted };
+    let asked = || engine.asked.load(Ordering::SeqCst);
+    let disabled = || async { hosting.mailboxes(&first.who).await.unwrap()[0].disabled };
+    let last = || async { intents(&db, &first.name).await.pop().unwrap() };
+    let unavailable = Err(because(Refusal::Unavailable));
+    assert!(engine_accepts().await);
+
+    // 1. The commit of the intent fails. In the design before, the engine had been asked by then. Now it was not,
+    // and nothing is written: Mail and the engine agree that nothing happened.
+    let before = (snapshot(&db, &first.name).await, asked());
+    hosting.breaking(Some(Step::IntentCommit));
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, unavailable);
+    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, unavailable);
+    assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Err(because(Refusal::Unavailable)));
+    assert!(matches!(hosting.mailbox_create(&first.who, &format!("sam@{}", first.domain), member(&db, &first.name).await).await, Err(Refused::Because(Refusal::Unavailable))));
+    hosting.breaking(None);
+    assert_eq!((snapshot(&db, &first.name).await, asked()), before, "a failed commit left something, or the engine was asked");
+    assert!(engine_accepts().await && hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted);
+
+    // 2. The service dies between the commit of the intent and the question to the engine. Mail holds what it wants,
+    // not in force, and the engine was not asked.
+    hosting.breaking(Some(Step::AfterIntent));
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, unavailable);
+    hosting.breaking(None);
+    assert_eq!((asked(), engine_accepts().await, disabled().await), (before.1, true, true));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(4)), "a target is not in force");
+    assert_eq!(last().await, (5, "hosting.mailbox.disable".to_owned(), "pending".to_owned(), false, 0));
+    // While the engine can not be reached the intent stays, and the organization's next change waits for it.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, Err(because(Refusal::Deferred)));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(4)));
+    assert!(!hosting.domains(&first.who).await.unwrap()[0].disabled, "the change that waited wrote nothing");
+    engine.down.store(false, Ordering::SeqCst);
+    // The service starts again: the reconciler tells the engine, and Mail and the engine agree.
+    let restarted = Hosting::new(&db, Some(&engine), &sealer);
+    assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((asked(), engine_accepts().await, disabled().await), (before.1 + 1, false, true));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(5)));
+    assert_eq!(last().await.2, "acknowledged");
+    // The reconciler runs twice, and a third time: nothing more happens and the engine is not asked again.
+    let settled = snapshot(&db, &first.name).await;
+    for _ in 0..2 { assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 })) }
+    assert_eq!((snapshot(&db, &first.name).await, asked()), (settled, before.1 + 1));
+
+    // 3. The service dies between the engine's answer and its record. The engine has the change; Mail does not know.
+    hosting.breaking(Some(Step::AfterEngine));
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, unavailable);
+    hosting.breaking(None);
+    assert_eq!((asked(), engine_accepts().await, disabled().await), (before.1 + 2, true, false));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(6), None, Some(5)), "not in force until the engine's answer is recorded");
+    assert_eq!(last().await, (6, "hosting.mailbox.restore".to_owned(), "pending".to_owned(), true, 1));
+    // The replay asks again. The engine answers that the mailbox is not disabled: it has the change. Mail records
+    // the generation in force for it, once.
+    assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((asked(), engine_accepts().await, disabled().await), (before.1 + 3, true, false));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(6), None, Some(6)));
+    assert_eq!(last().await, (6, "hosting.mailbox.restore".to_owned(), "acknowledged".to_owned(), false, 2));
+    let settled = snapshot(&db, &first.name).await;
+    assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+    assert_eq!((snapshot(&db, &first.name).await, asked()), (settled, before.1 + 3), "a duplicate replay did something");
+
+    // 4. The commit of the engine's answer fails. The same: an intent that is replayed, here for a change the engine
+    // takes twice, with a generation of its own each time.
+    hosting.breaking(Some(Step::AcknowledgementCommit));
+    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, unavailable);
+    hosting.breaking(None);
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(7), None, Some(6)));
+    assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(7), None, Some(7)));
+
+    // 5. The engine does the change and its answer is lost on the way. Mail says pending, never active.
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 8, state: RevisionState::Pending }));
+    engine.lose.store(false, Ordering::SeqCst);
+    assert!(!engine_accepts().await, "the engine did it");
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(8), None, Some(7)));
+    // 6. The engine is unavailable for the next change. That one is not even accepted while the one before waits...
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Err(because(Refusal::Deferred)));
+    engine.down.store(false, Ordering::SeqCst);
+    // ...and with the engine back, the next change first replays the one that waited, without the reconciler.
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Ok(Changed { revision: 9, state: RevisionState::Active }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(9), None, Some(9)));
+    // An engine that is unavailable when it is first asked: recorded, pending, and told by the reconciler.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 10, state: RevisionState::Pending }));
+    assert_eq!(last().await, (10, "hosting.mailbox.disable".to_owned(), "pending".to_owned(), true, 1));
+    assert!(engine_accepts_while_down(&engine, first.who.proof(), mailbox, &secret).await, "the engine was not reached");
+    engine.down.store(false, Ordering::SeqCst);
+    assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+
+    // What Mail wants and what the engine has are the same at the end, and every intent is settled.
+    assert_eq!((disabled().await, engine_accepts().await), (true, false));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(10), None, Some(10)));
+    assert!(intents(&db, &first.name).await.iter().all(|intent| intent.2 == "acknowledged" && !intent.3), "{:?}", intents(&db, &first.name).await);
+    let generation = generation(&engine.status(Reach::Organization(first.who.proof())).await.unwrap()).expect("a generation in force");
+    let newest: (i64, Vec<u8>) = sqlx::query_as("SELECT engine_revision, engine_hash FROM hosting_revision WHERE organization=$1 AND revision=10").bind(&first.name).fetch_one(&db).await.unwrap();
+    assert_eq!((number(newest.0), newest.1), (generation.0, generation.1.to_vec()), "the newest revision is the generation the engine runs");
+    // Neither an intent nor an audit record holds a secret, a hash, a name, an address or the engine's name.
+    let (hash,): (String,) = sqlx::query_as("SELECT hash FROM hosted_credential WHERE id=$1").bind(issued.credential.0).fetch_one(&db).await.unwrap();
+    let kept: Vec<String> = sqlx::query_scalar("SELECT to_jsonb(t)::text FROM hosting_intent t WHERE organization=$1 UNION ALL SELECT to_jsonb(t)::text FROM mail_audit t WHERE organization=$1")
+        .bind(&first.name).fetch_all(&db).await.unwrap();
+    assert!(kept.len() >= 30);
+    for row in &kept {
+        for planted in [secret.expose(), hash.as_str(), hash.rsplit('$').next().unwrap(), "olivia", first.domain.as_str(), "@", "argon2", "test-double", hex(&issued.sealed).as_str()] {
+            assert!(!row.contains(planted), "an intent or an audit record holds {planted}: {row}");
+        }
+    }
+}
+/// The inner double asked directly, past the switch that makes the engine unreachable.
+async fn engine_accepts_while_down(engine: &Lagging, who: &Checked, mailbox: MailboxId, secret: &Credential) -> bool {
+    engine.inner.credential_check(who, mailbox, secret).await.unwrap().accepted
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_revocation_fails_closed_at_every_step_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, mut issued) = hosted(&hosting, &first, "olivia").await;
+    let unavailable = Err(because(Refusal::Unavailable));
+    // Where it goes wrong, what the caller is told, and whether the engine had withdrawn the credential by then.
+    for (case, step, down, lose, told, withdrawn) in [
+        ("the service dies after the intent is committed", Some(Step::AfterIntent), false, false, None, false),
+        ("the engine can not be reached", None, true, false, Some(false), false),
+        ("the service dies after the engine withdrew it", Some(Step::AfterEngine), false, false, None, true),
+        ("the commit of the confirmation fails", Some(Step::AcknowledgementCommit), false, false, None, true),
+        ("the engine withdrew it and its answer is lost", None, false, true, Some(false), true),
+    ] {
+        let secret = sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential");
+        let engine_accepts = || async { engine.inner.credential_check(first.who.proof(), mailbox, &secret).await.unwrap().accepted };
+        let mail_accepts = || async { hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.map(|answer| answer.accepted) };
+        assert_eq!((engine_accepts().await, mail_accepts().await), (true, Ok(true)), "{case}");
+        let before = hosting.revisions(&first.who).await.unwrap();
+
+        hosting.breaking(step);
+        engine.down.store(down, Ordering::SeqCst);
+        engine.lose.store(lose, Ordering::SeqCst);
+        let answer = hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await;
+        match told { None => assert_eq!(answer, unavailable, "{case}"), Some(confirmed) => assert_eq!(answer.map(|revoked| revoked.confirmed), Ok(confirmed), "{case}") }
+        // From the commit of the intent on, Mail refuses the credential, with the engine still unreachable or the
+        // layer still broken, and without asking the engine. Nothing counts as revoked until the engine confirms.
+        assert_eq!(mail_accepts().await, Ok(false), "{case}: Mail took a credential whose revocation is committed");
+        hosting.breaking(None);
+        assert_eq!(engine_accepts().await, !withdrawn, "{case}");
+        assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap().pop(), Some(HostedCredential { id: issued.credential, revoked: Some(false) }), "{case}");
+        let now = hosting.revisions(&first.who).await.unwrap();
+        assert_eq!((now.active.clone(), now.target.as_ref().map(|target| target.revision)), (before.active.clone(), before.target.as_ref().map(|target| target.revision + 1)), "{case}");
+        // While the engine can not confirm, the mailbox can not be removed, and Mail goes on refusing.
+        engine.lose.store(false, Ordering::SeqCst);
+        engine.down.store(true, Ordering::SeqCst);
+        assert_eq!(hosting.mailbox_remove(&first.who, mailbox.0).await, Err(because(Refusal::Conflict)), "{case}: removed with an unconfirmed revocation");
+        assert_eq!(mail_accepts().await, Ok(false), "{case}");
+        engine.down.store(false, Ordering::SeqCst);
+
+        // The reconciler asks the engine again. It confirms, or it answers that it has no such credential after a
+        // question whose answer Mail never recorded: both mean it is withdrawn.
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }), "{case}");
+        assert_eq!((engine_accepts().await, mail_accepts().await), (false, Ok(false)), "{case}");
+        assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap().pop(), Some(HostedCredential { id: issued.credential, revoked: Some(true) }), "{case}");
+        let now = hosting.revisions(&first.who).await.unwrap();
+        assert_eq!(now.active, now.target, "{case}");
+        let settled = snapshot(&db, &first.name).await;
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }), "{case}");
+        assert_eq!(snapshot(&db, &first.name).await, settled, "{case}: a duplicate replay did something");
+        assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Err(because(Refusal::Conflict)), "{case}");
+        issued = hosting.credential_issue(&first.who, mailbox.0).await.expect("the next credential");
+    }
+
+    // An engine that never held the credential says so when it is first asked. That is not a confirmation, however
+    // often it is repeated: nothing suggests that it withdrew anything.
+    let (empty, secret) = (Double::new(), sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential"));
+    let estranged = Hosting::new(&db, Some(&empty), &sealer);
+    assert_eq!(estranged.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(false));
+    assert_eq!(estranged.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!(estranged.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(false));
+    assert!(engine.inner.credential_check(first.who.proof(), mailbox, &secret).await.unwrap().accepted, "the real engine still has it");
+    assert_eq!(hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.map(|answer| answer.accepted), Ok(false), "and Mail refuses it all the same");
+    assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(true));
+    assert!(!engine.inner.credential_check(first.who.proof(), mailbox, &secret).await.unwrap().accepted);
+    assert_eq!(intents(&db, &first.name).await.iter().filter(|intent| intent.2 != "acknowledged").count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_credential_the_engine_did_not_take_is_withdrawn_and_never_replayed_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (domain, _) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
+    hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.unwrap();
+    let (mailbox, _) = hosting.mailbox_create(&first.who, &format!("olivia@{}", first.domain), first.member).await.unwrap();
+    let _ = domain;
+    let credentials = || async { hosting.credentials(&first.who, mailbox.0).await.unwrap().into_iter().map(|credential| credential.revoked).collect::<Vec<_>>() };
+    let held = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hosted_credential WHERE organization=$1").bind(&first.name).fetch_one(&db).await.unwrap() };
+
+    // The engine can not be reached when the credential is made. The caller gets no secret; the credential is
+    // recorded as revoked at once, and confirmed when the engine answers that it has no such credential.
+    engine.down.store(true, Ordering::SeqCst);
+    assert!(matches!(hosting.credential_issue(&first.who, mailbox.0).await, Err(Refused::Because(Refusal::Unavailable))));
+    engine.down.store(false, Ordering::SeqCst);
+    assert_eq!(credentials().await, [Some(false)]);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(credentials().await, [Some(true)]);
+
+    // The engine took the credential and its answer was lost. Nobody holds the secret, so the credential is withdrawn
+    // at the engine too rather than offered again.
+    engine.lose.store(true, Ordering::SeqCst);
+    assert!(matches!(hosting.credential_issue(&first.who, mailbox.0).await, Err(Refused::Because(Refusal::Unavailable))));
+    engine.lose.store(false, Ordering::SeqCst);
+    assert_eq!(credentials().await, [Some(true), Some(false)]);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(credentials().await, [Some(true), Some(true)]);
+
+    // The service dies after the commit, before the engine is asked. The replay has no secret to give: it withdraws.
+    hosting.breaking(Some(Step::AfterIntent));
+    assert!(matches!(hosting.credential_issue(&first.who, mailbox.0).await, Err(Refused::Because(Refusal::Unavailable))));
+    hosting.breaking(None);
+    assert_eq!(credentials().await, [Some(true), Some(true), None], "committed, and not yet known to be unusable");
+    let asked = engine.asked.load(Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(credentials().await, [Some(true), Some(true), Some(true)]);
+    assert_eq!(engine.asked.load(Ordering::SeqCst), asked + 1, "the engine was asked to withdraw it, and never to take it");
+
+    // No secret was ever written: the intents and the audit records hold identifiers, and the table the salted hash.
+    let rows = rows(&db, &first.name, false).await;
+    assert!(rows.iter().all(|row| !row.contains("sealed") && !row.contains("secret")), "{rows:?}");
+    // The revisions of the three attempts were never in force and are not the organization's; the withdrawals are.
+    let states: Vec<(String, String)> = sqlx::query_as("SELECT operation, state FROM hosting_revision WHERE organization=$1 AND revision>3 ORDER BY revision").bind(&first.name).fetch_all(&db).await.unwrap();
+    assert_eq!(states, [("hosting.credential.issue", "refused"), ("hosting.credential.revoke", "active")].repeat(3).into_iter().map(|(operation, state)| (operation.to_owned(), state.to_owned())).collect::<Vec<_>>());
+    // And then a credential that the engine takes is an ordinary one.
+    let issued = hosting.credential_issue(&first.who, mailbox.0).await.expect("a credential");
+    assert_eq!(issued.change.state, RevisionState::Active);
+    assert!(hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted);
+    assert_eq!(held().await, 4);
+    let revisions = hosting.revisions(&first.who).await.unwrap();
+    assert_eq!(revisions.active, revisions.target);
+}
+
+/// The state of each revision of an organization, with the engine's number recorded for it.
+async fn recorded(db: &PgPool, organization: &str) -> Vec<(i64, String, Option<i64>)> {
+    sqlx::query_as("SELECT revision, state, engine_revision FROM hosting_revision WHERE organization=$1 ORDER BY revision").bind(organization).fetch_all(db).await.expect("revisions")
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn an_engines_conflict_is_a_refusal_and_never_an_acknowledgement_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    let last = || async { (intents(&db, &first.name).await.pop().unwrap(), recorded(&db, &first.name).await.pop().unwrap(), audits(&db, &first.name).await.pop().unwrap().3) };
+    let refused = |revision: i64, operation: &str| ((revision, operation.to_owned(), "refused".to_owned(), false, 1), (revision, "refused".to_owned(), None), "refused".to_owned());
+
+    // The engine holds the name for another organization; Mail's tables do not. The first question is answered with a
+    // conflict. That is a refusal: the name is not this organization's, at the engine or in Mail.
+    let name = Domain::parse(&first.domain).unwrap();
+    engine.inner.domain_add(second.who.proof(), &name).await.expect("the other organization's domain at the engine");
+    assert_eq!(hosting.domain_add(&first.who, &first.domain).await.map(|_| ()), Err(because(Refusal::Conflict)), "another organization's domain was taken as this change");
+    assert!(hosting.domains(&first.who).await.unwrap().is_empty());
+    assert_eq!(last().await, refused(1, "hosting.domain.add"));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (None, None, None));
+    // Nothing is left to replay, and the reconciler does not turn the refusal into anything else.
+    let settled = snapshot(&db, &first.name).await;
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+    assert_eq!(snapshot(&db, &first.name).await, settled);
+    assert_eq!(engine.inner.domain_verify(first.who.proof(), &name).await.err(), Some(Refusal::NotFound), "the engine holds it for the first organization");
+    engine.inner.domain_remove(second.who.proof(), &name).await.expect("the name is free again");
+    assert_eq!(hosting.domain_add(&first.who, &first.domain).await.map(|added| added.1), Ok(Changed { revision: 2, state: RevisionState::Active }));
+    assert_eq!(hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await, Ok(Changed { revision: 3, state: RevisionState::Active }));
+
+    // The engine holds the address under another identifier: a mailbox that is not the one Mail creates.
+    let address = format!("olivia@{}", first.domain);
+    let stale = MailboxId(Uuid::new_v4());
+    engine.inner.mailbox_create(first.who.proof(), &Mailbox { id: stale, address: Address::parse(&address).unwrap(), account: first.member }).await.expect("a stale mailbox at the engine");
+    assert_eq!(hosting.mailbox_create(&first.who, &address, first.member).await.map(|_| ()), Err(because(Refusal::Conflict)), "a mailbox of another identity was taken as this change");
+    assert!(hosting.mailboxes(&first.who).await.unwrap().is_empty());
+    assert_eq!(last().await, refused(4, "hosting.mailbox.create"));
+    engine.inner.mailbox_remove(first.who.proof(), stale).await.expect("the stale mailbox removed");
+    let (mailbox, created) = hosting.mailbox_create(&first.who, &address, first.member).await.expect("the mailbox");
+    assert_eq!(created, Changed { revision: 5, state: RevisionState::Active });
+
+    // The engine is in the state asked for, and not by this change: it was never asked for it.
+    engine.inner.mailbox_disable(first.who.proof(), mailbox).await.expect("disabled at the engine only");
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Err(because(Refusal::Conflict)), "a state the engine was in already was taken as this change");
+    assert!(!hosting.mailboxes(&first.who).await.unwrap()[0].disabled, "Mail took the change back");
+    assert_eq!(last().await, refused(6, "hosting.mailbox.disable"));
+    engine.inner.mailbox_restore(first.who.proof(), mailbox).await.expect("restored at the engine");
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 7, state: RevisionState::Active }));
+
+    // The engine does not hold what Mail removes.
+    engine.inner.mailbox_remove(first.who.proof(), mailbox).await.expect("removed at the engine only");
+    assert_eq!(hosting.mailbox_remove(&first.who, mailbox.0).await, Err(because(Refusal::NotFound)), "a mailbox the engine never removed for Mail was taken as removed");
+    assert_eq!(hosting.mailboxes(&first.who).await.unwrap().len(), 1);
+    assert_eq!(last().await, refused(8, "hosting.mailbox.remove"));
+
+    // Of eight changes four were refused, each on the first question, and none of those was ever acknowledged or in force.
+    assert_eq!(recorded(&db, &first.name).await.into_iter().map(|revision| revision.1).collect::<Vec<_>>(), ["refused", "active", "active", "refused", "active", "refused", "active", "refused"]);
+    assert_eq!(intents(&db, &first.name).await.into_iter().map(|intent| (intent.2, intent.4)).collect::<Vec<_>>(),
+        ["refused", "acknowledged", "acknowledged", "refused", "acknowledged", "refused", "acknowledged", "refused"].map(|state| (state.to_owned(), 1)));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(7), None, Some(7)));
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_replay_after_a_lost_answer_is_acknowledged_and_asked_for_once_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, _) = hosted(&hosting, &first, "olivia").await;
+    // The engine does each change and its answer is lost. Asked again for the same operation, it answers that it
+    // has done it, with the revision it runs. That, and nothing else, is recorded as the change.
+    for (revision, restore) in [(5, false), (6, true), (7, false)] {
+        engine.lose.store(true, Ordering::SeqCst);
+        let answer = if restore { hosting.mailbox_restore(&first.who, mailbox.0).await } else { hosting.mailbox_disable(&first.who, mailbox.0).await };
+        assert_eq!(answer, Ok(Changed { revision, state: RevisionState::Pending }));
+        engine.lose.store(false, Ordering::SeqCst);
+        let engine_revision = engine.inner.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision;
+        assert_eq!(recorded(&db, &first.name).await.pop(), Some((number_signed(revision), "target".to_owned(), None)));
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+        assert_eq!(recorded(&db, &first.name).await.pop(), Some((number_signed(revision), "active".to_owned(), Some(number_signed(engine_revision)))), "the engine made no second revision for the replay");
+        assert_eq!(intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.4)), Some(("acknowledged".to_owned(), 2)));
+        assert_eq!(engine.inner.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision, engine_revision);
+    }
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(7), None, Some(7)));
+    assert!(hosting.mailboxes(&first.who).await.unwrap()[0].disabled);
+}
+fn number_signed(value: u64) -> i64 { i64::try_from(value).unwrap() }
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn access_is_taken_away_only_when_the_engine_says_that_sessions_ended_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
+    let active = || async { hosting.revisions(&first.who).await.unwrap().active.map(|revision| revision.revision) };
+    let state = || async { (intents(&db, &first.name).await.pop().unwrap().2, recorded(&db, &first.name).await.pop().unwrap().1) };
+    let generation = || async { generation(&engine.status(Reach::Organization(first.who.proof())).await.unwrap()).expect("a generation in force").0 };
+    let pending = || ("pending".to_owned(), "target".to_owned());
+
+    // 1. The engine has the configuration without the mailbox's access in force, and a session of the user is open.
+    engine.sessions.store(1, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 5, state: RevisionState::Pending }));
+    let disabled = generation().await;
+    assert!(!engine.inner.credential_check(first.who.proof(), mailbox, &sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).unwrap()).await.unwrap().accepted, "the configuration is in force");
+    // The generation in force is the one of the change. That proves the configuration, and nothing about the session:
+    // asking for confirmation, the reconciler and another look at the status leave it pending.
+    for _ in 0..2 {
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(4), "a matching generation was taken as proof that sessions ended");
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+        assert_eq!((active().await, state().await, generation().await), (Some(4), pending(), disabled));
+    }
+    // Mail's own record is closed all the while, and the organization's next change waits.
+    assert!(hosting.mailboxes(&first.who).await.unwrap()[0].disabled);
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Err(because(Refusal::Deferred)));
+    // The session ends. The engine, asked again, says so, and only then is the change in force.
+    engine.sessions.store(0, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((active().await, state().await, generation().await), (Some(5), ("acknowledged".to_owned(), "active".to_owned()), disabled));
+
+    // The engine goes back behind the change (the access is open again) and then runs its generation once more, now
+    // with a session that was opened meanwhile. The generation is the acknowledged one, and that is not enough: the
+    // engine is asked for the operation again, and says that it is finished only when the session is gone.
+    engine.say(Some((disabled - 1, content(disabled - 1))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(4));
+    engine.sessions.store(1, Ordering::SeqCst);
+    engine.say(None);
+    for _ in 0..2 {
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(4), "the acknowledged generation, back in force, was taken as proof that sessions ended");
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+        assert_eq!(active().await, Some(4));
+    }
+    engine.sessions.store(0, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(active().await, Some(5));
+
+    // 2. The engine disabled the mailbox and its answer was lost, with a session open. Asked again it is in that
+    // state already. That is not the end of the session either.
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Ok(Changed { revision: 6, state: RevisionState::Active }));
+    engine.sessions.store(2, Ordering::SeqCst);
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 7, state: RevisionState::Pending }));
+    engine.lose.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(6), "an engine that was already in that state was taken as proof that sessions ended");
+        assert_eq!((active().await, state().await), (Some(6), pending()));
+    }
+    // 3. An answer that says nothing either way: the engine can not be reached, and then answers and is not heard.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    engine.down.store(false, Ordering::SeqCst);
+    engine.sessions.store(0, Ordering::SeqCst);
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!((active().await, state().await), (Some(6), pending()));
+    engine.lose.store(false, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((active().await, state().await), (Some(7), ("acknowledged".to_owned(), "active".to_owned())));
+
+    // 4. The same for a domain and for a revocation: neither is in force while the engine reports a session.
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Ok(Changed { revision: 8, state: RevisionState::Active }));
+    engine.sessions.store(1, Ordering::SeqCst);
+    assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: false, revision: 9 }));
+    assert_eq!(hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.map(|answer| answer.accepted), Ok(false), "Mail refuses it meanwhile");
+    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, Ok(Changed { revision: 10, state: RevisionState::Pending }));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 2 }));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(8));
+    assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap().pop().map(|credential| credential.revoked), Some(Some(false)));
+    engine.sessions.store(0, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(active().await, Some(10));
+    assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap().pop().map(|credential| credential.revoked), Some(Some(true)));
+    // Nothing more to do, and a second run does nothing.
+    let settled = snapshot(&db, &first.name).await;
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+    assert_eq!(snapshot(&db, &first.name).await, settled);
 }

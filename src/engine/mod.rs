@@ -3,8 +3,10 @@
 //! a platform capability (owner decision 11).
 //!
 //! - No engine is the default. Without a selection Mail holds no engine, starts none and opens no mail listener (E-1).
-//! - Every call needs proof that platform Authorization admitted the request (`Checked`, `ServerChecked`). An engine
-//!   uses it to keep organizations apart, never to decide who may do something.
+//! - Every call needs proof that platform Authorization admitted the request (`Checked`, `ServerChecked`). A proof can
+//!   be made only by the code that received Authorization's decision for the hosting permission and that scope
+//!   (`proof`). An engine checks it against the organization it acts on, to keep organizations apart, and never uses
+//!   it to decide who may do something.
 //! - Mail's database is the authority for domains, mailboxes, aliases, quotas and settings. An engine is told; it holds
 //!   mail and working state.
 //! - Values are typed (`Domain`, `Address`, `KeyReference`, a choice, a number). Nothing takes configuration text, a file,
@@ -21,9 +23,13 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use crate::{Actor, blocking, secret::Credential};
+use crate::{blocking, secret::Credential};
 
 pub mod a;
+mod proof;
+pub use proof::{Checked, Intended, Scope, ServerChecked};
+mod ledger;
+pub use ledger::Ledger;
 #[cfg(test)]
 mod contract;
 #[cfg(test)]
@@ -76,23 +82,6 @@ pub fn selected() -> anyhow::Result<Selected> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => select(None, binding),
         Err(_) => anyhow::bail!("the mail engine selection can not be read"),
     }
-}
-
-/// Proof that Authorization admitted this request for an organization. Build it only from the `Actor` that
-/// `crate::actor` or a permission check returned for the same request.
-pub struct Checked { organization: String, actor: Uuid }
-impl Checked {
-    pub fn after(actor: &Actor) -> Checked { Checked { organization: actor.organization.clone(), actor: actor.id } }
-    pub fn organization(&self) -> &str { &self.organization }
-    pub fn actor(&self) -> Uuid { self.actor }
-}
-
-/// Proof that Authorization admitted this request for the whole server. Build it only after the platform's server
-/// permission was checked for the same request.
-pub struct ServerChecked { actor: Uuid }
-impl ServerChecked {
-    pub fn after(actor: &Actor) -> ServerChecked { ServerChecked { actor: actor.id } }
-    pub fn actor(&self) -> Uuid { self.actor }
 }
 
 /// Whose view of status is asked for. An organization sees its own domains only.
@@ -236,8 +225,19 @@ impl Refusal {
 pub enum RevisionState { Active, Pending }
 
 /// The configuration revision a change made. It is in force only once `state` is active: pending never counts.
+/// `hash` is the content hash of that revision as the engine made it for this change, the one its parts report in
+/// `Status` once they run it. It is how Mail tells this revision from any other with a number as high; an engine that
+/// gives none can not have a change confirmed by its number. It is not part of the serialized answer (contract 1.0.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Change { pub revision: u64, pub state: RevisionState }
+pub struct Change { pub revision: u64, pub state: RevisionState, #[serde(skip)] pub hash: Option<[u8; 32]> }
+
+/// A content hash as `PartStatus::hash` gives it: 64 hexadecimal digits, lower case. Anything else is no hash.
+pub fn content(hash: &str) -> Option<[u8; 32]> {
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) { return None }
+    let mut bytes = [0u8; 32];
+    for (at, byte) in bytes.iter_mut().enumerate() { *byte = u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16).ok()? }
+    Some(bytes)
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
