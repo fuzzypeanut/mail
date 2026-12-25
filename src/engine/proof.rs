@@ -5,6 +5,8 @@
 //!
 //! - `Checked::admit` and `ServerChecked::admit` ask Authorization themselves, for the hosting permission of their scope,
 //!   and make the proof from the answer. There is no way to hand them an actor, a claim or an organization.
+//! - `Checked::replayed` is the same decision again, for a change that Mail committed under such a proof and has to
+//!   tell the engine after a crash. It takes the hosting layer's committed intent, which only that layer can make.
 //! - The fields are private to this module, so no other code can write a proof down, copy one into another scope or
 //!   change one. The constructors for tests are compiled for tests only.
 //!
@@ -20,7 +22,7 @@
 use axum::http::HeaderMap;
 use fuzzypeanut_sdk::SettingsPermission;
 use uuid::Uuid;
-use crate::{App, Fault, settings};
+use crate::{App, Fault, hosting, settings};
 use super::Refusal;
 
 /// What a proof covers, and what an operation acts on.
@@ -38,6 +40,13 @@ impl Checked {
     pub async fn admit(app: &App, headers: &HeaderMap) -> Result<Checked, Fault> {
         let admitted = settings::permitted(app, headers, Checked::PERMISSION, None).await?;
         Ok(Checked { organization: admitted.organization, actor: admitted.id, permission: Checked::PERMISSION })
+    }
+    /// The proof under which a committed intent of the hosting layer is told to the engine again (`hosting::Intent`).
+    /// The intent is the durable record of a decision made by `admit`: the hosting layer writes one only in a change it
+    /// opened with that proof, and only that layer can make the value this takes. The proof is for the intent's own
+    /// organization and administrator, and for nothing else.
+    pub fn replayed(intent: &hosting::Intent) -> Checked {
+        Checked { organization: intent.organization().to_owned(), actor: intent.actor(), permission: Checked::PERMISSION }
     }
     #[cfg(test)]
     pub fn synthetic(organization: &str, actor: Uuid) -> Checked { Checked { organization: organization.to_owned(), actor, permission: Checked::PERMISSION } }
@@ -130,7 +139,7 @@ mod tests {
     fn compiled(source: &str) -> Vec<&str> {
         let mut lines = Vec::new();
         let mut test_only = false;
-        for line in source.split("#[cfg(test)]\nmod tests").next().unwrap_or_default().lines().map(str::trim) {
+        for line in source.split("#[cfg(test)]\nmod tests {").next().unwrap_or_default().lines().map(str::trim) {
             if line == "#[cfg(test)]" { test_only = true; continue }
             if !test_only && !line.starts_with("//") { lines.push(line) }
             test_only = false;
@@ -157,8 +166,16 @@ mod tests {
         for generic in ["Actor", "Claims", "impl Default", "impl From", "Deserialize", "pub fn new", "fn after"] {
             assert!(!outside_tests.contains(generic), "a proof can be made from {generic}");
         }
-        // The only makers outside tests are the two that ask Authorization themselves.
+        // The only makers outside tests are the two that ask Authorization themselves, and the replay of an intent
+        // that was committed under such a proof, which takes nothing but that intent.
         assert_eq!(makers(own), MAKERS, "another way to make a proof");
+        assert!(outside_tests.contains("pub fn replayed(intent: &hosting::Intent) -> Checked {"));
+        let layer = compiled(include_str!("../hosting/mod.rs")).join("\n");
+        assert!(layer.contains("pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid }"), "an intent can be written down outside the hosting layer");
+        // The hosting layer makes an intent in two places: where a change opened with a proof commits one, and
+        // where it reads back a row of its own table.
+        assert_eq!(layer.matches("Intent { organization").count(), 3, "the declaration, the commit and the row");
+        assert_eq!(layer.matches("Checked::replayed(").count(), 3, "a replay, the reconciler's status and asking again");
         for asks in ["settings::permitted(app, headers, Checked::PERMISSION, None).await?", "settings::permitted(app, headers, ServerChecked::PERMISSION, None).await?"] {
             assert_eq!(outside_tests.matches(asks).count(), 1, "{asks}");
         }
@@ -171,5 +188,5 @@ mod tests {
             }
         }
     }
-    const MAKERS: [&str; 2] = ["admit", "admit"];
+    const MAKERS: [&str; 3] = ["admit", "replayed", "admit"];
 }

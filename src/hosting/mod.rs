@@ -9,9 +9,17 @@
 //! - No engine is the default. Then every operation here is refused as `Refused::NoEngine` before a value is read, a
 //!   row is written or anything is contacted (E-1).
 //! - Input is made into the engine's typed values first (`Domain`, `Address`). Nothing takes configuration text.
-//! - A change writes its rows, its configuration revision and its one audit record in one transaction, and asks the
-//!   engine before that transaction commits. A refusal, by Mail or by the engine, rolls all of it back: nothing is
-//!   written and no revision changes.
+//! - Mail's own record comes first, and is durable before an engine is asked (`Intent`). A change commits, in one
+//!   transaction: its rows, its configuration revision as a target that is not in force, an intent that names the
+//!   operation and its identifiers and nothing else, and an audit record. Only then is the engine asked. Its answer
+//!   is recorded in a second transaction: the generation it acknowledged, and the intent as acknowledged. Until then
+//!   the revision is not in force, and the organization's next change waits for it (`Refusal::Deferred`).
+//! - What Mail refuses itself writes nothing. What the engine refuses is taken back: the rows as they were, the
+//!   revision recorded as refused and never in force, and an audit record that says so.
+//! - A crash or a failed commit at any point leaves either nothing, or an intent that `reconcile` replays: at the
+//!   start of the service and whenever it is asked. Replaying asks the engine again. An engine that answers that it
+//!   is already in the state asked for has the change; the generation then in force is recorded for it. Replaying an
+//!   intent that is acknowledged does nothing, so the reconciler can run twice, or beside a request.
 //! - Each revision records the generation the engine acknowledged for it: the engine's own number for the change and
 //!   the content hash of the revision that was made for it (`engine::Change`). The revision is active only while the
 //!   engine's status shows in force, on every part, exactly that number with exactly that hash (`generation`,
@@ -19,10 +27,13 @@
 //!   this organization's revisions holds that number and hash for a later revision of the same organization. An engine
 //!   that reports a number with other content, or goes back behind what it acknowledged, takes the revision out of
 //!   force again. Pending never counts as in force (`Revisions`).
-//! - A revocation is different on purpose: Mail records it and refuses the credential itself even when the engine can
-//!   not confirm it, and says so (`Revoked::confirmed`). Only the engine's confirmation counts as revoked (E-16).
+//! - A revocation fails closed at every step: once its intent is committed Mail refuses the credential itself,
+//!   whether or not the engine was asked, answered or confirmed, and says which (`Revoked::confirmed`). Only the
+//!   engine's confirmation counts as revoked (E-16), and a revocation never waits for another change.
+//! - A new credential's secret exists only in memory. If the engine does not take the credential while Mail still holds
+//!   the secret, the credential is withdrawn (recorded as revoked) rather than replayed: an intent never holds a secret.
 //! - An audit record holds who, the kind of change, the identifier of the domain or mailbox, the revision and the
-//!   result. Never an address, a domain name, a credential, a hash, message content or an engine's log line (E-17).
+//!   result. A change has one when its intent is committed and one for each result that changes its state. Never an address, a domain name, a credential, a hash, message content or an engine's log line (E-17).
 //! - A credential's secret is made here, handed to the engine in memory and returned sealed. Mail's tables keep a
 //!   salted Argon2id hash only, in the form Dovecot checks.
 //!
@@ -39,7 +50,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use crate::{App, Fault, secret::{Credential, Sealer}};
-use crate::engine::{Address, Change, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
+use crate::engine::{Address, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
     SignIn, Status};
 
 #[cfg(test)]
@@ -117,17 +128,130 @@ pub struct Revoked { pub confirmed: bool, pub revision: u64 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revision { pub revision: u64, pub hash: String }
 
-/// The configuration revisions of one organization. `target` is the newest, what Mail's tables say. `active` is the one
+/// The configuration revisions of one organization, without those an engine refused and Mail took back. `target` is
+/// the newest, what Mail's tables say. `active` is the one
 /// in force: the newest up to which the engine confirmed every revision. `pending` is the newest one after it that the
 /// engine has and has not confirmed. A pending or target revision is never in force.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Revisions { pub target: Option<Revision>, pub pending: Option<Revision>, pub active: Option<Revision> }
 
+/// The operations that change what an engine hosts. Each has an intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind { DomainAdd, DomainVerify, DomainDisable, DomainRemove, MailboxCreate, MailboxDisable, MailboxRestore, MailboxRemove, CredentialIssue, CredentialRevoke }
+impl Kind {
+    const ALL: [Kind; 10] = [Kind::DomainAdd, Kind::DomainVerify, Kind::DomainDisable, Kind::DomainRemove, Kind::MailboxCreate, Kind::MailboxDisable,
+        Kind::MailboxRestore, Kind::MailboxRemove, Kind::CredentialIssue, Kind::CredentialRevoke];
+    /// The name in the intent, the revision and the audit record.
+    fn action(self) -> &'static str {
+        match self {
+            Kind::DomainAdd => "hosting.domain.add", Kind::DomainVerify => "hosting.domain.verify", Kind::DomainDisable => "hosting.domain.disable",
+            Kind::DomainRemove => "hosting.domain.remove", Kind::MailboxCreate => "hosting.mailbox.create", Kind::MailboxDisable => "hosting.mailbox.disable",
+            Kind::MailboxRestore => "hosting.mailbox.restore", Kind::MailboxRemove => "hosting.mailbox.remove", Kind::CredentialIssue => "hosting.credential.issue",
+            Kind::CredentialRevoke => "hosting.credential.revoke",
+        }
+    }
+    fn named(action: &str) -> Option<Kind> { Kind::ALL.into_iter().find(|kind| kind.action() == action) }
+    /// How an engine says that it is already in the state the change asks for. The interface's changes are not
+    /// idempotent, so this is what a replayed change is answered with by an engine that has it. Verifying and
+    /// disabling a domain can be asked twice. A credential is not replayed at all (`withdraw`).
+    fn already(self) -> Option<Refusal> {
+        match self {
+            Kind::DomainAdd | Kind::MailboxCreate | Kind::MailboxDisable | Kind::MailboxRestore => Some(Refusal::Conflict),
+            Kind::DomainRemove | Kind::MailboxRemove => Some(Refusal::NotFound),
+            Kind::DomainVerify | Kind::DomainDisable | Kind::CredentialIssue | Kind::CredentialRevoke => None,
+        }
+    }
+    /// Takes the change back in Mail's tables, for an engine that refused it: the row as it was before ($1 the
+    /// organization, $2 the domain or mailbox). A credential is withdrawn instead.
+    fn undo(self) -> Option<&'static str> {
+        match self {
+            Kind::DomainAdd => Some("UPDATE hosted_domain SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2"),
+            Kind::DomainVerify => Some("UPDATE hosted_domain SET verification='unverified', verified_at=NULL WHERE organization=$1 AND id=$2"),
+            Kind::DomainDisable => Some("UPDATE hosted_domain SET disabled=false WHERE organization=$1 AND id=$2"),
+            Kind::DomainRemove => Some("UPDATE hosted_domain SET removed_at=NULL WHERE organization=$1 AND id=$2"),
+            Kind::MailboxCreate => Some("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2"),
+            Kind::MailboxDisable => Some("UPDATE hosted_mailbox SET disabled=false WHERE organization=$1 AND id=$2"),
+            Kind::MailboxRestore => Some("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2"),
+            Kind::MailboxRemove => Some("UPDATE hosted_mailbox SET removed_at=NULL WHERE organization=$1 AND id=$2"),
+            Kind::CredentialIssue | Kind::CredentialRevoke => None,
+        }
+    }
+}
+
+/// A committed intent to tell the engine about one change (migration 0016, `hosting_intent`): the organization, the
+/// revision the change made, the operation, the identifier of the domain, mailbox or credential, and the administrator
+/// whom Authorization admitted for it. No name, address, secret, hash or content: what the engine is told is read
+/// from Mail's tables by the identifier when it is told. Only this module makes one, from a row it wrote under an
+/// `Admitted` proof, which is why a replay may ask the engine in that administrator's name (`Checked::replayed`).
+pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid }
+impl Intent {
+    pub fn organization(&self) -> &str { &self.organization }
+    pub fn actor(&self) -> Uuid { self.actor }
+}
+type IntentRow = (String, Uuid, i64, String, Uuid, Uuid);
+const INTENT: &str = "organization, id, revision, operation, target, actor";
+fn intent_of((organization, id, revision, operation, target, actor): IntentRow) -> Result<Intent, Refused> {
+    Ok(Intent { organization, id, revision, kind: Kind::named(&operation).ok_or(Refusal::Unavailable)?, target, actor })
+}
+
+/// What became of an intent when the engine was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// The engine has the change and runs the generation it acknowledged for it.
+    Active,
+    /// Recorded by Mail and not in force: the engine was not reached, or has it and does not run it everywhere yet.
+    Pending,
+    /// The engine refused it, and Mail took it back.
+    Refused(Refusal),
+}
+
+/// What `reconcile` found and left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reconciled { pub organizations: usize, pub remaining: u64 }
+
+/// One at a time: asking the engine about an intent and recording its answer. A request and the reconciler, or two
+/// requests, never interleave their questions to the engine. Provisional: one Mail service drives one engine.
+static SETTLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Where a test stops the layer, as a crash or a failed commit would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Step { IntentCommit = 1, AfterIntent = 2, AfterEngine = 3, AcknowledgementCommit = 4 }
+
 /// The hosting state of Mail and the engine the operator selected.
-pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer }
+pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer, #[cfg(test)] breaks: std::sync::atomic::AtomicU8 }
 
 /// A change in progress: the organization's row is locked, so its changes happen one after another.
-struct Open<'a> { tx: Transaction<'static, Postgres>, engine: &'a dyn Engine, checked: &'a Checked }
+struct Open<'a> { tx: Transaction<'static, Postgres>, checked: &'a Checked }
+
+/// Records the next revision of an organization from what its tables say now, as a target: not in force.
+async fn revise(db: &mut sqlx::PgConnection, organization: &str, operation: &str) -> Result<i64, Refused> {
+    let hash = content_hash(&mut *db, organization).await?;
+    let revision: i64 = sqlx::query_scalar("UPDATE hosting_organization SET revision=revision+1 WHERE organization=$1 RETURNING revision")
+        .bind(organization).fetch_one(&mut *db).await?;
+    sqlx::query("INSERT INTO hosting_revision (organization,revision,state,content_hash,operation) VALUES ($1,$2,'target',$3,$4)")
+        .bind(organization).bind(revision).bind(hash).bind(operation).execute(&mut *db).await?;
+    Ok(revision)
+}
+
+/// The generation to record for a change the engine has, and whether it is in force now. `change` is the engine's
+/// answer, or None if it answered that it was already in the state asked for. In force means: the engine said active
+/// and its status shows exactly the number and the hash it acknowledged. An engine that was already there gave no
+/// number of its own: the generation in force once it said so is the one recorded, and without one nothing is.
+fn acknowledgement(change: Option<crate::engine::Change>, generation: Option<(u64, [u8; 32])>) -> Option<((u64, Option<[u8; 32]>), bool)> {
+    match (change, generation) {
+        (Some(change), generation) => Some(((change.revision, change.hash),
+            change.state == RevisionState::Active && change.hash.is_some_and(|hash| generation == Some((change.revision, hash))))),
+        (None, Some((number, hash))) => Some(((number, Some(hash)), true)),
+        (None, None) => None,
+    }
+}
+
+/// Creates or locks the organization's row, which orders its changes.
+async fn lock(db: &mut sqlx::PgConnection, organization: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO hosting_organization (organization) VALUES ($1) ON CONFLICT (organization) DO UPDATE SET organization=excluded.organization")
+        .bind(organization).execute(db).await.map(|_| ())
+}
 
 fn stored(value: u64) -> Result<i64, Refused> { i64::try_from(value).map_err(|_| Refused::Because(Refusal::Unavailable)) }
 fn number(value: i64) -> u64 { u64::try_from(value).unwrap_or_default() }
@@ -264,34 +388,16 @@ async fn settle_pending(db: &mut sqlx::PgConnection, organization: &str, generat
 }
 
 impl Open<'_> {
-    /// What the engine's answer to a change counts for. Active only if the engine said so and its status shows in
-    /// force exactly the generation it acknowledged for this change; anything else is pending.
-    async fn settled(&mut self, change: Change) -> &'static str {
-        if change.state != RevisionState::Active { return "pending" }
-        let generation = self.engine.status(Reach::Organization(self.checked)).await.ok().as_ref().and_then(generation);
-        if generation.is_some_and(|(number, hash)| number == change.revision && change.hash == Some(hash)) { "active" } else { "pending" }
-    }
-
-    /// Records the next revision of the organization from what its tables say now.
-    async fn revise(&mut self, operation: &str, state: &'static str, acknowledged: Option<Change>) -> Result<i64, Refused> {
-        let hash = content_hash(&mut self.tx, self.checked.organization()).await?;
-        let revision: i64 = sqlx::query_scalar("UPDATE hosting_organization SET revision=revision+1 WHERE organization=$1 RETURNING revision")
-            .bind(self.checked.organization()).fetch_one(&mut *self.tx).await?;
-        sqlx::query("INSERT INTO hosting_revision (organization,revision,state,content_hash,engine_revision,operation,activated_at,engine_hash)
-            VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $3='active' THEN clock_timestamp() END,$7)")
-            .bind(self.checked.organization()).bind(revision).bind(state).bind(hash).bind(acknowledged.map(|change| stored(change.revision)).transpose()?).bind(operation)
-            .bind(acknowledged.and_then(|change| change.hash).map(|hash| hash.to_vec()))
-            .execute(&mut *self.tx).await?;
-        Ok(revision)
-    }
-
-    /// The end of an accepted change: its revision, its one audit record and the commit.
-    async fn changed(mut self, action: &'static str, target: Uuid, change: Change) -> Result<Changed, Refused> {
-        let state = self.settled(change).await;
-        let revision = self.revise(action, state, Some(change)).await?;
-        audit(&mut *self.tx, self.checked, action, Some(target), state, Some(revision)).await?;
-        self.tx.commit().await?;
-        Ok(Changed { revision: number(revision), state: if state == "active" { RevisionState::Active } else { RevisionState::Pending } })
+    /// The end of what a change writes before the engine hears of it: its revision as a target, its intent and an
+    /// audit record. Nothing is committed here. `audited` is the domain or mailbox the audit record names.
+    async fn intend(&mut self, kind: Kind, target: Uuid, audited: Uuid, outstanding: bool) -> Result<Intent, Refused> {
+        let organization = self.checked.organization();
+        let revision = revise(&mut self.tx, organization, kind.action()).await?;
+        let intent = Intent { organization: organization.to_owned(), id: Uuid::new_v4(), revision, kind, target, actor: self.checked.actor() };
+        sqlx::query("INSERT INTO hosting_intent (organization,id,revision,operation,target,actor,outstanding) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(organization).bind(intent.id).bind(revision).bind(kind.action()).bind(target).bind(intent.actor).bind(outstanding).execute(&mut *self.tx).await?;
+        audit(&mut *self.tx, self.checked, kind.action(), Some(audited), "intent", Some(revision)).await?;
+        Ok(intent)
     }
 
     /// A domain of this organization that is not removed, locked: its identifier, whether it is verified and disabled.
@@ -316,21 +422,332 @@ impl Open<'_> {
 }
 
 impl<'a> Hosting<'a> {
-    pub fn of(app: &'a App) -> Hosting<'a> { Hosting { db: &app.db, engine: app.engine.as_deref(), sealer: &app.sealer } }
-    pub fn new(db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer) -> Hosting<'a> { Hosting { db, engine, sealer } }
+    pub fn of(app: &'a App) -> Hosting<'a> { Hosting::new(&app.db, app.engine.as_deref(), &app.sealer) }
+    pub fn new(db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer) -> Hosting<'a> {
+        Hosting { db, engine, sealer, #[cfg(test)] breaks: std::sync::atomic::AtomicU8::new(0) }
+    }
+    /// For tests: the layer stops at this step from now on, as if the service died or the database refused the commit.
+    #[cfg(test)]
+    pub fn breaking(&self, step: Option<Step>) { self.breaks.store(step.map_or(0, |step| step as u8), std::sync::atomic::Ordering::SeqCst) }
+    fn reached(&self, step: Step) -> Result<(), Refused> {
+        #[cfg(test)]
+        if self.breaks.load(std::sync::atomic::Ordering::SeqCst) == step as u8 { return Err(Refusal::Unavailable.into()) }
+        let _ = step;
+        Ok(())
+    }
 
     /// The selected engine. Asked first by every operation, before input is read or the database is reached.
     fn engine(&self) -> Result<&'a dyn Engine, Refused> { self.engine.ok_or(Refused::NoEngine) }
 
-    async fn open(&self, who: &'a Admitted) -> Result<Open<'a>, Refused> {
-        let engine = self.engine()?;
+    /// Begins a change. `ordered`: the change waits for the organization's earlier changes to reach the engine, so the
+    /// engine hears them in the order of their revisions. A revocation does not wait.
+    async fn open(&self, who: &'a Admitted, ordered: bool) -> Result<Open<'a>, Refused> {
+        self.engine()?;
         // A proof that covers no organization opens nothing.
         who.proof.admits(who.proof.scope())?;
+        // An earlier change the engine has not heard of is told first, if the engine can be reached now.
+        if ordered { let _ = self.replay(who.proof.organization()).await; }
         let mut tx = self.db.begin().await?;
-        // Creates or locks the organization's row. A refusal rolls a new row back with everything else.
-        sqlx::query("INSERT INTO hosting_organization (organization) VALUES ($1) ON CONFLICT (organization) DO UPDATE SET organization=excluded.organization")
-            .bind(who.proof.organization()).execute(&mut *tx).await?;
-        Ok(Open { tx, engine, checked: &who.proof })
+        // A refusal rolls a new row back with everything else.
+        lock(&mut tx, who.proof.organization()).await?;
+        if ordered {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND state='pending' AND operation<>$2)")
+                .bind(who.proof.organization()).bind(Kind::CredentialRevoke.action()).fetch_one(&mut *tx).await?;
+            if waiting { return Err(Refusal::Deferred.into()) }
+        }
+        Ok(Open { tx, checked: &who.proof })
+    }
+
+    /// Commits what a change wrote, then asks the engine and records its answer.
+    async fn told(&self, open: Open<'a>, intent: Intent, secret: Option<&Credential>) -> Result<Changed, Refused> {
+        self.reached(Step::IntentCommit)?;
+        open.tx.commit().await?;
+        self.reached(Step::AfterIntent)?;
+        let settled = { let _turn = SETTLING.lock().await; self.settle(&intent, secret, true).await? };
+        let revision = number(intent.revision);
+        match settled {
+            Settled::Active => Ok(Changed { revision, state: RevisionState::Active }),
+            Settled::Pending => Ok(Changed { revision, state: RevisionState::Pending }),
+            Settled::Refused(refusal) => Err(refusal.into()),
+        }
+    }
+
+    /// The identifier an audit record names for an intent: the domain, the mailbox, or the mailbox of the credential.
+    async fn audited(&self, intent: &Intent) -> Result<Uuid, Refused> {
+        if !matches!(intent.kind, Kind::CredentialIssue | Kind::CredentialRevoke) { return Ok(intent.target) }
+        Ok(sqlx::query_scalar("SELECT mailbox_id FROM hosted_credential WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.target).fetch_one(self.db).await?)
+    }
+
+    /// Asks the engine for the change of an intent. What it is told is read from Mail's tables by the intent's
+    /// identifier, so a replay tells it exactly what the first attempt did.
+    async fn ask(&self, engine: &dyn Engine, checked: &Checked, intent: &Intent) -> Result<crate::engine::Change, Refusal> {
+        let (organization, target) = (intent.organization.as_str(), intent.target);
+        let unavailable = |_: sqlx::Error| Refusal::Unavailable;
+        match intent.kind {
+            Kind::DomainAdd | Kind::DomainVerify | Kind::DomainDisable | Kind::DomainRemove => {
+                let name: String = sqlx::query_scalar("SELECT name FROM hosted_domain WHERE organization=$1 AND id=$2").bind(organization).bind(target)
+                    .fetch_one(self.db).await.map_err(unavailable)?;
+                let domain = Domain::parse(&name)?;
+                match intent.kind {
+                    Kind::DomainAdd => engine.domain_add(checked, &domain).await,
+                    Kind::DomainVerify => engine.domain_verify(checked, &domain).await,
+                    Kind::DomainDisable => engine.domain_disable(checked, &domain).await,
+                    _ => engine.domain_remove(checked, &domain).await,
+                }
+            }
+            Kind::MailboxCreate => {
+                let (address, account): (String, Uuid) = sqlx::query_as("SELECT m.local_part || '@' || d.name, m.account FROM hosted_mailbox m
+                    JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.organization=$1 AND m.id=$2").bind(organization).bind(target)
+                    .fetch_one(self.db).await.map_err(unavailable)?;
+                engine.mailbox_create(checked, &Mailbox { id: MailboxId(target), address: Address::parse(&address)?, account }).await
+            }
+            Kind::MailboxDisable => engine.mailbox_disable(checked, MailboxId(target)).await,
+            Kind::MailboxRestore => engine.mailbox_restore(checked, MailboxId(target)).await,
+            Kind::MailboxRemove => engine.mailbox_remove(checked, MailboxId(target)).await,
+            // A credential is asked for with its secret, which only `issue` holds, and a revocation by `revoke`.
+            Kind::CredentialIssue | Kind::CredentialRevoke => Err(Refusal::Unavailable),
+        }
+    }
+
+    /// Asks the engine about one intent and records what it answered. The caller holds `SETTLING`. `secret` is the new
+    /// credential's, while the request that made it still holds it. `direct`: a request asks, not the reconciler.
+    async fn settle(&self, intent: &Intent, secret: Option<&Credential>, direct: bool) -> Result<Settled, Refused> {
+        let engine = self.engine()?;
+        let checked = Checked::replayed(intent);
+        // The proof made from an intent is for that intent's organization and nothing else.
+        checked.admits(Scope::Organization(&intent.organization))?;
+        let now: Option<(String, i32)> = sqlx::query_as("SELECT state, attempts FROM hosting_intent WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id)
+            .fetch_optional(self.db).await?;
+        let (state, attempts) = now.ok_or(Refusal::NotFound)?;
+        if state != "pending" {
+            // Replaying an intent that was settled asks nothing and changes nothing.
+            if state == "refused" { return Ok(Settled::Refused(Refusal::Conflict)) }
+            let in_force: bool = sqlx::query_scalar("SELECT state='active' FROM hosting_revision WHERE organization=$1 AND revision=$2").bind(&intent.organization).bind(intent.revision)
+                .fetch_one(self.db).await?;
+            return Ok(if in_force { Settled::Active } else { Settled::Pending })
+        }
+        if intent.kind == Kind::CredentialRevoke { return Ok(if self.revoke(engine, &checked, intent, direct).await? { Settled::Active } else { Settled::Pending }) }
+        // From here on the engine may have the change, whatever Mail learns of its answer.
+        sqlx::query("UPDATE hosting_intent SET outstanding=true, attempts=attempts+1 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id).execute(self.db).await?;
+        let answer = if intent.kind == Kind::CredentialIssue { self.issue(engine, &checked, intent, secret).await } else { self.ask(engine, &checked, intent).await };
+        self.reached(Step::AfterEngine)?;
+        let change = match answer {
+            Ok(change) => Some(change),
+            // The engine is already in the state asked for: it has the change, from an attempt whose answer Mail never
+            // recorded, or because it is configured from Mail's tables and read them since.
+            Err(refusal) if Some(refusal) == intent.kind.already() => None,
+            Err(refusal) if intent.kind == Kind::CredentialIssue => return self.withdraw(engine, &checked, intent, refusal).await,
+            Err(Refusal::Unavailable | Refusal::Deferred) => {
+                // Not reached, or not now: the intent stays, and the reconciler asks again.
+                if direct && attempts == 0 { audit(self.db, &checked, intent.kind.action(), Some(self.audited(intent).await?), "deferred", Some(intent.revision)).await?; }
+                return Ok(Settled::Pending)
+            }
+            Err(refusal) => return self.refuse(&checked, intent, refusal).await,
+        };
+        let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
+        // The engine has it and shows no generation in force: asked again later.
+        let Some((acknowledged, active)) = acknowledgement(change, generation) else { return Ok(Settled::Pending) };
+        let audited = self.audited(intent).await?;
+        let mut tx = self.db.begin().await?;
+        lock(&mut tx, &intent.organization).await?;
+        let recorded = sqlx::query("UPDATE hosting_intent SET state='acknowledged', outstanding=false, settled_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND state='pending'")
+            .bind(&intent.organization).bind(intent.id).execute(&mut *tx).await?.rows_affected();
+        if recorded == 1 {
+            sqlx::query("UPDATE hosting_revision SET state=$3, engine_revision=$4, engine_hash=$5, activated_at=CASE WHEN $3='active' THEN clock_timestamp() END
+                WHERE organization=$1 AND revision=$2 AND state IN ('target','pending')").bind(&intent.organization).bind(intent.revision)
+                .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?;
+            audit(&mut *tx, &checked, intent.kind.action(), Some(audited), if active { "active" } else { "pending" }, Some(intent.revision)).await?;
+        }
+        self.reached(Step::AcknowledgementCommit)?;
+        tx.commit().await?;
+        Ok(if active { Settled::Active } else { Settled::Pending })
+    }
+
+    /// The engine refused a change that Mail's tables allowed. Mail takes it back: the rows as they were, the revision
+    /// refused and never in force, the intent closed, and an audit record.
+    async fn refuse(&self, checked: &Checked, intent: &Intent, refusal: Refusal) -> Result<Settled, Refused> {
+        let audited = self.audited(intent).await?;
+        let mut tx = self.db.begin().await?;
+        lock(&mut tx, &intent.organization).await?;
+        let closed = sqlx::query("UPDATE hosting_intent SET state='refused', outstanding=false, settled_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND state='pending'")
+            .bind(&intent.organization).bind(intent.id).execute(&mut *tx).await?.rows_affected();
+        if closed == 1 {
+            if let Some(undo) = intent.kind.undo() { sqlx::query(undo).bind(&intent.organization).bind(intent.target).execute(&mut *tx).await?; }
+            sqlx::query("UPDATE hosting_revision SET state='refused' WHERE organization=$1 AND revision=$2 AND state='target'").bind(&intent.organization).bind(intent.revision)
+                .execute(&mut *tx).await?;
+            audit(&mut *tx, checked, intent.kind.action(), Some(audited), "refused", Some(intent.revision)).await?;
+        }
+        self.reached(Step::AcknowledgementCommit)?;
+        tx.commit().await?;
+        Ok(Settled::Refused(refusal))
+    }
+
+    /// Asks the engine to take a new credential, with the secret the request still holds. Without the secret (a replay)
+    /// it can not be asked. An engine that answers that it has a credential for the mailbox is believed only if it
+    /// then accepts this very secret.
+    async fn issue(&self, engine: &dyn Engine, checked: &Checked, intent: &Intent, secret: Option<&Credential>) -> Result<crate::engine::Change, Refusal> {
+        let Some(secret) = secret else { return Err(Refusal::Unavailable) };
+        let (mailbox, hash): (Uuid, String) = sqlx::query_as("SELECT mailbox_id, hash FROM hosted_credential WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.target)
+            .fetch_one(self.db).await.map_err(|_| Refusal::Unavailable)?;
+        // An engine that renders the hash reads the one Mail keeps (`credential_hash`).
+        let _issuing = Issuing::of(intent.target, &hash);
+        match engine.credential_issue(checked, MailboxId(mailbox), CredentialId(intent.target), secret).await {
+            Err(Refusal::Conflict) => {
+                // Engine A is configured from Mail's tables, where the credential already is. The same change is
+                // then in force, or about to be: the engine's own number for it is the one its status shows.
+                let accepted = engine.credential_check(checked, MailboxId(mailbox), secret).await.is_ok_and(|answer| answer.accepted);
+                let generation = if accepted { engine.status(Reach::Organization(checked)).await.ok().as_ref().and_then(generation) } else { None };
+                match generation {
+                    Some((revision, hash)) => Ok(crate::engine::Change { revision, state: RevisionState::Active, hash: Some(hash) }),
+                    None => Err(Refusal::Conflict),
+                }
+            }
+            answer => answer,
+        }
+    }
+
+    /// A new credential that the engine did not take while Mail held its secret is never offered again: nobody holds
+    /// the secret. It is recorded as revoked, in the same transaction that closes its intent, with an intent to revoke
+    /// it at the engine in case the engine has it after all.
+    async fn withdraw(&self, engine: &dyn Engine, checked: &Checked, intent: &Intent, refusal: Refusal) -> Result<Settled, Refused> {
+        let audited = self.audited(intent).await?;
+        let mut tx = self.db.begin().await?;
+        lock(&mut tx, &intent.organization).await?;
+        let closed = sqlx::query("UPDATE hosting_intent SET state='refused', outstanding=false, settled_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND state='pending'")
+            .bind(&intent.organization).bind(intent.id).execute(&mut *tx).await?.rows_affected();
+        if closed != 1 { return Ok(Settled::Refused(refusal)) }
+        sqlx::query("UPDATE hosting_revision SET state='refused' WHERE organization=$1 AND revision=$2 AND state='target'").bind(&intent.organization).bind(intent.revision)
+            .execute(&mut *tx).await?;
+        audit(&mut *tx, checked, intent.kind.action(), Some(audited), "refused", Some(intent.revision)).await?;
+        sqlx::query("UPDATE hosted_credential SET revoked_at=clock_timestamp(), revoked_by=$3, revoked_revision=0 WHERE organization=$1 AND id=$2 AND revoked_at IS NULL")
+            .bind(&intent.organization).bind(intent.target).bind(intent.actor).execute(&mut *tx).await?;
+        // The engine may have taken the credential without Mail learning of it: its "no such credential" then confirms.
+        let mut open = Open { tx, checked };
+        let revocation = open.intend(Kind::CredentialRevoke, intent.target, audited, true).await?;
+        sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.target).bind(revocation.revision)
+            .execute(&mut *open.tx).await?;
+        self.reached(Step::AcknowledgementCommit)?;
+        open.tx.commit().await?;
+        let _ = self.revoke(engine, checked, &revocation, false).await;
+        Ok(Settled::Refused(refusal))
+    }
+
+    /// Asks the engine to withdraw a credential whose revocation Mail has committed, and records the answer. True only
+    /// if the engine confirmed: sign-in refused and no session left. The caller holds `SETTLING`.
+    async fn revoke(&self, engine: &dyn Engine, checked: &Checked, intent: &Intent, direct: bool) -> Result<bool, Refused> {
+        let (mailbox, done): (Uuid, bool) = sqlx::query_as("SELECT mailbox_id, confirmed_at IS NOT NULL FROM hosted_credential WHERE organization=$1 AND id=$2")
+            .bind(&intent.organization).bind(intent.target).fetch_one(self.db).await?;
+        if done { return Ok(true) }
+        // Whether an earlier question may have reached the engine without Mail recording its answer.
+        let outstanding: bool = sqlx::query_scalar("UPDATE hosting_intent i SET outstanding=true, attempts=i.attempts+1
+            FROM (SELECT outstanding FROM hosting_intent WHERE organization=$1 AND id=$2 FOR UPDATE) before WHERE i.organization=$1 AND i.id=$2 RETURNING before.outstanding")
+            .bind(&intent.organization).bind(intent.id).fetch_one(self.db).await?;
+        let answer = engine.credential_revoke(checked, MailboxId(mailbox), CredentialId(intent.target)).await;
+        self.reached(Step::AfterEngine)?;
+        let (confirmed, answered) = match answer {
+            Ok(answer) => (answer.sign_in_refused && answer.open_sessions == 0, true),
+            // "No such credential" confirms only where the engine may already have withdrawn it for Mail.
+            Err(Refusal::NotFound) => (outstanding, true),
+            Err(Refusal::Unavailable | Refusal::Deferred) => (false, false),
+            Err(_) => (false, true),
+        };
+        let mut tx = self.db.begin().await?;
+        lock(&mut tx, &intent.organization).await?;
+        if confirmed {
+            sqlx::query("UPDATE hosted_credential SET confirmed_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND confirmed_at IS NULL").bind(&intent.organization).bind(intent.target)
+                .execute(&mut *tx).await?;
+            sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2 AND state='target'")
+                .bind(&intent.organization).bind(intent.revision).execute(&mut *tx).await?;
+            sqlx::query("UPDATE hosting_intent SET state='acknowledged', outstanding=false, settled_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND state='pending'")
+                .bind(&intent.organization).bind(intent.id).execute(&mut *tx).await?;
+        } else if answered {
+            sqlx::query("UPDATE hosting_intent SET outstanding=false WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id).execute(&mut *tx).await?;
+        }
+        if direct || confirmed { audit(&mut *tx, checked, intent.kind.action(), Some(mailbox), if confirmed { "confirmed" } else { "unconfirmed" }, Some(intent.revision)).await?; }
+        self.reached(Step::AcknowledgementCommit)?;
+        tx.commit().await?;
+        Ok(confirmed)
+    }
+
+    /// Asks the engine again about each intent of an organization that is not settled, in the order of their
+    /// revisions. A change that still can not be told stops the changes after it; a revocation is always asked.
+    async fn replay(&self, organization: &str) -> Result<(), Refused> {
+        self.engine()?;
+        let _turn = SETTLING.lock().await;
+        let rows: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 AND state='pending' ORDER BY revision"))
+            .bind(organization).fetch_all(self.db).await?;
+        let mut waiting = false;
+        for row in rows {
+            let intent = intent_of(row)?;
+            if intent.kind != Kind::CredentialRevoke && waiting { continue }
+            let settled = self.settle(&intent, None, false).await;
+            if intent.kind != Kind::CredentialRevoke && !matches!(settled, Ok(Settled::Active | Settled::Refused(_))) {
+                // Told and not in force yet does not hold the next change back; not told does.
+                let told: bool = sqlx::query_scalar("SELECT state<>'pending' FROM hosting_intent WHERE organization=$1 AND id=$2").bind(organization).bind(intent.id)
+                    .fetch_one(self.db).await?;
+                waiting = !told;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the engine once more for a change it acknowledged and that is not proven in force, and records the
+    /// generation it answers with now. Whatever else it answers changes nothing: the change stays acknowledged and
+    /// pending. The caller holds `SETTLING`.
+    async fn again(&self, engine: &dyn Engine, intent: &Intent) -> Result<(), Refused> {
+        let checked = Checked::replayed(intent);
+        let change = match self.ask(engine, &checked, intent).await {
+            Ok(change) => Some(change),
+            Err(refusal) if Some(refusal) == intent.kind.already() => None,
+            Err(_) => return Ok(()),
+        };
+        let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
+        let Some((acknowledged, active)) = acknowledgement(change, generation) else { return Ok(()) };
+        let mut tx = self.db.begin().await?;
+        lock(&mut tx, &intent.organization).await?;
+        let recorded = sqlx::query("UPDATE hosting_revision SET state=$3, engine_revision=$4, engine_hash=$5, activated_at=CASE WHEN $3='active' THEN clock_timestamp() END
+            WHERE organization=$1 AND revision=$2 AND state='pending'").bind(&intent.organization).bind(intent.revision)
+            .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?.rows_affected();
+        if recorded == 1 && active { audit(&mut *tx, &checked, intent.kind.action(), Some(self.audited(intent).await?), "active", Some(intent.revision)).await?; }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The reconciler: replays every intent that is not settled and brings the revisions up to what the engine runs.
+    /// It runs when the service starts and whenever it is asked, and running it again changes nothing more. No member
+    /// asks for it: each intent was admitted by Authorization when it was committed, and is replayed as that decision.
+    pub async fn reconcile(&self) -> Result<Reconciled, Refused> { self.reconciled(None).await }
+    /// For tests, which share one database and have an engine each: the reconciler for one organization.
+    #[cfg(test)]
+    pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciled(Some(organization)).await }
+    async fn reconciled(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
+        let engine = self.engine()?;
+        let organizations: Vec<String> = sqlx::query_scalar("SELECT organization FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)
+            UNION SELECT organization FROM hosting_revision WHERE state='pending' AND ($1::text IS NULL OR organization=$1) ORDER BY 1").bind(only).fetch_all(self.db).await?;
+        for organization in &organizations {
+            self.replay(organization).await?;
+            // The engine is asked for its status in the name of the organization's latest admitted change.
+            let latest: Option<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 ORDER BY revision DESC LIMIT 1"))
+                .bind(organization).fetch_optional(self.db).await?;
+            let Some(latest) = latest else { continue };
+            let checked = Checked::replayed(&intent_of(latest)?);
+            let Some(generation) = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation) else { continue };
+            let mut tx = self.db.begin().await?;
+            lock(&mut tx, organization).await?;
+            settle_pending(&mut tx, organization, Some(&generation)).await?;
+            // The engine has moved past a change it acknowledged, to a generation this organization's record does not
+            // hold (another organization's change). Its number proves nothing, so the change is asked for again: the
+            // engine answers with a generation of its own, or that it already has it. A credential is not asked again.
+            let passed: Vec<IntentRow> = sqlx::query_as("SELECT i.organization, i.id, i.revision, i.operation, i.target, i.actor FROM hosting_intent i
+                JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision WHERE i.organization=$1 AND i.state='acknowledged' AND r.state='pending'
+                AND r.engine_revision<$2 AND i.operation NOT IN ($3,$4) ORDER BY i.revision")
+                .bind(organization).bind(stored(generation.0)?).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
+            tx.commit().await?;
+            let _turn = SETTLING.lock().await;
+            for row in passed { self.again(engine, &intent_of(row)?).await?; }
+        }
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)").bind(only).fetch_one(self.db).await?;
+        Ok(Reconciled { organizations: organizations.len(), remaining: number(remaining) })
     }
 
     // Domains.
@@ -340,7 +757,7 @@ impl<'a> Hosting<'a> {
     pub async fn domain_add(&self, who: &'a Admitted, domain: &str) -> Result<(Uuid, Changed), Refused> {
         self.engine()?;
         let domain = Domain::parse(domain)?;
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         // One lock for every organization: two of them can not claim overlapping names at the same time.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('org.fuzzypeanut.mail.hosted-domain', 0))").execute(&mut *open.tx).await?;
         let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_domain WHERE removed_at IS NULL AND (name=$2 OR (organization<>$1
@@ -350,46 +767,46 @@ impl<'a> Hosting<'a> {
         let id = Uuid::new_v4();
         sqlx::query("INSERT INTO hosted_domain (organization,id,name) VALUES ($1,$2,$3)").bind(open.checked.organization()).bind(id).bind(domain.as_str())
             .execute(&mut *open.tx).await.map_err(taken_error)?;
-        let change = open.engine.domain_add(open.checked, &domain).await?;
-        Ok((id, open.changed("hosting.domain.add", id, change).await?))
+        let intent = open.intend(Kind::DomainAdd, id, id, false).await?;
+        Ok((id, self.told(open, intent, None).await?))
     }
 
     /// Marks a domain verified. The proof comes from Mail's DNS check, never from the request.
     pub async fn domain_verify(&self, who: &'a Admitted, proof: &DnsProof) -> Result<Changed, Refused> {
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (id, verified, _) = open.domain(&proof.domain).await?;
         if verified { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_domain SET verification='verified', verified_at=clock_timestamp() WHERE organization=$1 AND id=$2")
             .bind(open.checked.organization()).bind(id).execute(&mut *open.tx).await?;
-        let change = open.engine.domain_verify(open.checked, &proof.domain).await?;
-        open.changed("hosting.domain.verify", id, change).await
+        let intent = open.intend(Kind::DomainVerify, id, id, false).await?;
+        self.told(open, intent, None).await
     }
 
     /// Disables a domain. The interface has no call that enables it again.
     pub async fn domain_disable(&self, who: &'a Admitted, domain: &str) -> Result<Changed, Refused> {
         self.engine()?;
         let domain = Domain::parse(domain)?;
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (id, _, disabled) = open.domain(&domain).await?;
         if disabled { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_domain SET disabled=true WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(id).execute(&mut *open.tx).await?;
-        let change = open.engine.domain_disable(open.checked, &domain).await?;
-        open.changed("hosting.domain.disable", id, change).await
+        let intent = open.intend(Kind::DomainDisable, id, id, false).await?;
+        self.told(open, intent, None).await
     }
 
     /// Removes a domain that has no mailbox left. Its row stays, so its identifier is never used again.
     pub async fn domain_remove(&self, who: &'a Admitted, domain: &str) -> Result<Changed, Refused> {
         self.engine()?;
         let domain = Domain::parse(domain)?;
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (id, _, _) = open.domain(&domain).await?;
         let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_mailbox WHERE organization=$1 AND domain_id=$2 AND removed_at IS NULL)")
             .bind(open.checked.organization()).bind(id).fetch_one(&mut *open.tx).await?;
         if used { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_domain SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(id)
             .execute(&mut *open.tx).await?;
-        let change = open.engine.domain_remove(open.checked, &domain).await?;
-        open.changed("hosting.domain.remove", id, change).await
+        let intent = open.intend(Kind::DomainRemove, id, id, false).await?;
+        self.told(open, intent, None).await
     }
 
     /// The organization's domains that are not removed. Mail's own tables answer; no engine is asked.
@@ -408,7 +825,7 @@ impl<'a> Hosting<'a> {
     pub async fn mailbox_create(&self, who: &'a Admitted, address: &str, account: Uuid) -> Result<(MailboxId, Changed), Refused> {
         self.engine()?;
         let address = Address::parse(address)?;
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (domain, _, disabled) = open.domain(&address.domain()).await?;
         if disabled { return Err(Refusal::Disabled.into()) }
         let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM actor_access WHERE organization=$1 AND actor=$2 AND denied_at IS NULL)")
@@ -418,42 +835,42 @@ impl<'a> Hosting<'a> {
         let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: address.clone(), account };
         sqlx::query("INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ($1,$2,$3,$4,$5)")
             .bind(open.checked.organization()).bind(mailbox.id.0).bind(domain).bind(local).bind(account).execute(&mut *open.tx).await.map_err(taken_error)?;
-        let change = open.engine.mailbox_create(open.checked, &mailbox).await?;
-        Ok((mailbox.id, open.changed("hosting.mailbox.create", mailbox.id.0, change).await?))
+        let intent = open.intend(Kind::MailboxCreate, mailbox.id.0, mailbox.id.0, false).await?;
+        Ok((mailbox.id, self.told(open, intent, None).await?))
     }
 
     /// Disables a mailbox: the engine takes no sign-in for it and defers its mail.
     pub async fn mailbox_disable(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Changed, Refused> {
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (_, disabled) = open.mailbox(mailbox).await?;
         if disabled { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox).execute(&mut *open.tx).await?;
-        let change = open.engine.mailbox_disable(open.checked, MailboxId(mailbox)).await?;
-        open.changed("hosting.mailbox.disable", mailbox, change).await
+        let intent = open.intend(Kind::MailboxDisable, mailbox, mailbox, false).await?;
+        self.told(open, intent, None).await
     }
 
     /// Restores a disabled mailbox.
     pub async fn mailbox_restore(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Changed, Refused> {
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (_, disabled) = open.mailbox(mailbox).await?;
         if !disabled { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_mailbox SET disabled=false WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox).execute(&mut *open.tx).await?;
-        let change = open.engine.mailbox_restore(open.checked, MailboxId(mailbox)).await?;
-        open.changed("hosting.mailbox.restore", mailbox, change).await
+        let intent = open.intend(Kind::MailboxRestore, mailbox, mailbox, false).await?;
+        self.told(open, intent, None).await
     }
 
     /// Removes a mailbox whose every credential is revoked with the engine's confirmation. Its row stays, so its
     /// identifier, which names its storage, is never used again.
     pub async fn mailbox_remove(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Changed, Refused> {
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         open.mailbox(mailbox).await?;
         let usable: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_credential WHERE organization=$1 AND mailbox_id=$2 AND confirmed_at IS NULL)")
             .bind(open.checked.organization()).bind(mailbox).fetch_one(&mut *open.tx).await?;
         if usable { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox)
             .execute(&mut *open.tx).await?;
-        let change = open.engine.mailbox_remove(open.checked, MailboxId(mailbox)).await?;
-        open.changed("hosting.mailbox.remove", mailbox, change).await
+        let intent = open.intend(Kind::MailboxRemove, mailbox, mailbox, false).await?;
+        self.told(open, intent, None).await
     }
 
     /// The organization's mailboxes that are not removed. Mail's own tables answer; no engine is asked.
@@ -470,7 +887,7 @@ impl<'a> Hosting<'a> {
     /// Issues the machine credential of a mailbox. The secret is random, goes to the engine in memory and comes back
     /// sealed; the table keeps its salted hash. Provisional: a mailbox has one credential in use, so a second is a conflict.
     pub async fn credential_issue(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Issued, Refused> {
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, true).await?;
         let (account, disabled) = open.mailbox(mailbox).await?;
         if disabled { return Err(Refusal::Disabled.into()) }
         let (secret, salt) = generated()?;
@@ -480,10 +897,11 @@ impl<'a> Hosting<'a> {
             .bind(open.checked.organization()).bind(credential.0).bind(mailbox).bind(SCHEME).bind(&hash).bind(open.checked.actor())
             .execute(&mut *open.tx).await.map_err(taken_error)?;
         let sealed = self.sealer.seal(secret.expose(), open.checked.organization(), account, mailbox).map_err(|_| Refused::Because(Refusal::Unavailable))?;
-        // The engine is asked before this transaction commits and can not read the row: it reads the hash from `credential_hash`.
-        let _issuing = Issuing::of(credential.0, &hash);
-        let change = open.engine.credential_issue(open.checked, MailboxId(mailbox), credential, &secret).await?;
-        Ok(Issued { credential, sealed, change: open.changed("hosting.credential.issue", mailbox, change).await? })
+        // The secret goes to the engine from here, in memory, after the row and the intent are committed. If the
+        // engine does not take it now, the credential is withdrawn: the sealed secret is returned only for a
+        // credential the engine has.
+        let intent = open.intend(Kind::CredentialIssue, credential.0, mailbox, false).await?;
+        Ok(Issued { credential, sealed, change: self.told(open, intent, Some(&secret)).await? })
     }
 
     /// Whether the engine accepts a credential now. The sealed secret must be this credential's own, which Mail checks
@@ -505,43 +923,41 @@ impl<'a> Hosting<'a> {
         Ok(answer)
     }
 
-    /// Revokes a credential. Mail records the revocation and refuses the credential from then on, whatever the engine
-    /// answers. `confirmed` is true only if the engine confirmed that sign-in is refused and no session remains; until
-    /// then the revision stays a target, and asking again asks the engine again. A confirmed revocation can not be repeated.
+    /// Revokes a credential. Mail commits the revocation and its intent first, and refuses the credential from that
+    /// commit on, whatever happens next: the engine not asked, not reached, not confirming, or the service dying.
+    /// `confirmed` is true only if the engine confirmed that sign-in is refused and no session remains; until then the
+    /// revision stays a target, and asking again, or the reconciler, asks the engine again. A confirmed revocation can
+    /// not be repeated. A revocation never waits for another change of the organization.
     pub async fn credential_revoke(&self, who: &'a Admitted, mailbox: Uuid, credential: Uuid) -> Result<Revoked, Refused> {
-        let mut open = self.open(who).await?;
+        let mut open = self.open(who, false).await?;
         open.mailbox(mailbox).await?;
-        let found: Option<(Option<i64>, bool)> = sqlx::query_as("SELECT revoked_revision, confirmed_at IS NOT NULL FROM hosted_credential
+        let found: Option<(String, Option<i64>, bool)> = sqlx::query_as("SELECT organization, revoked_revision, confirmed_at IS NOT NULL FROM hosted_credential
             WHERE organization=$1 AND mailbox_id=$2 AND id=$3 FOR UPDATE").bind(open.checked.organization()).bind(mailbox).bind(credential)
             .fetch_optional(&mut *open.tx).await?;
-        let (recorded, done) = found.ok_or(Refusal::NotFound)?;
+        let (organization, recorded, done) = found.ok_or(Refusal::NotFound)?;
+        open.checked.admits(Scope::Organization(&organization))?;
         if done { return Err(Refusal::Conflict.into()) }
-        let confirmed = open.engine.credential_revoke(open.checked, MailboxId(mailbox), CredentialId(credential)).await
-            .is_ok_and(|answer| answer.sign_in_refused && answer.open_sessions == 0);
-        let revision = match recorded {
+        let intent = match recorded {
             None => {
                 sqlx::query("UPDATE hosted_credential SET revoked_at=clock_timestamp(), revoked_by=$4, revoked_revision=0 WHERE organization=$1 AND mailbox_id=$2 AND id=$3")
                     .bind(open.checked.organization()).bind(mailbox).bind(credential).bind(open.checked.actor()).execute(&mut *open.tx).await?;
-                let revision = open.revise("hosting.credential.revoke", if confirmed { "active" } else { "target" }, None).await?;
-                sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(credential).bind(revision)
+                let intent = open.intend(Kind::CredentialRevoke, credential, mailbox, false).await?;
+                sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(credential).bind(intent.revision)
                     .execute(&mut *open.tx).await?;
-                revision
+                self.reached(Step::IntentCommit)?;
+                open.tx.commit().await?;
+                self.reached(Step::AfterIntent)?;
+                intent
             }
             Some(revision) => {
-                if confirmed {
-                    sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2 AND state='target'")
-                        .bind(open.checked.organization()).bind(revision).execute(&mut *open.tx).await?;
-                }
-                revision
+                let row: IntentRow = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 AND revision=$2"))
+                    .bind(open.checked.organization()).bind(revision).fetch_one(&mut *open.tx).await?;
+                open.tx.rollback().await?;
+                intent_of(row)?
             }
         };
-        if confirmed {
-            sqlx::query("UPDATE hosted_credential SET confirmed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(credential)
-                .execute(&mut *open.tx).await?;
-        }
-        audit(&mut *open.tx, open.checked, "hosting.credential.revoke", Some(mailbox), if confirmed { "confirmed" } else { "unconfirmed" }, Some(revision)).await?;
-        open.tx.commit().await?;
-        Ok(Revoked { confirmed, revision: number(revision) })
+        let settled = { let _turn = SETTLING.lock().await; self.settle(&intent, None, true).await? };
+        Ok(Revoked { confirmed: settled == Settled::Active, revision: number(intent.revision) })
     }
 
     /// The credentials of a mailbox, without their hashes. Mail's own tables answer; no engine is asked.
@@ -560,12 +976,15 @@ impl<'a> Hosting<'a> {
         Ok(revisions(self.db, who.proof.organization()).await?)
     }
 
-    /// Asks the engine's status and records as active each pending revision that the generation in force proves
-    /// (`proven`), and as pending again each one the engine has gone back behind. A target revision is never confirmed
-    /// this way: only what recorded it can.
+    /// Replays the organization's intents that are not settled, then asks the engine's status and records as active
+    /// each pending revision that the generation in force proves (`proven`), and as pending again each one the engine
+    /// has gone back behind. A target revision is never confirmed by a status: only the answer to its own intent can.
     pub async fn revisions_confirm(&self, who: &'a Admitted) -> Result<Revisions, Refused> {
-        let mut open = self.open(who).await?;
-        let status = open.engine.status(Reach::Organization(open.checked)).await?;
+        let engine = self.engine()?;
+        // On demand, for this organization: an intent that is not settled is replayed first.
+        let _ = self.replay(who.proof.organization()).await;
+        let mut open = self.open(who, false).await?;
+        let status = engine.status(Reach::Organization(open.checked)).await?;
         settle_pending(&mut open.tx, open.checked.organization(), generation(&status).as_ref()).await?;
         let now = revisions(&mut *open.tx, open.checked.organization()).await?;
         let settled = now.active == now.target;
@@ -613,8 +1032,8 @@ impl<'a> Hosting<'a> {
 
 // What an engine's adapter reads from this layer. Engine A renders its whole configuration from Mail's tables.
 
-/// The hashes of the credentials being issued right now. `credential_issue` asks the engine before its transaction
-/// commits, so an engine that needs the hash Mail keeps can not read the row yet.
+/// The hashes of the credentials being issued right now, for an engine that renders the hash Mail keeps: the one in
+/// the row that `credential_issue` committed before it asked.
 static ISSUING: std::sync::Mutex<std::collections::BTreeMap<Uuid, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 struct Issuing(Uuid);
 impl Issuing {
@@ -673,7 +1092,7 @@ pub async fn held(db: &PgPool) -> Result<Vec<Held>, sqlx::Error> {
 
 /// The revisions of an organization as `Revisions` defines them.
 async fn revisions(db: impl sqlx::PgExecutor<'_>, organization: &str) -> Result<Revisions, sqlx::Error> {
-    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as("SELECT revision, state, content_hash FROM hosting_revision WHERE organization=$1 ORDER BY revision")
+    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as("SELECT revision, state, content_hash FROM hosting_revision WHERE organization=$1 AND state<>'refused' ORDER BY revision")
         .bind(organization).fetch_all(db).await?;
     let of = |(revision, _, hash): &(i64, String, Vec<u8>)| Revision { revision: number(*revision), hash: hex(hash) };
     let confirmed = rows.iter().take_while(|(_, state, _)| state == "active").count();
