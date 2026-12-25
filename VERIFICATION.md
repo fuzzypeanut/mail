@@ -216,7 +216,7 @@ The manifest also declares the personal settings: mark as read, next message aft
 
 ## Hosting state: Mail's tables and the service layer (PRD 0093, part of order step 8)
 
-[PRD 0093](prds/Todo/0093-mail-hosting-engines.md), the Mail side of the Engine A first slice: where Mail keeps hosted domains, mailboxes, credentials, configuration revisions and delivery IDs, and the one piece of code that asks an engine for them. No engine exists, so everything here ran against the test double. Nothing calls this layer: there is no route, screen, OpenAPI change or settings declaration for hosting, and `src/engine/contract.json` and `fixtures.json` are unchanged. The gate of order step 4 is as the section above says.
+[PRD 0093](prds/Todo/0093-mail-hosting-engines.md), the Mail side of the Engine A first slice: where Mail keeps hosted domains, mailboxes, credentials, configuration revisions and delivery IDs, and the one piece of code that asks an engine for them. No engine exists, so everything here ran against the test double. Nothing calls this layer: there is no route, screen, OpenAPI change or settings declaration for hosting, and `src/engine/contract.json` and `fixtures.json` are unchanged. The manifest changes in one value: its migration target revision is 0016, the newest migration, as `tests/manifest.sh` requires. The gate of order step 4 is as the section above says.
 
 **Tables** (`migrations/0016_hosting.sql`; 0015 belongs to PRD 0067 and is not merged):
 
