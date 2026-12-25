@@ -8,8 +8,14 @@ usage: python -I control.py KEYS HOST...
 For each agent: Mail's certificate gets a report; a certificate of the same authority under another name, a
 certificate under Mail's name from another authority, and no certificate at all, get no answer; something that is
 not one of the agent's verbs, with Mail's certificate, is refused as malformed and nothing is run.
+
+Then slow peers (review of PR 46, finding D). The agent gives a connection 10 seconds to finish its handshake and
+holds at most 8 at once. With 7 peers connected that say nothing or send one byte a second, Mail's report is still
+answered within 5 seconds; with all 8 places taken Mail gets no answer at once (so a revocation is not confirmed:
+closed, not open); every slow peer is closed within 15 seconds of connecting, however it dribbles; and after that
+Mail is answered again.
 """
-import json, socket, ssl, struct, sys
+import json, socket, ssl, struct, sys, time
 
 PORT = 2610
 keys, hosts = sys.argv[1], sys.argv[2:]
@@ -42,6 +48,78 @@ def ask(program, address, who, document):
         return None
 
 
+PLACES, HANDSHAKE, ANSWERED_WITHIN, CLOSED_WITHIN = 8, 10, 5, 15
+
+
+class Slow:
+    """A peer that connects and never finishes a handshake: silent, or one byte of a TLS record a second."""
+
+    def __init__(self, address, dribbles):
+        self.socket, self.dribbles, self.began, self.closed = socket.create_connection((address, PORT), timeout=20), dribbles, time.monotonic(), None
+        self.socket.setblocking(False)
+        self.next = self.began
+
+    def step(self):
+        if self.closed is not None:
+            return
+        now = time.monotonic()
+        try:
+            if self.dribbles and now >= self.next:
+                self.socket.send(b"\x16")
+                self.next = now + 1
+            if self.socket.recv(64) == b"":
+                self.closed = now - self.began
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.closed = now - self.began
+        if self.closed is not None:
+            self.socket.close()
+
+
+def timed(program, address):
+    began = time.monotonic()
+    answer = ask(program, address, "mail", b'{"verb":"report"}')
+    return answer, time.monotonic() - began
+
+
+def slow_peers(program, address, failed):
+    peers = [Slow(address, index % 2 == 1) for index in range(PLACES - 1)]
+    answer, took = timed(program, address)
+    if not answer or answer.get("refused") is not None or took > ANSWERED_WITHIN:
+        failed.append("%s: with %d slow peers connected Mail's report took %.1f s: %r" % (program, len(peers), took, answer and answer.get("refused")))
+    served = took
+    for peer in peers:
+        peer.step()
+    still = sum(1 for peer in peers if peer.closed is None)
+    refused = None
+    if still == PLACES - 1:
+        peers.append(Slow(address, True))
+        time.sleep(0.5)  # the agent has taken the last place before Mail asks
+        answer, refused = timed(program, address)
+        if answer is not None or refused > ANSWERED_WITHIN:
+            failed.append("%s: with every place taken Mail was answered, or waited %.1f s to learn that it is not: %r" % (program, refused, answer))
+    else:
+        failed.append("%s: %d of %d slow peers were closed before the agent's %d seconds" % (program, PLACES - 1 - still, PLACES - 1, HANDSHAKE))
+    while any(peer.closed is None and time.monotonic() - peer.began < CLOSED_WITHIN + 5 for peer in peers):
+        for peer in peers:
+            peer.step()
+        time.sleep(0.05)
+    longest = 0.0
+    for peer in peers:
+        if peer.closed is None or peer.closed > CLOSED_WITHIN:
+            failed.append("%s: a peer that %s was %s" % (program, "sent a byte a second" if peer.dribbles else "said nothing",
+                          "still connected after %d s" % (CLOSED_WITHIN + 5) if peer.closed is None else "closed only after %.1f s" % peer.closed))
+            if peer.closed is None:
+                peer.socket.close()
+        else:
+            longest = max(longest, peer.closed)
+    answer, took = timed(program, address)
+    if not answer or answer.get("refused") is not None or took > ANSWERED_WITHIN:
+        failed.append("%s: after the slow peers Mail's report took %.1f s: %r" % (program, took, answer and answer.get("refused")))
+    print("SLOW %s answeredBesideSlowPeers=%.2fs unansweredWhenFull=%s slowPeersClosedWithin=%.1fs" % (program, served, "%.2fs" % refused if refused is not None else "not-reached", longest))
+
+
 failed = []
 for host in hosts:
     program, _, address = host.partition("=")
@@ -57,6 +135,7 @@ for host in hosts:
         answer = ask(program, address, "mail", document)
         if not answer or answer.get("refused") != "malformed" or answer["state"] != report["state"]:
             failed.append("%s: %r was not refused as malformed with nothing changed: %r" % (program, document, answer))
+    slow_peers(program, address, failed)
     state = report["state"]
     print("AGENT %s running=%s intact=%s loaded=%s current=%s staged=%d" % (program, state["running"], state["intact"],
           json.dumps(state["loaded"], sort_keys=True), json.dumps(state["current"], sort_keys=True), len(state["staged"])))
@@ -65,4 +144,6 @@ for line in failed:
 if failed:
     sys.exit("FAIL %d departures from the agents' closed control link" % len(failed))
 print("PASS each of %d agents answers Mail's certificate with its report; answers no certificate of the same authority under another name, "
-      "none under Mail's name from another authority and no client without one; and refuses what is not one of its verbs" % len(hosts))
+      "none under Mail's name from another authority and no client without one; and refuses what is not one of its verbs. "
+      "Beside %d peers that never finish a handshake it answers Mail within %d s, with all %d places taken it answers nobody, "
+      "and it closes each slow peer within %d s" % (len(hosts), PLACES - 1, ANSWERED_WITHIN, PLACES, CLOSED_WITHIN))

@@ -155,9 +155,15 @@ fn digest_of(directory: &Path) -> Option<String> {
     Some(wire::digest(found.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))))
 }
 
-struct Agent { program: &'static Program, root: PathBuf, child: Option<u32>, loaded: Option<Named>, reads: u64 }
+/// A program's revision volume: what is staged there and what is in force. Nothing here is the agent's own state, so
+/// a connection can check and stage a revision while the agent answers others.
+#[derive(Clone)]
+struct Volume { program: &'static Program, root: PathBuf }
 
-impl Agent {
+struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads: u64 }
+impl std::ops::Deref for Agent { type Target = Volume; fn deref(&self) -> &Volume { &self.volume } }
+
+impl Volume {
     fn revisions(&self) -> PathBuf { self.root.join("revisions") }
     fn directory(&self, named: (u64, &str)) -> PathBuf { self.revisions().join(if named.0 == 0 { named.1.to_owned() } else { format!("{}-{}", named.0, named.1) }) }
 
@@ -175,54 +181,6 @@ impl Agent {
         self.named(target.strip_prefix("revisions").ok()?.to_str()?)
     }
     fn intact(&self, named: &Named) -> bool { digest_of(&self.directory((named.revision, &named.hash)).join(self.program.name)).is_some_and(|found| found == named.part) }
-
-    fn state(&self) -> State {
-        let current = self.current();
-        let mut staged: Vec<Named> = fs::read_dir(self.revisions()).into_iter().flatten().flatten()
-            .filter_map(|entry| self.named(entry.file_name().to_str()?)).filter(|named| Some(named) != current.as_ref()).collect();
-        staged.sort_by(|a, b| (a.revision, &a.hash).cmp(&(b.revision, &b.hash)));
-        State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
-            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads }
-    }
-
-    fn start(&mut self) -> bool {
-        let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
-        match spawned {
-            Ok(child) => { self.child = Some(child.id()); self.reads += 1; log(&format!("started {}", self.program.name)); true }
-            Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
-        }
-    }
-
-    /// Collects every process that ended. True if the program's main process is among them.
-    fn reap(&mut self) -> bool {
-        let mut ended = false;
-        loop {
-            let running = ours();
-            // Looks first and collects after: a command of the agent's own that ended is left to whoever started it.
-            let mut found: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            if unsafe { libc::waitid(libc::P_ALL, 0, &mut found, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 { return ended }
-            let pid = unsafe { found.si_pid() };
-            if pid <= 0 || running.contains(&(pid as u32)) { return ended }
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG); }
-            if Some(pid as u32) == self.child { self.child = None; self.loaded = None; ended = true; }
-        }
-    }
-
-    fn reload(&mut self) -> bool {
-        let Some(child) = self.child else { return false };
-        self.reads += 1;
-        match self.program.reload {
-            Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
-            None => unsafe { libc::kill(child as libc::pid_t, libc::SIGHUP) == 0 },
-        }
-    }
-
-    fn point(&self, name: Option<&Path>) -> bool {
-        let (next, current) = (self.root.join("current.next"), self.root.join("current"));
-        let _ = fs::remove_file(&next);
-        let done = match name { Some(name) => symlink(Path::new("revisions").join(name), &next).and_then(|_| fs::rename(&next, &current)), None => fs::remove_file(&current) };
-        done.and_then(|_| fs::File::open(&self.root)?.sync_all()).map_err(|error| log(&format!("current could not be switched: {error}"))).is_ok()
-    }
 
     fn stage(&self, revision: u64, hash: &str, part: &str, files: &[wire::File]) -> Result<(), Why> {
         if revision == 0 || !wire::is_hash(hash) || !wire::is_hash(part) || files.is_empty() || files.len() > wire::FILES_MOST { return Err(Why::Malformed) }
@@ -273,6 +231,56 @@ impl Agent {
         });
         if checked.is_err() { let _ = fs::remove_dir_all(&incoming); }
         checked
+    }
+}
+
+impl Agent {
+    fn state(&self) -> State {
+        let current = self.current();
+        let mut staged: Vec<Named> = fs::read_dir(self.revisions()).into_iter().flatten().flatten()
+            .filter_map(|entry| self.named(entry.file_name().to_str()?)).filter(|named| Some(named) != current.as_ref()).collect();
+        staged.sort_by(|a, b| (a.revision, &a.hash).cmp(&(b.revision, &b.hash)));
+        State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
+            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads }
+    }
+
+    fn start(&mut self) -> bool {
+        let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
+        match spawned {
+            Ok(child) => { self.child = Some(child.id()); self.reads += 1; log(&format!("started {}", self.program.name)); true }
+            Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
+        }
+    }
+
+    /// Collects every process that ended. True if the program's main process is among them.
+    fn reap(&mut self) -> bool {
+        let mut ended = false;
+        loop {
+            let running = ours();
+            // Looks first and collects after: a command of the agent's own that ended is left to whoever started it.
+            let mut found: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe { libc::waitid(libc::P_ALL, 0, &mut found, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 { return ended }
+            let pid = unsafe { found.si_pid() };
+            if pid <= 0 || running.contains(&(pid as u32)) { return ended }
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG); }
+            if Some(pid as u32) == self.child { self.child = None; self.loaded = None; ended = true; }
+        }
+    }
+
+    fn reload(&mut self) -> bool {
+        let Some(child) = self.child else { return false };
+        self.reads += 1;
+        match self.program.reload {
+            Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
+            None => unsafe { libc::kill(child as libc::pid_t, libc::SIGHUP) == 0 },
+        }
+    }
+
+    fn point(&self, name: Option<&Path>) -> bool {
+        let (next, current) = (self.root.join("current.next"), self.root.join("current"));
+        let _ = fs::remove_file(&next);
+        let done = match name { Some(name) => symlink(Path::new("revisions").join(name), &next).and_then(|_| fs::rename(&next, &current)), None => fs::remove_file(&current) };
+        done.and_then(|_| fs::File::open(&self.root)?.sync_all()).map_err(|error| log(&format!("current could not be switched: {error}"))).is_ok()
     }
 
     fn switch(&mut self, revision: u64, hash: &str) -> Result<(), Why> {
@@ -327,7 +335,8 @@ impl Agent {
         fs::remove_dir_all(directory).map_err(|_| Why::Failed)
     }
 
-    fn answer(&mut self, request: Request) -> Answer {
+    /// `staged`: for a stage request, what checking and staging it gave, if the connection did that already.
+    fn answer(&mut self, request: Request, staged: Option<Result<(), Why>>) -> Answer {
         let (mut sessions, mut sign_in, mut queued) = (None, None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
@@ -336,7 +345,7 @@ impl Agent {
         let count = |user: &str| ran(SESSIONS, (USER, user)).filter(|ran| ran.code == Some(0)).and_then(|ran| sessions_in(&ran.output, user)).ok_or(Why::Failed);
         let done = match &request {
             Request::Report {} => Ok(()),
-            Request::Stage { revision, hash, part, files } => self.stage(*revision, hash, part, files),
+            Request::Stage { revision, hash, part, files } => match staged { Some(done) => done, None => self.stage(*revision, hash, part, files) },
             Request::Switch { revision, hash } => self.switch(*revision, hash),
             Request::Discard { revision, hash } => self.discard(*revision, hash),
             Request::EndSessions { user } => store(user).and_then(|_| {
@@ -356,33 +365,87 @@ impl Agent {
         };
         Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued }
     }
+}
 
-    /// One connection: the handshake, the client's name, one request, one answer.
-    fn serve(&mut self, tcp: TcpStream, tls: &Arc<ServerConfig>) -> Result<(), String> {
-        let wrong = |error: &dyn std::fmt::Display| error.to_string();
-        tcp.set_nonblocking(false).map_err(|e| wrong(&e))?;
-        for set in [tcp.set_read_timeout(Some(Duration::from_secs(20))), tcp.set_write_timeout(Some(Duration::from_secs(20)))] { set.map_err(|e| wrong(&e))?; }
-        let mut stream = StreamOwned::new(ServerConnection::new(tls.clone()).map_err(|e| wrong(&e))?, tcp);
-        while stream.conn.is_handshaking() { stream.conn.complete_io(&mut stream.sock).map_err(|e| wrong(&e))?; }
-        // The CA's signature was checked in the handshake. The name keeps out every other certificate of that CA,
-        // another agent's above all.
-        let certificate = stream.conn.peer_certificates().and_then(|chain| chain.first()).ok_or("no client certificate")?;
-        let parsed = rustls::server::ParsedCertificate::try_from(certificate).map_err(|e| wrong(&e))?;
-        rustls::client::verify_server_name(&parsed, &ServerName::try_from(wire::MAIL_NAME).map_err(|e| wrong(&e))?).map_err(|_| "the client's certificate is not Mail's")?;
-        let mut length = [0; 4];
-        stream.read_exact(&mut length).map_err(|e| wrong(&e))?;
-        let mut document = vec![0; wire::framed(length).ok_or("a frame beyond the limit")?];
-        stream.read_exact(&mut document).map_err(|e| wrong(&e))?;
-        let answer = match wire::request(&document) {
-            Some(request) => self.answer(request),
-            None => Answer { refused: Some(Why::Malformed), state: self.state(), sessions: None, sign_in: None, queued: None },
-        };
-        let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|e| wrong(&e))?).ok_or("an answer beyond the limit")?;
-        stream.write_all(&bytes).and_then(|_| stream.flush()).map_err(|e| wrong(&e))?;
-        stream.conn.send_close_notify();
-        let _ = stream.conn.complete_io(&mut stream.sock);
-        Ok(())
+/// The most connections the agent holds at once. One more is closed at once, unanswered.
+const CONNECTIONS_MOST: usize = 8;
+/// From the accepted connection to the end of the handshake, with the client's certificate read.
+const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
+/// From there to the whole request, which may be a revision.
+const REQUEST_WITHIN: Duration = Duration::from_secs(60);
+/// For the agent's work on a request: its fixed commands end within a minute each.
+const WORK_WITHIN: Duration = Duration::from_secs(240);
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+
+/// A connection that ends at a fixed moment, however slowly its peer reads or writes. A limit on each read alone
+/// would let a peer that sends a byte now and then hold a connection for as long as it likes.
+struct Timed { socket: TcpStream, until: Instant }
+impl Timed {
+    fn left(&self) -> std::io::Result<Duration> {
+        self.until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "the connection's time is over"))
     }
+}
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.left()?))?;
+        self.socket.read(buffer).map_err(|error| if error.kind() == std::io::ErrorKind::WouldBlock { std::io::ErrorKind::TimedOut.into() } else { error })
+    }
+}
+impl Write for Timed {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.left()?))?;
+        self.socket.write(buffer).map_err(|error| if error.kind() == std::io::ErrorKind::WouldBlock { std::io::ErrorKind::TimedOut.into() } else { error })
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.socket.flush() }
+}
+
+/// One of the places for a connection. Given back when the connection ends.
+struct Place(Arc<std::sync::atomic::AtomicUsize>);
+impl Place {
+    fn take(held: &Arc<std::sync::atomic::AtomicUsize>, most: usize) -> Option<Place> {
+        held.try_update(Ordering::SeqCst, Ordering::SeqCst, |now| (now < most).then_some(now + 1)).ok().map(|_| Place(held.clone()))
+    }
+}
+impl Drop for Place { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
+
+/// A request for the agent, from the connection that read it. None: what came was not a request.
+struct Asked { request: Option<Request>, staged: Option<Result<(), Why>>, answer: std::sync::mpsc::Sender<Answer> }
+/// Revisions are checked and staged one after the other.
+static STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One connection, in a thread of its own: the handshake, the client's name, one request, one answer, each within its
+/// time. The agent itself answers, one request after the other; only the checking and staging of a revision, which
+/// touches the volume and nothing of the agent, is done here, so that the agent stays free for other requests meanwhile.
+fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>) -> Result<(), String> {
+    let wrong = |error: &dyn std::fmt::Display| error.to_string();
+    tcp.set_nonblocking(false).map_err(|e| wrong(&e))?;
+    let mut stream = StreamOwned::new(ServerConnection::new(tls.clone()).map_err(|e| wrong(&e))?, Timed { socket: tcp, until: Instant::now() + HANDSHAKE_WITHIN });
+    while stream.conn.is_handshaking() { stream.conn.complete_io(&mut stream.sock).map_err(|e| wrong(&e))?; }
+    // The CA's signature was checked in the handshake. The name keeps out every other certificate of that CA,
+    // another agent's above all.
+    let certificate = stream.conn.peer_certificates().and_then(|chain| chain.first()).ok_or("no client certificate")?;
+    let parsed = rustls::server::ParsedCertificate::try_from(certificate).map_err(|e| wrong(&e))?;
+    rustls::client::verify_server_name(&parsed, &ServerName::try_from(wire::MAIL_NAME).map_err(|e| wrong(&e))?).map_err(|_| "the client's certificate is not Mail's")?;
+    stream.sock.until = Instant::now() + REQUEST_WITHIN;
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).map_err(|e| wrong(&e))?;
+    let mut document = vec![0; wire::framed(length).ok_or("a frame beyond the limit")?];
+    stream.read_exact(&mut document).map_err(|e| wrong(&e))?;
+    let request = wire::request(&document);
+    drop(document);
+    let staged = match &request {
+        Some(Request::Stage { revision, hash, part, files }) => { let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); Some(volume.stage(*revision, hash, part, files)) }
+        _ => None,
+    };
+    let (answer, answered) = std::sync::mpsc::channel();
+    agent.send(Asked { request, staged, answer }).map_err(|_| "the agent is stopping")?;
+    let answer = answered.recv_timeout(WORK_WITHIN).map_err(|_| "the agent did not answer in time")?;
+    let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|e| wrong(&e))?).ok_or("an answer beyond the limit")?;
+    stream.sock.until = Instant::now() + ANSWER_WITHIN;
+    stream.write_all(&bytes).and_then(|_| stream.flush()).map_err(|e| wrong(&e))?;
+    stream.conn.send_close_notify();
+    let _ = stream.conn.complete_io(&mut stream.sock);
+    Ok(())
 }
 
 fn tls() -> Result<Arc<ServerConfig>, String> {
@@ -403,7 +466,9 @@ fn tls() -> Result<Arc<ServerConfig>, String> {
 fn run(program: &'static Program) -> Result<(), String> {
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { program, root: PathBuf::from(REVISION), child: None, loaded: None, reads: 0 };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0 };
+    let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     fs::create_dir_all(agent.revisions()).map_err(|error| format!("{REVISION} can not be written: {error}"))?;
     // A volume that already holds a revision in force: the program starts with it, if it is whole.
     match agent.current() {
@@ -423,9 +488,31 @@ fn run(program: &'static Program) -> Result<(), String> {
             return Ok(())
         }
         if agent.reap() { return Err(format!("{} ended", program.name)) }
+        // Every request that a connection has read whole, one after the other.
+        let mut idle = true;
+        while let Ok(asked) = inbox.try_recv() {
+            idle = false;
+            let answer = match asked.request {
+                Some(request) => agent.answer(request, asked.staged),
+                None => Answer { refused: Some(Why::Malformed), state: agent.state(), sessions: None, sign_in: None, queued: None },
+            };
+            let _ = asked.answer.send(answer);
+        }
+        // New connections, each in a thread of its own and for a limited time, and only so many at once: a peer that
+        // is slow, silent or not Mail holds a place for a while and never the agent.
         match listener.accept() {
-            Ok((tcp, _)) => { if let Err(error) = agent.serve(tcp, &tls) { log(&format!("a connection was refused: {error}")) } }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+            Ok((tcp, _)) => match Place::take(&held, CONNECTIONS_MOST) {
+                Some(place) => {
+                    let (tls, volume, asked) = (tls.clone(), agent.volume.clone(), asked.clone());
+                    let spawned = std::thread::Builder::new().name("connection".into()).spawn(move || {
+                        let _place = place;
+                        if let Err(error) = connection(tcp, &tls, &volume, &asked) { log(&format!("a connection was refused: {error}")) }
+                    });
+                    if let Err(error) = spawned { log(&format!("a connection could not be served: {error}")) }
+                }
+                None => log("a connection was closed unanswered: every place is taken"),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => { if idle { std::thread::sleep(Duration::from_millis(10)) } }
             Err(error) => log(&format!("accept: {error}")),
         }
     }
@@ -484,7 +571,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { program, root, child: None, loaded: None, reads: 0 }
+        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0 }
     }
     fn files(content: &[(&str, &str)]) -> (Vec<wire::File>, String) {
         let sorted: BTreeMap<&str, &str> = content.iter().copied().collect();
@@ -588,12 +675,39 @@ mod tests {
         agent.stage(1, &hash('1'), &part, &good).expect("staged");
         agent.switch(1, &hash('1')).expect("the program starts");
         for request in [Request::Sessions { user: user.to_owned() }, Request::EndSessions { user: user.to_owned() }] {
-            let answer = agent.answer(request);
+            let answer = agent.answer(request, None);
             assert_eq!((answer.refused, answer.sessions, answer.sign_in), (Some(Why::Failed), None, None));
         }
         // And a store that does not run the revision in force with its files intact is not asked at all.
         fs::write(agent.root.join("current/dovecot/dovecot.conf"), "protocols = imap pop3\n").expect("a change behind the agent's back");
-        assert_eq!(agent.answer(Request::Sessions { user: user.to_owned() }).refused, Some(Why::Failed));
+        assert_eq!(agent.answer(Request::Sessions { user: user.to_owned() }, None).refused, Some(Why::Failed));
         end(&mut agent);
+    }
+
+    /// Finding D of the review of PR 46. A connection ends at its fixed moment however its peer dribbles, and the
+    /// places for connections are counted.
+    #[test]
+    fn a_connection_ends_at_its_moment_and_the_places_are_counted() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let mut peer = TcpStream::connect(listener.local_addr().expect("an address")).expect("a peer");
+        let (socket, _) = listener.accept().expect("a connection");
+        // One byte every 50 ms: each read succeeds well within any limit on a read alone.
+        let dribbling = std::thread::spawn(move || { for _ in 0..200 { if peer.write_all(b"x").is_err() { break } std::thread::sleep(Duration::from_millis(50)); } });
+        let began = Instant::now();
+        let mut timed = Timed { socket, until: began + Duration::from_millis(400) };
+        let mut wanted = [0; 4096];
+        let error = timed.read_exact(&mut wanted).expect_err("the peer never sends as much");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(3), "the read went on for {:?} past a moment 400 ms away", began.elapsed());
+        assert_eq!(timed.write(b"late").expect_err("nothing is written after the moment").kind(), std::io::ErrorKind::TimedOut);
+        drop(timed);
+        dribbling.join().expect("the peer ends when the connection is closed");
+
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut places: Vec<Place> = (0..CONNECTIONS_MOST).map(|_| Place::take(&held, CONNECTIONS_MOST).expect("a place")).collect();
+        assert!(Place::take(&held, CONNECTIONS_MOST).is_none(), "one connection more than the most was given a place");
+        places.pop();
+        assert!(Place::take(&held, CONNECTIONS_MOST).is_some(), "a place that was given back was not given again");
+        assert_eq!(held.load(Ordering::SeqCst), CONNECTIONS_MOST - 1, "the place taken in the line above was not given back when it was dropped");
     }
 }
