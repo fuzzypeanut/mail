@@ -268,7 +268,7 @@ Test code only, on Linux AMD64. **This is a harness and five smoke cases on a ha
 
 **Self-tests.** `tests/engine-a/test_harness.py` (9 tests): the resolver inside and outside its zones, the DKIM verifier's refusals, the revision reader's refusals, and that the fixture holds no key and no address outside `.test`.
 
-**Checks.** `bash tests/engine-a.sh --helm` runs in the CI job `engine`, after a step that switches the runner's Docker to the containerd image store. **That job has not run on a hosted runner yet**; locally the runner passed twice on the commit that added this section, once with `--measure --helm`, as did `bash tests/engine.sh`, `bash tests/parity.sh --no-reproduce` and `bash tests/dco.sh`. `--measure` is not in CI.
+**Checks.** `bash tests/engine-a.sh --helm` runs in the CI job `engine`, after a step that switches the runner's Docker to the containerd image store. **That job has not passed on a hosted runner yet.** Its first run there failed: BuildKit, which the hosted runner uses, writes the built image's single manifest in the Docker form, and the push step accepted only the OCI form that the classic builder writes. The push step now accepts either form of one image manifest and still refuses an index, also one with an attestation; this was reproduced and checked locally with BuildKit on the containerd image store, without changing the Docker daemon. Locally the runner passed twice on the commit that added this section, once with `--measure --helm`, as did `bash tests/engine.sh`, `bash tests/parity.sh --no-reproduce` and `bash tests/dco.sh`. `--measure` is not in CI.
 
 ## Current-baseline regression and owner-dev integration
 
