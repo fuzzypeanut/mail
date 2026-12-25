@@ -370,7 +370,7 @@ fn install(directory: &str) -> Result<(), String> {
         .map_err(|error| format!("the agent could not be copied to {directory}: {error}"))
 }
 
-fn main() {
+pub fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let done = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["install", directory] => install(directory),

@@ -160,7 +160,7 @@ class Agent(unittest.TestCase):
         entry = DATA["lock"]["images"]["agent"]
         self.assertEqual((entry["state"], entry["first_party"]), ("test-built", True))
         self.assertEqual((entry["build"]["build_file"], entry["build"]["target"]), ("Dockerfile", "engine-a-agent"))
-        self.assertEqual(list(entry["build"]["sources"]), ["Cargo.toml", "Cargo.lock", "Dockerfile", "src/engine/a/agent/main.rs", "src/engine/a/wire.rs"])
+        self.assertEqual(list(entry["build"]["sources"]), ["Cargo.toml", "Cargo.lock", "Dockerfile", "src/bin/fp-mail-engine-agent.rs", "src/engine/a/agent/main.rs", "src/engine/a/wire.rs"])
         self.assertEqual(entry["build"]["sources"], images.agent_sources(DATA))
         self.assertEqual(entry["build"]["inputs_sha256"], images.agent_inputs(entry["build"]["sources"]))
         self.assertNotIn("digest", entry)

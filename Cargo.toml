@@ -39,15 +39,10 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
 webpki-roots = "=1.0.12"
 
-[[bin]]
-name = "fp-mail"
-path = "src/main.rs"
-
-# The Engine A agent (PRD 0093, order step 8): one small static program beside each engine program. It is not part of
-# the Mail image; the Dockerfile stage engine-a-agent holds it, for tests only while the licence gate is closed.
-[[bin]]
-name = "fp-mail-engine-agent"
-path = "src/engine/a/agent/main.rs"
+# Two programs, both found by Cargo's own layout: fp-mail (src/main.rs) and the Engine A agent, fp-mail-engine-agent
+# (src/bin/fp-mail-engine-agent.rs, whose code is src/engine/a/agent; PRD 0093, order step 8). The agent is one small
+# static program beside each engine program. It is not part of the Mail image; the Dockerfile stage engine-a-agent
+# holds it, for tests only while the licence gate is closed.
 
 [profile.release]
 strip = true

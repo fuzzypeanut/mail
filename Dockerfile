@@ -10,12 +10,12 @@ RUN cargo install --locked cargo-auditable@0.7.8
 WORKDIR /src
 # Build dependencies first (including the SDK at its pinned platform commit) so source edits reuse the layer.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src/engine/a/agent && printf "fn main() {}\n" >src/main.rs && cp src/main.rs src/engine/a/agent/main.rs
+RUN mkdir -p src/bin && printf "fn main() {}\n" >src/main.rs && cp src/main.rs src/bin/fp-mail-engine-agent.rs
 RUN target="$(uname -m)-unknown-linux-musl" && rustup target add "$target" && \
     CC=musl-gcc cargo auditable build --target "$target" --locked --release
 COPY src src
 COPY migrations migrations
-RUN target="$(uname -m)-unknown-linux-musl" && touch src/main.rs src/engine/a/agent/main.rs && \
+RUN target="$(uname -m)-unknown-linux-musl" && touch src/main.rs src/bin/fp-mail-engine-agent.rs && \
     CC=musl-gcc cargo auditable build --target "$target" --locked --release && \
     install -m 0555 "target/$target/release/fp-mail" /fp-mail && \
     install -m 0555 "target/$target/release/fp-mail-engine-agent" /fp-mail-engine-agent && install -d -m 0755 -o 65532 -g 65532 /agent
