@@ -168,7 +168,7 @@ listens() { # program, then a command in its container that succeeds when the li
   local i
   for i in $(seq 60); do kube -n "$namespace" exec "mail-engine-a-$1-0" -- "${@:2}" >/dev/null 2>&1 && return 0; sleep 1; done
   kube -n "$namespace" logs "mail-engine-a-$1-0" --tail 20 2>&1 | grep -v 'no score registered' >&2 || true
-  fail "$1 does not listen on K3s"
+  fail "$1 does not accept a connection on K3s with: ${*:2}"
 }
 # Postfix accepts the connection but cannot greet: the revision names the filter "rspamd", and in the chart of
 # piece 8a neither that name nor any name lookup exists. What it says instead is recorded, not hidden.
@@ -181,7 +181,24 @@ if kube -n "$namespace" exec mail-engine-a-postfix-0 -- getent hosts rspamd >/de
 else
   note "MEASURED postfix on K3s greets ($greeting) but cannot find the filter by the name the revision uses, so it would refuse every session with a temporary error"
 fi
-listens dovecot /bin/sh -c "openssl s_client -connect 127.0.0.1:$PLAN_IMAPS_PORT </dev/null 2>/dev/null | { found=1; while read -r line; do case \$line in *'* OK'*) found=0;; esac; done; exit \$found; }"
+# Dovecot must greet as an IMAP server inside TLS, and end the session when asked to. The client sends LOGOUT and,
+# with -quiet, reads until the server closes; so nothing depends on how fast the greeting arrives. (A client whose
+# input is already at its end closes right after the handshake, and sees the greeting only when it wins that race.)
+imap_session() {
+  timeout 30 docker exec "$node" kubectl -n "$namespace" exec mail-engine-a-dovecot-0 -- /bin/sh -c \
+    "printf 'a LOGOUT\r\n' | openssl s_client -quiet -connect 127.0.0.1:$PLAN_IMAPS_PORT 2>&1" 2>&1 | tr -d '\r' || true
+}
+received=
+for _ in $(seq 60); do
+  received=$(imap_session)
+  if grep -q '^\* OK .*IMAP4rev1' <<<"$received" && grep -q '^a OK ' <<<"$received"; then break; fi
+  sleep 1
+done
+if ! { grep -q '^\* OK .*IMAP4rev1' <<<"$received" && grep -q '^a OK ' <<<"$received"; }; then
+  kube -n "$namespace" logs mail-engine-a-dovecot-0 --tail 20 >&2 2>&1 || true
+  fail "dovecot on K3s gave no IMAP greeting and LOGOUT answer inside TLS on port $PLAN_IMAPS_PORT; the last attempt received: $(printf '%s' "${received:-nothing}" | cut -c1-200 | head -8 | tr '\n' '|')"
+fi
+note "MEASURED dovecot on K3s greets inside TLS: $(grep -m1 '^\* OK ' <<<"$received" | cut -c1-120)"
 listens rspamd bash -c "exec 3<>/dev/tcp/127.0.0.1/11332"
 note "PASS the three pods run under the chart's security settings and their listeners accept connections inside the pods (E-23, start only; no mail flows)"
 
