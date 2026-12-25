@@ -96,6 +96,9 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     step "Signed manifest against the platform's schema"
     bash tests/manifest.sh
 
+    step "No engine selected: the check itself (PRD 0093 E-1)"
+    bash tests/engine-none.sh self-test
+
     step "Service suite against Authorization and the PostgreSQL deployment at $commit (with group phases)"
     FP_TEST_GROUPS=1 bash tests/run.sh
 fi

@@ -3,6 +3,7 @@ mod accounts;
 mod blocking;
 mod content;
 mod drafts;
+mod engine;
 mod groups;
 mod sharing_directory;
 mod folders;
@@ -63,6 +64,9 @@ pub struct App {
     pub sync_slots: Arc<tokio::sync::Semaphore>,
     pub wake: tokio::sync::Notify,
     pub sending: send::Limits,
+    /// The hosting engine the operator selected (PRD 0093). None is the default: Mail then starts no engine workload and
+    /// opens no mail listener, and nothing below asks an engine for anything.
+    pub engine: Option<Arc<dyn engine::Engine>>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +233,8 @@ async fn main() -> Result<()> {
         sqlx::migrate!().run(&db).await?;
         return Ok(());
     }
+    // Fail closed: a selection Mail does not understand stops it before it connects to anything.
+    let engine = engine::selected()?;
     let bundle = Path::new(BUNDLE);
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
@@ -250,7 +256,7 @@ async fn main() -> Result<()> {
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, policy, sealer,
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(),
+        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());

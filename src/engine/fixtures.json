@@ -1,0 +1,2037 @@
+{
+ "contract": "1.0.0",
+ "about": "Contract fixtures of the engine interface (PRD 0093 E-2). They run against the test double now, and unchanged against Engine A and each native part later. Scenarios run in order against one fresh engine. Synthetic names under .test only. '$name' in a step's input is a value kept by an earlier step, and '$spam' is the filter's standard test pattern.",
+ "actors": {
+  "first": {
+   "organization": "org-first",
+   "actor": "0f000000-0000-4000-8000-000000000001"
+  },
+  "second": {
+   "organization": "org-second",
+   "actor": "0f000000-0000-4000-8000-000000000002"
+  },
+  "server": {
+   "server": true,
+   "actor": "0f000000-0000-4000-8000-000000000003"
+  }
+ },
+ "secrets": [
+  "synthetic-credential-one-7f3a",
+  "synthetic-credential-two-9c1e"
+ ],
+ "scenarios": [
+  {
+   "name": "A domain belongs to one organization",
+   "operation": "domains",
+   "steps": [
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "example.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "example.test"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "second",
+     "call": "domain.add",
+     "with": {
+      "domain": "example.test"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "second",
+     "call": "domain.add",
+     "with": {
+      "domain": "mail.example.test"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "second",
+     "call": "domain.add",
+     "with": {
+      "domain": "second.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.verify",
+     "with": {
+      "domain": "second.test"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "domain.disable",
+     "with": {
+      "domain": "second.test"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "domain.remove",
+     "with": {
+      "domain": "second.test"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "domain.verify",
+     "with": {
+      "domain": "example.test"
+     }
+    },
+    {
+     "as": "second",
+     "call": "domain.verify",
+     "with": {
+      "domain": "second.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "example.test\nmydestination = *"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "{{domain}}.test"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "Example.TEST"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "third.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.verify",
+     "with": {
+      "domain": "third.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.disable",
+     "with": {
+      "domain": "third.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.remove",
+     "with": {
+      "domain": "third.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.remove",
+     "with": {
+      "domain": "third.test"
+     },
+     "refuses": "not_found"
+    }
+   ]
+  },
+  {
+   "name": "A mailbox is created, disabled, restored and removed in its own organization only",
+   "operation": "mailboxes",
+   "steps": [
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "address": "olivia@example.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "address": "other@example.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002",
+      "address": "olivia@example.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002",
+      "address": "intruder@second.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002",
+      "address": "nobody@unhosted.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002",
+      "address": "\"olivia@elsewhere.test\"@example.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "second",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0b000000-0000-4000-8000-000000000001",
+      "address": "sam@second.test",
+      "account": "0c000000-0000-4000-8000-000000000002"
+     }
+    },
+    {
+     "as": "second",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "second",
+     "call": "mailbox.remove",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.create",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002",
+      "address": "temporary@example.test",
+      "account": "0c000000-0000-4000-8000-000000000001"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.remove",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.remove",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000002"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0e000000-0000-4000-8000-00000000dead"
+     },
+     "refuses": "not_found"
+    }
+   ]
+  },
+  {
+   "name": "A credential signs in until it is revoked or its mailbox is disabled",
+   "operation": "credentials",
+   "steps": [
+    {
+     "as": "first",
+     "call": "credential.issue",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-one-7f3a"
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.issue",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "second",
+     "call": "credential.issue",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000002",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-one-7f3a"
+     },
+     "gives": {
+      "accepted": true
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-wrong-guess"
+     },
+     "gives": {
+      "accepted": false
+     }
+    },
+    {
+     "as": "second",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-one-7f3a"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "second",
+     "call": "credential.revoke",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "credential.revoke",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000001"
+     },
+     "gives": {
+      "signInRefused": true,
+      "openSessions": 0
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-one-7f3a"
+     },
+     "gives": {
+      "accepted": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.revoke",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "credential.issue",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "credential": "0d000000-0000-4000-8000-000000000002",
+      "secret": "synthetic-credential-two-9c1e"
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "gives": {
+      "accepted": true
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "gives": {
+      "accepted": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "gives": {
+      "accepted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "Mail's client is told where a mailbox is served, over TLS, without a secret",
+   "operation": "imap_access",
+   "steps": [
+    {
+     "as": "first",
+     "call": "imap.access",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "gives": {
+      "tls": true
+     }
+    },
+    {
+     "as": "second",
+     "call": "imap.access",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "imap.access",
+     "with": {
+      "mailbox": "0e000000-0000-4000-8000-00000000dead"
+     },
+     "refuses": "not_found"
+    }
+   ]
+  },
+  {
+   "name": "Mail from another server is accepted for existing hosted addresses only, and never relayed",
+   "operation": "receive",
+   "steps": [
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Hello Olivia",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted",
+        "reason": null
+       }
+      ]
+     },
+     "keep": {
+      "inbox": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$inbox"
+     },
+     "gives": {
+      "folder": "inbox"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$inbox"
+     },
+     "gives": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    },
+    {
+     "as": "second",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$inbox"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": null,
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "mailer-daemon@peer.test"
+       ],
+       "subject": "Undelivered",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "nobody@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Nobody",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "someone@elsewhere.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Relay",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "someone%elsewhere.test@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Percent path",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "elsewhere.test!someone@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Bang path",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "\"someone@elsewhere.test\"@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Quoted local part",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": null,
+      "recipients": [
+       "someone@elsewhere.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Null sender relay",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "olivia@example.test",
+      "recipients": [
+       "someone@elsewhere.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "Forged local sender",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test",
+       "nobody@example.test",
+       "sam@second.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Three recipients",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       },
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       },
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "mine": "/recipients/0/deliveries/0",
+      "theirs": "/recipients/2/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$mine"
+     },
+     "gives": {
+      "folder": "inbox"
+     }
+    },
+    {
+     "as": "second",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0b000000-0000-4000-8000-000000000001",
+      "delivery": "$theirs"
+     },
+     "gives": {
+      "folder": "inbox"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$theirs"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "second",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$mine"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "While disabled",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "deferred",
+        "reason": "deferred",
+        "deliveries": []
+       }
+      ]
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Spam is filed in Junk, and the diagnosis says so",
+   "operation": "spam",
+   "steps": [
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "medium"
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "score > 5 then reject"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Test pattern",
+       "body": "$spam"
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "spam": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$spam"
+     },
+     "gives": {
+      "folder": "junk"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$spam"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "spam",
+      "levels": []
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Ordinary",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "ham": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$ham"
+     },
+     "gives": {
+      "folder": "inbox",
+      "cause": "none"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Blocked senders are filed in Junk by the server's, the organization's and the member's own list, and by no other organization's",
+   "operation": "blocked_senders",
+   "steps": [
+    {
+     "as": "server",
+     "call": "blocked.set",
+     "with": {
+      "level": "server",
+      "entries": [
+       "blocked-server.test"
+      ]
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test"
+      ]
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "personal",
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "entries": [
+       "pest@personal.test",
+       "blocked-server.test"
+      ]
+     }
+    },
+    {
+     "as": "second",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "peer.test"
+      ]
+     }
+    },
+    {
+     "as": "second",
+     "call": "blocked.set",
+     "with": {
+      "level": "personal",
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "entries": [
+       "peer.test"
+      ]
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked.test\nredirect \"elsewhere@elsewhere.test\";"
+      ]
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "pest@personal.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "pest@personal.test"
+       ],
+       "subject": "Personal",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "personal": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$personal"
+     },
+     "gives": {
+      "folder": "junk"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$personal"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "personal"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@blocked-organization.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@blocked-organization.test"
+       ],
+       "subject": "Organization",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "organization": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$organization"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@mail.blocked-server.test",
+      "recipients": [
+       "olivia@example.test",
+       "sam@second.test"
+      ],
+      "message": {
+       "from": [
+        "someone@mail.blocked-server.test"
+       ],
+       "subject": "Server",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       },
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "server": "/recipients/0/deliveries/0",
+      "serverSecond": "/recipients/1/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$server"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "server",
+       "personal"
+      ]
+     }
+    },
+    {
+     "as": "second",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$serverSecond"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "server"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "other@personal.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "other@personal.test",
+        "pest@personal.test"
+       ],
+       "subject": "Two From addresses",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "two": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$two"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "personal"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@notblocked-server.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@notblocked-server.test"
+       ],
+       "subject": "Not a subdomain",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "near": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$near"
+     },
+     "gives": {
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test",
+       "sam@second.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "One session, two organizations",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       },
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "kept": "/recipients/0/deliveries/0",
+      "junked": "/recipients/1/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$kept"
+     },
+     "gives": {
+      "folder": "inbox"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$kept"
+     },
+     "gives": {
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    },
+    {
+     "as": "second",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0b000000-0000-4000-8000-000000000001",
+      "delivery": "$junked"
+     },
+     "gives": {
+      "folder": "junk"
+     }
+    },
+    {
+     "as": "second",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$junked"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    },
+    {
+     "as": "second",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": []
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "sam@second.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "After the list was emptied",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "after": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "second",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$after"
+     },
+     "gives": {
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "A mailbox sends only from its own address",
+   "operation": "submit",
+   "steps": [
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "Re: Hello Olivia",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted",
+        "reason": null
+       }
+      ]
+     },
+     "keep": {
+      "reply": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": null,
+     "call": "witness.left",
+     "with": {
+      "delivery": "$reply"
+     },
+     "gives": {
+      "recipient": "peer@peer.test",
+      "signedBy": null
+     }
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "other@example.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "other@example.test"
+       ],
+       "subject": "Not mine",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "sender_not_owned"
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "sam@second.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "sam@second.test"
+       ],
+       "subject": "Another organization's",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "sender_not_owned"
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@elsewhere.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@elsewhere.test"
+       ],
+       "subject": "Not hosted",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "sender_not_owned"
+    },
+    {
+     "as": "second",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "Another organization's mailbox",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "peer@peer.test\nother@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "Injected recipient",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "sam@second.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "To a hosted neighbour",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "local": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "second",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0b000000-0000-4000-8000-000000000001",
+      "delivery": "$local"
+     },
+     "gives": {
+      "folder": "inbox"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     }
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "While disabled",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "disabled"
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Outgoing mail is signed for a domain while a key reference is set",
+   "operation": "dkim",
+   "steps": [
+    {
+     "as": "first",
+     "call": "dkim.set",
+     "with": {
+      "domain": "example.test",
+      "key": "example-test-2026"
+     }
+    },
+    {
+     "as": "second",
+     "call": "dkim.set",
+     "with": {
+      "domain": "example.test",
+      "key": "second-test-2026"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "dkim.set",
+     "with": {
+      "domain": "example.test",
+      "key": "-----BEGIN PRIVATE KEY-----"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "Signed",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "signed": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": null,
+     "call": "witness.left",
+     "with": {
+      "delivery": "$signed"
+     },
+     "gives": {
+      "recipient": "peer@peer.test",
+      "signedBy": "example.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "dkim.set",
+     "with": {
+      "domain": "example.test",
+      "key": null
+     }
+    },
+    {
+     "as": "first",
+     "call": "mail.submit",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "sender": "olivia@example.test",
+      "recipients": [
+       "peer@peer.test"
+      ],
+      "message": {
+       "from": [
+        "olivia@example.test"
+       ],
+       "subject": "Unsigned again",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "unsigned": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": null,
+     "call": "witness.left",
+     "with": {
+      "delivery": "$unsigned"
+     },
+     "gives": {
+      "signedBy": null
+     }
+    }
+   ]
+  },
+  {
+   "name": "An alias delivers to mailboxes of its own organization until it is removed",
+   "operation": "aliases",
+   "steps": [
+    {
+     "as": "first",
+     "call": "alias.set",
+     "with": {
+      "address": "team@example.test",
+      "mailboxes": [
+       "0a000000-0000-4000-8000-000000000001"
+      ]
+     }
+    },
+    {
+     "as": "first",
+     "call": "alias.set",
+     "with": {
+      "address": "olivia@example.test",
+      "mailboxes": [
+       "0a000000-0000-4000-8000-000000000001"
+      ]
+     },
+     "refuses": "conflict"
+    },
+    {
+     "as": "first",
+     "call": "alias.set",
+     "with": {
+      "address": "leak@example.test",
+      "mailboxes": [
+       "0b000000-0000-4000-8000-000000000001"
+      ]
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "second",
+     "call": "alias.set",
+     "with": {
+      "address": "grab@example.test",
+      "mailboxes": [
+       "0b000000-0000-4000-8000-000000000001"
+      ]
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "alias.set",
+     "with": {
+      "address": "empty@example.test",
+      "mailboxes": []
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "second",
+     "call": "alias.remove",
+     "with": {
+      "address": "team@example.test"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "team@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "To the team",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "team": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$team"
+     },
+     "gives": {
+      "folder": "inbox"
+     }
+    },
+    {
+     "as": "first",
+     "call": "alias.remove",
+     "with": {
+      "address": "team@example.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "alias.remove",
+     "with": {
+      "address": "team@example.test"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "team@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "After removal",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "refused",
+        "reason": "unknown_recipient",
+        "deliveries": []
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "A storage limit is set and read with the usage",
+   "operation": "quotas",
+   "steps": [
+    {
+     "as": "first",
+     "call": "quota.set",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "limitBytes": 1048576
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "Counted against the limit",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     }
+    },
+    {
+     "as": "first",
+     "call": "quota.read",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "gives": {
+      "limitBytes": 1048576,
+      "usedBytes": "$positive"
+     }
+    },
+    {
+     "as": "second",
+     "call": "quota.read",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "second",
+     "call": "quota.set",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "limitBytes": 1
+     },
+     "refuses": "not_found"
+    },
+    {
+     "as": "first",
+     "call": "quota.set",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "limitBytes": 0
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "second",
+     "call": "quota.read",
+     "with": {
+      "mailbox": "0b000000-0000-4000-8000-000000000001"
+     },
+     "gives": {
+      "limitBytes": null
+     }
+    }
+   ]
+  },
+  {
+   "name": "Status reports one revision in force, for the server and for an organization, in one shape",
+   "operation": "status",
+   "steps": [
+    {
+     "as": "server",
+     "call": "status.read",
+     "with": {},
+     "gives": {
+      "interface": "1.0.0",
+      "healthy": true,
+      "pendingRevision": null
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.read",
+     "with": {},
+     "gives": {
+      "interface": "1.0.0",
+      "healthy": true,
+      "pendingRevision": null
+     }
+    },
+    {
+     "as": "second",
+     "call": "status.read",
+     "with": {},
+     "gives": {
+      "interface": "1.0.0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "0e000000-0000-4000-8000-00000000dead"
+     },
+     "refuses": "not_found"
+    }
+   ]
+  }
+ ]
+}
