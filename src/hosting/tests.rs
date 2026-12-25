@@ -900,7 +900,7 @@ async fn a_change_overtaken_by_another_is_not_in_force_by_the_others_revision_ho
     // Overtaken again, with no later change of its own to prove it. The reconciler asks the engine for the change once
     // more, as the same operation: the engine answers that it applied it, with the generation it runs, and that is recorded.
     *engine.overtaken.lock().unwrap() = Some((Checked::synthetic(&second.name, Uuid::new_v4()), Domain::parse(&format!("other.{}", second.domain)).unwrap()));
-    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, Ok(Changed { revision: 3, state: RevisionState::Pending }));
+    assert_eq!(hosting.domain_add(&first.who, &format!("more.{}", first.domain)).await.map(|added| added.1), Ok(Changed { revision: 3, state: RevisionState::Pending }));
     assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
     assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(3), None, Some(3)));
@@ -1266,3 +1266,93 @@ async fn a_replay_after_a_lost_answer_is_acknowledged_and_asked_for_once_hosting
 }
 fn number_signed(value: u64) -> i64 { i64::try_from(value).unwrap() }
 
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn access_is_taken_away_only_when_the_engine_says_that_sessions_ended_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
+    let active = || async { hosting.revisions(&first.who).await.unwrap().active.map(|revision| revision.revision) };
+    let state = || async { (intents(&db, &first.name).await.pop().unwrap().2, recorded(&db, &first.name).await.pop().unwrap().1) };
+    let generation = || async { generation(&engine.status(Reach::Organization(first.who.proof())).await.unwrap()).expect("a generation in force").0 };
+    let pending = || ("pending".to_owned(), "target".to_owned());
+
+    // 1. The engine has the configuration without the mailbox's access in force, and a session of the user is open.
+    engine.sessions.store(1, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 5, state: RevisionState::Pending }));
+    let disabled = generation().await;
+    assert!(!engine.inner.credential_check(first.who.proof(), mailbox, &sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).unwrap()).await.unwrap().accepted, "the configuration is in force");
+    // The generation in force is the one of the change. That proves the configuration, and nothing about the session:
+    // asking for confirmation, the reconciler and another look at the status leave it pending.
+    for _ in 0..2 {
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(4), "a matching generation was taken as proof that sessions ended");
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+        assert_eq!((active().await, state().await, generation().await), (Some(4), pending(), disabled));
+    }
+    // Mail's own record is closed all the while, and the organization's next change waits.
+    assert!(hosting.mailboxes(&first.who).await.unwrap()[0].disabled);
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Err(because(Refusal::Deferred)));
+    // The session ends. The engine, asked again, says so, and only then is the change in force.
+    engine.sessions.store(0, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((active().await, state().await, generation().await), (Some(5), ("acknowledged".to_owned(), "active".to_owned()), disabled));
+
+    // The engine goes back behind the change (the access is open again) and then runs its generation once more, now
+    // with a session that was opened meanwhile. The generation is the acknowledged one, and that is not enough: the
+    // engine is asked for the operation again, and says that it is finished only when the session is gone.
+    engine.say(Some((disabled - 1, content(disabled - 1))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(4));
+    engine.sessions.store(1, Ordering::SeqCst);
+    engine.say(None);
+    for _ in 0..2 {
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(4), "the acknowledged generation, back in force, was taken as proof that sessions ended");
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+        assert_eq!(active().await, Some(4));
+    }
+    engine.sessions.store(0, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(active().await, Some(5));
+
+    // 2. The engine disabled the mailbox and its answer was lost, with a session open. Asked again it is in that
+    // state already. That is not the end of the session either.
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Ok(Changed { revision: 6, state: RevisionState::Active }));
+    engine.sessions.store(2, Ordering::SeqCst);
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 7, state: RevisionState::Pending }));
+    engine.lose.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(6), "an engine that was already in that state was taken as proof that sessions ended");
+        assert_eq!((active().await, state().await), (Some(6), pending()));
+    }
+    // 3. An answer that says nothing either way: the engine can not be reached, and then answers and is not heard.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    engine.down.store(false, Ordering::SeqCst);
+    engine.sessions.store(0, Ordering::SeqCst);
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!((active().await, state().await), (Some(6), pending()));
+    engine.lose.store(false, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((active().await, state().await), (Some(7), ("acknowledged".to_owned(), "active".to_owned())));
+
+    // 4. The same for a domain and for a revocation: neither is in force while the engine reports a session.
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await, Ok(Changed { revision: 8, state: RevisionState::Active }));
+    engine.sessions.store(1, Ordering::SeqCst);
+    assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: false, revision: 9 }));
+    assert_eq!(hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.map(|answer| answer.accepted), Ok(false), "Mail refuses it meanwhile");
+    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, Ok(Changed { revision: 10, state: RevisionState::Pending }));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 2 }));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()).2, Some(8));
+    assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap().pop().map(|credential| credential.revoked), Some(Some(false)));
+    engine.sessions.store(0, Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(active().await, Some(10));
+    assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap().pop().map(|credential| credential.revoked), Some(Some(true)));
+    // Nothing more to do, and a second run does nothing.
+    let settled = snapshot(&db, &first.name).await;
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+    assert_eq!(snapshot(&db, &first.name).await, settled);
+}

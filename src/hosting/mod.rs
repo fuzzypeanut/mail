@@ -33,6 +33,10 @@
 //! - A revocation fails closed at every step: once its intent is committed Mail refuses the credential itself,
 //!   whether or not the engine was asked, answered or confirmed, and says which (`Revoked::confirmed`). Only the
 //!   engine's confirmation counts as revoked (E-16), and a revocation never waits for another change.
+//! - Taking access away (a revocation, disabling a domain or a mailbox, removing a mailbox) is in force only on the
+//!   engine's own answer to that operation that sign-in is refused and no session is left. The generation in force
+//!   says what the engine is configured with and proves neither, so it never makes such a change active. Until the
+//!   engine says so the intent stays, Mail's tables stay closed, and the reconciler asks again.
 //! - A new credential's secret exists only in memory. If the engine does not take the credential while Mail still holds
 //!   the secret, the credential is withdrawn (recorded as revoked) rather than replayed: an intent never holds a secret.
 //! - An audit record holds who, the kind of change, the identifier of the domain or mailbox, the revision and the
@@ -154,6 +158,14 @@ impl Kind {
         }
     }
     fn named(action: &str) -> Option<Kind> { Kind::ALL.into_iter().find(|kind| kind.action() == action) }
+    /// A change that takes access away from users who may be signed in: disabling a domain, and disabling or removing a
+    /// mailbox. (A revocation does too, and has its own answer: `engine::Revocation`.) That the engine runs the
+    /// configuration without the access proves nothing about a session that is open. Such a change is in force only
+    /// by the engine's own answer to this operation that it is finished, which an engine gives only when no session
+    /// is left, and never by a generation alone.
+    fn withdraws(self) -> bool { matches!(self, Kind::DomainDisable | Kind::MailboxDisable | Kind::MailboxRemove) }
+    /// The names of those, for a query.
+    fn withdrawals() -> Vec<String> { Kind::ALL.into_iter().filter(|kind| kind.withdraws()).map(|kind| kind.action().to_owned()).collect() }
     /// Takes the change back in Mail's tables, for an engine that refused it: the row as it was before ($1 the
     /// organization, $2 the domain or mailbox). A credential is withdrawn instead.
     fn undo(self) -> Option<&'static str> {
@@ -376,13 +388,16 @@ async fn proven(db: &mut sqlx::PgConnection, organization: &str, revision: i64, 
 
 /// Records as active each pending revision of the organization that the generation in force proves. And the other
 /// way: a revision recorded as active whose own generation is ahead of the one in force, or has the number in force
-/// with other content, is not in force any more and is pending again.
+/// with other content, is not in force any more and is pending again. A change that takes access away is never made
+/// active here: a generation says what the engine is configured with, not that sessions ended (`Kind::withdraws`).
+/// The engine is asked for that change again (`again`).
 async fn settle_pending(db: &mut sqlx::PgConnection, organization: &str, generation: Option<&(u64, [u8; 32])>) -> Result<(), Refused> {
     let Some((number, hash)) = generation else { return Ok(()) };
     sqlx::query("UPDATE hosting_revision SET state='pending', activated_at=NULL WHERE organization=$1 AND state='active' AND engine_hash IS NOT NULL
         AND (engine_revision>$2 OR (engine_revision=$2 AND engine_hash<>$3))").bind(organization).bind(stored(*number)?).bind(hash.as_slice()).execute(&mut *db).await?;
     let pending: Vec<(i64, i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT revision, engine_revision, engine_hash FROM hosting_revision
-        WHERE organization=$1 AND state='pending' AND engine_revision IS NOT NULL ORDER BY revision FOR UPDATE").bind(organization).fetch_all(&mut *db).await?;
+        WHERE organization=$1 AND state='pending' AND engine_revision IS NOT NULL AND operation<>ALL($2) ORDER BY revision FOR UPDATE")
+        .bind(organization).bind(Kind::withdrawals()).fetch_all(&mut *db).await?;
     for (revision, engine_revision, engine_hash) in pending {
         let acknowledged = (number_of(engine_revision), engine_hash.and_then(|hash| <[u8; 32]>::try_from(hash).ok()));
         if proven(&mut *db, organization, revision, acknowledged, generation).await? == Proven::No { continue }
@@ -551,6 +566,13 @@ impl<'a> Hosting<'a> {
         let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
         let (acknowledged, active) = acknowledgement(change, generation);
         let audited = self.audited(intent).await?;
+        if intent.kind.withdraws() && !active {
+            // Access is not known to be gone: the engine did not say that it is finished (a session is open, or it
+            // does not run the revision everywhere). Nothing is acknowledged. Mail's tables stay closed, the intent
+            // stays, and the engine is asked for this operation again until it says so.
+            if direct && attempts == 0 { audit(self.db, &checked, intent.kind.action(), Some(audited), "pending", Some(intent.revision)).await?; }
+            return Ok(Settled::Pending)
+        }
         let mut tx = self.db.begin().await?;
         lock(&mut tx, &intent.organization).await?;
         let recorded = sqlx::query("UPDATE hosting_intent SET state='acknowledged', outstanding=false, settled_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND state='pending'")
@@ -628,16 +650,21 @@ impl<'a> Hosting<'a> {
         let (mailbox, done): (Uuid, bool) = sqlx::query_as("SELECT mailbox_id, confirmed_at IS NOT NULL FROM hosted_credential WHERE organization=$1 AND id=$2")
             .bind(&intent.organization).bind(intent.target).fetch_one(self.db).await?;
         if done { return Ok(true) }
-        // Whether an earlier question may have reached the engine without Mail recording its answer.
-        let outstanding: bool = sqlx::query_scalar("UPDATE hosting_intent i SET outstanding=true, attempts=i.attempts+1
-            FROM (SELECT outstanding FROM hosting_intent WHERE organization=$1 AND id=$2 FOR UPDATE) before WHERE i.organization=$1 AND i.id=$2 RETURNING before.outstanding")
-            .bind(&intent.organization).bind(intent.id).fetch_one(self.db).await?;
+        sqlx::query("UPDATE hosting_intent SET outstanding=true, attempts=attempts+1 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id).execute(self.db).await?;
+        // A credential that was never issued: the engine did not take it while Mail held the secret (`withdraw`), and
+        // nobody was ever given the secret.
+        let never: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND target=$2 AND operation=$3 AND state='refused')")
+            .bind(&intent.organization).bind(intent.target).bind(Kind::CredentialIssue.action()).fetch_one(self.db).await?;
         let answer = engine.credential_revoke(checked, MailboxId(mailbox), CredentialId(intent.target)).await;
         self.reached(Step::AfterEngine)?;
         let (confirmed, answered) = match answer {
+            // The engine's own evidence, and the only kind that confirms a credential someone held: it refuses the
+            // sign-in and no session is left. An engine asked again for a revocation it applied answers this again
+            // (`engine::Ledger`), so "no such credential" is never read as the end of a session.
             Ok(answer) => (answer.sign_in_refused && answer.open_sessions == 0, true),
-            // "No such credential" confirms only where the engine may already have withdrawn it for Mail.
-            Err(Refusal::NotFound) => (outstanding, true),
+            // For a credential that was never issued, the engine's "no such credential" is all there is to confirm:
+            // no secret exists that could sign in, and no session was ever opened with it.
+            Err(Refusal::NotFound) => (never, true),
             Err(Refusal::Unavailable | Refusal::Deferred) => (false, false),
             Err(_) => (false, true),
         };
@@ -721,14 +748,17 @@ impl<'a> Hosting<'a> {
             let mut tx = self.db.begin().await?;
             lock(&mut tx, organization).await?;
             settle_pending(&mut tx, organization, Some(&generation)).await?;
+            // A change that took access away and is not in force any more (the engine went back behind it) is asked
+            // for again too: only the engine's answer to that operation says that sessions are ended.
             // The engine has moved past a change it acknowledged, to a generation this organization's record does not
             // hold (another organization's change). Its number proves nothing, so the change is asked for again: the
             // engine answers the repetition as applied, with the generation it runs. A credential is not asked again.
             let passed: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent
                 JOIN hosting_revision r ON r.organization=hosting_intent.organization AND r.revision=hosting_intent.revision
                 WHERE hosting_intent.organization=$1 AND hosting_intent.state='acknowledged' AND r.state='pending'
-                AND r.engine_revision<$2 AND hosting_intent.operation NOT IN ($3,$4) ORDER BY hosting_intent.revision"))
-                .bind(organization).bind(stored(generation.0)?).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
+                AND (r.engine_revision<$2 OR hosting_intent.operation=ANY($5)) AND hosting_intent.operation NOT IN ($3,$4) ORDER BY hosting_intent.revision"))
+                .bind(organization).bind(stored(generation.0)?).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).bind(Kind::withdrawals())
+                .fetch_all(&mut *tx).await?;
             tx.commit().await?;
             let _turn = SETTLING.lock().await;
             for row in passed { self.again(engine, &intent_of(row)?).await?; }

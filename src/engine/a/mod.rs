@@ -461,19 +461,24 @@ impl Engine for EngineA {
         Box::pin(async move {
             let mut inner = self.inner.lock().await;
             self.ready(&mut inner).await?;
+            // The same revocation asked again: the sessions are ended and the store is asked again, as the first time.
+            let again = inner.ledger.seen(who)?.is_some();
             let held = inner.model.held(who, mailbox)?;
             let user = held.address.as_str().to_owned();
             if held.credential.as_ref().is_some_and(|(id, _)| *id == credential) {
                 // The credential leaves the store's sign-in file with the next revision, which is put in force now.
                 self.changed(&mut inner, |model| { let held = model.mailbox(who, mailbox)?; held.credential = None; held.revoking.push(credential); Ok(()) }).await?;
-            } else if !held.revoking.contains(&credential) { return Err(Refusal::NotFound) }
+            } else if !held.revoking.contains(&credential) && !again { return Err(Refusal::NotFound) }
             // Open sessions are ended, and then the store says what is left and whether it would take a sign-in.
             self.end_sessions(std::slice::from_ref(&user)).await.ok_or(Refusal::Unavailable)?;
             let answer = self.binding.ask(Program::Dovecot, &Request::Sessions { user }, Duration::from_secs(20)).await.filter(|answer| answer.refused.is_none()).ok_or(Refusal::Unavailable)?;
             let (sessions, sign_in) = (answer.sessions.ok_or(Refusal::Unavailable)?, answer.sign_in.ok_or(Refusal::Unavailable)?);
             let confirmed = Revocation { sign_in_refused: !sign_in && inner.pending.is_none(), open_sessions: sessions };
             // A confirmed revocation is over: asking again finds no such credential.
-            if confirmed.sign_in_refused && sessions == 0 { if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) } }
+            if confirmed.sign_in_refused && sessions == 0 {
+                if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) }
+                inner.ledger.record(who, Vec::new());
+            }
             Ok(confirmed)
         })
     }
