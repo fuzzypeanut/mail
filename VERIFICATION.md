@@ -329,6 +329,29 @@ Mail's own code now drives Engine A, in the test harness only. There is still no
 
 **First-slice steps.** Step 1 passes on Compose through Mail's hosting layer and adapter, without a route or screen, so it is met only in part. Steps 2, 3, 5, 6 and 7 are as the section above says. Step 4 passes on neither. Step 8 is not closed.
 
+## Engine A renderer: review findings (PRD 0093, order step 8, 2026-12-25)
+
+Renderer, its fixtures, the allow-list, the reader of rendered revisions and harness test code. Nothing is deployed outside the harness. The findings, the known differences and the owner question are in the [PRD](prds/Todo/0093-mail-hosting-engines.md#order), step 8, "Review of the renderer". All of it is provisional.
+
+- **Blocked-sender matching (E-13): checked against Mail's own answer, for the table's cases only.** 81 cases; a unit test holds what `src/blocking.rs` answers and the rendered script for each, and `tests/engine-render.sh` runs each through the pinned Dovecot with `sieve-test`. 71 agree; 10 are named differences (6 where the engine files and Mail would not, 4 where the engine misses). Before the change 29 of 74 differed. **Not checked:** the table through LMTP delivery in the harness, and anything outside the table.
+- **Every blocking level is recorded, and the message is filed once (0067 B-8): checked** by a unit test, by `tests/engine-render.sh` (the three scripts in sequence for every sender and recipient of the fixture's `senders.txt`: 16 copies, 4 of them blocked at more than one level) and by the harness's blocked-senders case, which compares the set of keywords.
+- **A sender's own spam header decides nothing: checked.** A unit test; `tests/engine-render.sh` asks the pinned Postfix what the header table does with eight header lines; the smoke case `a-senders-own-spam-header-decides-nothing` sends signed mail with the sender's own "Yes" (inbox, no header, no keyword) and forged mail with the sender's own "No" (Junk, the filter's one "Yes").
+- **A failed lookup is scored: checked.** A unit test on the table; the test resolver fails every query for `unreachable.test` (self-test), and the smoke case `mail-of-a-domain-whose-lookups-fail-is-filed-as-junk` with the filter's log (`R_SPF_DNSFAIL`, `ARC_DNSFAIL`) and the resolver's query log. **Not done: deferral**, which needs an identifier outside the inventory (owner question in the PRD).
+- **Allow-list:** 235 identifiers (80 Postfix, 72 Dovecot, 83 Rspamd), all in the committed inventory, which this work did not change.
+
+**For the PRD 0072 assignment gate (another branch, not merged here).** That gate requires every inventory identifier to have an assignment, and its frozen assignment files must equal what its rules give. Compared with the inventory on that branch (5,716 identifiers), this branch's inventory has 1,196 more, all for Rspamd, all of kind `packaged-config-key`, source `configdump-core-sections`: the 44 that the renderer piece (8b) added and the 1,152 that the joining of 8b and 8d added. Postfix and Dovecot are the same on both. By family:
+
+| Family (first segment of the identifier) | Count | What they are |
+| --- | --- | --- |
+| `actions.` | 3 | `add_header`, `greylist`, `reject` |
+| `modules.` | 3 | `path`, `fallback_path`, `try_path` |
+| `worker.` | 38 | the sections and keys of the five packaged workers (`controller` 7, `fuzzy` 6, `hs_helper` 1, `normal` 4, `rspamd_proxy` 20) |
+| `group.` | 1,152 | 21 groups; their keys `description` (14), `max_score` (10) and `symbols` (14); 272 symbols, each with `description` and `weight`, and `groups` (148), `one_shot` (123) and `ignore` (6) where set |
+
+On that branch the only rule that reaches this kind for Rspamd is the last one, which takes the capability from the module named by the identifier's first segment. `actions`, `modules`, `worker` and `group` are not modules, so these 1,196 need rules of their own (four families would do, or finer ones for `group.`, by group), and `parity/assignments/rspamd.json` must be written again. Checked by reading both inventories and applying that branch's rules to the difference; the gate itself was not run with the two joined. The identifiers this review put on the allow-list were already in both inventories, except `group.policies.symbols.ARC_DNSFAIL.weight`, which is one of the 1,152.
+
+**Checks.** Listed with their results in the report of this work; run locally, one at a time, on the last commit of the branch `feat/0093-render-review`. The CI job `engine` has not run on a hosted runner with these changes.
+
 ## Hosting state: Mail's tables and the service layer (PRD 0093, part of order step 8)
 
 [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), the Mail side of the Engine A first slice: where Mail keeps hosted domains, mailboxes, credentials, configuration revisions and delivery IDs, and the one piece of code that asks an engine for them. No engine exists, so everything here ran against the test double. Nothing calls this layer: there is no route, screen, OpenAPI change or settings declaration for hosting, and `src/engine/contract.json` and `fixtures.json` are unchanged. The manifest changes in one value: its migration target revision is 0016, the newest migration, as `tests/manifest.sh` requires. The gate of order step 4 is as the section above says.
