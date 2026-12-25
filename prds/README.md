@@ -10,6 +10,7 @@ Product requirements for Mail. They were moved here from the [platform repositor
 
 - [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. The owner approved the direction and its 18 decisions on 2026-12-23. Implementation has not started. The platform index entry and the other platform edits are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
   - [Engine A licence review](0093-engine-a-licence-review.md): evidence for the 0093 licence gate from the three pinned images, with findings, the conditions to meet before an engine image is published, and the points still open for the owner. It approves nothing.
+- [0094 Mail: Engine B starts from Mailhold](Todo/0094-mail-engine-b-from-mailhold.md). The owner decided on 2026-12-25 to start Engine B from Mailhold, a Rust mail server of the owner's, instead of from an empty tree. The PRD records the audit of that source, the import plan and how the roadmap below changes. It changes no gate, and nothing is imported yet.
 
 ### Native hosting parity roadmap (proposed)
 
