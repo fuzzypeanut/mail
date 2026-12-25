@@ -857,12 +857,16 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     hosting.breaking(None);
     assert_eq!(intents(&db, &second.name).await.last(), Some(&(6, "hosting.dkim.set".to_owned(), "pending".to_owned(), false, 0)));
     assert_eq!(kept().await, 0, "no key was named before, so nothing is kept");
-    assert_eq!(hosting.blocked_organization_set(&second.who, &shared).await, Err(because(Refusal::Deferred)), "a later change went ahead of one the engine has not heard of");
+    assert_eq!(numbers(hosting.revisions(&second.who).await.unwrap()), (Some(6), None, Some(5)), "a change the engine has not heard of is in force");
+    // The organization's next change tells the engine the one it has not heard of first, so the engine hears them in order.
+    assert_eq!(hosting.blocked_organization_set(&second.who, &other).await.map(|change| (change.revision, change.state)), Ok((7, RevisionState::Active)));
+    let told = intents(&db, &second.name).await;
+    assert_eq!(told[told.len() - 2..], [(6, "hosting.dkim.set".to_owned(), "acknowledged".to_owned(), false, 1), (7, "hosting.blocked.organization.set".to_owned(), "acknowledged".to_owned(), false, 1)]);
     assert_eq!(hosting.reconcile_of(&second.name).await.map(|reconciled| reconciled.remaining), Ok(0));
-    assert_eq!(intents(&db, &second.name).await.last(), Some(&(6, "hosting.dkim.set".to_owned(), "acknowledged".to_owned(), false, 1)));
-    assert_eq!(numbers(hosting.revisions(&second.who).await.unwrap()), (Some(6), None, Some(6)));
+    assert_eq!(intents(&db, &second.name).await, told, "the reconciler asked again for a settled change");
+    assert_eq!(numbers(hosting.revisions(&second.who).await.unwrap()), (Some(7), None, Some(7)));
     assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(Some("second-test-2026".to_owned())));
-    assert_eq!(hosting.dkim_set(&second.who, &second.domain, None).await.map(|change| (change.revision, change.state)), Ok((7, RevisionState::Active)));
+    assert_eq!(hosting.dkim_set(&second.who, &second.domain, None).await.map(|change| (change.revision, change.state)), Ok((8, RevisionState::Active)));
     assert_eq!(kept().await, 0);
 
     // A restart of Mail: what the adapter of Engine A reads from these tables renders to the revision of the values that were set.
