@@ -18,6 +18,8 @@
 #             finds nothing; every line of every table is found again by postmap -q
 #   Dovecot   doveconf accepts the file without a warning and reports the settings sign-in depends on as rendered;
 #             sievec compiles every generated script; doveadm pw verifies a rendered hash against its synthetic credential
+#   Matching  sieve-test runs the script rendered for each entry of the blocked-senders match table on each sender of
+#             that table, and files exactly the senders that Mail's own matching blocks (and the differences it names)
 #   Rspamd    rspamadm configtest accepts the file; configdump -m names as enabled only the modules the template turns
 #             on (the SPF, DKIM and DMARC checks, and DKIM signing where a key is named), and none that the
 #             allow-list keeps off, among them the module that runs the program's bundled rules
@@ -148,4 +150,35 @@ for tree in "${trees[@]}"; do
   done
   echo "PASS $name: rspamadm configtest accepts the rendered Rspamd configuration; enabled modules: $enabled"
 done
+# ---- Blocked senders: the pinned store against Mail's own matching (PRD 0067 B-1, PRD 0093 E-13).
+# Each case of the match table is one entry and one From address. The unit tests hold the table to what src/blocking.rs
+# answers and each script to what the renderer writes for a mailbox whose own list holds that entry. Here the store
+# runs the script on the message, and must file it in Junk exactly when the table says so.
+matching=$fixtures/blocked-matching/rendered
+[ -s "$matching/table.txt" ] || fail "the match table of blocked senders is not rendered ($matching)"
+cp -r "$matching" "$work/matching" && chmod -R a+rwX "$work/matching"
+docker run "${hardened[@]}" --name "$run-dovecot" --user 1000:1000 -e HOME=/tmp --tmpfs /run:size=16m,mode=0750,uid=1000,gid=1000 \
+  -v "$PWD/$fixtures/two-organizations/expected/dovecot:/revision/current/dovecot:ro" -v "$work/secrets/tls:/secrets/tls:ro" -v "$work/matching:/matching" --entrypoint /bin/sh "$dovecot" -euc '
+    c=/revision/current/dovecot/dovecot.conf
+    cases=0; wrong=0; blocked=0
+    while read -r number script mail engine; do
+      out=$(sieve-test -c "$c" "/matching/scripts/$script.sieve" "/matching/messages/$number.eml" 2>&1) || { echo "case $number: sieve-test failed"; echo "$out"; exit 1; }
+      last=${out##*Performed actions:}
+      case $last in
+        *"store message in folder: Junk"*fp_blocked_personal*) got=junk; blocked=$((blocked + 1)) ;;
+        *"store message in folder: INBOX"*) got=inbox ;;
+        *) got=unreadable ;;
+      esac
+      cases=$((cases + 1))
+      if [ "$got" != "$engine" ]; then
+        wrong=$((wrong + 1))
+        read -r from <"/matching/messages/$number.eml"
+        echo "case $number: Mail $mail, the table expects $engine, the store answers $got ($from)"
+      fi
+    done </matching/table.txt
+    [ "$wrong" = 0 ] || { echo "$wrong of $cases cases differ"; exit 1; }
+    echo "$cases cases, $blocked filed in Junk"
+  ' >"$work/matching.txt" 2>&1 || { cat "$work/matching.txt" >&2; fail "the pinned store does not match blocked senders as the match table says"; }
+differences=$(grep -c -v -E '^[0-9]+ [0-9]+ (blocks junk|passes inbox)$' "$matching/table.txt" || true)
+echo "PASS blocked senders: the pinned store files what Mail's matching blocks ($(tail -1 "$work/matching.txt"); $differences cases are differences the table names)"
 echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network and without starting mail service"

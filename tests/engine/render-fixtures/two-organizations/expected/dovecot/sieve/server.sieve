@@ -9,7 +9,9 @@ if anyof (
  ],
  address :matches :domain "from" [
   "*.blocked-server.test"
- ]
+ ],
+ allof (exists "from", not address :matches :domain "from" "*"),
+ address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_server";
  fileinto :create "Junk";

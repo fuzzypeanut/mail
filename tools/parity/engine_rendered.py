@@ -32,8 +32,9 @@ CLOSED = {
     "dovecot variable": {"%{user | lower}", "%{user}", "%{user | domain}"},
     "rspamd variable": {"$PLUGINSDIR"},
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
-    "sieve word": {"require": None, "if": None, "anyof": None, "stop": None, "address": None, "header": None, ":is": None, ":matches": None,
-                   ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox", "addflag": "imap4flags"},
+    "sieve word": {"require": None, "if": None, "anyof": None, "allof": None, "not": None, "stop": None, "address": None, "header": None, "exists": None,
+                   ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox",
+                   "addflag": "imap4flags"},
 }
 # Where a private key or a certificate may be read from: the read-only operator secrets of deploy/engine-a/hardening.json.
 # A revision holds no key, so no setting may name a path inside it for one.

@@ -58,7 +58,7 @@ fn fixture(name: &str) -> Settings {
 }
 fn names() -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(fixtures()).expect("the fixtures").map(|entry| entry.expect("a fixture"))
-        .filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name().into_string().expect("a name")).collect();
+        .filter(|entry| entry.path().join("settings.json").is_file()).map(|entry| entry.file_name().into_string().expect("a name")).collect();
     names.sort();
     names
 }
@@ -120,6 +120,73 @@ fn every_fixture_renders_to_its_expected_tree() {
         for path in ["postfix/main.cf", "postfix/master.cf", "dovecot/dovecot.conf", "rspamd/rspamd.conf"] { assert!(rendered.files().contains_key(path), "{name}: {path}") }
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String> }
+
+/// The match table of blocked senders (tests/engine/render-fixtures/blocked-matching): for every case of cases.json,
+/// what Mail's own matching (src/blocking.rs) answers, and the script the renderer writes for a mailbox whose own list
+/// holds that entry and nothing else. tests/engine-render.sh gives each message to that script in the pinned store and
+/// compares. A case where Engine A may differ from Mail says so itself, with the reason, and PRD 0093 lists it.
+#[test]
+fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
+    let directory = fixtures().join("blocked-matching");
+    let cases: Vec<MatchCase> = serde_json::from_slice(&fs::read(directory.join("cases.json")).expect("the cases")).expect("cases.json");
+    assert!(cases.len() >= 60, "the table");
+    let (mut files, mut entries, mut table, mut differences) = (BTreeMap::new(), Vec::new(), String::new(), Vec::new());
+    for (number, case) in cases.iter().enumerate() {
+        let stored = crate::blocking::entry(&case.entry).unwrap_or_else(|| panic!("{:?} is no entry", case.entry));
+        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([case.sender.as_str()]).is_empty();
+        let script = entries.iter().position(|known| *known == stored).unwrap_or_else(|| {
+            let mut settings = fixture("two-organizations");
+            settings.blocked.clear();
+            for organization in &mut settings.organizations {
+                organization.blocked.clear();
+                for mailbox in &mut organization.mailboxes { mailbox.blocked.clear() }
+            }
+            settings.organizations[0].mailboxes[0].blocked = vec![Entry::parse(&stored).expect("an entry as Mail stores it")];
+            let rendered = render(&settings).expect("rendered");
+            files.insert(format!("scripts/{:03}.sieve", entries.len()), text(&rendered, "dovecot/sieve/mailbox/olivia@example.test.sieve").as_bytes().to_vec());
+            entries.push(stored.clone());
+            entries.len() - 1
+        });
+        // Engine A files the message exactly when Mail says the entry blocks the sender, unless the case names a difference.
+        let files_it = match (case.engine.as_deref(), blocks) {
+            (None, answer) => answer,
+            (Some("files"), false) => true,
+            (Some("misses"), true) => false,
+            (other, _) => panic!("case {number}: {other:?} is not a difference from Mail's answer ({blocks})"),
+        };
+        assert_eq!(case.engine.is_some(), case.why.as_deref().is_some_and(|why| !why.is_empty()), "case {number}: a difference has a reason, and only a difference");
+        if let Some(difference) = &case.engine { differences.push((number, difference.as_str())) }
+        assert!(!case.sender.chars().any(|c| c.is_control()), "case {number}");
+        table.push_str(&format!("{number:03} {script:03} {} {}\n", if blocks { "blocks" } else { "passes" }, if files_it { "junk" } else { "inbox" }));
+        files.insert(format!("messages/{number:03}.eml"), format!("From: <{}>\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n", case.sender).into_bytes());
+    }
+    files.insert("table.txt".to_owned(), table.into_bytes());
+    // Every difference is one PRD 0093 lists (Order, step 8, "Reviewed"): the store files more than Mail, or misses.
+    assert_eq!(differences.iter().filter(|(_, kind)| *kind == "misses").count(), MATCH_MISSES, "{differences:?}");
+    assert_eq!(differences.iter().filter(|(_, kind)| *kind == "files").count(), MATCH_FILES, "{differences:?}");
+    let expected = directory.join("rendered");
+    if std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write") {
+        let _ = fs::remove_dir_all(&expected);
+        for (path, bytes) in &files {
+            let file = expected.join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("a directory is made");
+            fs::write(file, bytes).expect("a file is written");
+        }
+    }
+    let mut found = BTreeMap::new();
+    read_tree(&expected, &expected, &mut found);
+    assert_eq!(found.keys().collect::<Vec<_>>(), files.keys().collect::<Vec<_>>(), "the files of the match table");
+    for (path, bytes) in &files {
+        assert!(found[path] == *bytes, "blocked-matching/rendered/{path} differs from what Mail and the renderer give. bash tools/engine-render-fixtures.sh writes it again.");
+    }
+}
+/// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
+const MATCH_MISSES: usize = 4;
+const MATCH_FILES: usize = 6;
 
 #[test]
 fn the_same_values_give_the_same_bytes_in_any_order() {
@@ -278,8 +345,10 @@ fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
         let (shape, strings) = sieve_tokens(std::str::from_utf8(bytes).unwrap());
         let (plain_shape, plain_strings) = sieve_tokens(text(&plain, path));
         // Outside its strings the script is the one the harmless entries give: no entry became a command, a test, a list end or a comment.
-        assert_eq!(shape, plain_shape, "{path}");
-        assert_eq!(strings.len(), plain_strings.len(), "{path}");
+        // An entry may be written in more than one spelling, so a list may be longer; nothing else differs.
+        let lists = |shape: &str| { let mut shape = shape.to_owned(); while shape.contains("  S,\n  S") { shape = shape.replace("  S,\n  S", "  S") } shape };
+        assert_eq!(lists(&shape), lists(&plain_shape), "{path}");
+        assert!(strings.len() >= plain_strings.len(), "{path}");
         if ["dovecot/sieve/server.sieve", "dovecot/sieve/domain/example.test.sieve", "dovecot/sieve/mailbox/olivia@example.test.sieve"].contains(&path.as_str()) {
             scripts += 1;
             for entry in hostile { assert_eq!(strings.iter().filter(|string| *string == entry).count(), 1, "{path}: {entry:?} is one whole string") }
@@ -291,7 +360,7 @@ fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
     assert_eq!(scripts, 3);
     // An address entry is compared as a whole and never as a pattern; only a domain entry gets the one wildcard the template writes.
     let server = text(&signs, "dovecot/sieve/server.sieve");
-    assert!(server.contains("address :is :all \"from\" [") && !server.contains(":matches"), "{server}");
+    assert!(server.contains("address :is :all \"from\" [") && !server.contains(":matches :domain \"from\" ["), "{server}");
 }
 
 #[test]

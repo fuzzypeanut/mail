@@ -8,7 +8,9 @@ if anyof (
  ],
  address :matches :domain "from" [
   "*.spam.personal.test"
- ]
+ ],
+ allof (exists "from", not address :matches :domain "from" "*"),
+ address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_personal";
  fileinto :create "Junk";

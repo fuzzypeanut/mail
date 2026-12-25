@@ -144,7 +144,7 @@ class Rendered(unittest.TestCase):
         self.assertTrue(any(fragment in e for e in errors), f"{path}: expected an error containing {fragment!r}, got {errors}")
 
     def test_committed_fixtures_set_only_what_is_listed(self):
-        names = sorted(p.name for p in FIXTURES.iterdir() if p.is_dir())
+        names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
         self.assertEqual(names, ["empty", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")

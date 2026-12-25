@@ -51,20 +51,83 @@ pub(super) fn sieve_string(value: &str) -> Result<String, RenderError> {
     Ok(text)
 }
 
-/// The test of one list: an address entry matches that sender, a domain entry matches the domain and every name below it.
+/// The full stops other than the ASCII one that IDNA reads as a full stop.
+const MAPPED_STOPS: [&str; 3] = ["\u{3002}", "\u{ff0e}", "\u{ff61}"];
+/// The most places of a name before the @ whose letter is written in both cases, in every combination.
+const CASED_PLACES: usize = 4;
+
+/// The spellings of an entry's domain that the store compares. Mail stores a domain in its ASCII form
+/// (`blocking::entry`). The pinned store reads the domain of a From address through IDNA into its Unicode form, in
+/// lower case and with mapped letters and full stops replaced, and it keeps the domain as it was written when that
+/// conversion fails. So both forms are written: the Unicode form for a domain the store could convert, the ASCII form
+/// for one it could not. A domain without an international label has one spelling.
+fn domain_spellings(domain: &str) -> Result<Vec<String>, RenderError> {
+    // Letters, digits, hyphens and dots, so a pattern made of it holds exactly the wildcard the template writes.
+    if !domain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) { return Err(RenderError::Invalid("blocked sender")) }
+    let mut spellings = vec![domain.to_owned()];
+    let (unicode, converted) = idna::domain_to_unicode(domain);
+    // The Unicode form is letters of other alphabets and the same ASCII characters. Anything else is not written.
+    let plain = unicode.chars().all(|c| if c.is_ascii() { c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-') } else { !c.is_control() && !c.is_whitespace() });
+    if converted.is_ok() && plain && unicode != domain { spellings.push(unicode) }
+    Ok(spellings)
+}
+
+/// The spellings of the name before the @. Mail compares it in lower case, in every alphabet. The store's comparison
+/// ignores case for ASCII letters only, so each other letter that has one capital is written in both cases: every
+/// combination for up to `CASED_PLACES` such letters, and beyond that the name in lower case and with all of them
+/// as capitals.
+fn local_spellings(local: &str) -> Vec<String> {
+    let capital = |c: char| {
+        if c.is_ascii() { return None }
+        let mut upper = c.to_uppercase();
+        let (first, more) = (upper.next()?, upper.next());
+        let mut back = first.to_lowercase();
+        (more.is_none() && first != c && back.next() == Some(c) && back.next().is_none()).then_some(first)
+    };
+    let letters: Vec<(char, Option<char>)> = local.chars().map(|c| (c, capital(c))).collect();
+    let places = letters.iter().filter(|(_, capital)| capital.is_some()).count();
+    let spelled = |choose: &dyn Fn(usize) -> bool| {
+        let mut place = 0;
+        letters.iter().map(|(c, capital)| match capital {
+            Some(capital) => { place += 1; if choose(place - 1) { *capital } else { *c } }
+            None => *c,
+        }).collect::<String>()
+    };
+    if places > CASED_PLACES { return vec![spelled(&|_| false), spelled(&|_| true)] }
+    (0..1usize << places).map(|bits| spelled(&|place| bits >> place & 1 == 1)).collect()
+}
+
+/// The test of one list: an address entry matches that sender, a domain entry matches the domain and every name below
+/// it, as Mail's own matching does (`blocking`, PRD 0067 B-1; the table of tests/engine/render-fixtures/blocked-matching
+/// is run against both).
+///
+/// Where the store can not read a sender as Mail does, a list that is not empty takes the sender as blocked, which is
+/// the more restrictive reading (PRD 0093 files such mail in Junk and loses nothing): a From header in which the store
+/// finds no address, such as one whose domain ends in the root dot, and a domain that still holds a mapped full stop,
+/// which the store's conversion would have replaced had it succeeded.
 fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
+    if entries.is_empty() { return Ok(None) }
     let (mut addresses, mut domains, mut below) = (Vec::new(), Vec::new(), Vec::new());
     for entry in entries {
-        if entry.contains('@') { addresses.push(sieve_string(entry)?) } else {
-            // A domain is letters, digits, hyphens and dots, so the pattern below holds exactly one wildcard.
-            if !entry.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) { return Err(RenderError::Invalid("blocked sender")) }
-            domains.push(sieve_string(entry)?);
-            below.push(sieve_string(&format!("*.{entry}"))?);
+        match entry.rsplit_once('@') {
+            Some((local, domain)) => {
+                for domain in domain_spellings(domain)? {
+                    for local in local_spellings(local) { addresses.push(sieve_string(&format!("{local}@{domain}"))?) }
+                }
+            }
+            None => {
+                for domain in domain_spellings(entry)? {
+                    below.push(sieve_string(&format!("*.{domain}"))?);
+                    domains.push(sieve_string(&domain)?);
+                }
+            }
         }
     }
-    let tests: Vec<String> = [("address :is :all \"from\"", addresses), ("address :is :domain \"from\"", domains), ("address :matches :domain \"from\"", below)].into_iter()
+    let mut tests: Vec<String> = [("address :is :all \"from\"", addresses), ("address :is :domain \"from\"", domains), ("address :matches :domain \"from\"", below)].into_iter()
         .filter(|(_, strings)| !strings.is_empty()).map(|(test, strings)| format!(" {test} [\n  {}\n ]", strings.join(",\n  "))).collect();
-    Ok((!tests.is_empty()).then(|| format!("anyof (\n{}\n)", tests.join(",\n"))))
+    tests.push(" allof (exists \"from\", not address :matches :domain \"from\" \"*\")".to_owned());
+    tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.map(|stop| format!("\"{stop}\"")).join(", ")));
+    Ok(Some(format!("anyof (\n{}\n)", tests.join(",\n"))))
 }
 
 fn script(tree: &mut Tree, path: &str, text: String) -> Result<(), RenderError> {
