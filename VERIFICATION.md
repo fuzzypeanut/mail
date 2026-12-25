@@ -161,7 +161,7 @@ The manifest also declares the personal settings: mark as read, next message aft
 
 ## Hosting engines: the interface and the no-engine default (PRD 0093, order step 7)
 
-[PRD 0093](prds/Todo/0093-mail-hosting-engines.md) order step 7: requirements E-1 and E-2. No engine exists. Mail has no route, screen, settings declaration or migration for hosting, and the OpenAPI contracts, the manifest and `tests/settings-declared.json` are unchanged.
+[PRD 0093](prds/Todo/0093-mail-hosting-engines.md) order step 7: requirements E-1 and E-2. No engine exists. Mail has no route, screen or settings declaration for hosting, and the OpenAPI contracts, the manifest and `tests/settings-declared.json` are unchanged. This section describes step 7 as it was built. Since then Mail has a migration, a service layer and audit records for hosting, which the [next section](#hosting-state-mails-tables-and-the-service-layer-prd-0093-part-of-order-step-8) describes; nothing calls them.
 
 **The gate.** Order step 4 of the PRD says no hosting implementation starts before the platform removes its frozen copy of Mail (platform 0052 R-7), which had not happened when this was built. It was built on the owner's instruction to proceed with the Mail PRDs. It is in this repository only and changes nothing in the platform. The gate text in the PRD stands.
 
@@ -172,7 +172,7 @@ The manifest also declares the personal settings: mark as read, next message aft
 - **The test double** (`src/engine/double.rs`) implements all twelve operations in memory. It is compiled for tests only, opens no listener and can not be selected.
 - **Contract fixtures** (`src/engine/fixtures.json`, run by `src/engine/contract.rs`): 12 scenarios, one for each operation, 148 steps, with two organizations (`example.test` and `second.test`) and synthetic names under `.test` only. The runner takes any `Engine` and a `Witness` (the mailbox itself and the server that mail left for), so the same file runs against Engine A and each native part later. After every step it also checks that the answer has exactly its defined shape, that no answer holds a planted credential, that a refusal changed no revision, that a change answered as active is in force, and that status shows one revision in one shape to the server and to each organization. A pending change gets 5 seconds to become active.
 - **An operation an engine does not have** is refused as `unsupported`. The fixtures then make only the calls of that operation, require `unsupported` for each and report the scenario as refused. Domains, mailboxes, credentials and status are required of every engine.
-- **No engine is the default (E-1).** `engine::selected` reads the operator's selection from `/run/fp/application/engine/mail-engine.json`. No deployment delivers that file, so Mail holds no engine, and nothing in Mail asks an engine for anything. An explicit `{"version":1,"engine":"none"}` is the same. Anything else, including Engine A and the test double, stops Mail before it reads its workload bundle or connects to anything.
+- **No engine is the default (E-1).** `engine::selected` reads the operator's selection from `/run/fp/application/engine/mail-engine.json`. No deployment delivers that file, so Mail holds no engine, and nothing in Mail asks an engine for anything (the hosting state, added later, refuses every operation without one). An explicit `{"version":1,"engine":"none"}` is the same. Anything else, including Engine A and the test double, stops Mail before it reads its workload bundle or connects to anything.
 
 **What the fixtures cover.**
 
@@ -202,7 +202,7 @@ The manifest also declares the personal settings: mark as read, next message aft
 **Provisional**, the more restrictive reading where the PRD leaves a point open. Each needs the owner's or step 8's confirmation:
 
 1. The selection is a file at the path above with `version` and `engine`. The manifest declares no input for it, so no deployment can select an engine until the platform delivers an operator-approved binding. Selection of one part at a time is not modelled.
-2. No route, screen, settings declaration, migration or audit record for hosting. Which platform permission lets an administrator manage hosting is not decided; `Checked` and `ServerChecked` only carry the proof.
+2. No route, screen or settings declaration for hosting (the migration and the audit records came with the hosting state, below). Which platform permission lets an administrator manage hosting is not decided; `Checked` and `ServerChecked` only carry the proof.
 3. `receive` is a call of the interface, although mail will arrive at the engine's own listener. It is what the fixtures and later the transcripts drive.
 4. A domain that is not verified accepts no mail. Mail for a disabled mailbox or domain is deferred, neither accepted nor refused.
 5. A mailbox sends from its own address only, not from an alias.
@@ -210,9 +210,81 @@ The manifest also declares the personal settings: mark as read, next message aft
 7. A diagnosis is asked for by delivery ID, so it covers mail that was filed. Why mail was refused is in the receipt of that attempt only.
 8. Adding a domain twice is a conflict, and a domain with mailboxes or aliases can not be removed.
 9. Maximum message size and sending limits, two first-slice settings, are not among the twelve operations and have no call in version 1.0.0.
-10. The engine keeps only a salted hash of a credential. Mail hands its own engine adapter the secret in memory. The hash scheme for Engine A is not chosen.
+10. The engine keeps only a salted hash of a credential. Mail hands its own engine adapter the secret in memory. The hash scheme for Engine A was not chosen in step 7; the hosting state, below, takes Argon2id in the form Dovecot checks, provisionally.
 11. A diagnosis gives the cause, never a score.
 12. Whether an organization's status counts only its own queue is not decided. The shape is the same either way.
+
+## Hosting state: Mail's tables and the service layer (PRD 0093, part of order step 8)
+
+[PRD 0093](prds/Todo/0093-mail-hosting-engines.md), the Mail side of the Engine A first slice: where Mail keeps hosted domains, mailboxes, credentials, configuration revisions and delivery IDs, and the one piece of code that asks an engine for them. No engine exists, so everything here ran against the test double. Nothing calls this layer: there is no route, screen, OpenAPI change or settings declaration for hosting, and `src/engine/contract.json` and `fixtures.json` are unchanged. The manifest changes in one value: its migration target revision is 0016, the newest migration, as `tests/manifest.sh` requires. The gate of order step 4 is as the section above says.
+
+**Tables** (`migrations/0016_hosting.sql`; 0015 belongs to PRD 0067 and is not merged):
+
+| Table | Holds |
+| --- | --- |
+| `hosting_organization` | One row for each organization that hosts: the lock that orders its changes and its last revision number. Revision numbers are an organization's own. |
+| `hosted_domain` | A domain of one organization, whether it is verified, disabled or removed. One row holds a name at a time, for all organizations. |
+| `hosted_mailbox` | A mailbox of a member in a domain of the same organization, with its immutable identifier. Disabled or removed. |
+| `hosted_credential` | A salted Argon2id hash as its PHC string (the scheme, and the string with its costs, salt and hash; the schema accepts no other form), who issued and revoked it and when, the revision of the revocation, and when the engine confirmed it. Never the secret, sealed or not. |
+| `hosting_revision` | One row for each accepted change: target, pending or active, the content hash, the engine's own number, the operation. |
+| `hosted_delivery` | A delivery ID with its mailbox, the engine, the engine's queue identifier and the fence number. No address and no content. |
+| `mail_audit.revision` | A new column, empty on every earlier record and on every record of another operation. |
+
+Every hosting row carries its organization, every primary key starts with it, and every reference includes it, so a row of one organization can not point at a row of another. A removed domain or mailbox keeps its row, so its identifier is never used again.
+
+**The layer** (`src/hosting/mod.rs`, `Hosting`): `domain_add`, `domain_verify`, `domain_disable`, `domain_remove`, `domains`; `mailbox_create`, `mailbox_disable`, `mailbox_restore`, `mailbox_remove`, `mailboxes`; `credential_issue`, `credential_check`, `credential_revoke`, `credentials`; `revisions`, `revisions_confirm`; `status`, `delivery_record`, `diagnose`.
+
+- **No engine, nothing.** Every operation first asks for the selected engine. Without one it answers `Refused::NoEngine` before it reads its input or reaches the database.
+- **Authorization.** Every operation but `delivery_record` takes an `Admitted`, which outside tests only `Admitted::organization` makes, from Authorization's answer for the request. The engine's `Checked` is made only from it.
+- **Typed values.** A domain and an address are parsed into `engine::Domain` and `engine::Address` before anything else. A queue identifier is letters and digits.
+- **One transaction.** A change locks the organization's row, writes its rows, asks the engine, records the revision and the audit record, and commits. A refusal by Mail or by the engine rolls all of it back.
+- **Active only when confirmed.** A revision is recorded as active only if the engine answered active and its status shows that revision in force on every part. Otherwise it is pending. The organization's revision in force is the newest one up to which every revision is active.
+- **Revocation.** Mail records a revocation and refuses the credential itself whatever the engine answers. It is confirmed only by the engine's answer that sign-in is refused and no session remains. Until then its revision is a target, the mailbox can not be removed, and asking again asks the engine again.
+- **Credentials.** The secret is 256 random bits, made in the layer, handed to the engine in memory and returned sealed under the workload key (bound to the organization, the member and the mailbox). The table keeps its Argon2id hash only: version 19, 64 MiB, 3 passes, 1 lane, a 16-byte random salt and a 32-byte hash, as the standard PHC string (`argon2` 0.5.3, MIT OR Apache-2.0, new in `THIRD_PARTY_LICENSES.md`; `bash tools/licenses.sh` passes). That is what Dovecot's `ARGON2ID` scheme checks and what the pinned Dovecot writes itself, so Engine A renders it unchanged after `{ARGON2ID}`. `credential_check` first checks the opened secret against that hash (`verified`, a constant-time comparison, refusing another algorithm or version and costs above 1 GiB, 16 passes or 16 lanes), so a secret sealed for the same mailbox but belonging to another credential is refused before the engine is asked. Hashing runs off the request's thread.
+- **Audit.** One record for each accepted operation, also for those that only ask the engine (`credential_check`, `status`, `diagnose`, `revisions_confirm`): the actor, the kind of change, the identifier of the domain or mailbox, the revision and the result. Reading Mail's own tables writes none. `delivery_record` has no actor and writes none.
+
+**Tests.** In `src/hosting/tests.rs`. Four need no database and run with the unit tests (`docker build --target test .`: 53 tests pass, 4 of them new, and 9 are ignored there). Two of the nine exchange a hash with the pinned Dovecot, below. The seven that need PostgreSQL run in the service suite (`tests/run.sh`, through `bash tests/compat.sh pinned service`), from the same image, against the suite's PostgreSQL as Mail reaches it: migrated by Mail, over TLS, as the runtime role. They use organizations and domains of their own (`org-hosting-…`, under `example.test` and `second.test`).
+
+| Test | What it shows |
+| --- | --- |
+| `without_an_engine_every_operation_is_refused_alike_and_the_database_is_not_reached` | Each of the 19 operations, with valid and with invalid input, answers `NoEngine`, against a database that does not exist, and no connection is opened. With an engine the same call reaches for the database, so the check can fail. (E-1) |
+| `without_an_engine_nothing_is_written` (PostgreSQL) | The same against the real database: no hosting row and no audit record for the organization. |
+| `two_organizations_can_not_see_or_change_each_others_hosting` (PostgreSQL) | Two organizations with a domain, a mailbox, a credential and a delivery each, from one message to both. Each lists only its own and has its own revision numbers. The second gets not found for every operation on the first's domain, mailbox, credential and delivery, can not open the first's sealed secret, can not give the first's member a mailbox, and can not claim the same name, a name below it or the name above it. A digest of everything both hold, with their audit records, is unchanged. The schema refuses a mailbox, a credential and a delivery that point into another organization, and moving a mailbox or a domain to another organization. It also refuses a credential whose hash is a secret, another scheme, a hash followed by a line of a user file, or one with a short salt. Run once with the honest double and once with the double that answers across organizations. (E-15, for what Mail holds) |
+| `a_refused_operation_writes_nothing_and_changes_no_revision` (PostgreSQL) | Invalid values (configuration text, template syntax, quoted local parts, percent paths, a log line as a queue identifier), things that do not exist, things that are taken or in the wrong state, an engine that does not hold the organization's state, and an engine without the operation (unsupported). After each group the digest and the revisions are unchanged. A first request that is refused leaves not even the organization's row. |
+| `every_accepted_operation_writes_one_audit_record_without_content` (PostgreSQL) | 15 accepted operations, the audit records compared after each one: exactly one more, with the actor, action, target, result and revision. Recording a delivery and reading Mail's tables add none. No audit record holds the address, the domain name, the secret, its hash, salt or scheme, the planted subject or body, the sender, the engine's name or its queue identifier. No hosting row holds the secret, the sealed value or message content. The stored hash is the salted hash of the secret. (E-17) |
+| `a_revocation_is_recorded_and_takes_effect_through_the_engine` (PostgreSQL) | The engine, asked directly with the secret, accepts it before and refuses it after a confirmed revocation. With an engine that does not answer, the revocation is recorded and Mail refuses the credential, but it is unconfirmed, its revision stays a target, the revision in force does not move, later changes do not confirm it and the mailbox can not be removed. Asked again with the engine answering, it is confirmed under the same revision. Disabling the mailbox ends sign-in at the engine. A confirmed revocation can not be repeated. The revoked secret, sealed for the same mailbox, is refused as not the new credential's. (E-16, without sessions or timing) |
+| `a_pending_revision_is_never_recorded_as_active` (PostgreSQL) | Changes an engine takes without putting them in force are pending, confirming does not change that until the engine's status shows them, and an engine that answers active while its status disagrees is not believed. |
+| `migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_unchanged` (PostgreSQL) | As the migration role, in a schema of its own: migrations 0001 to 0014 with Mail's own migrator, synthetic rows in five tables, then all migrations. Every column of every earlier table has the same rows, the earlier migration records are unchanged, the six tables are new and empty, the three earlier audit records have no revision, and a second run changes nothing. |
+| `a_credential_is_random_and_only_its_salted_hash_is_kept` | Two secrets and salts differ. The hash is `$argon2id$v=19$m=65536,t=3,p=1$` with a 22-character salt and a 43-character hash and does not hold the secret. Mail's own check accepts the secret and refuses another secret, an empty one, a changed hash, Argon2i, version 16, costs of 4 GiB or 64 passes, the string with Dovecot's prefix, and text that is no hash. |
+| `pinned_dovecot_is_given_a_hash_of_this_layer`, `tests/hosting-dovecot.sh`, `pinned_dovecot_wrote_a_hash_that_this_layer_accepts` (the pinned Dovecot, no network) | `tests/run.sh` runs the three in turn in the service suite. The layer writes a synthetic secret and its hash. The Dovecot image pinned in `parity/baseline.json` (2.4.5, by digest), with no network, verifies that hash for that secret with `doveadm pw -t` and refuses another secret and an empty one. Then Dovecot hashes a secret of its own with `doveadm pw -s ARGON2ID`, and the layer verifies it, refuses another secret, and finds Dovecot's costs equal to its own. `doveadm pw -t` is Dovecot's password-scheme check, not a sign-in through a running Dovecot with a rendered user file: that belongs to Engine A. |
+| `a_queue_identifier_is_letters_and_digits_and_never_a_log_line`, `a_revision_is_in_force_only_when_every_part_runs_it` | The pieces those rest on. |
+
+`tests/run.sh` also checks that all seven ran, that the runtime role can not drop a hosting table, a key or a reference between organizations' rows, or the audit column, and its existing checks at the end (append-only audit, no content in any audit record) now cover the hosting records too. The existing phases are unchanged.
+
+While this was written, six planted defects were each caught by one of these tests: a diagnosis and a mailbox looked up without the organization, a revocation counted as confirmed without the engine, a second audit record, an engine's "active" believed without its status, and a change written outside the transaction before the engine was asked (that one made the run hang, and was stopped by hand, instead of failing an assertion).
+
+**Not verified.**
+
+- **Anything against Engine A.** E-15's transcript, IMAP and SMTP tests, E-16's open sessions and its 5 seconds, and E-17 against a real engine's operations are not run. None of the three requirements is met.
+- **`Admitted::organization`**, the call to Authorization. No route reaches it, so no test does.
+- **Backup and restore (E-22).** Nothing here restores or compares. The tables only keep what a restore needs: delivery IDs with the engine's queue identifier and fence number, and identifiers that are never reused.
+- **The engine ahead of the database.** The engine is asked before the transaction commits. If the commit then fails, the engine holds a change Mail's tables do not. Nothing reconciles that yet.
+- **Helm**, as above.
+
+**Provisional**, the more restrictive reading where the PRD leaves a point open. Each needs the owner's or the next piece's confirmation:
+
+1. Managing hosting needs the platform's organization settings permission, until the platform decides its own.
+2. A domain is verified only with a proof from Mail's DNS check (`DnsProof`). That check is not built, so outside tests no domain can be verified, and a domain that is not verified accepts no mail.
+3. A member gets a mailbox only if Mail knows the account as currently authorized in the organization (`actor_access`), and has one mailbox in a domain.
+4. A mailbox has one credential in use. Rotation is revoke, then issue.
+5. The hash is Argon2id with the costs the pinned Dovecot 2.4.5 writes by default (m=65536, t=3, p=1). The costs are stated as provisional in the PRD: they are not measured against the sign-in load of the first slice.
+6. The sealed secret is returned and not stored. Whatever provisions the account row that Mail's client signs in with must keep it there, with the member as the row's actor and the mailbox identifier as its ID, which is what the seal is bound to.
+7. Revision numbers are an organization's own, and the content hash covers its domains, mailboxes and credentials in use. Settings (blocked senders, limits, DKIM) are not in it yet.
+8. A refused operation writes no audit record. Operations that only ask the engine write one.
+9. Recording a delivery is not an audited operation and has no actor. The piece that takes mail from the engine calls it and owns the audit of receive and submit. An alias, which gives several deliveries, is not handled.
+10. The fence number is stored and always 0: moves between engines are order step 9.
+11. Disabling a domain is one-way, as in the interface. Removing a domain needs its mailboxes removed, and removing a mailbox needs every credential revoked with the engine's confirmation.
+12. Aliases, quotas, spam sensitivity, blocked senders, DKIM, receive, submit and IMAP access have no function in this layer yet. The server's view of status has none either.
 
 ## Current-baseline regression and owner-dev integration
 

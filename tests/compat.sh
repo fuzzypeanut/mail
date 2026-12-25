@@ -90,7 +90,10 @@ export FP_PLATFORM_DIR="$work/platform" FP_TEST_MAIL_IMAGE="$tag-mail" FP_TEST_A
 
 if [[ "$suites" == all || "$suites" == service ]]; then
     step "Rust unit tests"
-    docker build -q --target test "$work/src" >/dev/null
+    docker build -q --target test -t "$tag-test" "$work/src" >/dev/null
+    built+=("$tag-test")
+    # The same image runs the tests that need PostgreSQL inside the service suite (tests/run.sh).
+    export FP_TEST_MAIL_UNIT_IMAGE="$tag-test"
     echo "PASS Mail unit tests with the SDK at $commit"
 
     step "Signed manifest against the platform's schema"
