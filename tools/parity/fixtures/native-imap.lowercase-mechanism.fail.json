@@ -1,0 +1,12 @@
+{
+  "profile": "imap",
+  "tls": true,
+  "authenticated": false,
+  "advertised": [
+    "IMAP4rev1",
+    "AUTH=plain"
+  ],
+  "mechanisms": [
+    "plain"
+  ]
+}

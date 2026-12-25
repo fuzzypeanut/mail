@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte'
   import Rules from './Rules.svelte'
+  import Diagnosis from './Diagnosis.svelte'
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
   import {PreferenceConflict, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
@@ -8,11 +9,13 @@
   import BlockConfirm from './BlockConfirm.svelte'
   import {onMount, tick} from 'svelte'
 
-  let {api, accounts, folders, current, notify, blocked, entry, onchange, onclose, notice}: {
+  let {api, accounts, folders, current, notify, blocked, entry, actorId, onchange, onclose, notice}: {
     api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications; onchange: (next: Preferences, baseline: Loaded) => Promise<Loaded>; onclose: () => void
     notice: (text: string) => void
     // The member's own blocked senders, and the entry to show when the reader's link opened the settings.
     blocked: BlockedSenders; entry?: string
+    // The member's own ID, to tell their own check of a sender from another administrator's (PRD 0067 B-10).
+    actorId?: string
   } = $props()
 
   // PRD 0067: the member's own blocked senders. Each change is stored at once, apart from the form below.
@@ -22,8 +25,10 @@
   let newSender = $state('')
   let list = $state<HTMLUListElement>()
   onMount(async () => {
+    // Read now: after the list has loaded the sheet may be closed, and the entry with it.
+    const wanted = entry
     try { senders = await blocked.list() } catch (e) { sendersError = explain(e, 'Your blocked senders could not be loaded.'); return }
-    if (!entry) return
+    if (!wanted) return
     await tick()
     const shown = [...list?.querySelectorAll<HTMLElement>('li[aria-current="true"] button') ?? []][0]
     shown?.scrollIntoView({block: 'center'})
@@ -254,5 +259,6 @@
       {#if sendersError}<p class="mail-banner error" role="alert">{sendersError}</p>{/if}
     </fieldset>
     {#if accounts.length}<Rules {api} {accounts} {folders} {notice} />{/if}
+    <Diagnosis {api} {actorId} />
   </div>
 </section>

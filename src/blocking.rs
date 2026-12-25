@@ -9,6 +9,11 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level { Server, Organization, Personal }
 
+impl Level {
+    /// The level as the settings contract and the database name it.
+    pub fn name(self) -> &'static str { match self { Level::Server => "server", Level::Organization => "organization", Level::Personal => "personal" } }
+}
+
 /// The domain in its ASCII form, lower case. None if it can't be a mail domain.
 pub fn domain(value: &str) -> Option<String> {
     // IDNA maps other full stops, such as the ideographic one, so the root dot can appear only afterwards.
@@ -68,17 +73,48 @@ pub fn in_domains<'a>(domains: impl IntoIterator<Item = &'a String>, address: &s
 /// if the address is in the mail domains of either level; without a domain they have no effect (B-4). Another
 /// organization's rows are never read. The levels are read in one consistent view (`settings::consistent`).
 pub async fn levels(db: &sqlx::PgPool, organization: &str, owner: Uuid, address: &str) -> Result<Layers<Vec<String>>, sqlx::Error> {
-    use crate::settings::{Upper, consistent, stored};
     // All three levels as they were at one moment. Reading them one after the other could pair a server list from before
     // a change with an organization's domains from after it, and move mail that no committed settings ever blocked.
-    let mut tx = consistent(db).await?;
-    let server = stored(&mut tx, Upper::Server, "", "").await?;
-    let own = stored(&mut tx, Upper::Organization, organization, "").await?;
-    let personal = personal(&mut *tx, organization, owner).await?;
+    let mut tx = crate::settings::consistent(db).await?;
+    let levels = levels_in(&mut tx, organization, owner, address).await?;
     // The view ends here, before the caller talks to the mail server.
     tx.commit().await?;
+    Ok(levels)
+}
+
+/// `levels` inside the caller's transaction, which must give one consistent view (`settings::consistent`, or
+/// `REPEATABLE READ`). Live mail and the administrator's check of a sender (B-9) both decide with this.
+pub async fn levels_in(tx: &mut sqlx::PgConnection, organization: &str, owner: Uuid, address: &str) -> Result<Layers<Vec<String>>, sqlx::Error> {
+    use crate::settings::{Upper, stored};
+    let server = stored(&mut *tx, Upper::Server, "", "").await?;
+    let own = stored(&mut *tx, Upper::Organization, organization, "").await?;
+    let personal = personal(&mut *tx, organization, owner).await?;
     let covered = in_domains(server.domains.iter().flatten().chain(own.domains.iter().flatten()), address);
     Ok(Layers { server: server.blocked.filter(|_| covered), organization: own.blocked.filter(|_| covered), personal })
+}
+
+/// When each of the entries that block a sender was added to its list, for the administrator's check (B-9). `found` is
+/// what `Lists::blocking` returned for the lists of `levels_in`, read in the same transaction: only those entries are
+/// reported, so a list that does not apply to the mailbox contributes nothing. In the order server, organization,
+/// personal, and by entry within a level.
+pub async fn added(tx: &mut sqlx::PgConnection, organization: &str, owner: Uuid, found: &[(Level, String)])
+    -> Result<Vec<(Level, String, chrono::DateTime<chrono::Utc>)>, sqlx::Error>
+{
+    if found.is_empty() { return Ok(Vec::new()) }
+    let entries: Vec<&str> = found.iter().map(|(_, entry)| entry.as_str()).collect();
+    let rows: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT 'personal', entry, added_at FROM personal_blocked_sender
+            WHERE organization=$1 AND actor=$2 AND entry = ANY($3)
+        UNION ALL SELECT level, entry, added_at FROM level_entry WHERE list='blocked' AND entry = ANY($3)
+            AND ((level='server' AND organization='') OR (level='organization' AND organization=$1))")
+        .bind(organization).bind(owner).bind(&entries).fetch_all(&mut *tx).await?;
+    let mut result = Vec::new();
+    for level in [Level::Server, Level::Organization, Level::Personal] {
+        let mut at: Vec<_> = found.iter().filter(|(of, _)| *of == level)
+            .filter_map(|(_, entry)| rows.iter().find(|row| row.0 == level.name() && &row.1 == entry).map(|row| (level, entry.clone(), row.2))).collect();
+        at.sort_by(|a, b| a.1.cmp(&b.1));
+        result.extend(at);
+    }
+    Ok(result)
 }
 
 /// The lists that apply to a mailbox, one for each level.
