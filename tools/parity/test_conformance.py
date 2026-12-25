@@ -13,20 +13,32 @@ from test_check import fixture  # noqa: E402
 
 PROFILE = {"id": "smtp-ingress", "protocol": "smtp", "product": "postfix", "kind": "ehlo-keyword",
            "capability": "MAIL-0075-03"}
-MAY, NEVER, MECHANISMS = {"PIPELINING", "STARTTLS", "AUTH"}, {"ETRN": "D-5"}, {"CRAM-MD5": "D-6"}
+SETS = {"may": {"PIPELINING", "STARTTLS", "AUTH"}, "never": {"ETRN": "D-5"},
+        "mech_may": {"PLAIN", "OAUTHBEARER"}, "mech_never": {"CRAM-MD5": "D-6"}}
+IMAP = {"id": "imap", "protocol": "imap", "product": "dovecot", "kind": "imap-capability", "capability": "MAIL-0080-01"}
+IMAP_SETS = {"may": {"IMAP4rev1", "IDLE", "STARTTLS", "AUTH=PLAIN", "AUTH=OAUTHBEARER"}, "never": {"AUTH=CRAM-MD5": "D-6"},
+             "mech_may": {"PLAIN", "OAUTHBEARER"}, "mech_never": {"CRAM-MD5": "D-6"}}
+LMTP = {"id": "lmtp", "protocol": "lmtp", "product": "dovecot", "kind": "lmtp-lhlo-keyword", "capability": "MAIL-0079-04"}
 
 
-def transcript(advertised, mechanisms=()):
-    return {"advertised": list(advertised), "mechanisms": list(mechanisms)}
+def transcript(advertised, mechanisms=(), profile="smtp-ingress", tls=False, authenticated=False):
+    return {"profile": profile, "tls": tls, "authenticated": authenticated, "advertised": list(advertised),
+            "mechanisms": list(mechanisms)}
 
 
 class TranscriptTest(unittest.TestCase):
-    def errors(self, advertised, mechanisms=()):
-        return conformance.check_transcript("native", transcript(advertised, mechanisms), PROFILE, MAY, NEVER, MECHANISMS)
+    def errors(self, advertised, mechanisms=(), **fields):
+        return conformance.check_transcript("native", transcript(advertised, mechanisms, **fields), PROFILE, SETS)
+
+    def imap(self, advertised, mechanisms=(), **fields):
+        return conformance.check_transcript("native", transcript(advertised, mechanisms, profile="imap", **fields),
+                                            IMAP, IMAP_SETS)
 
     def test_a_listener_within_its_profile_passes(self):
         self.assertEqual(self.errors(["PIPELINING", "STARTTLS"]), [])
-        self.assertEqual(self.errors(["AUTH", "PIPELINING"], ["PLAIN", "SCRAM-SHA-256"]), [])
+        self.assertEqual(self.errors(["AUTH", "PIPELINING"], ["PLAIN", "OAUTHBEARER"], tls=True), [])
+        self.assertEqual(self.imap(["IMAP4rev1", "AUTH=PLAIN", "AUTH=OAUTHBEARER"], ["OAUTHBEARER", "PLAIN"]), [])
+        self.assertEqual(self.imap(["IMAP4rev1", "IDLE"], tls=True, authenticated=True), [])
 
     def test_an_excluded_capability_fails(self):
         self.assertEqual(self.errors(["PIPELINING", "ETRN"]),
@@ -42,21 +54,106 @@ class TranscriptTest(unittest.TestCase):
             self.assertEqual(self.errors(["AUTH"], ["PLAIN", mechanism]),
                              [f"native: offers sign-in mechanism {mechanism}, which is never offered (D-6)"])
 
-    def test_something_that_is_not_a_transcript_fails(self):
-        for broken in ({}, {"advertised": []}, {"advertised": "PIPELINING"}, {"advertised": ["PIPELINING", ""]},
-                       {"advertised": ["PIPELINING"], "mechanisms": "PLAIN"}, {"advertised": [7]}):
-            with self.subTest(broken=broken):
-                errors = conformance.check_transcript("native", broken, PROFILE, MAY, NEVER, MECHANISMS)
+    def test_a_mechanism_that_no_assignment_allows_fails(self):
+        for mechanism in ("UNREGISTERED-MECHANISM", "SCRAM-SHA-256", "plain", "X"):
+            with self.subTest(mechanism=mechanism):
+                self.assertEqual(self.errors(["AUTH"], ["PLAIN", mechanism]),
+                                 [f"native: offers sign-in mechanism {mechanism}, which no assignment allows "
+                                  "(unassigned mechanism)"])
+        errors = self.imap(["IMAP4rev1", "AUTH=UNREGISTERED-MECHANISM"], ["UNREGISTERED-MECHANISM"])
+        self.assertEqual(len(errors), 2)
+        self.assertIn("AUTH=UNREGISTERED-MECHANISM, which is not in profile imap (unassigned capability)", errors[0])
+        self.assertIn("which no assignment allows", errors[1])
+        errors = self.imap(["IMAP4rev1", "AUTH=CRAM-MD5"], ["CRAM-MD5"])
+        self.assertIn("advertises AUTH=CRAM-MD5, which profile imap never advertises (D-6)", errors[0])
+
+    def test_a_missing_or_unknown_field_fails(self):
+        whole = transcript(["PIPELINING"])
+        for field in sorted(conformance.NATIVE_KEYS):
+            with self.subTest(missing=field):
+                cut = {k: v for k, v in whole.items() if k != field}
+                errors = conformance.check_transcript("native", cut, PROFILE, SETS)
                 self.assertEqual(len(errors), 1)
-                self.assertIn("not a transcript", errors[0])
+                self.assertIn(f"not a native transcript", errors[0])
+                self.assertIn(f"missing: {field}", errors[0])
+        errors = conformance.check_transcript("native", {**whole, "note": "x"}, PROFILE, SETS)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("unknown: note", errors[0])
+
+    def test_fields_that_disagree_fail(self):
+        cases = [
+            (self.errors(["PIPELINING"], profile="imap"), "says it is for profile 'imap', but is checked against profile smtp-ingress"),
+            (self.errors(["PIPELINING"], ["PLAIN"]), "lists sign-in mechanisms without advertising AUTH"),
+            (self.errors(["PIPELINING", "AUTH"]), "advertises AUTH but lists no sign-in mechanism"),
+            (self.errors(["PIPELINING", "STARTTLS"], tls=True), "advertises STARTTLS inside TLS"),
+            (self.errors(["PIPELINING", "PIPELINING"]), "advertises PIPELINING more than once"),
+            (self.errors(["AUTH"], ["PLAIN", "PLAIN"]), "offers sign-in mechanism PLAIN more than once"),
+            (self.imap(["IMAP4rev1"], ["PLAIN"]), "advertises AUTH= for [] but lists the mechanisms [PLAIN]"),
+            (self.imap(["IMAP4rev1", "AUTH=PLAIN"]), "advertises AUTH= for [PLAIN] but lists the mechanisms []"),
+            (self.imap(["IMAP4rev1", "AUTH=PLAIN"], ["OAUTHBEARER"]), "advertises AUTH= for [PLAIN] but lists the mechanisms [OAUTHBEARER]"),
+            (self.imap(["IMAP4rev1", "STARTTLS"], tls=True), "advertises STARTTLS inside TLS"),
+            (conformance.check_transcript("native", transcript(["PIPELINING"], ["PLAIN"], profile="lmtp"), LMTP,
+                                          {**SETS, "may": {"PIPELINING"}}), "profile lmtp has no sign-in"),
+        ]
+        for errors, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(fragment, errors[0])
+
+    def test_something_that_is_not_a_transcript_fails(self):
+        good = transcript(["PIPELINING"])
+        for broken in ({}, [], "PIPELINING", None, {**good, "advertised": []}, {**good, "advertised": "PIPELINING"},
+                       {**good, "advertised": ["PIPELINING", ""]}, {**good, "mechanisms": "PLAIN"},
+                       {**good, "mechanisms": None}, {**good, "advertised": [7]}, {**good, "tls": "no"},
+                       {**good, "authenticated": 0}, {**good, "tls": None}):
+            with self.subTest(broken=broken):
+                errors = conformance.check_transcript("native", broken, PROFILE, SETS)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("not a", errors[0])
 
     def test_an_organization_can_only_narrow_the_profile(self):
+        MAY = SETS["may"]
         self.assertEqual(conformance.select(PROFILE, MAY, ["PIPELINING"]), [])
         self.assertEqual(conformance.select(PROFILE, MAY, []), [])
         self.assertEqual(conformance.select(PROFILE, MAY, ["PIPELINING", "ETRN"]),
                          ["selection for profile smtp-ingress: ETRN is outside the profile and cannot be selected"])
         self.assertEqual(len(conformance.select(PROFILE, MAY, ["X-EXPERIMENT"])), 1)
         self.assertIn("not a list", conformance.select(PROFILE, MAY, "PIPELINING")[0])
+
+
+class MechanismSetsTest(unittest.TestCase):
+    @staticmethod
+    def entry(ident, compat, disposition=None, kind="sasl-mechanism"):
+        return {"kind": kind, "id": ident, "compat": compat, **({"disposition": disposition} if disposition else {})}
+
+    def test_mechanisms_come_from_the_assignments_of_every_product(self):
+        assignments = {"postfix": [self.entry("PLAIN", "exact-interoperability"), self.entry("ETRN", "excluded", "D-5", "ehlo-keyword")],
+                       "dovecot": [self.entry("PLAIN", "exact-interoperability"), self.entry("OAUTHBEARER", "native-equivalent"),
+                                   self.entry("CRAM-MD5", "excluded", "D-6")]}
+        may, never, errors = conformance.mechanism_sets(assignments, {"sasl_never": [{"mechanism": "NTLM", "disposition": "D-6"}]})
+        self.assertEqual((may, never, errors), ({"PLAIN", "OAUTHBEARER"}, {"CRAM-MD5": "D-6", "NTLM": "D-6"}, []))
+
+    def test_contradictions_fail_and_never_wins(self):
+        assignments = {"postfix": [self.entry("LOGIN", "exact-interoperability"), self.entry("PLAIN", "exact-interoperability"),
+                                   self.entry("X", "import-only", "D-1")],
+                       "dovecot": [self.entry("LOGIN", "excluded", "D-6")]}
+        may, never, errors = conformance.mechanism_sets(assignments, {"sasl_never": [{"mechanism": "PLAIN", "disposition": "D-6"}]})
+        self.assertEqual(may, set())
+        self.assertEqual(never, {"LOGIN": "D-6", "PLAIN": "D-6"})
+        self.assertEqual(len(errors), 3, errors)
+        for fragment in ("X (postfix) is import-only", "LOGIN is offered under one reference product and never under another",
+                         "sasl_never lists PLAIN, which the assignments allow"):
+            self.assertTrue(any(fragment in e for e in errors), fragment)
+
+    def test_imap_auth_capabilities_follow_the_mechanisms(self):
+        assignments = {"dovecot": [self.entry("IMAP4rev1", "exact-interoperability", kind="imap-capability"),
+                                   self.entry("AUTH=PLAIN", "exact-interoperability", kind="imap-capability"),
+                                   self.entry("PLAIN", "exact-interoperability"), self.entry("OAUTHBEARER", "exact-interoperability"),
+                                   self.entry("CRAM-MD5", "excluded", "D-6")]}
+        sets, errors = conformance.wire_sets(IMAP, assignments, {})
+        self.assertEqual(errors, [])
+        self.assertEqual(sets["may"], {"IMAP4rev1", "AUTH=PLAIN", "AUTH=OAUTHBEARER"})
+        self.assertEqual(sets["never"], {"AUTH=CRAM-MD5": "D-6"})
 
 
 class ProfilesTest(unittest.TestCase):
@@ -83,6 +180,10 @@ class ProfilesTest(unittest.TestCase):
         cases = [
             (lambda d: first(d)["advertised"].append("NOT-IN-INVENTORY"), "advertises 'NOT-IN-INVENTORY', which the inventory lacks"),
             (lambda d: first(d)["mechanisms"].append("LOGIN"), "offers mechanism 'LOGIN', which the inventory lacks"),
+            (lambda d: first(d)["mechanisms"].append("LOGIN"), "offers sign-in mechanism LOGIN, which no assignment allows"),
+            (lambda d: first(d)["mechanisms"].append("PLAIN"), "lists sign-in mechanisms without advertising AUTH"),
+            (lambda d: first(d)["advertised"].append("PIPELINING"), "advertises PIPELINING more than once"),
+            (lambda d: d["profiles"]["sasl_never"].append({"mechanism": "PLAIN", "disposition": "D-1"}), "sasl_never lists PLAIN, which the assignments allow"),
             (lambda d: first(d).pop("tls"), "malformed transcript"),
             (lambda d: first(d).update(authenticated="no"), "malformed transcript"),
             (lambda d: first(d).update(kind="imap-capability", product="dovecot"), "no profile covers dovecot imap-capability"),

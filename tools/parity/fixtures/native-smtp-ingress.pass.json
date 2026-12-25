@@ -1,4 +1,7 @@
 {
+  "profile": "smtp-ingress",
+  "tls": true,
+  "authenticated": false,
   "advertised": [
     "8BITMIME",
     "AUTH",
@@ -8,8 +11,7 @@
     "PIPELINING",
     "REQUIRETLS",
     "SIZE",
-    "SMTPUTF8",
-    "STARTTLS"
+    "SMTPUTF8"
   ],
   "mechanisms": [
     "PLAIN",

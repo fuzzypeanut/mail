@@ -1,7 +1,12 @@
 {
+  "profile": "imap",
+  "tls": true,
+  "authenticated": false,
   "advertised": [
     "IMAP4rev1",
     "SASL-IR",
+    "AUTH=PLAIN",
+    "AUTH=CRAM-MD5",
     "IDLE"
   ],
   "mechanisms": [

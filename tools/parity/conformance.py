@@ -12,8 +12,13 @@ transcript of a native listener; the listener PRDs (0074, 0075, 0079 to 0081, 00
 
   python -I tools/parity/conformance.py ROOT PROFILE TRANSCRIPT.json [--selection SELECTION.json]
 
-TRANSCRIPT.json is {"advertised": [...], "mechanisms": [...]}. SELECTION.json is the list an organization selected;
-it can only narrow the profile (rule: limit). Standard library only.
+TRANSCRIPT.json has exactly the fields of NATIVE_KEYS: the profile it was captured for, whether the phase ran inside
+TLS and after sign-in, what the listener advertised and the sign-in mechanisms it offered. Nothing is defaulted: a
+missing or unknown field, a duplicate, a profile other than the one checked, a mechanism list that disagrees with what
+is advertised, or STARTTLS inside TLS is refused. The sign-in mechanisms are derived like the capabilities, from the
+assignments of the inventoried mechanisms: one that no assignment allows is refused, not only one on a deny list.
+SELECTION.json is the list an organization selected; it can only narrow the profile (rule: limit). Standard library
+only.
 """
 import json
 import pathlib
@@ -25,6 +30,14 @@ TRANSCRIPT_KEYS = {"id", "product", "protocol", "kind", "tls", "authenticated", 
 WIRE_KINDS = (("postfix", "ehlo-keyword"), ("dovecot", "submission-ehlo-keyword"), ("dovecot", "lmtp-lhlo-keyword"),
               ("dovecot", "imap-capability"), ("dovecot", "pop3-capability"), ("dovecot", "managesieve-capability"),
               ("dovecot", "sieve-extension"))
+# A native transcript has exactly these fields.
+NATIVE_KEYS = {"profile", "tls", "authenticated", "advertised", "mechanisms"}
+MECHANISM_KIND = "sasl-mechanism"
+# Protocol grammar, not policy: the capability that says sign-in is offered, and the one that offers to start TLS.
+# IMAP names each mechanism in its own capability, AUTH=<mechanism>. A protocol without an entry has no sign-in.
+AUTH_MARKER = {"smtp": "AUTH", "pop3": "SASL", "managesieve": "SASL"}
+IMAP_AUTH = "AUTH="
+START_TLS = {"smtp": "STARTTLS", "lmtp": "STARTTLS", "imap": "STARTTLS", "pop3": "STLS", "managesieve": "STARTTLS"}
 MAY = ("exact-interoperability", "native-equivalent")
 NEVER = ("excluded", "replaced")
 
@@ -53,23 +66,98 @@ def never_mechanisms(profiles):
             if isinstance(m, dict) and text(m.get("mechanism")) and text(m.get("disposition"))}
 
 
-def check_transcript(name, transcript, profile, may, never, mechanisms_never):
-    """Errors for what a listener advertises beyond its profile. A transcript that cannot be read as one is an error,
-    not an empty pass."""
-    advertised, mechanisms = transcript.get("advertised"), transcript.get("mechanisms", [])
+def mechanism_sets(assignments, profiles_doc):
+    """(may offer, {never offer: disposition}, errors) for sign-in mechanisms, from the assignments of every
+    inventoried mechanism. The native sign-in service (MAIL-0074-01 to MAIL-0074-03) is one for all listeners, so the
+    reference products are read together and must agree. sasl_never can only add names the inventory lacks; it cannot
+    contradict an assignment."""
+    may, never, errors = set(), {}, []
+    for product in sorted(assignments):
+        for entry in assignments[product]:
+            if entry["kind"] != MECHANISM_KIND:
+                continue
+            if entry["compat"] in MAY:
+                may.add(entry["id"])
+            elif entry["compat"] in NEVER:
+                never[entry["id"]] = entry.get("disposition")
+            else:
+                errors.append(f"sign-in mechanism {entry['id']} ({product}) is {entry['compat']}, which has no meaning "
+                              "on the wire")
+    for ident in sorted(may & set(never)):
+        errors.append(f"sign-in mechanism {ident} is offered under one reference product and never under another")
+    for ident, disposition in never_mechanisms(profiles_doc).items():
+        if ident in may:
+            errors.append(f"protocol profiles: sasl_never lists {ident}, which the assignments allow")
+        never.setdefault(ident, disposition)
+    return may - set(never), never, errors
+
+
+def wire_sets(profile, assignments, profiles_doc):
+    """Everything check_transcript needs for a profile, and the errors of deriving it. For IMAP the AUTH=<mechanism>
+    capabilities follow the mechanisms, so a mechanism the reference did not happen to offer is judged by its own
+    assignment."""
+    may, never, errors = profile_sets(profile, assignments)
+    mech_may, mech_never, problems = mechanism_sets(assignments, profiles_doc)
+    if profile["protocol"] == "imap":
+        never = {**never, **{IMAP_AUTH + m: d for m, d in mech_never.items()}}
+        may = (may | {IMAP_AUTH + m for m in mech_may}) - set(never)
+    return {"may": may, "never": never, "mech_may": mech_may, "mech_never": mech_never}, errors + problems
+
+
+def check_transcript(name, transcript, profile, sets, native=True):
+    """Errors for what a listener advertises or offers beyond its profile. Fails closed: a transcript that cannot be
+    read as one, or whose fields disagree, is an error and never an empty pass. native=False is a reference
+    transcript, whose own fields check_all has validated."""
+    if not isinstance(transcript, dict):
+        return [f"{name}: not a transcript: it is not an object"]
+    if native:
+        missing, unknown = sorted(NATIVE_KEYS - set(transcript)), sorted(set(transcript) - NATIVE_KEYS)
+        if missing or unknown:
+            return [f"{name}: not a native transcript: it needs exactly the fields {', '.join(sorted(NATIVE_KEYS))}"
+                    + (f"; missing: {', '.join(missing)}" if missing else "")
+                    + (f"; unknown: {', '.join(map(str, unknown))}" if unknown else "")]
+        if transcript["profile"] != profile["id"]:
+            return [f"{name}: says it is for profile {transcript['profile']!r}, but is checked against profile "
+                    f"{profile['id']}"]
+    advertised, mechanisms = transcript.get("advertised"), transcript.get("mechanisms")
     if not isinstance(advertised, list) or not advertised or not all(map(text, advertised)) \
-            or not isinstance(mechanisms, list) or not all(map(text, mechanisms)):
-        return [f"{name}: not a transcript: it needs a non-empty advertised list and a mechanisms list"]
+            or not isinstance(mechanisms, list) or not all(map(text, mechanisms)) \
+            or not isinstance(transcript.get("tls"), bool) or not isinstance(transcript.get("authenticated"), bool):
+        return [f"{name}: not a transcript: it needs a non-empty advertised list, a mechanisms list, and true or false "
+                "for tls and authenticated"]
     errors = []
+    for label, values in (("advertises", advertised), ("offers sign-in mechanism", mechanisms)):
+        for ident in sorted({v for v in values if values.count(v) > 1}):
+            errors.append(f"{name}: inconsistent: {label} {ident} more than once")
+    may, never, mech_may, mech_never = sets["may"], sets["never"], sets["mech_may"], sets["mech_never"]
     for ident in advertised:
         if ident in never:
             errors.append(f"{name}: advertises {ident}, which profile {profile['id']} never advertises ({never[ident]})")
         elif ident not in may:
             errors.append(f"{name}: advertises {ident}, which is not in profile {profile['id']} (unassigned capability)")
     for mechanism in mechanisms:
-        if mechanism.upper() in mechanisms_never:
+        if mechanism in mech_never or mechanism.upper() in mech_never:
             errors.append(f"{name}: offers sign-in mechanism {mechanism}, which is never offered "
-                          f"({mechanisms_never[mechanism.upper()]})")
+                          f"({mech_never.get(mechanism, mech_never.get(mechanism.upper()))})")
+        elif mechanism not in mech_may:
+            errors.append(f"{name}: offers sign-in mechanism {mechanism}, which no assignment allows (unassigned "
+                          "mechanism)")
+    protocol, offered = profile["protocol"], set(mechanisms)
+    if protocol == "imap":
+        named = {a[len(IMAP_AUTH):] for a in advertised if a.startswith(IMAP_AUTH)}
+        if named != offered:
+            errors.append(f"{name}: inconsistent: advertises {IMAP_AUTH} for [{', '.join(sorted(named))}] but lists the "
+                          f"mechanisms [{', '.join(sorted(offered))}]")
+    else:
+        marker = AUTH_MARKER.get(protocol)
+        if offered and marker is None:
+            errors.append(f"{name}: inconsistent: lists sign-in mechanisms, but profile {profile['id']} has no sign-in")
+        elif offered and marker not in advertised:
+            errors.append(f"{name}: inconsistent: lists sign-in mechanisms without advertising {marker}")
+        elif marker in advertised and not offered:
+            errors.append(f"{name}: inconsistent: advertises {marker} but lists no sign-in mechanism")
+    if transcript["tls"] and START_TLS.get(protocol) in advertised:
+        errors.append(f"{name}: inconsistent: advertises {START_TLS[protocol]} inside TLS")
     return errors
 
 
@@ -91,8 +179,12 @@ def check_all(data, assignments, rows, dispositions):
         if not isinstance(mechanism, dict) or set(mechanism) != {"mechanism", "disposition"} \
                 or not text(mechanism["mechanism"]) or mechanism["disposition"] not in dispositions:
             errors.append(f"protocol profiles: malformed never-offered mechanism {mechanism!r}")
-    mechanisms_never = never_mechanisms(profiles_doc)
-    sets = {}
+    mech_may, mech_never, problems = mechanism_sets(assignments, profiles_doc)
+    errors.extend(problems)
+    for ident, disposition in sorted(mech_never.items()):
+        if disposition not in dispositions:
+            errors.append(f"sign-in mechanism {ident} is never offered without a known disposition")
+    sets, wire = {}, {}
     for profile in profiles_doc.get("profiles", []):
         if not isinstance(profile, dict) or set(profile) != PROFILE_KEYS or not all(text(v) for v in profile.values()):
             errors.append(f"protocol profiles: malformed profile {profile!r}")
@@ -110,6 +202,7 @@ def check_all(data, assignments, rows, dispositions):
             if disposition not in dispositions:
                 errors.append(f"profile {profile['id']}: {ident} is never advertised without a known disposition")
         sets[key] = (may, never)
+        wire[key] = wire_sets(profile, assignments, profiles_doc)[0]
     present = {(product, kind) for product, kind, _ in inventory_ids}
     for key in WIRE_KINDS:
         if key in present and key not in by_kind and profiles_doc:
@@ -133,8 +226,7 @@ def check_all(data, assignments, rows, dispositions):
         for mechanism in transcript["mechanisms"]:
             if (key[0], "sasl-mechanism", mechanism) not in inventory_ids:
                 errors.append(f"{name}: offers mechanism {mechanism!r}, which the inventory lacks")
-        may, never = sets[key]
-        for problem in check_transcript(name, transcript, by_kind[key], may, never, mechanisms_never):
+        for problem in check_transcript(name, transcript, by_kind[key], wire[key], native=False):
             # The reference may advertise what the native profile never does; that is a recorded difference with a
             # disposition. Anything else is an error.
             if "never advertises" in problem or "never offered" in problem:
@@ -149,7 +241,8 @@ def check_all(data, assignments, rows, dispositions):
     report["protocol profiles"] = len(by_kind)
     report["wire identifiers a native listener may advertise"] = sum(len(may) for may, _ in sets.values())
     report["wire identifiers a native listener never advertises"] = sum(len(never) for _, never in sets.values())
-    report["sign-in mechanisms never offered"] = len(mechanisms_never)
+    report["sign-in mechanisms a native listener may offer"] = len(mech_may)
+    report["sign-in mechanisms never offered"] = len(mech_never)
     report["reference transcript phases"] = phases
     report["reference capabilities the native profiles never advertise (with a disposition)"] = len(differences)
     return errors, report
@@ -165,7 +258,12 @@ def main(argv):
         if at + 1 >= len(arguments):
             print("usage: conformance.py ROOT PROFILE TRANSCRIPT.json [--selection SELECTION.json]", file=sys.stderr)
             return 2
-        selection = json.loads(pathlib.Path(arguments[at + 1]).read_text())
+        try:
+            selection = json.loads(pathlib.Path(arguments[at + 1]).read_text())
+        except (OSError, ValueError) as error:
+            print(f"ERROR {arguments[at + 1]}: cannot be read as JSON ({error})")
+            print("FAIL the selection is not readable")
+            return 1
         del arguments[at:at + 2]
     if len(arguments) != 3:
         print("usage: conformance.py ROOT PROFILE TRANSCRIPT.json [--selection SELECTION.json]", file=sys.stderr)
@@ -179,12 +277,16 @@ def main(argv):
     if profile is None:
         print(f"FAIL unknown profile {arguments[1]}")
         return 1
-    may, never, _ = profile_sets(profile, result["assignments"])
-    transcript = json.loads(pathlib.Path(arguments[2]).read_text())
-    errors = check_transcript(arguments[2], transcript if isinstance(transcript, dict) else {}, profile, may, never,
-                              never_mechanisms(data["profiles"]))
+    sets, _ = wire_sets(profile, result["assignments"], data["profiles"])
+    try:
+        transcript = json.loads(pathlib.Path(arguments[2]).read_text())
+    except (OSError, ValueError) as error:
+        print(f"ERROR {arguments[2]}: cannot be read as JSON ({error})")
+        print(f"FAIL the transcript is not readable; nothing was checked against profile {profile['id']}")
+        return 1
+    errors = check_transcript(arguments[2], transcript, profile, sets)
     if selection is not None:
-        errors += select(profile, may, selection)
+        errors += select(profile, sets["may"], selection)
         if not errors:
             errors += [f"{arguments[2]}: advertises {ident}, which the organization did not select"
                        for ident in transcript["advertised"] if ident not in selection]
@@ -193,7 +295,7 @@ def main(argv):
     if errors:
         print(f"FAIL {len(errors)} conformance errors against profile {profile['id']}")
         return 1
-    print(f"PASS the transcript advertises only what profile {profile['id']} allows")
+    print(f"PASS the transcript advertises and offers only what profile {profile['id']} allows")
     return 0
 
 

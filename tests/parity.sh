@@ -22,27 +22,39 @@ echo "PASS conformance self-tests: a listener beyond its profile and a cut refer
 run /mail/tools/parity/test_engine_licences.py
 echo "PASS licence inventory self-tests: an image that differs from the baseline pins is refused"
 run /mail/tools/parity/check.py /mail --completion-gate
-# MAIL-0072-02: synthetic native transcripts against the real profiles. A *.fail.json fixture must be refused.
+# MAIL-0072-02: synthetic native transcripts against the real profiles. Each refused fixture must be refused with the
+# error named here, so that it cannot be refused for another reason (a changed format, say) and hide a gap.
 fixtures=/mail/tools/parity/fixtures
 conform() { run /mail/tools/parity/conformance.py /mail "$@"; }
 refused() {
-  local output status=0
+  local expected=$1 output status=0
+  shift
   output=$(conform "$@") || status=$?
-  if [ "$status" != 1 ] || ! printf '%s\n' "$output" | grep -q '^FAIL '; then
-    echo "FAIL conformance did not refuse: $* (exit $status)" >&2; printf '%s\n' "$output" >&2; exit 1
+  if [ "$status" != 1 ] || ! printf '%s\n' "$output" | grep -q '^FAIL ' || ! printf '%s\n' "$output" | grep -qF -- "$expected"; then
+    echo "FAIL conformance did not refuse with '$expected': $* (exit $status)" >&2; printf '%s\n' "$output" >&2; exit 1
   fi
 }
 conform smtp-ingress "$fixtures/native-smtp-ingress.pass.json"
 conform imap "$fixtures/native-imap.pass.json"
 conform imap "$fixtures/native-imap.pass.json" --selection "$fixtures/selection-imap.narrow.json"
-refused smtp-ingress "$fixtures/native-smtp-ingress.etrn.fail.json"
-refused smtp-ingress "$fixtures/native-smtp-ingress.unassigned.fail.json"
-refused imap "$fixtures/native-imap.cram-md5.fail.json"
-refused imap "$fixtures/native-imap.pass.json" --selection "$fixtures/selection-imap.too-narrow.json"
-refused imap "$fixtures/native-imap.pass.json" --selection "$fixtures/selection-imap.outside.fail.json"
-refused imap "$fixtures/native-smtp-ingress.pass.json"
-refused no-such-profile "$fixtures/native-imap.pass.json"
-echo "PASS conformance fixtures: 3 accepted; 7 refused (excluded capability, unassigned capability, excluded mechanism, not selected, selection outside the profile, wrong profile, unknown profile)"
+refused "advertises ETRN, which profile smtp-ingress never advertises (D-5)" smtp-ingress "$fixtures/native-smtp-ingress.etrn.fail.json"
+refused "advertises X-NOT-INVENTORIED, which is not in profile smtp-ingress (unassigned capability)" smtp-ingress "$fixtures/native-smtp-ingress.unassigned.fail.json"
+refused "which the organization did not select" imap "$fixtures/native-imap.pass.json" --selection "$fixtures/selection-imap.too-narrow.json"
+refused "X-NOT-INVENTORIED is outside the profile and cannot be selected" imap "$fixtures/native-imap.pass.json" --selection "$fixtures/selection-imap.outside.fail.json"
+refused "FAIL unknown profile no-such-profile" no-such-profile "$fixtures/native-imap.pass.json"
+refused "offers sign-in mechanism CRAM-MD5, which is never offered (D-6)" imap "$fixtures/native-imap.cram-md5.fail.json"
+refused "offers sign-in mechanism UNREGISTERED-MECHANISM, which no assignment allows (unassigned mechanism)" imap "$fixtures/native-imap.unregistered-mechanism.fail.json"
+refused "offers sign-in mechanism plain, which no assignment allows (unassigned mechanism)" imap "$fixtures/native-imap.lowercase-mechanism.fail.json"
+refused "not a native transcript: it needs exactly the fields advertised, authenticated, mechanisms, profile, tls; missing: mechanisms" imap "$fixtures/native-imap.no-mechanisms-field.fail.json"
+refused "unknown: capabilities_extra" imap "$fixtures/native-imap.unknown-field.fail.json"
+refused "inconsistent: advertises AUTH= for [] but lists the mechanisms [PLAIN]" imap "$fixtures/native-imap.auth-mismatch.fail.json"
+refused "inconsistent: lists sign-in mechanisms without advertising AUTH" smtp-ingress "$fixtures/native-smtp-ingress.mechanisms-without-auth.fail.json"
+refused "inconsistent: advertises AUTH but lists no sign-in mechanism" smtp-ingress "$fixtures/native-smtp-ingress.auth-without-mechanisms.fail.json"
+refused "inconsistent: advertises STARTTLS inside TLS" imap "$fixtures/native-imap.starttls-inside-tls.fail.json"
+refused "inconsistent: advertises IDLE more than once" imap "$fixtures/native-imap.duplicate.fail.json"
+refused "cannot be read as JSON" imap "$fixtures/native-imap.truncated.fail.json"
+refused "says it is for profile 'smtp-ingress', but is checked against profile imap" imap "$fixtures/native-smtp-ingress.pass.json"
+echo "PASS conformance fixtures: 3 accepted; 17 refused, each with its own error (capabilities: excluded, unassigned, not selected, selection outside the profile, unknown profile; sign-in mechanisms: excluded, unassigned, wrong case; fields: missing, unknown, AUTH= mismatch, mechanisms without AUTH, AUTH without mechanisms, STARTTLS inside TLS, duplicate, unreadable, another profile)"
 # PRD 0093 E-4, first half: every identifier on the Engine A rendering allow-list (parity/engine-a-allow-list.json) is
 # in the inventory. The self-tests include a deliberately unknown identifier, which must fail. The second half, that
 # rendered configuration sets nothing outside the list, belongs to order step 8 and is not here.

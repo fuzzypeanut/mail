@@ -114,7 +114,7 @@ def fixture():
                                    "capability": "MAIL-0078-12"}]},
         "transcripts": {"transcripts": [
             {"id": "postfix-smtp-clear", "product": "postfix", "protocol": "smtp", "kind": "ehlo-keyword", "tls": False,
-             "authenticated": False, "advertised": ["ETRN", "PIPELINING"], "mechanisms": ["PLAIN"]}]},
+             "authenticated": False, "advertised": ["ETRN", "PIPELINING"], "mechanisms": []}]},
         "links": None,
     }
     result = check.analyse(data)

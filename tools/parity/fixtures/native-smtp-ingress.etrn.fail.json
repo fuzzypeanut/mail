@@ -1,9 +1,13 @@
 {
+  "profile": "smtp-ingress",
+  "tls": false,
+  "authenticated": false,
   "advertised": [
     "8BITMIME",
     "ETRN",
     "PIPELINING",
-    "SIZE"
+    "SIZE",
+    "STARTTLS"
   ],
   "mechanisms": []
 }
