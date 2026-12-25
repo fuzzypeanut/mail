@@ -14,7 +14,7 @@
 //! - Answers are these types, serialized by Mail. An engine can not change their shape, so a response has the same shape
 //!   for every engine; only `Status::engine` names the engine and its version.
 //!
-//! Nothing in Mail calls an engine yet: Engine A is order step 8. The test double (`double`) and the contract
+//! Only `crate::hosting` asks an engine, and no route calls that yet: Engine A is order step 8. The test double (`double`) and the contract
 //! fixtures (`contract`, `fixtures.json`) are compiled for tests only.
 #![allow(dead_code)]
 
