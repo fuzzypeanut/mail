@@ -99,7 +99,6 @@ fn combine(rules: &[Rule], facts: &Facts) -> (Actions, Vec<String>) {
 }
 
 /// Whether the rules move a message about which only `facts` are known (PRD 0067, B-9).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the administrator's check once PRD 0066 has the diagnosis permission"))]
 #[derive(Debug, PartialEq)]
 pub enum Moves<'a> {
     /// The folder is certain. The rule is too if there is one; otherwise it is one of these, in order, because an earlier
@@ -112,7 +111,6 @@ pub enum Moves<'a> {
 
 /// The same conditions and order as live mail (`combine`). `exists` tells which folders are still there: a rule that names
 /// a deleted one moves nothing, and no later rule does either.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the administrator's check once PRD 0066 has the diagnosis permission"))]
 pub fn moves<'a>(rules: &'a [Rule], facts: &Facts, exists: impl Fn(Uuid) -> bool) -> Moves<'a> {
     let target = |rule: &Rule| rule.actions.folder.filter(|f| exists(*f));
     // Rules that may apply and would then settle where the message ends up.
@@ -137,6 +135,34 @@ pub fn moves<'a>(rules: &'a [Rule], facts: &Facts, exists: impl Fn(Uuid) -> bool
         return Moves::Unknown { rule: &rule.name, missing };
     }
     certain.map_or(Moves::No, |(rule, folder)| Moves::Yes { rules: possible.iter().map(|(other, _)| other.name.as_str()).chain([rule.name.as_str()]).collect(), folder })
+}
+
+/// The administrator's check of a sender (PRD 0067, B-9): whether the rules of `account` move a message of which only
+/// the sender's address and, if it was entered, display name are known. It reads the rules and the account's folders and
+/// nothing else: no message, subject or recipient. Call it inside the transaction that read the blocked senders.
+/// - `{"moves": "yes", "rules", "folder"}`: the rule, or the rules of which one decides, and the folder's path.
+/// - `{"moves": "no"}`.
+/// - `{"moves": "unknown", "rule", "missing"}`: the first rule the answer depends on and the kinds of information missing.
+pub async fn check(db: &mut sqlx::PgConnection, account: Uuid, address: &str, name: Option<&str>) -> Result<Value, sqlx::Error> {
+    let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
+        .bind(account).fetch_optional(&mut *db).await?.map(|j| j.0).unwrap_or_default();
+    // The folders as live mail reads them (`apply`): a rule whose folder is gone moves nothing.
+    let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
+        .bind(account).fetch_all(&mut *db).await?.into_iter().collect();
+    Ok(answer(&moves(&rules, &entered(address, name), |folder| folders.contains_key(&folder)), &folders))
+}
+
+/// What an administrator entered about a sender, in lower case as live mail compares it. Nothing else is known.
+fn entered(address: &str, name: Option<&str>) -> Facts {
+    Facts { from_name: name.map(str::to_lowercase), from_address: Some(address.to_lowercase()), subject: None, recipients: None }
+}
+
+fn answer(moves: &Moves, folders: &BTreeMap<Uuid, String>) -> Value {
+    match moves {
+        Moves::Yes { rules, folder } => json!({"moves": "yes", "rules": rules, "folder": folders.get(folder)}),
+        Moves::No => json!({"moves": "no"}),
+        Moves::Unknown { rule, missing } => json!({"moves": "unknown", "rule": rule, "missing": missing}),
+    }
 }
 
 #[derive(Deserialize)]
@@ -474,6 +500,23 @@ mod tests {
         check(&[rule("a", "all", &[("from", "contains", "Alice Smith")], Some(0), false)], &entered(None), unknown("a", &["sender name"]));
         check(&[rule("a", "all", &[INVOICE], None, true), rule("b", "all", &[ALICE], Some(0), false)], &alice, unknown("a", &["subject"]));
         check(&[rule("a", "all", &[ALICE], Some(0), false), rule("b", "all", &[INVOICE], Some(1), false)], &alice, yes("a"));
+    }
+
+    /// B-9: the answer of the check holds the rule, the folder's path and the kinds of information missing, nothing else.
+    #[test]
+    fn the_answer_names_the_rule_the_folder_and_what_is_missing() {
+        let folders: BTreeMap<Uuid, String> = [(FOLDERS[0], "Clients/Alice".to_owned())].into();
+        let exists = |folder: Uuid| folders.contains_key(&folder);
+        let facts = super::entered("Alice@Example.TEST", Some("Alice"));
+        assert_eq!(answer(&moves(&[rule("a", "any", &[ALICE, INVOICE], Some(0), false)], &facts, exists), &folders),
+            json!({"moves": "yes", "rules": ["a"], "folder": "Clients/Alice"}));
+        assert_eq!(answer(&moves(&[rule("a", "all", &[BOB, INVOICE], Some(0), false)], &facts, exists), &folders), json!({"moves": "no"}));
+        assert_eq!(answer(&moves(&[rule("a", "all", &[ALICE, INVOICE], Some(0), false)], &facts, exists), &folders),
+            json!({"moves": "unknown", "rule": "a", "missing": ["subject"]}));
+        // Without a name the sender's name is missing; a rule whose folder is gone moves nothing.
+        assert_eq!(answer(&moves(&[rule("a", "all", &[("from", "contains", "Alice Smith")], Some(0), false)], &super::entered("alice@example.test", None), exists), &folders),
+            json!({"moves": "unknown", "rule": "a", "missing": ["sender name"]}));
+        assert_eq!(answer(&moves(&[rule("a", "all", &[ALICE], Some(1), false)], &facts, exists), &folders), json!({"moves": "no"}));
     }
 
     #[test]

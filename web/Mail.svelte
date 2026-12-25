@@ -736,7 +736,7 @@
       {/key}
     {:else if sheet?.kind === 'settings'}
       {#key sheet.entry}
-        <Settings {api} {accounts} {folders} {current} {notify} {blocked} entry={sheet.entry} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+        <Settings {api} {accounts} {folders} {current} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
       {/key}
     {:else if opened}
       {#key opened.id}

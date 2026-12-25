@@ -957,6 +957,122 @@ try {
     await note.waitFor()
     assert.deepEqual(await note.getByRole('listitem').allInnerTexts().then(items => items.map(item => item.trim())), ['Blocked by the server'])
     assert.equal(await note.getByRole('button').count(), 0)
+
+    // PRD 0067 B-9 and B-10: an administrator checks a sender for a member, and the member sees who looked. Alice has the
+    // diagnosis permission and checks her own mailbox, so both sides are hers. The server blocks serverlist-ui.test, her
+    // organization orglist-ui.test and she herself minelist-ui.test; mail from pat@pest.test is in her Inbox and Junk.
+    {
+      const prefix = '/api/v1/plugins/org.fuzzypeanut.mail'
+      const call = (method, path, body, headers = {}) => tab.evaluate(async ({prefix, method, path, body, headers}) => {
+        const response = await fetch(prefix + path, {method, headers: {'X-FP-Organization': 'org-first', ...(body ? {'Content-Type': 'application/json'} : {}), ...headers},
+          body: body ? JSON.stringify(body) : undefined})
+        return {status: response.status, body: await response.json().catch(() => null)}
+      }, {prefix, method, path, body, headers})
+      const me = 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+      const account = (await call('GET', '/accounts')).body.items.find(item => item.email === 'alice@example.test').id
+      const junk = (await call('GET', `/folders?account=${account}`)).body.items.find(item => item.role === 'junk')
+      const earlier = (await call('GET', `/rules?account=${account}`)).body
+      let revision = earlier.revision
+      const rules = async list => {
+        const saved = await call('PUT', `/rules?account=${account}`, {rules: list}, {'If-Match': `"${revision}"`})
+        assert.equal(saved.status, 200)
+        revision = saved.body.revision
+      }
+      const rule = (matching, ...conditions) => ({id: crypto.randomUUID(), name: 'UI rule', matching, conditions: conditions.map(([field, op, value]) => ({field, op, value})),
+        actions: {folder: junk.id}})
+      const seen = (await call('GET', '/settings/viewed')).body.views.length
+      const raw = []
+      tab.on('response', async response => { if (response.url().endsWith('/sender')) raw.push(await response.text().catch(() => '')) })
+
+      await tab.getByRole('button', {name: 'Mail settings'}).click()
+      const form = tab.getByRole('group', {name: 'Check a sender for a member', exact: true})
+      const result = form.getByRole('status', {name: 'Result of the check'})
+      const ask = async (member, mailbox, sender, name = '') => {
+        await form.getByLabel('Member ID').fill(member)
+        await form.getByLabel('The member’s mailbox').fill(mailbox)
+        await form.getByLabel('Sender’s address').fill(sender)
+        await form.getByLabel('Sender’s name (optional)').fill(name)
+        const answered = tab.waitForResponse(response => response.url().endsWith('/sender'))
+        await form.getByRole('button', {name: 'Check sender'}).click()
+        await answered
+        await form.getByRole('button', {name: 'Check sender'}).waitFor()
+      }
+      const said = async () => { await result.waitFor(); return (await result.innerText()).replace(/\s+/g, ' ').trim() }
+
+      await ask(me, 'alice@example.test', 'A@ServerList-UI.test')
+      let text = await said()
+      assert.match(text, /^Mail from a@serverlist-ui\.test to alice@example\.test is moved to Junk when it arrives\. It is not refused\. Blocked by the server: serverlist-ui\.test, added .+ Rules do not run on mail from a blocked sender\.$/)
+      assert.match(await result.locator('time').first().getAttribute('datetime'), /^20\d\d-\d\d-\d\dT/)
+      await tab.screenshot({path: `${shots}/b9-blocked-by-the-server.png`})
+      await ask(me, 'alice@example.test', 'b@mail.orglist-ui.test')
+      assert.match(await said(), /Blocked by the organization: orglist-ui\.test, added /)
+      await ask(me, 'alice@example.test', 'c@minelist-ui.test')
+      text = await said()
+      assert.match(text, /Blocked by the member: minelist-ui\.test, added /)
+      assert.doesNotMatch(text, /Blocked by the (server|organization)/)
+      pass('an administrator entered a member, a mailbox and a sender and was told which entry blocks the sender, at the level of the server, the organization and the member, with when it was added, that the mail is moved to Junk and not refused, and that rules do not run on it')
+
+      // Nothing blocks pat@pest.test now: the rules answer yes, can't tell and no.
+      await rules([rule('any', ['from', 'is', 'pat@pest.test'], ['subject', 'contains', 'before'])])
+      await ask(me, 'alice@example.test', 'Pat@Pest.test', 'Pat Pest')
+      text = await said()
+      assert.equal(text, `No blocked sender matches pat@pest.test for alice@example.test. Do the member’s rules move it? Yes: the rule “UI rule” moves it to ${junk.path}.`)
+      await tab.screenshot({path: `${shots}/b9-rule-moves.png`})
+      await rules([rule('all', ['from', 'is', 'pat@pest.test'], ['subject', 'contains', 'before'])])
+      await ask(me, 'alice@example.test', 'pat@pest.test', 'Pat Pest')
+      assert.equal(await said(), 'No blocked sender matches pat@pest.test for alice@example.test. Do the member’s rules move it? Can’t tell: it depends on the rule “UI rule” and on the subject, which this check does not know.')
+      await rules([rule('all', ['from', 'contains', 'Pat Pest'])])
+      await ask(me, 'alice@example.test', 'pat@pest.test')
+      assert.match(await said(), /Can’t tell: it depends on the rule “UI rule” and on the sender name, which this check does not know\.$/)
+      await ask(me, 'alice@example.test', 'someone@fine-ui.test', 'Someone Fine')
+      assert.equal(await said(), 'No blocked sender matches someone@fine-ui.test for alice@example.test. Do the member’s rules move it? No.')
+      // The answers hold nothing of the messages from that sender that are in the mailbox.
+      await wait(async () => raw.length === 7, 10)
+      for (const answer of raw) assert.doesNotMatch(answer, /Pest before the block|Pest after the block|Synthetic body|"subject":|recipients|messageId|alice@example\.test/)
+      pass('without a blocked entry the administrator was told whether the member\'s rules move the message: yes with the rule and the folder, can\'t tell with the rule and what is missing, and no; the raw answers held no subject, recipient or message')
+
+      // A mailbox the member does not have, and a member the administrator may not diagnose.
+      await ask(me, 'nobody@example.test', 'pat@pest.test')
+      await form.getByRole('alert').getByText('This member has no mailbox with this address.').waitFor()
+      assert.equal(await result.count(), 0)
+      await ask(crypto.randomUUID(), 'alice@example.test', 'pat@pest.test')
+      await form.getByRole('alert').getByText('You do not have the permission to check a member’s settings, or this person is not a member of your organization.').waitFor()
+      assert.equal(await result.count(), 0)
+
+      // B-10: the member's own view of who looked. The refused request left no record.
+      const views = tab.getByRole('group', {name: 'Who looked at your settings', exact: true})
+      const list = views.getByRole('list', {name: 'Views of your settings'})
+      await wait(async () => await list.getByRole('listitem').count() === seen + 8)
+      const items = (await list.getByRole('listitem').allInnerTexts()).map(item => item.replace(/\s+/g, ' ').trim())
+      for (const item of items.slice(0, 8)) assert.match(item, /^You checked a sender for one of your mailboxes .*20\d\d/)
+      assert.doesNotMatch(items.join(' '), /pest|serverlist|orglist|minelist|example\.test|UI rule/)
+      text = (await views.innerText()).replace(/\s+/g, ' ')
+      assert.match(text, /can see your Mail settings/)
+      assert.match(text, /can’t see your signatures or templates, or any message/)
+      await views.scrollIntoViewIfNeeded()
+      await tab.screenshot({path: `${shots}/b10-who-looked.png`})
+      assert.equal((await call('GET', `/settings/diagnosis/${me}`)).status, 200)
+      await tab.locator('.mail-sheet').getByRole('button', {name: 'Close', exact: true}).first().click()
+      await tab.getByRole('button', {name: 'Mail settings'}).click()
+      await tab.getByRole('list', {name: 'Views of your settings'}).getByRole('listitem').first().getByText('You viewed your Mail settings').waitFor()
+      await tab.locator('.mail-sheet').getByRole('button', {name: 'Close', exact: true}).first().click()
+      await rules(earlier.rules)
+      // Regression: the settings are closed before the member's blocked senders have loaded. The load used to read the
+      // entry to show from the sheet, which was gone by then, and failed with a page error.
+      const errors = []
+      const noted = error => errors.push(error.message)
+      tab.on('pageerror', noted)
+      const slow = async held => { await new Promise(done => setTimeout(done, 1500)); await held.fallback() }
+      await tab.route('**' + route, slow)
+      await tab.getByRole('button', {name: 'Mail settings'}).click()
+      await tab.locator('.mail-sheet').getByRole('button', {name: 'Close', exact: true}).first().click()
+      await tab.waitForTimeout(3000)
+      await tab.unroute('**' + route, slow)
+      tab.off('pageerror', noted)
+      assert.deepEqual(errors, [], 'closing the settings before the blocked senders loaded raised no error')
+      pass('closing Mail settings before the blocked senders had loaded raised no page error')
+      pass('Mail settings told the member that administrators can view the settings but no signature, template or message, and listed each check of a sender and each view of the settings with who made it and when, without what was asked; a refused check left no record')
+    }
     assert.equal((await tab.request.post(origin + '/fixture/levels', {data: {server: null, organization: null, domains: null}})).status(), 204)
     assert.equal(await elsewhere([]), 200)
     await tab.context().close()
@@ -1201,8 +1317,11 @@ try {
     await box.click()
     await watch.waitForFunction(() => window.__fpNotify.prompts === 2)
     assert.equal(await box.isChecked(), true)
+    // Wait for this save's own answer: the toast of the save before it can still be showing.
+    const optedIn = watch.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith('/preferences') && response.ok())
     await watch.getByRole('button', {name: 'Save settings'}).click()
-    await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
+    await optedIn
+    await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).last().waitFor()
     await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
     assert.equal(await preference(), true)
     assert.equal(await watch.evaluate(() => window.__fpNotify.prompts), 2, 'opting in asked the browser for permission')
@@ -1241,6 +1360,44 @@ try {
     assert.equal((await shown())[1].options.body, 'Notify after opting in again')
     pass('opting out stopped notifications; opting in again resumed them')
 
+    // PRD 0067 B-2: new mail from a blocked sender causes no notification. Notifications are on, the browser allows them
+    // and the page is in the background. The blocked message arrives first and is waited for until Mail has it in Junk;
+    // the notification for the message after it shows that the page kept deciding about new mail.
+    {
+      const route = '/api/v1/plugins/org.fuzzypeanut.mail', setting = 'org.fuzzypeanut.mail.blocked-senders'
+      const block = entries => watch.evaluate(async ({route, setting, entries}) => {
+        const headers = {'X-FP-Organization': 'org-first'}
+        const {revision} = await (await fetch(route + '/settings/personal', {headers})).json()
+        return (await fetch(route + '/settings/personal', {method: 'PUT', headers: {...headers, 'Content-Type': 'application/json'},
+          body: JSON.stringify({revision, requestId: crypto.randomUUID(), values: {[setting]: entries}})})).status
+      }, {route, setting, entries})
+      const inJunk = subject => watch.evaluate(async ({route, subject}) => {
+        const headers = {'X-FP-Organization': 'org-first'}
+        const junk = (await (await fetch(route + '/folders', {headers})).json()).items.find(folder => folder.role === 'junk')
+        if (!junk) return false
+        const found = await (await fetch(`${route}/messages?folder=${junk.id}&limit=100`, {headers})).json()
+        return found.items.some(item => item.subject === subject)
+      }, {route, subject})
+      assert.equal(await block(['notify-blocked.test']), 200)
+      const blocked = 'Notify from a blocked sender'
+      assert.equal((await watch.request.post(origin + '/fixture/deliver', {data: {subject: blocked, body: `Private body of ${blocked}`,
+        from: ['Blocked Sender <x@notify-blocked.test>']}})).status(), 204)
+      await wait(async () => {
+        await watch.getByRole('button', {name: 'Check for new mail'}).click()
+        await watch.waitForTimeout(1500)
+        return inJunk(blocked)
+      }, 150)
+      await arrive('Notify after the blocked sender')
+      await watch.waitForFunction(() => window.__fpNotify.shown.length === 3)
+      const all = await shown()
+      assert.equal(all[2].options.body, 'Notify after the blocked sender')
+      assert.ok(!all.some(note => note.title === 'Blocked Sender' || note.options.body === blocked),
+        'the blocked message raised no notification')
+      assert.equal(await watch.locator('.mail-row', {hasText: blocked}).count(), 0, 'the blocked message is not in the Inbox')
+      assert.equal(await block([]), 200)
+      pass('with notifications on, new mail from a blocked sender went to Junk without a notification, and the message after it raised one')
+    }
+
     // run.sh installs a real Authorization policy without Alice when asked.
     const refused = watch.waitForResponse(response => response.url().includes('/plugins/org.fuzzypeanut.mail/') && response.status() === 403,
       {timeout: 180000})
@@ -1252,7 +1409,7 @@ try {
     await refused
     await deliver('Notify after access withdrawn')
     await watch.waitForTimeout(45000)
-    assert.equal((await shown()).length, 2, 'no notification after Mail access was withdrawn')
+    assert.equal((await shown()).length, 3, 'no notification after Mail access was withdrawn')
     assert.equal(await watch.locator('.mail-row', {hasText: 'Notify after access withdrawn'}).count(), 0)
     await context.close()
     pass('after Authorization withdrew Mail access, requests were refused and new mail raised no notification')
