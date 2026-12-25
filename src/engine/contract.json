@@ -1,0 +1,265 @@
+{
+ "interface": "org.fuzzypeanut.mail.engine",
+ "version": "1.0.0",
+ "about": "PRD 0093, 'One interface'. Internal to Mail (owner decision 11); not a platform capability. The Rust trait engine::Engine is the same definition in code, and a test holds the two together. A change to this file needs a new version.",
+ "rules": [
+  "No engine is the default. An engine is operator configuration, never one of the settings levels.",
+  "Every call but mail.receive carries proof that platform Authorization admitted the request. An engine never decides who may do something.",
+  "Mail's database is the authority for domains, mailboxes, aliases, quotas and settings. An engine holds mail and working state.",
+  "Values are typed. No call takes configuration text, a file, a script or a command, and none takes or returns a private key or a clear-text credential in an answer.",
+  "An operation an engine can not do is refused as unsupported. It is never accepted and dropped. The required operations can not be unsupported.",
+  "A refusal changes nothing. Another organization's domain, mailbox, alias, credential or delivery is not_found.",
+  "A change is in force only when its revision is active. Pending is never reported as active.",
+  "Answers have the shapes below for every engine. Only status.engine differs between engines."
+ ],
+ "required": [
+  "domains",
+  "mailboxes",
+  "credentials",
+  "status"
+ ],
+ "refusals": [
+  "unsupported",
+  "invalid",
+  "not_found",
+  "conflict",
+  "disabled",
+  "unknown_recipient",
+  "sender_not_owned",
+  "deferred",
+  "unavailable"
+ ],
+ "operations": [
+  {
+   "id": "domains",
+   "asks": "Add, verify, disable and remove a hosted domain",
+   "calls": [
+    "domain.add",
+    "domain.verify",
+    "domain.disable",
+    "domain.remove"
+   ]
+  },
+  {
+   "id": "mailboxes",
+   "asks": "Create, disable, restore and remove a mailbox tied to a platform account",
+   "calls": [
+    "mailbox.create",
+    "mailbox.disable",
+    "mailbox.restore",
+    "mailbox.remove"
+   ]
+  },
+  {
+   "id": "aliases",
+   "asks": "Map an address to one or more mailboxes",
+   "calls": [
+    "alias.set",
+    "alias.remove"
+   ]
+  },
+  {
+   "id": "credentials",
+   "asks": "Issue, check and revoke what a client presents to reach a mailbox",
+   "calls": [
+    "credential.issue",
+    "credential.check",
+    "credential.revoke"
+   ]
+  },
+  {
+   "id": "quotas",
+   "asks": "Set and read a storage limit and usage",
+   "calls": [
+    "quota.set",
+    "quota.read"
+   ]
+  },
+  {
+   "id": "receive",
+   "asks": "Accept mail for a hosted address from another server",
+   "calls": [
+    "mail.receive"
+   ]
+  },
+  {
+   "id": "submit",
+   "asks": "Accept mail from an authorized sender and deliver it",
+   "calls": [
+    "mail.submit"
+   ]
+  },
+  {
+   "id": "imap_access",
+   "asks": "Serve a mailbox over IMAP",
+   "calls": [
+    "imap.access"
+   ]
+  },
+  {
+   "id": "spam",
+   "asks": "Score a message and file spam in Junk",
+   "calls": [
+    "spam.sensitivity.set"
+   ]
+  },
+  {
+   "id": "blocked_senders",
+   "asks": "Apply the server, organization and personal lists of 0067",
+   "calls": [
+    "blocked.set"
+   ]
+  },
+  {
+   "id": "dkim",
+   "asks": "Sign outgoing mail for a hosted domain",
+   "calls": [
+    "dkim.set"
+   ]
+  },
+  {
+   "id": "status",
+   "asks": "Report health, the configuration revision in force, queue size and why a message was filed or refused",
+   "calls": [
+    "status.read",
+    "status.diagnose"
+   ]
+  }
+ ],
+ "answers": {
+  "domain.add": "change",
+  "domain.verify": "change",
+  "domain.disable": "change",
+  "domain.remove": "change",
+  "mailbox.create": "change",
+  "mailbox.disable": "change",
+  "mailbox.restore": "change",
+  "mailbox.remove": "change",
+  "alias.set": "change",
+  "alias.remove": "change",
+  "credential.issue": "change",
+  "credential.check": "signIn",
+  "credential.revoke": "revocation",
+  "quota.set": "change",
+  "quota.read": "quota",
+  "mail.receive": "receipt",
+  "mail.submit": "receipt",
+  "imap.access": "access",
+  "spam.sensitivity.set": "change",
+  "blocked.set": "change",
+  "dkim.set": "change",
+  "status.read": "status",
+  "status.diagnose": "diagnosis"
+ },
+ "shapes": {
+  "change": {
+   "revision": "number",
+   "state": {
+    "enum": [
+     "active",
+     "pending"
+    ]
+   }
+  },
+  "signIn": {
+   "accepted": "boolean"
+  },
+  "revocation": {
+   "signInRefused": "boolean",
+   "openSessions": "number"
+  },
+  "quota": {
+   "limitBytes": "number?",
+   "usedBytes": "number"
+  },
+  "receipt": {
+   "recipients": [
+    {
+     "recipient": "string",
+     "outcome": {
+      "enum": [
+       "accepted",
+       "refused",
+       "deferred"
+      ]
+     },
+     "reason": {
+      "enum": [
+       "unsupported",
+       "invalid",
+       "not_found",
+       "conflict",
+       "disabled",
+       "unknown_recipient",
+       "sender_not_owned",
+       "deferred",
+       "unavailable"
+      ],
+      "nullable": true
+     },
+     "deliveries": [
+      "uuid"
+     ]
+    }
+   ]
+  },
+  "access": {
+   "host": "string",
+   "port": "number",
+   "tls": "boolean",
+   "username": "string"
+  },
+  "status": {
+   "interface": "string",
+   "engine": {
+    "name": "string",
+    "version": "string"
+   },
+   "healthy": "boolean",
+   "activeRevision": "number",
+   "pendingRevision": "number?",
+   "parts": [
+    {
+     "part": {
+      "enum": [
+       "transport",
+       "store",
+       "filter"
+      ]
+     },
+     "healthy": "boolean",
+     "revision": "number",
+     "hash": "hex64"
+    }
+   ],
+   "queue": "number"
+  },
+  "diagnosis": {
+   "delivery": "uuid",
+   "mailbox": "uuid",
+   "folder": {
+    "enum": [
+     "inbox",
+     "junk"
+    ]
+   },
+   "cause": {
+    "enum": [
+     "none",
+     "spam",
+     "blocked"
+    ]
+   },
+   "levels": [
+    {
+     "enum": [
+      "server",
+      "organization",
+      "personal"
+     ]
+    }
+   ],
+   "revision": "number"
+  }
+ }
+}

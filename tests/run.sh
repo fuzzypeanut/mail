@@ -105,6 +105,9 @@ start_mail() {
         -v "$root/client/mail-destinations.json:/run/fp/application/egress/mail-destinations.json:ro" "$mail" >/dev/null
 }
 start_mail
+# PRD 0093 E-1: no engine is selected here, as in every deployment so far. The stack then holds no engine workload and
+# Mail opens no mail listener.
+bash tests/engine-none.sh check "$project" "$network" "$mail"
 # What the worker, the database and the relay were doing. Synthetic data only.
 state_on_failure() {
     as_owner <<'SQL' || true
