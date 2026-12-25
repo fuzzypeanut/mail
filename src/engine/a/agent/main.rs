@@ -255,11 +255,21 @@ impl Agent {
             self.loaded = Some(named);
             return Ok(())
         }
-        // The one before stays in force, and is reported as such.
-        log(&format!("{} did not take revision {revision}; the one before stays in force", self.program.name));
-        self.point(before.as_deref());
-        if self.child.is_some() && before.is_some() { self.reload(); }
-        Err(Why::NotLoaded)
+        // The one before is put back. It is reported as in force only if that was seen to succeed: the link is back
+        // and the running program read it again. Where nothing ran before, nothing runs now.
+        let restored = self.point(before.as_deref());
+        let back = match (&before, self.child) {
+            (Some(_), Some(_)) => restored && self.reload(),
+            (_, None) => restored,
+            (None, Some(_)) => false,
+        };
+        if back {
+            log(&format!("{} did not take revision {revision}; the one before is in force again", self.program.name));
+            return Err(Why::NotLoaded)
+        }
+        log(&format!("{} did not take revision {revision}, and the one before could not be confirmed in force again: what it runs is not known", self.program.name));
+        self.loaded = None;
+        Err(Why::NotRestored)
     }
 
     fn discard(&self, revision: u64, hash: &str) -> Result<(), Why> {
@@ -415,20 +425,26 @@ mod tests {
         for path in ["", "/etc/passwd", "../main.cf", "a/../b", "a//b", "a/b/c/d/e", "Main.cf", "a b", "a\nb", "a/./b", "..", "a\\b"] { assert!(!wire::is_path(path), "{path:?}") }
     }
 
-    /// A stand-in for a program: it runs until it is ended, has no checker, and every attempt to make it read its
-    /// configuration again fails. So a switch that succeeds here did not ask for one.
+    /// Stand-ins for a program, each with a volume of its own under /tmp. They run until they are ended and have no
+    /// checker. STILL can never be made to read its configuration again. FRAGILE reads it only if the revision in
+    /// force holds a file named "loadable". JAMMED fails to read it and leaves the agent unable to move the link.
     const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]) };
-    fn volume(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("fp-agent-{name}-{}", std::process::id()));
+    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]) };
+    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]) };
+    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]) };
+    fn volume_of(program: &'static Program) -> Agent {
+        let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        root
+        Agent { program, root, child: None, loaded: None, reads: 0 }
     }
     fn files(content: &[(&str, &str)]) -> (Vec<wire::File>, String) {
-        let part = wire::digest(content.iter().map(|(path, text)| (*path, text.as_bytes())));
+        let sorted: BTreeMap<&str, &str> = content.iter().copied().collect();
+        let part = wire::digest(sorted.iter().map(|(path, text)| (*path, text.as_bytes())));
         (content.iter().map(|(path, text)| wire::File { path: (*path).to_owned(), content: STANDARD.encode(text) }).collect(), part)
     }
     fn hash(byte: char) -> String { std::iter::repeat_n(byte, 64).collect() }
+    fn numbers(state: &State) -> (Option<u64>, Option<u64>) { (state.loaded.as_ref().map(|named| named.revision), state.current.as_ref().map(|named| named.revision)) }
     fn end(agent: &mut Agent) {
         if let Some(child) = agent.child { unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL); libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
         let _ = fs::remove_dir_all(&agent.root);
@@ -436,29 +452,66 @@ mod tests {
 
     #[test]
     fn a_switch_makes_the_program_read_again_only_when_its_own_part_changed() {
-        let mut agent = Agent { program: &STILL, root: volume("same-part"), child: None, loaded: None, reads: 0 };
-        let (same, part) = files(&[("main.cf", "a = 1\n"), ("tables/domains", "example.test OK\n")]);
+        let mut agent = volume_of(&READS);
+        let (same, part) = files(&[("main.cf", "a = 1\n"), ("loadable", "")]);
         agent.stage(1, &hash('1'), &part, &same).expect("the first revision is staged");
         agent.switch(1, &hash('1')).expect("the program starts with the first revision");
         assert_eq!((agent.reads, agent.state().running), (1, true));
         // Another revision whose files for this program are the same bytes: in force by the link, and nothing is read again.
         agent.stage(2, &hash('2'), &part, &same).expect("the second revision is staged");
-        agent.switch(2, &hash('2')).expect("a revision with the same part needs no reload, and this stand-in can not reload");
+        agent.switch(2, &hash('2')).expect("a revision with the same part is in force by the link");
         let state = agent.state();
         assert_eq!(agent.reads, 1, "the program was made to read the same files again");
-        assert_eq!((state.loaded.as_ref().map(|named| named.revision), state.current.as_ref().map(|named| named.revision), state.intact, state.running), (Some(2), Some(2), true, true));
+        assert_eq!((numbers(&state), state.intact, state.running), ((Some(2), Some(2)), true, true));
         assert_eq!(fs::read_link(agent.root.join("current")).expect("current"), Path::new("revisions").join(format!("2-{}", hash('2'))));
-        // A revision that changes this program's files: it is asked to read them, and here that fails, so the one before stays.
-        let (other, changed) = files(&[("main.cf", "a = 2\n"), ("tables/domains", "example.test OK\n")]);
+        // A revision that changes this program's files: it is made to read them.
+        let (other, changed) = files(&[("main.cf", "a = 2\n"), ("loadable", "")]);
         agent.stage(3, &hash('3'), &changed, &other).expect("the third revision is staged");
-        assert_eq!(agent.switch(3, &hash('3')), Err(Why::NotLoaded));
-        assert_eq!(agent.reads, 2 + 1, "a changed part asks for a reload, and the return to the revision before for another");
+        agent.switch(3, &hash('3')).expect("the program reads the changed part");
+        assert_eq!((agent.reads, numbers(&agent.state())), (2, (Some(3), Some(3))));
+        // Files in force that something else changed are not "the same": the program is made to read the staged ones.
+        fs::write(agent.root.join("current/reads/main.cf"), "a = 9\n").expect("a change behind the agent's back");
+        assert!(!agent.state().intact);
+        agent.stage(4, &hash('4'), &changed, &other).expect("the fourth revision is staged");
+        agent.switch(4, &hash('4')).expect("the program reads the staged files");
+        assert_eq!((agent.reads, numbers(&agent.state()), agent.state().intact), (3, (Some(4), Some(4)), true));
+        end(&mut agent);
+    }
+
+    /// Finding A of the review of PR 46. A program that does not take a revision is reported as running the one before
+    /// only when the return to it was seen to succeed.
+    #[test]
+    fn a_failed_switch_reports_the_revision_before_only_when_the_return_to_it_succeeded() {
+        // The program does not read the new revision and reads the one before again: nothing changed, and the agent says so.
+        let mut agent = volume_of(&FRAGILE);
+        let (good, part) = files(&[("main.cf", "a = 1\n"), ("loadable", "")]);
+        let (bad, broken) = files(&[("main.cf", "a = 2\n")]);
+        agent.stage(1, &hash('1'), &part, &good).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        agent.stage(2, &hash('2'), &broken, &bad).expect("staged");
+        assert_eq!(agent.switch(2, &hash('2')), Err(Why::NotLoaded));
         let state = agent.state();
-        assert_eq!((state.loaded.map(|named| named.revision), state.current.map(|named| named.revision)), (Some(2), Some(2)));
-        // Files in force that were changed by something else are not "the same": the program is asked to read the staged ones.
-        fs::write(agent.root.join("current/still/main.cf"), "a = 9\n").expect("a change behind the agent's back");
-        agent.stage(4, &hash('4'), &part, &same).expect("the fourth revision is staged");
-        assert_eq!(agent.switch(4, &hash('4')), Err(Why::NotLoaded));
+        assert_eq!((numbers(&state), state.running, state.intact), ((Some(1), Some(1)), true, true));
+        end(&mut agent);
+
+        // A failed reload on the way back: the link names the revision before, but the program did not read it. Nothing is reported as loaded.
+        let mut agent = volume_of(&STILL);
+        agent.stage(1, &hash('1'), &part, &good).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        agent.stage(2, &hash('2'), &broken, &bad).expect("staged");
+        assert_eq!(agent.switch(2, &hash('2')), Err(Why::NotRestored));
+        let state = agent.state();
+        assert_eq!((numbers(&state), state.running), ((None, Some(1)), true), "a revision is reported as loaded although the program did not read it again");
+        end(&mut agent);
+
+        // A failed restore: the link could not be put back and still names the revision the program did not take.
+        let mut agent = volume_of(&JAMMED);
+        agent.stage(1, &hash('1'), &part, &good).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        agent.stage(2, &hash('2'), &broken, &bad).expect("staged");
+        assert_eq!(agent.switch(2, &hash('2')), Err(Why::NotRestored));
+        let state = agent.state();
+        assert_eq!((numbers(&state), state.running), ((None, Some(2)), true), "the revision before is reported as in force although the link was not put back");
         end(&mut agent);
     }
 }

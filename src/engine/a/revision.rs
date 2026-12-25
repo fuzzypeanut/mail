@@ -120,10 +120,13 @@ impl Binding {
     /// it before, so a first program that keeps the revision before means nothing changed anywhere.
     pub async fn switch(&self, number: u64, hash: &str, untouched: bool) -> Applied {
         let request = Request::Switch { revision: number, hash: hash.to_owned() };
+        // What every agent reports before anything is asked to switch: a refusal of the first program counts as
+        // "nothing changed" only against this.
+        let before = if untouched { Some(self.reports().await) } else { None };
         for (index, program) in ORDER.into_iter().enumerate() {
             match self.ask(program, &request, Duration::from_secs(90)).await {
                 Some(answer) if answer.refused.is_none() && runs(&answer.state, number, hash) => {}
-                Some(answer) if untouched && index == 0 && !answer.state.loaded.as_ref().is_some_and(|loaded| loaded.revision == number) => {
+                Some(answer) if index == 0 && before.as_ref().is_some_and(|before| nothing_changed(before[slot(program)].as_ref(), &answer)) => {
                     self.discard(number, hash).await;
                     return Applied::Refused
                 }
@@ -132,6 +135,22 @@ impl Binding {
         }
         if self.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) { Applied::Active } else { Applied::Pending }
     }
+}
+
+/// Where a program's report is in `Binding::reports`: transport, store, filter.
+fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Program::Dovecot => 1, Program::Rspamd => 2 } }
+
+/// Whether the first program's refusal to switch left everything as it was, so that the revision can be discarded and
+/// reported as refused. Not assumed: the agent must say that the program did not take the revision and is back on the
+/// one before (or that the revision was not there to switch to), and must report, affirmatively, what it reported
+/// before: the same revision loaded and linked, its files intact and the program running; or, as before, nothing
+/// loaded. Anything else (the return to the revision before failed, the agent could not say) leaves the revision
+/// pending and the part unhealthy.
+pub fn nothing_changed(before: Option<&State>, answer: &Answer) -> bool {
+    let (Some(before), after) = (before, &answer.state) else { return false };
+    matches!(answer.refused, Some(wire::Why::NotLoaded | wire::Why::NotStaged | wire::Why::HashMismatch))
+        && after.loaded == before.loaded && after.current == before.current && after.running == before.running
+        && match &after.loaded { Some(loaded) => runs(after, loaded.revision, &loaded.hash), None => true }
 }
 
 /// Whether a switch to this revision makes a program read its configuration again. It does not when the program's own
@@ -156,4 +175,40 @@ pub enum Applied {
     Pending,
     /// Refused before anything switched: the revision before is in force everywhere.
     Refused,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire::{Named, Why};
+
+    fn named(revision: u64) -> Named { Named { revision, hash: format!("{revision:064x}"), part: format!("{:064x}", revision + 100) } }
+    fn state(loaded: Option<u64>, current: Option<u64>, running: bool, intact: bool) -> State {
+        State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1 }
+    }
+    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, state, sessions: None, sign_in: None, queued: None } }
+
+    /// Finding A of the review of PR 46: a first program that refuses a switch means "nothing changed" only when its
+    /// agent confirms the revision before, loaded, linked, intact and running.
+    #[test]
+    fn a_first_refusal_means_nothing_changed_only_when_the_agent_confirms_the_revision_before() {
+        let before = state(Some(4), Some(4), true, true);
+        assert!(nothing_changed(Some(&before), &answer(Some(Why::NotLoaded), state(Some(4), Some(4), true, true))));
+        assert!(nothing_changed(Some(&before), &answer(Some(Why::NotStaged), state(Some(4), Some(4), true, true))));
+        // The first revision of a volume: nothing was loaded before, and nothing is now.
+        assert!(nothing_changed(Some(&state(None, None, false, false)), &answer(Some(Why::NotLoaded), state(None, None, false, false))));
+        for (what, after) in [
+            ("the return to the revision before failed", answer(Some(Why::NotRestored), state(None, Some(4), true, true))),
+            ("the agent names the cause as a failure of its own", answer(Some(Why::Failed), state(Some(4), Some(4), true, true))),
+            ("nothing is reported as loaded", answer(Some(Why::NotLoaded), state(None, Some(4), true, true))),
+            ("the link names the new revision", answer(Some(Why::NotLoaded), state(Some(4), Some(5), true, true))),
+            ("the new revision is loaded", answer(Some(Why::NotLoaded), state(Some(5), Some(5), true, true))),
+            ("the program is not running", answer(Some(Why::NotLoaded), state(Some(4), Some(4), false, true))),
+            ("the files in force are not the staged ones", answer(Some(Why::NotLoaded), state(Some(4), Some(4), true, false))),
+            ("the switch was not refused", answer(None, state(Some(4), Some(4), true, true))),
+        ] {
+            assert!(!nothing_changed(Some(&before), &after), "{what}");
+        }
+        assert!(!nothing_changed(None, &answer(Some(Why::NotLoaded), state(Some(4), Some(4), true, true))), "the agent did not report before the switch");
+    }
 }

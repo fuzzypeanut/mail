@@ -68,6 +68,9 @@ pub enum Why {
     InForce,
     /// The program did not start with, or did not reload, the revision. The one before is in force again.
     NotLoaded,
+    /// The program did not take the revision, and the one before could not be confirmed in force again (the link could
+    /// not be put back, or the program did not read it): what the program runs is not known, and nothing is reported as loaded.
+    NotRestored,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }
