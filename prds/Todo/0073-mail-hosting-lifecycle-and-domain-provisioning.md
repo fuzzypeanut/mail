@@ -8,7 +8,7 @@ Deliver independently implemented, native Rust hosting lifecycle and domain prov
 
 ## Entry dependencies
 
-[0072](./0072-mail-baseline-and-parity-contract.md), [0066 platform settings](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md), [0067](0067-mail-settings-and-blocked-senders.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow Mail's 0052 R-7 cleanup and 0062–0065 requirements before hosting implementation. This repository is the only implementation source; do not modify or synchronize the former internal Mail tree. Inventory and planning remain independent of cleanup.
+[0072](../Done/0072-mail-baseline-and-parity-contract.md), [0066 platform settings](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md), [0067](0067-mail-settings-and-blocked-senders.md). The owner-directed 0058 architecture, completed 0072 baseline (including recorded owner compatibility dispositions), and applicable 0066/0067 settings contract/permissions are prerequisites for hosting implementation. Follow Mail's 0052 R-7 cleanup and 0062–0065 requirements before hosting implementation. This repository is the only implementation source; do not modify or synchronize the former internal Mail tree. Inventory and planning remain independent of cleanup.
 
 ## Design and boundaries
 

@@ -23,7 +23,7 @@
           "org": "-",
           "personal": "-",
           "rule": "single",
-          "test": "Pin releases, hashes, upstream manifests; enumerate each option, module, command and capability and reject unassigned identifiers.",
+          "test": "Pin releases, hashes, upstream manifests; enumerate each option, module, command and capability and reject unassigned identifiers. Provisional answer: P-4.",
           "id": "MAIL-0072-01",
           "prd": "0072",
           "sources": [
@@ -31,8 +31,11 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified",
-          "catalog_mapping_status": "pending-classification"
+          "status": "Conformance verified",
+          "catalog_mapping_status": "pending-classification",
+          "dispositions": [
+            "P-4"
+          ]
         },
         {
           "feature": "Protocol and extension conformance",
@@ -48,7 +51,7 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified",
+          "status": "Conformance verified",
           "catalog_mapping_status": "pending-classification"
         },
         {
@@ -65,7 +68,7 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified",
+          "status": "Conformance verified",
           "catalog_mapping_status": "pending-classification"
         },
         {
@@ -82,11 +85,11 @@
             "D",
             "R"
           ],
-          "status": "Proposed / unverified",
+          "status": "Conformance verified",
           "catalog_mapping_status": "pending-classification"
         }
       ],
-      "path": "Todo/0072-mail-baseline-and-parity-contract.md"
+      "path": "Done/0072-mail-baseline-and-parity-contract.md"
     },
     {
       "num": "0073",
@@ -1553,7 +1556,7 @@
           "org": "approved storage pool",
           "personal": "-",
           "rule": "single",
-          "test": "Validate atomic metadata/blob operations under supported provider; NFS compatibility decision, no unqualified shared-volume HA.",
+          "test": "Validate atomic metadata/blob operations under supported provider; NFS compatibility decision, no unqualified shared-volume HA. Provisional answer: P-1 (NFS is not supported).",
           "id": "MAIL-0079-12",
           "prd": "0079",
           "sources": [
@@ -1562,7 +1565,10 @@
             "F"
           ],
           "status": "Proposed / unverified",
-          "catalog_mapping_status": "pending-classification"
+          "catalog_mapping_status": "pending-classification",
+          "dispositions": [
+            "P-1"
+          ]
         },
         {
           "feature": "Mailbox file security and AppArmor equivalence",
@@ -3225,7 +3231,7 @@
           "org": "approved scope share only",
           "personal": "-",
           "rule": "resource",
-          "test": "Interoperate with reference fuzzy worker profile if approved; replay, failover and malicious peer fixtures.",
+          "test": "Interoperate with reference fuzzy worker profile if approved; replay, failover and malicious peer fixtures. Provisional answer: P-2 (no fuzzy exchange with Rspamd servers).",
           "id": "MAIL-0088-05",
           "prd": "0088",
           "sources": [
@@ -3233,7 +3239,10 @@
             "D"
           ],
           "status": "Proposed / unverified",
-          "catalog_mapping_status": "pending-classification"
+          "catalog_mapping_status": "pending-classification",
+          "dispositions": [
+            "P-2"
+          ]
         },
         {
           "feature": "Manual training and undo",
@@ -4072,7 +4081,7 @@
           "org": "configured quota/fairness",
           "personal": "-",
           "rule": "limit",
-          "test": "Reproduce workload with synthetic 10,200-mail/20-account existing suite plus explicit larger household/enterprise profiles, compare reference services under same hardware and disclose measured p95/p99.",
+          "test": "Reproduce workload with synthetic 10,200-mail/20-account existing suite plus explicit larger household/enterprise profiles, compare reference services under same hardware and disclose measured p95/p99. Provisional answer: P-7.",
           "id": "MAIL-0092-05",
           "prd": "0092",
           "sources": [
@@ -4082,7 +4091,10 @@
             "F"
           ],
           "status": "Proposed / unverified",
-          "catalog_mapping_status": "pending-classification"
+          "catalog_mapping_status": "pending-classification",
+          "dispositions": [
+            "P-7"
+          ]
         },
         {
           "feature": "Public test-domain dogfood",

@@ -1,0 +1,18 @@
+{
+  "advertised": [
+    "8BITMIME",
+    "AUTH",
+    "CHUNKING",
+    "DSN",
+    "ENHANCEDSTATUSCODES",
+    "PIPELINING",
+    "REQUIRETLS",
+    "SIZE",
+    "SMTPUTF8",
+    "STARTTLS"
+  ],
+  "mechanisms": [
+    "PLAIN",
+    "OAUTHBEARER"
+  ]
+}

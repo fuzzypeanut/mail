@@ -1,0 +1,9 @@
+{
+  "advertised": [
+    "8BITMIME",
+    "ETRN",
+    "PIPELINING",
+    "SIZE"
+  ],
+  "mechanisms": []
+}
