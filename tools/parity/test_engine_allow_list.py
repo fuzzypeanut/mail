@@ -3,6 +3,7 @@ synthetic data. Run: python -I tools/parity/test_engine_allow_list.py."""
 import contextlib
 import copy
 import io
+import json
 import pathlib
 import shutil
 import sys
@@ -318,6 +319,22 @@ class Rendered(unittest.TestCase):
         data["allow"]["identifiers"] = [e for e in data["allow"]["identifiers"] if e["id"] != "service_executable"]
         errors = allow_list.rendered_outside_allow_list(data, FIXTURES / "two-organizations" / "expected")[0]
         self.assertTrue(errors and all("dovecot:setting:service_executable, " + outside in e for e in errors), errors)
+
+    def test_the_cases_shared_with_mails_own_check_are_refused(self):
+        """tests/engine/allow-list-cases.json: Mail's own check (src/engine/a/allowed.rs, a unit test of the crate) is held
+        to the same cases, so the two readers agree on the fixture trees and on every planted violation."""
+        shared = json.loads((ROOT / "tests/engine/allow-list-cases.json").read_text())
+        self.assertGreaterEqual(len(shared["cases"]), 60)
+        self.assertLessEqual({"unlisted identifier", "low port", "include", "chroot", "key from the revision"}, {case["kind"] for case in shared["cases"]})
+        for case in shared["cases"]:
+            target = FIXTURES / shared["fixture"] / "expected" / case["path"]
+            before = target.read_text() if target.exists() else ""
+            if "find" in case:
+                self.assertEqual(before.count(case["find"]), 1, case["what"])
+                change = lambda text, case=case: text.replace(case["find"], case["replace"])
+            else:
+                change = case["append"]
+            self.assertNotEqual(self.changed(case["path"], change, shared["fixture"]), [], case["what"])
 
     def test_a_tree_that_is_not_a_revision_fails(self):
         self.assert_refused("extra/file", "x\n", "is not a revision of the three programs")

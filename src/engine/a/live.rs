@@ -198,6 +198,14 @@ async fn a_revision_the_checker_refuses_is_not_switched() {
         assert!(after.iter().all(|state| state.staged.iter().all(|staged| staged.revision != number)), "the refused revision is still staged: {after:?}");
         refused.push(json!({"program": program.directory(), "revision": number, "reason": answer.refused}));
     }
+    // E-4: a revision every program would take, with a setting outside the rendering allow-list (the transport would
+    // relay through another host). Mail itself does not stage it: no agent is asked, and nothing of it is on a volume.
+    let unlisted = good.clone().with("postfix/main.cf", &[good.files()["postfix/main.cf"].as_slice(), b"relayhost = peer.test\n"].concat());
+    let number = next(&binding).await;
+    assert_eq!(binding.apply(number, &unlisted).await, Applied::Refused, "a revision that sets an identifier outside the allow-list was applied");
+    let after = binding.reports().await.map(|state| state.expect("an agent answers"));
+    assert_eq!(after, before, "a revision outside the allow-list changed what an agent reports");
+    refused.push(json!({"program": "postfix", "revision": number, "reason": "outside the rendering allow-list, refused by Mail before staging"}));
     // What is not a revision at all is refused before any checker runs.
     let number = next(&binding).await;
     let file = |path: &str, bytes: &[u8]| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) };

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
 use tokio_rustls::TlsConnector;
 use crate::engine::Domain;
-use super::{render::{Deployment, Host, Program, Revision}, wire::{self, Answer, Request, State}};
+use super::{allowed, render::{Deployment, Host, Program, Revision}, wire::{self, Answer, Request, State}};
 
 /// The order of a switch. The store first, so that a mailbox exists before the transport takes mail for it.
 pub const ORDER: [Program; 3] = [Program::Dovecot, Program::Rspamd, Program::Postfix];
@@ -107,6 +107,14 @@ impl Binding {
     /// Stages a revision everywhere and, only then, switches to it.
     pub async fn apply(&self, number: u64, revision: &Revision) -> Applied {
         let hash = revision.hash();
+        // E-4: nothing that sets or names an identifier outside the rendering allow-list leaves Mail. The agents'
+        // checkers and the reader of CI come after this, not instead of it.
+        let outside = allowed::outside(revision);
+        if !outside.is_empty() {
+            // The count only: a reason quotes the line it could not read, and a line can hold an address.
+            eprintln!("engine a: revision {number} is not staged: {} departures from the rendering allow-list", outside.len());
+            return Applied::Refused
+        }
         let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
             self.stage(Program::Rspamd, number, &hash, revision));
         if !(transport && store && filter) {

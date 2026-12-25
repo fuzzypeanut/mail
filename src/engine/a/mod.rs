@@ -20,6 +20,7 @@
 //! adds to mail it hands over itself.
 #![allow(dead_code)]
 
+pub mod allowed;
 pub mod mailer;
 pub mod render;
 pub mod revision;
