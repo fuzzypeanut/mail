@@ -568,7 +568,7 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
     // Sorted, each symbol once, each a result of one of the three checks, each weight a small whole number.
     assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0), "sorted and without a repeat");
     for (symbol, weight) in table {
-        assert!(["R_SPF_", "R_DKIM_", "DMARC_"].iter().any(|check| symbol.starts_with(check)), "{symbol}");
+        assert!(["R_SPF_", "R_DKIM_", "DMARC_"].iter().any(|check| symbol.starts_with(check)) || symbol == rspamd::DMARC_UNDECIDED, "{symbol}");
         assert!(symbol.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') && weight <= 8, "{symbol} {weight}");
     }
     let weight = |symbol: &str| table.iter().find(|(name, _)| *name == symbol).unwrap_or_else(|| panic!("{symbol} is not scored")).1;
@@ -583,6 +583,14 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
     assert!(weight("DMARC_POLICY_REJECT") < low && weight("DMARC_POLICY_REJECT") + weight("R_SPF_FAIL") >= low);
     let softfail = weight("DMARC_POLICY_SOFTFAIL") + weight("R_SPF_FAIL") + weight("R_DKIM_REJECT");
     assert!(softfail >= high && softfail < medium);
+    // A lookup that fails is never better for the sender than the worst answer it could have brought: no weight of
+    // nothing for it, and the same weight as that answer. A domain whose name servers answer nothing at all is junk
+    // at every setting, as a domain is that publishes "nobody sends for us" and a reject policy.
+    assert_eq!(weight("R_SPF_DNSFAIL"), weight("R_SPF_FAIL"));
+    assert_eq!(weight("R_DKIM_TEMPFAIL"), weight("R_DKIM_REJECT"));
+    assert_eq!(weight(rspamd::DMARC_UNDECIDED), weight("DMARC_POLICY_REJECT"));
+    for failed in ["R_SPF_DNSFAIL", "R_DKIM_TEMPFAIL", rspamd::DMARC_UNDECIDED] { assert!(weight(failed) > 0, "{failed}") }
+    assert!(weight("R_SPF_DNSFAIL") + weight(rspamd::DMARC_UNDECIDED) >= low);
     for name in names() {
         let rendered = render(&fixture(&name)).unwrap();
         let filter = text(&rendered, "rspamd/rspamd.conf");
@@ -596,7 +604,10 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
         assert_eq!(filter.matches("group \"").count(), 1, "{name}");
         assert!(filter.contains("group \"policies\" {\n  symbols {\n"), "{name}");
         // The checks that are on, and nothing that sends a report or loads the program's bundled rules.
-        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n}\n"), "{name}");
+        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        // The DMARC check's undecided result is the one result that is renamed, and no check that owns that name is on.
+        assert_eq!(filter.matches("\"ARC_").count(), 2, "{name}");
+        assert!(!filter.contains("\narc {"), "{name}");
         for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
     }
     // The setting moves the threshold and nothing else.

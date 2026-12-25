@@ -1,7 +1,7 @@
 # Engine A test harness (PRD 0093, order step 8, pieces 8d and 8c)
 
 Test code only. It starts the three Engine A workloads from the generated Compose definition, next to a synthetic
-peer mail server and a test resolver, on one internal Docker network, runs ten smoke cases and takes everything
+peer mail server and a test resolver, on one internal Docker network, runs eleven smoke cases and takes everything
 down again. The workloads run the revision that Mail's renderer returns for a settings fixture, and then (piece 8c)
 the revisions that Mail's own Engine A adapter renders and the agents stage. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
 
@@ -66,9 +66,10 @@ about three):
   publishes a reject policy is filed in Junk with `$fp_spam`; mail the peer signs reaches the inbox unmarked; each
   blocked sender of the fixture is filed once by each recipient's own lists, with the keyword of every level that
   blocks it; a spam header the sender wrote itself decides nothing, whether it says yes on signed mail or no on
-  forged mail.
+  forged mail; mail in the name of a domain for which the test resolver fails every query is filed in Junk.
 - **The filter's verdicts** (`harness.sh verdict`): the filter's own log must give SPF fail and the DMARC reject
-  policy for the forged message, and SPF, DKIM and DMARC passes with a sum of 0 for the signed one.
+  policy for the forged message, SPF, DKIM and DMARC passes with a sum of 0 for the signed one, and the failed SPF
+  and DMARC lookups for the message of `unreachable.test`, which the resolver's query log shows as server failures.
 - **The filter taken away** (`harness.sh stop filter`, the case `without-the-filter-mail-is-deferred`,
   `harness.sh start filter`): temporary errors, nothing delivered or sent, and delivery again afterwards.
 - The queue is empty afterwards. The hardening profile as the runtime reports it (`harness.sh profile`: user,
@@ -96,14 +97,14 @@ about three):
 - SIGKILL of all three workloads again: each agent starts its program with the revision Mail put in force.
 - `--measure` ([measure.sh](measure.sh)): Postfix with each of its five capabilities removed in turn, on the used
   queue volume and on a new one.
-- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same ten smoke cases with test-only openings beside it. See below.
+- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same eleven smoke cases with test-only openings beside it. See below.
 
 ## Helm
 
 `tests/signed/k3s.sh` already runs a local K3s, so there is a Helm leg, with the same K3s image: [helm.sh](helm.sh). The
 node is a privileged container, as in that suite, on the internal test network only. It gets Postfix from the registry
 in that network and the two published images, checked by digest, from the Docker engine. **Mail flows on K3s, and the
-same ten smoke cases pass there as on Compose**, from the same `smoke.py` and `peer.py`.
+same eleven smoke cases pass there as on Compose**, from the same `smoke.py` and `peer.py`.
 
 **What the chart does** (deploy/engine-a, generated; PRD 0093, order step 8, "Mail on Kubernetes"). The workloads are
 called `postfix`, `dovecot` and `rspamd`, as on Compose, and a revision connects to those names. The store and the

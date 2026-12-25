@@ -12,6 +12,7 @@ from client import *
 
 RESOLVER = os.environ["TARGET_RESOLVER"]
 FORGED = "forged.test"   # tool.py publishes it: no host may send for it, and its policy is to reject
+UNREACHABLE = "unreachable.test"   # tool.py makes the test resolver fail every query for it
 # The mailboxes the cases use: the first two organizations of the accounts file of the settings fixture that was
 # rendered, the first mailbox of each, and the second where there is one.
 ACCOUNTS = list(accounts(os.environ.get("ENGINE_A_ACCOUNTS", "/accounts.txt")).values())
@@ -259,6 +260,23 @@ def forged():
     expect(header == "Yes", f"the filed message does not carry the filter's header: {header!r}")
     expect("$fp_spam" in flags, f"the filed message does not carry Mail's spam keyword: {flags}")
     note_subject("forged", subject)
+    return {"accepted": sent["code"], "folder": "Junk", "flags": flags, "x_spam": header, "subject": subject}
+
+
+@case("mail-of-a-domain-whose-lookups-fail-is-filed-as-junk")
+def unreachable():
+    """Mail in the name of a synthetic domain whose name servers do not answer (the test resolver fails every query
+    for it), so that neither SPF nor DMARC can be decided, is not delivered as if nothing spoke against it: it is
+    accepted and filed in Junk with the filter's header and the spam keyword. The runner reads the cause from the
+    filter's log, and that the resolver did answer "server failure"."""
+    subject = f"smoke-unreachable-{TAG}"
+    sent = peer_sends([NOAH[0]], subject, sender=f"billing@{UNREACHABLE}")
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and not sent.get("signed"), f"the message was not taken for filing: {sent}")
+    expect(copies(NOAH, subject, folder="Junk") == 1, "mail of a domain whose lookups fail is not in Junk exactly once")
+    expect(copies(NOAH, subject, wait=0) == 0, "mail of a domain whose lookups fail is in the inbox")
+    flags, header = held(NOAH, subject, "Junk")
+    expect(header == "Yes" and "$fp_spam" in flags, f"the filed message carries {header!r} and {flags}")
+    note_subject("unreachable", subject)
     return {"accepted": sent["code"], "folder": "Junk", "flags": flags, "x_spam": header, "subject": subject}
 
 
