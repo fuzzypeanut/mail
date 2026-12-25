@@ -9,6 +9,7 @@
 #                      the test keys, the resolver's zone and query log, the peer's mail, target.env
 #   ENGINE_A_REVISION  the revision directory the workloads run: what the renderer's writer wrote (tests/engine-a.sh
 #                      renders the two-organization settings fixture; there is no hand-written revision)
+#   ENGINE_A_SENDERS   the blocked senders of the settings fixture (senders.txt), for the smoke case that uses them
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART | restart PART | stop PART | start PART | settle |
@@ -111,6 +112,7 @@ case ${1:-} in
     docker info --format '{{.DriverStatus}}' | grep -q io.containerd.snapshotter \
       || fail "the Docker engine does not use the containerd image store; without it the harness would need a published registry port, which it never opens"
     mkdir -p "$state/dns" "$state/peer" "$state/secrets" "$state/out"
+    cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
       python -I -B /mail/tests/engine-a/tool.py plan /input >"$state/plan.env"
     # shellcheck disable=SC1091

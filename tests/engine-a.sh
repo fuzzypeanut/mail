@@ -41,7 +41,9 @@ fixture=${ENGINE_A_FIXTURE:-two-organizations}
 accounts=$(realpath "${ENGINE_A_ACCOUNTS:-tests/engine/render-fixtures/$fixture/accounts.txt}")
 work=$(mktemp -d)
 id=mail-engine-a-test-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-export ENGINE_A_ID=$id ENGINE_A_STATE=$work/state ENGINE_A_ACCOUNTS=$accounts
+senders=$work/senders.txt
+cat "$(dirname "$accounts")/senders.txt" >"$senders" 2>/dev/null || : >"$senders"
+export ENGINE_A_ID=$id ENGINE_A_STATE=$work/state ENGINE_A_ACCOUNTS=$accounts ENGINE_A_SENDERS=$senders
 user="$(id -u):$(id -g)"
 started=
 cleanup() {
@@ -63,7 +65,7 @@ trap cleanup EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 smoke() { # the smoke cases, or the ones named, in a client container on the test network
   docker run --rm --name "$id-client" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
-    --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" \
+    --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B /harness/smoke.py "$@"
 }
 
@@ -177,4 +179,4 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 8 smoke cases on Compose with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+echo "PASS the Engine A harness: 9 smoke cases on Compose with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"

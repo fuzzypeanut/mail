@@ -25,7 +25,7 @@ transport=$id-postfix-1
 image=$(docker inspect -f '{{.Config.Image}}' "$transport")
 smoke() { # smoke CASE...: exit code of the cases, their lines in the measurement's log
   docker run --rm --name "$id-client" --network "$net" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
-    --tmpfs /tmp:size=16m --env-file "$state/target.env" -v "$here:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$state/peer:/peer" -v "$state/out/measure:/out" \
+    --tmpfs /tmp:size=16m --env-file "$state/target.env" -v "$here:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$state/senders.txt:/senders.txt:ro" -v "$state/peer:/peer" -v "$state/out/measure:/out" \
     "$python" python -I -B /harness/smoke.py "$@" >>"$state/out/measure/smoke.txt" 2>&1
 }
 answers() { # the two SMTP listeners greet within 20 seconds

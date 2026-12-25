@@ -264,6 +264,32 @@ def signed():
     return {"accepted": sent["code"], "folder": "INBOX", "flags": flags, "x_spam": header, "subject": subject}
 
 
+@case("blocked-senders-are-filed-by-each-recipients-lists")
+def blocked():
+    """For each blocked sender of the settings fixture the peer sends one message to a recipient in each organization
+    in one SMTP session. A copy whose recipient has the sender on the server's, the organization's or the own list is
+    in Junk with the keyword of that level and no other; a copy whose recipient's lists do not name the sender is in
+    the inbox, whatever the other organization's lists say."""
+    out, levels = {}, {"$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal", "$fp_spam"}
+    known = {a[0]: a for a in ACCOUNTS}
+    with open("/senders.txt") as f:
+        lines = [l.split() for l in f if l.strip() and not l.startswith("#")]
+    expect(lines, "the settings fixture has no list of blocked senders (senders.txt)")
+    for number, (sender, *wanted) in enumerate(lines):
+        wanted = dict(w.split("=", 1) for w in wanted)
+        subject = f"smoke-blocked-{number}-{TAG}"
+        sent = peer_sends(list(wanted), subject, sender=sender)
+        expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and set(sent["recipients"].values()) == {250}, f"mail from {sender} was not taken: {sent}")
+        for address, keyword in wanted.items():
+            folder, other = ("INBOX", "Junk") if keyword == "-" else ("Junk", "INBOX")
+            expect(copies(known[address], subject, folder=folder) == 1, f"{address} does not hold the mail of {sender} in {folder}")
+            expect(copies(known[address], subject, folder=other, wait=0) == 0, f"{address} holds the mail of {sender} in {other} too")
+            flags, header = held(known[address], subject, folder)
+            expect(levels & set(flags) == ({keyword} - {"-"}), f"the copy of {address} from {sender} carries {flags}, expected {keyword}")
+            out[f"{sender} -> {address}"] = f"{folder} {keyword}"
+    return out
+
+
 @case("without-the-filter-mail-is-deferred")
 def filter_down():
     """Run by the runner while the filter is stopped: the transport answers the peer and a signed-in member with a

@@ -240,7 +240,17 @@ def zone(plan_path, secrets, out, transport_address, peer_address):
     for pair in filter(None, values["PLAN_DKIM"].split(",")):
         domain, selector = pair.split(":")
         records["%s._domainkey.%s" % (selector, domain)] = {"TXT": [key(pathlib.Path(secrets, "dkim", selector + ".pub.der"))]}
-    zones = sorted(set(domains) | {PEER, FORGED})
+    zones = set(domains) | {PEER, FORGED}
+    # The domains of the fixture's blocked senders are zones with no record: they publish nothing, so the filter has
+    # nothing against their mail, and what files it is the recipient's lists alone.
+    senders, kept = pathlib.Path(plan_path).with_name("senders.txt"), set(zones)
+    for line in senders.read_text().splitlines() if senders.is_file() else []:
+        if line.strip() and not line.startswith("#"):
+            domain = line.split()[0].rsplit("@", 1)[-1]
+            if not DOMAIN.match(domain) or any(domain == z or domain.endswith("." + z) or z.endswith("." + domain) for z in kept):
+                fail("the sender list names %s, which is not a synthetic domain of its own" % domain)
+            zones.add(".".join(domain.split(".")[-2:]))
+    zones = sorted(zones)
     if not all(DOMAIN.match(z) for z in zones):
         fail("the test resolver serves synthetic .test zones only")
     temporary = pathlib.Path(out + ".tmp")

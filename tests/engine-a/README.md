@@ -1,11 +1,11 @@
 # Engine A test harness (PRD 0093, order step 8, piece 8d)
 
 Test code only. It starts the three Engine A workloads from the generated Compose definition, next to a synthetic
-peer mail server and a test resolver, on one internal Docker network, runs five smoke cases and takes everything
-down again. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
+peer mail server and a test resolver, on one internal Docker network, runs nine smoke cases and takes everything
+down again. The workloads run the revision that Mail's renderer returns for a settings fixture. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
 
-**What it is not.** It is not the first-slice transcript suite (E-9 to E-23): five smoke cases show that the harness
-works, on a hand-written [fixture revision](fixture/README.md). There is no renderer, agent or lease in it, and
+**What it is not.** It is not the first-slice transcript suite (E-9 to E-23): the smoke cases show that the harness
+and the rendered configuration work together at protocol level. There is no agent, lease or Mail service in it, and
 nothing here approves, publishes or exposes anything.
 
 ## What a run starts
@@ -17,14 +17,18 @@ Everything is named `mail-engine-a-test-<random>…` and removed at the end. The
 |---|---|
 | `…-postfix-1`, `…-dovecot-1`, `…-rspamd-1` | The workloads, from the Compose file that `tools/engine/definitions.py generate --image-record` writes for this run. Unchanged images, by digest. |
 | `…-registry` | A registry inside the test network, pinned by digest, storage in memory. Only the Postfix image built by this run is pushed to it. |
-| `…-dns` | [dns.py](dns.py) at 192.0.2.53: answers only for `example.test`, `second.test` and `peer.test`, refuses every other name, has no upstream, logs every query. |
-| `…-peer` | [peer.py](peer.py) at 192.0.2.25 (`peer.test`): receives mail for `peer.test` with STARTTLS and verifies DKIM against the test resolver ([dkim.py](dkim.py)); sends mail in on request. |
+| `…-dns` | [dns.py](dns.py) at 192.0.2.53: answers only for the hosted domains, `peer.test`, `forged.test` and the empty zones of the fixture's blocked senders, refuses every other name, has no upstream, logs every query. |
+| `…-peer` | [peer.py](peer.py) at 192.0.2.25 (`peer.test`): receives mail for `peer.test` with STARTTLS and verifies DKIM against the test resolver ([dkim.py](dkim.py)); sends mail in on request, signed with its own DKIM key when it is in its own name. |
 | `…-client` | [smoke.py](smoke.py), for the length of the cases. |
 | `…-k3s` | Only with `--helm`: a K3s node on the same network ([helm.sh](helm.sh)). |
 
 Order of `harness.sh up`, each step failing the run:
 
-1. The revision is read ([tool.py](tool.py) `plan`). Refused: a path under `/secrets/`, a name outside `.test`, a
+0. `tests/engine-a.sh` builds the Dockerfile stage `engine-a-rendered`, whose test entry point writes what the
+   renderer returns for `tests/engine/render-fixtures/two-organizations/settings.json`, copies the tree out and
+   compares it byte for byte with the checked-in expected tree. The renderer itself writes no file.
+1. The revision is read ([tool.py](tool.py) `plan`). Refused: key material in the revision, a key read from
+   anywhere but the workload's own operator secret (`/secrets/tls`, `/secrets/dkim`), a name outside `.test`, a
    listener at or below port 1023.
 2. The Postfix image is built from the pinned inputs of the lock, pushed from inside the test network to the registry
    there ([push.py](push.py)) and recorded with `images.py record`. The digest the registry reports must be the one
@@ -34,7 +38,9 @@ Order of `harness.sh up`, each step failing the run:
    started differs from the checked one in the project name only. They run again before every start, also after
    `kill` and `restart`.
 4. The three revision volumes are filled (the revision under `/revision/revisions/<hash>`, `current` pointing at
-   it, test keys under `/revision/secrets`), then the workloads start.
+   it, with the modes the renderer states) and each workload's operator secret gets its run-time test keys. No key
+   goes into a revision volume. The free space of the queue volume is measured against the profile. Then the
+   workloads start.
 5. **The digests of the running workloads are read from the runtime** and compared with the lock and the image record.
 
 The image reaches Compose without a published registry port because Docker's containerd image store keeps the
@@ -43,16 +49,24 @@ that does not hold.
 
 ## Checks of a run
 
-`bash tests/engine-a.sh` (about two minutes; `--helm` adds about one, `--measure` about three):
+`bash tests/engine-a.sh` (about three minutes once the test stage is built; `--helm` adds about one, `--measure`
+about three):
 
-- Self-tests of the resolver, the DKIM verifier and the revision reader ([test_harness.py](test_harness.py)).
+- Self-tests of the resolver, the DKIM verifier and signer, the revision reader and the reader of the filter's log
+  ([test_harness.py](test_harness.py)).
 - **Refusals before start**, each leaving no workload and no volume: an image with another digest, by tag, from
-  another repository, a published port, an added capability, a host path, and a revision that reads keys from a
-  path no workload mounts.
+  another repository, a published port, an added capability, a host path, an operator secret mounted for writing,
+  and a revision that reads a key from inside the revision, holds key material or reads another workload's secret.
 - **Smoke cases** ([smoke.py](smoke.py)): the peer delivers to a mailbox in each organization and the message is read
   over IMAP with TLS, by its recipient only; one session with a recipient in each organization; a signed-in member
   submits a reply and the peer receives it with a DKIM signature it verifies; an outsider cannot relay, sign in
-  without TLS, or send as another member; nothing leaves the network.
+  without TLS, or send as another member; nothing leaves the network; unsigned mail in the name of a domain that
+  publishes a reject policy is filed in Junk with `$fp_spam`; mail the peer signs reaches the inbox unmarked; each
+  blocked sender of the fixture is filed by each recipient's own lists.
+- **The filter's verdicts** (`harness.sh verdict`): the filter's own log must give SPF fail and the DMARC reject
+  policy for the forged message, and SPF, DKIM and DMARC passes with a sum of 0 for the signed one.
+- **The filter taken away** (`harness.sh stop filter`, the case `without-the-filter-mail-is-deferred`,
+  `harness.sh start filter`): temporary errors, nothing delivered or sent, and delivery again afterwards.
 - The queue is empty afterwards. The hardening profile as the runtime reports it (`harness.sh profile`: user,
   capabilities in force, read-only root, no gain of privilege, seccomp, limits, mounts) equals
   [hardening.json](../../deploy/engine-a/hardening.json).
@@ -75,25 +89,20 @@ and the two published images, checked by digest, from the Docker engine.
 **Mail does not flow on Helm, so the smoke cases run on Compose only.** The chart's policy allows traffic among the
 three workloads and nothing else: no name lookup, no peer, no client. Its Services are named
 `mail-engine-a-<program>`, while a revision names `dovecot` and `rspamd`. Postfix greets and then cannot find its
-filter. Closing that needs a decision on the chart (names, a resolver, a route for the test peer), which is not test
+filter. The keys reach the pods as three Kubernetes Secrets, which the leg makes from the run's test keys. Closing that needs a decision on the chart (names, a resolver, a route for the test peer), which is not test
 code.
 
-## Plugging in the renderer (piece 8b)
+## Another settings fixture or revision
 
-`ENGINE_A_REVISION=DIRECTORY ENGINE_A_ACCOUNTS=FILE bash tests/engine-a.sh`. The accounts file lists address,
-credential and organization of the mailboxes the cases sign in to. The two-organization tree of the renderer branch
-passed all five cases with two changes. Without the first the harness refuses it; the second was measured on the fixture:
-
-1. **Keys.** The renderer writes `/secrets/tls/{key,cert}.pem` and `/secrets/dkim/NAME.key`. The definitions mount
-   no `/secrets`. Either the definitions get a secrets mount (a change to `definitions.py` and `hardening.json`), or
-   the renderer writes `/revision/secrets/…`, which is where this harness puts its test keys. The harness refuses a
-   revision that names `/secrets/`, with this explanation.
-2. **Dovecot under the profile.** See [the fixture](fixture/README.md), point 2: the loader lines, or a listed
-   `SYS_CHROOT` exception.
+`ENGINE_A_FIXTURE=NAME` renders `tests/engine/render-fixtures/NAME`, which must have an `accounts.txt` (address,
+credential and organization of the mailboxes the cases sign in to, in two organizations) and may have a
+`senders.txt`. `ENGINE_A_REVISION=DIRECTORY ENGINE_A_ACCOUNTS=FILE` runs a tree the renderer's writer left
+elsewhere, with its modes and `revision.sha256`.
 
 The harness stages a revision the way the agent (piece 8c) will have to: files readable by the workload's user,
-`current` switched atomically. Scripts and configuration get mode 0640 rather than 0440 because Pigeonhole gives
-the directories it makes the mode of the script it runs.
+`current` switched atomically, keys in the workload's operator secret and nowhere else. Dovecot's and Rspamd's
+files get mode 0640 rather than 0440 because Pigeonhole gives the directories it makes the mode of the script it
+runs; the renderer states these modes (`staging` in `src/engine/a/render`).
 
 ## Plugging in the transcript suites (E-9 to E-23)
 
@@ -109,6 +118,7 @@ own should be used. What differs from the reference target, and what the suites 
   DKIM result in `peer/received`.
 - Postfix finds `peer.test` through Docker's own resolver on the network (the peer's alias), not through the test
   resolver. Rspamd and the peer use the test resolver.
+- `stop PART`, `start PART` and `verdict SUBJECT [SYMBOL ...]` are this harness's own verbs.
 
 ## Limits to know
 
