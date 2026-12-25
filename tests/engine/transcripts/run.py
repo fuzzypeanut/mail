@@ -11,8 +11,9 @@ for name in names:
     out = {"case": name, "about": " ".join(CASES[name].__doc__.split())}
     start = time.time()
     try:
-        observation, info = CASES[name]()
+        observation, info, *acceptance = CASES[name]()
         out["observation"], out["info"] = json.loads(json.dumps(observation)), info
+        if acceptance: out["acceptance"] = acceptance[0]   # judged apart from the comparison with the oracle
     except Exception:
         out["error"] = traceback.format_exc()
     out["seconds"] = round(time.time() - start, 1)

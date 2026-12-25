@@ -1,7 +1,9 @@
-"""The cases of the transcript suite. Each returns (observation, info).
+"""The cases of the transcript suite. Each returns (observation, info), or (observation, info, acceptance).
 
 The observation is what is compared between targets: reply codes, counts and yes/no facts, never reply text, queue
 identifiers, UIDVALIDITY values or timings. The info is for the reader of a run and is never compared.
+The acceptance part holds measurements for a product requirement that is judged apart from the oracle's behaviour
+(compare.py): today the times of 0093 E-16 in the two access cases.
 The cases come from the audit of the Mailhold snapshot (PRD 0094); they contain no Mailhold code and name no Mailhold
 interface. A case docstring is the case's description in the expected file.
 """
@@ -439,9 +441,11 @@ def imap_concurrent():
 def kill_burst():
     """Eight clients deliver, every second message to two recipients, while parts of the target are killed with SIGKILL
     and started again: the transport, then the store, then both, in every cycle. Afterwards every message that was
-    acknowledged with 250 is counted per recipient. No acknowledged delivery may be lost. The number of duplicated
-    deliveries is recorded as information and not compared: it depends on the instant of each kill. This is a process
-    kill: it says nothing about power loss."""
+    acknowledged with 250 is counted per recipient. Observation, compared with the oracle: no acknowledged delivery is
+    lost. The number of duplicated deliveries is information about the target and is not compared: it depends on the
+    instant of each kill. It is not product acceptance. The zero-duplicate target of PRD 0094 H-6 is a separate
+    acceptance objective, which this case does not test and does not replace. This is a process kill: it says nothing
+    about power loss."""
     cycles = int(os.environ.get("TRANSCRIPTS_KILL_CYCLES") or 2)
     plan = tuple((os.environ.get("TRANSCRIPTS_KILL_PLAN") or "transport,store,all").split(","))
     acked, counts, lock = {}, dict(refused=0, connection_errors=0), threading.Lock()
@@ -499,36 +503,128 @@ def kill_burst():
     return obs, info
 
 
+OBSERVED_FOR, EVERY = 8.0, 0.1   # seconds: how long the sessions are watched after the verb, and the polling interval
+
+class Watched:
+    """One session that was open before the verb, and the monotonic instant at which the target ended it."""
+    def __init__(self, user):
+        self.c = Imap(user, timeout=10); self.c.cmd('SELECT "INBOX"')
+        self.closed_at, self.problem, self.tag = None, None, None
+    def ended(self):
+        if self.closed_at is None: self.closed_at = time.monotonic()
+
+def keep_commanding(w, stop, command):
+    """Issues one command every EVERY seconds until the target ends the session or the observation stops."""
+    n = 0
+    while not stop.is_set():
+        n += 1
+        try: command(w.c, n)
+        except (socket.timeout, TimeoutError): w.problem = "a command got no answer in 10 seconds"; return
+        except (OSError, ssl.SSLError): w.ended(); return
+        stop.wait(EVERY)
+
+def stay_in_idle(w, stop, ready):
+    """Enters IDLE and sends nothing more. The session is ended when the target says BYE or closes the connection."""
+    c = w.c
+    try:
+        c.n += 1; w.tag = f"t{c.n}".encode()
+        c.s.sendall(w.tag + b" IDLE\r\n"); c.s.settimeout(0.2)
+        while True:
+            while b"\n" in c.buf:
+                line, c.buf = c.buf.split(b"\n", 1)
+                if line.startswith(b"+"): ready.set()
+                elif line.upper().startswith(b"* BYE"): w.ended(); return
+                elif line.startswith(w.tag + b" "): w.problem = "IDLE was not accepted: " + line.decode("latin1").strip(); return
+            if stop.is_set(): return
+            try: d = c.s.recv(65536)
+            except (socket.timeout, TimeoutError): continue
+            if not d: w.ended(); return
+            c.buf += d
+    except (OSError, ssl.SSLError): w.ended()
+    finally: ready.set()
+
+def leave_idle(w):
+    c = w.c; c.s.settimeout(10); c.s.sendall(b"DONE\r\n")
+    while not c._line().encode("latin1").startswith(w.tag + b" "): pass
+    return c.cmd("NOOP")[0]
+
 def access_after(user, verb):
-    s = Imap(user); s.cmd('SELECT "INBOX"'); s.append("INBOX", f"access-{TAG}", to=user[0])
-    start = time.time()
-    code, _ = control(verb, user[0])
-    refused_after = None
-    for _ in range(40):
-        try:
-            x = Imap(user, login=False); st = x.cmd(f'LOGIN "{user[0]}" "{user[1]}"')[0]; x.close()
-            if st != "OK": refused_after = time.time() - start; break
-        except (OSError, ssl.SSLError): pass
-        time.sleep(0.2)
-    time.sleep(max(0, 6 - (time.time() - start)))
-    def attempt(fn):
-        try: return fn()
+    """Three sessions are open before the verb: one in IDLE, one that fetches and one that appends, every EVERY seconds.
+    All times are on the monotonic clock, from the moment the adapter's verb returned to the case. That moment is seen
+    at most about 10 ms late (the answer file is polled every 5 ms), and a closure or refusal is seen at most EVERY
+    seconds late, except in IDLE, where it is seen at once.
+
+    Returns three things. The observation is what the target did, without any time: it is compared with the oracle.
+    The information holds the measured times. The acceptance part hands the same times to the comparison, which
+    applies the 5 second bound of 0093 E-16 to a target that declares itself an engine under test, and to no other."""
+    if E.get("TARGET_BOUND_E16") not in ("true", "false"):
+        raise RuntimeError("the target declares neither TARGET_BOUND_E16=true (an engine under test) nor TARGET_BOUND_E16=false (the oracle)")
+    sessions = {name: Watched(user) for name in ("idle", "fetching", "appending")}
+    sessions["appending"].c.append("INBOX", f"access-{TAG}", to=user[0])
+    stop, ready = threading.Event(), threading.Event()
+    def fetch(c, n): c.cmd("UID FETCH 1:* (FLAGS)")
+    def append(c, n): c.append("INBOX", f"access-{TAG}-{n}", to=user[0])
+    threads = [threading.Thread(target=stay_in_idle, args=(sessions["idle"], stop, ready)),
+               threading.Thread(target=keep_commanding, args=(sessions["fetching"], stop, fetch)),
+               threading.Thread(target=keep_commanding, args=(sessions["appending"], stop, append))]
+    [t.start() for t in threads]
+    try:
+        if not ready.wait(15) or sessions["idle"].problem or sessions["idle"].closed_at is not None:
+            raise RuntimeError("no session in IDLE before the verb: " + str(sessions["idle"].problem))
+        time.sleep(0.5)   # the two other sessions are at work before the verb
+        asked = time.monotonic()
+        code, _ = control(verb, user[0], poll=0.005)
+        returned = time.monotonic()
+        refused_at = refused_attempt_started = None
+        attempts = 0
+        while time.monotonic() - returned < OBSERVED_FOR and refused_at is None:
+            began = time.monotonic(); attempts += 1
+            try:
+                x = Imap(user, login=False, timeout=6); st = x.cmd(f'LOGIN "{user[0]}" "{user[1]}"')[0]; answered = time.monotonic(); x.close()
+                if st != "OK": refused_at, refused_attempt_started = answered, began
+            except (OSError, ssl.SSLError): pass
+            time.sleep(max(0, EVERY - (time.monotonic() - began)))
+        time.sleep(max(0, OBSERVED_FOR - (time.monotonic() - returned)))
+    finally:
+        stop.set(); [t.join() for t in threads]
+    problems = {name: w.problem for name, w in sessions.items() if w.problem}
+    if problems: raise RuntimeError(f"a watched session could not be measured: {problems}")
+    def seconds(at): return None if at is None else round(max(0.0, at - returned), 3)   # 0.0: at or before the verb's return
+    def at_the_end(name, probe):
+        w = sessions[name]
+        if w.closed_at is not None: return "closed"
+        try: return probe(w)
         except (OSError, ssl.SSLError): return "closed"
-    obs = {"adapter_exit": code, "new_sign_in_refused_within_5_seconds": refused_after is not None and refused_after <= 5,
-           "open_session_6_seconds_later": {"fetch": attempt(lambda: s.cmd("UID FETCH 1:* (FLAGS)")[0]),
-                                            "append": attempt(lambda: s.append("INBOX", f"access-late-{TAG}", to=user[0])[0])}}
-    try: s.s.close()
-    except OSError: pass
-    return obs, {"new_sign_in_refused_after_seconds": None if refused_after is None else round(refused_after, 2)}
+    measured = {"first_refused_new_sign_in": seconds(refused_at), "idle_session_closed": seconds(sessions["idle"].closed_at),
+                "fetching_session_closed": seconds(sessions["fetching"].closed_at), "appending_session_closed": seconds(sessions["appending"].closed_at)}
+    obs = {"adapter_exit": code, "new_sign_in_refused": refused_at is not None,
+           "open_sessions_at_the_end_of_the_observation": {
+               "idle": at_the_end("idle", leave_idle),
+               "fetching": at_the_end("fetching", lambda w: w.c.cmd("UID FETCH 1:* (FLAGS)")[0]),
+               "appending": at_the_end("appending", lambda w: w.c.append("INBOX", f"access-late-{TAG}", to=user[0])[0])}}
+    for w in sessions.values():
+        try: w.c.s.close()
+        except OSError: pass
+    info = {"seconds_from_the_verbs_return": measured, "observed_for_seconds": OBSERVED_FOR, "polled_every_seconds": EVERY,
+            "the_refused_sign_in_was_started_after_seconds": seconds(refused_attempt_started), "sign_in_attempts": attempts,
+            "the_verb_took_seconds": round(returned - asked, 3), "target_declares_bound_e16": E["TARGET_BOUND_E16"]}
+    return obs, info, {"E-16": {"seconds_from_the_verbs_return": measured, "observed_for_seconds": OBSERVED_FOR}}
 
 @case("access-after-disable")
 def access_after_disable():
     """An account is disabled in the place the target keeps its accounts, and nothing else is done (the adapter's
-    "disable"). A new sign-in, and a session that was already open, six seconds later."""
+    "disable"). Observation, compared with the oracle: whether a new sign-in is refused, and whether a session in IDLE,
+    one that fetches and one that appends are still open 8 seconds later. The times to the first refusal and to each
+    closure are measured on a monotonic clock from the verb's return and are information. Product acceptance is
+    separate: the 5 second bound of 0093 E-16 is applied to those times only for a target that declares
+    bound_e16=true, never for the oracle."""
     return access_after(CAROL, "disable")
 
 @case("access-after-revoke")
 def access_after_revoke():
-    """An account's access is ended with everything the target offers for that (the adapter's "revoke"), as 0093 E-16
-    asks: a new sign-in is refused and an open session is ended within 5 seconds."""
+    """An account's access is ended with everything the target offers for that (the adapter's "revoke"). Observation,
+    compared with the oracle: whether a new sign-in is refused, and whether a session in IDLE, one that fetches and one
+    that appends are still open 8 seconds later. The times to the first refusal and to each closure are measured on a
+    monotonic clock from the verb's return and are information. Product acceptance is separate: the 5 second bound of
+    0093 E-16 is applied to those times only for a target that declares bound_e16=true, never for the oracle."""
     return access_after(DAVE, "revoke")

@@ -88,8 +88,8 @@ Added with H-3. The audit judged several results against an assumption, not agai
 
 | Case | Audit's assumption | The oracle |
 | --- | --- | --- |
-| Duplicates after SIGKILL | None. Mailhold's 8 counted as a failure. | **Duplicates too.** Postfix delivers again what was on its way to the store when it was killed, and what the store had saved but not confirmed when the store was killed. 22 to 43 duplicates in runs of about 7,000 acknowledged recipient deliveries with 6 kills (transport, store, both; twice), 0 in one such run, 160 in one run of 9 kills of the transport alone, 38 in one run of 9 kills of the store alone. No acknowledged delivery was lost in any run. |
-| Open session after the account is disabled | Ended within 5 seconds. | **Stays open** with Dovecot alone: FETCH and APPEND answer OK after 6 seconds. It ends when Dovecot is told to disconnect the account's sessions. A new sign-in is refused after about 2.3 seconds in both cases. |
+| Duplicates after SIGKILL | None. Mailhold's 8 counted as a failure. | **Duplicates too.** Postfix delivers again what was on its way to the store when it was killed, and what the store had saved but not confirmed when the store was killed. 13 to 43 duplicates in runs of about 7,000 acknowledged recipient deliveries with 6 kills (transport, store, both; twice), 0 in one such run, 160 in one run of 9 kills of the transport alone, 38 in one run of 9 kills of the store alone. No acknowledged delivery was lost in any run. |
+| Open session after the account is disabled | Ended within 5 seconds. | **Stays open** with Dovecot alone: a session in IDLE, one that fetches and one that appends are all open and answer OK 8 seconds later. They end when Dovecot is told to disconnect the account's sessions: measured from the return of that step, the session in IDLE was already closed (0.000 s) and the two others within 0.1 s. The first refused new sign-in was answered 1.5 to 2.3 seconds after the return in both cases; Dovecot holds the answer to a failed sign-in for about 2 seconds. These times are observations of the oracle on a monotonic clock, not an E-16 result. |
 | Message line of 3 MiB | Not accepted. | **Accepted** with 250 and stored whole, broken into shorter lines. The same for 5,000 bytes. |
 | Command line of 5,007 bytes | Refused. | Refused: Postfix reads 2,048 bytes, takes the rest for a command sent out of turn, answers 554 and closes. |
 | Forty keywords | All kept. | All kept. |
@@ -97,8 +97,8 @@ Added with H-3. The audit judged several results against an assumption, not agai
 
 What follows:
 
-- Mailhold's duplicates are not a difference from Engine A. They fail H-6 and decision 18 of 0093, which ask for more than the oracle gives. The transcript compares only that nothing is lost, and prints the count of duplicates. H-6 needs its own test.
-- 0093 E-16 is not met by Dovecot unless Mail disconnects the sessions. Mailhold's open session is the same behaviour as Dovecot without that step.
+- Mailhold's duplicates are not a difference from Engine A. They fail H-6 and decision 18 of 0093, which ask for more than the oracle gives. The transcript compares only that nothing is lost, and prints the count of duplicates as information. That count is the oracle's at-least-once behaviour. It is not an acceptance result, and it does not replace or relax H-6, whose zero-duplicate target stays a separate objective with its own test.
+- 0093 E-16 is not met by Dovecot unless Mail disconnects the sessions. Mailhold's open session is the same behaviour as Dovecot without that step. The oracle's behaviour and the product's bound are kept apart in the transcripts: the two access cases compare what the target did, with no time in it, and a separately named acceptance check applies the 5 seconds of E-16 to the measured times, only for a target whose adapter declares itself an engine under test. The oracle declares that it is not one, and a target that declares neither is an error. No engine has been run against the check.
 - Mailhold's refusal of a 3 MiB line and of a bare LF are differences from the oracle. Neither is approved.
 - With both programs at their defaults, Postfix opens up to 20 deliveries at once to the store and Dovecot answers 451 to more than 10 at once for one user. Engine A's configuration has to settle this; the fixture limits Postfix to 8.
 
@@ -268,8 +268,12 @@ Every row is *proposed* and unimplemented, except H-3, whose state is below the 
 
 Implemented, not closed.
 
+This is an oracle-only fixture increment. It does not complete H-3.
+
 - **What exists.** [tests/engine/transcripts](../../tests/engine/transcripts/README.md): 14 cases, an adapter for the pinned Postfix and Dovecot oracles on an isolated network, the recorded expectations, a comparison with the three verdicts of 0093 E-24 and its self-test, and an adapter interface. `bash tests/transcripts.sh` runs it, and the CI job `transcripts` runs all of it on AMD64. No Mailhold source, and no adapter that needs any.
 - **What passes.** The 14 cases against the oracle, compared with the expectations recorded from the oracle. That shows the cases are stable on the oracle. It compares no second target.
+- **Oracle observation and product acceptance are separate.** The two access cases measure, on a monotonic clock from the return of the adapter's `disable` or `revoke`, the time to the first refused new sign-in and to the closure of three sessions that were open before: one in IDLE, one fetching, one appending. They poll every 100 ms for 8 seconds. Against the oracle the times are printed as oracle observations and cannot fail. The acceptance check `ACCEPTANCE E-16` applies the 5 second bound of 0093 E-16 to the same times for a target that declares `TARGET_BOUND_E16=true`, which the Engine A and Engine B adapters must. A self-test plants a closure after 5.5 seconds: it fails the acceptance check and passes as an oracle observation. The check has run against no engine, because none exists here.
+- **H-6 is not touched.** The kill case prints the oracle's duplicate count as information. The zero-duplicate target of H-6 is a separate acceptance objective and has no test yet.
 - **Why it is not closed.** The harness of E-24 needs a second target and a self-test with one. The oracle's configuration is a fixture, not the configuration Mail renders for Engine A; the expectations are recorded again when that exists. The Rspamd oracle is not used, so no case covers a filter verdict.
 - **Left out.** The three checks of Mailhold's web page, the flood without pacing (H-6), and the comparison of Mailhold's files on disk. The kill case runs two cycles of three kills, where the audit ran four.
 - **Order.** The import plan lands this with 0093 step 9. It was written before steps 4 to 8. It is test code against the oracles only, and it does not lift gate 1 for anything else.

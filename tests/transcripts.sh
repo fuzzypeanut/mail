@@ -47,7 +47,16 @@ trap cleanup EXIT
 bash "$adapter" up
 # shellcheck disable=SC1091
 . "$work/target.env"
-echo "PASS the target is up: $TARGET_NAME"
+# Every adapter says whether its target is an engine under test, which the 5 second bound of 0093 E-16 binds, or the
+# oracle, which it does not bind. A target that says neither is an error: the bound is never left out without a word.
+case ${TARGET_BOUND_E16:-} in
+  true | false) ;;
+  *) echo "FAIL the adapter's target.env declares neither TARGET_BOUND_E16=true (an engine under test) nor TARGET_BOUND_E16=false (the oracle)" >&2; exit 1 ;;
+esac
+if [ "$TARGET_NAME" = oracle ] && [ "$TARGET_BOUND_E16" = true ]; then
+  echo "FAIL the oracle is not an engine under test and cannot declare TARGET_BOUND_E16=true" >&2; exit 1
+fi
+echo "PASS the target is up: $TARGET_NAME (bound by E-16: $TARGET_BOUND_E16)"
 
 # The cases ask for a kill, a restart or an account change by leaving a request in $work/ctl. The client container has
 # no access to Docker. Only these verbs, with an argument of these shapes, reach the adapter.
@@ -86,8 +95,8 @@ docker run --rm --name "$TRANSCRIPTS_ID-client" --network "$TARGET_NETWORK" --us
 
 if [ -n "$record" ]; then
   docker run --rm --network none --user "$(id -u):$(id -g)" -v "$suite:/suite" -v "$work/out:/out:ro" "$python" \
-    python -I -B /suite/compare.py /suite/expected /out --target "$TARGET_NAME" --record "$@"
+    python -I -B /suite/compare.py /suite/expected /out --target "$TARGET_NAME" --bound-e16 "$TARGET_BOUND_E16" --record "$@"
 else
   docker run --rm --network none -v "$suite:/suite:ro" -v "$work/out:/out:ro" "$python" \
-    python -I -B /suite/compare.py /suite/expected /out --target "$TARGET_NAME" --differences /suite/differences.json "$@"
+    python -I -B /suite/compare.py /suite/expected /out --target "$TARGET_NAME" --bound-e16 "$TARGET_BOUND_E16" --differences /suite/differences.json "$@"
 fi

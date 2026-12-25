@@ -5,8 +5,17 @@ against a mail target and compares what it observes with what the pinned oracles
 conformance harness of [PRD 0093](../../../prds/Todo/0093-mail-hosting-engines.md) (E-24): one set of cases, a target
 behind an adapter, the oracle's result as the expected one.
 
-There is **no Mailhold code here**, and no adapter that needs any. The only adapter is the oracle's. The harness of
-E-24 is not complete: no second target exists, and the Rspamd oracle is not used.
+There is **no Mailhold code here**, and no adapter that needs any. The only adapter is the oracle's. This is an
+oracle-only fixture: it does not complete H-3, and the harness of E-24 is not complete either. No second target
+exists, and the Rspamd oracle is not used.
+
+A run prints two kinds of lines, and they are not the same thing (see "Oracle observation and product acceptance"):
+
+- **Oracle observation.** What the pinned Postfix and Dovecot do. It is the expected side of the comparison, and it
+  is not a requirement of the product.
+- **Product acceptance.** What FuzzyPeanut requires of an engine, whatever the oracle does. Only one such check is
+  here, the 5 second bound of 0093 E-16, and it is evaluated only for an engine under test. No engine is under test
+  today, so today it is evaluated for nothing.
 
 ~~~
 bash tests/transcripts.sh                 # all cases against the oracle, compared with expected/
@@ -37,8 +46,9 @@ named `mail-transcripts-<random>-*` and removed at the end.
 ## What is compared
 
 An observation holds reply codes, the stage that gave the final reply, counts, capability names and yes/no facts. It
-never holds reply text, enhanced status codes, queue identifiers, UIDVALIDITY or MODSEQ values, or timings; a time
-limit is recorded as kept or not kept. Two observations are equal when every value is equal. A list is one value.
+never holds reply text, enhanced status codes, queue identifiers, UIDVALIDITY or MODSEQ values, or timings. Measured
+times are information, and a time limit of the product is judged apart from the comparison (next section). Two
+observations are equal when every value is equal. A list is one value.
 
 A difference fails the case unless [differences.json](differences.json) names that target, case and value with the owner
 decision it follows from. An entry without a decision is refused. Nothing is approved today.
@@ -46,6 +56,48 @@ decision it follows from. An entry without a decision is refused. Nothing is app
 The configuration in [adapters/oracle/](adapters/oracle) was written for this fixture. It is **not** Engine A's
 configuration, which Mail will render. 0093 wants both targets configured by Mail from the same settings; when that
 exists, the expectations are recorded again from it. Until then a result here is development evidence.
+
+## Oracle observation and product acceptance
+
+Every line a run prints for a case is one of these:
+
+| Line | What it is | Can it fail the case |
+| --- | --- | --- |
+| `PASS`, `DIFFERENCE`, `FAIL` and the paths under them | The comparison of the target's observation with the oracle's. | Yes |
+| `information, not compared: …` | Numbers of this run: times, counts, samples. For the oracle they are oracle observations. | No |
+| `ORACLE OBSERVATION, not product acceptance (bound_e16=false, E-16 not evaluated): …` | The times of the two access cases on the oracle. 0093 E-16 does not bind the oracle. | No |
+| `ACCEPTANCE E-16 PASS` or `ACCEPTANCE E-16 FAIL` | Product acceptance: the 5 second bound of 0093 E-16 on the same times, for an engine under test. | Yes |
+
+**0093 E-16 (access ends within 5 seconds).** The cases `access-after-disable` and `access-after-revoke` open three
+sessions before the verb: one waits in IDLE, one fetches every 100 ms and one appends every 100 ms. On a monotonic
+clock, from the moment the adapter's verb returns, they measure the time to the first refused new sign-in (a sign-in
+is tried every 100 ms) and the time until the target ends each of the three sessions. They watch for 8 seconds. The
+verb's return is seen at most about 10 ms late; a refusal or a closure is seen at most 100 ms late, and at once in
+IDLE. A time of 0.000 means at or before the verb's return. A sign-in counts as refused when its answer arrives, so a
+target that delays the answer to a failed sign-in is measured with that delay. A session counts as ended when the
+target says BYE or closes the connection, not when it only answers NO.
+
+- The **observation** has no time in it: whether a new sign-in was refused, and whether each session was open or
+  closed at the end of the 8 seconds. That is compared with the oracle.
+- The **times** are information. Against the oracle they are observations of Postfix and Dovecot with this fixture.
+- The **acceptance check** applies the bound: all four times exist and none is above 5 seconds. It is evaluated only
+  when the adapter declares `TARGET_BOUND_E16=true`, which the adapters for Engine A and Engine B must do. Then a miss
+  fails the case, even if the observation equals the oracle's. The oracle adapter declares `false`. A target that
+  declares neither is an error: the runner stops after `up`, and the comparison fails both cases. The oracle may not
+  declare `true`.
+
+The bound applies to both verbs. For an engine under test, `disable` is the product's own disabling of an account,
+and E-16 requires that it ends open sessions. Such a target then differs from the oracle's observation in
+`access-after-disable`, where Dovecot leaves the sessions open; that difference needs an approved entry.
+
+Not covered by this check: E-16 also asks that Mail's background work stops, that Mail confirms the state from the
+engine, and for the same with the Dovecot agent stalled. Those are service tests of 0093.
+
+**0094 H-6 (zero duplicates).** The `kill-burst` case compares only that no acknowledged delivery is lost. The number
+of duplicated deliveries it prints is information about the target, and for the oracle it is at-least-once
+behaviour. It is not an acceptance result and not a target. H-6 keeps its own objective: every acknowledged message
+delivered to each recipient exactly once, zero duplicates over at least 100,000 recipient deliveries. Nothing here
+tests it, and the oracle's count does not replace or relax it.
 
 ## Cases
 
@@ -62,9 +114,9 @@ exists, the expectations are recorded again from it. Until then a result here is
 | `imap-condstore-qresync` | The audit's 19 scripted CONDSTORE and QRESYNC checks, and the normalised replies behind them. |
 | `imap-keywords` | Forty different keywords in one folder. |
 | `imap-concurrent` | Two sessions append, flag and expunge while a peer delivers 120 messages; then SIGKILL of the store, then a clean restart. |
-| `kill-burst` | Eight clients deliver while the transport, the store and both are killed with SIGKILL, in each of two cycles. No acknowledged delivery may be lost. |
-| `access-after-disable` | An account is disabled and nothing else is done: a new sign-in, and a session that was already open. |
-| `access-after-revoke` | An account's access is ended as 0093 E-16 asks: a new sign-in, and a session that was already open. |
+| `kill-burst` | Eight clients deliver while the transport, the store and both are killed with SIGKILL, in each of two cycles. Compared: no acknowledged delivery is lost. Information only: the number of duplicates. H-6's zero-duplicate target is a separate acceptance objective and is not tested here. |
+| `access-after-disable` | An account is disabled and nothing else is done. Compared: a new sign-in is refused, and whether sessions that were open (in IDLE, fetching, appending) are open 8 seconds later. Information: the measured times. Acceptance, for an engine under test only: E-16's 5 seconds. |
+| `access-after-revoke` | An account's access is ended with everything the target has. Compared, information and acceptance as in the case above. |
 
 Not brought over from the audit: the three checks of Mailhold's web page, which has no counterpart in the oracle and is
 removed by 0094; the flood without pacing, which is a capacity test under a memory limit (H-6) and not a comparable
@@ -79,17 +131,26 @@ configuration.
 - **Duplicates after SIGKILL.** The audit counted 8 duplicated deliveries in Mailhold as a failure. The oracle
   duplicates too. Postfix delivers again every message that was on its way to the store when Postfix was killed, and
   every message the store saved but had not confirmed when the store was killed. Measured on 2026-12-25 with this
-  suite: 22 to 43 duplicates in runs of about 7,000 acknowledged recipient deliveries and 6 kills, 0 in one run,
+  suite: 13 to 43 duplicates in runs of about 7,000 acknowledged recipient deliveries and 6 kills, 0 in one run,
   160 in a run of 9 kills of the transport alone, 38 in a run of 9 kills of the store alone. No run lost an
   acknowledged delivery. So "no duplicates" is not an answer the oracle gives, and the case compares only that
   nothing is lost. The count of duplicates is printed with every run and kept in the expected file as information.
-  H-6 of 0094 asks for exactly-once delivery. That is stricter than the oracle and needs its own test.
+  This is an observation of the oracle. It changes nothing in what the product requires: H-6 of 0094 asks for
+  exactly-once delivery with zero duplicates, which is stricter than the oracle, stays as written and needs its own
+  test.
 - **An open session after the account is disabled.** The audit failed Mailhold because the open session still worked
-  after 6 seconds. Dovecot by itself does the same: after the account is denied, the open session's FETCH and APPEND
-  still answer OK (`access-after-disable`). The session ends only when it is disconnected on purpose, which the
-  adapter's `revoke` does with Dovecot's own administration command (`access-after-revoke`). Engine A therefore
-  meets 0093 E-16 only if Mail disconnects the sessions. A target that ends the session on `disable` alone differs
-  from the oracle in `access-after-disable`; that difference needs an approved entry, and nothing approves it yet.
+  after 6 seconds. Dovecot by itself does the same: after the account is denied, a session in IDLE, one that fetches
+  and one that appends are all still open and answering OK 8 seconds later (`access-after-disable`). The sessions end
+  only when they are disconnected on purpose, which the adapter's `revoke` does with Dovecot's own administration
+  command (`access-after-revoke`). Measured on 2026-12-25 from the verb's return, in the recording run: with
+  `revoke`, the session in IDLE was closed before the verb returned (0.000 s) and the fetching and appending
+  sessions within 0.07 s; the first refused sign-in was answered after 2.0 s (`disable`) and 2.2 s (`revoke`). The
+  refused attempts were started 0.0 s and 0.2 s after the return, and Dovecot holds the answer to a failed sign-in
+  for about 2 seconds. In the `revoke` run, two sign-ins started within 0.2 s of the return were still accepted.
+  These are observations of the oracle. They are not an E-16 result: the oracle is not bound by E-16, and the
+  fixture is not Engine A. Engine A meets E-16 only if Mail disconnects the sessions, and that is shown by running
+  the acceptance check against Engine A. A target that ends the session on `disable` alone differs from the oracle
+  in `access-after-disable`; that difference needs an approved entry, and nothing approves it yet.
 - **A message line of 3 MiB.** The audit expected it not to be accepted. Postfix accepts it with 250 and the store
   holds all of it, broken into shorter lines. The same holds for a line of 5,000 bytes.
 - **A command line of 5,007 bytes.** The audit expected a refusal, and the oracle refuses, but not with a reply about
@@ -125,12 +186,17 @@ for each listener: `TARGET_SMTP_HOST`, `TARGET_SMTP_PORT`, `TARGET_SUBMISSION_HO
 `TARGET_IMAP_HOST`, `TARGET_IMAP_PORT` (STARTTLS), `TARGET_IMAPS_PORT` (TLS), `TARGET_SIEVE_HOST` and
 `TARGET_SIEVE_PORT`. The cases use nothing else to reach the target.
 
+It also holds `TARGET_BOUND_E16`, and every adapter must set it: `true` for an engine under test (Engine A, Engine B
+or a mixed installation), for which the 5 second bound of 0093 E-16 is enforced; `false` for the oracle only. Any
+other value, or none, stops the run with an error.
+
 The cases run in a client container that has no access to Docker. A case asks for `kill`, `restart`, `settle`,
 `queued`, `disable` or `revoke` by leaving a request for the runner, which checks the verb and the shape of its
 argument before it calls the adapter.
 
 **Adding the Engine B adapter later.** Write `adapters/<name>.sh` with these verbs and run
 `TRANSCRIPTS_ADAPTER=tests/engine/transcripts/adapters/<name>.sh bash tests/transcripts.sh`. Its `TARGET_NAME` must
-not be `oracle`: only the oracle is recorded as the expectation. Per 0094, the native target is one part in a mixed
+not be `oracle`: only the oracle is recorded as the expectation. It declares `TARGET_BOUND_E16=true`, and the same holds
+for an Engine A adapter. Per 0094, the native target is one part in a mixed
 installation with the remaining pinned programs, not Mailhold as a whole, and it is configured by Mail. The adapter
 may not publish a port or reach outside its network.

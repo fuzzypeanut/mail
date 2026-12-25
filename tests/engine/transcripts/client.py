@@ -195,9 +195,10 @@ def snapshot(folder="INBOX", user=ALICE):
 
 
 _requests = 0
-def control(*words, timeout=180):
+def control(*words, timeout=180, poll=0.05):
     """Asks the runner on the host to call the adapter (kill, restart, disable, revoke, settle, queued).
-    Returns (exit code, output). The client container has no access to Docker; the runner checks every word."""
+    Returns (exit code, output). The client container has no access to Docker; the runner checks every word.
+    The answer is looked for every poll seconds, so the verb's return is seen at most that much late."""
     global _requests
     _requests += 1
     n = f"{os.getpid()}-{_requests}"
@@ -209,5 +210,5 @@ def control(*words, timeout=180):
             with open(f"/ctl/rsp.{n}") as f: lines = f.read().split("\n")
             return int(lines[0]), "\n".join(lines[1:]).strip()
         except (FileNotFoundError, ValueError):
-            time.sleep(0.05)
+            time.sleep(poll)
     raise TimeoutError("the adapter did not answer: " + " ".join(words))

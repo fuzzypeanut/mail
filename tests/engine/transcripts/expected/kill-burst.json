@@ -1,5 +1,5 @@
 {
- "about": "Eight clients deliver, every second message to two recipients, while parts of the target are killed with SIGKILL and started again: the transport, then the store, then both, in every cycle. Afterwards every message that was acknowledged with 250 is counted per recipient. No acknowledged delivery may be lost. The number of duplicated deliveries is recorded as information and not compared: it depends on the instant of each kill. This is a process kill: it says nothing about power loss.",
+ "about": "Eight clients deliver, every second message to two recipients, while parts of the target are killed with SIGKILL and started again: the transport, then the store, then both, in every cycle. Afterwards every message that was acknowledged with 250 is counted per recipient. Observation, compared with the oracle: no acknowledged delivery is lost. The number of duplicated deliveries is information about the target and is not compared: it depends on the instant of each kill. It is not product acceptance. The zero-duplicate target of PRD 0094 H-6 is a separate acceptance objective, which this case does not test and does not replace. This is a process kill: it says nothing about power loss.",
  "case": "kill-burst",
  "information_at_recording": {
   "acknowledged_messages": 4308,

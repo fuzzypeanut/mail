@@ -1,15 +1,27 @@
 {
- "about": "An account's access is ended with everything the target offers for that (the adapter's \"revoke\"), as 0093 E-16 asks: a new sign-in is refused and an open session is ended within 5 seconds.",
+ "about": "An account's access is ended with everything the target offers for that (the adapter's \"revoke\"). Observation, compared with the oracle: whether a new sign-in is refused, and whether a session in IDLE, one that fetches and one that appends are still open 8 seconds later. The times to the first refusal and to each closure are measured on a monotonic clock from the verb's return and are information. Product acceptance is separate: the 5 second bound of 0093 E-16 is applied to those times only for a target that declares bound_e16=true, never for the oracle.",
  "case": "access-after-revoke",
  "information_at_recording": {
-  "new_sign_in_refused_after_seconds": 2.43
+  "observed_for_seconds": 8.0,
+  "polled_every_seconds": 0.1,
+  "seconds_from_the_verbs_return": {
+   "appending_session_closed": 0.065,
+   "fetching_session_closed": 0.045,
+   "first_refused_new_sign_in": 2.214,
+   "idle_session_closed": 0.0
+  },
+  "sign_in_attempts": 3,
+  "target_declares_bound_e16": "false",
+  "the_refused_sign_in_was_started_after_seconds": 0.2,
+  "the_verb_took_seconds": 0.159
  },
  "observation": {
   "adapter_exit": 0,
-  "new_sign_in_refused_within_5_seconds": true,
-  "open_session_6_seconds_later": {
-   "append": "closed",
-   "fetch": "closed"
+  "new_sign_in_refused": true,
+  "open_sessions_at_the_end_of_the_observation": {
+   "appending": "closed",
+   "fetching": "closed",
+   "idle": "closed"
   }
  }
 }

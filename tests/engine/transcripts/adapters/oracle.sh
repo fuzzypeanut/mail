@@ -61,6 +61,7 @@ case ${1:-} in
     ready transport
     cat >"$state/target.env" <<EOF
 TARGET_NAME=oracle
+TARGET_BOUND_E16=false
 TARGET_NETWORK=$net
 TARGET_SMTP_HOST=mx.example.test
 TARGET_SMTP_PORT=25
