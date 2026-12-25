@@ -551,6 +551,20 @@ def rspamd(baseline, raw):
                 inv.add_new("module-option", f"{module}.{name}", src_dynamic)
         for path in key_paths(state.get("static"), module):
             inv.add("packaged-config-key", path, src_static)
+    # PRD 0093 E-4 (order step 8b): the key paths of the worker, actions and modules sections of the packaged configuration.
+    # The help above does not report every key of these sections: the listen address of a worker is one it leaves out.
+    src = inv.source("configdump-core-sections", "rspamadm configdump -C (key paths the packaged configuration sets in its "
+                     "actions, modules and worker sections, worker and upstream names included; values are not recorded)")
+    core = json.loads(read(raw, "configdump.json"))
+    for section in ("actions", "modules"):
+        expect(isinstance(core.get(section), dict), f"rspamd: the packaged configuration has no {section} section")
+        for path in key_paths(core[section], section):
+            inv.add("packaged-config-key", path, src)
+    expect(isinstance(core.get("worker"), list) and core["worker"], "rspamd: the packaged configuration has no worker section")
+    for worker in core["worker"]:
+        expect(isinstance(worker, dict), "rspamd: unexpected worker section in the packaged configuration")
+        for path in key_paths(worker, "worker"):
+            inv.add("packaged-config-key", path, src)
     # PRD 0093 E-4: option paths of the modules that register their help under their own name (milter_headers among them).
     src = inv.source("confighelp-modules", "rspamadm confighelp -j MODULE for each module of configdump -m (option paths "
                      "and value types of the help a module registers; a path reached with more than one type has none)")
