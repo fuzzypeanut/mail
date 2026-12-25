@@ -24,6 +24,9 @@ CREATE TABLE hosted_domain (
     verification text NOT NULL DEFAULT 'unverified' CHECK (verification IN ('unverified', 'verified')),
     verified_at timestamptz,
     disabled boolean NOT NULL DEFAULT false,
+    -- The name of the operator secret that holds the domain's DKIM key, as engine::KeyReference accepts it. Never the
+    -- key. NULL: mail for the domain is not signed.
+    dkim_key text CHECK (dkim_key ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'),
     removed_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization, id),
@@ -81,7 +84,8 @@ CREATE UNIQUE INDEX hosted_credential_live ON hosted_credential (mailbox_id) WHE
 -- The configuration revisions of an organization, one for each accepted change. The newest row is the target: what
 -- Mail's tables say. 'target' means no engine has confirmed it, 'pending' that the engine has it and it is not in force,
 -- 'active' that the engine confirmed it in force. The revision in force is the newest one up to which every revision is
--- active. Pending never counts. The content hash is over the organization's domains, mailboxes and credentials in use.
+-- active. Pending never counts. The content hash is over the organization's domains with their DKIM key names, its
+-- mailboxes, its credentials in use and its blocked senders (its own list and its members' lists).
 CREATE TABLE hosting_revision (
     organization text NOT NULL REFERENCES hosting_organization (organization),
     revision bigint NOT NULL CHECK (revision > 0),
@@ -94,6 +98,52 @@ CREATE TABLE hosting_revision (
     activated_at timestamptz,
     PRIMARY KEY (organization, revision),
     CHECK ((state = 'active') = (activated_at IS NOT NULL))
+);
+
+-- What an engine is configured from besides domains, mailboxes and credentials (PRD 0093, first-slice settings): the
+-- spam sensitivity and the blocked senders at the three levels. Provisional: PRD 0067 keeps blocked senders for
+-- external mailboxes in the settings tables; whether hosting reads those instead is the owner's (PRD 0093, 8c question 5).
+-- An entry is the stored form of PRD 0067 B-1, as engine::Entry accepts it: no space, no control character.
+
+-- The server's own values: one row for the installation, which belongs to no organization, with the lock that orders
+-- the server's changes and their own revision numbers.
+CREATE TABLE hosting_server (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    sensitivity text NOT NULL DEFAULT 'medium' CHECK (sensitivity IN ('low', 'medium', 'high')),
+    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0)
+);
+CREATE TABLE hosting_server_blocked (
+    position integer PRIMARY KEY CHECK (position >= 0 AND position < 10000),
+    entry text NOT NULL UNIQUE CHECK (entry !~ '[[:space:][:cntrl:]]' AND length(entry) BETWEEN 1 AND 320)
+);
+-- The server's revisions, as hosting_revision keeps an organization's. The content hash is over the two tables above.
+CREATE TABLE hosting_server_revision (
+    revision bigint PRIMARY KEY CHECK (revision > 0),
+    state text NOT NULL CHECK (state IN ('target', 'pending', 'active')),
+    content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
+    engine_revision bigint CHECK (engine_revision >= 0),
+    operation text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    activated_at timestamptz,
+    CHECK ((state = 'active') = (activated_at IS NOT NULL))
+);
+-- An organization's list, and the list of one mailbox's member. Like every row of an organization, each carries the
+-- organization in its key, and a member's list can only name a mailbox of the same organization.
+CREATE TABLE hosted_blocked_organization (
+    organization text NOT NULL REFERENCES hosting_organization (organization),
+    position integer NOT NULL CHECK (position >= 0 AND position < 10000),
+    entry text NOT NULL CHECK (entry !~ '[[:space:][:cntrl:]]' AND length(entry) BETWEEN 1 AND 320),
+    PRIMARY KEY (organization, position),
+    UNIQUE (organization, entry)
+);
+CREATE TABLE hosted_blocked_personal (
+    organization text NOT NULL,
+    mailbox_id uuid NOT NULL,
+    position integer NOT NULL CHECK (position >= 0 AND position < 1000),
+    entry text NOT NULL CHECK (entry !~ '[[:space:][:cntrl:]]' AND length(entry) BETWEEN 1 AND 320),
+    PRIMARY KEY (organization, mailbox_id, position),
+    UNIQUE (organization, mailbox_id, entry),
+    FOREIGN KEY (organization, mailbox_id) REFERENCES hosted_mailbox (organization, id)
 );
 
 -- A delivery ID names one accepted delivery of one message to one mailbox and never changes. The engine's own queue

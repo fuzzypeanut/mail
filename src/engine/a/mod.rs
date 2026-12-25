@@ -79,7 +79,32 @@ impl Model {
     fn addressed(&self, address: &str) -> Option<(&str, MailboxId)> {
         self.organizations.iter().find_map(|(name, own)| own.mailboxes.iter().find(|(_, held)| held.address.as_str() == address).map(|(id, _)| (name.as_str(), *id)))
     }
-    fn settings(&self, binding: &Binding, limits: Limits) -> Result<render::Settings, RenderError> {
+    /// Everything Mail's tables hold that a revision is rendered from: the server's sensitivity and blocked senders,
+    /// and each organization's domains with their DKIM key names, mailboxes, credential hashes and blocked senders.
+    /// What the adapter starts from, so that a restart of Mail renders the revision that was in force.
+    async fn read(db: &PgPool) -> Result<Model, Refusal> {
+        let all = hosting::held(db).await.map_err(|_| Refusal::Unavailable)?;
+        let entries = |list: Vec<String>| list.iter().map(|entry| Entry::parse(entry)).collect::<Result<Vec<_>, _>>().map_err(|_| Refusal::Unavailable);
+        let mut model = Model { sensitivity: all.sensitivity, blocked: entries(all.blocked)?, organizations: BTreeMap::new() };
+        for held in all.organizations {
+            let own = model.organizations.entry(held.organization).or_default();
+            own.blocked = entries(held.blocked)?;
+            for domain in held.domains {
+                let key = domain.key.as_deref().map(KeyReference::parse).transpose().map_err(|_| Refusal::Unavailable)?;
+                own.domains.insert(Domain::parse(&domain.name)?, Hosted { verified: domain.verified, disabled: domain.disabled, key });
+            }
+            for mailbox in held.mailboxes {
+                let credential = match mailbox.credential {
+                    Some((id, hash)) => Some((CredentialId(id), CredentialHash::parse(&format!("{{{}}}{hash}", CredentialHash::SCHEME)).map_err(|_| Refusal::Unavailable)?)),
+                    None => None,
+                };
+                own.mailboxes.insert(MailboxId(mailbox.id), Held { address: Address::parse(&mailbox.address)?, disabled: mailbox.disabled, credential,
+                    revoking: mailbox.revoking.into_iter().map(CredentialId).collect(), blocked: entries(mailbox.blocked)? });
+            }
+        }
+        Ok(model)
+    }
+    fn settings(&self, deployment: &render::Deployment, limits: Limits) -> Result<render::Settings, RenderError> {
         let organizations = self.organizations.iter().map(|(name, own)| Ok(render::Organization {
             id: OrganizationId::parse(name)?,
             domains: own.domains.iter().map(|(domain, hosted)| render::HostedDomain { domain: domain.clone(), dkim: hosted.key.clone(),
@@ -88,7 +113,7 @@ impl Model {
                 credential: held.credential.as_ref().map(|(_, hash)| hash.clone()), blocked: held.blocked.clone() }).collect(),
             blocked: own.blocked.clone(),
         })).collect::<Result<Vec<_>, RenderError>>()?;
-        Ok(render::Settings { deployment: binding.deployment.clone(), limits, sensitivity: self.sensitivity, blocked: self.blocked.clone(), organizations })
+        Ok(render::Settings { deployment: deployment.clone(), limits, sensitivity: self.sensitivity, blocked: self.blocked.clone(), organizations })
     }
 }
 
@@ -125,6 +150,15 @@ pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
     DeliveryId(Uuid::from_bytes(bytes))
 }
 
+/// For tests without an engine: the revision that Mail's tables render to for these organizations, as the adapter
+/// renders it at its start.
+#[cfg(test)]
+pub(crate) async fn rendered_from(db: &PgPool, deployment: &render::Deployment, limits: Limits, organizations: &[&str]) -> Result<render::Revision, Refusal> {
+    let mut model = Model::read(db).await?;
+    model.organizations.retain(|name, _| organizations.contains(&name.as_str()));
+    render::render(&model.settings(deployment, limits).map_err(refused)?).map_err(refused)
+}
+
 fn refused(error: RenderError) -> Refusal { match error { RenderError::Conflict(_) => Refusal::Conflict, RenderError::Invalid(_) | RenderError::TooLarge(_) => Refusal::Invalid } }
 
 impl EngineA {
@@ -146,22 +180,10 @@ impl EngineA {
     pub fn attach(&self, db: &PgPool) { let _ = self.source.set(db.clone()); }
 
     async fn load(&self) -> Result<Model, Refusal> {
-        let mut model = Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() };
-        let Some(db) = self.source.get() else { return Ok(model) };
-        for held in hosting::held(db).await.map_err(|_| Refusal::Unavailable)? {
-            let own = model.organizations.entry(held.organization).or_default();
-            for domain in held.domains { own.domains.insert(Domain::parse(&domain.name)?, Hosted { verified: domain.verified, disabled: domain.disabled, key: None }); }
-            for mailbox in held.mailboxes {
-                let credential = match mailbox.credential {
-                    Some((id, hash)) => Some((CredentialId(id), CredentialHash::parse(&format!("{{{}}}{hash}", CredentialHash::SCHEME)).map_err(|_| Refusal::Unavailable)?)),
-                    None => None,
-                };
-                own.mailboxes.insert(MailboxId(mailbox.id), Held { address: Address::parse(&mailbox.address)?, disabled: mailbox.disabled, credential,
-                    revoking: mailbox.revoking.into_iter().map(CredentialId).collect(), blocked: Vec::new() });
-            }
-        }
-        Ok(model)
+        let Some(db) = self.source.get() else { return Ok(Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }) };
+        Model::read(db).await
     }
+
 
     /// Before anything is asked of the engine: the model is read, a pending revision is finished or the call deferred,
     /// and the engine runs what the model renders to.
@@ -176,7 +198,7 @@ impl EngineA {
         // Numbers go on from the highest any agent holds, so a revision number is never used twice in a volume.
         inner.number = states.iter().flat_map(|state| state.loaded.iter().chain(&state.current).chain(&state.staged)).map(|named| named.revision).max().unwrap_or(0).max(inner.number);
         let model = self.load().await?;
-        let rendered = render::render(&model.settings(&self.binding, self.limits).map_err(refused)?).map_err(refused)?;
+        let rendered = render::render(&model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
         let hash = rendered.hash();
         let running = states[0].loaded.clone().filter(|loaded| loaded.hash == hash && states.iter().all(|state| revision::runs(state, loaded.revision, &hash)));
         match running {
@@ -214,7 +236,7 @@ impl EngineA {
         self.ready(inner).await?;
         let mut model = inner.model.clone();
         act(&mut model)?;
-        let rendered = render::render(&model.settings(&self.binding, self.limits).map_err(refused)?).map_err(refused)?;
+        let rendered = render::render(&model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
         let hash = rendered.hash();
         // A change that renders to the same bytes (a domain that is not verified yet is not hosted) is in force already.
         if let Some((number, active)) = &inner.active { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active }) } }

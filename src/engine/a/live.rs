@@ -11,7 +11,7 @@
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
-use crate::{engine::contract::{self, Witness}, hosting::{Admitted, DnsProof, Hosting}, secret::Sealer};
+use crate::{engine::contract::{self, Witness}, hosting::{Admitted, AdmittedServer, DnsProof, Hosting}, secret::Sealer};
 use super::{*, render::{Deployment, Revision, Settings}, wire::Why};
 
 /// The synthetic peer, whose name and address the test resolver publishes: mail the cases hand over comes in its name.
@@ -117,6 +117,16 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
     for (what, change) in [("domain.add", added), ("domain.verify", verified), ("mailbox.create", created), ("credential.issue", issued.change)] {
         assert_eq!(change.state, RevisionState::Active, "{what} was recorded as {change:?}");
     }
+    // What else the engine is configured from goes through the hosting layer into Mail's tables too: the sensitivity,
+    // blocked senders at the three levels and the name of a DKIM key (the key of the settings fixture, an operator secret).
+    let server = AdmittedServer::synthetic(organization, Uuid::new_v4());
+    let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    for (what, change) in [("sensitivity", hosting.sensitivity_set(&server, Sensitivity::High).await), ("the server's list", hosting.blocked_server_set(&server, &list(&["blocked-server.test"])).await),
+        ("the organization's list", hosting.blocked_organization_set(&who, &list(&["pest@blocked-organization.test"])).await),
+        ("the member's list", hosting.blocked_personal_set(&who, mailbox.0, &list(&["pest@blocked.test", "elsewhere.test"])).await),
+        ("the key name", hosting.dkim_set(&who, "live.test", Some("example-test-2026")).await)] {
+        assert_eq!(change.unwrap_or_else(|refused| panic!("{what}: {refused:?}")).state, RevisionState::Active, "{what}");
+    }
     let revisions = hosting.revisions(&who).await.expect("revisions");
     assert_eq!(revisions.active, revisions.target, "Mail's tables hold a revision that is not in force");
     let status = hosting.status(&who).await.expect("status");
@@ -141,7 +151,13 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
     again.attach(&db);
     let access = again.imap_access(&checked(organization), mailbox).await.expect("where the mailbox is served");
     let unchanged = again.status(Reach::Organization(&checked(organization))).await.expect("status");
-    assert_eq!((unchanged.active_revision, unchanged.pending_revision), (status.active_revision, None));
+    // The restart lost nothing: the sensitivity, the lists and the key name came back from Mail's tables, so the second
+    // adapter rendered the revision that is in force, byte for byte, and put no other in its place.
+    assert_eq!((unchanged.active_revision, unchanged.pending_revision), (status.active_revision, None), "a restart of Mail rendered another revision");
+    assert_eq!(unchanged.parts.iter().map(|part| &part.hash).collect::<Vec<_>>(), status.parts.iter().map(|part| &part.hash).collect::<Vec<_>>());
+    let rendered = again.inner.lock().await.model.settings(&again.binding.deployment, again.limits).map(|settings| render::render(&settings).expect("renders").hash()).expect("settings");
+    assert_eq!(rendered, status.parts[0].hash, "the restarted adapter's view does not render to the revision in force");
+    assert_eq!(again.inner.lock().await.model.sensitivity, Sensitivity::High);
     result("mail-path", &json!({"activeRevision": status.active_revision, "hash": status.parts[0].hash, "parts": status.parts, "folder": folder, "imap": access,
         "revisions": {"active": revisions.active.map(|r| r.revision), "target": revisions.target.map(|r| r.revision)}}));
 }

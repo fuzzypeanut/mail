@@ -5,7 +5,7 @@
 use std::{borrow::Cow, fs, path::PathBuf, sync::atomic::{AtomicBool, AtomicU64, Ordering}, time::Duration};
 use sqlx::{migrate::Migrator, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
 use super::*;
-use crate::engine::{Accepted, Asked, Blocked, Description, Entry, Inbound, KeyReference, Operation, Outbound, PartStatus, Quota, Receipt, Revocation, Sensitivity,
+use crate::engine::{Accepted, Address, Asked, Blocked, Description, Entry, Inbound, KeyReference, Operation, Outbound, PartStatus, Quota, Receipt, Revocation, Sensitivity,
     double::{Double, Fault}};
 
 const NO_ENGINE: Refused = Refused::NoEngine;
@@ -46,6 +46,8 @@ async fn snapshot(db: &PgPool, organization: &str) -> String {
         UNION ALL SELECT 'credential' || to_jsonb(t)::text FROM hosted_credential t WHERE organization=$1
         UNION ALL SELECT 'revision' || to_jsonb(t)::text FROM hosting_revision t WHERE organization=$1
         UNION ALL SELECT 'delivery' || to_jsonb(t)::text FROM hosted_delivery t WHERE organization=$1
+        UNION ALL SELECT 'blocked' || to_jsonb(t)::text FROM hosted_blocked_organization t WHERE organization=$1
+        UNION ALL SELECT 'personal' || to_jsonb(t)::text FROM hosted_blocked_personal t WHERE organization=$1
         UNION ALL SELECT 'audit' || to_jsonb(t)::text FROM mail_audit t WHERE organization=$1) s").bind(organization).fetch_one(db).await.expect("a snapshot")
 }
 /// Every row Mail holds for the organization's hosting, and every audit record, as text.
@@ -620,6 +622,125 @@ async fn a_pending_revision_is_never_recorded_as_active() {
     assert_eq!(numbers(hosting.revisions(&second.who).await.unwrap()), (Some(1), Some(1), None));
 }
 
+/// The spam sensitivity, the blocked senders at the three levels and the DKIM key names are Mail's own rows: set
+/// through this layer they are audited without their content, a refusal writes nothing, one organization can not
+/// read or change another's, and what Engine A's adapter reads at its start renders to the same revision, byte for
+/// byte, as the values that were set (a restart of Mail loses nothing).
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_render_the_same_after_a_restart() {
+    use crate::engine::a::{self, render};
+    let (db, sealer, double) = (database().await, sealer(), Double::new());
+    let hosting = Hosting::new(&db, Some(&double), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    // The server's administrator, in an organization of its own so that its audit records can be told apart.
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let (first_domain, first_mailbox, _) = hosted(&hosting, &first, "olivia").await;
+    let (_, second_mailbox, _) = hosted(&hosting, &second, "sam").await;
+    let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    let (server_list, shared, personal, other) = (list(&["planted-server@blocked-server.test", "blocked-server.test"]), list(&["planted-shared@blocked-organization.test"]),
+        list(&["planted-personal@personal.test", "personal.test"]), list(&["planted-second@blocked-second.test"]));
+    let hash = |revisions: Revisions| revisions.target.expect("a revision").hash;
+
+    // A refusal writes nothing: values that are not of their type, things that do not exist, another organization's, and an engine that can not.
+    let before = (snapshot(&db, &first.name).await, snapshot(&db, &second.name).await, snapshot(&db, &server.actor().organization).await);
+    for invalid in [list(&["Planted@Example.test"]), list(&["a b@example.test"]), list(&["x@example.test\nrequire \"vnd.dovecot.execute\";"]), list(&["twice@example.test", "twice@example.test"]), list(&[""]),
+        (0..=SHARED_ENTRIES_MOST).map(|n| format!("s{n}@many.test")).collect()] {
+        assert_eq!(hosting.blocked_organization_set(&first.who, &invalid).await, Err(because(Refusal::Invalid)), "{:?}", invalid.first());
+        assert_eq!(hosting.blocked_server_set(&server, &invalid).await, Err(because(Refusal::Invalid)), "{:?}", invalid.first());
+        assert_eq!(hosting.blocked_personal_set(&first.who, first_mailbox.0, &invalid).await, Err(because(Refusal::Invalid)), "{:?}", invalid.first());
+    }
+    assert_eq!(hosting.blocked_personal_set(&first.who, first_mailbox.0, &(0..=PERSONAL_ENTRIES_MOST).map(|n| format!("p{n}@many.test")).collect::<Vec<_>>()).await, Err(because(Refusal::Invalid)));
+    for invalid in ["-key", "Key", "key.pem", "../key", "key\n", ""] { assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some(invalid)).await, Err(because(Refusal::Invalid)), "{invalid:?}"); }
+    assert_eq!(hosting.dkim_set(&first.who, "unknown.example.test", Some("example-test-2026")).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.blocked_personal_set(&first.who, Uuid::new_v4(), &personal).await, Err(because(Refusal::NotFound)));
+    // One organization can not read or change another's lists or key names.
+    assert_eq!(hosting.blocked_personal_set(&second.who, first_mailbox.0, &other).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.blocked_personal(&second.who, first_mailbox.0).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.dkim_set(&second.who, &first.domain, Some("second-test-2026")).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.dkim(&second.who, &first.domain).await, Err(because(Refusal::NotFound)));
+    let unable = Double::without(&[Operation::Spam, Operation::BlockedSenders, Operation::Dkim]);
+    let refusing = Hosting::new(&db, Some(&unable), &sealer);
+    assert_eq!(refusing.sensitivity_set(&server, Sensitivity::High).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(refusing.blocked_server_set(&server, &server_list).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(refusing.blocked_organization_set(&first.who, &shared).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(Hosting::new(&db, None, &sealer).sensitivity_set(&server, Sensitivity::High).await, Err(NO_ENGINE));
+    assert_eq!(Hosting::new(&db, None, &sealer).blocked_organization(&first.who).await, Err(NO_ENGINE));
+    assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await, snapshot(&db, &server.actor().organization).await), before, "a refused change wrote something");
+    assert_eq!(snapshot(&db, &server.actor().organization).await, "nothing");
+
+    // Each accepted change: its rows, a new content hash, and one audit record that holds no value.
+    let mut hashes = vec![hash(hosting.revisions(&first.who).await.unwrap())];
+    let high = hosting.sensitivity_set(&server, Sensitivity::High).await.expect("the sensitivity is set");
+    let listed = hosting.blocked_server_set(&server, &server_list).await.expect("the server's list is set");
+    assert_eq!((high.state, listed.state, listed.revision), (RevisionState::Active, RevisionState::Active, high.revision + 1));
+    let server_hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_hash FROM hosting_server_revision WHERE revision IN ($1,$2) ORDER BY revision")
+        .bind(high.revision as i64).bind(listed.revision as i64).fetch_all(&db).await.unwrap();
+    assert!(server_hashes.len() == 2 && server_hashes[0] != server_hashes[1], "the server's content hash does not cover its blocked senders");
+    let changes = [hosting.blocked_organization_set(&first.who, &shared).await.expect("the organization's list is set"),
+        hosting.blocked_personal_set(&first.who, first_mailbox.0, &personal).await.expect("the member's list is set"),
+        hosting.dkim_set(&first.who, &first.domain, Some("example-test-2026")).await.expect("the key is named")];
+    for change in changes {
+        assert_eq!(change.state, RevisionState::Active);
+        let revisions = hosting.revisions(&first.who).await.unwrap();
+        assert_eq!(revisions.target.as_ref().map(|target| target.revision), Some(change.revision));
+        hashes.push(hash(revisions));
+    }
+    assert!(hashes.iter().enumerate().all(|(at, hash)| !hashes[..at].contains(hash)), "a change of a list or a key name left the content hash as it was: {hashes:?}");
+    hosting.blocked_organization_set(&second.who, &other).await.expect("the second organization's list is set");
+    assert_eq!(hash(hosting.revisions(&first.who).await.unwrap()), hashes[3], "another organization's change is in this organization's hash");
+    assert_eq!(hosting.sensitivity(&server).await, Ok(Sensitivity::High));
+    assert_eq!(hosting.blocked_server(&server).await.as_ref(), Ok(&server_list));
+    assert_eq!(hosting.blocked_organization(&first.who).await.as_ref(), Ok(&shared));
+    assert_eq!(hosting.blocked_organization(&second.who).await.as_ref(), Ok(&other));
+    assert_eq!(hosting.blocked_personal(&first.who, first_mailbox.0).await.as_ref(), Ok(&personal));
+    assert_eq!(hosting.blocked_personal(&second.who, second_mailbox.0).await, Ok(Vec::new()));
+    assert_eq!(hosting.dkim(&first.who, &first.domain).await, Ok(Some("example-test-2026".to_owned())));
+    assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(None));
+    let admin = first.who.actor().id;
+    let first_audits = audits(&db, &first.name).await;
+    assert_eq!(first_audits[4..], [(admin, "hosting.blocked.organization.set".to_owned(), None, "active".to_owned(), Some(5)),
+        (admin, "hosting.blocked.personal.set".to_owned(), Some(first_mailbox.0), "active".to_owned(), Some(6)), (admin, "hosting.dkim.set".to_owned(), Some(first_domain), "active".to_owned(), Some(7))]);
+    assert_eq!(audits(&db, &server.actor().organization).await, [(server.actor().id, "hosting.sensitivity.set".to_owned(), None, "active".to_owned(), Some(high.revision as i64)),
+        (server.actor().id, "hosting.blocked.server.set".to_owned(), None, "active".to_owned(), Some(listed.revision as i64))]);
+    for organization in [&first.name, &second.name, &server.actor().organization] {
+        for record in rows(&db, organization, true).await {
+            for planted in ["planted-", "blocked-server.test", "personal.test", "example-test-2026", "high"] { assert!(!record.contains(planted), "an audit record holds a value: {record}"); }
+        }
+    }
+    // The schema itself keeps a member's list in the mailbox's own organization.
+    let crossed = sqlx::query("INSERT INTO hosted_blocked_personal (organization,mailbox_id,position,entry) VALUES ($1,$2,0,'x@example.test')").bind(&second.name).bind(first_mailbox.0).execute(&db).await;
+    assert!(crossed.is_err(), "a list of one organization names a mailbox of another");
+
+    // A restart of Mail: what the adapter of Engine A reads from these tables renders to the revision of the values that were set.
+    let deployment = render::Deployment { hostname: Domain::parse("mail.example.test").unwrap(), transport: render::Host::parse("postfix").unwrap(), store: render::Host::parse("dovecot").unwrap(),
+        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap() };
+    let limits = render::Limits::new(a::LIMITS).unwrap();
+    let entries = |list: &[String]| list.iter().map(|entry| Entry::parse(entry).unwrap()).collect::<Vec<_>>();
+    let mut organizations = Vec::new();
+    for (organization, mailbox, local, key, blocked, own) in [(&first, first_mailbox, "olivia", Some("example-test-2026"), &shared, &personal), (&second, second_mailbox, "sam", None, &other, &Vec::new())] {
+        let credential: String = sqlx::query_scalar("SELECT hash FROM hosted_credential WHERE organization=$1 AND mailbox_id=$2").bind(&organization.name).bind(mailbox.0).fetch_one(&db).await.unwrap();
+        organizations.push(render::Organization { id: render::OrganizationId::parse(&organization.name).unwrap(), blocked: entries(blocked),
+            domains: vec![render::HostedDomain { domain: Domain::parse(&organization.domain).unwrap(), state: render::DomainState::Active, dkim: key.map(|key| KeyReference::parse(key).unwrap()) }],
+            mailboxes: vec![render::HostedMailbox { id: mailbox, address: Address::parse(&format!("{local}@{}", organization.domain)).unwrap(), enabled: true,
+                credential: Some(render::CredentialHash::parse(&format!("{{ARGON2ID}}{credential}")).unwrap()), blocked: entries(own) }] });
+    }
+    organizations.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    let set = render::render(&render::Settings { deployment: deployment.clone(), limits, sensitivity: Sensitivity::High, blocked: entries(&server_list), organizations }).expect("the values that were set render");
+    let own = [first.name.as_str(), second.name.as_str()];
+    let read = a::rendered_from(&db, &deployment, limits, &own).await.expect("Mail's tables render");
+    assert_eq!(read.hash(), set.hash(), "what the adapter reads at its start is not the revision of the values that were set");
+    assert_eq!(read.files(), set.files());
+    let again = a::rendered_from(&db, &deployment, limits, &own).await.expect("Mail's tables render again");
+    assert_eq!((again.hash(), again.files()), (read.hash(), read.files()));
+    let text = |path: &str| String::from_utf8_lossy(&read.files()[path]).into_owned();
+    assert!(read.files().iter().any(|(path, bytes)| path.starts_with("dovecot/sieve/") && String::from_utf8_lossy(bytes).contains("planted-personal@personal.test")), "the member's list is not rendered");
+    assert!(text("dovecot/sieve/server.sieve").contains("planted-server@blocked-server.test") && text("rspamd/rspamd.conf").contains("example-test-2026"));
+    // Without those rows the revision is another one: this is what a restart lost before the rows existed.
+    let bare = render::render(&render::Settings { deployment: deployment.clone(), limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).unwrap();
+    assert_ne!(read.files().get("rspamd/rspamd.conf"), bare.files().get("rspamd/rspamd.conf"));
+}
+
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_unchanged() {
@@ -678,9 +799,12 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     let added: Vec<String> = sqlx::query_scalar("SELECT table_name::text FROM information_schema.tables WHERE table_schema=$1 AND table_name<>'_sqlx_migrations'
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-    assert_eq!(added, ["hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_organization", "hosting_revision"]);
+    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_organization",
+        "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_revision"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
-        + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)").fetch_one(&db).await.unwrap();
+        + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)
+        + (SELECT count(*) FROM hosting_server) + (SELECT count(*) FROM hosting_server_blocked) + (SELECT count(*) FROM hosting_server_revision)
+        + (SELECT count(*) FROM hosted_blocked_organization) + (SELECT count(*) FROM hosted_blocked_personal)").fetch_one(&db).await.unwrap();
     assert_eq!(filled, 0, "the migration creates no hosting state");
     // The one change to an existing table: audit records gain a revision, and the earlier ones have none.
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mail_audit WHERE revision IS NULL").fetch_one(&db).await.unwrap(), 3);

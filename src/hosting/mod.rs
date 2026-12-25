@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use crate::{Actor, App, Fault, secret::{Credential, Sealer}, settings};
-use crate::engine::{Address, Change, Checked, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState,
-    SignIn, Status};
+use crate::engine::{Address, Blocked, Change, Checked, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Entry, KeyReference, Mailbox, MailboxId, Reach, Refusal,
+    RevisionState, Sensitivity, ServerChecked, SignIn, Status};
 
 #[cfg(test)]
 mod tests;
@@ -73,6 +73,35 @@ impl Admitted {
     #[cfg(test)]
     pub fn synthetic(organization: &str, actor: Uuid) -> Admitted { Admitted { who: Actor { organization: organization.to_owned(), id: actor, groups: Vec::new() } } }
 }
+
+/// Proof that Authorization admitted this request to manage hosting for the whole server: the spam sensitivity and
+/// the server's blocked senders. Provisional like `Admitted`: the settings permission of a server administrator.
+pub struct AdmittedServer { who: Actor }
+impl AdmittedServer {
+    pub async fn server(app: &App, headers: &HeaderMap) -> Result<AdmittedServer, Fault> {
+        Ok(AdmittedServer { who: settings::permitted(app, headers, SettingsPermission::Server, None).await? })
+    }
+    pub fn actor(&self) -> &Actor { &self.who }
+    #[cfg(test)]
+    pub fn synthetic(organization: &str, actor: Uuid) -> AdmittedServer { AdmittedServer { who: Actor { organization: organization.to_owned(), id: actor, groups: Vec::new() } } }
+}
+
+/// The most entries a list of the server or of an organization holds, and a member's own list (PRD 0067 B-13).
+pub const SHARED_ENTRIES_MOST: usize = 10_000;
+pub const PERSONAL_ENTRIES_MOST: usize = 1_000;
+
+fn sensitivity_name(sensitivity: Sensitivity) -> &'static str { match sensitivity { Sensitivity::Low => "low", Sensitivity::Medium => "medium", Sensitivity::High => "high" } }
+fn sensitivity_named(name: &str) -> Option<Sensitivity> { match name { "low" => Some(Sensitivity::Low), "medium" => Some(Sensitivity::Medium), "high" => Some(Sensitivity::High), _ => None } }
+
+/// A list as the engine's typed entries: each in its stored form (PRD 0067 B-1), none twice, and no more than the level holds.
+fn entries(values: &[String], most: usize) -> Result<Vec<Entry>, Refused> {
+    if values.len() > most { return Err(Refusal::Invalid.into()) }
+    let entries = values.iter().map(|value| Entry::parse(value)).collect::<Result<Vec<_>, _>>()?;
+    let mut seen = std::collections::BTreeSet::new();
+    if !entries.iter().all(|entry| seen.insert(entry.as_str())) { return Err(Refusal::Invalid.into()) }
+    Ok(entries)
+}
+fn texts(entries: &[Entry]) -> Vec<String> { entries.iter().map(|entry| entry.as_str().to_owned()).collect() }
 
 /// Proof that the DNS records of a domain were found by Mail's own check. Provisional: that check is not built, so
 /// outside tests nothing can make this and no domain can be verified. An administrator's word is not a proof.
@@ -191,8 +220,39 @@ async fn content_hash(db: &mut sqlx::PgConnection, organization: &str) -> Result
         WHERE organization=$1 AND removed_at IS NULL ORDER BY id").bind(organization).fetch_all(&mut *db).await?;
     let credentials: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as("SELECT id,mailbox_id,scheme,hash FROM hosted_credential
         WHERE organization=$1 AND revoked_at IS NULL ORDER BY id").bind(organization).fetch_all(&mut *db).await?;
-    let content = json!({"version": 1, "domains": domains, "mailboxes": mailboxes, "credentials": credentials});
+    let keys: Vec<(Uuid, String)> = sqlx::query_as("SELECT id,dkim_key FROM hosted_domain WHERE organization=$1 AND removed_at IS NULL AND dkim_key IS NOT NULL ORDER BY id")
+        .bind(organization).fetch_all(&mut *db).await?;
+    let blocked: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosted_blocked_organization WHERE organization=$1 ORDER BY position").bind(organization).fetch_all(&mut *db).await?;
+    let personal: Vec<(Uuid, i32, String)> = sqlx::query_as("SELECT b.mailbox_id,b.position,b.entry FROM hosted_blocked_personal b JOIN hosted_mailbox m ON m.organization=b.organization AND m.id=b.mailbox_id
+        WHERE b.organization=$1 AND m.removed_at IS NULL ORDER BY b.mailbox_id,b.position").bind(organization).fetch_all(&mut *db).await?;
+    let content = json!({"version": 2, "domains": domains, "mailboxes": mailboxes, "credentials": credentials, "dkim": keys, "blocked": blocked, "personal": personal});
     Ok(Sha256::digest(serde_json::to_vec(&content).map_err(|error| sqlx::Error::Encode(error.into()))?).to_vec())
+}
+
+/// SHA-256 over the server's own values: the sensitivity and the server's blocked senders in their order.
+async fn server_hash(db: &mut sqlx::PgConnection) -> Result<Vec<u8>, sqlx::Error> {
+    let sensitivity: String = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_one(&mut *db).await?;
+    let blocked: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(&mut *db).await?;
+    let content = json!({"version": 1, "sensitivity": sensitivity, "blocked": blocked});
+    Ok(Sha256::digest(serde_json::to_vec(&content).map_err(|error| sqlx::Error::Encode(error.into()))?).to_vec())
+}
+
+/// A change of the server in progress: the server's one row is locked, so its changes happen one after another.
+struct OpenServer<'a> { tx: Transaction<'static, Postgres>, engine: &'a dyn Engine, checked: ServerChecked, who: &'a Actor }
+impl OpenServer<'_> {
+    /// The end of an accepted change of the server: its revision in the server's own numbering, its one audit record
+    /// (who, what kind of change, the revision and the result; never a value) and the commit.
+    async fn changed(mut self, action: &'static str, change: Change) -> Result<Changed, Refused> {
+        let agreed = change.state == RevisionState::Active && self.engine.status(Reach::Server(&self.checked)).await.is_ok_and(|status| in_force(&status, change.revision));
+        let state = if agreed { "active" } else { "pending" };
+        let hash = server_hash(&mut self.tx).await?;
+        let revision: i64 = sqlx::query_scalar("UPDATE hosting_server SET revision=revision+1 RETURNING revision").fetch_one(&mut *self.tx).await?;
+        sqlx::query("INSERT INTO hosting_server_revision (revision,state,content_hash,engine_revision,operation,activated_at) VALUES ($1,$2,$3,$4,$5,CASE WHEN $2='active' THEN clock_timestamp() END)")
+            .bind(revision).bind(state).bind(hash).bind(stored(change.revision)?).bind(action).execute(&mut *self.tx).await?;
+        audit(&mut *self.tx, self.who, action, None, state, Some(revision)).await?;
+        self.tx.commit().await?;
+        Ok(Changed { revision: number(revision), state: if agreed { RevisionState::Active } else { RevisionState::Pending } })
+    }
 }
 
 fn state_name(state: RevisionState) -> &'static str { match state { RevisionState::Active => "active", RevisionState::Pending => "pending" } }
@@ -261,6 +321,122 @@ impl<'a> Hosting<'a> {
         sqlx::query("INSERT INTO hosting_organization (organization) VALUES ($1) ON CONFLICT (organization) DO UPDATE SET organization=excluded.organization")
             .bind(&who.who.organization).execute(&mut *tx).await?;
         Ok(Open { tx, engine, checked: Checked::after(&who.who), who: &who.who })
+    }
+
+    async fn open_server(&self, who: &'a AdmittedServer) -> Result<OpenServer<'a>, Refused> {
+        let engine = self.engine()?;
+        let mut tx = self.db.begin().await?;
+        // Creates or locks the server's one row. A refusal rolls a new row back with everything else.
+        sqlx::query("INSERT INTO hosting_server (id) VALUES (true) ON CONFLICT (id) DO UPDATE SET id=excluded.id").execute(&mut *tx).await?;
+        Ok(OpenServer { tx, engine, checked: ServerChecked::after(&who.who), who: &who.who })
+    }
+
+    // What an engine is configured from besides domains, mailboxes and credentials. Each value is typed; none is
+    // configuration text. A change writes its rows, its revision and its one audit record, and asks the engine before
+    // it commits; a refusal writes nothing.
+
+    /// Sets the spam sensitivity of the server: a choice of three.
+    pub async fn sensitivity_set(&self, who: &'a AdmittedServer, sensitivity: Sensitivity) -> Result<Changed, Refused> {
+        let mut open = self.open_server(who).await?;
+        sqlx::query("UPDATE hosting_server SET sensitivity=$1").bind(sensitivity_name(sensitivity)).execute(&mut *open.tx).await?;
+        let change = open.engine.spam_sensitivity_set(&open.checked, sensitivity).await?;
+        open.changed("hosting.sensitivity.set", change).await
+    }
+
+    /// The spam sensitivity Mail's tables hold. No engine is asked.
+    pub async fn sensitivity(&self, _who: &AdmittedServer) -> Result<Sensitivity, Refused> {
+        self.engine()?;
+        let name: Option<String> = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_optional(self.db).await?;
+        Ok(name.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium))
+    }
+
+    /// Replaces the server's blocked senders.
+    pub async fn blocked_server_set(&self, who: &'a AdmittedServer, list: &[String]) -> Result<Changed, Refused> {
+        self.engine()?;
+        let list = entries(list, SHARED_ENTRIES_MOST)?;
+        let mut open = self.open_server(who).await?;
+        sqlx::query("DELETE FROM hosting_server_blocked").execute(&mut *open.tx).await?;
+        sqlx::query("INSERT INTO hosting_server_blocked (position,entry) SELECT ordinality - 1, entry FROM unnest($1::text[]) WITH ORDINALITY AS t(entry, ordinality)")
+            .bind(texts(&list)).execute(&mut *open.tx).await?;
+        let change = open.engine.blocked_senders_set(Blocked::Server(&open.checked), &list).await?;
+        open.changed("hosting.blocked.server.set", change).await
+    }
+
+    /// The server's blocked senders as Mail's tables hold them. No engine is asked.
+    pub async fn blocked_server(&self, _who: &AdmittedServer) -> Result<Vec<String>, Refused> {
+        self.engine()?;
+        Ok(sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(self.db).await?)
+    }
+
+    /// Replaces the organization's blocked senders.
+    pub async fn blocked_organization_set(&self, who: &'a Admitted, list: &[String]) -> Result<Changed, Refused> {
+        self.engine()?;
+        let list = entries(list, SHARED_ENTRIES_MOST)?;
+        let mut open = self.open(who).await?;
+        sqlx::query("DELETE FROM hosted_blocked_organization WHERE organization=$1").bind(&open.who.organization).execute(&mut *open.tx).await?;
+        sqlx::query("INSERT INTO hosted_blocked_organization (organization,position,entry) SELECT $1, ordinality - 1, entry FROM unnest($2::text[]) WITH ORDINALITY AS t(entry, ordinality)")
+            .bind(&open.who.organization).bind(texts(&list)).execute(&mut *open.tx).await?;
+        let change = open.engine.blocked_senders_set(Blocked::Organization(&open.checked), &list).await?;
+        // The organization has no identifier of its own in Mail's tables: the record names none.
+        let (state, engine_revision) = open.settled(change).await;
+        let revision = open.revise("hosting.blocked.organization.set", state, engine_revision).await?;
+        audit(&mut *open.tx, open.who, "hosting.blocked.organization.set", None, state, Some(revision)).await?;
+        open.tx.commit().await?;
+        Ok(Changed { revision: number(revision), state: if state == "active" { RevisionState::Active } else { RevisionState::Pending } })
+    }
+
+    /// The organization's blocked senders as Mail's tables hold them. No engine is asked.
+    pub async fn blocked_organization(&self, who: &Admitted) -> Result<Vec<String>, Refused> {
+        self.engine()?;
+        Ok(sqlx::query_scalar("SELECT entry FROM hosted_blocked_organization WHERE organization=$1 ORDER BY position").bind(&who.who.organization).fetch_all(self.db).await?)
+    }
+
+    /// Replaces the blocked senders of one mailbox's member. Provisional: PRD 0067 lets the member set this list;
+    /// until the routes exist the hosting layer takes it from whoever may manage the organization's hosting.
+    pub async fn blocked_personal_set(&self, who: &'a Admitted, mailbox: Uuid, list: &[String]) -> Result<Changed, Refused> {
+        self.engine()?;
+        let list = entries(list, PERSONAL_ENTRIES_MOST)?;
+        let mut open = self.open(who).await?;
+        open.mailbox(mailbox).await?;
+        sqlx::query("DELETE FROM hosted_blocked_personal WHERE organization=$1 AND mailbox_id=$2").bind(&open.who.organization).bind(mailbox).execute(&mut *open.tx).await?;
+        sqlx::query("INSERT INTO hosted_blocked_personal (organization,mailbox_id,position,entry) SELECT $1, $2, ordinality - 1, entry FROM unnest($3::text[]) WITH ORDINALITY AS t(entry, ordinality)")
+            .bind(&open.who.organization).bind(mailbox).bind(texts(&list)).execute(&mut *open.tx).await?;
+        let change = open.engine.blocked_senders_set(Blocked::Personal(&open.checked, MailboxId(mailbox)), &list).await?;
+        open.changed("hosting.blocked.personal.set", mailbox, change).await
+    }
+
+    /// The blocked senders of one mailbox's member as Mail's tables hold them. No engine is asked.
+    pub async fn blocked_personal(&self, who: &Admitted, mailbox: Uuid) -> Result<Vec<String>, Refused> {
+        self.engine()?;
+        let own: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_mailbox WHERE organization=$1 AND id=$2 AND removed_at IS NULL)")
+            .bind(&who.who.organization).bind(mailbox).fetch_one(self.db).await?;
+        if !own { return Err(Refusal::NotFound.into()) }
+        Ok(sqlx::query_scalar("SELECT entry FROM hosted_blocked_personal WHERE organization=$1 AND mailbox_id=$2 ORDER BY position")
+            .bind(&who.who.organization).bind(mailbox).fetch_all(self.db).await?)
+    }
+
+    /// Names the operator secret that holds a domain's DKIM key, or with None turns signing off. Never the key.
+    pub async fn dkim_set(&self, who: &'a Admitted, domain: &str, key: Option<&str>) -> Result<Changed, Refused> {
+        self.engine()?;
+        let domain = Domain::parse(domain)?;
+        // The name is kept exactly as it was accepted: a key reference has one form.
+        let name = key;
+        let key = name.map(KeyReference::parse).transpose()?;
+        let mut open = self.open(who).await?;
+        let (id, _, _) = open.domain(&domain).await?;
+        sqlx::query("UPDATE hosted_domain SET dkim_key=$3 WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(id).bind(name)
+            .execute(&mut *open.tx).await?;
+        let change = open.engine.dkim_set(&open.checked, &domain, key.as_ref()).await?;
+        open.changed("hosting.dkim.set", id, change).await
+    }
+
+    /// The name of the operator secret a domain signs with, as Mail's tables hold it. No engine is asked.
+    pub async fn dkim(&self, who: &Admitted, domain: &str) -> Result<Option<String>, Refused> {
+        self.engine()?;
+        let domain = Domain::parse(domain)?;
+        let found: Option<Option<String>> = sqlx::query_scalar("SELECT dkim_key FROM hosted_domain WHERE organization=$1 AND name=$2 AND removed_at IS NULL")
+            .bind(&who.who.organization).bind(domain.as_str()).fetch_optional(self.db).await?;
+        found.ok_or(Refusal::NotFound.into())
     }
 
     // Domains.
@@ -572,20 +748,29 @@ pub async fn credential_hash(credential: CredentialId, secret: &Credential) -> R
     match hash_of(Credential::from(secret.expose()), salt).await { Ok((_, hash)) => Ok(hash), Err(_) => Err(Refusal::Unavailable) }
 }
 
-/// What Mail's tables hold for one organization, for an engine that is configured from them.
-pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox> }
-pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool }
+/// What Mail's tables hold for the server and for every organization, for an engine that is configured from them.
+pub struct HeldAll { pub sensitivity: Sensitivity, pub blocked: Vec<String>, pub organizations: Vec<Held> }
+/// `blocked` is the organization's own list, in its order.
+pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox>, pub blocked: Vec<String> }
+/// `key` names the operator secret with the domain's DKIM key.
+pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool, pub key: Option<String> }
 /// `credential` is the one in use, with its hash. `revoking` are credentials whose revocation is recorded and that the
 /// engine has not confirmed yet.
-pub struct HeldMailbox { pub id: Uuid, pub address: String, pub account: Uuid, pub disabled: bool, pub credential: Option<(Uuid, String)>, pub revoking: Vec<Uuid> }
+/// `blocked` is the list of the mailbox's member, in its order.
+pub struct HeldMailbox { pub id: Uuid, pub address: String, pub account: Uuid, pub disabled: bool, pub credential: Option<(Uuid, String)>, pub revoking: Vec<Uuid>, pub blocked: Vec<String> }
 
-/// Every organization's domains, mailboxes and credential hashes that are not removed, as one consistent reading.
+/// The server's sensitivity and blocked senders, and every organization's domains with their DKIM key names, mailboxes,
+/// credential hashes and blocked senders that are not removed, as one consistent reading.
 /// No member asks for this: the adapter of the selected engine does, once, when it starts to configure the engine.
-pub async fn held(db: &PgPool) -> Result<Vec<Held>, sqlx::Error> {
+pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
-    let domains: Vec<(String, String, String, bool)> = sqlx::query_as("SELECT organization,name,verification,disabled FROM hosted_domain WHERE removed_at IS NULL ORDER BY organization,name")
+    let domains: Vec<(String, String, String, bool, Option<String>)> = sqlx::query_as("SELECT organization,name,verification,disabled,dkim_key FROM hosted_domain WHERE removed_at IS NULL ORDER BY organization,name")
         .fetch_all(&mut *tx).await?;
+    let sensitivity: Option<String> = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_optional(&mut *tx).await?;
+    let server: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(&mut *tx).await?;
+    let shared: Vec<(String, String)> = sqlx::query_as("SELECT organization,entry FROM hosted_blocked_organization ORDER BY organization,position").fetch_all(&mut *tx).await?;
+    let personal: Vec<(Uuid, String)> = sqlx::query_as("SELECT mailbox_id,entry FROM hosted_blocked_personal ORDER BY organization,mailbox_id,position").fetch_all(&mut *tx).await?;
     let mailboxes: Vec<(String, Uuid, String, Uuid, bool)> = sqlx::query_as("SELECT m.organization, m.id, m.local_part || '@' || d.name, m.account, m.disabled FROM hosted_mailbox m
         JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.removed_at IS NULL ORDER BY 1,3").fetch_all(&mut *tx).await?;
     let credentials: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as("SELECT mailbox_id, id, hash, revoked_at IS NOT NULL FROM hosted_credential WHERE confirmed_at IS NULL ORDER BY issued_at, id")
@@ -593,16 +778,18 @@ pub async fn held(db: &PgPool) -> Result<Vec<Held>, sqlx::Error> {
     tx.commit().await?;
     let mut held: Vec<Held> = Vec::new();
     let of = |held: &mut Vec<Held>, organization: &str| -> usize {
-        held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new() }); held.len() - 1 })
+        held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new(), blocked: Vec::new() }); held.len() - 1 })
     };
-    for (organization, name, verification, disabled) in domains { let at = of(&mut held, &organization); held[at].domains.push(HeldDomain { name, verified: verification == "verified", disabled }); }
+    for (organization, name, verification, disabled, key) in domains { let at = of(&mut held, &organization); held[at].domains.push(HeldDomain { name, verified: verification == "verified", disabled, key }); }
+    for (organization, entry) in shared { let at = of(&mut held, &organization); held[at].blocked.push(entry); }
     for (organization, id, address, account, disabled) in mailboxes {
         let at = of(&mut held, &organization);
         let credential = credentials.iter().find(|(mailbox, _, _, revoked)| *mailbox == id && !revoked).map(|(_, credential, hash, _)| (*credential, hash.clone()));
         let revoking = credentials.iter().filter(|(mailbox, _, _, revoked)| *mailbox == id && *revoked).map(|(_, credential, _, _)| *credential).collect();
-        held[at].mailboxes.push(HeldMailbox { id, address, account, disabled, credential, revoking });
+        let blocked = personal.iter().filter(|(mailbox, _)| *mailbox == id).map(|(_, entry)| entry.clone()).collect();
+        held[at].mailboxes.push(HeldMailbox { id, address, account, disabled, credential, revoking, blocked });
     }
-    Ok(held)
+    Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, organizations: held })
 }
 
 /// The revisions of an organization as `Revisions` defines them.
