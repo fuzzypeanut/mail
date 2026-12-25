@@ -1,6 +1,6 @@
 # PRD 0093 — Mail: two hosting engines behind one interface
 
-Status: **Direction and the 18 owner decisions approved by the owner on 2026-12-23; implementation not started.** Order step 6 is done: the inventory was extended and the rendering allow-list is checked against it in CI (the first half of E-4, see [Order](#order)). Nothing else here is implemented or verified. The decisions are in the [owner decision register](#owner-decision-register-2026-12-23). Items still marked *proposed* are outside the register and still need the owner's confirmation. The owner also approved the wording under [Changes this needs elsewhere](#changes-this-needs-elsewhere) on 2026-12-23: the Mail items 9 to 15 are applied, and the platform items are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184). No production listener, release or dependency exception is approved. [Platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) stays the charter for hosted mail. [0072](../Done/0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) stay the roadmap for the native implementation.
+Status: **Direction and the 18 owner decisions approved by the owner on 2026-12-23; implementation not started.** Order step 6 is done: the inventory was extended and the rendering allow-list is checked against it in CI (the first half of E-4, see [Order](#order)). Nothing else here is implemented or verified. The decisions are in the [owner decision register](#owner-decision-register-2026-12-23). Items still marked *proposed* are outside the register and still need the owner's confirmation. The owner also approved the wording under [Changes this needs elsewhere](#changes-this-needs-elsewhere) on 2026-12-23: the Mail items 9 to 15 are applied, and the platform items are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184). No production listener, release or dependency exception is approved. [Platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) stays the charter for hosted mail. [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) stay the roadmap for the native implementation.
 
 ## Decision
 
@@ -137,7 +137,7 @@ What order step 6 found and added, all from the pinned programs themselves and r
 - Backup covers the Mail database and both volumes as one set. A restore is tested from a fresh installation (0058 M-7).
 - After a restore, Mail compares its mailbox list with the store. A mailbox on one side only is reported. Nothing is deleted automatically.
 - Changing an image digest is a migration. It needs a backup first, because a program may change its stored format one way.
-- [Decision D-2 of 0072](../Done/0072-mail-baseline-and-parity-contract.md#owner-compatibility-decision-register) says old storage formats are import-only. That stays true for Engine B. Engine A stores mail in one Dovecot format, which Engine B later imports.
+- [Decision D-2 of 0072](0072-mail-baseline-and-parity-contract.md#owner-compatibility-decision-register) says old storage formats are import-only. That stays true for Engine B. Engine A stores mail in one Dovecot format, which Engine B later imports.
 
 **Authentication against platform Identity.**
 
@@ -552,7 +552,7 @@ and "Complete 0072, including the compatibility questions still open, before 007
 ### No change needed
 
 - 0058's status line and the decision log keep the 0052 R-7 gate. Order step 4 follows it, and the proposed decision-log wording in item 5 repeats it.
-- [0072](../Done/0072-mail-baseline-and-parity-contract.md) and the later roadmap PRDs already say to follow Mail's 0052 R-7 cleanup before hosting implementation.
+- [0072](0072-mail-baseline-and-parity-contract.md) and the later roadmap PRDs already say to follow Mail's 0052 R-7 cleanup before hosting implementation.
 - [ADR 015](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/networking-adr.md) already says SMTP and IMAP need explicit authorized configuration.
 - The [security baseline](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/security.md) already requires operator policy, evidence and audit for a workload exception, and default-deny egress.
 - [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) and [0067](0067-mail-settings-and-blocked-senders.md) keep their rules. 0067's sentence that refusing mail needs 0058 stays true.

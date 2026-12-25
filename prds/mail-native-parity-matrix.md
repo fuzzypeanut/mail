@@ -8,7 +8,7 @@ Reference baselines for review: Postfix 3.11.8, Dovecot CE 2.4.5 (including Pige
 
 100% means capability parity against the approved fixed release/build feature universe plus interoperable standards and supported integration interfaces, not a percentage of lines of code. Legacy binary/config/on-disk compatibility, unsafe historical modes, proprietary Dovecot Pro, OS-port support, and third-party plugins each get explicit owner disposition; no silent exception. Removed modules are migration cases, not active required runtime features. Exact behavior of optional or undocumented tagged modules must be researched, not invented. Track non-goals only with owner approval. Use native FP semantics for security and tenancy rather than recreating an unsafe behavior.
 
-95 groups have no named upstream mapping in the initial catalog crosswalk (their rows still say so). 0072 closed that gap on 2026-12-25: every one of the 5,716 inventoried upstream identifiers is assigned to a capability with a compatibility class ([parity/assignments](../parity/assignments)), and every capability is classified upstream-backed, composite or FP-specific with evidence targets ([parity/capabilities.json](../parity/capabilities.json)). The owner confirmed nine dispositions on 2026-12-22; they apply wherever a row below allows more. The seven questions that were still open have provisional answers, P-1 to P-7, which the owner may change. See the [decision register](Done/0072-mail-baseline-and-parity-contract.md#owner-compatibility-decision-register), the [provisional answers](Done/0072-mail-baseline-and-parity-contract.md#provisional-answers-to-the-open-owner-questions) and the [catalog crosswalk](mail-native-parity-catalog.md).
+95 groups have no named upstream mapping in the initial catalog crosswalk (their rows still say so). 0072 filled that gap on 2026-12-25: every one of the 5,716 inventoried upstream identifiers is assigned to a capability with a compatibility class ([parity/assignments](../parity/assignments)), and every capability is classified upstream-backed, composite or FP-specific with evidence targets ([parity/capabilities.json](../parity/capabilities.json)). The owner confirmed nine dispositions on 2026-12-22; they apply wherever a row below allows more. The seven questions that were still open have provisional answers, P-1 to P-7, which the owner may change. See the [decision register](Todo/0072-mail-baseline-and-parity-contract.md#owner-compatibility-decision-register), the [provisional answers](Todo/0072-mail-baseline-and-parity-contract.md#provisional-answers-to-the-open-owner-questions) and the [catalog crosswalk](mail-native-parity-catalog.md).
 
 ## Settings mapping and precedence
 
@@ -32,7 +32,7 @@ Execution order supersedes numeric sorting for the queue split: 0072 → 0073 �
 
 | PRD | Dependencies (0066–67 and 0058 amendment remain global) | Capabilities |
 | --- | --- | --- |
-| [0072 Baseline and parity contract](Done/0072-mail-baseline-and-parity-contract.md) | none | 4 |
+| [0072 Baseline and parity contract](Todo/0072-mail-baseline-and-parity-contract.md) | none | 4 |
 | [0073 Hosting lifecycle and domain provisioning](Todo/0073-mail-hosting-lifecycle-and-domain-provisioning.md) | 0072, 0066, 0067 | 7 |
 | [0074 Authentication and channel security](Todo/0074-mail-authentication-and-channel-security.md) | 0073 | 11 |
 | [0075 SMTP ingress and anti-relay safeguards](Todo/0075-mail-smtp-ingress-and-anti-relay-safeguards.md) | 0074, 0077-A (0075-I); 0075-I, 0076, 0077, 0078, 0079, 0084, 0086, 0087 (closure) | 12 |
@@ -56,7 +56,7 @@ Execution order supersedes numeric sorting for the queue split: 0072 → 0073 �
 
 ## 0072 — Baseline and parity contract
 
-Owner: [0072 Baseline and parity contract](Done/0072-mail-baseline-and-parity-contract.md). Reference families: P, D, R. All rows verified on 2026-12-25 by `bash tests/parity.sh`, MAIL-0072-02 as a contract (no native listener exists yet); see the PRD's Closure section.
+Owner: [0072 Baseline and parity contract](Todo/0072-mail-baseline-and-parity-contract.md). Reference families: P, D, R. All rows verified on 2026-12-25 by `bash tests/parity.sh`, MAIL-0072-02 as a contract (no native listener exists yet); see the PRD's "Requirement state" section. The PRD stays open until the owner confirms the provisional answers P-1 to P-7 and the classification.
 
 | ID | Capability | Server | Organization | Personal | Rule | Acceptance / test evidence |
 | --- | --- | --- | --- | --- | --- | --- |
