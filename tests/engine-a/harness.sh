@@ -119,7 +119,7 @@ case ${1:-} in
     cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
     # So do the other synthetic domains the live cases and the contract fixtures name: senders that publish nothing,
     # and domains that Mail hosts only during a case. A name outside every zone would fail the isolation check.
-    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test; do
+    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test blocked-organization.test blocked.test third.test unhosted.test; do
       grep -qF -- "@$extra" "$state/senders.txt" || echo "someone@$extra" >>"$state/senders.txt"
     done
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
