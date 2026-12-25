@@ -74,10 +74,12 @@ spec:
     - {name: accounts, mountPath: /accounts.txt, readOnly: true}
     - {name: senders, mountPath: /senders.txt, readOnly: true}
     - {name: tmp, mountPath: /tmp}
+    - {name: keys, mountPath: /keys, readOnly: true}
   volumes:
   - {name: harness, hostPath: {path: /engine-test/harness, type: Directory}}
   - {name: peer, hostPath: {path: /engine-test/run/peer, type: Directory}}
   - {name: out, hostPath: {path: /engine-test/run/out, type: Directory}}
+  - {name: keys, hostPath: {path: /engine-test/run/keys, type: Directory}}
   - {name: accounts, hostPath: {path: /engine-test/run/accounts.txt, type: File}}
   - {name: senders, hostPath: {path: /engine-test/run/senders.txt, type: File}}
   - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}

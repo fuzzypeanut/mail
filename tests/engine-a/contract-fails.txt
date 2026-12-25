@@ -1,0 +1,4 @@
+# The scenarios of src/engine/fixtures.json that Engine A does not pass in the harness today, one name on each line.
+# tests/engine-a.sh fails when the scenarios that fail are not exactly these: one that starts to pass must be taken
+# off this list, and a new failure is a failure. PRD 0093 (order step 8, 8c) gives the reason for each.
+Spam is filed in Junk, and the diagnosis says so

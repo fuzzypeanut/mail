@@ -15,7 +15,7 @@ workload's revision volume, writing the test resolver's zone, and comparing what
   space PROGRAM            fails unless every volume of the program that declares min_free_mib in the profile,
                            mounted at its own path, has that much free space, and at least one and a half times
                            PLAN_MESSAGE_BYTES (the second argument)
-  zone PLAN SECRETS OUT TRANSPORT_ADDRESS PEER_ADDRESS
+  zone PLAN SECRETS OUT TRANSPORT_ADDRESS PEER_ADDRESS [MAIL_ADDRESS]
                            writes the zone file of the test resolver: the hosted domains, the peer with its SPF, DKIM
                            and DMARC records, and a synthetic domain that publishes a reject policy and sends from nowhere
   links ROOT REVISION      fails unless the transport's configuration connects to the other workloads by exactly the
@@ -45,6 +45,7 @@ KEY_NAME = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 # The only places a key may be read from: the operator secrets that the definitions mount read-only for each
 # workload (deploy/engine-a/hardening.json). A revision never holds a key (PRD 0093, Security).
 SECRETS = {"postfix": ("postfix-tls", "/secrets/tls"), "dovecot": ("dovecot-tls", "/secrets/tls"), "rspamd": ("rspamd-dkim", "/secrets/dkim")}
+AGENT_SECRET, AGENT_FILES = "/secrets/agent", ("ca.pem", "cert.pem", "key.pem")
 TLS_KEY, TLS_CERTIFICATE, DKIM_KEYS = "/secrets/tls/key.pem", "/secrets/tls/cert.pem", "/secrets/dkim"
 # How the renderer's writer stages a file (src/engine/a/render, staging): Postfix reads as root and refuses a file
 # others could write; the other two programs own their files. Measured in piece 8d: 0640 and not 0440, because
@@ -136,10 +137,47 @@ def keys(revision, out):
         values[name] = value
     def openssl(*arguments):
         subprocess.run(("openssl",) + arguments, check=True, capture_output=True)
-    for name, subject in (("tls", values["PLAN_HOSTNAME"]), ("peer", "mx.peer.test")):
-        (out / name).mkdir(parents=True, exist_ok=True)
+    def authority(directory, subject):
+        directory.mkdir(parents=True, exist_ok=True)
         openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=" + subject,
-                "-keyout", str(out / name / "key.pem"), "-out", str(out / name / "cert.pem"))
+                "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
+                "-keyout", str(directory / "ca-key.pem"), "-out", str(directory / "ca.pem"))
+    def issued(ca, directory, name, usage):
+        directory.mkdir(parents=True, exist_ok=True)
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name, "-keyout", str(directory / "key.pem"), "-out", str(directory / "request.pem"))
+        (directory / "extensions").write_text("subjectAltName=DNS:%s\nextendedKeyUsage=%s\nbasicConstraints=critical,CA:FALSE\n" % (name, usage))
+        openssl("x509", "-req", "-in", str(directory / "request.pem"), "-CA", str(ca / "ca.pem"), "-CAkey", str(ca / "ca-key.pem"), "-CAcreateserial",
+                "-days", "2", "-extfile", str(directory / "extensions"), "-out", str(directory / "cert.pem"))
+        for used in ("request.pem", "extensions"):
+            (directory / used).unlink()
+    (out / "peer").mkdir(parents=True, exist_ok=True)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=mx.peer.test",
+            "-keyout", str(out / "peer" / "key.pem"), "-out", str(out / "peer" / "cert.pem"))
+    # The engine's own certificate, for the name the revision gives the server, from a test authority of this run:
+    # Mail verifies it as any client would.
+    authority(out / "engine-ca", "mail-engine-a-test engine authority")
+    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth")
+    # The control link (PRD 0093 order step 8, 8c): a second authority of this run issues one certificate to each
+    # agent and one to Mail. Each agent's operator secret holds its own key, its certificate and the authority's
+    # certificate; Mail's binding holds its own. "stranger" is from the same authority under another name, and
+    # "outsider" from an authority no agent knows: the runner shows that an agent answers neither.
+    authority(out / "control-ca", "mail-engine-a-test control authority")
+    for program in PROGRAMS:
+        issued(out / "control-ca", out / "agent" / program, "%s.agent.mail-engine-a.internal" % program, "serverAuth")
+        shutil.copyfile(out / "control-ca" / "ca.pem", out / "agent" / program / "ca.pem")
+    issued(out / "control-ca", out / "control" / "mail", "mail.control.mail-engine-a.internal", "clientAuth")
+    issued(out / "control-ca", out / "control" / "stranger", "stranger.control.mail-engine-a.internal", "clientAuth")
+    authority(out / "outsider-ca", "mail-engine-a-test unknown authority")
+    issued(out / "outsider-ca", out / "control" / "outsider", "mail.control.mail-engine-a.internal", "clientAuth")
+    # Mail's binding to this deployment: operator configuration, read by Mail from one directory.
+    binding = out / "binding"
+    binding.mkdir(parents=True, exist_ok=True)
+    (binding / "binding.json").write_text(json.dumps({"version": 1, "hostname": values["PLAN_HOSTNAME"], "transport": "postfix", "store": "dovecot",
+                                                      "filter": "rspamd", "resolver": values["PLAN_RESOLVER"]}))
+    shutil.copyfile(out / "control-ca" / "ca.pem", binding / "agent-ca.pem")
+    shutil.copyfile(out / "engine-ca" / "ca.pem", binding / "engine-ca.pem")
+    shutil.copyfile(out / "control" / "mail" / "cert.pem", binding / "client-cert.pem")
+    shutil.copyfile(out / "control" / "mail" / "key.pem", binding / "client-key.pem")
     (out / "dkim").mkdir(parents=True, exist_ok=True)
     wanted = [(out / "dkim", pair.split(":")[1]) for pair in filter(None, values["PLAN_DKIM"].split(","))]
     # The peer signs its own mail, so that the filter has a signature to verify (owner decision 12).
@@ -160,9 +198,10 @@ def revision_hash(directory):
 
 def volume(program):
     """Runs as root in a helper container with the program's revision volume at /volume, its operator secret at
-    /secret, the revision at /input, the run's test keys at /keys and the repository at /mail. The workload itself
-    mounts both volumes read-only. This is what the agent of piece 8c and the operator will do; no key is put into
-    the revision volume."""
+    /secret, its agent's secret at /agent-secret, the revision at /input, the run's test keys at /keys and the
+    repository at /mail. This is the operator restoring a revision into the volume before the first start: the
+    agent finds it in force and starts the program with it, as revision 0. Every later revision comes from Mail
+    through the agent. No key is put into the revision volume."""
     profile = json.loads(pathlib.Path("/mail/deploy/engine-a/hardening.json").read_text())["workloads"][program]
     uid, gid = profile["user"], profile["group"]
     # The revision is named by the hash the renderer gives it, which its writer leaves beside the three directories.
@@ -194,22 +233,31 @@ def volume(program):
     os.rename(link, "/volume/current")   # one step: a reader sees the old revision or the new one, never half of one
     # The operator secret of this workload: its keys and nothing else, readable by the workload's user only.
     mount, path = SECRETS[program]
-    if [m["path"] for m in profile["mounts"] if m["kind"] == "secret"] != [path]:
+    if [m["path"] for m in profile["mounts"] if m["kind"] == "secret" and m["path"] != AGENT_SECRET] != [path]:
         fail("the profile does not give %s the one operator secret %s at %s" % (program, mount, path))
     secret, kind = pathlib.Path("/secret"), path.rsplit("/", 1)[1]
     if not secret.is_dir():   # on Kubernetes the operator secret is a Secret, made by "secret-manifests"
         print("STAGED %s revision %s" % (program, name))
         return
-    for old in secret.iterdir():
-        old.unlink()
-    for found in sorted(pathlib.Path("/keys", kind).iterdir()):
-        if found.suffix in (".pem", ".key"):
-            shutil.copyfile(found, secret / found.name)
-            os.chown(secret / found.name, uid, gid)
-            os.chmod(secret / found.name, 0o400)
-    os.chown(secret, uid, gid)
-    os.chmod(secret, 0o500)
-    print("STAGED %s revision %s, and %d test keys in its operator secret %s" % (program, name, len(list(secret.iterdir())), mount))
+    def fill(secret, source, names=None):
+        for old in secret.iterdir():
+            old.unlink()
+        for found in sorted(source.iterdir()):
+            if found.suffix in (".pem", ".key") and (names is None or found.name in names):
+                shutil.copyfile(found, secret / found.name)
+                os.chown(secret / found.name, uid, gid)
+                os.chmod(secret / found.name, 0o400)
+        os.chown(secret, uid, gid)
+        os.chmod(secret, 0o500)
+    fill(secret, pathlib.Path("/keys", kind))
+    # The agent's own key, its certificate and the control authority's certificate, in the workload's second secret.
+    if [m["path"] for m in profile["mounts"] if m["kind"] == "secret" and m["path"] == AGENT_SECRET] != [AGENT_SECRET]:
+        fail("the profile does not give %s the agent's secret at %s" % (program, AGENT_SECRET))
+    if not pathlib.Path("/agent-secret").is_dir():
+        fail("the agent's secret of %s is not mounted at /agent-secret" % program)
+    fill(pathlib.Path("/agent-secret"), pathlib.Path("/keys/agent", program), AGENT_FILES)
+    print("STAGED %s revision %s, %d test keys in its operator secret %s and the agent's %d in %s-agent"
+          % (program, name, len(list(secret.iterdir())), mount, len(AGENT_FILES), program))
 
 
 def space(program, message_bytes):
@@ -228,16 +276,19 @@ def space(program, message_bytes):
               % (mount["name"], free // 1048576, mount["min_free_mib"]))
 
 
-def zone(plan_path, secrets, out, transport_address, peer_address):
+def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=None):
     import base64
     values = read_plan(plan_path)
     def key(path):
         return "v=DKIM1; k=rsa; p=" + base64.b64encode(pathlib.Path(path).read_bytes()).decode()
     # The peer publishes what a careful domain publishes: who may send for it, its signing key, and a reject policy.
     # forged.test publishes that nobody sends for it, and the same policy: mail in its name fails SPF and DMARC.
+    # The live cases hand mail to the transport from Mail's own test container, in the peer's name (the engine
+    # interface's "receive" is mail from another server): that one address is a sender of peer.test too.
+    senders = " ".join("ip4:" + address for address in [peer_address] + ([mail_address] if mail_address else []))
     records = {values["PLAN_HOSTNAME"]: {"A": [transport_address]},
-               PEER: {"MX": [[10, "mx.peer.test"]], "TXT": ["v=spf1 ip4:%s -all" % peer_address]},
-               "mx.peer.test": {"A": [peer_address], "TXT": ["v=spf1 ip4:%s -all" % peer_address]},
+               PEER: {"MX": [[10, "mx.peer.test"]], "TXT": ["v=spf1 %s -all" % senders]},
+               "mx.peer.test": {"A": [peer_address], "TXT": ["v=spf1 %s -all" % senders]},
                "_dmarc." + PEER: {"TXT": ["v=DMARC1; p=reject"]},
                "%s._domainkey.%s" % (PEER_SELECTOR, PEER): {"TXT": [key(pathlib.Path(secrets, "peer", PEER_SELECTOR + ".pub.der"))]},
                FORGED: {"TXT": ["v=spf1 -all"]}, "_dmarc." + FORGED: {"TXT": ["v=DMARC1; p=reject"]}}
@@ -247,6 +298,10 @@ def zone(plan_path, secrets, out, transport_address, peer_address):
     for pair in filter(None, values["PLAN_DKIM"].split(",")):
         domain, selector = pair.split(":")
         records["%s._domainkey.%s" % (selector, domain)] = {"TXT": [key(pathlib.Path(secrets, "dkim", selector + ".pub.der"))]}
+    # The contract fixtures give a domain first one key and then another: every test key is published under every hosted domain.
+    for public in sorted(pathlib.Path(secrets, "dkim").glob("*.pub.der")):
+        for domain in domains:
+            records.setdefault("%s._domainkey.%s" % (public.name[:-len(".pub.der")], domain), {"TXT": [key(public)]})
     zones = set(domains) | {PEER, FORGED}
     # The domains of the fixture's blocked senders are zones with no record: they publish nothing, so the filter has
     # nothing against their mail, and what files it is the recipient's lists alone.
@@ -294,6 +349,8 @@ def secret_manifests(secrets, namespace):
         data = {found.name: base64.b64encode(found.read_bytes()).decode() for found in sorted(pathlib.Path(secrets, path.rsplit("/", 1)[1]).iterdir())
                 if found.suffix in (".pem", ".key")}
         items.append({"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": "mail-engine-a-" + mount, "namespace": namespace}, "data": data})
+        agent = {name: base64.b64encode(pathlib.Path(secrets, "agent", program, name).read_bytes()).decode() for name in AGENT_FILES}
+        items.append({"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": "mail-engine-a-%s-agent" % program, "namespace": namespace}, "data": agent})
     print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
 
 
@@ -390,6 +447,7 @@ def isolation(network_path, queries_path, zone_path):
           % (len(containers), network["Name"], sum(answered.values()), ", ".join(zones), probes, reverse))
 
 
+AGENT_PROCESS = "fp-mail-engine-agent"[:15]   # as the kernel names the process
 CAPABILITY_BITS = {"CHOWN": 0, "DAC_OVERRIDE": 1, "FOWNER": 3, "SETGID": 6, "SETUID": 7}
 
 
@@ -426,9 +484,10 @@ def profile(root, status_directory):
             "process_1_uid": want["user"], "effective_capabilities": mask, "bounding_capabilities": mask, "seccomp_filter": True,
             "memory_mib": want["limits"]["memory_mib"], "cpu_millis": want["limits"]["cpu_millis"], "pids": want["limits"]["pids"],
             "scratch": scratch, "mounts": wanted_mounts,
-            # Postfix: the master process is root and every other process is postfix (995). The others: one user.
+            # Postfix: the agent, the start script that waits for the master process, and the master process are root,
+            # and every other process is postfix (995). The others: one user, the agent included.
             "process_users": [0, 995] if program == "postfix" else [want["user"]],
-            "root_processes": ["master"] if program == "postfix" else [],
+            "root_processes": [AGENT_PROCESS, "master", "postfix-script"] if program == "postfix" else [],
         }
         for key in expected:
             if found[key] != expected[key]:
@@ -451,6 +510,7 @@ if __name__ == "__main__":
     command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
     commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
+    commands["zone"] = (zone, 6 if len(arguments) == 6 else 5)
     if command not in commands or len(arguments) != commands[command][1]:
         sys.exit("usage:" + __doc__.split("\n\n")[1])
     commands[command][0](*arguments)

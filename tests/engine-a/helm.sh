@@ -89,7 +89,7 @@ tool definitions.py hardening /mail --manifests /work/manifests.yaml
 
 # The volumes the chart expects as claims: Docker volumes, mounted into the node and offered to the cluster by path.
 # The revision volumes are staged exactly as on Compose. The queue volume is empty, as a new claim is. The keys are
-# not in a claim: the chart reads them from three Secrets, which are made below from the run's test keys.
+# not in a claim: the chart reads them from six Secrets (each workload's own and its agent's), which are made below from the run's test keys.
 claims=(postfix-queue postfix-revision dovecot-mail dovecot-revision rspamd-revision)
 mounts=()
 for claim in "${claims[@]}"; do
@@ -113,6 +113,11 @@ EOF
 # What the test-only pods read and write, offered to them by path: this directory, and the leg's own copies of the
 # peer's test keys and of the accounts and senders of the settings fixture. Nothing of it reaches an engine pod.
 cp "$state/secrets/peer/cert.pem" "$state/secrets/peer/key.pem" "$state/secrets/peer/peer-test-2026.key" "$state/k3s-run/tls/"
+# The control link's test certificates for the client's pod: Mail's, a stranger's and an outsider's, and the
+# certificate (not the key) of the authority that issued the agents'.
+mkdir -p "$state/k3s-run/keys/control-ca"
+cp -r "$state/secrets/control" "$state/k3s-run/keys/"
+cp "$state/secrets/control-ca/ca.pem" "$state/k3s-run/keys/control-ca/"
 cp "$accounts" "$state/k3s-run/accounts.txt"
 cp "$senders" "$state/k3s-run/senders.txt"
 docker run -d --privileged --name "$node" --network "$net" --ip "$node_address" --tmpfs /run --tmpfs /var/run \
@@ -254,6 +259,8 @@ looks_up() { # program, name: the pod's own name lookup gives an address
 for port in "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT"; do open_to "postfix does not listen on $port on K3s" within postfix 127.0.0.1 "$port"; done
 for port in "$PLAN_IMAPS_PORT" 2424 12345; do open_to "dovecot does not listen on $port on K3s" within dovecot 127.0.0.1 "$port"; done   # and the control of the store's own probe
 open_to "rspamd does not listen on 11332 on K3s" within rspamd 127.0.0.1 11332
+# The agent, the first process of each pod, listens on its control port inside the pod.
+for program in postfix dovecot rspamd; do open_to "the agent of $program does not listen on 2610 on K3s" within "$program" 127.0.0.1 2610; done
 for program in postfix dovecot rspamd; do
   asked=$(kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c 'while read -r line; do echo "$line"; done </etc/resolv.conf' | tr -s '\n' ' ')
   [ "$asked" = "nameserver $PLAN_RESOLVER " ] || fail "$program on K3s would ask \"$asked\", not only the resolver the revision names"
@@ -309,6 +316,13 @@ for target in "$transport $PLAN_SMTP_PORT" "$transport $PLAN_SUBMISSION_PORT" "$
   no "a pod outside the engine reached $target" beside client $target
 done
 no "the synthetic peer reached the transport with only the shipped chart applied" beside peer "$transport" "$PLAN_SMTP_PORT"
+# The agents' control port: the chart opens it to nobody, the other workloads included (the route from Mail is the
+# operator's and an owner question).
+for target in "$transport" "$store" "$filter"; do no "a pod outside the engine reached an agent at $target" beside client "$target" 2610; done
+no "the transport reached the store's agent" within postfix "$store" 2610
+no "the transport reached the filter's agent" within postfix "$filter" 2610
+no "the store reached the transport's agent" within dovecot "$transport" 2610
+no "the filter reached the transport's agent" within rspamd "$transport" 2610
 # Out of the engine: a pod of another namespace, the test network, the node, the cluster's own address, any name lookup.
 for program in postfix dovecot rspamd; do
   no "$program reached the synthetic peer with only the shipped chart applied" within "$program" "$peer" 25
@@ -345,6 +359,12 @@ no "the transport reached the test network beyond the resolver" within postfix "
 no "the transport reached the node" within postfix "$node_address" 6443
 no "the transport reached an address outside the test network" within postfix 198.51.100.7 25
 no "the store's pod looked a name up" looks_up dovecot mx.peer.test
+# The agents' control port, opened by the test-only policy to the client's pod alone, in the place of Mail.
+for target in "$transport" "$store" "$filter"; do
+  open_to "the client cannot reach the agent at $target although the test-only policy allows it" beside client "$target" 2610
+  no "the synthetic peer reached the agent at $target" beside peer "$target" 2610
+done
+no "the store reached the transport's agent with the test-only policy applied" within dovecot "$transport" 2610
 note "PASS the test-only openings (tests/engine-a/k3s-test-policy.yaml, no part of the chart) let the peer's pod in on $PLAN_SMTP_PORT, the client's pod in on $PLAN_SMTP_PORT, $PLAN_SUBMISSION_PORT and $PLAN_IMAPS_PORT, the transport out to the peer's pod on 25, and the transport and the filter out to the test resolver on 53; $((shut - opened)) further connections stay refused"
 
 # ---- The smoke cases, from the same file as on Compose.
@@ -408,6 +428,12 @@ open_to "the transport does not reach the filter again" within postfix rspamd 11
 open_to "the engine on K3s does not greet the client again" greets
 smoke receive-in-each-organization >/dev/null
 settle
+# The agents' control link on K3s, asked from the client's pod without Mail's code: each agent reports the revision
+# it started its program with, to Mail's certificate only, and refuses what is not one of its verbs. Mail's adapter
+# itself is not run on K3s: the chart opens no route from Mail to the agents.
+filter=$(kube -n "$namespace" get pod mail-engine-a-rspamd-0 -o jsonpath='{.status.podIP}')   # the filter's pod is a new one
+open_to "the client cannot reach the new filter pod's agent" beside client "$filter" 2610
+kube -n "$tests" exec client -- python -I -B /harness/control.py /keys "postfix=$transport" "dovecot=$store" "rspamd=$filter" | tee -a "$log"
 cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/out:ro" "$python" python -I -c '
 import json, sys
 results = json.load(open("/out/smoke.json"))

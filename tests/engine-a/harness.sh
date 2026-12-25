@@ -13,6 +13,7 @@
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART | restart PART | stop PART | start PART | settle |
+#              control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
 #              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
@@ -30,9 +31,11 @@ registry_image=registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d920
 platform=linux/amd64
 # The test network's addresses are from the range reserved for documentation (192.0.2.0/24), which is routed nowhere.
 # The resolver's address is the one a revision names for the filter.
-subnet=192.0.2.0/24 resolver=192.0.2.53 peer_address=192.0.2.25
-net=${id}_engine registry=$id-registry dns=$id-dns peer=$id-peer
-built=$registry:5000/postfix
+subnet=192.0.2.0/24 resolver=192.0.2.53 peer_address=192.0.2.25 mail_address=192.0.2.40
+net=${id}_engine registry=$id-registry dns=$id-dns peer=$id-peer database=$id-db
+built=$registry:5000/postfix built_agent=$registry:5000/agent
+# The PostgreSQL of the live cases, the one of tests/run.sh. Synthetic data; it leaves with the run.
+postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 user="$(id -u):$(id -g)"
 confined=(--cap-drop ALL --security-opt no-new-privileges:true --read-only)
 fail() { echo "FAIL $*" >&2; exit 1; }
@@ -100,7 +103,7 @@ publish() { # the resolver's records, with the address the transport has now, or
   local address=${1:-}
   [ -n "$address" ] || address=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$(workload postfix)")
   [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the transport has no address to publish"
-  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}"
+  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}" "$mail_address"
 }
 
 case ${1:-} in
@@ -114,6 +117,11 @@ case ${1:-} in
       || fail "the Docker engine does not use the containerd image store; without it the harness would need a published registry port, which it never opens"
     mkdir -p "$state/dns" "$state/peer" "$state/secrets" "$state/out"
     cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
+    # So do the other synthetic domains the live cases and the contract fixtures name: senders that publish nothing,
+    # and domains that Mail hosts only during a case. A name outside every zone would fail the isolation check.
+    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test; do
+      grep -qF -- "@$extra" "$state/senders.txt" || echo "someone@$extra" >>"$state/senders.txt"
+    done
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
       python -I -B /mail/tests/engine-a/tool.py plan /input >"$state/plan.env"
     # shellcheck disable=SC1091
@@ -159,19 +167,30 @@ c = http.client.HTTPConnection(sys.argv[1], timeout=2); c.request("GET", "/v2/")
     rm -f "$state/postfix.tar"
     [ "$digest" = "$(docker image inspect -f '{{.Id}}' "$built:build")" ] || fail "the registry's digest $digest is not the image the engine built"
     docker image inspect "$built@$digest" >/dev/null || fail "the Docker engine does not know the built image by its digest"
-    tool images.py record /mail "$built" "$digest" >"$state/record.json"
+    # The agent image, the same way: one stage of the repository's Dockerfile, from the source files the lock names
+    # with their hashes (images.py verify refuses the lock if one of them changed without it).
+    BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker build -q --platform "$platform" --target engine-a-agent -t "$built_agent:build" "$root" \
+      >"$state/out/build-agent.txt" 2>&1 || { tail -40 "$state/out/build-agent.txt" >&2; fail "the agent image could not be built"; }
+    docker save -o "$state/agent.tar" "$built_agent:build"
+    agent_digest=$(docker run --rm --network "$net" --user "$user" "${confined[@]}" -v "$here:/harness:ro" -v "$state/agent.tar:/image.tar:ro" \
+      "$python" python -I -B /harness/push.py /image.tar "$registry:5000" agent build)
+    rm -f "$state/agent.tar"
+    [ "$agent_digest" = "$(docker image inspect -f '{{.Id}}' "$built_agent:build")" ] || fail "the registry's digest $agent_digest is not the agent image the engine built"
+    docker image inspect "$built_agent@$agent_digest" >/dev/null || fail "the Docker engine does not know the agent image by its digest"
+    tool images.py record /mail "postfix=$built@$digest" "agent=$built_agent@$agent_digest" >"$state/record.json"
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work" "$python" \
       python -I -B /mail/tools/engine/definitions.py generate /mail /work/generated --image-record /work/record.json >/dev/null
 
     # Admission and hardening before anything of the engine exists. Then the volumes, the staged revision, the start.
     admit
     compose up --no-start >"$state/out/compose.txt" 2>&1 || { cat "$state/out/compose.txt" >&2; fail "the workloads could not be created"; }
-    # The revision goes into each program's revision volume, and its test keys into its operator secret: the two
-    # read-only mounts of the definitions. No key is put into a revision volume.
+    # The revision goes into each program's revision volume, as an operator restores one before the first start, and
+    # the test keys into the workload's two operator secrets (its own, and its agent's). No key is put into a
+    # revision volume. Every later revision is staged by the agent with what Mail sends it.
     for program in postfix dovecot rspamd; do
       case $program in rspamd) secret=rspamd-dkim ;; *) secret=$program-tls ;; esac
       docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
-        --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume" -v "${id}_$secret:/secret" \
+        --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume" -v "${id}_$secret:/secret" -v "${id}_$program-agent:/agent-secret" \
         -v "$revision:/input:ro" -v "$state/secrets:/keys:ro" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py volume "$program"
     done
     # The queue volume has the free space the profile declares for the largest message (hardening.json, min_free_mib).
@@ -229,6 +248,7 @@ EOF
     # Only what this run made, by its exact names. Must work after a failed "up".
     if [ -f "$state/generated/compose.yaml" ]; then compose down -v --remove-orphans >/dev/null 2>&1 || true; fi
     docker ps -aq --filter "name=^/$id-" | while read -r c; do docker rm -fv "$c" >/dev/null 2>&1 || true; done
+    docker image rm "$built_agent:build" >/dev/null 2>&1 || true
     docker volume ls -q --filter "name=^${id}_" | while read -r v; do docker volume rm "$v" >/dev/null 2>&1 || true; done
     docker network rm "$net" >/dev/null 2>&1 || true
     docker image rm "$built:build" >/dev/null 2>&1 || true
@@ -285,15 +305,80 @@ EOF
     queue | grep -c -F "@${2:?domain}\"" || true
     ;;
   disable | revoke)
-    # Ending a mailbox's access is the agent's direct step (PRD 0093, "Authentication against platform Identity").
-    # There is no agent yet (piece 8c), and the harness may not write into a revision that Mail rendered.
-    echo "FAIL $1 needs the agent of piece 8c, which does not exist" >&2
+    # Ending a mailbox's access is a revision without it and then the agent's direct step, and both are Mail's: the
+    # adapter does them (src/engine/a, shown by the live cases of "mail"). The harness may not write a revision, and
+    # the revision it restored at "up" was not made from Mail's tables, so it has nothing to change here.
+    echo "FAIL $1 is done by Mail through its adapter (harness.sh mail); the harness writes no revision" >&2
     exit 3
     ;;
+  control)
+    # The agents' control link, asked without Mail's code: who gets an answer, and that nothing outside the verbs does.
+    docker run --rm --network "$net" --user "$user" "${confined[@]}" -v "$here:/harness:ro" -v "$state/secrets:/keys:ro" \
+      "$python" python -I -B /harness/control.py /keys postfix dovecot rspamd
+    ;;
+  mail)
+    # Live cases of Mail's own code (src/engine/a/live.rs) against the running engine: the unit-test binary of the Dockerfile's stage engine-a-live,
+    # in one container on the test network at the address the resolver lists as a sender of the peer, with the
+    # run's binding (operator configuration: names, authorities, Mail's certificate) and a PostgreSQL of the run.
+    # ENGINE_A_MAIL_IMAGE is that stage's image. Arguments: the test names, then NAME=value for the tests.
+    image=${ENGINE_A_MAIL_IMAGE:?the runner builds the stage engine-a-live of the Dockerfile and names it here}
+    if [ -z "$(docker ps -q --filter "name=^/$database$")" ]; then
+      docker rm -f "$database" >/dev/null 2>&1 || true
+      docker run -d --name "$database" --network "$net" --network-alias db --user 999:999 --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+        --tmpfs /data:size=512m,uid=999,gid=999,mode=0700 --tmpfs /var/run/postgresql:size=1m,uid=999,gid=999 --tmpfs /tmp:size=16m \
+        -e PGDATA=/data/pg -e POSTGRES_PASSWORD=synthetic-live-database -e POSTGRES_DB=fp_mail "$postgres" >/dev/null
+      for _ in $(seq 200); do
+        docker exec "$database" pg_isready -q -h db -U postgres 2>/dev/null && break
+        sleep 0.3
+      done
+      docker exec "$database" pg_isready -q -h db -U postgres || fail "the PostgreSQL of the live cases did not start"
+      # Mail's migrations name the runtime role of a deployment. Here the cases connect as the owner.
+      docker exec "$database" psql -X -q -U postgres -d fp_mail -v ON_ERROR_STOP=1 -c 'CREATE ROLE fp_mail_runtime NOLOGIN' >/dev/null
+    fi
+    names=() settings=()
+    for argument in "${@:2}"; do
+      case $argument in *=*) settings+=(-e "$argument") ;; *) names+=("$argument") ;; esac
+    done
+    mkdir -p "$state/out/live"
+    docker run --rm --name "$id-mail" --network "$net" --ip "$mail_address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
+      --read-only --tmpfs /tmp:size=64m -v "$state/secrets/binding:/binding:ro" -v "$state/peer:/peer:ro" -v "$state/out/live:/out" \
+      -e FP_ENGINE_A_BINDING=/binding -e FP_ENGINE_A_PEER=/peer -e FP_ENGINE_A_OUT=/out \
+      -e FP_ENGINE_A_DATABASE_URL=postgres://postgres:synthetic-live-database@db/fp_mail "${settings[@]}" \
+      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}"
+    ;;
+  staged)
+    # Every revision the agents hold, as they staged it, read by the allow-list reader (E-4): the revision each volume
+    # has in force and those Mail's adapter was told to keep. Read from the volumes, not from what Mail says it sent.
+    rm -rf "$state/out/staged"; mkdir -p "$state/out/staged"
+    for program in postfix dovecot rspamd; do
+      docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
+        -v "${id}_$program-revision:/volume:ro" -v "$state/out/staged:/out" -e PROGRAM="$program" -e OWNER="$user" "$python" python -I -c '
+import os, pathlib, shutil
+program, (uid, gid) = os.environ["PROGRAM"], (int(v) for v in os.environ["OWNER"].split(":"))
+for found in sorted(pathlib.Path("/volume/revisions").iterdir()):
+    if found.name.startswith(".") or not (found / program).is_dir(): continue
+    target = pathlib.Path("/out", found.name, program)
+    shutil.copytree(found / program, target)
+    for path in [target.parent, target] + sorted(target.rglob("*")):
+        os.chmod(path, 0o755 if path.is_dir() else 0o644)
+        os.chown(path, uid, gid)
+'
+    done
+    rendered=() count=0
+    for tree in "$state/out/staged"/*/; do
+      name=$(basename "$tree")
+      [ -d "$tree/postfix" ] && [ -d "$tree/dovecot" ] && [ -d "$tree/rspamd" ] || fail "the revision $name is not staged in all three volumes"
+      rendered+=(--rendered "/work/out/staged/$name"); count=$((count + 1))
+    done
+    [ "$count" -ge "${2:-1}" ] || fail "the agents hold $count revisions; at least ${2:-1} were expected"
+    docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" python -I -B /mail/tools/parity/engine_allow_list.py /mail "${rendered[@]}" \
+      | grep -E '^(ERROR|FAIL|PASS)' || fail "the allow-list reader refused a staged revision"
+    echo "PASS $count revisions that the agents staged, read from the three revision volumes, set and name only identifiers on the allow-list (E-4)"
+    ;;
   logs)
-    for c in "$(workload postfix)" "$(workload dovecot)" "$(workload rspamd)" "$peer" "$dns" "$registry"; do
+    for c in "$(workload postfix)" "$(workload dovecot)" "$(workload rspamd)" "$id-agent-1" "$peer" "$dns" "$registry"; do
       echo "--- $c"; docker logs --tail "${2:-60}" "$c" 2>&1 || true
     done
     ;;
-  *) echo "usage: harness.sh up|down|running|profile|isolation|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
+  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
 esac

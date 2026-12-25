@@ -1,12 +1,14 @@
-# Engine A test harness (PRD 0093, order step 8, piece 8d)
+# Engine A test harness (PRD 0093, order step 8, pieces 8d and 8c)
 
 Test code only. It starts the three Engine A workloads from the generated Compose definition, next to a synthetic
 peer mail server and a test resolver, on one internal Docker network, runs nine smoke cases and takes everything
-down again. The workloads run the revision that Mail's renderer returns for a settings fixture. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
+down again. The workloads run the revision that Mail's renderer returns for a settings fixture, and then (piece 8c)
+the revisions that Mail's own Engine A adapter renders and the agents stage. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
 
 **What it is not.** It is not the first-slice transcript suite (E-9 to E-23): the smoke cases show that the harness
-and the rendered configuration work together at protocol level. There is no agent, lease or Mail service in it, and
-nothing here approves, publishes or exposes anything.
+and the rendered configuration work together at protocol level. Since piece 8c each workload's first process is the
+Engine A agent, and Mail's adapter is run against it as live cases of Mail's unit-test binary; there is still no Mail
+service, no route and no lease in it, and nothing here approves, publishes or exposes anything.
 
 ## What a run starts
 
@@ -73,6 +75,23 @@ about three):
 - SIGKILL of all three workloads, start through the same checks, mail is delivered again.
 - **Isolation** (`harness.sh isolation`): every container is on the internal network only, none publishes a port,
   and the resolver's query log holds only names of the synthetic zones, apart from the run's own probe and, with `--helm`, the names of test-network and pod addresses that the transport's pod asks for; the resolver refuses all of these.
+- **The agents' control link** (`harness.sh control`, [control.py](control.py), without Mail's code): each agent
+  reports to Mail's test certificate; a certificate of the same authority under another name, one under Mail's name
+  from another authority, and a client without one get no answer; a request that is not one of the verbs is refused.
+- **Mail's adapter, live** (`harness.sh mail TEST...`; the cases are `src/engine/a/live.rs`, built as the Dockerfile
+  stage `engine-a-live` and run in one container on the test network, with the run's binding in
+  `state/secrets/binding` and a PostgreSQL of the run):
+  1. Mail's hosting layer and adapter add and verify a domain, create a mailbox and issue a credential; mail is
+     received and read with that credential.
+  2. A revision that a program's own checker refuses is switched nowhere.
+  3. Revoking a credential, and disabling a mailbox, end open IMAP sessions and refuse a new sign-in within 5 seconds.
+  4. The contract fixtures of `src/engine/fixtures.json`, to their end. The scenarios that are allowed to fail are
+     listed in [contract-fails.txt](contract-fails.txt); the run fails when the failures are not exactly those.
+  5. Revisions are switched during a burst of deliveries; every acknowledged message is in the mailbox once.
+  From the first of these on, the revision in force is one that Mail rendered; the fixture's revision is gone.
+- **What the agents staged** (`harness.sh staged`): every revision in the three revision volumes is read by the
+  allow-list reader (E-4).
+- SIGKILL of all three workloads again: each agent starts its program with the revision Mail put in force.
 - `--measure` ([measure.sh](measure.sh)): Postfix with each of its five capabilities removed in turn, on the used
   queue volume and on a new one.
 - `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same nine smoke cases with test-only openings beside it. See below.
@@ -123,6 +142,11 @@ For the length of the leg it names the transport's pod and the peer's pod, and t
 until it is, each for a bounded time; a single attempt is cut off from outside the pod. The store's image has only a
 shell and `openssl`, whose client reports the TCP connection before any handshake.
 
+**The agent on K3s.** The pods start through the chart's init container, and each agent starts its program from the
+restored revision. Port 2610 is refused from everywhere with the shipped chart; a fourth test-only policy opens it
+to the client's pod alone, in the place of Mail, and [control.py](control.py) runs there. **Mail's adapter and the
+five live cases do not run on K3s**: the chart opens no route from Mail to the agents, and there is no Mail pod.
+
 **Not on K3s:** SIGKILL and restart of the pods, `--measure`, more than one node, IPv6.
 
 ## Another settings fixture or revision
@@ -132,8 +156,10 @@ credential and organization of the mailboxes the cases sign in to, in two organi
 `senders.txt`. `ENGINE_A_REVISION=DIRECTORY ENGINE_A_ACCOUNTS=FILE` runs a tree the renderer's writer left
 elsewhere, with its modes and `revision.sha256`.
 
-The harness stages a revision the way the agent (piece 8c) will have to: files readable by the workload's user,
-`current` switched atomically, keys in the workload's operator secret and nowhere else. Dovecot's and Rspamd's
+At `up` the harness restores the fixture's revision into each revision volume, as an operator would before a first
+start: files readable by the workload's user, `current` switched atomically, keys in the workload's operator
+secrets and nowhere else. The agent adopts it as revision 0 and starts the program with it. Every later revision
+is staged by the agent with what Mail sends. Dovecot's and Rspamd's
 files get mode 0640 rather than 0440 because Pigeonhole gives the directories it makes the mode of the script it
 runs; the renderer states these modes (`staging` in `src/engine/a/render`).
 
@@ -146,12 +172,14 @@ own should be used. What differs from the reference target, and what the suites 
 
 - Ports: SMTP 2525, submission 2587, IMAP with TLS 10993. There is no IMAP without TLS and no ManageSieve.
 - Accounts come from the revision, not from the suite's accounts file.
-- `disable` and `revoke` exit 3: they need the agent and the lease of piece 8c.
+- `disable` and `revoke` exit 3: they are Mail's to do, through its adapter and the agents (the live cases above).
+  The harness writes no revision, and the revision it restored was not made from Mail's tables.
 - The peer is driven through files: a request in `peer/outbox`, the result in `peer/sent`, received mail with its
   DKIM result in `peer/received`.
 - Postfix finds `peer.test` through Docker's own resolver on the network (the peer's alias), not through the test
   resolver. Rspamd and the peer use the test resolver.
-- `stop PART`, `start PART` and `verdict SUBJECT [SYMBOL ...]` are this harness's own verbs.
+- `stop PART`, `start PART`, `verdict SUBJECT [SYMBOL ...]`, `control`, `mail TEST...` and `staged [AT_LEAST]` are
+  this harness's own verbs.
 
 ## Limits to know
 
@@ -160,3 +188,7 @@ own should be used. What differs from the reference target, and what the suites 
 - Docker reports the Rspamd container as unhealthy: the image's own health check asks a controller the revision does
   not run. The harness uses its own readiness probes.
 - Two runs at once cannot share the fixed test range; the second fails at once with that message.
+- The revocation case measures a time bound (5 seconds, E-16), so a very slow host can fail it. On the development
+  host the engine confirmed after about 3 seconds.
+- The test keys of a run (two authorities, the engine's certificate, one certificate for each agent, Mail's, and two
+  that must be refused) are made by `tool.py keys` and leave with the run.
