@@ -40,6 +40,12 @@ private() {
 private
 
 docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity >/dev/null
+# The image's file list, and the candidate words for the sign-in mechanism probe below, from the exported file system.
+container=$(docker create --platform "$platform" "$dovecot")
+docker export "$container" | docker run -i --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$PWD/tools/parity/dovecot_image.py:/dovecot_image.py:ro" -v "$work/raw/dovecot:/out" "$python" \
+  python -I -B /dovecot_image.py /out
+docker rm -v "$container" >/dev/null; container=
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
   -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" "$dovecot" /introspect.sh static
 # A Dovecot instance with TLS and sign-in enabled in a throwaway configuration. It generates a test certificate and key
@@ -60,13 +66,9 @@ docker run --rm --platform "$platform" --network none -v "$PWD/tools/parity/intr
   -v "$work/raw/postfix:/out" -v "$work/shared:/shared:ro" "$postfix" bash /introspect.sh
 docker rm -fv "$server" >/dev/null; server=
 private
-container=$(docker create --platform "$platform" "$dovecot")
-docker export "$container" | docker run -i --rm --network none "$python" python -I -c '
-import sys, tarfile
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
-    for member in archive:
-        if member.isfile(): print(member.name)' >"$work/raw/dovecot/files.txt"
-docker rm -v "$container" >/dev/null; container=
+# PRD 0093 E-4: which candidate words the auth service takes as a sign-in mechanism. One throwaway instance for each.
+docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
+  -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" "$dovecot" /introspect.sh mechanisms
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
   -v "$PWD/tools/parity/introspect-rspamd.sh:/introspect.sh:ro" -v "$work/raw/rspamd:/out" "$rspamd" /introspect.sh
 docker run --rm --network bridge --user "$(id -u):$(id -g)" -v "$PWD:/mail:ro" -v "$work/raw/public:/out" "$python" \

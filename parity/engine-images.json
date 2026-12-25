@@ -1,0 +1,49 @@
+{
+ "schema": 1,
+ "prd": "0093",
+ "requirement": "E-34",
+ "engine": "A",
+ "statement": "The only source of Engine A image references (PRD 0093, engine image lock). A published entry is deployed by its repository and the digest of the image manifest for the processor type, never by a tag. baseline_index is the digest parity/baseline.json pins, under which the registry lists that manifest. A test-built entry has fixed build inputs and no digest: it is deployed only in a test, by the digest in that run's image record. Postfix stays test-built until the licence review passes (owner decision 2), and no release may carry Engine A while any entry is test-built or the review is not approved. tools/engine/images.py checks this file against parity/baseline.json and parity/engine-licences. It approves nothing.",
+ "platforms": [
+  "linux/amd64"
+ ],
+ "licence_review": {
+  "record": "prds/0093-engine-a-licence-review.md",
+  "approved": false,
+  "approval": null
+ },
+ "images": {
+  "postfix": {
+   "state": "test-built",
+   "version": "3.11.8",
+   "build": {
+    "base_image": "debian@sha256:519babd7eb8bea95d110bfcd2c322c1a4ddb453dcba0aec454073917eec5d28a",
+    "apt_snapshot": "http://snapshot.debian.org/archive/debian/20261222T000000Z/",
+    "build_file": "tools/parity/postfix.Dockerfile",
+    "build_file_sha256": "e0b7d2458248ecd21cf2646cfc524f4c9b20e9f5ca1355f2720101040dc4664a",
+    "package_hashes": "tools/parity/postfix-debs.sha256",
+    "package_hashes_sha256": "d5a40cefcab3955046185d9bfcb18d4bc6589c1b0c5ff9daaacc19a66720019e",
+    "inputs_sha256": "2c0c23d5a804f1c0266a88c934cec81d5a1bd7575847035cd37af8288cef95db"
+   }
+  },
+  "dovecot": {
+   "state": "published",
+   "version": "2.4.5",
+   "pigeonhole_version": "2.4.5",
+   "repository": "docker.io/dovecot/dovecot",
+   "baseline_index": "sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd",
+   "manifests": {
+    "linux/amd64": "sha256:6ab8facad1b795b11f429b8b73d8f15d3a44e58df397e76948846e2885065201"
+   }
+  },
+  "rspamd": {
+   "state": "published",
+   "version": "4.3.4",
+   "repository": "docker.io/rspamd/rspamd",
+   "baseline_index": "sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8",
+   "manifests": {
+    "linux/amd64": "sha256:4ba41c2d0f8534945f8c49bd5dc297cd751ec18959892294b38a5015fb995eeb"
+   }
+  }
+ }
+}
