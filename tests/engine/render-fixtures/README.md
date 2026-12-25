@@ -8,6 +8,8 @@ Each directory is one set of settings and the revision the Engine A renderer (`s
 | `states` | Domains and mailboxes in each state the renderer knows, and a hosted subdomain |
 | `empty` | An installation that hosts nothing |
 
+`blocked-matching` is no revision. It is the match table of blocked senders: `cases.json` gives an entry, a From address and, where the two are known to differ, what the engine does and why. A unit test computes what Mail's `src/blocking.rs` answers for each case and writes `rendered/` (the table, a member's script for each entry and a message for each case); `bash tests/engine-render.sh` runs each message through its script in the pinned store and compares.
+
 - `settings.json` is the input. `expected/` is the output, byte for byte, and `expected/revision.sha256` is its hash.
 - The unit tests fail when the renderer writes anything else. After a deliberate change to the template, `bash tools/engine-render-fixtures.sh` writes the trees again; review the difference before committing it.
 - `bash tests/engine-render.sh` gives every `expected/` tree to the pinned Postfix, Dovecot and Rspamd, and `bash tests/parity.sh` compares it with the allow-list.

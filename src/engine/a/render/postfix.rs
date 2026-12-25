@@ -4,10 +4,13 @@
 //!   relays nothing. `SUBMISSION` takes mail only after STARTTLS and sign-in, and only from an address that the
 //!   signed-in mailbox owns. No listener is published and no network may relay.
 //! - Every message goes through the filter, and is deferred when the filter does not answer.
+//! - The header the filter marks spam with is taken out of every message as it arrives (`header_checks`), so the only
+//!   copy the store's script can see is one the filter added. Postfix applies these checks to the headers a client
+//!   sent and never to a header the filter adds (seen with the pinned programs, PRD 0093). The pattern is fixed text.
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
-use super::{Plan, Program, RenderError, Tree, paths, ports};
+use super::{Plan, Program, RenderError, Tree, paths, ports, rspamd::SPAM_HEADER};
 
 /// A value written bare into main.cf or a table: host names, domains and addresses in the form Mail stores.
 fn bare(value: &str) -> Result<&str, RenderError> {
@@ -64,6 +67,8 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("non_smtpd_milters", format!("inet:{filter}:{}", ports::FILTER)),
         ("milter_protocol", "6".to_owned()),
         ("milter_default_action", "tempfail".to_owned()),
+        // A sender's own copy of the filter's header never reaches the store.
+        ("header_checks", "regexp:$config_directory/header_checks".to_owned()),
         ("anvil_rate_time_unit", "60s".to_owned()),
         ("smtpd_client_connection_rate_limit", limits.connections_per_minute.to_string()),
         ("smtpd_client_message_rate_limit", limits.messages_per_minute.to_string()),
@@ -100,6 +105,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     }
     for (name, kind, private, wake, limit, program) in SERVICES { master.push_str(&format!("{name} {kind} {private} - n {wake} {limit} {program}\n")) }
     tree.put(Program::Postfix, "master.cf", master)?;
+    tree.put(Program::Postfix, "header_checks", format!("/^{SPAM_HEADER}[[:space:]]*:/ IGNORE\n"))?;
 
     let (mut domains, mut mailboxes, mut logins, mut deferred) = (String::new(), String::new(), String::new(), String::new());
     for domain in &plan.domains { domains.push_str(&format!("{} hosted\n", bare(domain)?)) }

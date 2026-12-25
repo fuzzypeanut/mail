@@ -6,13 +6,14 @@ served zone gets its records, or "no such name". Every other name is refused. Ev
 log, one JSON object per line, which the harness reads to show what was asked.
 
 usage: python -I dns.py ZONE.json QUERY.log [ADDRESS]
-The zone file is read again when it changes: {"zones": [...], "records": {NAME: {"A": [...], "MX": [[10, HOST]],
-"TXT": [...]}}}. UDP only. Standard library only. Synthetic .test names only.
+The zone file is read again when it changes: {"zones": [...], "failing": [...], "records": {NAME: {"A": [...],
+"MX": [[10, HOST]], "TXT": [...]}}}. A served zone that is also listed as failing answers every query with "server
+failure", as a zone does whose servers can not be reached. UDP only. Standard library only. Synthetic .test names only.
 """
 import json, os, socket, struct, sys
 
 TYPES = {1: "A", 15: "MX", 16: "TXT", 28: "AAAA"}
-NOERROR, FORMERR, NXDOMAIN, REFUSED = 0, 1, 3, 5
+NOERROR, FORMERR, SERVFAIL, NXDOMAIN, REFUSED = 0, 1, 2, 3, 5
 
 
 def encode_name(name):
@@ -58,8 +59,11 @@ def answer(packet, zone):
     served = any(name == z or name.endswith("." + z) for z in zone.get("zones", []))
     records = zone.get("records", {}).get(name)
     answers = []
+    failing = any(name == z or name.endswith("." + z) for z in zone.get("failing", []))
     if not served:
         rcode = REFUSED
+    elif failing:
+        rcode = SERVFAIL   # a zone whose servers do not answer: the asker can not tell what it publishes
     elif records is None:
         rcode = NXDOMAIN
     else:
@@ -69,7 +73,7 @@ def answer(packet, zone):
             answers.append(b"\xc0\x0c" + struct.pack(">HHIH", qtype, 1, 60, len(data)) + data)
     # A reply, authoritative when the zone is served, recursion never available.
     header = struct.pack(">HHHHHH", ident, 0x8000 | (0x0400 if served else 0) | (flags & 0x0100) | rcode, 1, len(answers), 0, 0)
-    names = {NOERROR: "NOERROR", NXDOMAIN: "NXDOMAIN", REFUSED: "REFUSED"}
+    names = {NOERROR: "NOERROR", SERVFAIL: "SERVFAIL", NXDOMAIN: "NXDOMAIN", REFUSED: "REFUSED"}
     return header + question + b"".join(answers), {"name": name, "type": kind, "rcode": names[rcode], "answers": len(answers)}
 
 

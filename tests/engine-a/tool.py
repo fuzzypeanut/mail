@@ -52,6 +52,7 @@ TLS_KEY, TLS_CERTIFICATE, DKIM_KEYS = "/secrets/tls/key.pem", "/secrets/tls/cert
 # Pigeonhole gives the directories it makes the mode of the script it runs.
 FILE_MODES = {"postfix": 0o644, "dovecot": 0o640, "rspamd": 0o640}
 PEER, FORGED = "peer.test", "forged.test"
+UNREACHABLE = "unreachable.test"   # a zone whose name servers do not answer: the test resolver fails every query for it
 PEER_SELECTOR = "peer-test-2026"
 PROBE = "leak-probe.invalid"
 # The name of an address of the test network (192.0.2.0/24) or of a pod of the K3s leg's node (10.42.0.0/16, the
@@ -113,7 +114,7 @@ def plan(revision):
     for domain, selector, path in keys:
         if not DOMAIN.match(domain) or not KEY_NAME.match(selector) or path != "%s/%s.key" % (DKIM_KEYS, selector):
             fail("the DKIM key of %s must be named by its selector and read from %s/SELECTOR.key" % (domain, DKIM_KEYS))
-    if set(domains) & {PEER, FORGED} or any(d.endswith("." + z) for d in domains for z in (PEER, FORGED)):
+    if set(domains) & {PEER, FORGED, UNREACHABLE} or any(d.endswith("." + z) for d in domains for z in (PEER, FORGED, UNREACHABLE)):
         fail("the revision hosts a domain the harness keeps for the synthetic peer")
     print("PLAN_HOSTNAME=%s" % hostname.group(1))
     print("PLAN_DOMAINS=%s" % ",".join(domains))
@@ -302,7 +303,7 @@ def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=
     for public in sorted(pathlib.Path(secrets, "dkim").glob("*.pub.der")):
         for domain in domains:
             records.setdefault("%s._domainkey.%s" % (public.name[:-len(".pub.der")], domain), {"TXT": [key(public)]})
-    zones = set(domains) | {PEER, FORGED}
+    zones = set(domains) | {PEER, FORGED, UNREACHABLE}
     # The domains of the fixture's blocked senders are zones with no record: they publish nothing, so the filter has
     # nothing against their mail, and what files it is the recipient's lists alone.
     senders, kept = pathlib.Path(plan_path).with_name("senders.txt"), set(zones)
@@ -316,7 +317,7 @@ def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=
     if not all(DOMAIN.match(z) for z in zones):
         fail("the test resolver serves synthetic .test zones only")
     temporary = pathlib.Path(out + ".tmp")
-    temporary.write_text(json.dumps({"zones": zones, "records": records}, indent=1, sort_keys=True))
+    temporary.write_text(json.dumps({"zones": zones, "failing": [UNREACHABLE], "records": records}, indent=1, sort_keys=True))
     os.rename(temporary, out)
     print("ZONES %s" % " ".join(zones))
 
