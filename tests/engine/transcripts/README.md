@@ -14,8 +14,8 @@ A run prints two kinds of lines, and they are not the same thing (see "Oracle ob
 - **Oracle observation.** What the pinned Postfix and Dovecot do. It is the expected side of the comparison, and it
   is not a requirement of the product.
 - **Product acceptance.** What FuzzyPeanut requires of an engine, whatever the oracle does. Only one such check is
-  here, the 5 second bound of 0093 E-16, and it is evaluated only for an engine under test. No engine is under test
-  today, so today it is evaluated for nothing.
+  here, the 5 second bound of 0093 E-16. It binds every target except the oracle, and no target can exempt itself.
+  No other target exists today, so today it is evaluated for nothing.
 
 ~~~
 bash tests/transcripts.sh                 # all cases against the oracle, compared with expected/
@@ -37,7 +37,8 @@ named `mail-transcripts-<random>-*` and removed at the end.
 | [cases.py](cases.py) | The cases. Each returns an observation, which is compared, and information, which is not. |
 | [client.py](client.py) | Raw SMTP and IMAP clients, and the request channel to the adapter. |
 | [run.py](run.py) | Runs cases inside the client container and writes one result file per case. |
-| [compare.py](compare.py), [test_compare.py](test_compare.py) | The comparison and its self-test. |
+| [compare.py](compare.py), [test_compare.py](test_compare.py) | The comparison, the E-16 acceptance check, the decision which targets it binds, and their self-test. |
+| [timing.py](timing.py), [test_timing.py](test_timing.py) | The timing of an access change from the invocation of the adapter's verb, and its self-test against made-up targets. |
 | [expected/](expected) | One file per case: the oracle's observation, and the information of the recording run. |
 | [differences.json](differences.json) | Differences approved for a target, each with its decision. Empty. |
 | [accounts.txt](accounts.txt) | The four synthetic accounts every adapter provisions. |
@@ -65,26 +66,50 @@ Every line a run prints for a case is one of these:
 | --- | --- | --- |
 | `PASS`, `DIFFERENCE`, `FAIL` and the paths under them | The comparison of the target's observation with the oracle's. | Yes |
 | `information, not compared: …` | Numbers of this run: times, counts, samples. For the oracle they are oracle observations. | No |
-| `ORACLE OBSERVATION, not product acceptance (bound_e16=false, E-16 not evaluated): …` | The times of the two access cases on the oracle. 0093 E-16 does not bind the oracle. | No |
-| `ACCEPTANCE E-16 PASS` or `ACCEPTANCE E-16 FAIL` | Product acceptance: the 5 second bound of 0093 E-16 on the same times, for an engine under test. | Yes |
+| `ORACLE OBSERVATION, not product acceptance (the oracle is exempt, E-16 not evaluated). …` | The times of the two access cases on the oracle. 0093 E-16 does not bind the oracle, and binds everything else. | No |
+| `ACCEPTANCE E-16 PASS` or `ACCEPTANCE E-16 FAIL` | Product acceptance: the 5 second bound of 0093 E-16 on the same times, for every target that is not the oracle. | Yes |
 
 **0093 E-16 (access ends within 5 seconds).** The cases `access-after-disable` and `access-after-revoke` open three
-sessions before the verb: one waits in IDLE, one fetches every 100 ms and one appends every 100 ms. On a monotonic
-clock, from the moment the adapter's verb returns, they measure the time to the first refused new sign-in (a sign-in
-is tried every 100 ms) and the time until the target ends each of the three sessions. They watch for 8 seconds. The
-verb's return is seen at most about 10 ms late; a refusal or a closure is seen at most 100 ms late, and at once in
-IDLE. A time of 0.000 means at or before the verb's return. A sign-in counts as refused when its answer arrives, so a
-target that delays the answer to a failed sign-in is measured with that delay. A session counts as ended when the
-target says BYE or closes the connection, not when it only answers NO.
+sessions before the verb: one waits in IDLE, one fetches every 100 ms and one appends every 100 ms. The adapter's
+verb is then invoked. From that instant, on a monotonic clock and while the verb is still running, a fresh sign-in is
+tried every 100 ms until one is refused, and the three sessions are watched until the target ends them. Watching goes
+on until 8 seconds after the verb's return. A refusal or a closure is seen at most 100 ms late, and at once in IDLE.
+A sign-in counts as refused when its answer arrives, so a target that delays the answer to a failed sign-in is
+measured with that delay. A session counts as ended when the target says BYE or closes the connection, not when it
+only answers NO.
+
+**The 5 seconds start when the verb is invoked, not when it returns.** The adapter has no way to say at which instant
+the change was durably committed, so the earliest instant it can have been is used. A verb that stalls for 30
+seconds and then denies within one second fails: its stall counts. This is conservative, since it charges the target
+for the adapter's own time. The times from the verb's return are printed as information (0.000 there means at or
+before the return), and they decide nothing. If a target later exposes its commit instant, the verb would print it as
+a reading of the same monotonic clock (for example `committed_at_monotonic=<seconds>` on its output), the case would
+start the window there when that instant lies between the invocation and the return, and at the invocation otherwise,
+and it would report all three origins. Nothing reads such a line today.
 
 - The **observation** has no time in it: whether a new sign-in was refused, and whether each session was open or
-  closed at the end of the 8 seconds. That is compared with the oracle.
+  closed 8 seconds after the verb's return. That is compared with the oracle.
 - The **times** are information. Against the oracle they are observations of Postfix and Dovecot with this fixture.
-- The **acceptance check** applies the bound: all four times exist and none is above 5 seconds. It is evaluated only
-  when the adapter declares `TARGET_BOUND_E16=true`, which the adapters for Engine A and Engine B must do. Then a miss
-  fails the case, even if the observation equals the oracle's. The oracle adapter declares `false`. A target that
-  declares neither is an error: the runner stops after `up`, and the comparison fails both cases. The oracle may not
-  declare `true`.
+- The **acceptance check** applies the bound: all four times from the invocation exist and none is above 5 seconds.
+  A miss fails the case, even if the observation equals the oracle's. Missing times fail the case too: for a bound
+  target there is no skip.
+
+**Which targets are bound.** Every target except the oracle. The exemption is not something a target can ask for. It
+follows from identity, which [compare.py](compare.py) decides: the target's name is `oracle` (a fixed list in the
+code), and the adapter file that the runner started has the same bytes as this suite's
+[adapters/oracle.sh](adapters/oracle.sh). The adapter's `TARGET_BOUND_E16` decides nothing and must agree with that:
+
+| Target | Adapter file | Declares | Result |
+| --- | --- | --- | --- |
+| `oracle` | the suite's `adapters/oracle.sh` | `false` | Exempt. Times are oracle observations. |
+| `oracle` | any other file | anything | Error: the oracle's name cannot be borrowed. The run stops after `up`. |
+| `oracle` | the suite's `adapters/oracle.sh` | not `false` | Error. The run stops. |
+| any other name | any | `true` | Bound. `ACCEPTANCE E-16` is enforced. |
+| any other name | any | `false`, another value, or nothing | Error: only the oracle is exempt. The run stops after `up`. |
+
+The runner asks for this decision right after `up` and stops on an error; the comparison makes the same decision
+again and fails both access cases on an error. A run of chosen cases that leaves out the access cases says in its
+last lines that E-16 was not evaluated.
 
 The bound applies to both verbs. For an engine under test, `disable` is the product's own disabling of an account,
 and E-16 requires that it ends open sessions. Such a target then differs from the oracle's observation in
@@ -115,7 +140,7 @@ tests it, and the oracle's count does not replace or relax it.
 | `imap-keywords` | Forty different keywords in one folder. |
 | `imap-concurrent` | Two sessions append, flag and expunge while a peer delivers 120 messages; then SIGKILL of the store, then a clean restart. |
 | `kill-burst` | Eight clients deliver while the transport, the store and both are killed with SIGKILL, in each of two cycles. Compared: no acknowledged delivery is lost. Information only: the number of duplicates. H-6's zero-duplicate target is a separate acceptance objective and is not tested here. |
-| `access-after-disable` | An account is disabled and nothing else is done. Compared: a new sign-in is refused, and whether sessions that were open (in IDLE, fetching, appending) are open 8 seconds later. Information: the measured times. Acceptance, for an engine under test only: E-16's 5 seconds. |
+| `access-after-disable` | An account is disabled and nothing else is done. Compared: a new sign-in is refused, and whether sessions that were open (in IDLE, fetching, appending) are open 8 seconds after the verb's return. Information: the measured times. Acceptance, for every target but the oracle: E-16's 5 seconds from the verb's invocation. |
 | `access-after-revoke` | An account's access is ended with everything the target has. Compared, information and acceptance as in the case above. |
 
 Not brought over from the audit: the three checks of Mailhold's web page, which has no counterpart in the oracle and is
@@ -142,11 +167,12 @@ configuration.
   after 6 seconds. Dovecot by itself does the same: after the account is denied, a session in IDLE, one that fetches
   and one that appends are all still open and answering OK 8 seconds later (`access-after-disable`). The sessions end
   only when they are disconnected on purpose, which the adapter's `revoke` does with Dovecot's own administration
-  command (`access-after-revoke`). Measured on 2026-12-25 from the verb's return, in the recording run: with
-  `revoke`, the session in IDLE was closed before the verb returned (0.000 s) and the fetching and appending
-  sessions within 0.07 s; the first refused sign-in was answered after 2.0 s (`disable`) and 2.2 s (`revoke`). The
-  refused attempts were started 0.0 s and 0.2 s after the return, and Dovecot holds the answer to a failed sign-in
-  for about 2 seconds. In the `revoke` run, two sign-ins started within 0.2 s of the return were still accepted.
+  command (`access-after-revoke`). Measured on 2026-12-25 from the verb's invocation, in five runs: with `revoke`,
+  which took about 0.1 to 0.2 s, the three sessions were closed after about 0.1 to 0.3 s, the one in IDLE before the
+  verb returned; the first refused sign-in was answered after about 2 to 3 s with either verb. The refused attempts
+  were started 0.1 to 1.0 s after the invocation, so sign-ins were still accepted for up to that long, and Dovecot
+  holds the answer to a failed sign-in for about 2 seconds. The expected
+  files keep the times of their recording run, which were counted from the verb's return.
   These are observations of the oracle. They are not an E-16 result: the oracle is not bound by E-16, and the
   fixture is not Engine A. Engine A meets E-16 only if Mail disconnects the sessions, and that is shown by running
   the acceptance check against Engine A. A target that ends the session on `disable` alone differs from the oracle
@@ -186,9 +212,10 @@ for each listener: `TARGET_SMTP_HOST`, `TARGET_SMTP_PORT`, `TARGET_SUBMISSION_HO
 `TARGET_IMAP_HOST`, `TARGET_IMAP_PORT` (STARTTLS), `TARGET_IMAPS_PORT` (TLS), `TARGET_SIEVE_HOST` and
 `TARGET_SIEVE_PORT`. The cases use nothing else to reach the target.
 
-It also holds `TARGET_BOUND_E16`, and every adapter must set it: `true` for an engine under test (Engine A, Engine B
-or a mixed installation), for which the 5 second bound of 0093 E-16 is enforced; `false` for the oracle only. Any
-other value, or none, stops the run with an error.
+It also holds `TARGET_BOUND_E16`, and every adapter must set it: `true` for every target but the oracle (Engine A,
+Engine B, a mixed installation, anything else), `false` in the oracle adapter only. It is a statement that must
+agree with the target's identity, not a switch: `false` from any adapter but the suite's own oracle adapter stops the
+run with an error, and so does any other value or none ("Which targets are bound").
 
 The cases run in a client container that has no access to Docker. A case asks for `kill`, `restart`, `settle`,
 `queued`, `disable` or `revoke` by leaving a request for the runner, which checks the verb and the shape of its
@@ -197,6 +224,6 @@ argument before it calls the adapter.
 **Adding the Engine B adapter later.** Write `adapters/<name>.sh` with these verbs and run
 `TRANSCRIPTS_ADAPTER=tests/engine/transcripts/adapters/<name>.sh bash tests/transcripts.sh`. Its `TARGET_NAME` must
 not be `oracle`: only the oracle is recorded as the expectation. It declares `TARGET_BOUND_E16=true`, and the same holds
-for an Engine A adapter. Per 0094, the native target is one part in a mixed
+for an Engine A adapter; declaring `false` there stops the run. Per 0094, the native target is one part in a mixed
 installation with the remaining pinned programs, not Mailhold as a whole, and it is configured by Mail. The adapter
 may not publish a port or reach outside its network.

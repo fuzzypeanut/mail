@@ -25,6 +25,9 @@ done
 
 docker run --rm --network none -v "$suite:/suite:ro" "$python" python -I -B /suite/test_compare.py
 echo "PASS comparison self-tests"
+docker run --rm --network none -v "$suite:/suite:ro" "$python" python -I -B /suite/test_timing.py
+echo "PASS timing self-tests"
+adapter_file=$(realpath -e -- "$adapter")
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/mail-transcripts.XXXXXXXX")
 export TRANSCRIPTS_ID="mail-transcripts-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
@@ -45,18 +48,17 @@ cleanup() {
 trap cleanup EXIT
 
 bash "$adapter" up
+unset TARGET_NAME TARGET_BOUND_E16   # only the adapter's file sets them, not the caller's environment
 # shellcheck disable=SC1091
 . "$work/target.env"
-# Every adapter says whether its target is an engine under test, which the 5 second bound of 0093 E-16 binds, or the
-# oracle, which it does not bind. A target that says neither is an error: the bound is never left out without a word.
-case ${TARGET_BOUND_E16:-} in
-  true | false) ;;
-  *) echo "FAIL the adapter's target.env declares neither TARGET_BOUND_E16=true (an engine under test) nor TARGET_BOUND_E16=false (the oracle)" >&2; exit 1 ;;
-esac
-if [ "$TARGET_NAME" = oracle ] && [ "$TARGET_BOUND_E16" = true ]; then
-  echo "FAIL the oracle is not an engine under test and cannot declare TARGET_BOUND_E16=true" >&2; exit 1
-fi
-echo "PASS the target is up: $TARGET_NAME (bound by E-16: $TARGET_BOUND_E16)"
+echo "PASS the target is up: ${TARGET_NAME:-}"
+# 0093 E-16 binds every target but the oracle, and no target can exempt itself. Whether this one is the oracle is
+# decided from its identity by the comparison code: the name, together with the bytes of the adapter file started
+# above. What the adapter declares must agree; a target that is not the oracle and declares false, or another adapter
+# under the oracle's name, stops the run here.
+identity=(--target "${TARGET_NAME:-}" --bound-e16 "${TARGET_BOUND_E16:-}" --adapter /adapter)
+docker run --rm --network none -v "$suite:/suite:ro" -v "$adapter_file:/adapter:ro" "$python" \
+  python -I -B /suite/compare.py --binding "${identity[@]}"
 
 # The cases ask for a kill, a restart or an account change by leaving a request in $work/ctl. The client container has
 # no access to Docker. Only these verbs, with an argument of these shapes, reach the adapter.
@@ -94,9 +96,9 @@ docker run --rm --name "$TRANSCRIPTS_ID-client" --network "$TARGET_NETWORK" --us
   -v "$suite:/suite:ro" -v "$work/ctl:/ctl" -v "$work/out:/out" "$python" python -I -B /suite/run.py "$@"
 
 if [ -n "$record" ]; then
-  docker run --rm --network none --user "$(id -u):$(id -g)" -v "$suite:/suite" -v "$work/out:/out:ro" "$python" \
-    python -I -B /suite/compare.py /suite/expected /out --target "$TARGET_NAME" --bound-e16 "$TARGET_BOUND_E16" --record "$@"
+  docker run --rm --network none --user "$(id -u):$(id -g)" -v "$suite:/suite" -v "$work/out:/out:ro" -v "$adapter_file:/adapter:ro" "$python" \
+    python -I -B /suite/compare.py /suite/expected /out "${identity[@]}" --record "$@"
 else
-  docker run --rm --network none -v "$suite:/suite:ro" -v "$work/out:/out:ro" "$python" \
-    python -I -B /suite/compare.py /suite/expected /out --target "$TARGET_NAME" --bound-e16 "$TARGET_BOUND_E16" --differences /suite/differences.json "$@"
+  docker run --rm --network none -v "$suite:/suite:ro" -v "$work/out:/out:ro" -v "$adapter_file:/adapter:ro" "$python" \
+    python -I -B /suite/compare.py /suite/expected /out "${identity[@]}" --differences /suite/differences.json "$@"
 fi

@@ -1,5 +1,5 @@
 {
- "about": "An account's access is ended with everything the target offers for that (the adapter's \"revoke\"). Observation, compared with the oracle: whether a new sign-in is refused, and whether a session in IDLE, one that fetches and one that appends are still open 8 seconds later. The times to the first refusal and to each closure are measured on a monotonic clock from the verb's return and are information. Product acceptance is separate: the 5 second bound of 0093 E-16 is applied to those times only for a target that declares bound_e16=true, never for the oracle.",
+ "about": "An account's access is ended with everything the target offers for that (the adapter's \"revoke\"). Observation, compared with the oracle: whether a new sign-in is refused, and whether a session in IDLE, one that fetches and one that appends are still open 8 seconds after the verb returned. The times to the first refusal and to each closure are measured on a monotonic clock and are information. Product acceptance is separate: the 5 second bound of 0093 E-16 is applied to those times, counted from the invocation of the verb, for every target but the oracle.",
  "case": "access-after-revoke",
  "information_at_recording": {
   "observed_for_seconds": 8.0,
