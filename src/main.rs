@@ -5,6 +5,7 @@ mod content;
 mod drafts;
 mod engine;
 mod groups;
+mod hosting;
 mod sharing_directory;
 mod folders;
 mod imap;
@@ -65,7 +66,7 @@ pub struct App {
     pub wake: tokio::sync::Notify,
     pub sending: send::Limits,
     /// The hosting engine the operator selected (PRD 0093). None is the default: Mail then starts no engine workload and
-    /// opens no mail listener, and nothing below asks an engine for anything.
+    /// opens no mail listener, and `hosting`, the only code that asks an engine, refuses everything. No route calls it.
     pub engine: Option<Arc<dyn engine::Engine>>,
 }
 

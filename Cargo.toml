@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 ammonia = "=4.2.6"
 anyhow = "=1.0.102"
+# Argon2id for the hash of a hosted mailbox's machine credential (PRD 0093), in the PHC form that Dovecot's ARGON2ID scheme checks.
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
 axum = { version = "=0.8.8", features = ["json", "query"] }
 axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
