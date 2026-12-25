@@ -31,9 +31,12 @@ CLOSED = {
     "postfix variable": {"$config_directory"},
     "dovecot variable": {"%{user | lower}", "%{user}", "%{user | domain}"},
     "rspamd variable": {"$PLUGINSDIR"},
+    # The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
+    "postfix header check": {"/^X-Spam[[:space:]]*:/ IGNORE"},
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
-    "sieve word": {"require": None, "if": None, "anyof": None, "stop": None, "address": None, "header": None, ":is": None, ":matches": None,
-                   ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox", "addflag": "imap4flags"},
+    "sieve word": {"require": None, "if": None, "anyof": None, "allof": None, "not": None, "stop": None, "address": None, "header": None, "exists": None,
+                   ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox",
+                   "addflag": "imap4flags", "hasflag": "imap4flags"},
 }
 # Where a private key or a certificate may be read from: the read-only operator secrets of deploy/engine-a/hardening.json.
 # A revision holds no key, so no setting may name a path inside it for one.
@@ -131,6 +134,8 @@ def postfix_value(found, name, value, where, tables):
         pass
     elif name in POSTFIX_TABLES:
         tables[table(value)] = "plain"
+    elif name == "header_checks":
+        tables[table(value)] = "headers"
     elif name.endswith("_restrictions"):
         for element in [part.strip() for part in value.split(",")]:
             words = element.split(" ")
@@ -220,6 +225,12 @@ def postfix(root, found):
         where = f"postfix/{name}"
         if name not in tables:
             found.error(where, "is a file no parameter names as a table")
+            continue
+        if tables[name] == "headers":
+            # Patterns, not keys: held to the closed text the template writes, so that no setting can reach them.
+            lines = lines_of(root / name, found, where)
+            if not lines or any(line not in CLOSED["postfix header check"] for line in lines):
+                found.error(where, "is not the header table the template writes")
             continue
         for number, line in enumerate(lines_of(root / name, found, where), 1):
             key, _, value = line.partition(" ")

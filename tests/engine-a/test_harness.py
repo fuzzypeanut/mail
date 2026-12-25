@@ -7,7 +7,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import dkim, dns, tool
 
-ZONE = {"zones": ["example.test", "peer.test"], "records": {
+ZONE = {"zones": ["example.test", "peer.test", "unreachable.test"], "failing": ["unreachable.test"], "records": {
+    "unreachable.test": {"TXT": ["v=spf1 -all"]},
     "example.test": {"MX": [[10, "mail.example.test"]]}, "mail.example.test": {"A": ["192.0.2.7"]},
     "long._domainkey.example.test": {"TXT": ["v=DKIM1; k=rsa; p=" + "A" * 400]}}}
 
@@ -32,6 +33,14 @@ class Resolver(unittest.TestCase):
         self.assertEqual(dkim.lookup("long._domainkey.example.test", "TXT", "127.0.0.1"), (0, ["v=DKIM1; k=rsa; p=" + "A" * 400]))
         self.assertEqual(dkim.lookup("mail.example.test", "MX", "127.0.0.1"), (0, []))
         self.assertEqual(dkim.lookup("missing.example.test", "A", "127.0.0.1"), (3, []))
+
+    def test_fails_every_query_for_a_failing_zone(self):
+        # Whatever the zone holds: the asker learns nothing, as from name servers that do not answer.
+        for name, kind in (("unreachable.test", "TXT"), ("_dmarc.unreachable.test", "TXT"), ("unreachable.test", "MX"), ("sel._domainkey.unreachable.test", "TXT")):
+            self.assertEqual(dkim.lookup(name, kind, "127.0.0.1"), (2, []), name)
+        self.assertEqual(dkim.lookup("notunreachable.test", "TXT", "127.0.0.1"), (5, []))
+        log = [json.loads(line) for line in pathlib.Path(self.work, "queries.log").read_text().splitlines()]
+        self.assertIn({"answers": 0, "from": "127.0.0.1", "name": "_dmarc.unreachable.test", "rcode": "SERVFAIL", "type": "TXT"}, log)
 
     def test_refuses_every_other_name_and_logs_it(self):
         for name in ("example.invalid", "test", "notexample.test", "example.test.invalid"):

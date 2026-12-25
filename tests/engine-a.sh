@@ -150,8 +150,12 @@ bash "$harness" verdict "$(cat "$work/state/out/subject-forged.txt")" R_SPF_FAIL
   || fail "the filter did not decide to mark the forged message"
 bash "$harness" verdict "$(cat "$work/state/out/subject-signed.txt")" R_SPF_ALLOW R_DKIM_ALLOW DMARC_POLICY_ALLOW | tee -a "$work/state/out/verdicts.txt" | grep -q ': no action, score 0\.00 ' \
   || fail "the filter did not pass the signed message with a score of nothing"
+bash "$harness" verdict "$(cat "$work/state/out/subject-unreachable.txt")" R_SPF_DNSFAIL ARC_DNSFAIL | tee -a "$work/state/out/verdicts.txt" | grep -q ': add header, ' \
+  || fail "the filter did not decide to mark the message of a domain whose lookups fail"
+grep -q '"name": "unreachable.test", "rcode": "SERVFAIL"' "$work/state/dns/queries.log" && grep -q '"name": "_dmarc.unreachable.test", "rcode": "SERVFAIL"' "$work/state/dns/queries.log" \
+  || fail "the test resolver did not fail the SPF and DMARC lookups for unreachable.test"
 cat "$work/state/out/verdicts.txt"
-echo "PASS the filter's own log gives the cause: SPF fail and the DMARC reject policy for the forged message, which it marked; SPF, DKIM and DMARC passes for the peer's signed message, which it left alone"
+echo "PASS the filter's own log gives the cause: SPF fail and the DMARC reject policy for the forged message, which it marked; SPF, DKIM and DMARC passes for the peer's signed message, which it left alone; failed SPF and DMARC lookups, which the test resolver answered with a server failure, for the message of the unreachable domain, which it marked"
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages"
 [ "$(bash "$harness" queued outside.test)" = 0 ] || fail "a message for another domain is queued"
 echo "PASS nothing is queued after the smoke cases, and nothing for a domain outside the engine (E-18, for the smoke cases only)"
@@ -251,4 +255,4 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 9 smoke cases on Compose${helm:+ and the same 9 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"

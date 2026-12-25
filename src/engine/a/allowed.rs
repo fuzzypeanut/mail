@@ -124,11 +124,18 @@ fn variables(value: &str, sign: char, first: impl Fn(char) -> bool, rest: impl F
 
 // ---------------------------------------------------------------- Postfix
 
-fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables: &mut BTreeMap<String, bool>) {
+/// What a file beside main.cf and master.cf is: a table of keys and values, a table of keys and replies, or the header table.
+#[derive(Clone, Copy, PartialEq)]
+enum Table { Plain, Access, Headers }
+
+/// The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
+const HEADER_CHECK: &str = "/^X-Spam[[:space:]]*:/ IGNORE";
+
+fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables: &mut BTreeMap<String, Table>) {
     for variable in variables(value, '$', |c| c.is_ascii_alphabetic() || "_{(".contains(c), |c| c.is_ascii_alphanumeric() || "_})".contains(c)) {
         if variable == "$config_directory" { found.uses("postfix", "parameter", "config_directory", place) } else { found.error(place, format!("{name} uses the variable {variable}")) }
     }
-    let mut table = |found: &mut Found, spec: &str, access: bool| {
+    let mut table = |found: &mut Found, spec: &str, access: Table| {
         match spec.split_once(":$config_directory/") {
             Some((kind, file)) if some(kind, lower) && some(file, |c| lower(c) || c == '_') => { found.uses("postfix", "lookup-table-type", kind, place); tables.insert(file.to_owned(), access); }
             _ => found.error(place, format!("{name} names a table the reader does not know: {spec:?}")),
@@ -137,13 +144,15 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
     let inet = |text: &str| text.strip_prefix("inet:").and_then(|rest| rest.rsplit_once(':')).filter(|(at, _)| host(at)).and_then(|(_, number)| port(number));
     if secret(found, "postfix", name, value, place) {
     } else if ["virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_sender_login_maps"].contains(&name) {
-        table(found, value, false);
+        table(found, value, Table::Plain);
+    } else if name == "header_checks" {
+        table(found, value, Table::Headers);
     } else if name.ends_with("_restrictions") {
         for element in value.split(',').map(str::trim) {
             let words: Vec<&str> = element.split(' ').collect();
             found.uses("postfix", "restriction-name", words[0], place);
             let access = words[0].strip_prefix("check_").and_then(|rest| rest.strip_suffix("_access")).is_some_and(|middle| some(middle, |c| lower(c) || c == '_'));
-            if access && words.len() == 2 { table(found, words[1], true) } else if words.len() != 1 { found.error(place, format!("{name} holds a restriction the reader does not know: {element:?}")) }
+            if access && words.len() == 2 { table(found, words[1], Table::Access) } else if words.len() != 1 { found.error(place, format!("{name} holds a restriction the reader does not know: {element:?}")) }
         }
     } else if name == "virtual_transport" {
         match value.split_once(":inet:").filter(|(program, rest)| some(program, lower) && inet(&format!("inet:{rest}")).is_some()) {
@@ -203,7 +212,14 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
     if !services.contains("lmtp") { found.error("postfix/master.cf", "has no service lmtp, which virtual_transport delivers through".into()); }
     for (file, bytes) in files.iter().filter(|(file, _)| !["main.cf", "master.cf"].contains(*file)) {
         let place = format!("postfix/{file}");
-        let Some(access) = tables.get(*file).copied() else { found.error(&place, "is a file no parameter names as a table".into()); continue };
+        let Some(table) = tables.get(*file).copied() else { found.error(&place, "is a file no parameter names as a table".into()); continue };
+        if table == Table::Headers {
+            // Patterns, not keys: held to the closed text the template writes, so that no setting can reach them.
+            let written = lines(bytes, found, &place);
+            if written.is_empty() || written.iter().any(|line| *line != HEADER_CHECK) { found.error(&place, "is not the header table the template writes".into()); }
+            continue
+        }
+        let access = table == Table::Access;
         for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
             let (left, value) = line.split_once(' ').unwrap_or((line, ""));
             let reply = || {
@@ -225,10 +241,10 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
 /// The extension that brings a word of a generated script; None for core Sieve. Words that are not here are refused.
 fn sieve_word(word: &str) -> Option<Option<&'static str>> {
     match word {
-        "require" | "if" | "anyof" | "stop" | "address" | "header" | ":is" | ":matches" | ":all" | ":domain" => Some(None),
+        "require" | "if" | "anyof" | "allof" | "not" | "stop" | "address" | "header" | "exists" | ":is" | ":matches" | ":contains" | ":all" | ":domain" => Some(None),
         "fileinto" => Some(Some("fileinto")),
         ":create" => Some(Some("mailbox")),
-        "addflag" => Some(Some("imap4flags")),
+        "addflag" | "hasflag" => Some(Some("imap4flags")),
         _ => None,
     }
 }

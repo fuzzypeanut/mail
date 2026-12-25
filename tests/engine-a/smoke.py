@@ -12,6 +12,7 @@ from client import *
 
 RESOLVER = os.environ["TARGET_RESOLVER"]
 FORGED = "forged.test"   # tool.py publishes it: no host may send for it, and its policy is to reject
+UNREACHABLE = "unreachable.test"   # tool.py makes the test resolver fail every query for it
 # The mailboxes the cases use: the first two organizations of the accounts file of the settings fixture that was
 # rendered, the first mailbox of each, and the second where there is one.
 ACCOUNTS = list(accounts(os.environ.get("ENGINE_A_ACCOUNTS", "/accounts.txt")).values())
@@ -37,14 +38,15 @@ def expect(condition, what):
         raise Failed(what)
 
 _requests = 0
-def peer_sends(recipients, subject, sender=f"sender@{PEER}", wait=60):
+def peer_sends(recipients, subject, sender=f"sender@{PEER}", wait=60, **more):
     """Asks the synthetic peer to deliver one message in one SMTP session, and returns what it saw. The peer signs
-    mail of its own domain; mail in another domain's name leaves it unsigned."""
+    mail of its own domain; mail in another domain's name leaves it unsigned. headers=[...] are header fields the
+    sender writes itself, and from_address=... a From address other than the envelope sender."""
     global _requests
     _requests += 1
     name = f"{TAG}-{os.urandom(4).hex()}-{_requests}.json"   # never the name of an earlier run's request
     with open(f"/peer/outbox/{name}.tmp", "w") as f:
-        json.dump({"sender": sender, "recipients": recipients, "subject": subject}, f)
+        json.dump({"sender": sender, "recipients": recipients, "subject": subject, **more}, f)
     os.rename(f"/peer/outbox/{name}.tmp", f"/peer/outbox/{name}")
     end = time.time() + wait
     while time.time() < end:
@@ -89,6 +91,17 @@ def held(user, subject, folder):
         flags = re.search(r"FLAGS \(([^)]*)\)", text)
         header = re.search(r"^X-Spam:[ \t]*(.*?)[ \t\r]*$", text, re.M | re.I)
         return (flags.group(1).split() if flags else []), (header.group(1) if header else None)
+    finally:
+        c.close()
+
+def spam_headers(user, subject, folder):
+    """Every X-Spam header field of the one copy of a subject in a folder, as the store holds it."""
+    c = Imap(user)
+    try:
+        c.cmd(f'EXAMINE "{folder}"')
+        found = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
+        text = "\n".join(c.cmd(f"UID FETCH {found[0][0]} (BODY.PEEK[HEADER])")[1])
+        return [value.strip() for value in re.findall(r"^X-Spam[ \t]*:(.*)$", text, re.M | re.I)]
     finally:
         c.close()
 
@@ -250,6 +263,23 @@ def forged():
     return {"accepted": sent["code"], "folder": "Junk", "flags": flags, "x_spam": header, "subject": subject}
 
 
+@case("mail-of-a-domain-whose-lookups-fail-is-filed-as-junk")
+def unreachable():
+    """Mail in the name of a synthetic domain whose name servers do not answer (the test resolver fails every query
+    for it), so that neither SPF nor DMARC can be decided, is not delivered as if nothing spoke against it: it is
+    accepted and filed in Junk with the filter's header and the spam keyword. The runner reads the cause from the
+    filter's log, and that the resolver did answer "server failure"."""
+    subject = f"smoke-unreachable-{TAG}"
+    sent = peer_sends([NOAH[0]], subject, sender=f"billing@{UNREACHABLE}")
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and not sent.get("signed"), f"the message was not taken for filing: {sent}")
+    expect(copies(NOAH, subject, folder="Junk") == 1, "mail of a domain whose lookups fail is not in Junk exactly once")
+    expect(copies(NOAH, subject, wait=0) == 0, "mail of a domain whose lookups fail is in the inbox")
+    flags, header = held(NOAH, subject, "Junk")
+    expect(header == "Yes" and "$fp_spam" in flags, f"the filed message carries {header!r} and {flags}")
+    note_subject("unreachable", subject)
+    return {"accepted": sent["code"], "folder": "Junk", "flags": flags, "x_spam": header, "subject": subject}
+
+
 @case("signed-peer-mail-reaches-the-inbox")
 def signed():
     """Mail the peer signs for its own domain, from the address its SPF record names, under its own reject policy,
@@ -269,12 +299,36 @@ def signed():
     return {"accepted": sent["code"], "folder": "INBOX", "flags": flags, "x_spam": header, "subject": subject}
 
 
+@case("a-senders-own-spam-header-decides-nothing")
+def own_header():
+    """The header the filter marks spam with means something only when the filter wrote it. Correctly signed mail
+    whose sender wrote "X-Spam: Yes" itself, in several spellings, reaches the inbox without that header and without
+    the spam keyword. Forged mail whose sender wrote "X-Spam: No" is filed in Junk with the filter's one "Yes"."""
+    subject = f"smoke-own-yes-{TAG}"
+    sent = peer_sends([NOAH[0]], subject, headers=["X-Spam: Yes", "x-spam: yes", "X-SPAM : Yes", "X-Spam:", " Yes"])
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and sent.get("signed") is True, f"the signed message was not accepted: {sent}")
+    expect(copies(NOAH, subject) == 1, "signed mail with the sender's own spam header is not in the inbox exactly once")
+    expect(copies(NOAH, subject, folder="Junk", wait=0) == 0, "signed mail was filed in Junk because its sender wrote the spam header")
+    flags, _ = held(NOAH, subject, "INBOX")
+    clean = spam_headers(NOAH, subject, "INBOX")
+    expect(not clean and "$fp_spam" not in flags, f"the sender's own spam header reached the store: {clean} {flags}")
+    forged = f"smoke-own-no-{TAG}"
+    sent = peer_sends([OLIVIA[0]], forged, sender=f"billing@{FORGED}", headers=["X-Spam: No", "x-spam: no"])
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and not sent.get("signed"), f"the forged message was not taken for filing: {sent}")
+    expect(copies(OLIVIA, forged, folder="Junk") == 1 and copies(OLIVIA, forged, wait=0) == 0, "forged mail that says it is no spam is not filed in Junk")
+    flags, _ = held(OLIVIA, forged, "Junk")
+    marked = spam_headers(OLIVIA, forged, "Junk")
+    expect(marked == ["Yes"] and "$fp_spam" in flags, f"the filed message carries {marked} and {flags}, not the filter's one header")
+    return {"signed_with_own_yes": {"folder": "INBOX", "x_spam": clean}, "forged_with_own_no": {"folder": "Junk", "x_spam": marked, "flags": flags}}
+
+
 @case("blocked-senders-are-filed-by-each-recipients-lists")
 def blocked():
     """For each blocked sender of the settings fixture the peer sends one message to a recipient in each organization
     in one SMTP session. A copy whose recipient has the sender on the server's, the organization's or the own list is
-    in Junk with the keyword of that level and no other; a copy whose recipient's lists do not name the sender is in
-    the inbox, whatever the other organization's lists say."""
+    in Junk once, with the keyword of every level that blocks the sender for that recipient and no other (PRD 0067
+    B-8: three levels, two or one); a copy whose recipient's lists do not name the sender is in the inbox, whatever the
+    other organization's lists say."""
     out, levels = {}, {"$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal", "$fp_spam"}
     known = {a[0]: a for a in ACCOUNTS}
     with open("/senders.txt") as f:
@@ -290,7 +344,7 @@ def blocked():
             expect(copies(known[address], subject, folder=folder) == 1, f"{address} does not hold the mail of {sender} in {folder}")
             expect(copies(known[address], subject, folder=other, wait=0) == 0, f"{address} holds the mail of {sender} in {other} too")
             flags, header = held(known[address], subject, folder)
-            expect(levels & set(flags) == ({keyword} - {"-"}), f"the copy of {address} from {sender} carries {flags}, expected {keyword}")
+            expect(levels & set(flags) == (set(keyword.split(",")) - {"-"}), f"the copy of {address} from {sender} carries {flags}, expected {keyword}")
             out[f"{sender} -> {address}"] = f"{folder} {keyword}"
     return out
 

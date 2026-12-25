@@ -145,7 +145,7 @@ class Rendered(unittest.TestCase):
         self.assertTrue(any(fragment in e for e in errors), f"{path}: expected an error containing {fragment!r}, got {errors}")
 
     def test_committed_fixtures_set_only_what_is_listed(self):
-        names = sorted(p.name for p in FIXTURES.iterdir() if p.is_dir())
+        names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
         self.assertEqual(names, ["empty", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
@@ -202,6 +202,12 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/transport", "example.test smtp:peer.test\n", "is a file no parameter names as a table")
         self.assert_refused("postfix/held_recipients", "liam@example.test REJECT\n", "is not a key and a value of this table")
         self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted extra\n", "is not a key and a value of this table")
+        # The header table is one fixed pattern: nothing else is taken out of a message, and nothing is put into one.
+        self.assert_refused("postfix/header_checks", "/^Subject:/ IGNORE\n", "is not the header table the template writes")
+        self.assert_refused("postfix/header_checks", lambda t: t.replace("IGNORE", "PREPEND X-Spam: Yes"), "is not the header table the template writes")
+        self.assert_refused("postfix/header_checks", lambda t: "", "is not the header table the template writes")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("regexp:$config_directory/header_checks", "pcre:$config_directory/header_checks"),
+                            "postfix:lookup-table-type:pcre, " + outside)
         # The last of two lines would win in the program, so one identifier is never set twice.
         self.assert_refused("postfix/main.cf", "smtpd_tls_auth_only = no\n", "sets smtpd_tls_auth_only a second time")
         self.assert_refused("postfix/master.cf", "smtp unix - - n - - smtp\n", "service smtp is there a second time")

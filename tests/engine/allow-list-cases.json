@@ -695,6 +695,104 @@
    "path": "rspamd/rspamd.conf",
    "find": "selector = \"example-test-2026\";",
    "replace": "selector = \"/secrets/dkim/x.key\";"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: another pattern in the header table",
+   "path": "postfix/header_checks",
+   "append": "/^Subject:/ IGNORE\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header table puts a header into a message",
+   "path": "postfix/header_checks",
+   "find": "IGNORE",
+   "replace": "PREPEND X-Spam: Yes"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an empty header table",
+   "path": "postfix/header_checks",
+   "find": "/^X-Spam[[:space:]]*:/ IGNORE\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header table's pattern in a table of keys",
+   "path": "postfix/virtual_domains",
+   "append": "/^X-Spam[[:space:]]*:/ IGNORE\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a header table of another type",
+   "path": "postfix/main.cf",
+   "find": "regexp:$config_directory/header_checks",
+   "replace": "pcre:$config_directory/header_checks"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a table of body patterns",
+   "path": "postfix/main.cf",
+   "append": "body_checks = regexp:$config_directory/header_checks\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header table outside the revision",
+   "path": "postfix/main.cf",
+   "find": "regexp:$config_directory/header_checks",
+   "replace": "regexp:/etc/postfix/header_checks"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a discard behind the new tests",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if allof (exists \"from\", not header :contains \"subject\" \"x\") { discard; }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a regular expression match",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if header :regex \"subject\" \"a.*\" { stop; }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a flag taken off",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "removeflag \"$fp_blocked_server\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a test of the envelope",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if not envelope :is \"from\" \"x@example.test\" { stop; }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Sieve: hasflag without its extension",
+   "path": "dovecot/sieve/mailbox/emma@example.test.sieve",
+   "find": "require [\"fileinto\", \"mailbox\", \"imap4flags\"];",
+   "replace": "require [\"fileinto\", \"mailbox\"];"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: another DMARC symbol option",
+   "path": "rspamd/rspamd.conf",
+   "find": "    dnsfail = \"ARC_DNSFAIL\";\n",
+   "replace": "    dnsfail = \"ARC_DNSFAIL\";\n    na = \"DMARC_NA\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a weight for a symbol that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"ARC_DNSFAIL\" {\n      weight = 8;\n    }\n",
+   "replace": "    \"ARC_DNSFAIL\" {\n      weight = 8;\n    }\n    \"ARC_UNLISTED\" {\n      weight = 8;\n    }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: another option of the dmarc module",
+   "path": "rspamd/rspamd.conf",
+   "find": "dmarc {\n",
+   "replace": "dmarc {\n  send_reports = true;\n"
   }
  ]
 }

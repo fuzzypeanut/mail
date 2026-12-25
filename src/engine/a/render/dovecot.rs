@@ -6,9 +6,11 @@
 //!   identifiers and never of the address. `passwd` holds a salted hash for each mailbox that may sign in, and no
 //!   line at all for one that may not.
 //! - Blocked senders are three scripts that run in order for each recipient: the server's list, the list of the
-//!   organization that hosts the recipient's domain (one file for each domain), and the member's own list. The first
-//!   that matches files the message as junk with its own keyword and ends the run. The scripts run for one recipient
-//!   at a time, so a message to recipients in two organizations is filed for each by that recipient's lists only.
+//!   organization that hosts the recipient's domain (one file for each domain), and the member's own list. Each
+//!   marks a message whose sender is on its list with the keyword of its level and files nothing, so the next one
+//!   still runs. The member's script, the last, files a marked message as junk once, with every keyword it was given
+//!   (PRD 0067 B-8: the reader shows every level that blocks a sender). The scripts run for one recipient at a time,
+//!   so a message to recipients in two organizations is marked and filed for each by that recipient's lists only.
 //! - No script includes another. The pinned Pigeonhole stops with a memory fault when it loads the saved binary of a
 //!   script that includes one (seen on 2026-12-24 with 2.4.5), so the include extension is not loaded at all.
 //! - A script uses three extensions and no other is loaded: none can run a program, send mail or read a file.
@@ -19,7 +21,7 @@
 //!   harness of piece 8d). The two paths are fixed text of the template for the pinned AMD64 image; no value reaches
 //!   them, and the check of the rendered configuration refuses any other executable.
 
-use super::{Plan, Program, RenderError, SCRIPT_BYTES, STORE_USER, Tree, paths, ports};
+use super::{Plan, Program, RenderError, SCRIPT_BYTES, STORE_USER, Tree, paths, ports, rspamd::SPAM_HEADER};
 
 /// The keyword each level leaves on a message it filed, and the one the spam verdict leaves.
 pub(super) const KEYWORDS: [&str; 3] = ["$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal"];
@@ -51,20 +53,83 @@ pub(super) fn sieve_string(value: &str) -> Result<String, RenderError> {
     Ok(text)
 }
 
-/// The test of one list: an address entry matches that sender, a domain entry matches the domain and every name below it.
+/// The full stops other than the ASCII one that IDNA reads as a full stop.
+const MAPPED_STOPS: [&str; 3] = ["\u{3002}", "\u{ff0e}", "\u{ff61}"];
+/// The most places of a name before the @ whose letter is written in both cases, in every combination.
+const CASED_PLACES: usize = 4;
+
+/// The spellings of an entry's domain that the store compares. Mail stores a domain in its ASCII form
+/// (`blocking::entry`). The pinned store reads the domain of a From address through IDNA into its Unicode form, in
+/// lower case and with mapped letters and full stops replaced, and it keeps the domain as it was written when that
+/// conversion fails. So both forms are written: the Unicode form for a domain the store could convert, the ASCII form
+/// for one it could not. A domain without an international label has one spelling.
+fn domain_spellings(domain: &str) -> Result<Vec<String>, RenderError> {
+    // Letters, digits, hyphens and dots, so a pattern made of it holds exactly the wildcard the template writes.
+    if !domain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) { return Err(RenderError::Invalid("blocked sender")) }
+    let mut spellings = vec![domain.to_owned()];
+    let (unicode, converted) = idna::domain_to_unicode(domain);
+    // The Unicode form is letters of other alphabets and the same ASCII characters. Anything else is not written.
+    let plain = unicode.chars().all(|c| if c.is_ascii() { c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-') } else { !c.is_control() && !c.is_whitespace() });
+    if converted.is_ok() && plain && unicode != domain { spellings.push(unicode) }
+    Ok(spellings)
+}
+
+/// The spellings of the name before the @. Mail compares it in lower case, in every alphabet. The store's comparison
+/// ignores case for ASCII letters only, so each other letter that has one capital is written in both cases: every
+/// combination for up to `CASED_PLACES` such letters, and beyond that the name in lower case and with all of them
+/// as capitals.
+fn local_spellings(local: &str) -> Vec<String> {
+    let capital = |c: char| {
+        if c.is_ascii() { return None }
+        let mut upper = c.to_uppercase();
+        let (first, more) = (upper.next()?, upper.next());
+        let mut back = first.to_lowercase();
+        (more.is_none() && first != c && back.next() == Some(c) && back.next().is_none()).then_some(first)
+    };
+    let letters: Vec<(char, Option<char>)> = local.chars().map(|c| (c, capital(c))).collect();
+    let places = letters.iter().filter(|(_, capital)| capital.is_some()).count();
+    let spelled = |choose: &dyn Fn(usize) -> bool| {
+        let mut place = 0;
+        letters.iter().map(|(c, capital)| match capital {
+            Some(capital) => { place += 1; if choose(place - 1) { *capital } else { *c } }
+            None => *c,
+        }).collect::<String>()
+    };
+    if places > CASED_PLACES { return vec![spelled(&|_| false), spelled(&|_| true)] }
+    (0..1usize << places).map(|bits| spelled(&|place| bits >> place & 1 == 1)).collect()
+}
+
+/// The test of one list: an address entry matches that sender, a domain entry matches the domain and every name below
+/// it, as Mail's own matching does (`blocking`, PRD 0067 B-1; the table of tests/engine/render-fixtures/blocked-matching
+/// is run against both).
+///
+/// Where the store can not read a sender as Mail does, a list that is not empty takes the sender as blocked, which is
+/// the more restrictive reading (PRD 0093 files such mail in Junk and loses nothing): a From header in which the store
+/// finds no address, such as one whose domain ends in the root dot, and a domain that still holds a mapped full stop,
+/// which the store's conversion would have replaced had it succeeded.
 fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
+    if entries.is_empty() { return Ok(None) }
     let (mut addresses, mut domains, mut below) = (Vec::new(), Vec::new(), Vec::new());
     for entry in entries {
-        if entry.contains('@') { addresses.push(sieve_string(entry)?) } else {
-            // A domain is letters, digits, hyphens and dots, so the pattern below holds exactly one wildcard.
-            if !entry.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) { return Err(RenderError::Invalid("blocked sender")) }
-            domains.push(sieve_string(entry)?);
-            below.push(sieve_string(&format!("*.{entry}"))?);
+        match entry.rsplit_once('@') {
+            Some((local, domain)) => {
+                for domain in domain_spellings(domain)? {
+                    for local in local_spellings(local) { addresses.push(sieve_string(&format!("{local}@{domain}"))?) }
+                }
+            }
+            None => {
+                for domain in domain_spellings(entry)? {
+                    below.push(sieve_string(&format!("*.{domain}"))?);
+                    domains.push(sieve_string(&domain)?);
+                }
+            }
         }
     }
-    let tests: Vec<String> = [("address :is :all \"from\"", addresses), ("address :is :domain \"from\"", domains), ("address :matches :domain \"from\"", below)].into_iter()
+    let mut tests: Vec<String> = [("address :is :all \"from\"", addresses), ("address :is :domain \"from\"", domains), ("address :matches :domain \"from\"", below)].into_iter()
         .filter(|(_, strings)| !strings.is_empty()).map(|(test, strings)| format!(" {test} [\n  {}\n ]", strings.join(",\n  "))).collect();
-    Ok((!tests.is_empty()).then(|| format!("anyof (\n{}\n)", tests.join(",\n"))))
+    tests.push(" allof (exists \"from\", not address :matches :domain \"from\" \"*\")".to_owned());
+    tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.map(|stop| format!("\"{stop}\"")).join(", ")));
+    Ok(Some(format!("anyof (\n{}\n)", tests.join(",\n"))))
 }
 
 fn script(tree: &mut Tree, path: &str, text: String) -> Result<(), RenderError> {
@@ -74,12 +139,19 @@ fn script(tree: &mut Tree, path: &str, text: String) -> Result<(), RenderError> 
 
 const REQUIRE: &str = "require [\"fileinto\", \"mailbox\", \"imap4flags\"];\n";
 
-/// One list: a sender on it is filed as junk with the keyword of its level, and no later script runs for this recipient.
+/// One list: a sender on it is marked with the keyword of its level. Nothing is filed here and the run goes on, so
+/// that the levels after this one mark the message too. The store keeps the marks from one script to the next.
 fn level(entries: &[&str], keyword: &str) -> Result<String, RenderError> {
     Ok(match listed(entries)? {
-        Some(test) => format!("if {test} {{\n addflag \"{keyword}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"),
+        Some(test) => format!("if {test} {{\n addflag \"{keyword}\";\n}}\n"),
         None => String::new(),
     })
+}
+
+/// The end of the member's script, which every mailbox has: a message that any level marked is filed as junk, once,
+/// with all its marks, and nothing after it runs.
+fn filed() -> String {
+    format!("if hasflag :is [{}] {{\n fileinto :create \"Junk\";\n stop;\n}}\n", KEYWORDS.map(|keyword| format!("\"{keyword}\"")).join(", "))
 }
 
 pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
@@ -212,9 +284,10 @@ sieve_script level3-mailbox {{
         script(tree, &format!("sieve/domain/{domain}.sieve"), format!("{REQUIRE}{}", level(entries, KEYWORDS[1])?))?;
     }
     for slot in &plan.slots {
-        let mut text = format!("{REQUIRE}{}", level(&slot.blocked, KEYWORDS[2])?);
-        // Blocked senders are filed before the spam verdict is looked at, and before any rule of the member's own.
-        text.push_str(&format!("if header :is \"X-Spam\" \"Yes\" {{\n addflag \"{SPAM_KEYWORD}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"));
+        let mut text = format!("{REQUIRE}{}{}", level(&slot.blocked, KEYWORDS[2])?, filed());
+        // Blocked senders are filed before the spam verdict is looked at, and before any rule of the member's own. The
+        // header is the filter's: the transport took out every copy the sender wrote before the filter saw the message.
+        text.push_str(&format!("if header :is \"{SPAM_HEADER}\" \"Yes\" {{\n addflag \"{SPAM_KEYWORD}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"));
         script(tree, &format!("sieve/mailbox/{}.sieve", field(slot.address)?), text)?;
     }
     Ok(())
