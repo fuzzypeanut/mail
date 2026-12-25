@@ -99,7 +99,7 @@ fn a_binding_is_read_whole_or_not_at_all() {
 /// credential that was issued.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
-async fn mail_enables_hosting_and_the_mailbox_receives_and_is_read() {
+async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
     let db = database().await;
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     engine.attach(&db);
