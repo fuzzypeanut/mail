@@ -656,6 +656,7 @@ dependencies = [
  "hyper-util",
  "idna",
  "lettre",
+ "libc",
  "mail-builder",
  "mail-parser",
  "ring",

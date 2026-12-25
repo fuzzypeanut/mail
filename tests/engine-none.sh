@@ -4,7 +4,8 @@
 #       Run by tests/run.sh right after it starts Mail, on the disposable Compose project of the service and browser
 #       suites. Lists the workloads on the project's network and the listeners of the Mail workload, and fails on
 #       anything but the fixture's own containers and Mail's HTTPS port. Then checks the selection itself: an
-#       explicit "none" is the same as no file, and anything else stops Mail before it connects to anything.
+#       explicit "none" is the same as no file, and anything else stops Mail before it connects to anything, except
+#       Engine A with the operator's binding, which is taken and contacts nothing at the start.
 #   bash tests/engine-none.sh self-test
 #       Shows that the check can fail: a workload that listens on a mail port and an unexpected workload are both
 #       caught. Needs no platform checkout.
@@ -96,7 +97,36 @@ check)
         '{"version":1,"engine":"none","listen":25}' 'none'; do
         grep -q 'mail engine' <<<"$(started "$selection")" || fail "PRD 0093 E-1: Mail did not stop on the selection $selection"
     done
-    echo 'PASS PRD 0093 E-1: an explicit "none" is the same as no selection; Engine A, the test double, an unknown version, an unknown field and text that is not a selection each stop Mail before it reads its bundle'
+    echo 'PASS PRD 0093 E-1: an explicit "none" is the same as no selection; Engine A without the binding, the test double, an unknown version, an unknown field and text that is not a selection each stop Mail before it reads its bundle'
+    # Engine A selected with the operator's binding (PRD 0093, order step 8, 8c): the selection is taken, and at its
+    # start Mail contacts nothing of the engine (there is no network here), so it gets exactly as far as without a
+    # selection. A binding that is not whole stops Mail like a selection it does not understand. Synthetic names and
+    # a test key made here and removed with the directory. An engine itself is started only by tests/engine-a.sh.
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v "$work:/out" "$python" sh -ec '
+        mkdir /out/binding && cd /out/binding
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=synthetic test authority" -addext basicConstraints=critical,CA:TRUE -keyout ca-key.pem -out agent-ca.pem 2>/dev/null
+        openssl req -new -newkey rsa:2048 -nodes -subj /CN=mail.control.mail-engine-a.internal -keyout client-key.pem -out request.pem 2>/dev/null
+        printf "subjectAltName=DNS:mail.control.mail-engine-a.internal\n" >extensions
+        openssl x509 -req -in request.pem -CA agent-ca.pem -CAkey ca-key.pem -CAcreateserial -days 1 -extfile extensions -out client-cert.pem 2>/dev/null
+        cp agent-ca.pem engine-ca.pem
+        rm -f ca-key.pem request.pem extensions ./*.srl
+        printf %s "{\"version\":1,\"hostname\":\"mail.example.test\",\"transport\":\"postfix\",\"store\":\"dovecot\",\"filter\":\"rspamd\",\"resolver\":\"192.0.2.53\"}" >binding.json
+        chmod 0644 ./*; chmod 0755 .'
+    bound() {
+        printf '%s' '{"version":1,"engine":"engine-a"}' >"$work/selection.json"
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$work/selection.json:/run/fp/application/engine/mail-engine.json:ro" -v "$work/binding:/run/fp/application/engine/engine-a:ro" "$mail" 2>&1 || true
+    }
+    [ "$(bound)" = "$absent" ] || fail "PRD 0093 E-1: with Engine A selected and bound, Mail starts differently from no selection: $(bound)"
+    cp "$work/binding/binding.json" "$work/binding.json"
+    printf %s '{"version":1,"hostname":"mail.example.test","transport":"postfix","store":"dovecot","filter":"rspamd","resolver":"192.0.2.53","command":"id"}' >"$work/binding/binding.json"
+    grep -q 'mail engine' <<<"$(bound)" || fail 'PRD 0093: Mail took a binding with a field it does not know'
+    printf %s '{"version":1,"hostname":"mail.example.test","transport":"postfix; id","store":"dovecot","filter":"rspamd","resolver":"192.0.2.53"}' >"$work/binding/binding.json"
+    grep -q 'mail engine' <<<"$(bound)" || fail 'PRD 0093: Mail took a binding with a workload name that is not a host name'
+    cp "$work/binding.json" "$work/binding/binding.json"
+    rm "$work/binding/client-key.pem"
+    grep -q 'mail engine' <<<"$(bound)" || fail 'PRD 0093: Mail took a binding without its own key'
+    echo 'PASS PRD 0093 (8c): with Engine A selected and the operator binding present, Mail takes the selection and, with no network, gets exactly as far as with no selection: nothing of the engine is contacted at the start. A binding with an unknown field, a workload name that is not a host name, or no key stops Mail.'
     ;;
 self-test)
     name="fp-mail-engine-none-$$"

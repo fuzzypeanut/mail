@@ -407,9 +407,11 @@ impl<'a> Hosting<'a> {
         let (secret, hash) = hash_of(secret, salt).await?;
         let credential = CredentialId(Uuid::new_v4());
         sqlx::query("INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,hash,issued_by) VALUES ($1,$2,$3,$4,$5,$6)")
-            .bind(&open.who.organization).bind(credential.0).bind(mailbox).bind(SCHEME).bind(hash).bind(open.who.id)
+            .bind(&open.who.organization).bind(credential.0).bind(mailbox).bind(SCHEME).bind(&hash).bind(open.who.id)
             .execute(&mut *open.tx).await.map_err(taken_error)?;
         let sealed = self.sealer.seal(secret.expose(), &open.who.organization, account, mailbox).map_err(|_| Refused::Because(Refusal::Unavailable))?;
+        // The engine is asked before this transaction commits and can not read the row: it reads the hash from `credential_hash`.
+        let _issuing = Issuing::of(credential.0, &hash);
         let change = open.engine.credential_issue(&open.checked, MailboxId(mailbox), credential, &secret).await?;
         Ok(Issued { credential, sealed, change: open.changed("hosting.credential.issue", mailbox, change).await? })
     }
@@ -541,6 +543,66 @@ impl<'a> Hosting<'a> {
         audit(self.db, &who.who, "hosting.delivery.diagnose", Some(mailbox), "success", None).await?;
         Ok(diagnosis)
     }
+}
+
+// What an engine's adapter reads from this layer. Engine A renders its whole configuration from Mail's tables.
+
+/// The hashes of the credentials being issued right now. `credential_issue` asks the engine before its transaction
+/// commits, so an engine that needs the hash Mail keeps can not read the row yet.
+static ISSUING: std::sync::Mutex<std::collections::BTreeMap<Uuid, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+struct Issuing(Uuid);
+impl Issuing {
+    fn of(credential: Uuid, hash: &str) -> Issuing {
+        ISSUING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(credential, hash.to_owned());
+        Issuing(credential)
+    }
+}
+impl Drop for Issuing {
+    fn drop(&mut self) { ISSUING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.0); }
+}
+
+/// The salted hash of a credential an engine is asked to issue, as `SCHEME` says: the one this layer is writing to
+/// its table for that credential. Where this layer did not ask (the contract fixtures ask an engine directly), a hash
+/// made the same way. An engine renders it and never sees another form of the secret at rest.
+pub async fn credential_hash(credential: CredentialId, secret: &Credential) -> Result<String, Refusal> {
+    let issuing = ISSUING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&credential.0).cloned();
+    if let Some(hash) = issuing { return Ok(hash) }
+    let mut salt = [0u8; 16];
+    SystemRandom::new().fill(&mut salt).map_err(|_| Refusal::Unavailable)?;
+    match hash_of(Credential::from(secret.expose()), salt).await { Ok((_, hash)) => Ok(hash), Err(_) => Err(Refusal::Unavailable) }
+}
+
+/// What Mail's tables hold for one organization, for an engine that is configured from them.
+pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox> }
+pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool }
+/// `credential` is the one in use, with its hash. `revoking` are credentials whose revocation is recorded and that the
+/// engine has not confirmed yet.
+pub struct HeldMailbox { pub id: Uuid, pub address: String, pub account: Uuid, pub disabled: bool, pub credential: Option<(Uuid, String)>, pub revoking: Vec<Uuid> }
+
+/// Every organization's domains, mailboxes and credential hashes that are not removed, as one consistent reading.
+/// No member asks for this: the adapter of the selected engine does, once, when it starts to configure the engine.
+pub async fn held(db: &PgPool) -> Result<Vec<Held>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+    let domains: Vec<(String, String, String, bool)> = sqlx::query_as("SELECT organization,name,verification,disabled FROM hosted_domain WHERE removed_at IS NULL ORDER BY organization,name")
+        .fetch_all(&mut *tx).await?;
+    let mailboxes: Vec<(String, Uuid, String, Uuid, bool)> = sqlx::query_as("SELECT m.organization, m.id, m.local_part || '@' || d.name, m.account, m.disabled FROM hosted_mailbox m
+        JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.removed_at IS NULL ORDER BY 1,3").fetch_all(&mut *tx).await?;
+    let credentials: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as("SELECT mailbox_id, id, hash, revoked_at IS NOT NULL FROM hosted_credential WHERE confirmed_at IS NULL ORDER BY issued_at, id")
+        .fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let mut held: Vec<Held> = Vec::new();
+    let of = |held: &mut Vec<Held>, organization: &str| -> usize {
+        held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new() }); held.len() - 1 })
+    };
+    for (organization, name, verification, disabled) in domains { let at = of(&mut held, &organization); held[at].domains.push(HeldDomain { name, verified: verification == "verified", disabled }); }
+    for (organization, id, address, account, disabled) in mailboxes {
+        let at = of(&mut held, &organization);
+        let credential = credentials.iter().find(|(mailbox, _, _, revoked)| *mailbox == id && !revoked).map(|(_, credential, hash, _)| (*credential, hash.clone()));
+        let revoking = credentials.iter().filter(|(mailbox, _, _, revoked)| *mailbox == id && *revoked).map(|(_, credential, _, _)| *credential).collect();
+        held[at].mailboxes.push(HeldMailbox { id, address, account, disabled, credential, revoking });
+    }
+    Ok(held)
 }
 
 /// The revisions of an organization as `Revisions` defines them.

@@ -22,6 +22,8 @@ fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "7
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
+# The Engine A agent (PRD 0093) is the first process of a workload: it forwards a stop signal and collects ended processes.
+libc = "=0.2.191"
 lettre = { version = "=0.11.25", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport"] }
 idna = "=1.1.0"
 mail-builder = "=2.0.1"
@@ -36,6 +38,16 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
 webpki-roots = "=1.0.12"
+
+[[bin]]
+name = "fp-mail"
+path = "src/main.rs"
+
+# The Engine A agent (PRD 0093, order step 8): one small static program beside each engine program. It is not part of
+# the Mail image; the Dockerfile stage engine-a-agent holds it, for tests only while the licence gate is closed.
+[[bin]]
+name = "fp-mail-engine-agent"
+path = "src/engine/a/agent/main.rs"
 
 [profile.release]
 strip = true

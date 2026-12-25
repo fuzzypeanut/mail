@@ -1,0 +1,151 @@
+//! The revision protocol, Mail's side (PRD 0093, "Configuration is generated only by Mail", steps 4 to 6; E-7).
+//!
+//! Mail renders a revision and hands each agent its program's files. An agent checks them (the hash, the paths, and
+//! the program's own checker inside the workload) and stages them. Only when all three have staged the revision is any
+//! of them asked to switch: store, filter, transport, one after the other. A revision that an agent refuses to stage
+//! is discarded everywhere and the one before stays in force. A switch that does not finish everywhere leaves the
+//! revision pending: Mail does not go back on its own (owner decision 15), reports each part as it is, and tries again.
+//! A revision is active only when every agent reports that its program loaded it, with the same number and hash.
+
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rustls::{ClientConfig, RootCertStore, pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject}};
+use serde::Deserialize;
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+use tokio_rustls::TlsConnector;
+use crate::engine::Domain;
+use super::{render::{Deployment, Host, Program, Revision}, wire::{self, Answer, Request, State}};
+
+/// The order of a switch. The store first, so that a mailbox exists before the transport takes mail for it.
+pub const ORDER: [Program; 3] = [Program::Dovecot, Program::Rspamd, Program::Postfix];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingFile { version: u32, hostname: String, transport: String, store: String, filter: String, resolver: IpAddr }
+
+/// The operator's binding of Mail to one Engine A deployment: what the server is called, the names of the three
+/// workloads on the private network, the resolver, and the certificates of the control link. Operator configuration,
+/// never a setting. The ports are fixed (`wire::PORT`, `render::ports`).
+pub struct Binding {
+    pub deployment: Deployment,
+    /// For the agents: the CA that issued their certificates, and Mail's own certificate and key.
+    control: Arc<ClientConfig>,
+    /// For the engine's own TLS listeners (submission and IMAP), as any client verifies them.
+    pub mail: Arc<ClientConfig>,
+}
+
+fn roots(path: &Path) -> anyhow::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(path)? { roots.add(certificate?)?; }
+    anyhow::ensure!(!roots.is_empty(), "no certificate");
+    Ok(roots)
+}
+
+impl Binding {
+    /// Reads `binding.json`, `agent-ca.pem`, `client-cert.pem`, `client-key.pem` and `engine-ca.pem` from one directory.
+    /// Nothing is contacted.
+    pub fn load(directory: &Path) -> anyhow::Result<Binding> {
+        let wrong = || anyhow::anyhow!("the mail engine binding for Engine A is not valid");
+        let file: BindingFile = serde_json::from_slice(&std::fs::read(directory.join("binding.json")).map_err(|_| anyhow::anyhow!("the mail engine binding for Engine A can not be read"))?)
+            .map_err(|_| wrong())?;
+        anyhow::ensure!(file.version == 1, "the mail engine binding for Engine A has an unknown version");
+        let host = |name: &str| Host::parse(name).map_err(|_| wrong());
+        let deployment = Deployment { hostname: Domain::parse(&file.hostname).map_err(|_| wrong())?, transport: host(&file.transport)?, store: host(&file.store)?,
+            filter: host(&file.filter)?, resolver: file.resolver };
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let chain = CertificateDer::pem_file_iter(directory.join("client-cert.pem")).map_err(|_| wrong())?.collect::<Result<Vec<_>, _>>().map_err(|_| wrong())?;
+        let key = PrivateKeyDer::from_pem_file(directory.join("client-key.pem")).map_err(|_| wrong())?;
+        let control = ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_| wrong())?
+            .with_root_certificates(roots(&directory.join("agent-ca.pem")).map_err(|_| wrong())?).with_client_auth_cert(chain, key).map_err(|_| wrong())?;
+        let mail = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|_| wrong())?
+            .with_root_certificates(roots(&directory.join("engine-ca.pem")).map_err(|_| wrong())?).with_no_client_auth();
+        Ok(Binding { deployment, control: Arc::new(control), mail: Arc::new(mail) })
+    }
+
+    pub fn host(&self, program: Program) -> &str {
+        match program { Program::Postfix => self.deployment.transport.as_str(), Program::Dovecot => self.deployment.store.as_str(), Program::Rspamd => self.deployment.filter.as_str() }
+    }
+
+    /// One request to one agent. None: the agent was not reached, or what came back is not an answer of that agent.
+    pub async fn ask(&self, program: Program, request: &Request, wait: Duration) -> Option<Answer> {
+        let exchange = async {
+            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
+            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
+            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
+            stream.flush().await.ok()?;
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).await.ok()?;
+            let mut document = vec![0; wire::framed(length)?];
+            stream.read_exact(&mut document).await.ok()?;
+            let answer: Answer = serde_json::from_slice(&document).ok()?;
+            (answer.state.protocol == wire::PROTOCOL && answer.state.program == program.directory()).then_some(answer)
+        };
+        tokio::time::timeout(wait, exchange).await.ok().flatten()
+    }
+
+    /// What each agent reports, in the order transport, store, filter.
+    pub async fn reports(&self) -> [Option<State>; 3] {
+        let ask = |program| async move { self.ask(program, &Request::Report {}, Duration::from_secs(10)).await.map(|answer| answer.state) };
+        let (transport, store, filter) = tokio::join!(ask(Program::Postfix), ask(Program::Dovecot), ask(Program::Rspamd));
+        [transport, store, filter]
+    }
+
+    async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool {
+        let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
+        let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
+        self.ask(program, &request, Duration::from_secs(120)).await.is_some_and(|answer| answer.refused.is_none())
+    }
+
+    /// Removes a staged revision wherever it is not in force.
+    pub async fn discard(&self, number: u64, hash: &str) {
+        let request = Request::Discard { revision: number, hash: hash.to_owned() };
+        tokio::join!(self.ask(Program::Postfix, &request, Duration::from_secs(20)), self.ask(Program::Dovecot, &request, Duration::from_secs(20)),
+            self.ask(Program::Rspamd, &request, Duration::from_secs(20)));
+    }
+
+    /// Stages a revision everywhere and, only then, switches to it.
+    pub async fn apply(&self, number: u64, revision: &Revision) -> Applied {
+        let hash = revision.hash();
+        let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
+            self.stage(Program::Rspamd, number, &hash, revision));
+        if !(transport && store && filter) {
+            self.discard(number, &hash).await;
+            return Applied::Refused
+        }
+        self.switch(number, &hash, true).await
+    }
+
+    /// Switches the programs that do not run a staged revision yet. `untouched`: no program was asked to switch to
+    /// it before, so a first program that keeps the revision before means nothing changed anywhere.
+    pub async fn switch(&self, number: u64, hash: &str, untouched: bool) -> Applied {
+        let request = Request::Switch { revision: number, hash: hash.to_owned() };
+        for (index, program) in ORDER.into_iter().enumerate() {
+            match self.ask(program, &request, Duration::from_secs(90)).await {
+                Some(answer) if answer.refused.is_none() && runs(&answer.state, number, hash) => {}
+                Some(answer) if untouched && index == 0 && !answer.state.loaded.as_ref().is_some_and(|loaded| loaded.revision == number) => {
+                    self.discard(number, hash).await;
+                    return Applied::Refused
+                }
+                _ => return Applied::Pending,
+            }
+        }
+        if self.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) { Applied::Active } else { Applied::Pending }
+    }
+}
+
+/// Whether an agent's report says its program runs this revision: alive, loaded, and the files in force unchanged.
+pub fn runs(state: &State, number: u64, hash: &str) -> bool {
+    state.running && state.intact && state.loaded.is_some() && state.loaded == state.current
+        && state.loaded.as_ref().is_some_and(|loaded| loaded.revision == number && loaded.hash == hash)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// All three programs run it.
+    Active,
+    /// Staged everywhere, in force on some. Never reported as active.
+    Pending,
+    /// Refused before anything switched: the revision before is in force everywhere.
+    Refused,
+}

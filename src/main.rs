@@ -235,12 +235,14 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     // Fail closed: a selection Mail does not understand stops it before it connects to anything.
-    let engine = engine::selected()?;
+    let selected = engine::selected()?;
     let bundle = Path::new(BUNDLE);
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
     let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    selected.attach(&db);
+    let engine = selected.engine.clone();
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
         .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
     ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");

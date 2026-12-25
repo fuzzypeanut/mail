@@ -14,8 +14,8 @@
 //! - Answers are these types, serialized by Mail. An engine can not change their shape, so a response has the same shape
 //!   for every engine; only `Status::engine` names the engine and its version.
 //!
-//! Only `crate::hosting` asks an engine, and no route calls that yet: Engine A is order step 8. The test double (`double`) and the contract
-//! fixtures (`contract`, `fixtures.json`) are compiled for tests only.
+//! Only `crate::hosting` asks an engine, and no route calls that yet. Engine A (`a`) can be selected, with the operator's
+//! binding. The test double (`double`) and the contract fixtures (`contract`, `fixtures.json`) are compiled for tests only.
 #![allow(dead_code)]
 
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -35,31 +35,45 @@ pub const VERSION: &str = "1.0.0";
 pub const DEFINITION: &str = include_str!("contract.json");
 
 /// Operator configuration, like the approved destinations: delivered beside them, never one of the settings levels.
-/// No deployment delivers this file today, so the selection is "none" everywhere.
+/// No deployment delivers this file today, so the selection is "none" everywhere outside the Engine A test harness.
 const SELECTION: &str = "/run/fp/application/engine/mail-engine.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SelectionFile { version: u32, engine: String }
 
+/// What the operator selected, with the adapter itself where Mail must give it something after the start.
+pub struct Selected { pub engine: Option<Arc<dyn Engine>>, engine_a: Option<Arc<a::EngineA>> }
+impl Selected {
+    /// Mail's database is the authority for what an engine hosts. Engine A is configured from it.
+    pub fn attach(&self, db: &sqlx::PgPool) { if let Some(engine) = &self.engine_a { engine.attach(db) } }
+}
+
 /// The engine a selection file names. No file is no engine. Anything Mail does not understand stops the start: a
-/// selection is never guessed, and never falls back to another engine.
-pub fn select(file: Option<&[u8]>) -> anyhow::Result<Option<Arc<dyn Engine>>> {
-    let Some(bytes) = file else { return Ok(None) };
+/// selection is never guessed, and never falls back to another engine. Engine A needs the operator's binding, read
+/// from `binding`; nothing is contacted here.
+pub fn select(file: Option<&[u8]>, binding: &std::path::Path) -> anyhow::Result<Selected> {
+    let none = Selected { engine: None, engine_a: None };
+    let Some(bytes) = file else { return Ok(none) };
     let file: SelectionFile = serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("the mail engine selection is not valid"))?;
     anyhow::ensure!(file.version == 1, "the mail engine selection has an unknown version");
     match file.engine.as_str() {
-        "none" => Ok(None),
-        // Engine A (order step 8) and the native parts are not built. The test double is never selectable.
+        "none" => Ok(none),
+        a::NAME => {
+            let engine = Arc::new(a::EngineA::bound(binding)?);
+            Ok(Selected { engine: Some(engine.clone()), engine_a: Some(engine) })
+        }
+        // The native parts are not built. The test double is never selectable.
         _ => anyhow::bail!("the selected mail engine is not available in this build of Mail"),
     }
 }
 
 /// The operator's selection, read once at start.
-pub fn selected() -> anyhow::Result<Option<Arc<dyn Engine>>> {
+pub fn selected() -> anyhow::Result<Selected> {
+    let binding = std::path::Path::new(a::BINDING);
     match std::fs::read(SELECTION) {
-        Ok(bytes) => select(Some(&bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => select(None),
+        Ok(bytes) => select(Some(&bytes), binding),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => select(None, binding),
         Err(_) => anyhow::bail!("the mail engine selection can not be read"),
     }
 }
@@ -365,14 +379,18 @@ mod tests {
 
     #[test]
     fn no_engine_is_the_default_and_nothing_else_can_be_selected() {
-        assert!(select(None).unwrap().is_none());
-        assert!(select(Some(br#"{"version":1,"engine":"none"}"#)).unwrap().is_none());
-        // Engine A is not built, the test double is never selectable, and nothing unknown is guessed.
-        for refused in [r#"{"version":1,"engine":"engine-a"}"#, r#"{"version":1,"engine":"test-double"}"#, r#"{"version":1,"engine":"double"}"#,
+        let nowhere = std::path::Path::new("/nonexistent/engine-a");
+        assert!(select(None, nowhere).unwrap().engine.is_none());
+        assert!(select(Some(br#"{"version":1,"engine":"none"}"#), nowhere).unwrap().engine.is_none());
+        // Engine A is selectable, and only with the operator's binding: without one Mail stops, and names the binding.
+        let unbound = select(Some(br#"{"version":1,"engine":"engine-a"}"#), nowhere).err().expect("Engine A without a binding").to_string();
+        assert!(unbound.contains("mail engine binding"), "{unbound}");
+        // The test double is never selectable, and nothing unknown is guessed.
+        for refused in [r#"{"version":1,"engine":"engine-b"}"#, r#"{"version":1,"engine":"Engine-A"}"#, r#"{"version":1,"engine":"test-double"}"#, r#"{"version":1,"engine":"double"}"#,
             r#"{"version":1,"engine":""}"#, r#"{"version":1,"engine":"None"}"#, r#"{"version":2,"engine":"none"}"#, r#"{"engine":"none"}"#,
             r#"{"version":1}"#, r#"{"version":1,"engine":"none","image":"postfix:latest"}"#, r#"{"version":1,"engine":"none","listen":25}"#,
             r#"{"version":1,"engine":["none"]}"#, "", "none", "[]", "null"] {
-            assert!(select(Some(refused.as_bytes())).is_err(), "{refused}");
+            assert!(select(Some(refused.as_bytes()), nowhere).is_err(), "{refused}");
         }
     }
 
