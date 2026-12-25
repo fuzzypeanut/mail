@@ -3,7 +3,15 @@
 # The content is JSON, which is also YAML, so that the checks read exactly what the deployment tool reads.
 # Not released and not an installation instruction: the licence gate of PRD 0093 is closed.
 # Off by default: with engine none the chart renders nothing. The only other value is a.
-# There is no value for an image, a tag, a digest, a port, a volume or a limit.
+# With engine a the operator must give: addresses, one free address of the cluster's Service range for each
+# workload another one connects to (the workloads find each other by these, without any name lookup), and
+# resolver, the address of the one resolver the Mail settings name. Each is one IPv4 address.
+# There is no value for an image, a tag, a digest, a port, a volume, a limit, a host name or a policy.
 {
- "engine": "none"
+ "engine": "none",
+ "addresses": {
+  "dovecot": "",
+  "rspamd": ""
+ },
+ "resolver": ""
 }

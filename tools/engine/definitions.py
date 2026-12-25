@@ -11,7 +11,8 @@ This tool
   hardening  parses a definition (the Compose file, the output of "docker compose config --format json", the chart,
              or the output of "helm template") and fails on any departure from the profile: root or another user,
              a writable root file system, a capability, a gain of privilege, a published port, another network, a
-             host path, a missing limit, an unknown key.
+             host path, a missing limit, an unknown key, and on Kubernetes any opening between or around the
+             workloads beyond the links of the profile.
 
 The workloads take their configuration from a mounted revision directory, /revision/current, which the agents of
 order step 8 fill with what the renderer writes (src/engine/a/render). The agents do not exist yet: outside the test
@@ -43,7 +44,7 @@ NETWORK = "engine"
 PART_OF = {"app.kubernetes.io/part-of": NAME}
 PLACEHOLDER = ("PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The "
                "agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.")
-PROFILE_KEYS = {"schema", "prd", "requirement", "engine", "status", "statement", "measured", "workloads"}
+PROFILE_KEYS = {"schema", "prd", "requirement", "engine", "status", "statement", "measured", "network", "workloads"}
 WORKLOAD_KEYS = {"user", "group", "volume_group", "capabilities_added", "command", "limits", "mounts", "exceptions"}
 # The closed set of exceptions to the platform profile (owner decision 7). Each was measured on the pinned image
 # (hardening.json, measured). Another exception needs a change here, in review, and its own measurement.
@@ -60,6 +61,18 @@ SECRET_MODE = 0o440   # on Kubernetes: readable by the workload's user or volume
 # accepts (measured in pieces 8b and 8d). The renderer accepts a maximum message size of up to 150 MiB, so the queue
 # volume must be declared with at least this much free space, in MiB.
 QUEUE = ("postfix", "postfix-queue", 225)
+# The closed set of links between the workloads: who opens a connection to whom, and on which TCP port. They are the
+# ports the renderer writes for the three internal services (src/engine/a/render, ports). On Kubernetes nothing else
+# is allowed to or from an engine pod: no name lookup, no other port, no other peer. Another link needs a change
+# here, in review, together with the profile.
+LINKS = (("postfix", "dovecot", 2424), ("postfix", "dovecot", 12345), ("postfix", "rspamd", 11332))
+# The chart's values besides the engine selection, by the expression that reads each: one fixed cluster address for
+# every workload another one connects to, and the one resolver the settings name. A workload finds another by its
+# program name through a host alias for that address, never through a name lookup. No other expression is allowed
+# in the chart (images.py, chart_documents), and each is allowed only where manifests() writes it.
+ADDRESSES = {target: "{{ .Values.addresses.%s }}" % target for target in sorted({link[1] for link in LINKS})}
+RESOLVER = "{{ .Values.resolver }}"
+IPV4 = r"((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 SERVICE_KEYS = {"profiles", "image", "command", "user", "read_only", "cap_drop", "cap_add", "security_opt", "networks",
                 "mem_limit", "cpus", "pids_limit", "tmpfs", "volumes", "restart"}
 COMPOSE_KEYS = {"name", "services", "networks", "volumes"}
@@ -86,6 +99,18 @@ def profile_errors(profile):
     errors = []
     if (profile["prd"], profile["requirement"], profile["engine"]) != ("0093", "E-23", "A"):
         errors.append("%s: not the PRD 0093 E-23 profile of Engine A" % PROFILE)
+    network = profile["network"]
+    links = network.get("links") if isinstance(network, dict) else None
+    if not isinstance(network, dict) or set(network) != {"statement", "links"} or not text(network["statement"]) or not isinstance(links, list):
+        errors.append("%s: network holds a statement and the links between the workloads" % PROFILE)
+    elif not all(isinstance(l, dict) and set(l) == {"from", "to", "port", "what"} and text(l["what"])
+                 and isinstance(l["port"], int) and not isinstance(l["port"], bool) for l in links):
+        errors.append("%s: a link holds from, to, a port and what it carries" % PROFILE)
+    elif [(l["from"], l["to"], l["port"]) for l in links] != list(LINKS):
+        errors.append("%s: the links between the workloads are not exactly %s; this check knows no other opening"
+                      % (PROFILE, ", ".join("%s to %s on %d" % link for link in LINKS)))
+    if errors:
+        return errors
     workloads = profile["workloads"]
     if not isinstance(workloads, dict) or set(workloads) != set(PROGRAMS):
         return errors + ["%s: the workloads must be exactly %s" % (PROFILE, ", ".join(PROGRAMS))]
@@ -220,17 +245,37 @@ def compose(profile, references):
 
 
 def manifests(profile, references):
+    links = [(link["from"], link["to"], link["port"]) for link in profile["network"]["links"]]
+
+    def selector_of(program):
+        return {"app.kubernetes.io/name": "%s-%s" % (NAME, program)}
+
+    def rules(direction, program):
+        """One rule for each workload on the other end of a link of this one, with exactly the ports of those links."""
+        mine, theirs = (1, 0) if direction == "from" else (0, 1)
+        return [{direction: [{"podSelector": {"matchLabels": selector_of(other)}}],
+                 "ports": [{"protocol": "TCP", "port": link[2]} for link in links if link[mine] == program and link[theirs] == other]}
+                for other in PROGRAMS if any(link[mine] == program and link[theirs] == other for link in links)]
+    # First: every pod of the engine is closed in both directions. A policy can only add to another, so each of the
+    # three that follow opens exactly the links of its workload and nothing else exists to open more.
     docs = [{
         "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
         "metadata": {"name": NAME, "labels": dict(PART_OF)},
-        "spec": {"podSelector": {"matchLabels": dict(PART_OF)}, "policyTypes": ["Ingress", "Egress"],
-                 "ingress": [{"from": [{"podSelector": {"matchLabels": dict(PART_OF)}}]}],
-                 "egress": [{"to": [{"podSelector": {"matchLabels": dict(PART_OF)}}]}]},
+        "spec": {"podSelector": {"matchLabels": dict(PART_OF)}, "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": []},
     }]
     for program in PROGRAMS:
+        docs.append({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "%s-%s" % (NAME, program), "labels": dict(PART_OF, **selector_of(program))},
+            "spec": {"podSelector": {"matchLabels": selector_of(program)}, "policyTypes": ["Ingress", "Egress"],
+                     "ingress": rules("from", program), "egress": rules("to", program)},
+        })
+    for program in PROGRAMS:
         workload, name = profile["workloads"][program], "%s-%s" % (NAME, program)
-        selector = {"app.kubernetes.io/name": name}
+        selector = selector_of(program)
         labels = dict(PART_OF, **selector)
+        listens = [link[2] for link in links if link[1] == program]
+        aliases = [{"ip": ADDRESSES[target], "hostnames": [target]} for target in sorted({link[1] for link in links if link[0] == program})]
         limits = {"cpu": "%dm" % workload["limits"]["cpu_millis"], "memory": "%dMi" % workload["limits"]["memory_mib"]}
         capabilities = {"drop": ["ALL"]}
         if workload["capabilities_added"]:
@@ -249,8 +294,17 @@ def manifests(profile, references):
                 volumes.append({"name": mount["name"], "persistentVolumeClaim": {
                     "claimName": "%s-%s" % (NAME, mount["name"]), "readOnly": mount["read_only"]}})
                 mounts.append({"name": mount["name"], "mountPath": mount["path"], "readOnly": mount["read_only"]})
-        docs.append({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "labels": labels},
-                     "spec": {"clusterIP": "None", "selector": selector}})
+        # A workload another one connects to has one fixed cluster-internal address with exactly the ports of its
+        # links. A workload nothing connects to keeps a headless Service without a port. Nothing is published.
+        service = {"type": "ClusterIP", "clusterIP": ADDRESSES[program], "selector": selector,
+                   "ports": [{"name": "tcp-%d" % port, "protocol": "TCP", "port": port, "targetPort": port} for port in listens]} \
+            if listens else {"clusterIP": "None", "selector": selector}
+        docs.append({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "labels": labels}, "spec": service})
+        # Name lookup: the pod asks only the resolver the operator names, the one the settings give the renderer, and
+        # never the cluster's; the policy above lets no query out. The other workloads are host aliases.
+        lookup = {"dnsPolicy": "None", "dnsConfig": {"nameservers": [RESOLVER]}}
+        if aliases:
+            lookup["hostAliases"] = aliases
         docs.append({
             "apiVersion": "apps/v1", "kind": "StatefulSet",
             "metadata": {"name": name, "labels": labels, "annotations": {"fuzzypeanut.org/engine-a-configuration": PLACEHOLDER}},
@@ -259,6 +313,7 @@ def manifests(profile, references):
                 "spec": {
                     "automountServiceAccountToken": False,
                     "enableServiceLinks": False,
+                    **lookup,
                     "securityContext": {"runAsUser": workload["user"], "runAsGroup": workload["group"],
                                         "runAsNonRoot": workload["user"] != 0, "fsGroup": workload["volume_group"],
                                         "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"}},
@@ -288,12 +343,30 @@ def generate(data, profile, record=None):
         + dump({"apiVersion": "v2", "name": NAME, "type": "application", "version": "0.0.0", "appVersion": "unreleased",
                 "description": "Mail hosting Engine A (PRD 0093): Postfix, Dovecot CE and Rspamd. Not released."}),
         "chart/values.yaml": HEADER % ("Off by default: with engine none the chart renders nothing. The only other value is a.\n"
-                                       "# There is no value for an image, a tag, a digest, a port, a volume or a limit.") + dump({"engine": "none"}),
-        "chart/values.schema.json": dump({
-            "$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "additionalProperties": False,
-            "required": ["engine"], "properties": {"engine": {"enum": ["none", "a"]}}}),
+                                       "# With engine a the operator must give: addresses, one free address of the cluster's Service range for each\n"
+                                       "# workload another one connects to (the workloads find each other by these, without any name lookup), and\n"
+                                       "# resolver, the address of the one resolver the Mail settings name. Each is one IPv4 address.\n"
+                                       "# There is no value for an image, a tag, a digest, a port, a volume, a limit, a host name or a policy.")
+        + dump({"engine": "none", "addresses": {target: "" for target in ADDRESSES}, "resolver": ""}),
+        "chart/values.schema.json": dump(values_schema()),
         # The gate comes first, so that with no engine selected the chart renders nothing at all, not even a comment.
         "chart/" + images.CHART_TEMPLATE: images.GATE + "\n" + HEADER % PLACEHOLDER + chart + "\n" + images.GATE_END + "\n",
+    }
+
+
+def values_schema():
+    """The chart's values: the engine selection, and with engine a one IPv4 address for each of the closed set above."""
+    address = {"type": "string", "pattern": "^(%s)?$" % IPV4}
+    given = {"type": "string", "pattern": "^%s$" % IPV4}
+    return {
+        "$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "additionalProperties": False,
+        "required": ["engine", "addresses", "resolver"],
+        "properties": {"engine": {"enum": ["none", "a"]},
+                       "addresses": {"type": "object", "additionalProperties": False, "required": sorted(ADDRESSES),
+                                     "properties": {target: dict(address) for target in sorted(ADDRESSES)}},
+                       "resolver": dict(address)},
+        "if": {"properties": {"engine": {"const": "a"}}},
+        "then": {"properties": {"addresses": {"properties": {target: dict(given) for target in sorted(ADDRESSES)}}, "resolver": dict(given)}},
     }
 
 
@@ -404,7 +477,7 @@ def manifest_errors(docs, profile):
     if errors:
         return ["the profile itself fails: " + e for e in errors]
     wanted = {(d["kind"], d["metadata"]["name"]): d for d in manifests(profile, {p: None for p in PROGRAMS})}
-    found = {}
+    docs, found = given_values(docs, errors), {}
     for doc in docs:
         key = (doc.get("kind"), (doc.get("metadata") or {}).get("name") if isinstance(doc.get("metadata"), dict) else None)
         if key not in wanted or key in found:
@@ -425,14 +498,54 @@ def manifest_errors(docs, profile):
             errors.append("%s: no spec" % where)
         elif key[0] == "NetworkPolicy":
             if spec != want["spec"]:
-                errors.append("%s: must deny all traffic to and from the engine's pods except among themselves" % where)
+                errors.append("%s: is not the generated policy: all traffic to and from the engine's pods is denied except the "
+                              "links of the profile, each on its one port (name lookup, an address block, a namespace, "
+                              "another port and another peer are refused)" % where)
         elif key[0] == "Service":
             if spec != want["spec"]:
-                errors.append("%s: must be a headless cluster-internal Service with no port (a node port, a load balancer "
-                              "and an external address are refused)" % where)
+                errors.append("%s: is not the generated cluster-internal Service: headless without a port, or one fixed "
+                              "cluster address with exactly the ports of the profile's links (a node port, a load balancer, "
+                              "an external address and another port are refused)" % where)
         else:
             errors += statefulset_errors(spec, want["spec"], where)
     return errors
+
+
+def given_values(docs, errors):
+    """The documents with every address a chart value gave put back as the expression that reads it, so that they can
+    be compared with what the generator writes. A written chart holds the expressions and is returned as it is. What
+    helm template prints holds addresses: each must be one IPv4 address, the same wherever its value is read, and the
+    workloads' addresses must differ. Anything else stays as it is and fails the comparison."""
+    docs = json.loads(json.dumps(docs))
+    if "{{" in json.dumps(docs):
+        return docs
+    given, resolvers = {}, set()
+    for doc in docs:
+        spec = doc.get("spec") if isinstance(doc, dict) else None
+        for target in ADDRESSES:
+            if (isinstance(spec, dict) and doc.get("kind") == "Service" and isinstance(doc.get("metadata"), dict)
+                    and doc["metadata"].get("name") == "%s-%s" % (NAME, target)):
+                address = spec.get("clusterIP")
+                if isinstance(address, str) and re.fullmatch(IPV4, address) and target not in given:
+                    given[target], spec["clusterIP"] = address, ADDRESSES[target]
+    if len(set(given.values())) != len(given):
+        errors.append("the workloads' addresses %s are not different addresses" % ", ".join(sorted(given.values())))
+    for doc in docs:
+        template = doc["spec"].get("template") if isinstance(doc, dict) and doc.get("kind") == "StatefulSet" and isinstance(doc.get("spec"), dict) else None
+        pod = template.get("spec") if isinstance(template, dict) else None
+        if not isinstance(pod, dict):
+            continue
+        for alias in pod["hostAliases"] if isinstance(pod.get("hostAliases"), list) else []:
+            names = alias.get("hostnames") if isinstance(alias, dict) else None
+            if isinstance(names, list) and len(names) == 1 and isinstance(names[0], str) and names[0] in given and alias.get("ip") == given[names[0]]:
+                alias["ip"] = ADDRESSES[names[0]]
+        servers = pod["dnsConfig"].get("nameservers") if isinstance(pod.get("dnsConfig"), dict) else None
+        if isinstance(servers, list) and len(servers) == 1 and isinstance(servers[0], str) and re.fullmatch(IPV4, servers[0]):
+            resolvers.add(servers[0])
+            servers[0] = RESOLVER
+    if len(resolvers) > 1:
+        errors.append("the pods ask different resolvers: %s" % ", ".join(sorted(resolvers)))
+    return docs
 
 
 def statefulset_errors(spec, want, where):
@@ -447,6 +560,10 @@ def statefulset_errors(spec, want, where):
     errors += keys_error(pod, wanted, where + " pod")
     if pod.get("automountServiceAccountToken") is not False or pod.get("enableServiceLinks") is not False:
         errors.append("%s: the pod mounts a service account token or service links" % where)
+    if any(pod.get(k) != wanted.get(k) for k in ("dnsPolicy", "dnsConfig", "hostAliases")):
+        errors.append("%s: the name lookup is not the generated one: the pod asks only the one resolver the operator names, "
+                      "and knows the workloads it connects to by a host alias for the address of each one's Service (the "
+                      "cluster's resolver, a search list, another alias and another address are refused)" % where)
     context, wanted_context = pod.get("securityContext"), wanted["securityContext"]
     if not isinstance(context, dict):
         return errors + ["%s: the pod has no securityContext" % where]

@@ -20,7 +20,7 @@ Everything is named `mail-engine-a-test-<random>…` and removed at the end. The
 | `…-dns` | [dns.py](dns.py) at 192.0.2.53: answers only for the hosted domains, `peer.test`, `forged.test` and the empty zones of the fixture's blocked senders, refuses every other name, has no upstream, logs every query. |
 | `…-peer` | [peer.py](peer.py) at 192.0.2.25 (`peer.test`): receives mail for `peer.test` with STARTTLS and verifies DKIM against the test resolver ([dkim.py](dkim.py)); sends mail in on request, signed with its own DKIM key when it is in its own name. |
 | `…-client` | [smoke.py](smoke.py), for the length of the cases. |
-| `…-k3s` | Only with `--helm`: a K3s node on the same network ([helm.sh](helm.sh)). |
+| `…-k3s` | Only with `--helm`: a K3s node on the same network ([helm.sh](helm.sh)), with the engine's three pods and, in a namespace of their own, a test-only peer and client. |
 
 Order of `harness.sh up`, each step failing the run:
 
@@ -72,25 +72,58 @@ about three):
   [hardening.json](../../deploy/engine-a/hardening.json).
 - SIGKILL of all three workloads, start through the same checks, mail is delivered again.
 - **Isolation** (`harness.sh isolation`): every container is on the internal network only, none publishes a port,
-  and the resolver's query log holds only names of the three synthetic zones, apart from the run's own probe.
+  and the resolver's query log holds only names of the synthetic zones, apart from the run's own probe and, with `--helm`, the names of test-network and pod addresses that the transport's pod asks for; the resolver refuses all of these.
 - `--measure` ([measure.sh](measure.sh)): Postfix with each of its five capabilities removed in turn, on the used
   queue volume and on a new one.
-- `--helm` ([helm.sh](helm.sh)): see below.
+- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same nine smoke cases with test-only openings beside it. See below.
 
 ## Helm
 
-`tests/signed/k3s.sh` already runs a local K3s, so there is a Helm leg, with the same K3s image. It shows what the
-chart of piece 8a can show: admission and the hardening check on what `helm template` prints; the three pods become
-ready under the chart's security settings, with the digests the runtime reports equal to the lock and the image
-record; no Service has a port; and the chart's NetworkPolicy holds in both directions. The node is a privileged
-container, as in that suite, on the internal test network only. It gets Postfix from the registry in that network
-and the two published images, checked by digest, from the Docker engine.
+`tests/signed/k3s.sh` already runs a local K3s, so there is a Helm leg, with the same K3s image: [helm.sh](helm.sh). The
+node is a privileged container, as in that suite, on the internal test network only. It gets Postfix from the registry
+in that network and the two published images, checked by digest, from the Docker engine. **Mail flows on K3s, and the
+same nine smoke cases pass there as on Compose**, from the same `smoke.py` and `peer.py`.
 
-**Mail does not flow on Helm, so the smoke cases run on Compose only.** The chart's policy allows traffic among the
-three workloads and nothing else: no name lookup, no peer, no client. Its Services are named
-`mail-engine-a-<program>`, while a revision names `dovecot` and `rspamd`. Postfix greets and then cannot find its
-filter. The keys reach the pods as three Kubernetes Secrets, which the leg makes from the run's test keys. Closing that needs a decision on the chart (names, a resolver, a route for the test peer), which is not test
-code.
+**What the chart does** (deploy/engine-a, generated; PRD 0093, order step 8, "Mail on Kubernetes"). The workloads are
+called `postfix`, `dovecot` and `rspamd`, as on Compose, and a revision connects to those names. The store and the
+filter each have a fixed cluster-internal address, which the leg gives as chart values, and the transport's pod has a
+host alias for each. Nothing is looked up, and the chart's policies allow only the three links of the hardening
+profile: transport to store on 2424 and 12345, transport to filter on 11332. Every pod is given the one resolver the
+revision names and no way to reach it.
+
+Order of the leg, each step failing the run:
+
+1. The revision connects to exactly the names and ports of the profile's links (`tool.py links`; also in `harness.sh up`).
+2. Admission and the hardening check on what `helm template` prints. Then the node, the claims, the three Secrets
+   with the run's test keys, and the install.
+3. Runtime digests against the lock and the image record; user, capabilities, no gain of privilege and seccomp of
+   each program; the listeners; each pod's `resolv.conf` is the one resolver; the transport's host table gives the two
+   fixed addresses.
+4. **The shipped chart alone is closed.** No Service of another type than ClusterIP, exactly the three internal ports,
+   no Ingress, host port or host network, no published port on the node, and exactly the chart's four policies in the
+   cluster. The transport reaches the store and the filter by name on the three ports. Refused: every other connection
+   among the workloads, every connection from the test-only pods into the engine by pod and by cluster address, every
+   connection from a workload to those pods, to the test network, to the node and to the cluster's API address, and
+   every name lookup.
+5. **The test-only openings**, which are no part of the chart: [k3s-test-pods.yaml](k3s-test-pods.yaml) is a namespace
+   with a second synthetic peer and the smoke client, and [k3s-test-policy.yaml](k3s-test-policy.yaml) lets the peer's
+   pod in on the SMTP port, the client's pod in on the SMTP, submission and IMAP ports, the transport out to the peer's
+   pod on 25, and the transport and the filter out to the test resolver on UDP 53. What they do not open is shown still
+   refused.
+6. The smoke cases, the filter's verdicts from its log, an empty queue, and the filter taken away by scaling its
+   StatefulSet to no pod, with admission and the hardening check again before it comes back.
+
+**Why the peer and the client are pods here.** Nothing outside a cluster reaches a pod unless a port is published, and
+the harness publishes none; a route through the node was tried and carried nothing on Docker's internal network. So on K3s a
+second peer and the client run in the cluster, with the harness's own pinned Python image, which is copied to the node
+under a name of the run. The test resolver stays the run's one container at 192.0.2.53: pods reach it through the node.
+For the length of the leg it names the transport's pod and the peer's pod, and the Compose records are put back at the end.
+
+**Probes do not depend on timing.** A probe that must succeed is repeated until it does and one that must be refused
+until it is, each for a bounded time; a single attempt is cut off from outside the pod. The store's image has only a
+shell and `openssl`, whose client reports the TCP connection before any handshake.
+
+**Not on K3s:** SIGKILL and restart of the pods, `--measure`, more than one node, IPv6.
 
 ## Another settings fixture or revision
 

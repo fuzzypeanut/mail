@@ -53,6 +53,10 @@ NOT_APPROVED = "Nothing here is approved"
 GATE = "{{- if eq .Values.engine \"a\" }}"
 GATE_END = "{{- end }}"
 CHART_TEMPLATE = "templates/engine-a.yaml"
+# The only other template actions a chart may hold: a whole JSON string that reads one address the operator gives,
+# as the cluster address of a Service, the address of a host alias, or a list item (the resolver). definitions.py
+# checks where each stands. None can reach an image: an image reference is compared with the lock as a whole.
+VALUE = re.compile(r' *("(clusterIP|ip)": )?"\{\{ \.Values\.(addresses\.[a-z]+|resolver) \}\}",?')
 
 
 def sha256(data):
@@ -346,8 +350,9 @@ def chart_documents(directory):
         raise ValueError("the chart holds %s, not exactly %s" % (files, expected))
     lines = (directory / CHART_TEMPLATE).read_text().splitlines()
     body = [line for line in lines if not line.startswith("#")]
-    if len(body) < 3 or body[0] != GATE or body[-1] != GATE_END or any("{{" in line for line in body[1:-1]):
-        raise ValueError("the chart template is not one gated block of documents without template actions")
+    if len(body) < 3 or body[0] != GATE or body[-1] != GATE_END or any("{{" in line and not VALUE.fullmatch(line) for line in body[1:-1]):
+        raise ValueError("the chart template is not one gated block of documents without template actions, apart from "
+                         "the addresses the operator gives (a workload's cluster address, the resolver)")
     return documents("\n".join(body[1:-1]), "the chart template")
 
 

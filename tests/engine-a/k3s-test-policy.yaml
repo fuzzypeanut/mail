@@ -1,0 +1,65 @@
+# TEST ONLY. No part of the Engine A chart, and never shipped: deploy/engine-a holds no copy of anything here, and
+# tools/engine/definitions.py refuses a chart that holds any of it (a namespace, an address block, a name lookup,
+# another port, another policy).
+#
+# tests/engine-a/helm.sh applies this to the engine's namespace after it has shown that the shipped chart alone is
+# closed, so that the smoke cases can run on K3s. A NetworkPolicy can only add to the others: these add exactly what
+# is listed and take nothing of the chart's away. Each opening names one pod of the test-only namespace
+# (k3s-test-pods.yaml) or the one address of the test resolver, and one port. The @NAME@ words are filled by helm.sh
+# from the run's plan. An operator's deployment needs its own decision for each of these (PRD 0093: the route from
+# Mail, the resolver, outbound mail).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-transport
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: mail-engine-a-postfix}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  # The synthetic peer delivers mail.
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: peer}}
+    ports: [{protocol: TCP, port: @SMTP@}]
+  # The smoke client: an outsider on the SMTP port, a member on the submission port.
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: client}}
+    ports: [{protocol: TCP, port: @SMTP@}, {protocol: TCP, port: @SUBMISSION@}]
+  egress:
+  # Mail for the peer's domain, and the lookup that finds the peer. The test resolver answers over UDP only.
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: peer}}
+    ports: [{protocol: TCP, port: 25}]
+  - to: [{ipBlock: {cidr: "@RESOLVER@/32"}}]
+    ports: [{protocol: UDP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-store
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: mail-engine-a-dovecot}}
+  policyTypes: [Ingress]
+  ingress:
+  # The smoke client reads mailboxes over IMAP inside TLS.
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: client}}
+    ports: [{protocol: TCP, port: @IMAPS@}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-filter
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: mail-engine-a-rspamd}}
+  policyTypes: [Egress]
+  egress:
+  # The SPF, DKIM and DMARC lookups, at the resolver the revision names.
+  - to: [{ipBlock: {cidr: "@RESOLVER@/32"}}]
+    ports: [{protocol: UDP, port: 53}]

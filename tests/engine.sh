@@ -40,6 +40,9 @@ nothing() { # a listing that must be empty apart from comments and document sepa
   ! grep -vE '^(#.*|---|[[:space:]]*)$'
 }
 definitions=deploy/engine-a
+# The chart with the engine selected: the operator gives a free cluster address for the store and for the filter, and
+# the resolver the Mail settings name. Synthetic values; nothing is installed here.
+chosen=(--set engine=a --set addresses.dovecot=10.43.24.24 --set addresses.rspamd=10.43.113.32 --set resolver=192.0.2.53)
 
 tool test_images.py
 echo "PASS image lock self-tests: a tag, a digest or a repository that is not in the lock, and a version that differs from the baseline, are refused"
@@ -59,7 +62,7 @@ echo "PASS with no engine selected the Compose file starts no service and the ch
 
 # The definitions as the deployment tools read them.
 compose -f "$definitions/compose.yaml" >"$work/compose.json"
-helm "$PWD/$definitions/chart" template mail-engine-a /chart --set engine=a >"$work/manifests.yaml"
+helm "$PWD/$definitions/chart" template mail-engine-a /chart "${chosen[@]}" >"$work/manifests.yaml"
 tool definitions.py hardening /mail --compose-json /work/compose.json
 tool definitions.py hardening /mail --manifests /work/manifests.yaml
 # E-3: the shipped definitions cannot be deployed. Postfix is test-built, and they hold its placeholder.
@@ -79,7 +82,7 @@ docker run --rm --network none --user "$user" -v "$PWD:/mail:ro" -v "$work:/work
   python -I -B /mail/tools/engine/definitions.py generate /mail /work/generated --image-record /work/record.json >/dev/null
 admit() { tool images.py admit /mail --image-record /work/record.json "$@"; }
 compose -f "$work/generated/compose.yaml" >"$work/compose.json"
-helm "$work/generated/chart" template mail-engine-a /chart --set engine=a >"$work/manifests.yaml"
+helm "$work/generated/chart" template mail-engine-a /chart "${chosen[@]}" >"$work/manifests.yaml"
 admit --compose-json /work/compose.json
 admit --manifests /work/manifests.yaml
 tool definitions.py hardening /mail --compose-json /work/compose.json
@@ -104,7 +107,7 @@ assert lines[at + 1].strip().startswith('"image": ')
 lines[at + 1] = '      "image": %s,' % json.dumps(sys.argv[2])
 template.write_text("\n".join(lines))
 PY
-  helm "$work/chart" template mail-engine-a /chart --set engine=a >"$work/manifests.yaml"
+  helm "$work/chart" template mail-engine-a /chart "${chosen[@]}" >"$work/manifests.yaml"
   refused "$3" admit --manifests /work/manifests.yaml
   refused "$3" admit --chart /work/chart
 }
@@ -119,12 +122,64 @@ substitute rspamd "$dovecot" "deploys dovecot 2 times"
 echo "PASS substitutions refused on Compose and Helm: a tag, a missing digest, a tag beside the digest, another digest, the index of every processor type, another repository, another Postfix build, another program's image (E-3)"
 
 # E-3: neither definition has a value that overrides an image, or anything else.
-for value in image=example.test/x image.tag=latest postfix.image.digest="$other" images.dovecot="$dovecot" global.imageRegistry=example.test engine=b; do
-  refused "values don't meet the specifications of the schema" helm "$work/generated/chart" template mail-engine-a /chart --set engine=a --set "$value"
+for value in image=example.test/x image.tag=latest postfix.image.digest="$other" images.dovecot="$dovecot" global.imageRegistry=example.test engine=b \
+             addresses.postfix=10.43.0.25 addresses.dovecot=dovecot.example.test addresses.rspamd=10.43.0.0/16 addresses.dovecot=10.43.24.24:993 \
+             resolver=resolver.example.test resolver=10.43.0.256 resolver= service.type=NodePort ports.imaps=993 hostNetwork=true \
+             networkPolicy.enabled=false networkPolicy.dns=true dnsPolicy=ClusterFirst hostAliases.relay=192.0.2.9; do
+  refused "values don't meet the specifications of the schema" helm "$work/generated/chart" template mail-engine-a /chart "${chosen[@]}" --set "$value"
 done
 DOVECOT_IMAGE=example.test/x IMAGE=example.test/x TAG=latest compose -f "$work/generated/compose.yaml" >"$work/compose.json"
 admit --compose-json /work/compose.json >/dev/null
-echo "PASS no chart value and no environment variable changes an image (E-3)"
+# With the engine selected and an address missing the chart does not render at all.
+refused "values don't meet the specifications of the schema" helm "$work/generated/chart" template mail-engine-a /chart --set engine=a
+refused "values don't meet the specifications of the schema" helm "$work/generated/chart" template mail-engine-a /chart --set engine=a --set addresses.dovecot=10.43.24.24 --set resolver=192.0.2.53
+echo "PASS no chart value and no environment variable changes an image; the only values besides the selection are three IPv4 addresses, and no value names a port, a Service type, a policy, a host name or a lookup (E-3, E-20)"
+
+# E-20 and the hardening part of E-23, through Helm itself: a chart that opens one thing more than the profile's
+# links is refused on what "helm template" prints, and as written. Each line changes a copy of the generated chart.
+opened() { # what the refusal must say, then a Python statement that changes "docs", the chart's documents
+  rm -rf "$work/chart" && cp -r "$work/generated/chart" "$work/chart"
+  docker run --rm -i --network none --user "$user" -v "$work:/work" "$python" python -I -B - "$2" <<'PY'
+import json, pathlib, sys
+template = pathlib.Path("/work/chart/templates/engine-a.yaml")
+lines = template.read_text().split("\n")
+first = next(i for i, line in enumerate(lines) if line == "{")
+last = max(i for i, line in enumerate(lines) if line == "}")
+docs = [json.loads(part) for part in "\n".join(lines[first:last + 1]).split("\n---\n")]
+def named(kind, name):
+    return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+def pod(program):
+    return named("StatefulSet", "mail-engine-a-" + program)["spec"]["template"]["spec"]
+exec(sys.argv[1])
+body = "\n---\n".join(json.dumps(d, indent=1) for d in docs)
+template.write_text("\n".join(lines[:first] + [body] + lines[last + 1:]))
+PY
+  helm "$work/chart" template mail-engine-a /chart "${chosen[@]}" >"$work/manifests.yaml"
+  refused "$1" tool definitions.py hardening /mail --manifests /work/manifests.yaml
+  refused "$1" tool definitions.py hardening /mail --chart /work/chart
+}
+lookup='{"to": [{"namespaceSelector": {}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}'
+opened "NetworkPolicy mail-engine-a-postfix: is not the generated policy" "named('NetworkPolicy', 'mail-engine-a-postfix')['spec']['egress'].append($lookup)"
+opened "NetworkPolicy mail-engine-a: is not the generated policy" "named('NetworkPolicy', 'mail-engine-a')['spec']['egress'].append($lookup)"
+opened "NetworkPolicy mail-engine-a-rspamd: is not the generated policy" "named('NetworkPolicy', 'mail-engine-a-rspamd')['spec']['egress'].append({'to': [{'ipBlock': {'cidr': '0.0.0.0/0'}}]})"
+opened "NetworkPolicy mail-engine-a-postfix: is not the generated policy" "named('NetworkPolicy', 'mail-engine-a-postfix')['spec']['ingress'].append({'from': [{'ipBlock': {'cidr': '0.0.0.0/0'}}], 'ports': [{'protocol': 'TCP', 'port': 2525}]})"
+opened "NetworkPolicy mail-engine-a-dovecot: is not the generated policy" "named('NetworkPolicy', 'mail-engine-a-dovecot')['spec']['ingress'][0]['ports'].append({'protocol': 'TCP', 'port': 10993})"
+opened "NetworkPolicy mail-engine-a-dovecot: is not the generated policy" "named('NetworkPolicy', 'mail-engine-a-dovecot')['spec']['ingress'][0].pop('ports')"
+opened "NetworkPolicy mail-engine-a-lookup is not one of the engine's objects" "docs.append({'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy', 'metadata': {'name': 'mail-engine-a-lookup'}, 'spec': {'podSelector': {}, 'policyTypes': ['Egress'], 'egress': [$lookup]}})"
+opened "NetworkPolicy mail-engine-a is missing" "docs.remove(named('NetworkPolicy', 'mail-engine-a'))"
+opened "Service mail-engine-a-postfix: is not the generated cluster-internal Service" "named('Service', 'mail-engine-a-postfix')['spec'].update(type='NodePort', clusterIP='10.43.0.25', ports=[{'port': 25, 'targetPort': 2525, 'nodePort': 30025}])"
+opened "Service mail-engine-a-dovecot: is not the generated cluster-internal Service" "named('Service', 'mail-engine-a-dovecot')['spec'].update(type='LoadBalancer')"
+opened "Service mail-engine-a-dovecot: is not the generated cluster-internal Service" "named('Service', 'mail-engine-a-dovecot')['spec']['ports'].append({'name': 'imaps', 'protocol': 'TCP', 'port': 993, 'targetPort': 10993})"
+opened "Service mail-engine-a-rspamd: is not the generated cluster-internal Service" "named('Service', 'mail-engine-a-rspamd')['spec'].update(externalIPs=['192.0.2.1'])"
+opened "Service mail-engine-a-imap is not one of the engine's objects" "docs.append({'apiVersion': 'v1', 'kind': 'Service', 'metadata': {'name': 'mail-engine-a-imap'}, 'spec': {'type': 'NodePort', 'selector': {'app.kubernetes.io/name': 'mail-engine-a-dovecot'}, 'ports': [{'port': 993, 'targetPort': 10993}]}})"
+opened "Ingress mail is not one of the engine's objects" "docs.append({'apiVersion': 'networking.k8s.io/v1', 'kind': 'Ingress', 'metadata': {'name': 'mail'}, 'spec': {}})"
+opened "container: holds ports" "pod('postfix')['containers'][0]['ports'] = [{'containerPort': 2525, 'hostPort': 25}]"
+opened "pod: holds hostNetwork" "pod('dovecot')['hostNetwork'] = True"
+opened "StatefulSet mail-engine-a-postfix: the name lookup is not the generated one" "pod('postfix')['dnsPolicy'] = 'ClusterFirst'; pod('postfix').pop('dnsConfig')"
+opened "StatefulSet mail-engine-a-rspamd: the name lookup is not the generated one" "pod('rspamd')['dnsConfig']['nameservers'].append('10.43.0.10')"
+opened "StatefulSet mail-engine-a-postfix: the name lookup is not the generated one" "pod('postfix')['hostAliases'].append({'ip': '192.0.2.9', 'hostnames': ['relay']})"
+opened "StatefulSet mail-engine-a-postfix: the name lookup is not the generated one" "pod('postfix')['hostAliases'][0]['ip'] = '192.0.2.9'"
+echo "PASS an opening beyond the profile's links is refused as Helm renders it and as written: name lookup allowed by a policy, an address block, another port or peer, a policy added or removed, a node port, a load balancer, an external address, another Service, an Ingress, a host port, the host network, the cluster's resolver, a second resolver, and a host alias added or pointed elsewhere (E-20; E-23, hardening part)"
 
 # The hardening part of E-23, through Compose itself: a second file that departs from the profile.
 depart() { # an override for the postfix or dovecot service, then the expected refusal

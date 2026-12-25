@@ -8,6 +8,7 @@ mynetworks = 127.0.0.1/32
 virtual_mailbox_domains = texthash:$config_directory/virtual_domains
 virtual_mailbox_maps = texthash:$config_directory/virtual_mailboxes
 virtual_transport = lmtp:inet:mail-engine-a-dovecot:2424
+lmtp_host_lookup = native
 smtpd_reject_unlisted_recipient = yes
 message_size_limit = 1048576
 smtpd_milters = inet:mail-engine-a-rspamd:11332

@@ -117,8 +117,8 @@ jobs:
         # port, running the revision Mail's renderer returns for the two-organization settings fixture (the Dockerfile's
         # test stage is built for that, which is most of this job's time): refusals before start, nine smoke cases,
         # the filter's verdicts and the filter taken away, the hardening profile as the runtime reports it, and the
-        # chart on a local K3s node (start and network policy only). Test code only, on AMD64 only. Not run here: the
-        # capability measurement (--measure).
+        # chart on a local K3s node: closed as shipped, then the same nine smoke cases with test-only pods and policies
+        # beside it. Test code only, on AMD64 only. Not run here: the capability measurement (--measure).
         run: bash tests/engine-a.sh --helm
 
   # The required check. A job may be skipped only on a pull request; in the queue every job must pass. It reads the

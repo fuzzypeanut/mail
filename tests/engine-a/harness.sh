@@ -13,7 +13,7 @@
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART | restart PART | stop PART | start PART | settle |
-#              queued DOMAIN | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
+#              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
 set -euo pipefail
@@ -96,10 +96,11 @@ started["name"] = started["name"].replace(sys.argv[1], checked["name"])
 sys.exit(0 if started == checked else "FAIL the definition that would be started is not the one that was checked")' "$id"
 }
 
-publish() { # the resolver's records, with the address the transport has now
-  local address
-  address=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$(workload postfix)")
-  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "$peer_address"
+publish() { # the resolver's records, with the address the transport has now, or the one given (the Helm leg's pod)
+  local address=${1:-}
+  [ -n "$address" ] || address=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$(workload postfix)")
+  [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the transport has no address to publish"
+  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}"
 }
 
 case ${1:-} in
@@ -117,6 +118,9 @@ case ${1:-} in
       python -I -B /mail/tests/engine-a/tool.py plan /input >"$state/plan.env"
     # shellcheck disable=SC1091
     . "$state/plan.env"
+    # The revision connects to the other workloads by the names and ports of the profile's links, and to nothing else.
+    docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
+      python -I -B /mail/tests/engine-a/tool.py links /mail /input
     [ "$PLAN_RESOLVER" = "$resolver" ] || fail "the revision names the resolver $PLAN_RESOLVER; the test resolver is at $resolver"
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" -v "$state/secrets:/out" "$python" \
       python -I -B /mail/tests/engine-a/tool.py keys /input /out
@@ -256,6 +260,11 @@ EOF
     docker start $(containers "${2:-}") >/dev/null
     ready
     publish >/dev/null
+    ;;
+  publish)
+    # The resolver's records again, for the transport and the peer of this run or at the addresses given (the pods
+    # of tests/engine-a/helm.sh).
+    publish "${2:-}" "${3:-}"
     ;;
   verdict)
     # What the filter decided for the one message whose Message-ID holds this subject, from the filter's own log.

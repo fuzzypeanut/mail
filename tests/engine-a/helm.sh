@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 # The Helm leg of the Engine A harness (PRD 0093 E-23: "on Compose and on Helm"). Run by tests/engine-a.sh --helm on
-# a harness that is up: it uses the run's test network, its registry with the built Postfix image, its image record
-# and its staged revision, and installs the generated chart on a disposable K3s node that is on that network only.
+# a harness that is up: it uses the run's test network, its registry with the built Postfix image, its image record,
+# its staged revision, its synthetic peer and its test resolver, and installs the generated chart on a disposable K3s
+# node that is on that network only.
 #
-# What it can show is limited by the chart of piece 8a, and it shows no more than that:
-#   - admission and the hardening check on what "helm template" prints, before the install
-#   - the three pods start under the chart's security settings, and the runtime's image digests are those of the
-#     lock and the run's image record
-#   - the chart's NetworkPolicy is in force: a pod outside the engine cannot reach it, and the engine reaches nothing
-#     outside itself
-# Mail does not flow on Helm: the chart allows no name lookup and no route in or out, and its Services have other
-# names than the revision uses (README.md, "Helm"). The smoke cases therefore run on Compose only.
+#   1. Admission and the hardening check on what "helm template" prints, before a node exists.
+#   2. The three pods start under the chart's security settings, and the runtime's image digests are those of the
+#      lock and the run's image record.
+#   3. With the shipped chart alone: the workloads reach each other on the links of the profile and on nothing
+#      else, nothing outside them reaches them, and they reach nothing outside themselves, a resolver included.
+#   4. The test-only openings of k3s-test-policy.yaml are added: for the synthetic peer, the test resolver and the
+#      smoke client, each by its one pod or address and its one port. They are test code and no part of the chart.
+#   5. The smoke cases of smoke.py, the same file that runs on Compose, with the filter's verdicts and the filter
+#      taken away.
+#
+# How the workloads find each other is the chart's: a fixed cluster address for the store and for the filter, and a
+# host alias for each in the transport's pod. No name of the engine is looked up anywhere, and the chart opens no
+# name lookup. A second synthetic peer and the smoke client run as pods of a test-only namespace
+# (k3s-test-pods.yaml), because nothing outside a cluster reaches a pod without a published port, and none is
+# published. They run the same peer.py and smoke.py as on Compose, from this directory. The test resolver stays the
+# run's one, a container on the test network, which pods reach through the node; for this leg it names the
+# transport's pod and the peer's pod.
 #
 # The node cannot reach any registry outside the test network. Postfix is pulled, by digest, from the registry inside
 # it. The two published images and the node's own sandbox image are copied in from the Docker engine, which holds
@@ -26,21 +36,54 @@ helm_image=alpine/helm@sha256:a3b9d617c0c30a6c488cebb429c4ba83995a26dc2184599af5
 # The K3s image that tests/signed/k3s.sh uses, and the sandbox image that K3s version names.
 k3s_image=rancher/k3s@sha256:2074403abe1bded11ef3dde09d457e13be8e0b64c218b1c4f8269b4565cfbc65
 pause=docker.io/rancher/mirrored-pause@sha256:74c4244427b7312c5b901fe0f67cbc53683d06f4f24c6faee65d4182bf0fa893
-net=${id}_engine node=$id-k3s registry=$id-registry node_address=192.0.2.60 peer_address=192.0.2.25
+net=${id}_engine node=$id-k3s registry=$id-registry
+node_address=192.0.2.60 compose_peer=192.0.2.25
+tests=mail-engine-a-test   # the namespace of the test-only pods
+tool_image=docker.io/library/$id-test-tool:1   # the pinned Python image, as the node holds it for those pods
+# The chart's values: two free addresses of this node's Service range (K3s: 10.43.0.0/16), and the resolver the
+# revision names, which is the test resolver.
+store_address=10.43.24.24 filter_address=10.43.113.32
 namespace=mail-engine-a
 user="$(id -u):$(id -g)"
 revision=$(cd "${ENGINE_A_REVISION:?the runner sets ENGINE_A_REVISION}" && pwd)
+accounts=${ENGINE_A_ACCOUNTS:?the runner sets ENGINE_A_ACCOUNTS}
+senders=${ENGINE_A_SENDERS:?the runner sets ENGINE_A_SENDERS}
 fail() { echo "FAIL $*" >&2; exit 1; }
 tool() { docker run --rm -i --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" python -I -B "/mail/tools/engine/$1" "${@:2}"; }
+helper() { docker run --rm -i --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work" "$python" python -I -B /mail/tests/engine-a/tool.py "$@"; }
 kube() { docker exec -i "$node" kubectl "$@"; }
 log="$state/out/helm.txt"
 note() { echo "$*" | tee -a "$log"; }
-mkdir -p "$state/out" "$state/k3s"
+mkdir -p "$state/out" "$state/k3s" "$state/k3s-run/peer" "$state/k3s-run/out" "$state/k3s-run/tls"
 : >"$log"
+# shellcheck disable=SC1091
+. "$state/plan.env"
+values=(--set engine=a --set "addresses.dovecot=$store_address" --set "addresses.rspamd=$filter_address" --set "resolver=$PLAN_RESOLVER")
+cleanup() { # this leg's own containers and routes; the rest of the run is the runner's
+  code=$?
+  if [ "$code" != 0 ] && docker inspect "$node" >/dev/null 2>&1; then
+    {
+      kube -n "$namespace" get pods,services,networkpolicies -o wide || true
+      kube -n "$tests" get pods -o wide || true
+      echo "--- the peer on K3s"; kube -n "$tests" logs peer --tail 20 2>&1 || true
+      for program in postfix dovecot rspamd; do echo "--- $program on K3s"; kube -n "$namespace" logs "mail-engine-a-$program-0" --tail 40 2>&1 | grep -v 'no score registered' || true; done
+    } >&2
+  fi
+  docker rm -fv "$node" >/dev/null 2>&1 || true
+  # The resolver names the Compose transport again, as before this leg.
+  [ -z "${republish:-}" ] || ENGINE_A_ID=$id ENGINE_A_STATE=$state bash "$here/harness.sh" publish >/dev/null 2>&1 || true
+  exit "$code"
+}
+trap cleanup EXIT
+
+# The renderer's inputs and the definitions agree: the revision connects to the workloads by the names and ports of
+# the profile's links, and to nothing else.
+docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
+  python -I -B /mail/tests/engine-a/tool.py links /mail /input | tee -a "$log"
 
 # Admission and the hardening check on what Helm itself renders, before a node exists.
 docker run --rm --network none --user "$user" -v "$state/generated/chart:/chart:ro" "$helm_image" \
-  template mail-engine-a /chart --namespace "$namespace" --set engine=a >"$state/manifests.yaml"
+  template mail-engine-a /chart --namespace "$namespace" "${values[@]}" >"$state/manifests.yaml"
 tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml
 tool definitions.py hardening /mail --manifests /work/manifests.yaml
 
@@ -67,8 +110,13 @@ mirrors:
   "$registry:5000":
     endpoint: ["http://$registry:5000"]
 EOF
+# What the test-only pods read and write, offered to them by path: this directory, and the leg's own copies of the
+# peer's test keys and of the accounts and senders of the settings fixture. Nothing of it reaches an engine pod.
+cp "$state/secrets/peer/cert.pem" "$state/secrets/peer/key.pem" "$state/secrets/peer/peer-test-2026.key" "$state/k3s-run/tls/"
+cp "$accounts" "$state/k3s-run/accounts.txt"
+cp "$senders" "$state/k3s-run/senders.txt"
 docker run -d --privileged --name "$node" --network "$net" --ip "$node_address" --tmpfs /run --tmpfs /var/run \
-  -v "$state/k3s/registries.yaml:/etc/rancher/k3s/registries.yaml:ro" "${mounts[@]}" "$k3s_image" server \
+  -v "$state/k3s/registries.yaml:/etc/rancher/k3s/registries.yaml:ro" "${mounts[@]}" -v "$here:/engine-test/harness:ro" -v "$state/k3s-run:/engine-test/run" "$k3s_image" server \
   --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage \
   --node-ip "$node_address" --advertise-address "$node_address" --flannel-iface eth0 --pause-image "$pause" >/dev/null
 for _ in $(seq 90); do kube get node 2>/dev/null | grep -q ' Ready' && break; sleep 1; done
@@ -92,15 +140,16 @@ for reference in $pause $references; do
   [ "$held" = "$digest" ] || fail "the node holds $reference as \"$held\", not by its digest"
   docker exec "$node" ctr -n k8s.io images tag "docker.io/library/$carried" "$reference" >/dev/null
 done
+# The pinned Python image of the harness, for the test-only pods: under a name of this run, never pulled.
+docker tag "$python" "${tool_image#docker.io/library/}"
+docker save "${tool_image#docker.io/library/}" | docker exec -i "$node" ctr -n k8s.io images import - >/dev/null || { docker rmi "${tool_image#docker.io/library/}" >/dev/null; fail "the node did not take the harness's Python image"; }
+docker rmi "${tool_image#docker.io/library/}" >/dev/null
+docker exec "$node" ctr -n k8s.io images ls "name==$tool_image" | grep -q "$tool_image" || fail "the node does not hold the harness's Python image"
 
 kube apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Namespace
 metadata: {name: $namespace, labels: {pod-security.kubernetes.io/enforce: baseline}}
----
-apiVersion: v1
-kind: Namespace
-metadata: {name: outside, labels: {pod-security.kubernetes.io/enforce: baseline}}
 EOF
 # The operator secrets the chart names, with the run's test keys. They never touch a claim or the revision.
 docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" \
@@ -131,7 +180,7 @@ done
 
 docker exec "$node" cat /etc/rancher/k3s/k3s.yaml >"$state/k3s/kubeconfig"
 docker run --rm --network "container:$node" -v "$state/k3s:/k3s:ro" -v "$state/generated/chart:/chart:ro" "$helm_image" \
-  upgrade --install mail-engine-a /chart --namespace "$namespace" --kubeconfig /k3s/kubeconfig --set engine=a \
+  upgrade --install mail-engine-a /chart --namespace "$namespace" --kubeconfig /k3s/kubeconfig "${values[@]}" \
   --wait --timeout 180s >"$state/out/helm-install.txt" 2>&1 || {
     cat "$state/out/helm-install.txt" >&2
     kube -n "$namespace" get pods -o wide >&2 || true
@@ -162,74 +211,211 @@ expect_status() { # program, then what its process 1 must report
 expect_status postfix "Uid: 0 0 0 0 CapEff: 00000000000000cb CapBnd: 00000000000000cb NoNewPrivs: 1 Seccomp: 2 "
 expect_status dovecot "Uid: 1000 1000 1000 1000 CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2 "
 expect_status rspamd "Uid: 11333 11333 11333 11333 CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2 "
-# shellcheck disable=SC1091
-. "$state/plan.env"
-listens() { # program, then a command in its container that succeeds when the listener answers
-  local i
-  for i in $(seq 60); do kube -n "$namespace" exec "mail-engine-a-$1-0" -- "${@:2}" >/dev/null 2>&1 && return 0; sleep 1; done
-  kube -n "$namespace" logs "mail-engine-a-$1-0" --tail 20 2>&1 | grep -v 'no score registered' >&2 || true
-  fail "$1 does not accept a connection on K3s with: ${*:2}"
-}
-# Postfix accepts the connection but cannot greet: the revision names the filter "rspamd", and in the chart of
-# piece 8a neither that name nor any name lookup exists. What it says instead is recorded, not hidden.
-listens postfix bash -c "exec 3<>/dev/tcp/127.0.0.1/$PLAN_SMTP_PORT"
-listens postfix bash -c "exec 3<>/dev/tcp/127.0.0.1/$PLAN_SUBMISSION_PORT"
-greeting=$(kube -n "$namespace" exec mail-engine-a-postfix-0 -- bash -c "read -r -t 20 line </dev/tcp/127.0.0.1/$PLAN_SMTP_PORT; echo \"\$line\"" 2>/dev/null | tr -d '\r' | cut -c1-80 || true)
-case $greeting in 220*) ;; *) fail "postfix on K3s answered \"$greeting\"" ;; esac
-if kube -n "$namespace" exec mail-engine-a-postfix-0 -- getent hosts rspamd >/dev/null 2>&1; then
-  note "MEASURED postfix on K3s greets ($greeting) and finds the filter by name"
-else
-  note "MEASURED postfix on K3s greets ($greeting) but cannot find the filter by the name the revision uses, so it would refuse every session with a temporary error"
-fi
-# Dovecot must greet as an IMAP server inside TLS, and end the session when asked to. The client sends LOGOUT and,
-# with -quiet, reads until the server closes; so nothing depends on how fast the greeting arrives. (A client whose
-# input is already at its end closes right after the handshake, and sees the greeting only when it wins that race.)
-imap_session() {
-  timeout 30 docker exec "$node" kubectl -n "$namespace" exec mail-engine-a-dovecot-0 -- /bin/sh -c \
-    "printf 'a LOGOUT\r\n' | openssl s_client -quiet -connect 127.0.0.1:$PLAN_IMAPS_PORT 2>&1" 2>&1 | tr -d '\r' || true
-}
-received=
-for _ in $(seq 60); do
-  received=$(imap_session)
-  if grep -q '^\* OK .*IMAP4rev1' <<<"$received" && grep -q '^a OK ' <<<"$received"; then break; fi
-  sleep 1
-done
-if ! { grep -q '^\* OK .*IMAP4rev1' <<<"$received" && grep -q '^a OK ' <<<"$received"; }; then
-  kube -n "$namespace" logs mail-engine-a-dovecot-0 --tail 20 >&2 2>&1 || true
-  fail "dovecot on K3s gave no IMAP greeting and LOGOUT answer inside TLS on port $PLAN_IMAPS_PORT; the last attempt received: $(printf '%s' "${received:-nothing}" | cut -c1-200 | head -8 | tr '\n' '|')"
-fi
-note "MEASURED dovecot on K3s greets inside TLS: $(grep -m1 '^\* OK ' <<<"$received" | cut -c1-120)"
-listens rspamd bash -c "exec 3<>/dev/tcp/127.0.0.1/11332"
-note "PASS the three pods run under the chart's security settings and their listeners accept connections inside the pods (E-23, start only; no mail flows)"
-
-# Nothing is published, and the chart's policy is in force in both directions.
-[ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
-[ -z "$(kube -n "$namespace" get services -o jsonpath='{range .items[*]}{.spec.ports}{end}')" ] || fail "a Service of the engine has a port"
-[ -z "$(kube get ingress -A -o name 2>/dev/null)" ] || fail "the cluster holds an Ingress"
-[ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
 transport=$(kube -n "$namespace" get pod mail-engine-a-postfix-0 -o jsonpath='{.status.podIP}')
 store=$(kube -n "$namespace" get pod mail-engine-a-dovecot-0 -o jsonpath='{.status.podIP}')
-reaches() { kube -n "$1" exec "$2" -- bash -c "exec 3<>/dev/tcp/$3/$4" >/dev/null 2>&1; }
-# The control first: without it a refusal below could be a probe that never works.
-reaches "$namespace" mail-engine-a-postfix-0 "$store" 2424 || fail "the transport cannot reach the store, which the policy allows"
-image=$(kube -n "$namespace" get pod mail-engine-a-postfix-0 -o jsonpath='{.spec.containers[0].image}')
-kube -n outside apply -f - >/dev/null <<EOF
-apiVersion: v1
-kind: Pod
-metadata: {name: probe}
-spec:
-  automountServiceAccountToken: false
-  containers:
-  - name: probe
-    image: $image
-    command: [sleep, "600"]
-    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+filter=$(kube -n "$namespace" get pod mail-engine-a-rspamd-0 -o jsonpath='{.status.podIP}')
+[[ $transport =~ ^[0-9.]+$ && $store =~ ^[0-9.]+$ && $filter =~ ^[0-9.]+$ ]] || fail "the cluster did not report the pods' addresses"
+
+# ---- Probes. None depends on how fast something answers: a probe that must succeed is repeated until it does, and
+# one that must be refused is repeated until it is, each for a bounded time. A single attempt is cut off after
+# $attempt seconds, from outside the pod, because the images have no common tool for that.
+attempt=6
+connects() { # namespace, pod, host, port: one TCP connection from inside that pod
+  local said
+  case $1/$2 in
+    "$namespace/mail-engine-a-dovecot-0")
+      # The store's image has a shell without network redirections and nothing else but openssl. Its client says
+      # CONNECTED once the TCP connection stands, whatever is said on it afterwards; it gets a terminal so that the
+      # line is written at once and not held back until a TLS handshake that a plain listener never answers.
+      said=$(timeout "$attempt" docker exec "$node" kubectl -n "$1" exec -t "$2" -- /bin/sh -c "openssl s_client -connect $3:$4 </dev/null 2>&1" 2>/dev/null || true)
+      grep -q CONNECTED <<<"$said" ;;
+    "$tests"/*)
+      timeout "$attempt" docker exec "$node" kubectl -n "$1" exec "$2" -- python -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=4).close()' "$3" "$4" >/dev/null 2>&1 ;;
+    *) timeout "$attempt" docker exec "$node" kubectl -n "$1" exec "$2" -- bash -c "exec 3<>/dev/tcp/$3/$4" >/dev/null 2>&1 ;;
+  esac
+}
+open_to() { # what is said on failure, then a probe that must come to succeed
+  local what=$1 i; shift
+  for i in $(seq 60); do "$@" && return 0; sleep 1; done
+  fail "$what"
+}
+closed_to() { # what is said on failure, then a probe that must come to fail
+  local what=$1 i; shift
+  for i in $(seq 30); do "$@" || return 0; sleep 1; done
+  fail "$what"
+}
+within() { connects "$namespace" "mail-engine-a-$1-0" "$2" "$3"; }
+beside() { connects "$tests" "$1" "$2" "$3"; }   # from a test-only pod: peer or client
+looks_up() { # program, name: the pod's own name lookup gives an address
+  timeout 30 docker exec "$node" kubectl -n "$namespace" exec "mail-engine-a-$1-0" -- getent hosts "$2" >/dev/null 2>&1
+}
+
+# ---- The listeners, inside each pod, and how the pods look names up.
+for port in "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT"; do open_to "postfix does not listen on $port on K3s" within postfix 127.0.0.1 "$port"; done
+for port in "$PLAN_IMAPS_PORT" 2424 12345; do open_to "dovecot does not listen on $port on K3s" within dovecot 127.0.0.1 "$port"; done   # and the control of the store's own probe
+open_to "rspamd does not listen on 11332 on K3s" within rspamd 127.0.0.1 11332
+for program in postfix dovecot rspamd; do
+  asked=$(kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c 'while read -r line; do echo "$line"; done </etc/resolv.conf' | tr -s '\n' ' ')
+  [ "$asked" = "nameserver $PLAN_RESOLVER " ] || fail "$program on K3s would ask \"$asked\", not only the resolver the revision names"
+done
+[ "$(kube -n "$namespace" exec mail-engine-a-postfix-0 -- getent hosts dovecot | tr -s ' ')" = "$store_address dovecot" ] || fail "the transport does not know the store by its fixed address"
+[ "$(kube -n "$namespace" exec mail-engine-a-postfix-0 -- getent hosts rspamd | tr -s ' ')" = "$filter_address rspamd" ] || fail "the transport does not know the filter by its fixed address"
+note "PASS the three pods run under the chart's security settings and listen; each would ask only the resolver $PLAN_RESOLVER, and the transport knows dovecot and rspamd by host aliases for their fixed cluster addresses, with no name lookup (E-23)"
+
+# ---- Nothing is published.
+[ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
+services=$(kube -n "$namespace" get services -o jsonpath='{range .items[*]}{.metadata.name}={.spec.clusterIP}:{.spec.ports[*].port}{.spec.externalIPs}{" "}{end}')
+[ "$services" = "mail-engine-a-dovecot=$store_address:2424 12345 mail-engine-a-postfix=None: mail-engine-a-rspamd=$filter_address:11332 " ] \
+  || fail "the engine's Services are \"$services\", not exactly the store's and the filter's internal ports"
+[ -z "$(kube get ingress -A -o name 2>/dev/null)" ] || fail "the cluster holds an Ingress"
+[ -z "$(kube -n "$namespace" get pods -o jsonpath='{range .items[*]}{.spec.hostNetwork}{.spec.containers[*].ports}{end}')" ] || fail "a pod of the engine uses the host's network or declares a port"
+[ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
+
+# ---- The test-only pods, in their own namespace: a synthetic peer and the smoke client. They change nothing of the
+# engine's namespace, which still holds the chart's objects and no other.
+sed -e "s|@IMAGE@|$tool_image|g" -e "s/@UID@/$(id -u)/g" -e "s/@GID@/$(id -g)/g" -e "s/@RESOLVER@/$PLAN_RESOLVER/g" -e "s/@SMTP@/$PLAN_SMTP_PORT/g" \
+  "$here/k3s-test-pods.yaml" | grep -v '^#' >"$state/k3s/test-pods.yaml"
+sed -e "s/@RESOLVER@/$PLAN_RESOLVER/g" -e "s/@SMTP@/$PLAN_SMTP_PORT/g" -e "s/@SUBMISSION@/$PLAN_SUBMISSION_PORT/g" -e "s/@IMAPS@/$PLAN_IMAPS_PORT/g" \
+  "$here/k3s-test-policy.yaml" | grep -v '^#' >"$state/k3s/test-policy.yaml"
+! grep -q '@[A-Z]*@' "$state/k3s/test-pods.yaml" "$state/k3s/test-policy.yaml" || fail "a test-only manifest holds a placeholder this leg does not fill"
+kube apply -f - <"$state/k3s/test-pods.yaml" >/dev/null
+kube -n "$tests" wait --for=condition=Ready pod/peer pod/client --timeout=120s >/dev/null || fail "the test-only pods did not start"
+peer=$(kube -n "$tests" get pod peer -o jsonpath='{.status.podIP}')
+[[ $peer =~ ^[0-9.]+$ ]] || fail "the cluster did not report the peer's address"
+policies=$(kube get networkpolicies -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{end}')
+[ "$policies" = "$namespace/mail-engine-a $namespace/mail-engine-a-dovecot $namespace/mail-engine-a-postfix $namespace/mail-engine-a-rspamd " ] \
+  || fail "the cluster holds the policies \"$policies\", not exactly the chart's"
+
+# ---- The shipped chart alone.
+# The controls: without them a refusal below could be a probe that never works.
+open_to "the transport cannot reach the store on 2424 by its name, which the chart allows" within postfix dovecot 2424
+open_to "the transport cannot reach the store on 12345 by its name, which the chart allows" within postfix dovecot 12345
+open_to "the transport cannot reach the filter on 11332 by its name, which the chart allows" within postfix rspamd 11332
+open_to "the peer's pod does not listen, so the refusals would show nothing" beside client "$peer" 25
+open_to "a pod without the engine's policy cannot reach the test network, so the refusals would show nothing" beside client "$compose_peer" 25
+shut=0
+no() { shut=$((shut + 1)); closed_to "$@"; }
+# Among the workloads: only the links of the profile.
+no "the transport reached the store's IMAP port, which is no link of the profile" within postfix "$store" "$PLAN_IMAPS_PORT"
+no "the store reached the filter" within dovecot "$filter" 11332
+no "the store reached the transport" within dovecot "$transport" "$PLAN_SMTP_PORT"
+no "the filter reached the store" within rspamd "$store" 2424
+no "the filter reached the store's sign-in port" within rspamd "$store" 12345
+no "the filter reached the transport" within rspamd "$transport" "$PLAN_SMTP_PORT"
+# Into the engine: pods of another namespace, by pod address and by cluster address.
+for target in "$transport $PLAN_SMTP_PORT" "$transport $PLAN_SUBMISSION_PORT" "$store $PLAN_IMAPS_PORT" "$store 2424" "$store 12345" "$filter 11332" \
+              "$store_address 2424" "$store_address 12345" "$filter_address 11332"; do
+  # shellcheck disable=SC2086
+  no "a pod outside the engine reached $target" beside client $target
+done
+no "the synthetic peer reached the transport with only the shipped chart applied" beside peer "$transport" "$PLAN_SMTP_PORT"
+# Out of the engine: a pod of another namespace, the test network, the node, the cluster's own address, any name lookup.
+for program in postfix dovecot rspamd; do
+  no "$program reached the synthetic peer with only the shipped chart applied" within "$program" "$peer" 25
+  no "$program reached the test network" within "$program" "$compose_peer" 25
+  no "$program reached the node" within "$program" "$node_address" 6443
+  no "$program reached the cluster's API address" within "$program" 10.43.0.1 443
+done
+no "the transport looked a name up with only the shipped chart applied" looks_up postfix mx.peer.test
+no "the filter's pod looked a name up with only the shipped chart applied" looks_up rspamd mx.peer.test
+note "PASS the shipped chart alone is closed (E-20, on Helm): no Service is published and none has a port but the store's 2424 and 12345 and the filter's 11332; there is no Ingress, host port or host network; the transport reaches the store and the filter on exactly those ports by name; and $shut other connections were refused: among the workloads, from pods of another namespace into the engine by pod and by cluster address, from each workload to a pod of another namespace, the test network, the node and the cluster's API address, and every name lookup"
+
+# ---- The test-only openings: the peer's pod, the client's pod and the test resolver, each by its port. Not part of the chart.
+kube -n "$namespace" apply -f - <"$state/k3s/test-policy.yaml" >/dev/null
+# The resolver names the transport's pod and the peer's pod for the rest of this leg.
+republish=1
+ENGINE_A_ID=$id ENGINE_A_STATE=$state bash "$here/harness.sh" publish "$transport" "$peer" >/dev/null
+open_to "the synthetic peer cannot reach the transport although the test-only policy allows it" beside peer "$transport" "$PLAN_SMTP_PORT"
+open_to "the client cannot reach the transport although the test-only policy allows it" beside client "$transport" "$PLAN_SMTP_PORT"
+open_to "the client cannot reach the submission port although the test-only policy allows it" beside client "$transport" "$PLAN_SUBMISSION_PORT"
+open_to "the client cannot reach the store's IMAP port although the test-only policy allows it" beside client "$store" "$PLAN_IMAPS_PORT"
+open_to "the transport cannot reach the synthetic peer although the test-only policy allows it" within postfix "$peer" 25
+open_to "the transport cannot look up the peer's name although the test-only policy allows it" looks_up postfix mx.peer.test
+# What the test-only policy does not open stays shut.
+opened=$shut
+no "the client reached the store's delivery port" beside client "$store" 2424
+no "the client reached the store's sign-in port" beside client "$store_address" 12345
+no "the client reached the filter" beside client "$filter" 11332
+no "the synthetic peer reached the submission port" beside peer "$transport" "$PLAN_SUBMISSION_PORT"
+no "the synthetic peer reached the store's IMAP port" beside peer "$store" "$PLAN_IMAPS_PORT"
+no "the store reached the synthetic peer" within dovecot "$peer" 25
+no "the filter reached the synthetic peer" within rspamd "$peer" 25
+no "the transport reached the client's pod" within postfix "$(kube -n "$tests" get pod client -o jsonpath='{.status.podIP}')" 25
+no "the transport reached the test network beyond the resolver" within postfix "$compose_peer" 25
+no "the transport reached the node" within postfix "$node_address" 6443
+no "the transport reached an address outside the test network" within postfix 198.51.100.7 25
+no "the store's pod looked a name up" looks_up dovecot mx.peer.test
+note "PASS the test-only openings (tests/engine-a/k3s-test-policy.yaml, no part of the chart) let the peer's pod in on $PLAN_SMTP_PORT, the client's pod in on $PLAN_SMTP_PORT, $PLAN_SUBMISSION_PORT and $PLAN_IMAPS_PORT, the transport out to the peer's pod on 25, and the transport and the filter out to the test resolver on 53; $((shut - opened)) further connections stay refused"
+
+# ---- The smoke cases, from the same file as on Compose.
+cat >"$state/target-k3s.env" <<EOF
+TARGET_NAME=engine-a-k3s
+TARGET_NETWORK=$tests
+TARGET_SMTP_HOST=$transport
+TARGET_SMTP_PORT=$PLAN_SMTP_PORT
+TARGET_SUBMISSION_HOST=$transport
+TARGET_SUBMISSION_PORT=$PLAN_SUBMISSION_PORT
+TARGET_IMAP_HOST=$store
+TARGET_IMAPS_PORT=$PLAN_IMAPS_PORT
+TARGET_RESOLVER=$PLAN_RESOLVER
+TARGET_DOMAINS=$PLAN_DOMAINS
 EOF
-kube -n outside wait --for=condition=Ready pod/probe --timeout=120s >/dev/null
-reaches outside probe "$peer_address" 25 || fail "a pod without the engine's policy cannot reach the synthetic peer, so the next refusals would show nothing"
-if reaches outside probe "$transport" "$PLAN_SMTP_PORT"; then fail "a pod outside the engine reached the transport"; fi
-if reaches "$namespace" mail-engine-a-postfix-0 "$peer_address" 25; then fail "the transport reached an address outside the engine"; fi
-if reaches "$namespace" mail-engine-a-postfix-0 "$node_address" 6443; then fail "the transport reached the node"; fi
-note "PASS no Service has a port, nothing is published, and the chart's policy holds: a pod outside the engine cannot reach the transport, and the transport reaches neither the synthetic peer nor the node, while it does reach the store and a pod without the policy does reach the peer (E-20, on Helm)"
-note "NOTE mail does not flow on Helm: the chart of piece 8a allows no name lookup and no route in or out, so the smoke cases ran on Compose only"
-docker rm -fv "$node" >/dev/null
+mapfile -t target <"$state/target-k3s.env"
+smoke() { kube -n "$tests" exec client -- env "${target[@]}" python -I -B /harness/smoke.py "$@"; }
+greets() { # the transport greets on both ports and the store inside TLS, as the client sees them
+  timeout 30 docker exec "$node" kubectl -n "$tests" exec client -- env "${target[@]}" python -I -c '
+import os, socket, ssl, sys
+E = os.environ
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); tls.check_hostname = False; tls.verify_mode = ssl.CERT_NONE
+for name in ("SMTP", "SUBMISSION"):
+    with socket.create_connection((E["TARGET_%s_HOST" % name], int(E["TARGET_%s_PORT" % name])), timeout=5) as s:
+        if not s.recv(200).startswith(b"220"): sys.exit(1)
+with tls.wrap_socket(socket.create_connection((E["TARGET_IMAP_HOST"], int(E["TARGET_IMAPS_PORT"])), timeout=5)) as s:
+    if not s.recv(200).startswith(b"* OK"): sys.exit(1)' >/dev/null 2>&1
+}
+queued() { kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j; }
+settle() { # until the transport holds no message, for at most 120 seconds
+  local i left
+  for i in $(seq 240); do
+    left=$(queued | grep -c . || true)
+    [ "$left" = 0 ] && return 0
+    [ $((i % 30)) = 1 ] && { kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; }
+    sleep 0.5
+  done
+  fail "the transport on K3s still holds $left messages"
+}
+verdict() { kube -n "$namespace" logs mail-engine-a-rspamd-0 2>&1 | helper verdict "$@"; }
+open_to "the engine on K3s does not greet the client" greets
+smoke | tee -a "$log"
+verdict "$(cat "$state/k3s-run/out/subject-forged.txt")" R_SPF_FAIL DMARC_POLICY_REJECT | tee "$state/out/verdicts-k3s.txt" | grep -q ': add header, ' \
+  || fail "the filter on K3s did not decide to mark the forged message"
+verdict "$(cat "$state/k3s-run/out/subject-signed.txt")" R_SPF_ALLOW R_DKIM_ALLOW DMARC_POLICY_ALLOW | tee -a "$state/out/verdicts-k3s.txt" | grep -q ': no action, score 0\.00 ' \
+  || fail "the filter on K3s did not pass the signed message with a score of nothing"
+tee -a "$log" <"$state/out/verdicts-k3s.txt"
+settle
+[ "$(queued | grep -c -F '@outside.test"' || true)" = 0 ] || fail "a message for another domain is queued on K3s"
+# The filter taken away: its StatefulSet has no pod. The transport must fail closed, and work again afterwards.
+kube -n "$namespace" scale statefulset mail-engine-a-rspamd --replicas=0 >/dev/null
+kube -n "$namespace" wait --for=delete pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
+smoke without-the-filter-mail-is-deferred | tee -a "$log"
+# Before the filter starts again: the same admission and hardening check on what Helm renders.
+tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml >/dev/null
+tool definitions.py hardening /mail --manifests /work/manifests.yaml >/dev/null
+kube -n "$namespace" scale statefulset mail-engine-a-rspamd --replicas=1 >/dev/null
+kube -n "$namespace" rollout status statefulset/mail-engine-a-rspamd --timeout=180s >/dev/null
+open_to "rspamd does not listen again on K3s" within rspamd 127.0.0.1 11332
+open_to "the transport does not reach the filter again" within postfix rspamd 11332
+open_to "the engine on K3s does not greet the client again" greets
+smoke receive-in-each-organization >/dev/null
+settle
+cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/out:ro" "$python" python -I -c '
+import json, sys
+results = json.load(open("/out/smoke.json"))
+failed = sorted(name for name, result in results.items() if result["result"] != "pass")
+if failed or len(results) != 9: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
+print(len(results))')
+cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
+# Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.
+[ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
+[ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
+note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone mail is deferred, and delivered again when it is back; nothing is queued (E-23, protocol level)"

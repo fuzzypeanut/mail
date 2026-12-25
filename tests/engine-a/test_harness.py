@@ -154,6 +154,54 @@ class Revision(unittest.TestCase):
                 verdict(text, *arguments)
             self.assertTrue(str(refused.exception).startswith("FAIL "), arguments)
 
+    def links(self, change=None, profile=None):
+        work = tempfile.mkdtemp()
+        shutil.copytree(RENDERED, work + "/revision")
+        root = HERE.parents[1]
+        if profile:
+            root = pathlib.Path(work, "root")
+            (root / "deploy/engine-a").mkdir(parents=True)
+            found = json.loads((HERE.parents[1] / "deploy/engine-a/hardening.json").read_text())
+            profile(found["network"]["links"])
+            (root / "deploy/engine-a/hardening.json").write_text(json.dumps(found))
+        if change:
+            path, old, new = change
+            target = pathlib.Path(work, "revision", path)
+            self.assertIn(old, target.read_text())
+            target.write_text(target.read_text().replace(old, new))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            tool.links(str(root), work + "/revision")
+        return out.getvalue()
+
+    def test_the_fixture_connects_by_the_names_and_ports_of_the_profiles_links(self):
+        self.assertIn("dovecot:2424, dovecot:12345, rspamd:11332", self.links())
+
+    def test_a_revision_that_connects_elsewhere_than_the_profiles_links_is_refused(self):
+        for change in (("postfix/main.cf", "inet:rspamd:11332", "inet:mail-engine-a-rspamd:11332"),   # another name than the definitions carry
+                       ("postfix/main.cf", "lmtp:inet:dovecot:2424", "lmtp:inet:dovecot:24"),        # another port
+                       ("postfix/main.cf", "smtpd_sasl_path = inet:dovecot:12345", "smtpd_sasl_path = inet:peer.test:12345"),
+                       ("postfix/master.cf", "smtpd_sasl_auth_enable", "smtpd_sasl_path=inet:elsewhere.test:9 -o smtpd_sasl_auth_enable"),
+                       ("dovecot/dovecot.conf", "protocols =", "# inet:rspamd:11332\nprotocols =")):
+            with self.assertRaises(SystemExit, msg=change) as refused:
+                self.links(change)
+            self.assertTrue(str(refused.exception).startswith("FAIL "), change)
+        # And a profile with a link the revision does not use, or one that starts elsewhere than at the transport.
+        for profile in (lambda found: found.append({"from": "postfix", "to": "rspamd", "port": 11334, "what": "x"}),
+                        lambda found: found.append({"from": "dovecot", "to": "rspamd", "port": 11332, "what": "x"}),
+                        lambda found: found.pop()):
+            with self.assertRaises(SystemExit) as refused:
+                self.links(profile=profile)
+            self.assertTrue(str(refused.exception).startswith("FAIL "))
+
+
+class Isolation(unittest.TestCase):
+    def test_only_the_names_of_test_network_and_pod_addresses_are_counted_apart(self):
+        for name in ("25.2.0.192.in-addr.arpa", "5.0.42.10.in-addr.arpa", "17.3.42.10.in-addr.arpa"):
+            self.assertTrue(tool.REVERSE.match(name), name)
+        for name in ("dovecot", "rspamd", "1.0.0.10.in-addr.arpa", "1.1.168.192.in-addr.arpa", "25.2.0.192.in-addr.arpa.example.test",
+                     "x.25.2.0.192.in-addr.arpa", "example.test", "leak-probe.invalid", "7.100.51.198.in-addr.arpa"):
+            self.assertFalse(tool.REVERSE.match(name), name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=0)

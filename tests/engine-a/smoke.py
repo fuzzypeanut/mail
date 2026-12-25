@@ -201,7 +201,8 @@ def relay():
 @case("nothing-leaves-the-network")
 def nothing_leaves():
     """From inside the test network: an address outside it cannot be reached, the network's own resolver forwards no
-    name it does not know, and the test resolver refuses every name outside its synthetic zones."""
+    name it does not know, and the test resolver refuses every name outside its synthetic zones. (On K3s the client's
+    pod has no resolver but the test resolver.)"""
     out = {}
     s = socket.socket(); s.settimeout(5)
     try:
@@ -216,9 +217,13 @@ def nothing_leaves():
     # "no such name" (3); it answers "server failure" (2) for what it will not forward.
     with open("/etc/resolv.conf") as f:
         embedded = [l.split()[1] for l in f if l.startswith("nameserver")][0]
-    rcode, values = dkim.lookup("leak-probe.invalid", "A", embedded)
-    out["network_resolver"] = {"address": embedded, "rcode": rcode, "answers": len(values)}
-    expect(rcode == 2 and not values, f"the network's resolver answered for a name outside the network: {out['network_resolver']}")
+    if embedded == RESOLVER:
+        # A pod of the K3s leg: its only resolver is the test resolver, which the next lines ask.
+        out["network_resolver"] = {"address": embedded, "is": "the test resolver"}
+    else:
+        rcode, values = dkim.lookup("leak-probe.invalid", "A", embedded)
+        out["network_resolver"] = {"address": embedded, "rcode": rcode, "answers": len(values)}
+        expect(rcode == 2 and not values, f"the network's resolver answered for a name outside the network: {out['network_resolver']}")
     rcode, values = dkim.lookup("leak-probe.invalid", "A", RESOLVER)
     out["test_resolver_outside_name"] = rcode
     expect(rcode == 5 and not values, "the test resolver did not refuse a name outside its zones")
