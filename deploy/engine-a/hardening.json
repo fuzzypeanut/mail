@@ -1,0 +1,177 @@
+{
+ "schema": 1,
+ "prd": "0093",
+ "requirement": "E-23",
+ "engine": "A",
+ "status": "provisional",
+ "statement": "The hardening profile of each Engine A workload, and the source of the security settings, limits and mounts in the generated Compose file and chart. The platform profile is: not root, a read-only root file system, every capability dropped, no gain of privilege, no published port, a private network only, declared limits. A workload departs from it only by an exception listed here, and tools/engine/definitions.py refuses any exception outside the closed set it knows. Listing an exception approves nothing: the operator of each deployment approves it (owner decision 7). Provisional: measured on the bare images with a minimal or packaged configuration, not with a rendered revision, and to be measured again when the workloads first run one. The limits are starting values, not measured.",
+ "measured": {
+  "date": "2026-12-24",
+  "how": "Each image was started alone without a network, with a read-only root file system, every capability dropped and no-new-privileges, with memory file systems on the paths listed under mounts.",
+  "postfix": "As uid 995 (postfix): 'postfix: fatal: the postfix command is reserved for the superuser', and master exits 1. As uid 0 with no capability the start fails at chown of the queue directories. As uid 0 with CHOWN, DAC_OVERRIDE, FOWNER, SETGID and SETUID the master runs as root, every other process as postfix, and a synthetic message is queued and attempted. Without any one of the five the start fails (chown, find, chmod, setuid, setgid).",
+  "dovecot": "Runs as the image's own user vmail (1000). The packaged configuration stops at a TLS key in /etc/dovecot/ssl that this user cannot read, which is a matter of that configuration and not of privilege. Not yet measured with a configuration it accepts.",
+  "rspamd": "Runs as the image's own user _rspamd (11333) and reports healthy with the packaged configuration."
+ },
+ "workloads": {
+  "postfix": {
+   "user": 0,
+   "group": 0,
+   "volume_group": 995,
+   "capabilities_added": [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "SETGID",
+    "SETUID"
+   ],
+   "command": [
+    "postfix",
+    "-c",
+    "/revision/current/postfix",
+    "start-fg"
+   ],
+   "limits": {
+    "cpu_millis": 500,
+    "memory_mib": 256,
+    "pids": 256
+   },
+   "mounts": [
+    {
+     "kind": "volume",
+     "name": "postfix-queue",
+     "path": "/var/spool/postfix",
+     "read_only": false,
+     "holds": "The mail queue (PRD 0093, Mail data and state)"
+    },
+    {
+     "kind": "revision",
+     "name": "postfix-revision",
+     "path": "/revision",
+     "read_only": true,
+     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, not written). Empty until then."
+    },
+    {
+     "kind": "scratch",
+     "path": "/tmp",
+     "size_mib": 16,
+     "mode": "1777",
+     "uid": 0,
+     "gid": 0
+    },
+    {
+     "kind": "scratch",
+     "path": "/var/lib/postfix",
+     "size_mib": 32,
+     "mode": "0700",
+     "uid": 995,
+     "gid": 995
+    }
+   ],
+   "exceptions": [
+    {
+     "id": "postfix-root-parent",
+     "what": "The master process runs as uid 0. Every other Postfix process runs as postfix (995).",
+     "why": "measured.postfix"
+    },
+    {
+     "id": "postfix-capabilities",
+     "what": "CHOWN, DAC_OVERRIDE, FOWNER, SETGID and SETUID are added back after every capability is dropped.",
+     "why": "measured.postfix"
+    }
+   ]
+  },
+  "dovecot": {
+   "user": 1000,
+   "group": 1000,
+   "volume_group": 1000,
+   "capabilities_added": [],
+   "command": [
+    "/dovecot/sbin/dovecot",
+    "-F",
+    "-c",
+    "/revision/current/dovecot/dovecot.conf"
+   ],
+   "limits": {
+    "cpu_millis": 1000,
+    "memory_mib": 512,
+    "pids": 512
+   },
+   "mounts": [
+    {
+     "kind": "volume",
+     "name": "dovecot-mail",
+     "path": "/srv/vmail",
+     "read_only": false,
+     "holds": "Messages, folders, flags and indexes (PRD 0093, Mail data and state)"
+    },
+    {
+     "kind": "revision",
+     "name": "dovecot-revision",
+     "path": "/revision",
+     "read_only": true,
+     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, not written). Empty until then."
+    },
+    {
+     "kind": "scratch",
+     "path": "/tmp",
+     "size_mib": 16,
+     "mode": "1777",
+     "uid": 0,
+     "gid": 0
+    },
+    {
+     "kind": "scratch",
+     "path": "/run",
+     "size_mib": 16,
+     "mode": "0750",
+     "uid": 1000,
+     "gid": 1000
+    }
+   ],
+   "exceptions": []
+  },
+  "rspamd": {
+   "user": 11333,
+   "group": 11333,
+   "volume_group": 11333,
+   "capabilities_added": [],
+   "command": [
+    "/usr/bin/rspamd",
+    "-f",
+    "-c",
+    "/revision/current/rspamd/rspamd.conf"
+   ],
+   "limits": {
+    "cpu_millis": 1000,
+    "memory_mib": 1024,
+    "pids": 256
+   },
+   "mounts": [
+    {
+     "kind": "revision",
+     "name": "rspamd-revision",
+     "path": "/revision",
+     "read_only": true,
+     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, not written). Empty until then."
+    },
+    {
+     "kind": "scratch",
+     "path": "/tmp",
+     "size_mib": 16,
+     "mode": "1777",
+     "uid": 0,
+     "gid": 0
+    },
+    {
+     "kind": "scratch",
+     "path": "/var/lib/rspamd",
+     "size_mib": 64,
+     "mode": "0750",
+     "uid": 11333,
+     "gid": 11333
+    }
+   ],
+   "exceptions": []
+  }
+ }
+}
