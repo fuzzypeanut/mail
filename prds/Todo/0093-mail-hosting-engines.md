@@ -1,6 +1,6 @@
 # PRD 0093 — Mail: two hosting engines behind one interface
 
-Status: **Direction and the 18 owner decisions approved by the owner on 2026-12-23; implementation not started.** Nothing here is implemented or verified. The decisions are in the [owner decision register](#owner-decision-register-2026-12-23). Items still marked *proposed* are outside the register and still need the owner's confirmation. The owner also approved the wording under [Changes this needs elsewhere](#changes-this-needs-elsewhere) on 2026-12-23: the Mail items 9 to 15 are applied, and the platform items are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184). No production listener, release or dependency exception is approved. [Platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) stays the charter for hosted mail. [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) stay the roadmap for the native implementation.
+Status: **Direction and the 18 owner decisions approved by the owner on 2026-12-23. Order step 7 is built: the engine interface, its contract fixtures against a test double, and the no-engine default (E-1 and the test-double half of E-2; [verification](../../VERIFICATION.md#hosting-engines-the-interface-and-the-no-engine-default-prd-0093-order-step-7), which lists what is provisional). Nothing else is implemented or verified: no engine exists, and no route, screen, setting or migration for hosting.** Step 7 was built on the owner's instruction to proceed with the Mail PRDs while order step 4 (platform 0052 R-7) is still open; it is in this repository only and changes nothing in the platform. The decisions are in the [owner decision register](#owner-decision-register-2026-12-23). Items still marked *proposed* are outside the register and still need the owner's confirmation. The owner also approved the wording under [Changes this needs elsewhere](#changes-this-needs-elsewhere) on 2026-12-23: the Mail items 9 to 15 are applied, and the platform items are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184). No production listener, release or dependency exception is approved. [Platform 0058](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md) stays the charter for hosted mail. [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) stay the roadmap for the native implementation.
 
 ## Decision
 
@@ -329,7 +329,7 @@ Evidence so far, with nothing approved: [Engine A licence review](../0093-engine
 
 ## Requirements
 
-Every row is *proposed* and unimplemented. "Both engines" means Engine A now and each native part when it exists.
+Every row is *proposed*, and unimplemented except E-1 and E-2 as far as the [verification](../../VERIFICATION.md#hosting-engines-the-interface-and-the-no-engine-default-prd-0093-order-step-7) says: E-1 on Compose only, E-2 against the test double only. "Both engines" means Engine A now and each native part when it exists.
 
 | ID | Measurable acceptance criterion | Verification |
 | --- | --- | --- |
@@ -377,7 +377,7 @@ Every row is *proposed* and unimplemented. "Both engines" means Engine A now and
 4. **Mail's repository transition, [platform 0052](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md) R-7.** The former internal copy of Mail is removed from the platform after R-6 passes. No hosting implementation starts before this: it gates steps 7 to 11 for both engines, as 0058's status line and the decision log already say for native hosting ([decision 17](#owner-decision-register-2026-12-23)). Steps 1 to 3, 5 and 6 are planning, review and inventory, and do not wait for it. The delivery fixes Mail 0062 to 0065, named in the same gate, are done.
 5. Settings v1 ([0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)) and [0067](0067-mail-settings-and-blocked-senders.md), which the first slice uses.
 6. Inventory extension for the identifiers the template needs (E-4).
-7. The engine interface and its contract fixtures (E-1, E-2).
+7. The engine interface and its contract fixtures (E-1, E-2). Built: `src/engine/`, interface version 1.0.0. Open: E-1's listing on Helm, and E-2's run against Engine A, which is part of step 8.
 8. Engine A first slice, with two synthetic organizations and no public listener (E-3 to E-23, E-26 to E-29, E-34).
 9. The conformance harness and the migration test between two Engine A installations (E-24, E-25, E-30 to E-33).
 10. Later slices. Then an authorized qualification deployment, and only after it production exposure (E-35, "Exposure stages").
