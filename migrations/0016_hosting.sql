@@ -52,16 +52,17 @@ CREATE UNIQUE INDEX hosted_mailbox_address ON hosted_mailbox (domain_id, local_p
 -- Provisional: one mailbox for a member in a domain.
 CREATE UNIQUE INDEX hosted_mailbox_member ON hosted_mailbox (organization, account, domain_id) WHERE removed_at IS NULL;
 
--- What a client presents to reach a mailbox: a salted hash and when and by whom it was issued and revoked. Never the
+-- What a client presents to reach a mailbox: a salted Argon2id hash and when and by whom it was issued and revoked. Never the
 -- secret, sealed or not. A revocation counts only once the engine confirmed it (confirmed_at); until then it is recorded
 -- and Mail itself refuses the credential.
 CREATE TABLE hosted_credential (
     organization text NOT NULL,
     id uuid NOT NULL UNIQUE,
     mailbox_id uuid NOT NULL,
-    scheme text NOT NULL CHECK (scheme IN ('ssha256')),
-    salt bytea NOT NULL CHECK (octet_length(salt) = 16),
-    hash bytea NOT NULL CHECK (octet_length(hash) = 32),
+    scheme text NOT NULL CHECK (scheme IN ('argon2id')),
+    -- The standard PHC string of Argon2id, version 19, which Dovecot's ARGON2ID scheme checks as it is: the costs, at
+    -- least 8 bytes of salt and 32 bytes of hash, in base64 without padding.
+    hash text NOT NULL CHECK (hash ~ '^\$argon2id\$v=19\$m=[1-9][0-9]{0,6},t=[1-9][0-9]?,p=[1-9][0-9]?\$[A-Za-z0-9+/]{11,128}\$[A-Za-z0-9+/]{43,128}$'),
     issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     issued_by uuid NOT NULL,
     revoked_at timestamptz,

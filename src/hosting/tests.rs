@@ -148,12 +148,56 @@ fn a_credential_is_random_and_only_its_salted_hash_is_kept() {
     assert_ne!(first_salt, second_salt);
     // 256 random bits as 43 characters, none of which needs quoting anywhere.
     assert!(first.expose().len() == 43 && first.expose().bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
-    let hash = hashed(&first, &first_salt);
-    assert_eq!(hash, Sha256::new().chain_update(first.expose()).chain_update(first_salt).finalize().to_vec());
-    assert_eq!(hash.len(), 32);
-    assert_ne!(hash, hashed(&first, &second_salt));
-    assert_ne!(hash, hashed(&second, &first_salt));
-    assert!(!hex(&hash).contains(first.expose()));
+    // Argon2id as the pinned Dovecot writes it: version 19, 64 MiB, three passes, one lane, a 16-byte salt and a
+    // 32-byte hash in base64 without padding.
+    let hash = hashed(&first, &first_salt).unwrap();
+    let parts: Vec<&str> = hash.split('$').collect();
+    assert_eq!(parts[..4], ["", "argon2id", "v=19", "m=65536,t=3,p=1"], "{hash}");
+    assert_eq!((parts.len(), parts[4].len(), parts[5].len()), (6, 22, 43));
+    assert!(parts[4..].iter().all(|part| part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')));
+    assert_eq!(parts[4], base64::engine::general_purpose::STANDARD_NO_PAD.encode(first_salt));
+    assert_eq!(hash, hashed(&first, &first_salt).unwrap(), "the same secret and salt give the same hash");
+    assert_ne!(hash, hashed(&first, &second_salt).unwrap());
+    assert_ne!(hash, hashed(&second, &first_salt).unwrap());
+    assert!(!hash.contains(first.expose()));
+    // Mail's own check: the secret, and nothing else.
+    assert!(verified(&first, &hash));
+    assert!(!verified(&second, &hash));
+    assert!(!verified(&Credential::from(""), &hash));
+    let mut other = hash.clone();
+    other.pop();
+    other.push(if hash.ends_with('A') { 'B' } else { 'A' });
+    assert!(!verified(&first, &other), "another hash");
+    // Not another algorithm or version, not text that is no hash, and not costs that would exhaust Mail.
+    for refused in [hash.replace("$argon2id$", "$argon2i$"), hash.replace("v=19", "v=16"), hash.replace("m=65536", "m=4194304"), hash.replace("t=3", "t=64"),
+        format!("{{ARGON2ID}}{hash}"), first.expose().to_owned(), String::new(), "{PLAIN}secret".to_owned()] {
+        assert!(!verified(&first, &refused), "{refused}");
+    }
+}
+
+/// The pinned Dovecot (parity/baseline.json), run by tests/run.sh with no network between these two tests, checks a
+/// hash this layer made, and this layer checks a hash that Dovecot made. The directory holds synthetic secrets only.
+fn dovecot_exchange() -> PathBuf {
+    PathBuf::from(std::env::var("FP_MAIL_TEST_DOVECOT_EXCHANGE").expect("FP_MAIL_TEST_DOVECOT_EXCHANGE names the directory shared with the pinned Dovecot"))
+}
+
+#[test]
+#[ignore = "needs the pinned Dovecot of tests/run.sh"]
+fn pinned_dovecot_is_given_a_hash_of_this_layer() {
+    let (secret, salt) = generated().unwrap();
+    fs::write(dovecot_exchange().join("mail.txt"), format!("{}\n{}\n", secret.expose(), hashed(&secret, &salt).unwrap())).expect("the exchange file");
+}
+
+#[test]
+#[ignore = "needs the pinned Dovecot of tests/run.sh"]
+fn pinned_dovecot_wrote_a_hash_that_this_layer_accepts() {
+    let written = fs::read_to_string(dovecot_exchange().join("dovecot.txt")).expect("what Dovecot wrote");
+    let (secret, hash) = written.trim_end().split_once('\n').expect("a secret and a hash");
+    let hash = hash.strip_prefix("{ARGON2ID}").expect("the scheme Engine A renders");
+    // Dovecot's own choice of costs is the one this layer uses.
+    assert!(hash.starts_with(&format!("$argon2id$v=19$m={},t={},p={}$", COSTS.0, COSTS.1, COSTS.2)), "{hash}");
+    assert!(verified(&Credential::from(secret), hash));
+    assert!(!verified(&Credential::from(format!("{secret}x").as_str()), hash));
 }
 
 #[test]
@@ -300,8 +344,8 @@ async fn two_organizations_can_not_see_or_change_each_others_hosting() {
         for (what, statement) in [
             ("a mailbox in another organization's domain", "INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ($1,gen_random_uuid(),$2,'intruder',gen_random_uuid())"),
             // Revoked, so that the index of credentials in use is not what refuses it.
-            ("a credential of another organization's mailbox", "INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,salt,hash,issued_by,revoked_at,revoked_by,revoked_revision)
-                VALUES ($1,gen_random_uuid(),$3,'ssha256',decode(repeat('00',16),'hex'),decode(repeat('00',32),'hex'),gen_random_uuid(),clock_timestamp(),gen_random_uuid(),1)"),
+            ("a credential of another organization's mailbox", "INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,hash,issued_by,revoked_at,revoked_by,revoked_revision)
+                VALUES ($1,gen_random_uuid(),$3,'argon2id','$argon2id$v=19$m=65536,t=3,p=1$' || repeat('A',22) || '$' || repeat('A',43),gen_random_uuid(),clock_timestamp(),gen_random_uuid(),1)"),
             ("a delivery into another organization's mailbox", "INSERT INTO hosted_delivery (organization,id,mailbox_id,engine) VALUES ($1,gen_random_uuid(),$3,'test-double')"),
             ("a mailbox moved to another organization", "UPDATE hosted_mailbox SET organization=$1 WHERE id=$3"),
             ("a domain moved to another organization", "UPDATE hosted_domain SET organization=$1 WHERE id=$2"),
@@ -313,6 +357,14 @@ async fn two_organizations_can_not_see_or_change_each_others_hosting() {
             assert!(refused.as_database_error().is_some_and(|error| error.is_foreign_key_violation()), "{what}: {refused}");
         }
         assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await), before);
+        // And the schema keeps only a hash in the one form: not a secret, another scheme, or a line of a user file.
+        for hash in ["synthetic-secret", "{PLAIN}synthetic-secret", "$argon2i$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nother:{PLAIN}x", "$argon2id$v=19$m=65536,t=3,p=1$short$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+            let refused = sqlx::query("INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,hash,issued_by,revoked_at,revoked_by,revoked_revision)
+                VALUES ($1,gen_random_uuid(),$2,'argon2id',$3,gen_random_uuid(),clock_timestamp(),gen_random_uuid(),1)").bind(&first.name).bind(first_mailbox.0).bind(hash)
+                .execute(&db).await.expect_err(hash);
+            assert!(refused.as_database_error().is_some_and(|error| error.is_check_violation()), "{hash}: {refused}");
+        }
     }
 }
 
@@ -443,12 +495,14 @@ async fn every_accepted_operation_writes_one_audit_record_without_content() {
 
     // No audit record holds an address, a domain name, a credential, a hash, message content or the engine's name.
     let secret = sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential");
-    let (salt, hash): (Vec<u8>, Vec<u8>) = sqlx::query_as("SELECT salt,hash FROM hosted_credential WHERE id=$1").bind(issued.credential.0).fetch_one(&db).await.unwrap();
-    assert_eq!(hash, hashed(&secret, &<[u8; 16]>::try_from(salt.as_slice()).unwrap()), "the stored hash is the salted hash of the secret");
+    let (scheme, hash): (String, String) = sqlx::query_as("SELECT scheme,hash FROM hosted_credential WHERE id=$1").bind(issued.credential.0).fetch_one(&db).await.unwrap();
+    assert_eq!(scheme, SCHEME);
+    assert!(hash.starts_with("$argon2id$v=19$m=65536,t=3,p=1$") && verified(&secret, &hash), "the stored hash is the salted hash of the secret");
+    let (salt, digest) = hash.rsplit_once('$').map(|(rest, digest)| (rest.rsplit_once('$').unwrap().1.to_owned(), digest.to_owned())).unwrap();
     let secrets = [secret.expose().to_owned(), hex(secret.expose().as_bytes()), URL_SAFE_NO_PAD.encode(secret.expose())];
     let content = ["PLANTED-SUBJECT-7c1e", "PLANTED-BODY-93ab", "peer@peer.test"];
     for record in rows(&db, &first.name, true).await {
-        for planted in secrets.iter().map(String::as_str).chain(content).chain(["planted-local-part", first.domain.as_str(), "@", &hex(&hash), &hex(&salt), "test-double", "4bG7Yz1q2Rz"]) {
+        for planted in secrets.iter().map(String::as_str).chain(content).chain(["planted-local-part", first.domain.as_str(), "@", &hash, &digest, &salt, "argon2", "test-double", "4bG7Yz1q2Rz"]) {
             assert!(!record.contains(planted), "an audit record holds {planted}: {record}");
         }
     }
@@ -519,6 +573,8 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     // A new credential is another secret; the revoked one stays refused. Then the mailbox can be removed.
     let renewed = hosting.credential_issue(&first.who, mailbox.0).await.unwrap();
     assert!(hosting.credential_check(&first.who, mailbox.0, renewed.credential.0, &renewed.sealed).await.unwrap().accepted);
+    // The revoked secret is not the new credential's, though it is sealed for the same mailbox: Mail's own check of the hash says so.
+    assert!(matches!(hosting.credential_check(&first.who, mailbox.0, renewed.credential.0, &issued.sealed).await, Err(Refused::Because(Refusal::Invalid))));
     assert!(!engine_accepts().await);
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, renewed.credential.0).await, Ok(Revoked { confirmed: true, revision: 9 }));
     assert_eq!(hosting.mailbox_remove(&first.who, mailbox.0).await, Ok(Changed { revision: 10, state: RevisionState::Active }));

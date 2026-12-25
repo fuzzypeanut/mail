@@ -17,7 +17,7 @@
 //! - An audit record holds who, the kind of change, the identifier of the domain or mailbox, the revision and the
 //!   result. Never an address, a domain name, a credential, a hash, message content or an engine's log line (E-17).
 //! - A credential's secret is made here, handed to the engine in memory and returned sealed. Mail's tables keep a
-//!   salted hash only.
+//!   salted Argon2id hash only, in the form Dovecot checks.
 //!
 //! Nothing calls this yet: the routes, screens and settings declarations are another piece, and they wait for the
 //! platform permission that lets an administrator manage hosting.
@@ -26,6 +26,7 @@
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use fuzzypeanut_sdk::SettingsPermission;
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version, password_hash::SaltString};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -38,9 +39,13 @@ use crate::engine::{Address, Change, Checked, CredentialId, DeliveryId, Diagnosi
 #[cfg(test)]
 mod tests;
 
-/// How the salted hash of a credential is made: SHA-256 over the secret followed by a 16-byte salt.
-/// Provisional: the scheme Engine A renders into its user file is not chosen (order step 7, provisional choice 10).
-pub const SCHEME: &str = "ssha256";
+/// How the salted hash of a credential is made: Argon2id, version 19, kept as the standard PHC string
+/// (`$argon2id$v=19$m=65536,t=3,p=1$salt$hash`) with a 16-byte salt and a 32-byte hash. Dovecot's ARGON2ID scheme
+/// checks exactly this string, so Engine A can render it into its user file unchanged, after `{ARGON2ID}`.
+/// Provisional: the costs below are the ones the pinned Dovecot 2.4.5 itself writes (`doveadm pw -s ARGON2ID`).
+pub const SCHEME: &str = "argon2id";
+/// Memory in KiB (64 MiB), passes and lanes.
+pub const COSTS: (u32, u32, u32) = (65_536, 3, 1);
 
 /// Why nothing was done. Nothing was written and no revision changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +131,32 @@ fn taken_error(error: sqlx::Error) -> Refused {
     if error.as_database_error().is_some_and(|error| error.is_unique_violation()) { Refused::Because(Refusal::Conflict) } else { error.into() }
 }
 
-/// The salted hash of a credential, as `SCHEME` says.
-fn hashed(secret: &Credential, salt: &[u8; 16]) -> Vec<u8> {
-    Sha256::new().chain_update(secret.expose().as_bytes()).chain_update(salt).finalize().to_vec()
+fn argon2id() -> Result<Argon2<'static>, Refused> {
+    let params = Params::new(COSTS.0, COSTS.1, COSTS.2, Some(32)).map_err(|_| Refused::Because(Refusal::Unavailable))?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+/// The salted hash of a credential, as `SCHEME` says: the PHC string.
+fn hashed(secret: &Credential, salt: &[u8; 16]) -> Result<String, Refused> {
+    let unavailable = |_| Refused::Because(Refusal::Unavailable);
+    let salt = SaltString::encode_b64(salt).map_err(unavailable)?;
+    Ok(argon2id()?.hash_password(secret.expose().as_bytes(), &salt).map_err(unavailable)?.to_string())
+}
+
+/// Whether a stored hash is the hash of this secret. Only an Argon2id hash of version 19 counts; the costs and the
+/// salt are the stored ones. The comparison of the two hashes takes the same time wherever they differ.
+fn verified(secret: &Credential, hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else { return false };
+    if parsed.algorithm.as_str() != "argon2id" || parsed.version != Some(19) { return false }
+    // A stored hash never makes Mail spend more than this: 1 GiB, 16 passes, 16 lanes.
+    let Ok(costs) = Params::try_from(&parsed) else { return false };
+    if costs.m_cost() > 1_048_576 || costs.t_cost() > 16 || costs.p_cost() > 16 { return false }
+    Argon2::default().verify_password(secret.expose().as_bytes(), &parsed).is_ok()
+}
+
+/// The hash of a new secret, made off the request's thread: 64 MiB and three passes take a moment.
+async fn hash_of(secret: Credential, salt: [u8; 16]) -> Result<(Credential, String), Refused> {
+    tokio::task::spawn_blocking(move || hashed(&secret, &salt).map(|hash| (secret, hash))).await.map_err(|_| Refused::Because(Refusal::Unavailable))?
 }
 
 /// A new random machine credential (256 bits) and the salt for its hash.
@@ -161,7 +189,7 @@ async fn content_hash(db: &mut sqlx::PgConnection, organization: &str) -> Result
         WHERE organization=$1 AND removed_at IS NULL ORDER BY id").bind(organization).fetch_all(&mut *db).await?;
     let mailboxes: Vec<(Uuid, Uuid, String, Uuid, bool)> = sqlx::query_as("SELECT id,domain_id,local_part,account,disabled FROM hosted_mailbox
         WHERE organization=$1 AND removed_at IS NULL ORDER BY id").bind(organization).fetch_all(&mut *db).await?;
-    let credentials: Vec<(Uuid, Uuid, String, String, String)> = sqlx::query_as("SELECT id,mailbox_id,scheme,encode(salt,'hex'),encode(hash,'hex') FROM hosted_credential
+    let credentials: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as("SELECT id,mailbox_id,scheme,hash FROM hosted_credential
         WHERE organization=$1 AND revoked_at IS NULL ORDER BY id").bind(organization).fetch_all(&mut *db).await?;
     let content = json!({"version": 1, "domains": domains, "mailboxes": mailboxes, "credentials": credentials});
     Ok(Sha256::digest(serde_json::to_vec(&content).map_err(|error| sqlx::Error::Encode(error.into()))?).to_vec())
@@ -376,24 +404,29 @@ impl<'a> Hosting<'a> {
         let (account, disabled) = open.mailbox(mailbox).await?;
         if disabled { return Err(Refusal::Disabled.into()) }
         let (secret, salt) = generated()?;
+        let (secret, hash) = hash_of(secret, salt).await?;
         let credential = CredentialId(Uuid::new_v4());
-        sqlx::query("INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,salt,hash,issued_by) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-            .bind(&open.who.organization).bind(credential.0).bind(mailbox).bind(SCHEME).bind(&salt[..]).bind(hashed(&secret, &salt)).bind(open.who.id)
+        sqlx::query("INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,hash,issued_by) VALUES ($1,$2,$3,$4,$5,$6)")
+            .bind(&open.who.organization).bind(credential.0).bind(mailbox).bind(SCHEME).bind(hash).bind(open.who.id)
             .execute(&mut *open.tx).await.map_err(taken_error)?;
         let sealed = self.sealer.seal(secret.expose(), &open.who.organization, account, mailbox).map_err(|_| Refused::Because(Refusal::Unavailable))?;
         let change = open.engine.credential_issue(&open.checked, MailboxId(mailbox), credential, &secret).await?;
         Ok(Issued { credential, sealed, change: open.changed("hosting.credential.issue", mailbox, change).await? })
     }
 
-    /// Whether the engine accepts a credential now. Mail refuses a revoked one itself, confirmed or not, without asking.
+    /// Whether the engine accepts a credential now. The sealed secret must be this credential's own, which Mail checks
+    /// against its stored hash first. Mail refuses a revoked one itself, confirmed or not, without asking.
     pub async fn credential_check(&self, who: &Admitted, mailbox: Uuid, credential: Uuid, sealed: &[u8]) -> Result<SignIn, Refused> {
         let engine = self.engine()?;
-        let found: Option<(Uuid, bool)> = sqlx::query_as("SELECT m.account, c.revoked_at IS NOT NULL FROM hosted_credential c
+        let found: Option<(Uuid, bool, String)> = sqlx::query_as("SELECT m.account, c.revoked_at IS NOT NULL, c.hash FROM hosted_credential c
             JOIN hosted_mailbox m ON m.organization=c.organization AND m.id=c.mailbox_id
             WHERE c.organization=$1 AND c.mailbox_id=$2 AND c.id=$3 AND m.removed_at IS NULL")
             .bind(&who.who.organization).bind(mailbox).bind(credential).fetch_optional(self.db).await?;
-        let (account, revoked) = found.ok_or(Refusal::NotFound)?;
+        let (account, revoked, hash) = found.ok_or(Refusal::NotFound)?;
         let secret = self.sealer.open(sealed, &who.who.organization, account, mailbox).ok_or(Refusal::Invalid)?;
+        let (secret, own) = tokio::task::spawn_blocking(move || { let own = verified(&secret, &hash); (secret, own) }).await
+            .map_err(|_| Refused::Because(Refusal::Unavailable))?;
+        if !own { return Err(Refusal::Invalid.into()) }
         let answer = if revoked { SignIn { accepted: false } } else { engine.credential_check(&Checked::after(&who.who), MailboxId(mailbox), &secret).await? };
         audit(self.db, &who.who, "hosting.credential.check", Some(mailbox), if answer.accepted { "accepted" } else { "refused" }, None).await?;
         Ok(answer)

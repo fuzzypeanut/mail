@@ -128,6 +128,7 @@ The first slice needs some identifiers that the inventory does not hold yet: the
 
 - Members sign in to FuzzyPeanut through Identity, as today. Mail checks Authorization on every request.
 - In the first slice only the Mail service connects to Engine A. For each mailbox Mail generates a random machine credential, keeps it sealed as it does for external accounts, and renders only its salted hash into the engine's user file. A member never sees or types it.
+  - *Provisional:* the hash is Argon2id, version 19, in the standard PHC form (`$argon2id$v=19$m=65536,t=3,p=1$salt$hash`), which Dovecot's `ARGON2ID` scheme checks as it is: 64 MiB of memory, 3 passes, 1 lane, a 16-byte random salt and a 32-byte hash. These are the costs the pinned Dovecot 2.4.5 itself writes with `doveadm pw -s ARGON2ID`, so Mail asks of Dovecot at sign-in exactly what Dovecot's own default does. Mail's tables keep this string and nothing else of the credential, and Mail's own check of a secret against it compares in constant time. The costs need the owner's confirmation with the measured sign-in load of the first slice.
 - Disabling a platform account or removing mailbox access ends access to that mailbox within the platform's 5-second target, for new requests, new background work and open sessions.
   - Mail acts first. It refuses requests for the mailbox, closes its own connections to it and stops its background jobs for it.
   - The engine acts without waiting for a full revision. The agent withdraws the mailbox's credential and ends its open sessions as one direct step.
