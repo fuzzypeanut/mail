@@ -281,6 +281,69 @@ async fn revocation_ends_an_open_session_within_the_bound() {
     result("revocation", &json!(measured));
 }
 
+/// Finding C of the review of PR 46. A receive and a submit of the adapter whose sessions with the transport stall
+/// (here: a listener that accepts and never answers) hold nothing a revocation needs: with both stalled, revoking the
+/// credential still ends the open session and refuses a new sign-in within the 5 seconds of E-16.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_stalled_receive_and_submit_do_not_delay_a_revocation() {
+    let db = database().await;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+    let port = stalled.local_addr().expect("an address").port();
+    let (held, accepted) = (Arc::new(Mutex::new(Vec::new())), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let listener = { let (held, accepted) = (held.clone(), accepted.clone()); tokio::spawn(async move {
+        // Every session is taken and never answered.
+        while let Ok((session, _)) = stalled.accept().await { held.lock().expect("sessions").push(session); accepted.fetch_add(1, Ordering::SeqCst); }
+    }) };
+    let keys = Arc::new(FixtureKeys { secrets: Mutex::new(BTreeMap::new()) });
+    let engine = Arc::new(EngineA::new(binding(), generous(), Some(keys.clone()), 1000).introduced_as(PEER).handing_over_at("127.0.0.1", port));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-stall";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let _ = hosting.domain_add(&who, "stall.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("stall.test")).await.expect("the domain is verified");
+    let account = member(&db, organization).await;
+    let (mailbox, _) = hosting.mailbox_create(&who, "olivia@stall.test", account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    keys.secrets.lock().expect("secrets").insert(mailbox, secret.expose().to_owned());
+    let mut open = signed_in(&engine, "olivia@stall.test", &secret).await.expect("the credential signs in");
+    assert!(open.command("SELECT INBOX").await.expect("a folder").0);
+
+    // One receive and one submit, each now waiting for a transport that says nothing.
+    let receiving = { let engine = engine.clone(); tokio::spawn(async move {
+        engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec!["olivia@stall.test".into()], message: message("peer@peer.test", "Stalled") }).await
+    }) };
+    let submitting = { let engine = engine.clone(); tokio::spawn(async move {
+        let mail = Outbound { mailbox, sender: Address::parse("olivia@stall.test").expect("an address"), recipients: vec![Address::parse("peer@peer.test").expect("an address")], message: message("olivia@stall.test", "Stalled") };
+        engine.submit(&checked("org-stall"), &mail).await
+    }) };
+    let waited = Instant::now();
+    while accepted.load(Ordering::SeqCst) < 2 {
+        assert!(waited.elapsed() < Duration::from_secs(90), "the adapter opened {} of 2 sessions with the stalled transport", accepted.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let asked = Instant::now();
+    let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+    let confirmed = asked.elapsed();
+    assert!(open.ended(Duration::from_secs(30)).await, "the open session was not ended");
+    let ended = asked.elapsed();
+    let refused = loop {
+        if signed_in(&engine, "olivia@stall.test", &secret).await.is_none() { break asked.elapsed() }
+        assert!(asked.elapsed() < Duration::from_secs(30), "a new sign-in was still taken");
+    };
+    assert!(!receiving.is_finished() && !submitting.is_finished(), "the stalled sessions ended before the revocation was measured");
+    result("stalled", &json!({"stalledSessions": accepted.load(Ordering::SeqCst), "confirmed": revoked.confirmed, "confirmedMs": confirmed.as_millis() as u64, "sessionEndedMs": ended.as_millis() as u64,
+        "signInRefusedMs": refused.as_millis() as u64, "boundMs": 5000}));
+    assert!(revoked.confirmed, "the revocation was not confirmed by the engine while two sessions with the transport were stalled");
+    for (what, took) in [("confirmed", confirmed), ("the open session ended", ended), ("a new sign-in refused", refused)] {
+        assert!(took <= Duration::from_secs(5), "{what} after {took:?}, with a receive and a submit stalled");
+    }
+    receiving.abort(); submitting.abort(); listener.abort();
+}
+
 /// The secrets the contract fixtures issue, and the ones the witness had to issue to read a mailbox the fixtures give
 /// no credential. Mail's account model would hold these sealed; here they are the fixtures' own synthetic values.
 struct FixtureKeys { secrets: Mutex<BTreeMap<MailboxId, String>> }

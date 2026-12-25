@@ -44,6 +44,11 @@ pub const BINDING: &str = "/run/fp/application/engine/engine-a";
 /// Provisional: the limits have no setting yet. These are the values of the two-organization settings fixture.
 pub const LIMITS: LimitValues = LimitValues { message_bytes: 26_214_400, connections_per_minute: 60, messages_per_minute: 120, recipients_per_minute: 600,
     sign_ins_per_minute: 12, recipients_per_message: 100, connections_per_mailbox: 10, sign_in_delay_seconds: 2 };
+/// The longest one session with the transport may take. The adapter's lock is not held meanwhile.
+const HAND_OVER: Duration = Duration::from_secs(60);
+/// How long a revocation waits for the adapter's turn. The interface gives it 5 seconds to end access (E-16): one
+/// that can not start in time is answered as unavailable, which the hosting layer records as not confirmed.
+const REVOCATION_TURN: Duration = Duration::from_secs(2);
 const NOTHING: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const KEYWORDS: [(&str, Level); 3] = [("$fp_blocked_server", Level::Server), ("$fp_blocked_organization", Level::Organization), ("$fp_blocked_personal", Level::Personal)];
 const SPAM_KEYWORD: &str = "$fp_spam";
@@ -138,7 +143,9 @@ struct Inner {
 
 pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys>>, keep: usize, source: OnceLock<PgPool>, inner: Mutex<Inner>,
     /// The name `receive` gives the transport for the server the mail comes from. Mail's own name unless a test says otherwise.
-    introduces: Option<String> }
+    introduces: Option<String>,
+    /// For the live cases only: another place to hand mail to than the transport, to see what a stalled session does.
+    transport: Option<(String, u16)> }
 
 /// The identifier of one delivery of a message the adapter handed over: from the message's token and the recipient.
 pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
@@ -171,11 +178,13 @@ impl EngineA {
         let seen = [(); 3].map(|_| (0, NOTHING.to_owned()));
         EngineA { binding, limits, keys, keep: keep.max(1), source: OnceLock::new(), inner: Mutex::new(Inner { ready: false,
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
-            kept: VecDeque::new(), seen, deliveries: BTreeMap::new() }), introduces: None }
+            kept: VecDeque::new(), seen, deliveries: BTreeMap::new() }), introduces: None, transport: None }
     }
     /// For the live cases: `receive` is mail from another server, and the transport is told that server's name.
     #[cfg(test)]
     fn introduced_as(mut self, name: &str) -> EngineA { self.introduces = Some(name.to_owned()); self }
+    #[cfg(test)]
+    fn handing_over_at(mut self, host: &str, port: u16) -> EngineA { self.transport = Some((host.to_owned(), port)); self }
     /// Mail's database, the authority for what is hosted. Attached once, before the first call.
     pub fn attach(&self, db: &PgPool) { let _ = self.source.set(db.clone()); }
 
@@ -310,8 +319,10 @@ impl EngineA {
         match tokio::time::timeout(Duration::from_secs(30), work).await { Ok(Ok(Some(imap))) => Ok(imap), Ok(Ok(None)) => Err(Refusal::Disabled), _ => Err(Refusal::Unavailable) }
     }
 
-    /// Hands one message to the transport and maps its replies. `hosted`: the recipients that are mailboxes here.
-    async fn hand_over(&self, inner: &mut Inner, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<Receipt, Refusal> {
+    /// Hands one message to the transport and maps its replies, with the adapter's lock released: a session with the
+    /// transport can take up to a minute, and nothing else (a revocation above all) waits for it. The token that marks
+    /// the message is returned with the receipt; `recorded` notes the deliveries afterwards.
+    async fn hand_over(&self, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
         if recipients.is_empty() || !sender.is_none_or(mailer::path) { return Err(Refusal::Invalid) }
         let token = Uuid::new_v4();
         let mut marked = format!("{}: {token}\r\n", mailer::TOKEN).into_bytes();
@@ -319,9 +330,9 @@ impl EngineA {
         let offered: Vec<&str> = recipients.iter().map(String::as_str).filter(|recipient| mailer::path(recipient)).collect();
         let hostname = self.binding.deployment.hostname.as_str();
         let signed = member.map(|(user, secret)| mailer::SignedIn { tls: &self.binding.mail, server: hostname, user, secret });
-        let port = if member.is_some() { ports::SUBMISSION } else { ports::INBOUND };
+        let (host, port) = match &self.transport { Some((host, port)) => (host.as_str(), *port), None => (self.binding.host(Program::Postfix), if member.is_some() { ports::SUBMISSION } else { ports::INBOUND }) };
         let greeting = self.introduces.as_deref().filter(|_| member.is_none()).unwrap_or(hostname);
-        let sent = match tokio::time::timeout(Duration::from_secs(60), mailer::send(self.binding.host(Program::Postfix), port, signed, greeting, sender, &offered, &marked)).await {
+        let sent = match tokio::time::timeout(HAND_OVER, mailer::send(host, port, signed, greeting, sender, &offered, &marked)).await {
             Ok(Ok(sent)) => sent,
             _ => return Err(Refusal::Unavailable),
         };
@@ -330,7 +341,6 @@ impl EngineA {
         if !from.positive() { return Err(if from.temporary() { Refusal::Deferred } else { Refusal::Invalid }) }
         // A member may send only from the mailbox's own address: the transport refuses every recipient for that reason.
         if member.is_some() && !sent.recipients.is_empty() && sent.recipients.iter().all(|reply| reply.code == 553) { return Err(Refusal::SenderNotOwned) }
-        let revision = inner.active.as_ref().map_or(0, |(number, _)| *number);
         let mut replies = sent.recipients.iter();
         let recipients = recipients.iter().map(|recipient| {
             let refused = |outcome, reason| Recipient { recipient: recipient.clone(), outcome, reason: Some(reason), deliveries: Vec::new() };
@@ -339,18 +349,20 @@ impl EngineA {
             if reply.temporary() { return refused(Accepted::Deferred, Refusal::Deferred) }
             if !reply.positive() { return refused(Accepted::Refused, Refusal::UnknownRecipient) }
             match &sent.data {
-                Some(data) if data.positive() => {
-                    let id = delivery(&token, recipient);
-                    if let Some((organization, mailbox)) = inner.model.addressed(recipient).map(|(organization, mailbox)| (organization.to_owned(), mailbox)) {
-                        inner.deliveries.insert(id, Delivered { organization, mailbox, address: recipient.clone(), token, revision });
-                    }
-                    Recipient { recipient: recipient.clone(), outcome: Accepted::Accepted, reason: None, deliveries: vec![id] }
-                }
+                Some(data) if data.positive() => Recipient { recipient: recipient.clone(), outcome: Accepted::Accepted, reason: None, deliveries: vec![delivery(&token, recipient)] },
                 Some(data) if !data.temporary() => refused(Accepted::Refused, Refusal::Invalid),
                 _ => refused(Accepted::Deferred, Refusal::Deferred),
             }
         }).collect();
-        Ok(Receipt { recipients })
+        Ok((token, Receipt { recipients }))
+    }
+
+    /// Notes the accepted deliveries of a message for the mailboxes they belong to, under the lock, after the session.
+    fn recorded(inner: &mut Inner, token: Uuid, revision: u64, receipt: &Receipt) {
+        for recipient in receipt.recipients.iter().filter(|recipient| recipient.outcome == Accepted::Accepted) {
+            let Some((organization, mailbox)) = inner.model.addressed(&recipient.recipient).map(|(organization, mailbox)| (organization.to_owned(), mailbox)) else { continue };
+            for id in &recipient.deliveries { inner.deliveries.insert(*id, Delivered { organization: organization.clone(), mailbox, address: recipient.recipient.clone(), token, revision }); }
+        }
     }
 }
 
@@ -452,7 +464,8 @@ impl Engine for EngineA {
     }
     fn credential_revoke<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId) -> Asked<'a, Revocation> {
         Box::pin(async move {
-            let mut inner = self.inner.lock().await;
+            // A revocation does not queue without a bound behind a change that is being staged or switched.
+            let mut inner = tokio::time::timeout(REVOCATION_TURN, self.inner.lock()).await.map_err(|_| Refusal::Unavailable)?;
             self.ready(&mut inner).await?;
             let held = inner.model.held(who, mailbox)?;
             let user = held.address.as_str().to_owned();
@@ -479,23 +492,32 @@ impl Engine for EngineA {
 
     fn receive<'a>(&'a self, mail: &'a Inbound) -> Asked<'a, Receipt> {
         Box::pin(async move {
-            let mut inner = self.inner.lock().await;
-            self.ready(&mut inner).await?;
-            self.hand_over(&mut inner, None, mail.sender.as_deref(), &mail.recipients, &mail.message).await
+            let revision = {
+                let mut inner = self.inner.lock().await;
+                self.ready(&mut inner).await?;
+                inner.active.as_ref().map_or(0, |(number, _)| *number)
+            };
+            let (token, receipt) = self.hand_over(None, mail.sender.as_deref(), &mail.recipients, &mail.message).await?;
+            Self::recorded(&mut *self.inner.lock().await, token, revision, &receipt);
+            Ok(receipt)
         })
     }
 
     fn submit<'a>(&'a self, who: &'a Checked, mail: &'a Outbound) -> Asked<'a, Receipt> {
         Box::pin(async move {
             let Some(keys) = &self.keys else { return Err(Refusal::Unsupported) };
-            let mut inner = self.inner.lock().await;
-            self.ready(&mut inner).await?;
-            let held = inner.model.held(who, mail.mailbox)?;
-            if held.disabled { return Err(Refusal::Disabled) }
-            let user = held.address.as_str().to_owned();
+            let (user, revision) = {
+                let mut inner = self.inner.lock().await;
+                self.ready(&mut inner).await?;
+                let held = inner.model.held(who, mail.mailbox)?;
+                if held.disabled { return Err(Refusal::Disabled) }
+                (held.address.as_str().to_owned(), inner.active.as_ref().map_or(0, |(number, _)| *number))
+            };
             let secret = keys.secret(who.organization(), mail.mailbox).await.ok_or(Refusal::Unavailable)?;
             let recipients: Vec<String> = mail.recipients.iter().map(|recipient| recipient.as_str().to_owned()).collect();
-            self.hand_over(&mut inner, Some((&user, &secret)), Some(mail.sender.as_str()), &recipients, &mail.message).await
+            let (token, receipt) = self.hand_over(Some((&user, &secret)), Some(mail.sender.as_str()), &recipients, &mail.message).await?;
+            Self::recorded(&mut *self.inner.lock().await, token, revision, &receipt);
+            Ok(receipt)
         })
     }
 

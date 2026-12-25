@@ -195,6 +195,8 @@ live a_revision_the_checker_refuses_is_not_switched
 echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
 live revocation_ends_an_open_session_within_the_bound
 echo "PASS revoking a credential, and disabling a mailbox, ended two open IMAP sessions (one in IDLE) and refused a new sign-in within 5 seconds, measured from the request: $(value revocation); the confirmation Mail recorded is what the store's agent reported afterwards (E-16, E-8)"
+live a_stalled_receive_and_submit_do_not_delay_a_revocation
+echo "PASS with a receive and a submit of the adapter stalled in sessions with a transport that never answers, a revocation still ended the open session and refused a new sign-in within 5 seconds, confirmed by the engine: $(value stalled) (the adapter holds no lock a revocation needs while it talks to the transport)"
 contract_fails=${ENGINE_A_CONTRACT_FAILS-$(cat tests/engine-a/contract-fails.txt | grep -v '^#' | paste -sd'|')}
 live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
 echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); failed: $(value contract failed)"
