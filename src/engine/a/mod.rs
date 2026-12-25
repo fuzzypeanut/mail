@@ -464,7 +464,10 @@ impl Engine for EngineA {
             self.end_sessions(std::slice::from_ref(&user)).await.ok_or(Refusal::Unavailable)?;
             let answer = self.binding.ask(Program::Dovecot, &Request::Sessions { user }, Duration::from_secs(20)).await.filter(|answer| answer.refused.is_none()).ok_or(Refusal::Unavailable)?;
             let (sessions, sign_in) = (answer.sessions.ok_or(Refusal::Unavailable)?, answer.sign_in.ok_or(Refusal::Unavailable)?);
-            let confirmed = Revocation { sign_in_refused: !sign_in && inner.pending.is_none(), open_sessions: sessions };
+            // The answer confirms the revocation only if it comes from a store that runs the revision without the
+            // credential: the active one, loaded, linked and intact. From any other store it confirms nothing.
+            let current = inner.pending.is_none() && inner.active.as_ref().is_some_and(|(number, hash)| revision::runs(&answer.state, *number, hash));
+            let confirmed = Revocation { sign_in_refused: !sign_in && current, open_sessions: sessions };
             // A confirmed revocation is over: asking again finds no such credential.
             if confirmed.sign_in_refused && sessions == 0 { if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) } }
             Ok(confirmed)

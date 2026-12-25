@@ -78,6 +78,14 @@ fn log(text: &str) { eprintln!("{NAME}: {text}") }
 /// Runs one fixed command to its end, for at most a minute. Its output never leaves the workload: the error stream
 /// goes to the workload's own log, and only the exit code and, for a count, the number of lines are used.
 fn fixed(command: &[&str], replace: (&str, &str), silent: bool) -> Option<(bool, Vec<u8>)> {
+    ran(command, replace).map(|ran| (ran.code == Some(0) && !(silent && ran.complained), ran.output))
+}
+
+/// What a fixed command left: its exit code (None when a signal ended it), whether it wrote to its error stream, and
+/// its output.
+struct Ran { code: Option<i32>, complained: bool, output: Vec<u8> }
+
+fn ran(command: &[&str], replace: (&str, &str)) -> Option<Ran> {
     let arguments: Vec<String> = command.iter().map(|argument| argument.replace(replace.0, replace.1)).collect();
     let mut child = Command::new(&arguments[0]).args(&arguments[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|error| log(&format!("{} could not be run: {error}", command[0]))).ok()?;
@@ -94,8 +102,29 @@ fn fixed(command: &[&str], replace: (&str, &str), silent: bool) -> Option<(bool,
     };
     let (output, errors) = (reader.join().ok()?, errors.join().ok()?);
     if !errors.is_empty() { let _ = std::io::stderr().write_all(&errors); }
-    Some((status.success() && !(silent && !errors.is_empty()), output))
+    Some(Ran { code: status.code(), complained: !errors.is_empty(), output })
 }
+
+/// The open sessions of one user in what `doveadm -f tab who USER` printed: the header, then one row for each
+/// service the user has sessions with, the count in the second column. None for anything else. A row that can not be
+/// read is not skipped: a count is never guessed.
+fn sessions_in(output: &[u8], user: &str) -> Option<u32> {
+    let mut lines = std::str::from_utf8(output).ok()?.lines();
+    let header: Vec<&str> = lines.next()?.split('\t').collect();
+    if header.len() < 2 || header[0] != "username" || header[1] != "#" { return None }
+    let mut sessions = 0u32;
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != header.len() || fields[0] != user || !fields[1].bytes().all(|b| b.is_ascii_digit()) { return None }
+        sessions = sessions.checked_add(fields[1].parse().ok()?)?;
+    }
+    Some(sessions)
+}
+
+/// What the exit code of `doveadm auth lookup USER` says. 0: the store knows the user and would take a sign-in.
+/// 67 (no such user): definitely not. Anything else, 75 (temporary failure) above all, a signal, a command that did
+/// not run: the store did not answer, and that is never read as "sign-in refused".
+fn sign_in_of(code: Option<i32>) -> Option<bool> { match code { Some(0) => Some(true), Some(67) => Some(false), _ => None } }
 
 fn digest_of(directory: &Path) -> Option<String> {
     fn walk(directory: &Path, prefix: &str, found: &mut BTreeMap<String, Vec<u8>>) -> Option<()> {
@@ -282,10 +311,11 @@ impl Agent {
 
     fn answer(&mut self, request: Request) -> Answer {
         let (mut sessions, mut sign_in, mut queued) = (None, None, None);
-        let store = |user: &str| if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else if !wire::is_user(user) { Err(Why::Malformed) } else if self.child.is_none() { Err(Why::Failed) } else { Ok(()) };
-        let count = |user: &str| fixed(SESSIONS, (USER, user), false).filter(|(done, _)| *done).map(|(_, output)| {
-            String::from_utf8_lossy(&output).lines().skip(1).filter_map(|line| line.split('\t').nth(1)?.parse::<u32>().ok()).sum::<u32>()
-        }).ok_or(Why::Failed);
+        // The store is asked only while it runs the revision in force with its files intact: an answer from a store
+        // in any other state says nothing about that revision.
+        let whole = self.child.is_some() && self.loaded.is_some() && self.loaded == self.current() && self.loaded.as_ref().is_some_and(|loaded| self.intact(loaded));
+        let store = |user: &str| if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else if !wire::is_user(user) { Err(Why::Malformed) } else if !whole { Err(Why::Failed) } else { Ok(()) };
+        let count = |user: &str| ran(SESSIONS, (USER, user)).filter(|ran| ran.code == Some(0)).and_then(|ran| sessions_in(&ran.output, user)).ok_or(Why::Failed);
         let done = match &request {
             Request::Report {} => Ok(()),
             Request::Stage { revision, hash, part, files } => self.stage(*revision, hash, part, files),
@@ -299,7 +329,7 @@ impl Agent {
             }),
             Request::Sessions { user } => store(user).and_then(|_| {
                 sessions = Some(count(user)?);
-                sign_in = Some(fixed(SIGN_IN, (USER, user), false).ok_or(Why::Failed)?.0);
+                sign_in = Some(ran(SIGN_IN, (USER, user)).and_then(|ran| sign_in_of(ran.code)).ok_or(Why::Failed)?);
                 Ok(())
             }),
             Request::Queue {} => if self.program.name != "postfix" { Err(Why::NotThisProgram) } else if self.child.is_none() { Err(Why::Failed) } else {
@@ -512,6 +542,40 @@ mod tests {
         assert_eq!(agent.switch(2, &hash('2')), Err(Why::NotRestored));
         let state = agent.state();
         assert_eq!((numbers(&state), state.running), ((None, Some(2)), true), "the revision before is reported as in force although the link was not put back");
+        end(&mut agent);
+    }
+
+    /// Finding B of the review of PR 46. What the store's commands print is read strictly, and a command that failed
+    /// or could not run is never an answer.
+    #[test]
+    fn the_stores_answers_about_a_user_are_read_strictly_or_not_at_all() {
+        let user = "olivia@example.test";
+        assert_eq!(sessions_in(b"username\t#\tservice\t(pids)\t(ips)\n", user), Some(0));
+        assert_eq!(sessions_in(b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\t2\timap\t(41 42)\t(192.0.2.40)\nolivia@example.test\t1\tlmtp\t(43)\t()\n", user), Some(3));
+        for malformed in [&b""[..], b"\n", b"Fatal: Failed to read configuration\n", b"username\tservice\t#\n", b"olivia@example.test\t2\timap\t(41 42)\t(192.0.2.40)\n",
+            b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\ttwo\timap\t(41)\t()\n", b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\t2\n",
+            b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\t-1\timap\t(41)\t()\n", b"username\t#\tservice\t(pids)\t(ips)\nsam@second.test\t1\timap\t(41)\t()\n",
+            b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\t1\timap\t(41)\t()\ndoveadm: Error: anvil lookup failed\n",
+            b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\t99999999999\timap\t(41)\t()\n", b"username\t#\tservice\t(pids)\t(ips)\n\xff\xfe\t1\n"] {
+            assert_eq!(sessions_in(malformed, user), None, "{:?}", String::from_utf8_lossy(malformed));
+        }
+        assert_eq!((sign_in_of(Some(0)), sign_in_of(Some(67))), (Some(true), Some(false)));
+        for unavailable in [Some(75), Some(1), Some(2), Some(64), Some(127), None] { assert_eq!(sign_in_of(unavailable), None, "{unavailable:?}"); }
+
+        // The agent of a store whose commands can not be run (there is no doveadm here): no count and no verdict, for
+        // either verb, although the program runs the revision in force.
+        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None };
+        let mut agent = volume_of(&DOVECOT);
+        let (good, part) = files(&[("dovecot.conf", "protocols = imap\n")]);
+        agent.stage(1, &hash('1'), &part, &good).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        for request in [Request::Sessions { user: user.to_owned() }, Request::EndSessions { user: user.to_owned() }] {
+            let answer = agent.answer(request);
+            assert_eq!((answer.refused, answer.sessions, answer.sign_in), (Some(Why::Failed), None, None));
+        }
+        // And a store that does not run the revision in force with its files intact is not asked at all.
+        fs::write(agent.root.join("current/dovecot/dovecot.conf"), "protocols = imap pop3\n").expect("a change behind the agent's back");
+        assert_eq!(agent.answer(Request::Sessions { user: user.to_owned() }).refused, Some(Why::Failed));
         end(&mut agent);
     }
 }

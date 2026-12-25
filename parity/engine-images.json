@@ -56,10 +56,10 @@
      "Cargo.lock": "94799a8317694dc26b0e074f6fa73a02efe87d91b30257d0aad793caee596b7c",
      "Dockerfile": "4724706da8f13fb2ebbc167dd304600e1badb8cb320c570f265003578b54ef95",
      "src/bin/fp-mail-engine-agent.rs": "5d214f65561c97f5bfc73be0c2b21dbdb510b5261976ca1453333c88b6df7d09",
-     "src/engine/a/agent/main.rs": "33560e312452265617db010b6aaec14c059e93fd07c1b63fdb87b677a001d5cd",
+     "src/engine/a/agent/main.rs": "904d13c466028009e198f4a297a30e95e8d877dca8d48607e88f8113b5abb913",
      "src/engine/a/wire.rs": "d054e909df53f1210387f06c56c14da2ef08f59703ffc0580030800d536a1bf1"
     },
-    "inputs_sha256": "9733c72f093ae993fa3667539a047e7a0cbf465335a5efd621e72eab0019517d"
+    "inputs_sha256": "9cd7a50c39ec0fbd98f806532493fa67042b21867bdd241fba13b7daa0e19b8e"
    }
   }
  }
