@@ -1,0 +1,15 @@
+{
+ "about": "An account's access is ended with everything the target offers for that (the adapter's \"revoke\"), as 0093 E-16 asks: a new sign-in is refused and an open session is ended within 5 seconds.",
+ "case": "access-after-revoke",
+ "information_at_recording": {
+  "new_sign_in_refused_after_seconds": 2.43
+ },
+ "observation": {
+  "adapter_exit": 0,
+  "new_sign_in_refused_within_5_seconds": true,
+  "open_session_6_seconds_later": {
+   "append": "closed",
+   "fetch": "closed"
+  }
+ }
+}

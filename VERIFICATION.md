@@ -94,6 +94,16 @@ A claim on a submission has a token (migration `0010`). Renewing it, starting th
 
 **Before and after.** On 2026-12-22, locally and without containers, with one server holding each delivery for 50 seconds, a message to a healthy server left 101 seconds late. It now leaves within 5 seconds. All service checks passed. Peak memory for the eight largest messages was 161 MB, in a debug build with another allocator than the released one. The local run does not replace the container suites in CI.
 
+## Oracle transcripts (PRD 0094 H-3)
+
+`bash tests/transcripts.sh` runs the cases of the Mailhold audit against the pinned Postfix 3.11.8 and Dovecot CE 2.4.5 oracles of `parity/baseline.json` and compares each observation with the one recorded from the same oracles ([tests/engine/transcripts](tests/engine/transcripts/README.md)). The oracles run in two containers on an internal Docker network with no published port, with synthetic `.test` accounts. CI job `transcripts`, AMD64.
+
+- **Result, 2026-12-25, local AMD64:** 14 of 14 cases passed in each of two consecutive runs, after the 12 comparison self-tests. The CI job has not run yet.
+- **What it shows:** the cases give the same observations on the oracle from run to run. It is not evidence about Engine A as Mail will configure it, nor about Engine B or Mailhold: the oracle's configuration is a fixture, and no second target exists. No Mailhold code is in the repository.
+- **Not compared:** the number of duplicated deliveries after SIGKILL, which differs from run to run on the oracle (22 to 43 in such runs, and 0 once). The case requires that no acknowledged delivery is lost and prints the count.
+- **Recorded as the oracle behaves, against the audit's assumption:** duplicates after SIGKILL occur; an open IMAP session survives the disabling of its account unless Dovecot is told to disconnect it; a 3 MiB message line is accepted. Details are in PRD 0094, "The same cases on the oracle".
+- **Not covered:** a filter verdict (the Rspamd oracle is not used), power loss, the flood without pacing, and Mailhold's web page. PRD 0094 H-3 stays open.
+
 ## Synchronization claims
 
 A synchronization holds its account with a claim, like a delivery (migration `0011`). Before, it reserved the account for a fixed 10 minutes. When Mail stopped during a synchronization, the mailbox got no new mail for up to 10 minutes, and a synchronization that took longer could run twice at once.

@@ -1,0 +1,37 @@
+{
+ "about": "Two IMAP sessions append, flag and expunge in one inbox while a peer delivers into it over SMTP. Then the store is killed with SIGKILL and started, and then restarted cleanly. UIDs are unique and rising, nothing is lost or comes back, UIDVALIDITY is stable and no UID is used twice.",
+ "case": "imap-concurrent",
+ "information_at_recording": {
+  "errors": [],
+  "messages_in_inbox": 287
+ },
+ "observation": {
+  "after_clean_restart_of_the_store": {
+   "adapter_exit": 0,
+   "highestmodseq-not-lower": true,
+   "no-uid-reuse": true,
+   "same-uids-subjects-flags": true,
+   "uidnext-not-lower": true,
+   "uidvalidity-stable": true
+  },
+  "after_sigkill_of_the_store": {
+   "adapter_exit": 0,
+   "highestmodseq-not-lower": true,
+   "no-uid-reuse": true,
+   "same-uids-subjects-flags": true,
+   "uidnext-not-lower": true,
+   "uidvalidity-stable": true
+  },
+  "work": {
+   "appenduid.all-distinct": true,
+   "appenduid.is-the-stored-uid.none-lost-none-duplicated": true,
+   "delivered.each-exactly-once": true,
+   "expunged.stay-gone": true,
+   "flags.seen-kept": true,
+   "no-protocol-errors": true,
+   "uidnext.above-every-uid-ever-used": true,
+   "uids.fetch-order-strictly-rising": true,
+   "uidvalidity.unchanged-during-work": true
+  }
+ }
+}

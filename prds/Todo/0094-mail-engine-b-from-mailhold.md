@@ -1,6 +1,6 @@
 # PRD 0094 — Mail: Engine B starts from Mailhold
 
-Status: **Owner decision of 2026-12-25 recorded: Engine B starts from the Mailhold source instead of from an empty tree. Nothing is imported, implemented or verified by this PRD.** The evidence below is an audit of one snapshot of Mailhold. The gates of [0093](0093-mail-hosting-engines.md) and of [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) are unchanged. Everything outside the "Decision" section is *proposed* until the owner confirms it. This PRD approves no dependency, licence exception, listener or release. The platform index entry for 0094 is still to be added (see "Changes this needs elsewhere").
+Status: **Owner decision of 2026-12-25 recorded: Engine B starts from the Mailhold source instead of from an empty tree. Nothing is imported, implemented or verified by this PRD.** The evidence below is an audit of one snapshot of Mailhold. The gates of [0093](0093-mail-hosting-engines.md) and of [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) are unchanged. Everything outside the "Decision" section is *proposed* until the owner confirms it. This PRD approves no dependency, licence exception, listener or release. The platform index entry for 0094 is still to be added (see "Changes this needs elsewhere"). H-3 has a first implementation, which contains no Mailhold code and is not closed (see "H-3: state").
 
 ## Decision
 
@@ -15,7 +15,7 @@ Owner decision, 2026-12-25: Mailhold is the starting point of Engine B.
 - 70 files outside `shots/`, 31,733 lines of Rust in `src/`. SHA-256 of the sorted per-file SHA-256 list: `6d2689d0c77ea8c1bfdf30058961c25d93a7a6493df6a6405feb904be6192681`. An import (H-2) must reproduce this value or say what differs.
 - Of those lines, 2,396 are the desktop window (`src/ui/`), 3,274 are parts this PRD removes (program and system-user delivery, replication, the web page and its control endpoints, proxying, POP3, the self-assessment), and 3,192 are importers for old settings and mail.
 - 82 unit tests, all inside the source files. No integration, crash, fuzz or transcript tests.
-- The audit ran on 2026-12-25 (UTC) in containers on an isolated network with no published port, with synthetic names under `.test` only. The scripts and logs are not in this repository yet. H-3 brings the scripts in.
+- The audit ran on 2026-12-25 (UTC) in containers on an isolated network with no published port, with synthetic names under `.test` only. The audit's logs are not in this repository. Its cases are, rewritten as oracle transcripts under [tests/engine/transcripts](../../tests/engine/transcripts/README.md) (H-3), without the parts that touched Mailhold's own interfaces.
 
 ## Evidence
 
@@ -66,6 +66,26 @@ Mailhold ran as its container profile does, with third-party lookups and greylis
 | A disabled account: open session ended within 5 seconds (0093 E-16) | **Fail**: the open session still fetched and appended after 6 seconds |
 
 The kill test proves consistency after a process kill only. Nothing here tests power loss, and the code reading below says power loss would lose mail.
+
+### The same cases on the oracle
+
+Added with H-3. The audit judged several results against an assumption, not against the oracle. The transcripts ran the cases against the pinned Postfix 3.11.8 and Dovecot 2.4.5 with a fixture configuration (not Engine A's, which does not exist yet). Where the oracle does not do what the audit assumed, the table above is not changed, and this is what the oracle does:
+
+| Case | Audit's assumption | The oracle |
+| --- | --- | --- |
+| Duplicates after SIGKILL | None. Mailhold's 8 counted as a failure. | **Duplicates too.** Postfix delivers again what was on its way to the store when it was killed, and what the store had saved but not confirmed when the store was killed. 22 to 43 duplicates in runs of about 7,000 acknowledged recipient deliveries with 6 kills (transport, store, both; twice), 0 in one such run, 160 in one run of 9 kills of the transport alone, 38 in one run of 9 kills of the store alone. No acknowledged delivery was lost in any run. |
+| Open session after the account is disabled | Ended within 5 seconds. | **Stays open** with Dovecot alone: FETCH and APPEND answer OK after 6 seconds. It ends when Dovecot is told to disconnect the account's sessions. A new sign-in is refused after about 2.3 seconds in both cases. |
+| Message line of 3 MiB | Not accepted. | **Accepted** with 250 and stored whole, broken into shorter lines. The same for 5,000 bytes. |
+| Command line of 5,007 bytes | Refused. | Refused: Postfix reads 2,048 bytes, takes the rest for a command sent out of turn, answers 554 and closes. |
+| Forty keywords | All kept. | All kept. |
+| Bare LF in the body | Not compared. | Accepted with 250 and delivered once. Both smuggling attempts give one message. |
+
+What follows:
+
+- Mailhold's duplicates are not a difference from Engine A. They fail H-6 and decision 18 of 0093, which ask for more than the oracle gives. The transcript compares only that nothing is lost, and prints the count of duplicates. H-6 needs its own test.
+- 0093 E-16 is not met by Dovecot unless Mail disconnects the sessions. Mailhold's open session is the same behaviour as Dovecot without that step.
+- Mailhold's refusal of a 3 MiB line and of a bare LF are differences from the oracle. Neither is approved.
+- With both programs at their defaults, Postfix opens up to 20 deliveries at once to the store and Dovecot answers 451 to more than 10 at once for one user. Engine A's configuration has to settle this; the fixture limits Postfix to 8.
 
 ### Code reading, by severity
 
@@ -156,7 +176,7 @@ Unchanged from 0093 and 0072. Stated here so that the decision above is not read
 1. **[Platform 0052 R-7](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md) gates implementation** (0093 order step 4 and decision 17). Importing source is implementation. The platform change that removes the frozen Mail copy was still open on 2026-12-25. This PRD is planning and does not wait. H-2 onward waits, unless the owner records otherwise.
 2. **0072's open owner questions gate Engine B** (0093 decision 10): storage on NFS, fuzzy-hash exchange, supported platforms, patch floors, rule and data licences, capacity targets.
 3. **The licence review is a gate** for anything published. For Mailhold that means the three points under "Build, tests, licences".
-4. **Engine A comes first** (0093 order steps 7 to 10). Engine B is step 11. The conformance harness of step 9 is what a native part is measured with, and it does not exist yet.
+4. **Engine A comes first** (0093 order steps 7 to 10). Engine B is step 11. The conformance harness of step 9 is what a native part is measured with. Only its seed exists (H-3): cases, one target, a comparison. It has no second target.
 5. **A part replaces a program only** when its transcripts pass against Engine A, a mixed installation passes the first-slice tests on Compose and Helm, and migration for that part passes. The order is transport, then filter, then store (decision 13).
 6. **No public listener** outside the two exposure stages of 0093.
 7. **AMD64 only** until stable 1.0 ([platform issue 246](https://github.com/fuzzypeanut/fuzzypeanut/issues/246)).
@@ -192,7 +212,7 @@ Each promotion pull request is between a few hundred and about 1,500 lines. That
 - **Target shape.** The native target is never Mailhold as a whole. It is one part in a mixed installation: Mailhold's transport in front of the pinned Dovecot (over LMTP) and the pinned Rspamd (over milter), then the transport with a native filter, then all three. Mailhold already has an LMTP client and a milter client, which is why the transport can be first.
 - **Same settings.** Both targets are configured by Mail from the same settings fixture. A hand-written settings file for the native target makes the comparison meaningless. Until H-5 exists, the harness may run against quarantine code with a generated file, and its results count as development evidence only.
 - **Differences.** A difference from Engine A is a failure unless it is on the approved list with the owner decision it follows from. The bare-LF answer (521 against Postfix's default of normalising) and the 26 missing IMAP capabilities are the first known candidates. Neither is approved by this PRD.
-- **What runs first.** The audit's cases, because their Engine A answers are known: relay refusal (E-18), sign-in without TLS (E-19), the CONDSTORE case, the concurrency case, and the kill test with a count of duplicates that must be zero.
+- **What runs first.** The audit's cases, because their Engine A answers are known: relay refusal (E-18), sign-in without TLS (E-19), the CONDSTORE case, the concurrency case, and the kill test. The kill test's Engine A answer is "nothing lost", not "no duplicates" (see "The same cases on the oracle"); a count of duplicates that must be zero is H-6's own test.
 
 ## How 0072 to 0092 change
 
@@ -205,7 +225,7 @@ Each keeps its number, its capability identifiers, its requirement rows, its dis
 
 ## Requirements
 
-Every row is *proposed* and unimplemented.
+Every row is *proposed* and unimplemented, except H-3, whose state is below the table.
 
 | ID | Measurable acceptance criterion | Verification |
 | --- | --- | --- |
@@ -219,6 +239,16 @@ Every row is *proposed* and unimplemented.
 | H-8 | A member cannot cause a signature for a domain or address they do not own, in the envelope or in the `From` header. | Negative transcripts for each case, with two organizations (0093 E-10, E-15) |
 | H-9 | No module leaves quarantine without a full review, its transcripts, and the two-organization tests its PRD requires. | Review record on each promotion pull request |
 | H-10 | Third-party lookups, outgoing reports and web hooks are off unless approved (0093 decision 12). | Default-settings test with a resolver that records every query |
+
+### H-3: state
+
+Implemented, not closed.
+
+- **What exists.** [tests/engine/transcripts](../../tests/engine/transcripts/README.md): 14 cases, an adapter for the pinned Postfix and Dovecot oracles on an isolated network, the recorded expectations, a comparison with the three verdicts of 0093 E-24 and its self-test, and an adapter interface. `bash tests/transcripts.sh` runs it, and the CI job `transcripts` runs all of it on AMD64. No Mailhold source, and no adapter that needs any.
+- **What passes.** The 14 cases against the oracle, compared with the expectations recorded from the oracle. That shows the cases are stable on the oracle. It compares no second target.
+- **Why it is not closed.** The harness of E-24 needs a second target and a self-test with one. The oracle's configuration is a fixture, not the configuration Mail renders for Engine A; the expectations are recorded again when that exists. The Rspamd oracle is not used, so no case covers a filter verdict.
+- **Left out.** The three checks of Mailhold's web page, the flood without pacing (H-6), and the comparison of Mailhold's files on disk. The kill case runs two cycles of three kills, where the audit ran four.
+- **Order.** The import plan lands this with 0093 step 9. It was written before steps 4 to 8. It is test code against the oracles only, and it does not lift gate 1 for anything else.
 
 ## Order
 

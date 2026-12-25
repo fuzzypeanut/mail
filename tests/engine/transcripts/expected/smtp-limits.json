@@ -1,0 +1,30 @@
+{
+ "about": "A command line of 5,007 bytes, a SIZE parameter above the limit, a message line of 5,000 bytes, a message line of 3 MiB, and a 100 MB IMAP literal before sign-in.",
+ "case": "smtp-limits",
+ "information_at_recording": {},
+ "observation": {
+  "command_line_5007_bytes": {
+   "next_command_reply": "closed",
+   "reply": 554
+  },
+  "imap_literal_100mb_before_sign_in": [
+   "* BYE"
+  ],
+  "message_line_3_mib": {
+   "bytes_of_the_line_stored": 3145728,
+   "reply": 250,
+   "stored": true,
+   "stored_as_one_line": false
+  },
+  "message_line_5000_bytes": {
+   "bytes_of_the_line_stored": 5000,
+   "reply": 250,
+   "stored": true,
+   "stored_as_one_line": false
+  },
+  "size_parameter_above_limit": {
+   "limit_advertised": true,
+   "reply": 552
+  }
+ }
+}

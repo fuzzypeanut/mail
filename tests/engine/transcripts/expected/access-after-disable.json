@@ -1,0 +1,15 @@
+{
+ "about": "An account is disabled in the place the target keeps its accounts, and nothing else is done (the adapter's \"disable\"). A new sign-in, and a session that was already open, six seconds later.",
+ "case": "access-after-disable",
+ "information_at_recording": {
+  "new_sign_in_refused_after_seconds": 2.56
+ },
+ "observation": {
+  "adapter_exit": 0,
+  "new_sign_in_refused_within_5_seconds": true,
+  "open_session_6_seconds_later": {
+   "append": "OK",
+   "fetch": "OK"
+  }
+ }
+}

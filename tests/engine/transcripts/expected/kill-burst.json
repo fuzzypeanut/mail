@@ -1,0 +1,30 @@
+{
+ "about": "Eight clients deliver, every second message to two recipients, while parts of the target are killed with SIGKILL and started again: the transport, then the store, then both, in every cycle. Afterwards every message that was acknowledged with 250 is counted per recipient. No acknowledged delivery may be lost. The number of duplicated deliveries is recorded as information and not compared: it depends on the instant of each kill. This is a process kill: it says nothing about power loss.",
+ "case": "kill-burst",
+ "information_at_recording": {
+  "acknowledged_messages": 4308,
+  "acknowledged_recipient_deliveries": 6459,
+  "acknowledged_recipient_deliveries_duplicated": 34,
+  "connection_errors": 341,
+  "duplicated_sample": [
+   "burst-1a2ab5b0b09-0-3-85 to alice: 2 copies",
+   "burst-1a2ab5b0b09-0-0-86 to alice: 2 copies",
+   "burst-1a2ab5b0b09-0-0-86 to bob: 2 copies",
+   "burst-1a2ab5b0b09-0-5-85 to alice: 2 copies",
+   "burst-1a2ab5b0b09-0-4-136 to alice: 2 copies",
+   "burst-1a2ab5b0b09-0-4-136 to bob: 2 copies",
+   "burst-1a2ab5b0b09-0-3-136 to alice: 2 copies",
+   "burst-1a2ab5b0b09-0-4-137 to alice: 2 copies"
+  ],
+  "lost_sample": [],
+  "present_but_never_acknowledged": 1,
+  "refused": 0
+ },
+ "observation": {
+  "acknowledged_recipient_deliveries_lost": 0,
+  "enough_acknowledged_to_mean_something": true,
+  "kills": 6,
+  "kills_the_adapter_could_not_do": 0,
+  "left_in_the_queue": 0
+ }
+}
