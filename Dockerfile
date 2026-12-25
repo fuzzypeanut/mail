@@ -25,6 +25,14 @@ FROM build AS test
 COPY tests/engine/render-fixtures tests/engine/render-fixtures
 RUN target="$(uname -m)-unknown-linux-musl" && CC=musl-gcc cargo test --target "$target" --locked --release
 
+# Test only, for tests/engine-a.sh: the revision the renderer writes for one settings fixture, as the directory
+# /rendered of this stage (docker build --target engine-a-rendered --build-arg FIXTURE=two-organizations .).
+# The renderer writes no file; a test entry point writes what it returns. Nothing of this is in the runtime image.
+FROM test AS engine-a-rendered
+ARG FIXTURE=two-organizations
+RUN target="$(uname -m)-unknown-linux-musl" && MAIL_RENDER_OUT=/rendered MAIL_RENDER_FIXTURE="$FIXTURE" CC=musl-gcc \
+    cargo test --target "$target" --locked --release -- --ignored --exact engine::a::render::tests::write_a_fixture_revision
+
 FROM scratch AS runtime
 COPY --from=build /fp-mail /usr/local/bin/fp-mail
 COPY LICENSE NOTICE THIRD_PARTY_LICENSES.md /usr/share/licenses/fp-mail/

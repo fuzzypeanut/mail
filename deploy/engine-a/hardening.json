@@ -4,13 +4,13 @@
  "requirement": "E-23",
  "engine": "A",
  "status": "provisional",
- "statement": "The hardening profile of each Engine A workload, and the source of the security settings, limits and mounts in the generated Compose file and chart. The platform profile is: not root, a read-only root file system, every capability dropped, no gain of privilege, no published port, a private network only, declared limits. A workload departs from it only by an exception listed here, and tools/engine/definitions.py refuses any exception outside the closed set it knows. Listing an exception approves nothing: the operator of each deployment approves it (owner decision 7). Provisional: measured on the bare images with a minimal or packaged configuration, not with a rendered revision, and to be measured again when the workloads first run one. The limits are starting values, not measured.",
+ "statement": "The hardening profile of each Engine A workload, and the source of the security settings, limits and mounts in the generated Compose file and chart. The platform profile is: not root, a read-only root file system, every capability dropped, no gain of privilege, no published port, a private network only, declared limits. A workload departs from it only by an exception listed here, and tools/engine/definitions.py refuses any exception outside the closed set it knows. Listing an exception approves nothing: the operator of each deployment approves it (owner decision 7). Private keys are operator secrets mounted read-only under /secrets and are never in the revision directory. Provisional: first measured on the bare images with a minimal or packaged configuration; since 2026-12-25 the test harness (tests/engine-a.sh) runs the three workloads under this profile with a rendered revision and compares what the runtime reports with this file. The limits are starting values, not measured.",
  "measured": {
   "date": "2026-12-24",
   "how": "Each image was started alone without a network, with a read-only root file system, every capability dropped and no-new-privileges, with memory file systems on the paths listed under mounts.",
-  "postfix": "As uid 995 (postfix): 'postfix: fatal: the postfix command is reserved for the superuser', and master exits 1. As uid 0 with no capability the start fails at chown of the queue directories. As uid 0 with CHOWN, DAC_OVERRIDE, FOWNER, SETGID and SETUID the master runs as root, every other process as postfix, and a synthetic message is queued and attempted. Without any one of the five the start fails (chown, find, chmod, setuid, setgid).",
-  "dovecot": "Runs as the image's own user vmail (1000). The packaged configuration stops at a TLS key in /etc/dovecot/ssl that this user cannot read, which is a matter of that configuration and not of privilege. Not yet measured with a configuration it accepts.",
-  "rspamd": "Runs as the image's own user _rspamd (11333) and reports healthy with the packaged configuration."
+  "postfix": "As uid 995 (postfix): 'postfix: fatal: the postfix command is reserved for the superuser', and master exits 1. As uid 0 with no capability the start fails at chown of the queue directories. As uid 0 with CHOWN, DAC_OVERRIDE, FOWNER, SETGID and SETUID the master runs as root, every other process as postfix, and a synthetic message is queued and attempted. Without any one of the five the start fails (chown, find, chmod, setuid, setgid). Measured again with a harness revision (2026-12-24, tests/engine-a.sh --measure): on a new empty queue volume the start fails with any one of the five removed; on an initialised queue volume it starts without CHOWN or FOWNER, so the five stay while the workload initialises its own queue.",
+  "dovecot": "Runs as the image's own user vmail (1000) with no capability, with the rendered configuration (2026-12-25, tests/engine-a.sh). Three of the image's programs (anvil, imap-login, lmtp) carry the file capability cap_sys_chroot and can not be executed when every capability is dropped; the rendered configuration starts those three through the image's dynamic loader, which does not consult file capabilities, so no SYS_CHROOT exception is listed and Dovecot runs with none in force and none in its bounding set, on Compose and on K3s.",
+  "rspamd": "Runs as the image's own user _rspamd (11333) and reports healthy with the packaged configuration; with the rendered configuration it runs under this profile unchanged (2026-12-25, tests/engine-a.sh)."
  },
  "workloads": {
   "postfix": {
@@ -41,14 +41,22 @@
      "name": "postfix-queue",
      "path": "/var/spool/postfix",
      "read_only": false,
-     "holds": "The mail queue (PRD 0093, Mail data and state)"
+     "min_free_mib": 225,
+     "holds": "The mail queue (PRD 0093, Mail data and state). Postfix takes no mail while this volume has less free space than one and a half times the maximum message size (measured, pieces 8b and 8d). The renderer accepts a maximum of 150 MiB, so the volume the operator declares must keep at least min_free_mib free."
     },
     {
      "kind": "revision",
      "name": "postfix-revision",
      "path": "/revision",
      "read_only": true,
-     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, not written). Empty until then."
+     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, piece 8c, not written) from what the renderer writes. Empty until then, outside the test harness."
+    },
+    {
+     "kind": "secret",
+     "name": "postfix-tls",
+     "path": "/secrets/tls",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision (PRD 0093, Security; Mail data and state): the server's TLS private key and certificate, key.pem and cert.pem, readable by this workload only. Test keys only in the first slice."
     },
     {
      "kind": "scratch",
@@ -109,7 +117,14 @@
      "name": "dovecot-revision",
      "path": "/revision",
      "read_only": true,
-     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, not written). Empty until then."
+     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, piece 8c, not written) from what the renderer writes. Empty until then, outside the test harness."
+    },
+    {
+     "kind": "secret",
+     "name": "dovecot-tls",
+     "path": "/secrets/tls",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision (PRD 0093, Security; Mail data and state): the server's TLS private key and certificate, key.pem and cert.pem, readable by this workload only. Test keys only in the first slice."
     },
     {
      "kind": "scratch",
@@ -152,7 +167,14 @@
      "name": "rspamd-revision",
      "path": "/revision",
      "read_only": true,
-     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, not written). Empty until then."
+     "holds": "PLACEHOLDER. The configuration revisions of this program, staged by its agent (order step 8, piece 8c, not written) from what the renderer writes. Empty until then, outside the test harness."
+    },
+    {
+     "kind": "secret",
+     "name": "rspamd-dkim",
+     "path": "/secrets/dkim",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision (PRD 0093, Security; Mail data and state): the DKIM private keys, one file NAME.key for each key reference a hosted domain names, readable by this workload only. Test keys only in the first slice."
     },
     {
      "kind": "scratch",

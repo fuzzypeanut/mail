@@ -10,8 +10,11 @@ a closed set below (CLOSED), so that it can not vary with a setting: the command
 variables of the three programs, and the keywords of a value such as "yes" or "encrypt".
 
 The reader also refuses, in the rendered text itself: a network listener at or below port 1023, a Postfix service
-in a chroot or a table that needs compiling, a script that uses an extension it does not require, and a Rspamd
-section for a module the allow-list says is off.
+in a chroot or a table that needs compiling, a script that uses an extension it does not require, a Rspamd
+section for a module the allow-list says is off, a key or certificate read from anywhere but the operator secrets
+the deployment definitions mount (never from the revision), a Dovecot service started by anything but the image's
+loader and that service's own program, and a score that is not one symbol's weight in the group the pinned program
+keeps that symbol in.
 
 Standard library only.
 """
@@ -27,11 +30,35 @@ KEY = r"[a-z0-9._+@-]+"
 CLOSED = {
     "postfix variable": {"$config_directory"},
     "dovecot variable": {"%{user | lower}", "%{user}", "%{user | domain}"},
-    "rspamd variable": {"$PLUGINSDIR", "$RULESDIR/rspamd.lua"},
+    "rspamd variable": {"$PLUGINSDIR"},
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
     "sieve word": {"require": None, "if": None, "anyof": None, "stop": None, "address": None, "header": None, ":is": None, ":matches": None,
                    ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox", "addflag": "imap4flags"},
 }
+# Where a private key or a certificate may be read from: the read-only operator secrets of deploy/engine-a/hardening.json.
+# A revision holds no key, so no setting may name a path inside it for one.
+SECRET_VALUES = {
+    ("postfix", "smtpd_tls_chain_files"): r"/secrets/tls/key\.pem, /secrets/tls/cert\.pem",
+    ("dovecot", "ssl_server_key_file"): r"/secrets/tls/key\.pem",
+    ("dovecot", "ssl_server_cert_file"): r"/secrets/tls/cert\.pem",
+    ("rspamd", "dkim_signing.path"): r'"/secrets/dkim/[a-z0-9]([a-z0-9-]*[a-z0-9])?\.key"',
+}
+# A Dovecot service may be started through the dynamic loader of the pinned image, with its own program and nothing else.
+DOVECOT_EXECUTABLE = "/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/"
+
+
+def secret_value(found, product, name, value, where):
+    """True when the setting is one that names a key. Any other setting that mentions a key path is an error."""
+    pattern = SECRET_VALUES.get((product, name))
+    if pattern is not None:
+        if not re.fullmatch(pattern, value):
+            found.error(where, f"{name} reads a key from {value!r}, which is not the operator secret the definitions mount")
+        return True
+    if re.search(r"/secrets\b|\.pem\b|\.key\b|/revision/(?!current/)", value):
+        found.error(where, f"{name} names a key or a path beside the revision: {value!r}")
+    return False
+
+
 # Postfix parameters whose value is a lookup table, a list of restrictions, or another identifier of the inventory.
 POSTFIX_TABLES = {"virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_sender_login_maps"}
 POSTFIX_FILTERS = {"smtpd_milters", "non_smtpd_milters"}
@@ -100,7 +127,9 @@ def postfix_value(found, name, value, where, tables):
         found.use("postfix", "lookup-table-type", match.group(1), where)
         return match.group(2)
 
-    if name in POSTFIX_TABLES:
+    if secret_value(found, "postfix", name, value, where):
+        pass
+    elif name in POSTFIX_TABLES:
         tables[table(value)] = "plain"
     elif name.endswith("_restrictions"):
         for element in [part.strip() for part in value.split(",")]:
@@ -321,7 +350,13 @@ def dovecot(root, found):
         for variable in re.findall(r"%\{[^}]*\}|%[A-Za-z]|\$[A-Za-z_{]+", value):
             if variable not in CLOSED["dovecot variable"]:
                 found.error(where, f"{name} uses the variable {variable}")
-        if name in DOVECOT_VALUES:
+        if secret_value(found, "dovecot", name, value, where):
+            pass
+        elif name == "service_executable":
+            service = stack[-1] if stack and stack[-1][0] == "service" else (None, None)
+            if value != DOVECOT_EXECUTABLE + str(service[1]) or ("dovecot", "program", service[1]) not in known:
+                found.error(where, f"a service started by {value!r}, which is not the image's loader and that service's own program")
+        elif name in DOVECOT_VALUES:
             for word in value.split():
                 found.use("dovecot", DOVECOT_VALUES[name], word.upper() if name == "auth_mechanisms" else word, where)
         elif name == "service_chroot":
@@ -392,7 +427,7 @@ def rspamd_tree(lines, found):
             else:
                 stack.pop()
             continue
-        section = re.fullmatch(r'(?:([a-z_]+)|"([a-z0-9.-]+)")(?: "([a-z_]+)")? \{', text)
+        section = re.fullmatch(r'(?:([a-z_]+)|"([A-Za-z0-9_.-]+)")(?: "([a-z_]+)")? \{', text)
         if section:
             stack.append((section.group(1) or section.group(2), section.group(3), section.group(2) is not None))
             if tuple(stack) in opened:
@@ -442,6 +477,18 @@ def rspamd(root, found, off):
                 if not match or int(match.group(2)) <= 1023:
                     found.error(where, f"a listener that is not on a port above 1023: {value}")
             continue
+        if top == "group":
+            # One weight of the score table: group "NAME" { symbols { "SYMBOL" { weight = N; } } }, and nothing else.
+            group = sections[0][1]
+            shaped = (len(sections) == 3 and group is not None and sections[1] == ("symbols", None, False) and sections[2][1] is None
+                      and sections[2][2] and re.fullmatch(r"[A-Z][A-Z0-9_]*", sections[2][0]) and key == "weight" and re.fullmatch(r"\d{1,2}", value))
+            if not shaped:
+                found.error(where, "a group that holds something else than the weight of a symbol, a whole number below 100")
+                continue
+            found.use("rspamd", "symbol-group", group, where)
+            found.use("rspamd", "symbol", sections[2][0], where)
+            found.use("rspamd", "packaged-config-key", f"group.{group}.symbols.{sections[2][0]}.weight", where)
+            continue
         if any(label is not None for _, label, _ in sections):
             found.error(where, "a named section outside a worker")
             continue
@@ -457,12 +504,15 @@ def rspamd(root, found, off):
                     continue
                 found.use("rspamd", "module-option", ".".join(path[:2]), where)
                 found.use("rspamd", "module-option", f"{top}.{key}", where)
+                secret_value(found, "rspamd", f"{top}.{key}", value, where)
             else:
                 found.use("rspamd", "module-option", ".".join(path), where)
+                secret_value(found, "rspamd", ".".join(path), value, where)
             continue
         if any(section[2] for section in sections):
             found.error(where, "a quoted section outside a module")
             continue
+        secret_value(found, "rspamd", ".".join(path), value, where)
         resolved = found.first("rspamd", [("option", ".".join(path)), ("packaged-config-key", ".".join(path))], where)
         if resolved == ("option", "options.filters"):
             for module in value.strip('"').split(","):

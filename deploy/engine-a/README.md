@@ -1,6 +1,6 @@
 # Engine A deployment definitions (PRD 0093, not released)
 
-The Compose file and the Helm chart for the three Engine A workloads of [PRD 0093](../../prds/Todo/0093-mail-hosting-engines.md): transport, store and filter. This directory is not an installation instruction and is part of no release. The licence gate of the PRD is closed, one of the three images exists only as a test build, and nothing renders the configuration the programs would read.
+The Compose file and the Helm chart for the three Engine A workloads of [PRD 0093](../../prds/Todo/0093-mail-hosting-engines.md): transport, store and filter. This directory is not an installation instruction and is part of no release. The licence gate of the PRD is closed, one of the three images exists only as a test build, and nothing but a test harness stages the configuration the programs would read.
 
 **What is here**
 
@@ -24,6 +24,8 @@ helm template mail-engine-a OUT/chart --set engine=a \
 
 The same two outputs go through `tools/engine/definitions.py hardening`. A deployment stops when either check fails.
 
-**Placeholder.** Each program reads its configuration from `/revision/current`, on a volume mounted read-only. The renderer and the agents that fill it are not written (PRD 0093, order step 8). Until then the volume is empty and the programs find no configuration.
+**Placeholder.** Each program reads its configuration from `/revision/current`, on a volume mounted read-only. The renderer exists; the agents that fill the volume are not written (PRD 0093, order step 8). Until then only the test harness (`tests/engine-a.sh`) stages a revision, and elsewhere the volume is empty and the programs find no configuration.
 
-**The chart expects** five PersistentVolumeClaims that the operator creates in the release's namespace: `mail-engine-a-postfix-queue`, `mail-engine-a-dovecot-mail`, and one `mail-engine-a-<program>-revision` for each of the three programs.
+**Keys are operator secrets, never part of a revision.** Each workload mounts one secret read-only: Postfix and Dovecot their TLS key and certificate at `/secrets/tls` (`key.pem`, `cert.pem`), Rspamd the DKIM keys at `/secrets/dkim` (`SELECTOR.key`). On Compose these are the named volumes `postfix-tls`, `dovecot-tls` and `rspamd-dkim`, which the operator fills and which the workload cannot write. The checks refuse a secret mounted for writing, any other secret and any host path.
+
+**The chart expects**, created by the operator in the release's namespace: five PersistentVolumeClaims, `mail-engine-a-postfix-queue`, `mail-engine-a-dovecot-mail` and one `mail-engine-a-<program>-revision` for each of the three programs; and three Secrets, `mail-engine-a-postfix-tls`, `mail-engine-a-dovecot-tls` and `mail-engine-a-rspamd-dkim`, with the file names above as keys. The queue claim needs at least 225 MiB free (`min_free_mib` in the profile): Postfix takes no mail with less than one and a half times the largest message size.

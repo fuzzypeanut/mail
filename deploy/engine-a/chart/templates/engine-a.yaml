@@ -3,7 +3,7 @@
 # Do not edit: bash tests/engine.sh fails when this file differs from what the lock generates (PRD 0093 E-34).
 # The content is JSON, which is also YAML, so that the checks read exactly what the deployment tool reads.
 # Not released and not an installation instruction: the licence gate of PRD 0093 is closed.
-# PLACEHOLDER: /revision is filled by the renderer and the agents of PRD 0093 order step 8, which are not written. Until then it is empty, the program finds no configuration and no mail service starts.
+# PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.
 {
  "apiVersion": "networking.k8s.io/v1",
  "kind": "NetworkPolicy",
@@ -80,7 +80,7 @@
    "app.kubernetes.io/name": "mail-engine-a-postfix"
   },
   "annotations": {
-   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the renderer and the agents of PRD 0093 order step 8, which are not written. Until then it is empty, the program finds no configuration and no mail service starts."
+   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts."
   }
  },
  "spec": {
@@ -160,6 +160,11 @@
         "readOnly": true
        },
        {
+        "name": "postfix-tls",
+        "mountPath": "/secrets/tls",
+        "readOnly": true
+       },
+       {
         "name": "scratch-tmp",
         "mountPath": "/tmp",
         "readOnly": false
@@ -185,6 +190,13 @@
       "persistentVolumeClaim": {
        "claimName": "mail-engine-a-postfix-revision",
        "readOnly": true
+      }
+     },
+     {
+      "name": "postfix-tls",
+      "secret": {
+       "secretName": "mail-engine-a-postfix-tls",
+       "defaultMode": 288
       }
      },
      {
@@ -235,7 +247,7 @@
    "app.kubernetes.io/name": "mail-engine-a-dovecot"
   },
   "annotations": {
-   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the renderer and the agents of PRD 0093 order step 8, which are not written. Until then it is empty, the program finds no configuration and no mail service starts."
+   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts."
   }
  },
  "spec": {
@@ -308,6 +320,11 @@
         "readOnly": true
        },
        {
+        "name": "dovecot-tls",
+        "mountPath": "/secrets/tls",
+        "readOnly": true
+       },
+       {
         "name": "scratch-tmp",
         "mountPath": "/tmp",
         "readOnly": false
@@ -333,6 +350,13 @@
       "persistentVolumeClaim": {
        "claimName": "mail-engine-a-dovecot-revision",
        "readOnly": true
+      }
+     },
+     {
+      "name": "dovecot-tls",
+      "secret": {
+       "secretName": "mail-engine-a-dovecot-tls",
+       "defaultMode": 288
       }
      },
      {
@@ -383,7 +407,7 @@
    "app.kubernetes.io/name": "mail-engine-a-rspamd"
   },
   "annotations": {
-   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the renderer and the agents of PRD 0093 order step 8, which are not written. Until then it is empty, the program finds no configuration and no mail service starts."
+   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts."
   }
  },
  "spec": {
@@ -451,6 +475,11 @@
         "readOnly": true
        },
        {
+        "name": "rspamd-dkim",
+        "mountPath": "/secrets/dkim",
+        "readOnly": true
+       },
+       {
         "name": "scratch-tmp",
         "mountPath": "/tmp",
         "readOnly": false
@@ -469,6 +498,13 @@
       "persistentVolumeClaim": {
        "claimName": "mail-engine-a-rspamd-revision",
        "readOnly": true
+      }
+     },
+     {
+      "name": "rspamd-dkim",
+      "secret": {
+       "secretName": "mail-engine-a-rspamd-dkim",
+       "defaultMode": 288
       }
      },
      {

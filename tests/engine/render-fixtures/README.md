@@ -11,5 +11,6 @@ Each directory is one set of settings and the revision the Engine A renderer (`s
 - `settings.json` is the input. `expected/` is the output, byte for byte, and `expected/revision.sha256` is its hash.
 - The unit tests fail when the renderer writes anything else. After a deliberate change to the template, `bash tools/engine-render-fixtures.sh` writes the trees again; review the difference before committing it.
 - `bash tests/engine-render.sh` gives every `expected/` tree to the pinned Postfix, Dovecot and Rspamd, and `bash tests/parity.sh` compares it with the allow-list.
+- `bash tests/engine-a.sh` runs the `two-organizations` revision in the Engine A harness. For that the fixture has `accounts.txt`, the synthetic credentials of its mailboxes that have one, and `senders.txt`, its blocked senders and where each recipient's copy must be filed. The revision is written by a test entry point with the file modes the renderer states, which git does not keep; the harness compares it with `expected/`.
 
 Everything is synthetic. The names are under `.test`. The credential hashes were made in the pinned Dovecot from the text `synthetic-credential-` followed by the local part of the address (`synthetic-credential-olivia`), which the check uses to verify them; they open nothing. No key is here: a DKIM key is named, never held.
