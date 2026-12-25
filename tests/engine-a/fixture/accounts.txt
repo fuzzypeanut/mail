@@ -1,7 +1,0 @@
-# Synthetic mailboxes of the Engine A harness fixture: address, credential, organization. Reserved .test names only;
-# these exist nowhere else and open nothing. The credential is the text the hash in revision/dovecot/passwd was made
-# from in the pinned Dovecot ("doveadm pw -s ARGON2ID"), by the convention of the renderer's fixtures.
-olivia@example.test synthetic-credential-olivia org-first
-liam@example.test synthetic-credential-liam org-first
-noah@second.test synthetic-credential-noah org-second
-ava@second.test synthetic-credential-ava org-second

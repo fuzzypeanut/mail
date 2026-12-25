@@ -553,12 +553,20 @@ def rspamd(baseline, raw):
             inv.add("packaged-config-key", path, src_static)
     # PRD 0093 E-4 (order step 8b): the key paths of the worker, actions and modules sections of the packaged configuration.
     # The help above does not report every key of these sections: the listen address of a worker is one it leaves out.
+    # The group sections were added for the score table of Engine A: the help names a group's two limits and not the
+    # keys that give a symbol its weight. Group and symbol names are part of a path. No weight or description is read.
     src = inv.source("configdump-core-sections", "rspamadm configdump -C (key paths the packaged configuration sets in its "
-                     "actions, modules and worker sections, worker and upstream names included; values are not recorded)")
+                     "actions, group, modules and worker sections, with the names of workers, upstreams, groups and "
+                     "symbols; values are not recorded)")
     core = json.loads(read(raw, "configdump.json"))
     for section in ("actions", "modules"):
         expect(isinstance(core.get(section), dict), f"rspamd: the packaged configuration has no {section} section")
         for path in key_paths(core[section], section):
+            inv.add("packaged-config-key", path, src)
+    expect(isinstance(core.get("group"), list) and core["group"], "rspamd: the packaged configuration has no group section")
+    for group in core["group"]:
+        expect(isinstance(group, dict), "rspamd: unexpected group section in the packaged configuration")
+        for path in key_paths(group, "group"):
             inv.add("packaged-config-key", path, src)
     expect(isinstance(core.get("worker"), list) and core["worker"], "rspamd: the packaged configuration has no worker section")
     for worker in core["worker"]:
