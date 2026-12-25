@@ -14,6 +14,7 @@ python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404
 greenmail=greenmail/standalone@sha256:d556b8c7df01ba04a0e0f67dacab2c5f75a61207a51774e0654c179b83a671e1
 dovecot=dovecot/dovecot@sha256:3fe299453447826694a42f7bb04b8ea12bc36bbc353fac154df05a0e7d6eaf48
 authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or run bash tests/compat.sh}
+# FP_TEST_MAIL_UNIT_IMAGE: the Dockerfile's test target, for the tests that need this PostgreSQL. The service suite only.
 mail=${FP_TEST_MAIL_IMAGE:?Set FP_TEST_MAIL_IMAGE, or run bash tests/compat.sh}
 phases=${FP_TEST_PHASES:-all}
 tests="$PWD/tests"
@@ -190,6 +191,40 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+# PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
+# double as the engine; and migration 0016 over the schema before it, as the migration role in a schema of its own.
+# The image is the Dockerfile's test target, which holds the compiled tests.
+hosting_tests() {
+    docker run --rm --network "$network" -v "$root/client:/fixture:ro" -v "$root/dovecot-exchange:/exchange" -e FP_MAIL_TEST_BUNDLE=/fixture \
+        -e FP_MAIL_TEST_MIGRATION_URL_FILE=/fixture/mail-migration -e FP_MAIL_TEST_DOVECOT_EXCHANGE=/exchange \
+        "${FP_TEST_MAIL_UNIT_IMAGE:?Set FP_TEST_MAIL_UNIT_IMAGE, or run bash tests/compat.sh}" \
+        sh -ec 'CC=musl-gcc cargo test --target "$(uname -m)-unknown-linux-musl" --locked --offline --release "$@"' sh "$@" 2>&1
+}
+# hosting_ran COUNT TEST-ARGUMENTS: the tests pass, and as many as expected ran.
+hosting_ran() {
+    local expected=$1 output
+    shift
+    output=$(hosting_tests "$@") || { echo "$output" | tail -60; echo 'FAIL the hosting state tests (PRD 0093)'; exit 1; }
+    grep -q "^test result: ok. $expected passed; 0 failed; 0 ignored" <<<"$output" || { echo "$output" | tail -20; echo "FAIL the hosting state tests did not all run: $*"; exit 1; }
+}
+mkdir "$root/dovecot-exchange"
+chmod 0777 "$root/dovecot-exchange"
+hosting_ran 7 hosting -- --ignored --skip pinned_dovecot
+# The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
+# made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
+engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
+grep -qF "\"image\": \"$engine_dovecot\"" parity/baseline.json || { echo 'FAIL the Dovecot image here is not the one pinned in parity/baseline.json'; exit 1; }
+hosting_ran 1 hosting::tests::pinned_dovecot_is_given_a_hash_of_this_layer -- --ignored --exact
+docker run --rm --network none --entrypoint /bin/sh -v "$root/dovecot-exchange:/exchange" -v "$tests/hosting-dovecot.sh:/hosting-dovecot.sh:ro" \
+    "$engine_dovecot" /hosting-dovecot.sh
+hosting_ran 1 hosting::tests::pinned_dovecot_wrote_a_hash_that_this_layer_accepts -- --ignored --exact
+echo "PASS PRD 0093: the pinned Dovecot ($engine_dovecot) verifies an Argon2id hash of the hosting layer for its secret and for no other, and the layer verifies a hash that Dovecot made"
+for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_organization_domain_id_fkey' 'ALTER TABLE hosted_domain DROP CONSTRAINT hosted_domain_pkey' \
+    'DROP TABLE hosted_delivery' 'ALTER TABLE hosting_revision ADD COLUMN extra integer' 'ALTER TABLE mail_audit DROP COLUMN revision'; do
+    if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
+done
+[ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), a refusal writes nothing, one audit record without content for each operation (E-17), revocation through the engine (E-16), pending never active, nothing without an engine (E-1), and migration 0016 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1

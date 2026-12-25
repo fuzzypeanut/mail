@@ -3,7 +3,7 @@
  "prd": "0093",
  "requirement": "E-34",
  "engine": "A",
- "statement": "The only source of Engine A image references (PRD 0093, engine image lock). A published entry is deployed by its repository and the digest of the image manifest for the processor type, never by a tag. baseline_index is the digest parity/baseline.json pins, under which the registry lists that manifest. A test-built entry has fixed build inputs and no digest: it is deployed only in a test, by the digest in that run's image record. Postfix stays test-built until the licence review passes (owner decision 2), and no release may carry Engine A while any entry is test-built or the review is not approved. tools/engine/images.py checks this file against parity/baseline.json and parity/engine-licences. It approves nothing.",
+ "statement": "The only source of Engine A image references (PRD 0093, engine image lock). A published entry is deployed by its repository and the digest of the image manifest for the processor type, never by a tag. baseline_index is the digest parity/baseline.json pins, under which the registry lists that manifest. A test-built entry has fixed build inputs and no digest: it is deployed only in a test, by the digest in that run's image record. Postfix stays test-built until the licence review passes (owner decision 2). The entry agent is not a workload: it is FuzzyPeanut's own program, one static binary built by one stage of this repository's Dockerfile from the source files listed with their hashes, installed beside each program and admitted only as that install step; it is test-built, and provisional (order step 8, 8c). No release may carry Engine A while any entry is test-built or the review is not approved. tools/engine/images.py checks this file against parity/baseline.json, parity/engine-licences and the agent's source files. It approves nothing.",
  "platforms": [
   "linux/amd64"
  ],
@@ -43,6 +43,23 @@
    "baseline_index": "sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8",
    "manifests": {
     "linux/amd64": "sha256:4ba41c2d0f8534945f8c49bd5dc297cd751ec18959892294b38a5015fb995eeb"
+   }
+  },
+  "agent": {
+   "state": "test-built",
+   "first_party": true,
+   "build": {
+    "build_file": "Dockerfile",
+    "target": "engine-a-agent",
+    "sources": {
+     "Cargo.toml": "ede9d8dcbfca84135be6238bb335813d10305608721c92664252ec6419b0c616",
+     "Cargo.lock": "94799a8317694dc26b0e074f6fa73a02efe87d91b30257d0aad793caee596b7c",
+     "Dockerfile": "4724706da8f13fb2ebbc167dd304600e1badb8cb320c570f265003578b54ef95",
+     "src/bin/fp-mail-engine-agent.rs": "5d214f65561c97f5bfc73be0c2b21dbdb510b5261976ca1453333c88b6df7d09",
+     "src/engine/a/agent/main.rs": "2dba592b9fab6a9bdb8f9464bb7e00aceb0366adfc52feb3c585db0ed97543d3",
+     "src/engine/a/wire.rs": "5dc55e358197dab2428938866d939e99f57608eaffebde6189ce1b35b10d3965"
+    },
+    "inputs_sha256": "1ca7f8a592397d8f3d5caafb3e9466424c6fb78de5c8ba137eaabcfa00a1a099"
    }
   }
  }

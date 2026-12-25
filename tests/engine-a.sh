@@ -9,7 +9,7 @@
 #   bash tests/engine-a.sh --measure   also measures Postfix with each of its five capabilities removed (about 3 minutes)
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
 #                                      smoke cases there, with test-only pods and policies (tests/engine-a/helm.sh)
-#   bash tests/engine-a.sh --keep      leaves the harness running and says how to stop it
+#   bash tests/engine-a.sh --keep      leaves the harness running, also after a failure, and says how to stop it
 #   ENGINE_A_FIXTURE=NAME              the settings fixture to render (tests/engine/render-fixtures/NAME, which must
 #                                      have an accounts.txt; default two-organizations)
 #   ENGINE_A_REVISION=DIRECTORY        a revision directory to run instead of rendering one, as the renderer's writer
@@ -46,11 +46,12 @@ senders=$work/senders.txt
 cat "$(dirname "$accounts")/senders.txt" >"$senders" 2>/dev/null || : >"$senders"
 export ENGINE_A_ID=$id ENGINE_A_STATE=$work/state ENGINE_A_ACCOUNTS=$accounts ENGINE_A_SENDERS=$senders
 user="$(id -u):$(id -g)"
-started=
+started= flusher=
 cleanup() {
   code=$?
+  [ -z "$flusher" ] || kill "$flusher" 2>/dev/null || true
   if [ -n "$started" ] && [ "$code" != 0 ]; then bash "$harness" logs 30 2>&1 | grep -v 'no score registered' | tail -120 >&2 || true; fi
-  if [ -n "$keep" ] && [ "$code" = 0 ]; then
+  if [ -n "$keep" ]; then
     echo "KEPT the harness is still up. Stop it with: ENGINE_A_ID=$id ENGINE_A_STATE=$work/state bash $harness down && rm -rf $work"
     return
   fi
@@ -59,7 +60,7 @@ cleanup() {
     [ -d "$refusal" ] && ENGINE_A_ID="$id$(basename "$refusal" | tr -d -)" ENGINE_A_STATE=$refusal ENGINE_A_OVERRIDE='' bash "$harness" down || true
   done
   docker rm -f "$id-rendered" >/dev/null 2>&1 || true
-  docker image rm "$id-rendered:test" >/dev/null 2>&1 || true
+  docker image rm "$id-rendered:test" "$id-live:test" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -170,6 +171,48 @@ if [ -n "$measure" ]; then
   bash tests/engine-a/measure.sh
   smoke receive-in-each-organization reply-reaches-the-peer-signed >/dev/null
 fi
+
+# Piece 8c: Mail's own adapter drives the engine through the agents. From here on the revision in force is one Mail
+# rendered and the agents staged; the revision the harness restored at the start (revision 0) is replaced.
+bash "$harness" control
+docker build -q --target engine-a-live -t "$id-live:test" . >"$work/live.txt" 2>&1 || { tail -40 "$work/live.txt" >&2; fail "Mail's test binary could not be built"; }
+export ENGINE_A_MAIL_IMAGE=$id-live:test
+live() { # one live case of src/engine/a/live.rs, then NAME=value settings for it
+  bash "$harness" mail "engine::a::live::$1" "${@:2}" >"$work/state/out/live-$1.txt" 2>&1 \
+    || { tail -60 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 failed"; }
+  grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$work/state/out/live-$1.txt" || { tail -20 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 did not run"; }
+}
+value() { # value FILE KEY...: one value of a live case's result
+  docker run --rm --network none --user "$user" -v "$work/state/out/live:/live:ro" "$python" python -I -c '
+import json, sys
+found = json.load(open("/live/" + sys.argv[1] + ".json"))
+for key in sys.argv[2:]: found = found[int(key)] if isinstance(found, list) else found[key]
+print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
+}
+live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
+echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
+live a_revision_the_checker_refuses_is_not_switched
+echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
+live revocation_ends_an_open_session_within_the_bound
+echo "PASS revoking a credential, and disabling a mailbox, ended two open IMAP sessions (one in IDLE) and refused a new sign-in within 5 seconds, measured from the request: $(value revocation); the confirmation Mail recorded is what the store's agent reported afterwards (E-16, E-8)"
+contract_fails=${ENGINE_A_CONTRACT_FAILS-$(cat tests/engine-a/contract-fails.txt | grep -v '^#' | paste -sd'|')}
+live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
+echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); failed: $(value contract failed)"
+echo "PASS the contract fixtures ran to their end against Engine A through a witness that reads mailboxes over IMAP and the synthetic peer's received mail: $(value contract passed | grep -o '",' | grep -c . | awk '{print $1+1}') scenarios passed, 2 were refused as unsupported (aliases, quotas), and the scenarios that failed are exactly those listed in tests/engine-a/contract-fails.txt (E-2: not met while that list is not empty)"
+# The transport retries what a part did not take while it reloaded; the queue is flushed while the burst runs.
+( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+flusher=$!
+live a_switch_during_a_delivery_burst_loses_no_acknowledged_mail
+kill "$flusher" 2>/dev/null || true
+wait "$flusher" 2>/dev/null || true
+flusher=
+echo "PASS revisions were switched while mail kept arriving: $(value burst) (no acknowledged message is missing; deliveredTwice counts messages the store kept and then answered with a temporary error while it reloaded, which the transport delivered again: reported, not refused)"
+left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the live cases"
+bash "$harness" staged 3
+bash "$harness" kill all
+bash "$harness" control
+bash "$harness" profile >/dev/null
+echo "PASS after SIGKILL of all three workloads each agent starts its program again with the revision Mail put in force, and reports it; the hardening profile still holds"
 if [ -n "$helm" ]; then bash tests/engine-a/helm.sh; fi
 bash "$harness" isolation
 

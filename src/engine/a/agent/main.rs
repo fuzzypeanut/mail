@@ -1,0 +1,407 @@
+//! The Engine A agent (PRD 0093, "Configuration is generated only by Mail", steps 4 to 6): one small first-party
+//! program beside each of Postfix, Dovecot and Rspamd. It holds no upstream code. The pinned images are not changed:
+//! this one static binary is copied into a read-only volume of the workload (`install`) and is the workload's first
+//! process (`run PROGRAM`), which starts the program once a revision is in force and stops with it.
+//!
+//! What it does is the closed set of verbs in `wire.rs`: report, stage (fetch and check), switch, discard, and for
+//! the store the sessions of one user, for the transport the size of the queue. It has no shell and takes no command:
+//! every program it runs is one of the constants below, with at most a staged revision's own directory or a checked
+//! user name as an argument. It never opens a mailbox, a message or a queue file. It listens on one port of the
+//! engine's private network, inside TLS 1.3, and answers only a client whose certificate the operator's CA issued
+//! for Mail's name.
+//!
+//! Provisional, all of it: PRD 0093, order step 8, "8c: the agents and the revision protocol" lists each choice.
+
+#[path = "../wire.rs"]
+mod wire;
+
+use std::{collections::BTreeMap, fs, io::{Read, Write}, net::{TcpListener, TcpStream}, os::unix::{fs::{PermissionsExt, symlink}, process::CommandExt}, path::{Path, PathBuf},
+    process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned, pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject}, server::WebPkiClientVerifier};
+use wire::{Answer, Named, Request, State, Why};
+
+const NAME: &str = "fp-mail-engine-agent";
+/// Where the workload mounts its revision volume, and the operator secret with this agent's key, its certificate
+/// and the CA that issued Mail's.
+const REVISION: &str = "/revision";
+const SECRET: &str = "/secrets/agent";
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/dovecot/bin:/dovecot/sbin";
+/// The staged revision's own directory for this program, in a checker's arguments.
+const STAGED: &str = "{staged}";
+/// A user name, in the arguments of the store's session commands. Always one whole argument, after `wire::is_user`.
+const USER: &str = "{user}";
+
+// What each workload ran before there was an agent, unchanged (deploy/engine-a/hardening.json, "program").
+const START_POSTFIX: &[&str] = &["postfix", "-c", "/revision/current/postfix", "start-fg"];
+const START_DOVECOT: &[&str] = &["/dovecot/sbin/dovecot", "-F", "-c", "/revision/current/dovecot/dovecot.conf"];
+const START_RSPAMD: &[&str] = &["/usr/bin/rspamd", "-f", "-c", "/revision/current/rspamd/rspamd.conf"];
+
+/// A fixed command, and whether anything it writes to its error stream is a refusal (the two checkers that report a
+/// setting they do not know as a warning and still exit with 0).
+struct Fixed { command: &'static [&'static str], silent: bool }
+
+struct Program {
+    name: &'static str,
+    start: &'static [&'static str],
+    /// The program's own checkers, run on a staged revision before it may be switched to.
+    checks: &'static [Fixed],
+    /// How the running program is made to read `current` again. None: its main process is sent SIGHUP.
+    reload: Option<&'static [&'static str]>,
+}
+
+const PROGRAMS: [Program; 3] = [
+    Program { name: "postfix", start: START_POSTFIX, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), checks: &[
+        Fixed { command: &["postconf", "-c", STAGED, "-n"], silent: true },
+        Fixed { command: &["postconf", "-c", STAGED, "-M"], silent: true },
+        Fixed { command: &["postfix", "-c", STAGED, "check"], silent: false },
+    ] },
+    Program { name: "dovecot", start: START_DOVECOT, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), checks: &[
+        Fixed { command: &["doveconf", "-c", "{staged}/dovecot.conf", "-n"], silent: true },
+    ] },
+    Program { name: "rspamd", start: START_RSPAMD, reload: None, checks: &[
+        Fixed { command: &["rspamadm", "configtest", "-c", "{staged}/rspamd.conf"], silent: false },
+    ] },
+];
+// The store only. The agent reads a count and an exit code, never what a session holds.
+const SESSIONS_END: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "kick", USER];
+const SESSIONS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "-f", "tab", "who", USER];
+const SIGN_IN: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "auth", "lookup", USER];
+// The transport only. One line for each queued message; the agent counts the lines.
+const QUEUE: &[&str] = &["postqueue", "-c", "/revision/current/postfix", "-j"];
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop(_: libc::c_int) { STOP.store(true, Ordering::SeqCst) }
+
+fn log(text: &str) { eprintln!("{NAME}: {text}") }
+
+/// Runs one fixed command to its end, for at most a minute. Its output never leaves the workload: the error stream
+/// goes to the workload's own log, and only the exit code and, for a count, the number of lines are used.
+fn fixed(command: &[&str], replace: (&str, &str), silent: bool) -> Option<(bool, Vec<u8>)> {
+    let arguments: Vec<String> = command.iter().map(|argument| argument.replace(replace.0, replace.1)).collect();
+    let mut child = Command::new(&arguments[0]).args(&arguments[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|error| log(&format!("{} could not be run: {error}", command[0]))).ok()?;
+    let (mut out, mut err) = (child.stdout.take()?, child.stderr.take()?);
+    let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = out.read_to_end(&mut bytes); bytes });
+    let errors = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = err.read_to_end(&mut bytes); bytes });
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            _ => { let _ = child.kill(); let _ = child.wait(); log(&format!("{} did not end", command[0])); return None }
+        }
+    };
+    let (output, errors) = (reader.join().ok()?, errors.join().ok()?);
+    if !errors.is_empty() { let _ = std::io::stderr().write_all(&errors); }
+    Some((status.success() && !(silent && !errors.is_empty()), output))
+}
+
+fn digest_of(directory: &Path) -> Option<String> {
+    fn walk(directory: &Path, prefix: &str, found: &mut BTreeMap<String, Vec<u8>>) -> Option<()> {
+        for entry in fs::read_dir(directory).ok()? {
+            let entry = entry.ok()?;
+            let (name, kind) = (entry.file_name().into_string().ok()?, entry.file_type().ok()?);
+            let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if kind.is_dir() { walk(&entry.path(), &path, found)? } else if kind.is_file() { found.insert(path, fs::read(entry.path()).ok()?); } else { return None }
+        }
+        Some(())
+    }
+    let mut found = BTreeMap::new();
+    walk(directory, "", &mut found)?;
+    Some(wire::digest(found.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))))
+}
+
+struct Agent { program: &'static Program, root: PathBuf, child: Option<u32>, loaded: Option<Named> }
+
+impl Agent {
+    fn revisions(&self) -> PathBuf { self.root.join("revisions") }
+    fn directory(&self, named: (u64, &str)) -> PathBuf { self.revisions().join(if named.0 == 0 { named.1.to_owned() } else { format!("{}-{}", named.0, named.1) }) }
+
+    /// A revision directory by its name: `NUMBER-HASH` as this agent staged it, or `HASH` alone as an operator restored
+    /// it into the volume (revision 0). The hash of its files is the one recorded beside them when it was staged.
+    fn named(&self, name: &str) -> Option<Named> {
+        let (revision, hash) = match name.split_once('-') { Some((number, hash)) => (number.parse::<u64>().ok().filter(|n| *n > 0 && n.to_string() == number)?, hash), None => (0, name) };
+        if !wire::is_hash(hash) { return None }
+        let directory = self.revisions().join(name);
+        let part = match fs::read_to_string(directory.join("part.sha256")) { Ok(part) => part.trim().to_owned(), Err(_) if revision == 0 => digest_of(&directory.join(self.program.name))?, Err(_) => return None };
+        wire::is_hash(&part).then(|| Named { revision, hash: hash.to_owned(), part })
+    }
+    fn current(&self) -> Option<Named> {
+        let target = fs::read_link(self.root.join("current")).ok()?;
+        self.named(target.strip_prefix("revisions").ok()?.to_str()?)
+    }
+    fn intact(&self, named: &Named) -> bool { digest_of(&self.directory((named.revision, &named.hash)).join(self.program.name)).is_some_and(|found| found == named.part) }
+
+    fn state(&self) -> State {
+        let current = self.current();
+        let mut staged: Vec<Named> = fs::read_dir(self.revisions()).into_iter().flatten().flatten()
+            .filter_map(|entry| self.named(entry.file_name().to_str()?)).filter(|named| Some(named) != current.as_ref()).collect();
+        staged.sort_by(|a, b| (a.revision, &a.hash).cmp(&(b.revision, &b.hash)));
+        State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
+            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged }
+    }
+
+    fn start(&mut self) -> bool {
+        let spawned = Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn();
+        match spawned {
+            Ok(child) => { self.child = Some(child.id()); log(&format!("started {}", self.program.name)); true }
+            Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
+        }
+    }
+
+    /// Collects every process that ended. True if the program's main process is among them.
+    fn reap(&mut self) -> bool {
+        let mut ended = false;
+        loop {
+            let mut status = 0;
+            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if pid <= 0 { return ended }
+            if Some(pid as u32) == self.child { self.child = None; self.loaded = None; ended = true; }
+        }
+    }
+
+    fn reload(&mut self) -> bool {
+        let Some(child) = self.child else { return false };
+        match self.program.reload {
+            Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
+            None => unsafe { libc::kill(child as libc::pid_t, libc::SIGHUP) == 0 },
+        }
+    }
+
+    fn point(&self, name: Option<&Path>) -> bool {
+        let (next, current) = (self.root.join("current.next"), self.root.join("current"));
+        let _ = fs::remove_file(&next);
+        let done = match name { Some(name) => symlink(Path::new("revisions").join(name), &next).and_then(|_| fs::rename(&next, &current)), None => fs::remove_file(&current) };
+        done.and_then(|_| fs::File::open(&self.root)?.sync_all()).map_err(|error| log(&format!("current could not be switched: {error}"))).is_ok()
+    }
+
+    fn stage(&self, revision: u64, hash: &str, part: &str, files: &[wire::File]) -> Result<(), Why> {
+        if revision == 0 || !wire::is_hash(hash) || !wire::is_hash(part) || files.is_empty() || files.len() > wire::FILES_MOST { return Err(Why::Malformed) }
+        let mut decoded = BTreeMap::new();
+        for file in files {
+            if !wire::is_path(&file.path) { return Err(Why::Unsafe) }
+            let bytes = STANDARD.decode(&file.content).map_err(|_| Why::Malformed)?;
+            // A key is an operator secret and is never part of a revision.
+            if bytes.windows(10).any(|window| window == b"-----BEGIN") { return Err(Why::Unsafe) }
+            if decoded.insert(file.path.as_str(), bytes).is_some() { return Err(Why::Malformed) }
+        }
+        if wire::digest(decoded.iter().map(|(path, bytes)| (*path, bytes.as_slice()))) != part { return Err(Why::HashMismatch) }
+        let end = self.directory((revision, hash));
+        if end.exists() {
+            if self.named(end.file_name().and_then(|name| name.to_str()).unwrap_or_default()).is_some_and(|named| named.part == part && self.intact(&named)) { return Ok(()) }
+            if self.current().is_some_and(|current| current.revision == revision && current.hash == hash) { return Err(Why::InForce) }
+            fs::remove_dir_all(&end).map_err(|_| Why::Failed)?;
+        }
+        let incoming = self.revisions().join(format!(".incoming-{revision}-{hash}"));
+        let _ = fs::remove_dir_all(&incoming);
+        let written = (|| -> std::io::Result<()> {
+            let home = incoming.join(self.program.name);
+            fs::create_dir_all(&home)?;
+            for directory in [&self.revisions(), &incoming, &home] { fs::set_permissions(directory, fs::Permissions::from_mode(wire::DIRECTORY_MODE))?; }
+            for (path, bytes) in &decoded {
+                let target = home.join(path);
+                let mut parent = target.parent().expect("a file has a directory").to_path_buf();
+                fs::create_dir_all(&parent)?;
+                while parent != home { fs::set_permissions(&parent, fs::Permissions::from_mode(wire::DIRECTORY_MODE))?; parent.pop(); }
+                let mut file = fs::File::create(&target)?;
+                file.write_all(bytes)?;
+                file.set_permissions(fs::Permissions::from_mode(wire::file_mode(self.program.name)))?;
+                file.sync_all()?;
+            }
+            fs::write(incoming.join("part.sha256"), format!("{part}\n"))?;
+            fs::set_permissions(incoming.join("part.sha256"), fs::Permissions::from_mode(0o644))
+        })();
+        let checked = written.map_err(|error| { log(&format!("revision {revision} could not be written: {error}")); Why::Failed }).and_then(|_| {
+            let staged = incoming.join(self.program.name);
+            for check in self.program.checks {
+                match fixed(check.command, (STAGED, staged.to_str().ok_or(Why::Failed)?), check.silent) {
+                    Some((true, _)) => {}
+                    Some((false, _)) => { log(&format!("{} refused revision {revision}", check.command[0])); return Err(Why::CheckRefused) }
+                    None => return Err(Why::Failed),
+                }
+            }
+            fs::rename(&incoming, &end).and_then(|_| fs::File::open(self.revisions())?.sync_all()).map_err(|_| Why::Failed)
+        });
+        if checked.is_err() { let _ = fs::remove_dir_all(&incoming); }
+        checked
+    }
+
+    fn switch(&mut self, revision: u64, hash: &str) -> Result<(), Why> {
+        if !wire::is_hash(hash) { return Err(Why::Malformed) }
+        let directory = self.directory((revision, hash));
+        let name = PathBuf::from(directory.file_name().ok_or(Why::Malformed)?);
+        let named = self.named(name.to_str().ok_or(Why::Malformed)?).filter(|_| revision > 0).ok_or(Why::NotStaged)?;
+        if !self.intact(&named) { return Err(Why::HashMismatch) }
+        if self.loaded.as_ref() == Some(&named) && self.current().as_ref() == Some(&named) && self.child.is_some() { return Ok(()) }
+        let before = fs::read_link(self.root.join("current")).ok().and_then(|target| target.strip_prefix("revisions").ok().map(Path::to_path_buf));
+        if !self.point(Some(&name)) { return Err(Why::Failed) }
+        let loaded = if self.child.is_some() { self.reload() } else {
+            // The first revision of this volume, or the program is down: it starts with what is in force now.
+            self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
+        };
+        if loaded {
+            log(&format!("revision {revision} {hash} is in force"));
+            self.loaded = Some(named);
+            return Ok(())
+        }
+        // The one before stays in force, and is reported as such.
+        log(&format!("{} did not take revision {revision}; the one before stays in force", self.program.name));
+        self.point(before.as_deref());
+        if self.child.is_some() && before.is_some() { self.reload(); }
+        Err(Why::NotLoaded)
+    }
+
+    fn discard(&self, revision: u64, hash: &str) -> Result<(), Why> {
+        if revision == 0 || !wire::is_hash(hash) { return Err(Why::Malformed) }
+        if self.current().is_some_and(|current| current.revision == revision && current.hash == hash) { return Err(Why::InForce) }
+        let directory = self.directory((revision, hash));
+        if !directory.is_dir() { return Err(Why::NotStaged) }
+        fs::remove_dir_all(directory).map_err(|_| Why::Failed)
+    }
+
+    fn answer(&mut self, request: Request) -> Answer {
+        let (mut sessions, mut sign_in, mut queued) = (None, None, None);
+        let store = |user: &str| if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else if !wire::is_user(user) { Err(Why::Malformed) } else if self.child.is_none() { Err(Why::Failed) } else { Ok(()) };
+        let count = |user: &str| fixed(SESSIONS, (USER, user), false).filter(|(done, _)| *done).map(|(_, output)| {
+            String::from_utf8_lossy(&output).lines().skip(1).filter_map(|line| line.split('\t').nth(1)?.parse::<u32>().ok()).sum::<u32>()
+        }).ok_or(Why::Failed);
+        let done = match &request {
+            Request::Report {} => Ok(()),
+            Request::Stage { revision, hash, part, files } => self.stage(*revision, hash, part, files),
+            Request::Switch { revision, hash } => self.switch(*revision, hash),
+            Request::Discard { revision, hash } => self.discard(*revision, hash),
+            Request::EndSessions { user } => store(user).and_then(|_| {
+                // The command answers with a failure when the user has no session, which is what is wanted: the count decides.
+                fixed(SESSIONS_END, (USER, user), false).ok_or(Why::Failed)?;
+                sessions = Some(count(user)?);
+                Ok(())
+            }),
+            Request::Sessions { user } => store(user).and_then(|_| {
+                sessions = Some(count(user)?);
+                sign_in = Some(fixed(SIGN_IN, (USER, user), false).ok_or(Why::Failed)?.0);
+                Ok(())
+            }),
+            Request::Queue {} => if self.program.name != "postfix" { Err(Why::NotThisProgram) } else if self.child.is_none() { Err(Why::Failed) } else {
+                fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| queued = Some(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed)
+            },
+        };
+        Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued }
+    }
+
+    /// One connection: the handshake, the client's name, one request, one answer.
+    fn serve(&mut self, tcp: TcpStream, tls: &Arc<ServerConfig>) -> Result<(), String> {
+        let wrong = |error: &dyn std::fmt::Display| error.to_string();
+        tcp.set_nonblocking(false).map_err(|e| wrong(&e))?;
+        for set in [tcp.set_read_timeout(Some(Duration::from_secs(20))), tcp.set_write_timeout(Some(Duration::from_secs(20)))] { set.map_err(|e| wrong(&e))?; }
+        let mut stream = StreamOwned::new(ServerConnection::new(tls.clone()).map_err(|e| wrong(&e))?, tcp);
+        while stream.conn.is_handshaking() { stream.conn.complete_io(&mut stream.sock).map_err(|e| wrong(&e))?; }
+        // The CA's signature was checked in the handshake. The name keeps out every other certificate of that CA,
+        // another agent's above all.
+        let certificate = stream.conn.peer_certificates().and_then(|chain| chain.first()).ok_or("no client certificate")?;
+        let parsed = rustls::server::ParsedCertificate::try_from(certificate).map_err(|e| wrong(&e))?;
+        rustls::client::verify_server_name(&parsed, &ServerName::try_from(wire::MAIL_NAME).map_err(|e| wrong(&e))?).map_err(|_| "the client's certificate is not Mail's")?;
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).map_err(|e| wrong(&e))?;
+        let mut document = vec![0; wire::framed(length).ok_or("a frame beyond the limit")?];
+        stream.read_exact(&mut document).map_err(|e| wrong(&e))?;
+        let answer = match wire::request(&document) {
+            Some(request) => self.answer(request),
+            None => Answer { refused: Some(Why::Malformed), state: self.state(), sessions: None, sign_in: None, queued: None },
+        };
+        let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|e| wrong(&e))?).ok_or("an answer beyond the limit")?;
+        stream.write_all(&bytes).and_then(|_| stream.flush()).map_err(|e| wrong(&e))?;
+        stream.conn.send_close_notify();
+        let _ = stream.conn.complete_io(&mut stream.sock);
+        Ok(())
+    }
+}
+
+fn tls() -> Result<Arc<ServerConfig>, String> {
+    let wrong = |what: &str| format!("{SECRET}/{what} can not be used");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(format!("{SECRET}/ca.pem")).map_err(|_| wrong("ca.pem"))? {
+        roots.add(certificate.map_err(|_| wrong("ca.pem"))?).map_err(|_| wrong("ca.pem"))?;
+    }
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|_| wrong("ca.pem"))?;
+    let chain = CertificateDer::pem_file_iter(format!("{SECRET}/cert.pem")).map_err(|_| wrong("cert.pem"))?.collect::<Result<Vec<_>, _>>().map_err(|_| wrong("cert.pem"))?;
+    let key = PrivateKeyDer::from_pem_file(format!("{SECRET}/key.pem")).map_err(|_| wrong("key.pem"))?;
+    let config = ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_| wrong("key.pem"))?
+        .with_client_cert_verifier(verifier).with_single_cert(chain, key).map_err(|_| wrong("key.pem"))?;
+    Ok(Arc::new(config))
+}
+
+fn run(program: &'static Program) -> Result<(), String> {
+    let tls = tls()?;
+    unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
+    let mut agent = Agent { program, root: PathBuf::from(REVISION), child: None, loaded: None };
+    fs::create_dir_all(agent.revisions()).map_err(|error| format!("{REVISION} can not be written: {error}"))?;
+    // A volume that already holds a revision in force: the program starts with it, if it is whole.
+    match agent.current() {
+        Some(current) if agent.intact(&current) => { if agent.start() { agent.loaded = Some(current) } else { return Err("the program could not be started".into()) } }
+        Some(_) => log("the revision in force is not the one that was staged; the program is not started"),
+        None => log("no revision is in force yet; the program starts with the first one"),
+    }
+    let listener = TcpListener::bind(("0.0.0.0", wire::PORT)).map_err(|error| format!("port {} can not be opened: {error}", wire::PORT))?;
+    listener.set_nonblocking(true).map_err(|error| error.to_string())?;
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            if let Some(child) = agent.child {
+                unsafe { libc::kill(child as libc::pid_t, libc::SIGTERM); }
+                let end = Instant::now() + Duration::from_secs(8);
+                while agent.child.is_some() && Instant::now() < end { agent.reap(); std::thread::sleep(Duration::from_millis(20)); }
+            }
+            return Ok(())
+        }
+        if agent.reap() { return Err(format!("{} ended", program.name)) }
+        match listener.accept() {
+            Ok((tcp, _)) => { if let Err(error) = agent.serve(tcp, &tls) { log(&format!("a connection was refused: {error}")) } }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => log(&format!("accept: {error}")),
+        }
+    }
+}
+
+/// Copies this binary into the volume the workloads mount read-only.
+fn install(directory: &str) -> Result<(), String> {
+    let (next, end) = (Path::new(directory).join(format!(".{NAME}")), Path::new(directory).join(NAME));
+    fs::copy("/proc/self/exe", &next).and_then(|_| fs::set_permissions(&next, fs::Permissions::from_mode(0o555))).and_then(|_| fs::rename(&next, &end))
+        .map_err(|error| format!("the agent could not be copied to {directory}: {error}"))
+}
+
+pub fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let done = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["install", directory] => install(directory),
+        ["run", name] => match PROGRAMS.iter().find(|program| program.name == *name) { Some(program) => run(program), None => Err("run postfix, dovecot or rspamd".into()) },
+        _ => Err(format!("usage: {NAME} install DIRECTORY | run postfix|dovecot|rspamd")),
+    };
+    if let Err(error) = done { log(&error); std::process::exit(1) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_is_fixed_and_takes_at_most_one_checked_value() {
+        assert_eq!(PROGRAMS.map(|program| program.name), wire::PROGRAMS);
+        let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain([program.start]))
+            .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE]);
+        for command in all {
+            assert!(!["sh", "bash", "/bin/sh", "env", "xargs", "sudo"].contains(&command[0]), "{command:?}");
+            assert!(command.iter().filter(|argument| argument.contains('{')).count() <= 1, "{command:?}");
+            assert!(command.iter().all(|argument| !argument.contains('{') || argument.starts_with(STAGED) || *argument == USER), "{command:?}");
+        }
+        // A request is one of the verbs with exactly its own fields, and nothing else.
+        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
+        for request in [r#"{"verb":"report","command":"id"}"#, r#"{"verb":"queue","flush":true}"#, r#"{"verb":"run","command":["id"]}"#, r#"{"verb":"exec"}"#, r#"{"verb":"stage"}"#,
+            r#"{"verb":"switch","revision":1,"hash":"00","force":true}"#, r#"{"verb":"Report"}"#, r#"["report"]"#, r#""report""#] { assert!(wire::request(request.as_bytes()).is_none(), "{request}") }
+        for user in ["olivia@example.test", "first.last+tag@mail.example.test"] { assert!(wire::is_user(user), "{user}") }
+        for user in ["", "olivia", "*@example.test", "-A", "-f@example.test", "olivia@example.test other@example.test", "olivia@example.test\n", "o?ivia@example.test",
+            "olivia@*", "Olivia@example.test", "olivia@example", "../x@example.test", "olivia@example.test/..", "$(id)@example.test"] { assert!(!wire::is_user(user), "{user:?}") }
+        for path in ["main.cf", "sieve/mailbox/olivia@example.test.sieve"] { assert!(wire::is_path(path), "{path}") }
+        for path in ["", "/etc/passwd", "../main.cf", "a/../b", "a//b", "a/b/c/d/e", "Main.cf", "a b", "a\nb", "a/./b", "..", "a\\b"] { assert!(!wire::is_path(path), "{path:?}") }
+    }
+}

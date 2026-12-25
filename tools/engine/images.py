@@ -9,18 +9,25 @@ parity/engine-images.json is the only source of Engine A image references. This 
                 unless each one is exactly a reference the lock gives: repository and digest, never a tag. An entry
                 the lock marks test-built has no digest. It is admitted only with the image record of the run that
                 built it, and the record must name the lock and the build inputs it was built from.
-  record        prints the image record of a run for the test-built entries: the repository inside the test network
-                and the digest the run built and pushed there, tied to this lock and its build inputs.
+  record        prints the image record of a run for the test-built entries: for each, the repository inside the test
+                network and the digest the run built and pushed there, tied to this lock and its build inputs.
+  agent-inputs  prints the hashes of the agent's build inputs as the files are now, and fails when the lock records
+                others. With --write it records them in the lock instead.
   registry      compares the processor-type manifest in a registry's answer for the baseline digest with the lock.
   release-gate  fails while any entry is test-built or the licence review is not approved, and fails when a file that
                 goes into a release names an engine image while the gate is closed.
+
+Besides the three programs the lock holds one more image, agent: FuzzyPeanut's own small program that is installed
+beside each program (PRD 0093, order step 8, 8c). It is not a workload. It is admitted only as the install step of a
+definition (the Compose service agent, the init container of a pod), and a program image is refused there.
 
 Nothing here pulls, builds, pushes or starts anything. Standard library only.
 
 Usage: python -I -B images.py verify ROOT
        python -I -B images.py admit ROOT [--image-record FILE] (--compose-file FILE | --compose-json FILE |
                                                                  --chart DIR | --manifests FILE)
-       python -I -B images.py record ROOT REPOSITORY DIGEST
+       python -I -B images.py record ROOT NAME=REPOSITORY@DIGEST ...   (one for each test-built entry: postfix, agent)
+       python -I -B images.py agent-inputs ROOT [--write]
        python -I -B images.py registry ROOT PROGRAM < answer of "docker manifest inspect"
        python -I -B images.py release-gate ROOT [FILE ...]
 FILE may be - for standard input.
@@ -34,6 +41,17 @@ import sys
 LOCK = "parity/engine-images.json"
 BASELINE = "parity/baseline.json"
 PROGRAMS = ("postfix", "dovecot", "rspamd")
+# The fourth image of the lock. Not a workload: FuzzyPeanut's own agent, one static binary built from this repository
+# by one stage of one build file, from exactly these sources. Another source, stage or build file needs a change here.
+AGENT = "agent"
+IMAGES = PROGRAMS + (AGENT,)
+AGENT_BUILD_FILE = "Dockerfile"
+AGENT_TARGET = "engine-a-agent"
+AGENT_STAGE = "FROM scratch AS " + AGENT_TARGET
+AGENT_BINARY = "fp-mail-engine-agent"
+AGENT_SOURCES = ("Cargo.toml", "Cargo.lock", "Dockerfile", "src/bin/fp-mail-engine-agent.rs", "src/engine/a/agent/main.rs", "src/engine/a/wire.rs")
+AGENT_KEYS = {"state", "first_party", "build"}
+AGENT_BUILD_KEYS = {"build_file", "target", "sources", "inputs_sha256"}
 PLATFORM = "linux/amd64"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 NAME = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
@@ -91,6 +109,7 @@ def load(root):
         "lock_sha256": sha256(lock_bytes),
         "baseline": baseline,
         "inputs": {key: (root / postfix[key]).read_bytes() for key in ("oracle_build", "package_hashes")},
+        "agent_sources": {path: (root / path).read_bytes() if (root / path).is_file() else None for path in AGENT_SOURCES},
         "licences": {p: parse_json((root / "parity/engine-licences" / (p + ".json")).read_text()) for p in PROGRAMS},
         "review": (root / "prds/0093-engine-a-licence-review.md").read_text(),
     }
@@ -123,6 +142,51 @@ def build_inputs(base_image, build_file_sha256, package_hashes_sha256):
                               "package_hashes_sha256": package_hashes_sha256}, sort_keys=True).encode())
 
 
+def agent_sources(data):
+    """The SHA-256 of each source file of the agent as it is now. None for a file that is missing."""
+    return {path: (sha256(content) if content is not None else None) for path, content in data["agent_sources"].items()}
+
+
+def agent_inputs(sources):
+    """One hash over what decides what the agent image holds: the build file, its stage and the source hashes."""
+    return sha256(json.dumps({"build_file": AGENT_BUILD_FILE, "target": AGENT_TARGET, "sources": sources}, sort_keys=True).encode())
+
+
+def agent_errors(data):
+    """Every way the agent entry differs from the closed shape above and from the files."""
+    entry = data["lock"]["images"][AGENT]
+    if not isinstance(entry, dict) or set(entry) != AGENT_KEYS:
+        return ["agent: the entry holds exactly %s" % ", ".join(sorted(AGENT_KEYS))]
+    errors = []
+    if entry["state"] != "test-built":
+        errors.append("agent: the state must be test-built: this check knows no published agent image, and none is "
+                      "published while the gate is closed")
+    if entry["first_party"] is not True:
+        errors.append("agent: first_party must be true: the agent is this repository's own program")
+    build = entry["build"]
+    if not isinstance(build, dict) or set(build) != AGENT_BUILD_KEYS:
+        return errors + ["agent: build holds exactly %s" % ", ".join(sorted(AGENT_BUILD_KEYS))]
+    if build["build_file"] != AGENT_BUILD_FILE or build["target"] != AGENT_TARGET:
+        errors.append("agent: the image is built by the stage %s of %s and by nothing else" % (AGENT_TARGET, AGENT_BUILD_FILE))
+    sources, actual = build["sources"], agent_sources(data)
+    if not isinstance(sources, dict) or list(sources) != list(AGENT_SOURCES):
+        return errors + ["agent: sources must be exactly %s, in this order" % ", ".join(AGENT_SOURCES)]
+    for path in AGENT_SOURCES:
+        if actual[path] is None:
+            errors.append("agent: the source file %s is missing" % path)
+        elif sources[path] != actual[path]:
+            errors.append("agent: the lock says %s has sha256 %s, the file has %s (images.py agent-inputs ROOT --write "
+                          "records the files as they are)" % (path, sources[path], actual[path]))
+    if build["inputs_sha256"] != agent_inputs(sources):
+        errors.append("agent: inputs_sha256 is not the hash of the build file, its stage and the source hashes")
+    stages = [line.strip() for line in (data["agent_sources"][AGENT_BUILD_FILE] or b"").decode().splitlines()
+              if re.match(r"FROM\s", line) and re.search(r"\sAS\s+%s\s*\Z" % re.escape(AGENT_TARGET), line, re.I)]
+    if stages != [AGENT_STAGE]:
+        errors.append("agent: %s must hold the stage %s exactly once, as \"%s\": the image is the agent's binary and "
+                      "nothing else" % (AGENT_BUILD_FILE, AGENT_TARGET, AGENT_STAGE))
+    return errors
+
+
 def review_approved(data):
     """The licence gate is open only when the lock says so, names the approval, and the review record no longer
     says that nothing is approved."""
@@ -149,8 +213,9 @@ def verify(data):
     elif review["approved"] and NOT_APPROVED in data["review"]:
         errors.append("%s says the licence review is approved, but %s says: %s" % (LOCK, review["record"], NOT_APPROVED))
     images = lock["images"]
-    if not isinstance(images, dict) or set(images) != set(PROGRAMS):
-        return errors + ["%s: the images must be exactly %s" % (LOCK, ", ".join(PROGRAMS))]
+    if not isinstance(images, dict) or set(images) != set(IMAGES):
+        return errors + ["%s: the images must be exactly %s" % (LOCK, ", ".join(IMAGES))]
+    errors += agent_errors(data)
     for program in PROGRAMS:
         entry, pinned, licence = images[program], baseline["references"][program], data["licences"][program]
 
@@ -231,7 +296,7 @@ def verify(data):
 
 
 def test_built(lock):
-    return [p for p in PROGRAMS if lock["images"][p]["state"] == "test-built"]
+    return [p for p in IMAGES if lock["images"][p]["state"] == "test-built"]
 
 
 def record_errors(data, record):
@@ -262,14 +327,18 @@ def record_errors(data, record):
             errors.append("%s: the record digest %r is not a sha256 digest" % (program, image["digest"]))
         if image["inputs_sha256"] != lock["images"][program]["build"]["inputs_sha256"]:
             errors.append("%s: the image was built from other inputs (%s) than the lock pins (%s): another base image, "
-                          "build file or package hash file" % (program, image["inputs_sha256"], lock["images"][program]["build"]["inputs_sha256"]))
+                          "build file, package hash file or source file" % (program, image["inputs_sha256"], lock["images"][program]["build"]["inputs_sha256"]))
+    recorded = [(image.get("repository"), image.get("digest")) for image in images.values() if isinstance(image, dict)]
+    if not errors and len(set(recorded)) != len(recorded):
+        errors.append("the image record gives the same image for two entries: the agent image is not a program image")
     return errors
 
 
 def references(lock, record=None):
-    """The one reference each program is deployed by. A test-built entry without a record gets the placeholder."""
+    """The one reference each program, and the agent, is deployed by. A test-built entry without a record gets the
+    placeholder."""
     result = {}
-    for program in PROGRAMS:
+    for program in IMAGES:
         entry = lock["images"][program]
         if entry["state"] == "published":
             result[program] = "%s@%s" % (entry["repository"], entry["manifests"][PLATFORM])
@@ -280,8 +349,10 @@ def references(lock, record=None):
     return result
 
 
-def admit(data, found, record=None):
-    """Errors for the image references found in a definition. found is a list of (where, reference)."""
+def admit(data, found, record=None, agents=1):
+    """Errors for the image references found in a definition. found is a list of (where, reference, role): the role
+    is agent for the install step (the Compose service agent, an init container) and program for every other place.
+    agents is how often the definition must hold the install step: once on Compose, once for each pod in the chart."""
     errors = verify(data)
     if errors:
         return ["the lock itself fails: " + e for e in errors]
@@ -293,8 +364,8 @@ def admit(data, found, record=None):
     expected = references(lock, record)
     programs = {reference: program for program, reference in expected.items()}
     repositories = {split_reference(reference)[0] for reference in expected.values()}
-    seen = {program: 0 for program in PROGRAMS}
-    for where, reference in found:
+    seen = {program: 0 for program in IMAGES}
+    for where, reference, role in found:
         if not isinstance(reference, str) or not reference:
             errors.append("%s: no image reference" % where)
             continue
@@ -305,6 +376,14 @@ def admit(data, found, record=None):
             errors.append("%s: %s carries a tag; an engine image is named by repository and digest only" % (where, reference))
         elif reference in programs:
             program = programs[reference]
+            if program == AGENT and role != AGENT:
+                errors.append("%s: the agent image is not a program image: it is admitted only as the install step (the "
+                              "Compose service %s, the init container of a pod)" % (where, AGENT))
+                continue
+            if program != AGENT and role == AGENT:
+                errors.append("%s: %s is the image of %s, not the agent image: the install step runs only the agent "
+                              "image of the lock" % (where, reference, program))
+                continue
             seen[program] += 1
             if lock["images"][program]["state"] == "test-built" and record is None:
                 errors.append("%s: %s is test-built and this deployment has no image record: the definition holds "
@@ -316,6 +395,8 @@ def admit(data, found, record=None):
     for program in PROGRAMS:
         if seen[program] != 1 and not errors:
             errors.append("the definition deploys %s %d times, not once" % (program, seen[program]))
+    if seen[AGENT] != agents and not errors:
+        errors.append("the definition holds the agent's install step with the agent image %d times, not %d" % (seen[AGENT], agents))
     return errors
 
 
@@ -364,24 +445,25 @@ def compose_images(document):
     for name, service in sorted(services.items()):
         if not isinstance(service, dict) or "build" in service:
             raise ValueError("the Compose service %s is not an image reference: it is malformed or built on the spot" % name)
-        found.append(("Compose service %s" % name, service.get("image")))
+        found.append(("Compose service %s" % name, service.get("image"), AGENT if name == AGENT else "program"))
     return found
 
 
 def manifest_images(docs):
-    """Every value of a key named image, wherever it is, and every container that has none."""
+    """Every value of a key named image, wherever it is, and every container that has none. The image of an init
+    container has the role of the agent's install step; every other place is a program's."""
     found = []
 
-    def walk(value, where):
+    def walk(value, where, role="program"):
         if isinstance(value, dict):
             for key, inner in sorted(value.items()):
                 if key == "image":
-                    found.append((where, inner))
+                    found.append((where, inner, role))
                 elif key in ("containers", "initContainers", "ephemeralContainers") and isinstance(inner, list):
                     for container in inner:
                         if not isinstance(container, dict) or "image" not in container:
-                            found.append((where + " " + key, None))
-                        walk(container, where + " " + key)
+                            found.append((where + " " + key, None, "program"))
+                        walk(container, where + " " + key, AGENT if key == "initContainers" else "program")
                 else:
                     walk(inner, where)
         elif isinstance(value, list):
@@ -442,15 +524,53 @@ def release_gate(data, artifacts=()):
             for needle in sorted(needles):
                 if needle in content:
                     named.append("%s names %s while the gate is closed" % (name, needle))
+            # The agent image is built by one stage of the repository's own build file, which is a release file. That
+            # file may declare the stage and nothing more: no other stage may take from it, it may not be the last
+            # stage (the one a build without a target makes), and the last stage may not hold the agent's binary. Any
+            # other release file that names the stage would build or push it.
+            lines = content.splitlines()
+            if name == AGENT_BUILD_FILE:
+                last = max([i for i, line in enumerate(lines) if re.match(r"FROM\s", line)], default=0)
+                if any(AGENT_TARGET in line for line in lines if line.strip() != AGENT_STAGE):
+                    named.append("%s names the stage %s outside its one declaration while the gate is closed" % (name, AGENT_TARGET))
+                if lines and (lines[last].strip() == AGENT_STAGE or any(AGENT_BINARY in line for line in lines[last:])):
+                    named.append("%s: the stage a release builds is, or holds, the agent (%s) while the gate is closed" % (name, AGENT_BINARY))
+            elif AGENT_TARGET in content:
+                named.append("%s names %s while the gate is closed" % (name, AGENT_TARGET))
     return reasons, named
 
 
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("verify", "admit", "record", "registry", "release-gate"):
+    if len(argv) < 3 or argv[1] not in ("verify", "admit", "record", "agent-inputs", "registry", "release-gate"):
         print("Usage:" + __doc__.split("Usage:")[1].rstrip())
         return 2
     command, root, rest = argv[1], argv[2], argv[3:]
     data = load(root)
+    if command == "agent-inputs" and rest in ([], ["--write"]):
+        lock, sources = data["lock"], agent_sources(data)
+        build = ((lock.get("images") or {}).get(AGENT) or {}).get("build") if isinstance(lock, dict) else None
+        missing = [path for path in AGENT_SOURCES if sources[path] is None]
+        if missing or not isinstance(build, dict):
+            print("FAIL %s" % ("the source files %s are missing" % ", ".join(missing) if missing else "%s has no agent entry with a build" % LOCK))
+            return 1
+        inputs = agent_inputs(sources)
+        for path in AGENT_SOURCES:
+            print("SOURCE %s %s" % (path, sources[path]))
+        print("INPUTS %s" % inputs)
+        if (build.get("sources"), build.get("inputs_sha256")) == (sources, inputs):
+            print("PASS %s records these hashes" % LOCK)
+            return 0
+        if not rest:
+            print("FAIL %s records other hashes (inputs_sha256 %s); agent-inputs ROOT --write records these" % (LOCK, build.get("inputs_sha256")))
+            return 1
+        path = pathlib.Path(root, LOCK)
+        if json.dumps(lock, indent=1) + "\n" != path.read_text():
+            print("FAIL %s is not written as json.dumps(indent=1) writes it, so it is not rewritten" % LOCK)
+            return 1
+        build["sources"], build["inputs_sha256"] = sources, inputs
+        path.write_text(json.dumps(lock, indent=1) + "\n")
+        print("WROTE %s: an image record made with the lock as it was no longer belongs to it" % LOCK)
+        return 0
     if command == "verify" and not rest:
         errors = verify(data)
         for error in errors:
@@ -460,10 +580,10 @@ def main(argv):
             return 1
         for program, reference in references(data["lock"]).items():
             entry = data["lock"]["images"][program]
-            print("LOCK %s %s %s %s" % (program, entry["state"], entry["version"], reference))
+            print("LOCK %s %s %s %s" % (program, entry["state"], entry.get("version", "first-party"), reference))
             if entry.get("baseline_index"):
                 print("INDEX %s %s@%s" % (program, entry["repository"], entry["baseline_index"]))
-        print("PASS %s agrees with %s, the Postfix build inputs and the licence inventory (PRD 0093 E-34)" % (LOCK, BASELINE))
+        print("PASS %s agrees with %s, the Postfix build inputs, the agent's source files and the licence inventory (PRD 0093 E-34)" % (LOCK, BASELINE))
         return 0
     if command == "admit":
         record = None
@@ -472,7 +592,7 @@ def main(argv):
         if len(rest) != 2:
             return main(argv[:1])
         try:
-            errors = admit(data, found_images(rest[0], rest[1]), record)
+            errors = admit(data, found_images(rest[0], rest[1]), record, 1 if rest[0].startswith("--compose") else len(PROGRAMS))
         except ValueError as failure:
             errors = [str(failure)]
         for error in errors:
@@ -482,18 +602,26 @@ def main(argv):
             return 1
         print("PASS every image reference is a repository and digest of %s (PRD 0093 E-3)" % LOCK)
         return 0
-    if command == "record" and len(rest) == 2:
+    if command == "record" and rest:
         errors = verify(data)
-        programs = test_built(data["lock"]) if not errors else []
-        if len(programs) != 1:
-            errors.append("a record is written for exactly one test-built entry, the lock has %d" % len(programs))
-        else:
+        given, record = {}, None
+        for argument in rest:
+            name, _, reference = argument.partition("=")
+            repository, _, digest = reference.partition("@")
+            if name in given or not reference:
+                errors.append("%r is not NAME=REPOSITORY@DIGEST, or the name is given twice" % argument)
+            given[name] = (repository, digest)
+        if not errors and sorted(given) != sorted(test_built(data["lock"])):
+            errors.append("a record is written for exactly the test-built entries of the lock, each as NAME=REPOSITORY@DIGEST: %s"
+                          % ", ".join(test_built(data["lock"])))
+        if not errors:
             record = {"schema": 1, "prd": "0093", "requirement": "E-34",
-                      "statement": "The image a test run built from the pinned inputs and pushed to a registry inside its test "
+                      "statement": "The images a test run built from the pinned inputs and pushed to a registry inside its test "
                                    "network. Evidence of that run only. It publishes and approves nothing.",
                       "lock_sha256": data["lock_sha256"], "platform": PLATFORM,
-                      "images": {programs[0]: {"repository": rest[0], "digest": rest[1],
-                                               "inputs_sha256": data["lock"]["images"][programs[0]]["build"]["inputs_sha256"]}}}
+                      "images": {name: {"repository": given[name][0], "digest": given[name][1],
+                                        "inputs_sha256": data["lock"]["images"][name]["build"]["inputs_sha256"]}
+                                 for name in test_built(data["lock"])}}
             errors = record_errors(data, record)
         for error in errors:
             sys.stderr.write("ERROR %s\n" % error)

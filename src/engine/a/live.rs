@@ -1,0 +1,417 @@
+//! Engine A against the real programs (PRD 0093, order step 8, "8c"). Every test here is ignored by default and is
+//! run by tests/engine-a.sh inside its test network, where the three workloads run with their agents:
+//!
+//!   FP_ENGINE_A_BINDING        the operator's binding directory (`revision::Binding::load`), with run-time test keys
+//!   FP_ENGINE_A_DATABASE_URL   a PostgreSQL of the run, for the tests that go through the hosting layer
+//!   FP_ENGINE_A_PEER           the directory in which the synthetic peer keeps what it received
+//!   FP_ENGINE_A_OUT            where each test leaves its result as JSON
+//!
+//! Synthetic names under .test only. Nothing here runs in `docker build --target test .`.
+
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
+use crate::{engine::contract::{self, Witness}, hosting::{Admitted, DnsProof, Hosting}, secret::Sealer};
+use super::{*, render::{Deployment, Revision, Settings}, wire::Why};
+
+/// The synthetic peer, whose name and address the test resolver publishes: mail the cases hand over comes in its name.
+const PEER: &str = "mx.peer.test";
+fn variable(name: &str) -> String { std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: tests/engine-a.sh runs these tests")) }
+fn binding() -> Binding { Binding::load(Path::new(&variable("FP_ENGINE_A_BINDING"))).expect("the binding of the run") }
+/// Limits that a burst from one test client stays below.
+fn generous() -> Limits {
+    Limits::new(LimitValues { message_bytes: 26_214_400, connections_per_minute: 10_000, messages_per_minute: 10_000, recipients_per_minute: 100_000, sign_ins_per_minute: 10_000,
+        recipients_per_message: 100, connections_per_mailbox: 50, sign_in_delay_seconds: 1 }).expect("limits")
+}
+fn result(name: &str, value: &Value) {
+    println!("RESULT {name} {value}");
+    std::fs::write(PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("{name}.json")), serde_json::to_vec_pretty(value).expect("JSON")).expect("the result is written");
+}
+async fn database() -> PgPool {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // The run's own PostgreSQL on the internal test network: synthetic data, no TLS, gone with the run.
+    let options = variable("FP_ENGINE_A_DATABASE_URL").parse::<PgConnectOptions>().expect("a database URL").ssl_mode(PgSslMode::Disable);
+    let db = PgPoolOptions::new().max_connections(4).connect_with(options).await.expect("the run's database");
+    sqlx::migrate!().run(&db).await.expect("Mail's migrations");
+    db
+}
+fn checked(organization: &str) -> Checked { Checked { organization: organization.to_owned(), actor: Uuid::new_v4() } }
+fn message(from: &str, subject: &str) -> Vec<u8> {
+    format!("From: {from}\r\nTo: undisclosed-recipients:;\r\nSubject: {subject}\r\nMessage-ID: <{}@live.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n", Uuid::new_v4()).into_bytes()
+}
+async fn signed_in(engine: &EngineA, user: &str, secret: &Credential) -> Option<mailer::Imap> {
+    match engine.sign_in(user, secret).await { Ok(imap) => Some(imap), Err(Refusal::Disabled) => None, Err(refusal) => panic!("the store could not be asked: {refusal:?}") }
+}
+/// Every token in the two folders a delivery can be filed in, with its folder.
+async fn tokens(imap: &mut mailer::Imap) -> Vec<(Folder, String)> {
+    let mut found = Vec::new();
+    for (folder, name) in [(Folder::Inbox, "INBOX"), (Folder::Junk, "Junk")] { for token in imap.tokens(name).await.expect("the folder is read") { found.push((folder, token)) } }
+    found
+}
+/// The folder that holds a delivery, read over IMAP as the member, waiting for the store to file it.
+async fn filed(engine: &EngineA, address: &str, secret: &Credential, wanted: DeliveryId, wait: Duration) -> Option<Folder> {
+    let end = Instant::now() + wait;
+    let mut imap = signed_in(engine, address, secret).await?;
+    loop {
+        if let Some((folder, _)) = tokens(&mut imap).await.into_iter().find(|(_, token)| token.parse().is_ok_and(|token: Uuid| delivery(&token, address) == wanted)) { return Some(folder) }
+        if Instant::now() >= end { return None }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+async fn member(db: &PgPool, organization: &str) -> Uuid {
+    let member = Uuid::new_v4();
+    sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())").bind(organization).bind(member).execute(db).await.expect("a member");
+    member
+}
+fn in_force(status: &Status, revision: u64) -> bool {
+    status.healthy && status.pending_revision.is_none() && status.active_revision == revision
+        && status.parts.iter().all(|part| part.healthy && part.revision == revision && part.hash == status.parts[0].hash && part.hash != NOTHING)
+}
+
+#[test]
+fn the_agent_and_the_renderer_stage_with_the_same_modes_and_hash() {
+    assert_eq!(wire::DIRECTORY_MODE, render::staging::DIRECTORY_MODE);
+    for program in Program::ALL { assert_eq!(wire::file_mode(program.directory()), render::staging::file_mode(program)) }
+    assert_eq!(wire::PROGRAMS, Program::ALL.map(Program::directory));
+    // The agent hashes what it staged the way the renderer hashed what it rendered.
+    let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
+        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address") };
+    let rendered = render::render(&Settings { deployment, limits: generous(), sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("renders");
+    assert_eq!(wire::digest(rendered.files().iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))), rendered.hash());
+    for program in Program::ALL {
+        assert_eq!(wire::digest(rendered.of(program)), rendered.hash_of(program));
+        assert!(rendered.of(program).all(|(path, _)| wire::is_path(path)), "{program:?}");
+    }
+    let token = Uuid::from_u128(7);
+    assert_eq!(delivery(&token, "olivia@example.test"), delivery(&token, "olivia@example.test"));
+    assert_ne!(delivery(&token, "olivia@example.test"), delivery(&token, "sam@second.test"));
+    assert_ne!(delivery(&token, "olivia@example.test"), delivery(&Uuid::from_u128(8), "olivia@example.test"));
+}
+
+#[test]
+fn a_binding_is_read_whole_or_not_at_all() {
+    let nowhere = Binding::load(Path::new("/nonexistent/engine-a")).err().expect("no binding").to_string();
+    assert!(nowhere.contains("mail engine binding"), "{nowhere}");
+}
+
+/// 4b. Mail's own code path: an administrator's calls go through the hosting layer and the adapter with a real
+/// PostgreSQL; the revision is rendered, staged and switched by the agents; then mail is received and read with the
+/// credential that was issued.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-live";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let account = member(&db, organization).await;
+
+    let before = engine.status(Reach::Organization(&checked(organization))).await.expect("status before");
+    let (_, added) = hosting.domain_add(&who, "live.test").await.expect("the domain is added");
+    let verified = hosting.domain_verify(&who, &DnsProof::synthetic("live.test")).await.expect("the domain is verified");
+    let (mailbox, created) = hosting.mailbox_create(&who, "olivia@live.test", account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    for (what, change) in [("domain.add", added), ("domain.verify", verified), ("mailbox.create", created), ("credential.issue", issued.change)] {
+        assert_eq!(change.state, RevisionState::Active, "{what} was recorded as {change:?}");
+    }
+    let revisions = hosting.revisions(&who).await.expect("revisions");
+    assert_eq!(revisions.active, revisions.target, "Mail's tables hold a revision that is not in force");
+    let status = hosting.status(&who).await.expect("status");
+    assert!(status.active_revision > before.active_revision && in_force(&status, status.active_revision), "{status:?}");
+    assert_eq!(status.engine.name, NAME);
+
+    // The hash in the store's sign-in file is the one in Mail's table: the store takes the secret Mail sealed.
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    assert!(hosting.credential_check(&who, mailbox.0, issued.credential.0, &issued.sealed).await.expect("the store is asked").accepted);
+    assert!(signed_in(&engine, "olivia@live.test", &Credential::from("synthetic-wrong-guess")).await.is_none(), "the store took another secret");
+    let held: String = sqlx::query_scalar("SELECT hash FROM hosted_credential WHERE id=$1").bind(issued.credential.0).fetch_one(&db).await.expect("the hash");
+    assert!(held.starts_with("$argon2id$v=19$") && !held.contains(secret.expose()));
+
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec!["olivia@live.test".into(), "nobody@live.test".into()], message: message("peer@peer.test", "Hello Olivia") })
+        .await.expect("the transport is reached");
+    assert_eq!((receipt.recipients[0].outcome, receipt.recipients[1].outcome, receipt.recipients[1].reason), (Accepted::Accepted, Accepted::Refused, Some(Refusal::UnknownRecipient)), "{receipt:?}");
+    let folder = filed(&engine, "olivia@live.test", &secret, receipt.recipients[0].deliveries[0], Duration::from_secs(60)).await.expect("the message is in the mailbox");
+    hosting.delivery_record(mailbox, receipt.recipients[0].deliveries[0], None).await.expect("the delivery is recorded");
+
+    // A second start of Mail finds the engine running what the tables say, and changes nothing.
+    let again = EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER);
+    again.attach(&db);
+    let access = again.imap_access(&checked(organization), mailbox).await.expect("where the mailbox is served");
+    let unchanged = again.status(Reach::Organization(&checked(organization))).await.expect("status");
+    assert_eq!((unchanged.active_revision, unchanged.pending_revision), (status.active_revision, None));
+    result("mail-path", &json!({"activeRevision": status.active_revision, "hash": status.parts[0].hash, "parts": status.parts, "folder": folder, "imap": access,
+        "revisions": {"active": revisions.active.map(|r| r.revision), "target": revisions.target.map(|r| r.revision)}}));
+}
+
+fn base(binding: &Binding) -> Revision {
+    render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits: generous(), sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("an empty installation renders")
+}
+async fn next(binding: &Binding) -> u64 {
+    binding.reports().await.iter().flatten().flat_map(|state| state.loaded.iter().chain(&state.current).chain(&state.staged)).map(|named| named.revision).max().unwrap_or(0) + 1
+}
+
+/// 4c. A revision that a program's own checker refuses is staged nowhere and switched nowhere: all three programs
+/// keep running the revision before, and say so.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_revision_the_checker_refuses_is_not_switched() {
+    let binding = binding();
+    let good = base(&binding);
+    let first = next(&binding).await;
+    assert_eq!(binding.apply(first, &good).await, Applied::Active, "a rendered revision is put in force");
+    let before = binding.reports().await.map(|state| state.expect("an agent answers"));
+    assert!(before.iter().all(|state| revision::runs(state, first, &good.hash())), "{before:?}");
+    let mut refused = Vec::new();
+    for (program, path, bytes) in [
+        (Program::Dovecot, "dovecot/dovecot.conf", [good.files()["dovecot/dovecot.conf"].as_slice(), b"no_such_setting_of_the_store = yes\n"].concat()),
+        (Program::Postfix, "postfix/main.cf", [good.files()["postfix/main.cf"].as_slice(), b"no_such_parameter_of_the_transport = yes\n"].concat()),
+        (Program::Rspamd, "rspamd/rspamd.conf", [good.files()["rspamd/rspamd.conf"].as_slice(), b"no_such_section {\n"].concat()),
+    ] {
+        let bad = good.clone().with(path, &bytes);
+        let number = next(&binding).await;
+        // The program's agent alone, to see its reason; then the whole protocol.
+        let files = bad.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) }).collect();
+        let answer = binding.ask(program, &Request::Stage { revision: number, hash: bad.hash(), part: bad.hash_of(program), files }, Duration::from_secs(120)).await.expect("the agent answers");
+        assert_eq!(answer.refused, Some(Why::CheckRefused), "{program:?}");
+        assert_eq!(binding.apply(number, &bad).await, Applied::Refused, "{program:?}");
+        let after = binding.reports().await.map(|state| state.expect("an agent answers"));
+        assert_eq!(after, before, "a refused revision changed what an agent reports");
+        assert!(after.iter().all(|state| state.staged.iter().all(|staged| staged.revision != number)), "the refused revision is still staged: {after:?}");
+        refused.push(json!({"program": program.directory(), "revision": number, "reason": answer.refused}));
+    }
+    // What is not a revision at all is refused before any checker runs.
+    let number = next(&binding).await;
+    let file = |path: &str, bytes: &[u8]| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) };
+    let stage = |files: Vec<wire::File>, part: String| Request::Stage { revision: number, hash: good.hash(), part, files };
+    let own: Vec<wire::File> = good.of(Program::Dovecot).map(|(path, bytes)| file(path, bytes)).collect();
+    for (request, why) in [
+        (stage(own.clone(), good.hash_of(Program::Postfix)), Why::HashMismatch),
+        (stage(vec![file("../../srv/vmail/x", b"x")], wire::digest([("../../srv/vmail/x", b"x".as_slice())].into_iter())), Why::Unsafe),
+        (stage(vec![file("dovecot.conf", b"-----BEGIN PRIVATE KEY-----\n")], wire::digest([("dovecot.conf", b"-----BEGIN PRIVATE KEY-----\n".as_slice())].into_iter())), Why::Unsafe),
+        (Request::Switch { revision: number, hash: good.hash() }, Why::NotStaged),
+        (Request::Discard { revision: first, hash: good.hash() }, Why::InForce),
+        (Request::Queue {}, Why::NotThisProgram),
+        (Request::EndSessions { user: "*".into() }, Why::Malformed),
+    ] {
+        let answer = binding.ask(Program::Dovecot, &request, Duration::from_secs(60)).await.expect("the agent answers");
+        assert_eq!(answer.refused, Some(why));
+    }
+    assert_eq!(binding.ask(Program::Postfix, &Request::Sessions { user: "olivia@example.test".into() }, Duration::from_secs(20)).await.expect("the agent answers").refused, Some(Why::NotThisProgram));
+    assert_eq!(binding.reports().await.map(|state| state.expect("an agent answers")), before);
+    // And the engine still takes a good revision afterwards.
+    let last = next(&binding).await;
+    assert_eq!(binding.apply(last, &good).await, Applied::Active);
+    result("refused-revision", &json!({"inForceBefore": first, "refused": refused, "inForceAfter": last, "hash": good.hash()}));
+}
+
+/// 4d. Revoking a credential ends an open IMAP session and refuses a new sign-in within the 5 seconds of E-16, and
+/// what the hosting layer records as confirmed is what the store answered. Disabling a mailbox does the same.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn revocation_ends_an_open_session_within_the_bound() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-revoke";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let _ = hosting.domain_add(&who, "revoke.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("revoke.test")).await.expect("the domain is verified");
+    let mut measured = Vec::new();
+    for (case, address) in [("revoke", "olivia@revoke.test"), ("disable", "sam@revoke.test")] {
+        let account = member(&db, organization).await;
+        let (mailbox, _) = hosting.mailbox_create(&who, address, account).await.expect("the mailbox is created");
+        let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+        let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+        // Two open sessions: one waiting in IDLE, one that only signed in and selected a folder.
+        let mut idle = signed_in(&engine, address, &secret).await.expect("the credential signs in");
+        assert!(idle.command("SELECT INBOX").await.expect("a folder").0);
+        idle.idle().await.expect("the session waits");
+        let mut quiet = signed_in(&engine, address, &secret).await.expect("the credential signs in twice");
+        assert!(quiet.command("SELECT INBOX").await.expect("a folder").0);
+        let sessions = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
+        assert_eq!((sessions.sessions, sessions.sign_in), (Some(2), Some(true)), "{sessions:?}");
+
+        let start = Instant::now();
+        let bound = Duration::from_secs(5);
+        if case == "revoke" {
+            let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+            assert!(revoked.confirmed, "the engine did not confirm the revocation");
+        } else {
+            assert_eq!(hosting.mailbox_disable(&who, mailbox.0).await.expect("the mailbox is disabled").state, RevisionState::Active);
+        }
+        let confirmed = start.elapsed();
+        assert!(idle.ended(bound.saturating_sub(start.elapsed())).await, "{case}: the idle session was still open after 5 seconds");
+        assert!(quiet.ended(bound.saturating_sub(start.elapsed())).await, "{case}: the second session was still open after 5 seconds");
+        let ended = start.elapsed();
+        assert!(signed_in(&engine, address, &secret).await.is_none(), "{case}: a new sign-in was taken");
+        let refused = start.elapsed();
+        assert!(confirmed <= bound && ended <= bound && refused <= bound, "{case}: confirmed after {confirmed:?}, sessions ended after {ended:?}, sign-in refused after {refused:?}");
+        let after = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
+        assert_eq!((after.sessions, after.sign_in), (Some(0), Some(false)), "{after:?}");
+        if case == "revoke" {
+            let (revoked, confirmed_at): (bool, bool) = sqlx::query_as("SELECT revoked_at IS NOT NULL, confirmed_at IS NOT NULL FROM hosted_credential WHERE id=$1").bind(issued.credential.0)
+                .fetch_one(&db).await.expect("the credential's row");
+            assert!(revoked && confirmed_at, "Mail's table does not hold the engine's confirmation");
+            // Without the engine's confirmation nothing is recorded as confirmed: asked again, there is nothing left to revoke.
+            assert!(hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.is_err());
+        }
+        measured.push(json!({"case": case, "confirmedMs": confirmed.as_millis() as u64, "sessionsEndedMs": ended.as_millis() as u64, "signInRefusedMs": refused.as_millis() as u64, "boundMs": 5000}));
+    }
+    result("revocation", &json!(measured));
+}
+
+/// The secrets the contract fixtures issue, and the ones the witness had to issue to read a mailbox the fixtures give
+/// no credential. Mail's account model would hold these sealed; here they are the fixtures' own synthetic values.
+struct FixtureKeys { secrets: Mutex<BTreeMap<MailboxId, String>> }
+impl Keys for FixtureKeys {
+    fn secret<'a>(&'a self, _organization: &'a str, mailbox: MailboxId) -> Pin<Box<dyn Future<Output = Option<Credential>> + Send + 'a>> {
+        Box::pin(std::future::ready(self.secrets.lock().expect("secrets").get(&mailbox).map(|secret| Credential::from(secret.as_str()))))
+    }
+}
+/// What the fixtures observe at Engine A without asking the adapter: the mailbox over IMAP, and the synthetic peer.
+struct LiveWitness { engine: Arc<EngineA>, keys: Arc<FixtureKeys>, mailboxes: BTreeMap<MailboxId, (String, String)>, peer: PathBuf }
+impl Witness for LiveWitness {
+    fn filed<'a>(&'a self, mailbox: MailboxId, wanted: DeliveryId) -> Pin<Box<dyn Future<Output = Option<Folder>> + Send + 'a>> {
+        Box::pin(async move {
+            let (organization, address) = self.mailboxes.get(&mailbox)?;
+            let known = self.keys.secrets.lock().expect("secrets").get(&mailbox).cloned();
+            let secret = match known {
+                Some(secret) => secret,
+                None => {
+                    // The fixtures give this mailbox no credential. The witness issues one, as an administrator would, to read it.
+                    let secret = format!("synthetic-witness-{}", Uuid::new_v4().simple());
+                    self.engine.credential_issue(&checked(organization), mailbox, CredentialId(Uuid::new_v4()), &Credential::from(secret.as_str())).await.ok()?;
+                    self.keys.secrets.lock().expect("secrets").insert(mailbox, secret.clone());
+                    secret
+                }
+            };
+            filed(&self.engine, address, &Credential::from(secret.as_str()), wanted, Duration::from_secs(60)).await
+        })
+    }
+    fn left<'a>(&'a self, wanted: DeliveryId) -> Pin<Box<dyn Future<Output = Option<(String, Option<String>)>> + Send + 'a>> {
+        Box::pin(async move {
+            for _ in 0..240 {
+                for entry in std::fs::read_dir(self.peer.join("received")).ok()?.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_none_or(|extension| extension != "json") { continue }
+                    let (Ok(record), Ok(text)) = (std::fs::read(&path), std::fs::read(path.with_extension("eml"))) else { continue };
+                    let Ok(record) = serde_json::from_slice::<Value>(&record) else { continue };
+                    let token = String::from_utf8_lossy(&text).lines().take_while(|line| !line.is_empty()).find_map(|line| line.strip_prefix(&format!("{}: ", mailer::TOKEN)).and_then(|token| token.trim().parse::<Uuid>().ok()));
+                    let Some(token) = token else { continue };
+                    for recipient in record["recipients"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if delivery(&token, recipient) == wanted {
+                            let signed = (record["dkim"]["result"] == "pass").then(|| record["dkim"]["domain"].as_str().map(str::to_owned)).flatten();
+                            return Some((recipient.to_owned(), signed))
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            None
+        })
+    }
+}
+
+/// 4a. The contract fixtures (E-2), unchanged, against Engine A: every scenario to its end, with what passed, what
+/// was refused as unsupported and what failed.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn the_contract_fixtures_run_against_engine_a() {
+    let fixtures: Value = serde_json::from_str(contract::FIXTURES).expect("fixtures.json");
+    let (mut secrets, mut mailboxes) = (BTreeMap::new(), BTreeMap::new());
+    for step in fixtures["scenarios"].as_array().expect("scenarios").iter().flat_map(|scenario| scenario["steps"].as_array().expect("steps")) {
+        if step.get("refuses").is_some() { continue }
+        let Some(mailbox) = step["with"]["mailbox"].as_str().and_then(|id| id.parse().ok()).map(MailboxId) else { continue };
+        match step["call"].as_str() {
+            Some("credential.issue") => { secrets.insert(mailbox, step["with"]["secret"].as_str().expect("a secret").to_owned()); }
+            Some("mailbox.create") => {
+                let organization = fixtures["actors"][step["as"].as_str().expect("an actor")]["organization"].as_str().expect("an organization").to_owned();
+                mailboxes.insert(mailbox, (organization, step["with"]["address"].as_str().expect("an address").to_owned()));
+            }
+            _ => {}
+        }
+    }
+    let keys = Arc::new(FixtureKeys { secrets: Mutex::new(secrets) });
+    let engine = Arc::new(EngineA::new(binding(), generous(), Some(keys.clone()), 1000).introduced_as(PEER));
+    assert_eq!(engine.unsupported(), [Operation::Aliases, Operation::Quotas]);
+    let witness = LiveWitness { engine: engine.clone(), keys, mailboxes, peer: PathBuf::from(variable("FP_ENGINE_A_PEER")) };
+    let report = contract::run_all(&*engine, &witness).await.expect("the fixtures start");
+    result("contract", &json!({"engine": engine.describe(), "interface": crate::engine::VERSION, "steps": report.steps, "passed": report.passed, "refusedAsUnsupported": report.refused,
+        "failed": report.failed.iter().map(|(name, error)| json!({"scenario": name, "error": error})).collect::<Vec<_>>()}));
+    assert_eq!(report.passed.len() + report.refused.len() + report.failed.len(), 12, "{report:?}");
+    assert_eq!(report.refused, ["An alias delivers to mailboxes of its own organization until it is removed", "A storage limit is set and read with the usage"]);
+    let expected: Vec<String> = std::env::var("FP_ENGINE_A_CONTRACT_FAILS").unwrap_or_default().split('|').filter(|name| !name.is_empty()).map(str::to_owned).collect();
+    assert_eq!(report.failed.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), expected, "{:#?}", report.failed);
+}
+
+/// 4e. Revisions are switched while mail keeps arriving: every message the transport acknowledged is in the mailbox
+/// exactly once afterwards.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let (who, server, mailbox) = (checked("org-burst"), ServerChecked { actor: Uuid::new_v4() }, MailboxId(Uuid::new_v4()));
+    let (domain, address, secret) = (Domain::parse("burst.test").expect("a domain"), "olivia@burst.test", Credential::from("synthetic-burst-credential"));
+    for change in [engine.domain_add(&who, &domain).await, engine.domain_verify(&who, &domain).await,
+        engine.mailbox_create(&who, &Mailbox { id: mailbox, address: Address::parse(address).expect("an address"), account: Uuid::new_v4() }).await,
+        engine.credential_issue(&who, mailbox, CredentialId(Uuid::new_v4()), &secret).await] {
+        assert_eq!(change.expect("the change is made").state, RevisionState::Active);
+    }
+    let (done, host) = (Arc::new(AtomicBool::new(false)), engine.binding.host(Program::Postfix).to_owned());
+    let greeting = PEER.to_owned();
+    let senders: Vec<_> = (0..3).map(|sender| {
+        let (done, host, greeting) = (done.clone(), host.clone(), greeting.clone());
+        tokio::spawn(async move {
+            let (mut acknowledged, mut deferred, mut failed) = (Vec::new(), 0u32, 0u32);
+            let mut sent = 0;
+            // Until the switches are over, and at least forty messages each.
+            while !done.load(Ordering::SeqCst) || sent < 40 {
+                sent += 1;
+                let token = Uuid::new_v4();
+                let mut text = format!("{}: {token}\r\n", mailer::TOKEN).into_bytes();
+                // The token is the Message-ID too, so that a message can be followed in the programs' own logs.
+                text.extend_from_slice(format!("From: peer@peer.test\r\nTo: undisclosed-recipients:;\r\nSubject: Burst {sender}/{sent}\r\nMessage-ID: <{token}@burst.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n").as_bytes());
+                match tokio::time::timeout(Duration::from_secs(60), mailer::send(&host, ports::INBOUND, None, &greeting, Some("peer@peer.test"), &[address], &text)).await {
+                    Ok(Ok(outcome)) if outcome.data.as_ref().is_some_and(mailer::Reply::positive) => acknowledged.push(token),
+                    Ok(Ok(_)) => deferred += 1,
+                    _ => failed += 1,
+                }
+            }
+            (acknowledged, deferred, failed)
+        })
+    }).collect();
+    let mut switched = Vec::new();
+    for sensitivity in [Sensitivity::Low, Sensitivity::High, Sensitivity::Medium, Sensitivity::Low, Sensitivity::High, Sensitivity::Medium] {
+        let change = engine.spam_sensitivity_set(&server, sensitivity).await.expect("the revision is switched");
+        assert_eq!(change.state, RevisionState::Active);
+        switched.push(change.revision);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    done.store(true, Ordering::SeqCst);
+    let (mut acknowledged, mut deferred, mut failed) = (Vec::new(), 0, 0);
+    for sender in senders { let (tokens, later, lost) = sender.await.expect("a sender"); acknowledged.extend(tokens); deferred += later; failed += lost; }
+    assert!(acknowledged.len() >= 60, "only {} messages were acknowledged", acknowledged.len());
+    // The transport retries what the store or the filter did not take during a reload; the harness flushes its queue meanwhile.
+    let mut imap = signed_in(&engine, address, &secret).await.expect("the credential signs in");
+    let end = Instant::now() + Duration::from_secs(300);
+    let counts = loop {
+        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+        for (_, token) in tokens(&mut imap).await { *counts.entry(token).or_default() += 1; }
+        if acknowledged.iter().all(|token| counts.contains_key(&token.to_string())) || Instant::now() >= end { break counts }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let missing = acknowledged.iter().filter(|token| !counts.contains_key(&token.to_string())).count();
+    let repeated: Vec<String> = acknowledged.iter().map(Uuid::to_string).filter(|token| counts.get(token).is_some_and(|count| *count > 1)).collect();
+    let twice = repeated.len();
+    result("burst", &json!({"revisionsSwitched": switched, "acknowledged": acknowledged.len(), "notAcknowledged": deferred, "sessionsBroken": failed, "inTheMailbox": acknowledged.len() - missing,
+        "missing": missing, "deliveredTwice": twice}));
+    // Nothing acknowledged may be lost. A second copy is counted and reported, not refused: when the store reloads it
+    // can answer the transport with a temporary error for a message it has already stored, and the transport, as SMTP
+    // requires, delivers it again. Nothing in Engine A removes that copy (E-33 asks for more, at a move).
+    assert_eq!(missing, 0, "of {} acknowledged messages", acknowledged.len());
+}

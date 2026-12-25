@@ -3,7 +3,7 @@
 # The content is JSON, which is also YAML, so that the checks read exactly what the deployment tool reads.
 # Not released and not an installation instruction: the licence gate of PRD 0093 is closed.
 # Off by default: every service is in the profile engine-a, so no command starts one without --profile engine-a.
-# PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.
+# PROVISIONAL AND TEST-ONLY: /revision is written by the agent that is the first process of each workload (PRD 0093 order step 8, 8c) with what Mail sends it. Until Mail has staged a revision and switched to it the directory is empty, the agent starts no program and no mail service starts.
 {
  "name": "mail-engine-a",
  "services": {
@@ -12,11 +12,10 @@
     "engine-a"
    ],
    "image": "mail-engine-a.invalid/test-built/postfix@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-   "command": [
-    "postfix",
-    "-c",
-    "/revision/current/postfix",
-    "start-fg"
+   "entrypoint": [
+    "/agent/fp-mail-engine-agent",
+    "run",
+    "postfix"
    ],
    "user": "0:0",
    "read_only": true,
@@ -47,16 +46,33 @@
      "type": "volume",
      "source": "postfix-revision",
      "target": "/revision",
-     "read_only": true
+     "read_only": false
     },
     {
      "type": "volume",
      "source": "postfix-tls",
      "target": "/secrets/tls",
      "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "postfix-agent",
+     "target": "/secrets/agent",
+     "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "agent",
+     "target": "/agent",
+     "read_only": true
     }
    ],
    "restart": "unless-stopped",
+   "depends_on": {
+    "agent": {
+     "condition": "service_completed_successfully"
+    }
+   },
    "cap_add": [
     "CHOWN",
     "DAC_OVERRIDE",
@@ -70,11 +86,10 @@
     "engine-a"
    ],
    "image": "docker.io/dovecot/dovecot@sha256:6ab8facad1b795b11f429b8b73d8f15d3a44e58df397e76948846e2885065201",
-   "command": [
-    "/dovecot/sbin/dovecot",
-    "-F",
-    "-c",
-    "/revision/current/dovecot/dovecot.conf"
+   "entrypoint": [
+    "/agent/fp-mail-engine-agent",
+    "run",
+    "dovecot"
    ],
    "user": "1000:1000",
    "read_only": true,
@@ -105,27 +120,43 @@
      "type": "volume",
      "source": "dovecot-revision",
      "target": "/revision",
-     "read_only": true
+     "read_only": false
     },
     {
      "type": "volume",
      "source": "dovecot-tls",
      "target": "/secrets/tls",
      "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "dovecot-agent",
+     "target": "/secrets/agent",
+     "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "agent",
+     "target": "/agent",
+     "read_only": true
     }
    ],
-   "restart": "unless-stopped"
+   "restart": "unless-stopped",
+   "depends_on": {
+    "agent": {
+     "condition": "service_completed_successfully"
+    }
+   }
   },
   "rspamd": {
    "profiles": [
     "engine-a"
    ],
    "image": "docker.io/rspamd/rspamd@sha256:4ba41c2d0f8534945f8c49bd5dc297cd751ec18959892294b38a5015fb995eeb",
-   "command": [
-    "/usr/bin/rspamd",
-    "-f",
-    "-c",
-    "/revision/current/rspamd/rspamd.conf"
+   "entrypoint": [
+    "/agent/fp-mail-engine-agent",
+    "run",
+    "rspamd"
    ],
    "user": "11333:11333",
    "read_only": true,
@@ -150,16 +181,65 @@
      "type": "volume",
      "source": "rspamd-revision",
      "target": "/revision",
-     "read_only": true
+     "read_only": false
     },
     {
      "type": "volume",
      "source": "rspamd-dkim",
      "target": "/secrets/dkim",
      "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "rspamd-agent",
+     "target": "/secrets/agent",
+     "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "agent",
+     "target": "/agent",
+     "read_only": true
     }
    ],
-   "restart": "unless-stopped"
+   "restart": "unless-stopped",
+   "depends_on": {
+    "agent": {
+     "condition": "service_completed_successfully"
+    }
+   }
+  },
+  "agent": {
+   "profiles": [
+    "engine-a"
+   ],
+   "image": "mail-engine-a.invalid/test-built/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+   "entrypoint": [
+    "/fp-mail-engine-agent",
+    "install",
+    "/agent"
+   ],
+   "user": "65532:65532",
+   "read_only": true,
+   "cap_drop": [
+    "ALL"
+   ],
+   "security_opt": [
+    "no-new-privileges:true"
+   ],
+   "network_mode": "none",
+   "mem_limit": "32m",
+   "cpus": 0.1,
+   "pids_limit": 16,
+   "volumes": [
+    {
+     "type": "volume",
+     "source": "agent",
+     "target": "/agent",
+     "read_only": false
+    }
+   ],
+   "restart": "no"
   }
  },
  "networks": {
@@ -171,10 +251,14 @@
   "postfix-queue": {},
   "postfix-revision": {},
   "postfix-tls": {},
+  "postfix-agent": {},
+  "agent": {},
   "dovecot-mail": {},
   "dovecot-revision": {},
   "dovecot-tls": {},
+  "dovecot-agent": {},
   "rspamd-revision": {},
-  "rspamd-dkim": {}
+  "rspamd-dkim": {},
+  "rspamd-agent": {}
  }
 }

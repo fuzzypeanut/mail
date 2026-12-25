@@ -63,3 +63,21 @@ spec:
   # The SPF, DKIM and DMARC lookups, at the resolver the revision names.
   - to: [{ipBlock: {cidr: "@RESOLVER@/32"}}]
     ports: [{protocol: UDP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-control
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector:
+    matchExpressions:
+    - {key: app.kubernetes.io/name, operator: In, values: [mail-engine-a-postfix, mail-engine-a-dovecot, mail-engine-a-rspamd]}
+  policyTypes: [Ingress]
+  ingress:
+  # The agents' control port, for the client's pod alone, which stands where Mail would: the chart opens no route
+  # from Mail to the agents (PRD 0093, owner question 1). The agents still answer only Mail's certificate.
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: client}}
+    ports: [{protocol: TCP, port: 2610}]

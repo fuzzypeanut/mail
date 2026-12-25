@@ -41,6 +41,8 @@ pub struct Report {
     pub passed: Vec<String>,
     /// Scenarios that need an operation the engine does not have: each call of it was refused as unsupported.
     pub refused: Vec<String>,
+    /// Scenarios in which a step answered otherwise, with the first such step. The steps after it did not run.
+    pub failed: Vec<(String, String)>,
     pub steps: usize,
 }
 
@@ -221,8 +223,14 @@ fn clean(answer: &Value, secrets: &[String]) -> Result<(), String> {
     match secrets.iter().find(|secret| text.contains(secret.as_str())) { Some(_) => Err("an answer holds a credential".into()), None => Ok(()) }
 }
 
-/// Runs every scenario of `fixtures.json` in order against one fresh engine.
+/// Runs every scenario of `fixtures.json` in order against one fresh engine. The first scenario that fails is the error.
 pub async fn run(engine: &dyn Engine, witness: &dyn Witness) -> Result<Report, String> {
+    let report = run_all(engine, witness).await?;
+    match report.failed.first() { Some((_, error)) => Err(error.clone()), None => Ok(report) }
+}
+
+/// The same, to the end: a scenario that fails is reported and the next one runs. An error is a run that could not start.
+pub async fn run_all(engine: &dyn Engine, witness: &dyn Witness) -> Result<Report, String> {
     let (definition, fixtures) = (definition(), fixtures());
     if fixtures["contract"] != definition["version"] || definition["version"] != VERSION { return Err("the fixtures, the definition and the interface are of different versions".into()) }
     let unsupported = engine.unsupported();
@@ -248,6 +256,7 @@ pub async fn run(engine: &dyn Engine, witness: &dyn Witness) -> Result<Report, S
         // A scenario that needs an operation the engine does not have: only the calls of that operation are made, and
         // each must be refused as unsupported. Nothing else of the scenario runs, so nothing is half done.
         let refused = steps.iter().any(lacks);
+        let outcome: Result<(), String> = async {
         for (index, step) in steps.iter().enumerate() {
             if refused && !lacks(step) { continue }
             let call = step["call"].as_str().expect("a step's call");
@@ -295,7 +304,16 @@ pub async fn run(engine: &dyn Engine, witness: &dyn Witness) -> Result<Report, S
             if answer.is_err() && now != active { return Err(format!("{at}: a refusal changed the revision from {active} to {now}")) }
             active = now;
         }
-        if refused { report.refused.push(name.to_owned()) } else { report.passed.push(name.to_owned()) }
+        Ok(()) }.await;
+        match outcome {
+            Ok(()) if refused => report.refused.push(name.to_owned()),
+            Ok(()) => report.passed.push(name.to_owned()),
+            Err(error) => {
+                report.failed.push((name.to_owned(), error));
+                // The scenarios after a failed one start from what the engine reports now.
+                if let Ok(now) = inspect(engine, &actors, &definition, &secrets, 0).await { active = now }
+            }
+        }
     }
     Ok(report)
 }

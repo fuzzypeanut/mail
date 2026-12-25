@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 ammonia = "=4.2.6"
 anyhow = "=1.0.102"
+# Argon2id for the hash of a hosted mailbox's machine credential (PRD 0093), in the PHC form that Dovecot's ARGON2ID scheme checks.
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
 axum = { version = "=0.8.8", features = ["json", "query"] }
 axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
@@ -20,6 +22,8 @@ fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "7
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
+# The Engine A agent (PRD 0093) is the first process of a workload: it forwards a stop signal and collects ended processes.
+libc = "=0.2.191"
 lettre = { version = "=0.11.25", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport"] }
 idna = "=1.1.0"
 mail-builder = "=2.0.1"
@@ -34,6 +38,11 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
 webpki-roots = "=1.0.12"
+
+# Two programs, both found by Cargo's own layout: fp-mail (src/main.rs) and the Engine A agent, fp-mail-engine-agent
+# (src/bin/fp-mail-engine-agent.rs, whose code is src/engine/a/agent; PRD 0093, order step 8). The agent is one small
+# static program beside each engine program. It is not part of the Mail image; the Dockerfile stage engine-a-agent
+# holds it, for tests only while the licence gate is closed.
 
 [profile.release]
 strip = true
