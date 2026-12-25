@@ -398,6 +398,31 @@ fn every_level_marks_a_blocked_sender_and_only_the_members_script_files_it_once(
 }
 
 #[test]
+fn the_spam_header_is_the_filters_alone() {
+    // The store's script trusts one header. The filter writes it, and the transport takes out every copy a sender wrote
+    // before the filter sees the message, so a sender can neither have mail filed as spam nor keep it from being filed.
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        assert!(text(&rendered, "postfix/main.cf").lines().any(|line| line == "header_checks = regexp:$config_directory/header_checks"), "{name}");
+        // One fixed pattern: the header by its whole name, whatever its case and the space before the colon. No value reaches it.
+        assert_eq!(text(&rendered, "postfix/header_checks"), "/^X-Spam[[:space:]]*:/ IGNORE\n", "{name}");
+        assert!(text(&rendered, "rspamd/rspamd.conf").contains("  spam_header = \"X-Spam\";\n"), "{name}");
+        // Nothing lets a header that the filter adds go through the same table.
+        assert!(!text(&rendered, "postfix/main.cf").contains("milter_header_checks"), "{name}");
+        for (path, bytes) in rendered.files() {
+            let Some(user) = path.strip_prefix("dovecot/sieve/mailbox/") else { continue };
+            let script = std::str::from_utf8(bytes).unwrap();
+            assert_eq!(script.matches("header ").count(), 1, "{name}: {user}: one header is read");
+            assert!(script.ends_with("if header :is \"X-Spam\" \"Yes\" {\n addflag \"$fp_spam\";\n fileinto :create \"Junk\";\n stop;\n}\n"), "{name}: {user}");
+        }
+        // The scripts above the member's read no header at all.
+        for (path, bytes) in rendered.files() {
+            if path.ends_with(".sieve") && !path.starts_with("dovecot/sieve/mailbox/") { assert!(!std::str::from_utf8(bytes).unwrap().contains("header "), "{name}: {path}") }
+        }
+    }
+}
+
+#[test]
 fn no_rendered_file_holds_a_credential_or_a_key() {
     // The credentials these hashes were made from, in the pinned Dovecot, and what a key file starts with. Synthetic.
     let planted = ["synthetic-credential-olivia", "synthetic-credential-noah", "synthetic-credential-amara", "PRIVATE KEY", "BEGIN ", "{PLAIN}", "{CLEARTEXT}"];

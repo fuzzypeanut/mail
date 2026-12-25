@@ -223,4 +223,4 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 9 smoke cases on Compose${helm:+ and the same 9 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+echo "PASS the Engine A harness: 10 smoke cases on Compose${helm:+ and the same 10 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"

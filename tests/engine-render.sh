@@ -15,7 +15,8 @@
 # program sees them where the definitions mount its operator secret (/secrets/tls, and /secrets/dkim for the filter).
 #
 #   Postfix   postconf -n, -M and -P accept every parameter, service and override without a warning; postfix check
-#             finds nothing; every line of every table is found again by postmap -q
+#             finds nothing; every line of every table is found again by postmap -q; the header table takes out the
+#             filter's spam header as a sender could write it and no other header
 #   Dovecot   doveconf accepts the file without a warning and reports the settings sign-in depends on as rendered;
 #             sievec compiles every generated script; doveadm pw verifies a rendered hash against its synthetic credential
 #   Levels    sieve-test runs the server's, the organization's and the member's script in order for each sender and
@@ -98,6 +99,11 @@ for tree in "${trees[@]}"; do
           lines=$((lines + 1))
         done <"$c/$table"
       done
+      # The header table takes out the header the filter marks spam with, in every spelling a sender could write, and no other.
+      taken() { [ "$(postmap -c "$c" -q "$1" "regexp:$c/header_checks")" = "$2" ] || { echo "header_checks answers \"$1\" otherwise than \"$2\""; exit 1; }; }
+      taken "X-Spam: Yes" IGNORE; taken "x-spam: no" IGNORE; taken "X-SPAM : Yes" IGNORE; taken "X-Spam:" IGNORE
+      taken "X-Spam-Status: Yes" ""; taken "Subject: X-Spam: Yes" ""; taken "XX-Spam: Yes" ""; taken "From: <x-spam@example.test>" ""
+      lines=$((lines + 1))
       # No right to relay, whatever the fixture: the values as the program expands them.
       same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
       same mydestination ""; same relay_domains ""; same smtpd_relay_restrictions reject_unauth_destination

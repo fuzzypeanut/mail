@@ -18,6 +18,10 @@
 use super::{Plan, Program, RenderError, Tree, paths, ports};
 use crate::engine::Sensitivity;
 
+/// The header the filter adds to a message it marks as spam, with the value `Yes`. The transport removes every copy a
+/// sender wrote (`postfix`), and the store's script files a message that has one (`dovecot`).
+pub(super) const SPAM_HEADER: &str = "X-Spam";
+
 /// The group the pinned program's packaged configuration keeps these symbols in. Only the name is taken from it.
 pub(super) const SCORE_GROUP: &str = "policies";
 
@@ -83,7 +87,7 @@ worker \"rspamd_proxy\" {{
   bind_socket = \"*:{}\";
   milter = true;
   allow_file_and_shm_inputs = false;
-  spam_header = \"X-Spam\";
+  spam_header = \"{SPAM_HEADER}\";
   upstream \"local\" {{
     default = true;
     hosts = \"127.0.0.1:{}\";

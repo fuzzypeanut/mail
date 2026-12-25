@@ -201,6 +201,12 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/transport", "example.test smtp:peer.test\n", "is a file no parameter names as a table")
         self.assert_refused("postfix/held_recipients", "liam@example.test REJECT\n", "is not a key and a value of this table")
         self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted extra\n", "is not a key and a value of this table")
+        # The header table is one fixed pattern: nothing else is taken out of a message, and nothing is put into one.
+        self.assert_refused("postfix/header_checks", "/^Subject:/ IGNORE\n", "is not the header table the template writes")
+        self.assert_refused("postfix/header_checks", lambda t: t.replace("IGNORE", "PREPEND X-Spam: Yes"), "is not the header table the template writes")
+        self.assert_refused("postfix/header_checks", lambda t: "", "is not the header table the template writes")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("regexp:$config_directory/header_checks", "pcre:$config_directory/header_checks"),
+                            "postfix:lookup-table-type:pcre, " + outside)
         # The last of two lines would win in the program, so one identifier is never set twice.
         self.assert_refused("postfix/main.cf", "smtpd_tls_auth_only = no\n", "sets smtpd_tls_auth_only a second time")
         self.assert_refused("postfix/master.cf", "smtp unix - - n - - smtp\n", "service smtp is there a second time")

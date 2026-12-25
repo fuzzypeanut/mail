@@ -21,7 +21,7 @@
 //!   harness of piece 8d). The two paths are fixed text of the template for the pinned AMD64 image; no value reaches
 //!   them, and the check of the rendered configuration refuses any other executable.
 
-use super::{Plan, Program, RenderError, SCRIPT_BYTES, STORE_USER, Tree, paths, ports};
+use super::{Plan, Program, RenderError, SCRIPT_BYTES, STORE_USER, Tree, paths, ports, rspamd::SPAM_HEADER};
 
 /// The keyword each level leaves on a message it filed, and the one the spam verdict leaves.
 pub(super) const KEYWORDS: [&str; 3] = ["$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal"];
@@ -285,8 +285,9 @@ sieve_script level3-mailbox {{
     }
     for slot in &plan.slots {
         let mut text = format!("{REQUIRE}{}{}", level(&slot.blocked, KEYWORDS[2])?, filed());
-        // Blocked senders are filed before the spam verdict is looked at, and before any rule of the member's own.
-        text.push_str(&format!("if header :is \"X-Spam\" \"Yes\" {{\n addflag \"{SPAM_KEYWORD}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"));
+        // Blocked senders are filed before the spam verdict is looked at, and before any rule of the member's own. The
+        // header is the filter's: the transport took out every copy the sender wrote before the filter saw the message.
+        text.push_str(&format!("if header :is \"{SPAM_HEADER}\" \"Yes\" {{\n addflag \"{SPAM_KEYWORD}\";\n fileinto :create \"Junk\";\n stop;\n}}\n"));
         script(tree, &format!("sieve/mailbox/{}.sieve", field(slot.address)?), text)?;
     }
     Ok(())
