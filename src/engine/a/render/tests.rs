@@ -58,7 +58,7 @@ fn fixture(name: &str) -> Settings {
 }
 fn names() -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(fixtures()).expect("the fixtures").map(|entry| entry.expect("a fixture"))
-        .filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name().into_string().expect("a name")).collect();
+        .filter(|entry| entry.path().join("settings.json").is_file()).map(|entry| entry.file_name().into_string().expect("a name")).collect();
     names.sort();
     names
 }
@@ -120,6 +120,73 @@ fn every_fixture_renders_to_its_expected_tree() {
         for path in ["postfix/main.cf", "postfix/master.cf", "dovecot/dovecot.conf", "rspamd/rspamd.conf"] { assert!(rendered.files().contains_key(path), "{name}: {path}") }
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String> }
+
+/// The match table of blocked senders (tests/engine/render-fixtures/blocked-matching): for every case of cases.json,
+/// what Mail's own matching (src/blocking.rs) answers, and the script the renderer writes for a mailbox whose own list
+/// holds that entry and nothing else. tests/engine-render.sh gives each message to that script in the pinned store and
+/// compares. A case where Engine A may differ from Mail says so itself, with the reason, and PRD 0093 lists it.
+#[test]
+fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
+    let directory = fixtures().join("blocked-matching");
+    let cases: Vec<MatchCase> = serde_json::from_slice(&fs::read(directory.join("cases.json")).expect("the cases")).expect("cases.json");
+    assert!(cases.len() >= 60, "the table");
+    let (mut files, mut entries, mut table, mut differences) = (BTreeMap::new(), Vec::new(), String::new(), Vec::new());
+    for (number, case) in cases.iter().enumerate() {
+        let stored = crate::blocking::entry(&case.entry).unwrap_or_else(|| panic!("{:?} is no entry", case.entry));
+        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([case.sender.as_str()]).is_empty();
+        let script = entries.iter().position(|known| *known == stored).unwrap_or_else(|| {
+            let mut settings = fixture("two-organizations");
+            settings.blocked.clear();
+            for organization in &mut settings.organizations {
+                organization.blocked.clear();
+                for mailbox in &mut organization.mailboxes { mailbox.blocked.clear() }
+            }
+            settings.organizations[0].mailboxes[0].blocked = vec![Entry::parse(&stored).expect("an entry as Mail stores it")];
+            let rendered = render(&settings).expect("rendered");
+            files.insert(format!("scripts/{:03}.sieve", entries.len()), text(&rendered, "dovecot/sieve/mailbox/olivia@example.test.sieve").as_bytes().to_vec());
+            entries.push(stored.clone());
+            entries.len() - 1
+        });
+        // Engine A files the message exactly when Mail says the entry blocks the sender, unless the case names a difference.
+        let files_it = match (case.engine.as_deref(), blocks) {
+            (None, answer) => answer,
+            (Some("files"), false) => true,
+            (Some("misses"), true) => false,
+            (other, _) => panic!("case {number}: {other:?} is not a difference from Mail's answer ({blocks})"),
+        };
+        assert_eq!(case.engine.is_some(), case.why.as_deref().is_some_and(|why| !why.is_empty()), "case {number}: a difference has a reason, and only a difference");
+        if let Some(difference) = &case.engine { differences.push((number, difference.as_str())) }
+        assert!(!case.sender.chars().any(|c| c.is_control()), "case {number}");
+        table.push_str(&format!("{number:03} {script:03} {} {}\n", if blocks { "blocks" } else { "passes" }, if files_it { "junk" } else { "inbox" }));
+        files.insert(format!("messages/{number:03}.eml"), format!("From: <{}>\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n", case.sender).into_bytes());
+    }
+    files.insert("table.txt".to_owned(), table.into_bytes());
+    // Every difference is one PRD 0093 lists (Order, step 8, "Reviewed"): the store files more than Mail, or misses.
+    assert_eq!(differences.iter().filter(|(_, kind)| *kind == "misses").count(), MATCH_MISSES, "{differences:?}");
+    assert_eq!(differences.iter().filter(|(_, kind)| *kind == "files").count(), MATCH_FILES, "{differences:?}");
+    let expected = directory.join("rendered");
+    if std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write") {
+        let _ = fs::remove_dir_all(&expected);
+        for (path, bytes) in &files {
+            let file = expected.join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("a directory is made");
+            fs::write(file, bytes).expect("a file is written");
+        }
+    }
+    let mut found = BTreeMap::new();
+    read_tree(&expected, &expected, &mut found);
+    assert_eq!(found.keys().collect::<Vec<_>>(), files.keys().collect::<Vec<_>>(), "the files of the match table");
+    for (path, bytes) in &files {
+        assert!(found[path] == *bytes, "blocked-matching/rendered/{path} differs from what Mail and the renderer give. bash tools/engine-render-fixtures.sh writes it again.");
+    }
+}
+/// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
+const MATCH_MISSES: usize = 4;
+const MATCH_FILES: usize = 6;
 
 #[test]
 fn the_same_values_give_the_same_bytes_in_any_order() {
@@ -278,8 +345,10 @@ fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
         let (shape, strings) = sieve_tokens(std::str::from_utf8(bytes).unwrap());
         let (plain_shape, plain_strings) = sieve_tokens(text(&plain, path));
         // Outside its strings the script is the one the harmless entries give: no entry became a command, a test, a list end or a comment.
-        assert_eq!(shape, plain_shape, "{path}");
-        assert_eq!(strings.len(), plain_strings.len(), "{path}");
+        // An entry may be written in more than one spelling, so a list may be longer; nothing else differs.
+        let lists = |shape: &str| { let mut shape = shape.to_owned(); while shape.contains("  S,\n  S") { shape = shape.replace("  S,\n  S", "  S") } shape };
+        assert_eq!(lists(&shape), lists(&plain_shape), "{path}");
+        assert!(strings.len() >= plain_strings.len(), "{path}");
         if ["dovecot/sieve/server.sieve", "dovecot/sieve/domain/example.test.sieve", "dovecot/sieve/mailbox/olivia@example.test.sieve"].contains(&path.as_str()) {
             scripts += 1;
             for entry in hostile { assert_eq!(strings.iter().filter(|string| *string == entry).count(), 1, "{path}: {entry:?} is one whole string") }
@@ -291,7 +360,66 @@ fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
     assert_eq!(scripts, 3);
     // An address entry is compared as a whole and never as a pattern; only a domain entry gets the one wildcard the template writes.
     let server = text(&signs, "dovecot/sieve/server.sieve");
-    assert!(server.contains("address :is :all \"from\" [") && !server.contains(":matches"), "{server}");
+    assert!(server.contains("address :is :all \"from\" [") && !server.contains(":matches :domain \"from\" ["), "{server}");
+}
+
+#[test]
+fn every_level_marks_a_blocked_sender_and_only_the_members_script_files_it_once() {
+    // PRD 0067 B-8: the reader shows every level that blocks a sender. The server's and the organization's script only
+    // mark, so the scripts after them still run; the member's script, which every mailbox has, files a marked message.
+    let filing = "if hasflag :is [\"$fp_blocked_server\", \"$fp_blocked_organization\", \"$fp_blocked_personal\"] {\n fileinto :create \"Junk\";\n stop;\n}\n";
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let users: Vec<&str> = text(&rendered, "dovecot/users").lines().map(|line| line.split(':').next().unwrap()).collect();
+        for user in &users {
+            // The three scripts the store runs for this mailbox, in the order of dovecot.conf.
+            let domain = user.rsplit_once('@').unwrap().1;
+            let server = text(&rendered, "dovecot/sieve/server.sieve");
+            let organization = text(&rendered, &format!("dovecot/sieve/domain/{domain}.sieve"));
+            let member = text(&rendered, &format!("dovecot/sieve/mailbox/{user}.sieve"));
+            for (script, keyword) in [(server, "$fp_blocked_server"), (organization, "$fp_blocked_organization")] {
+                assert!(!script.contains("fileinto :") && !script.contains("stop;") && !script.contains("hasflag"), "{name}: a level above the member files or ends the run");
+                for other in dovecot::KEYWORDS.iter().filter(|other| **other != keyword).chain([&dovecot::SPAM_KEYWORD]) { assert!(!script.contains(other), "{name}: {other}") }
+                assert_eq!(script.matches("addflag").count(), usize::from(script.contains(keyword)), "{name}");
+            }
+            assert_eq!(member.matches(filing).count(), 1, "{name}: {user}");
+            assert_eq!(member.matches("fileinto :create \"Junk\";").count(), 2, "{name}: {user}: once for a blocked sender, once for spam");
+            // The member's own mark comes before the filing, and the spam verdict after it.
+            let at = member.find(filing).unwrap();
+            assert!(member[..at].matches("addflag").count() <= 1 && !member[..at].contains("fileinto :") && member[at + filing.len()..].contains("\"$fp_spam\""), "{name}: {user}");
+            assert!(!member.contains("$fp_blocked_server\";") && !member.contains("$fp_blocked_organization\";"), "{name}: {user}");
+        }
+        let scripts = rendered.files().keys().filter(|path| path.starts_with("dovecot/sieve/mailbox/")).count();
+        assert_eq!(scripts, users.len(), "{name}: every mailbox has the script that files");
+    }
+    let rendered = render(&fixture("two-organizations")).unwrap();
+    let order: Vec<&str> = text(&rendered, "dovecot/dovecot.conf").lines().filter_map(|line| line.strip_prefix("sieve_script ")).collect();
+    assert_eq!(order, ["level1-server {", "level2-organization {", "level3-mailbox {"]);
+}
+
+#[test]
+fn the_spam_header_is_the_filters_alone() {
+    // The store's script trusts one header. The filter writes it, and the transport takes out every copy a sender wrote
+    // before the filter sees the message, so a sender can neither have mail filed as spam nor keep it from being filed.
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        assert!(text(&rendered, "postfix/main.cf").lines().any(|line| line == "header_checks = regexp:$config_directory/header_checks"), "{name}");
+        // One fixed pattern: the header by its whole name, whatever its case and the space before the colon. No value reaches it.
+        assert_eq!(text(&rendered, "postfix/header_checks"), "/^X-Spam[[:space:]]*:/ IGNORE\n", "{name}");
+        assert!(text(&rendered, "rspamd/rspamd.conf").contains("  spam_header = \"X-Spam\";\n"), "{name}");
+        // Nothing lets a header that the filter adds go through the same table.
+        assert!(!text(&rendered, "postfix/main.cf").contains("milter_header_checks"), "{name}");
+        for (path, bytes) in rendered.files() {
+            let Some(user) = path.strip_prefix("dovecot/sieve/mailbox/") else { continue };
+            let script = std::str::from_utf8(bytes).unwrap();
+            assert_eq!(script.matches("header ").count(), 1, "{name}: {user}: one header is read");
+            assert!(script.ends_with("if header :is \"X-Spam\" \"Yes\" {\n addflag \"$fp_spam\";\n fileinto :create \"Junk\";\n stop;\n}\n"), "{name}: {user}");
+        }
+        // The scripts above the member's read no header at all.
+        for (path, bytes) in rendered.files() {
+            if path.ends_with(".sieve") && !path.starts_with("dovecot/sieve/mailbox/") { assert!(!std::str::from_utf8(bytes).unwrap().contains("header "), "{name}: {path}") }
+        }
+    }
 }
 
 #[test]
@@ -440,7 +568,7 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
     // Sorted, each symbol once, each a result of one of the three checks, each weight a small whole number.
     assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0), "sorted and without a repeat");
     for (symbol, weight) in table {
-        assert!(["R_SPF_", "R_DKIM_", "DMARC_"].iter().any(|check| symbol.starts_with(check)), "{symbol}");
+        assert!(["R_SPF_", "R_DKIM_", "DMARC_"].iter().any(|check| symbol.starts_with(check)) || symbol == rspamd::DMARC_UNDECIDED, "{symbol}");
         assert!(symbol.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') && weight <= 8, "{symbol} {weight}");
     }
     let weight = |symbol: &str| table.iter().find(|(name, _)| *name == symbol).unwrap_or_else(|| panic!("{symbol} is not scored")).1;
@@ -455,6 +583,14 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
     assert!(weight("DMARC_POLICY_REJECT") < low && weight("DMARC_POLICY_REJECT") + weight("R_SPF_FAIL") >= low);
     let softfail = weight("DMARC_POLICY_SOFTFAIL") + weight("R_SPF_FAIL") + weight("R_DKIM_REJECT");
     assert!(softfail >= high && softfail < medium);
+    // A lookup that fails is never better for the sender than the worst answer it could have brought: no weight of
+    // nothing for it, and the same weight as that answer. A domain whose name servers answer nothing at all is junk
+    // at every setting, as a domain is that publishes "nobody sends for us" and a reject policy.
+    assert_eq!(weight("R_SPF_DNSFAIL"), weight("R_SPF_FAIL"));
+    assert_eq!(weight("R_DKIM_TEMPFAIL"), weight("R_DKIM_REJECT"));
+    assert_eq!(weight(rspamd::DMARC_UNDECIDED), weight("DMARC_POLICY_REJECT"));
+    for failed in ["R_SPF_DNSFAIL", "R_DKIM_TEMPFAIL", rspamd::DMARC_UNDECIDED] { assert!(weight(failed) > 0, "{failed}") }
+    assert!(weight("R_SPF_DNSFAIL") + weight(rspamd::DMARC_UNDECIDED) >= low);
     for name in names() {
         let rendered = render(&fixture(&name)).unwrap();
         let filter = text(&rendered, "rspamd/rspamd.conf");
@@ -468,7 +604,10 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
         assert_eq!(filter.matches("group \"").count(), 1, "{name}");
         assert!(filter.contains("group \"policies\" {\n  symbols {\n"), "{name}");
         // The checks that are on, and nothing that sends a report or loads the program's bundled rules.
-        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n}\n"), "{name}");
+        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        // The DMARC check's undecided result is the one result that is renamed, and no check that owns that name is on.
+        assert_eq!(filter.matches("\"ARC_").count(), 2, "{name}");
+        assert!(!filter.contains("\narc {"), "{name}");
         for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
     }
     // The setting moves the threshold and nothing else.

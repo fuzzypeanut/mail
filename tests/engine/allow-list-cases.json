@@ -1,0 +1,798 @@
+{
+ "schema": 1,
+ "prd": "0093",
+ "requirement": "E-4",
+ "statement": "Planted violations of the Engine A rendering allow-list. Each case changes one file of the expected tree of the fixture: it replaces a text that is there exactly once, or appends. Mail's own check (src/engine/a/allowed.rs) and the reader of CI (tools/parity/engine_rendered.py) must both pass the unchanged tree and refuse every case.",
+ "fixture": "two-organizations",
+ "cases": [
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a parameter that is not listed",
+   "path": "postfix/main.cf",
+   "append": "relayhost = peer.test\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a parameter that does not exist",
+   "path": "postfix/main.cf",
+   "append": "zz_no_such_parameter = yes\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a content filter",
+   "path": "postfix/main.cf",
+   "append": "content_filter = scan:[127.0.0.1]:10025\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a restriction that is not listed",
+   "path": "postfix/main.cf",
+   "find": "smtpd_relay_restrictions = ",
+   "replace": "smtpd_relay_restrictions = permit_mynetworks, "
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a table type that needs compiling",
+   "path": "postfix/main.cf",
+   "find": "texthash:$config_directory/virtual_mailboxes",
+   "replace": "hash:$config_directory/virtual_mailboxes"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a table outside the revision",
+   "path": "postfix/main.cf",
+   "find": "texthash:$config_directory/virtual_mailboxes",
+   "replace": "texthash:/etc/postfix/virtual"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: another variable",
+   "path": "postfix/main.cf",
+   "find": "myhostname = mail.example.test",
+   "replace": "myhostname = $mydomain"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a continued line",
+   "path": "postfix/main.cf",
+   "find": "myhostname = mail.example.test",
+   "replace": "myhostname = mail.example.test\n  extra"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a comment",
+   "path": "postfix/main.cf",
+   "append": "# mydestination = example.test\n"
+  },
+  {
+   "kind": "low port",
+   "what": "Postfix: the filter at a low port",
+   "path": "postfix/main.cf",
+   "find": "\nsmtpd_milters = inet:rspamd:11332",
+   "replace": "\nsmtpd_milters = inet:rspamd:25"
+  },
+  {
+   "kind": "low port",
+   "what": "Postfix: a listener on port 25",
+   "path": "postfix/master.cf",
+   "append": "25 inet n - n - - smtpd\n"
+  },
+  {
+   "kind": "low port",
+   "what": "Postfix: a listener by service name",
+   "path": "postfix/master.cf",
+   "append": "smtp inet n - n - - smtpd\n"
+  },
+  {
+   "kind": "low port",
+   "what": "Postfix: a listener with an address",
+   "path": "postfix/master.cf",
+   "append": "0.0.0.0:2526 inet n - n - - smtpd\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: the pickup service",
+   "path": "postfix/master.cf",
+   "append": "pickup unix n - n 60 1 pickup\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: the pipe program",
+   "path": "postfix/master.cf",
+   "append": "filter unix - n n - 10 pipe\n"
+  },
+  {
+   "kind": "chroot",
+   "what": "Postfix: a service in a chroot",
+   "path": "postfix/master.cf",
+   "find": "cleanup unix n - n",
+   "replace": "cleanup unix n - y"
+  },
+  {
+   "kind": "chroot",
+   "what": "Postfix: a service that leaves the chroot to the default",
+   "path": "postfix/master.cf",
+   "find": "cleanup unix n - n",
+   "replace": "cleanup unix n - -"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: an override that is not listed",
+   "path": "postfix/master.cf",
+   "find": "  -o { smtpd_sasl_auth_enable = yes }",
+   "replace": "  -o { smtpd_tls_wrappermode = yes }"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an override in another form",
+   "path": "postfix/master.cf",
+   "find": "  -o { smtpd_sasl_auth_enable = yes }",
+   "replace": "  -o smtpd_sasl_auth_enable=yes"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a file no parameter names",
+   "path": "postfix/transport",
+   "append": "example.test smtp:peer.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an access action",
+   "path": "postfix/held_recipients",
+   "append": "liam@example.test REJECT\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a table line of three words",
+   "path": "postfix/virtual_mailboxes",
+   "append": "olivia@example.test hosted extra\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a parameter set twice",
+   "path": "postfix/main.cf",
+   "append": "smtpd_tls_auth_only = no\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a service twice",
+   "path": "postfix/master.cf",
+   "append": "smtp unix - - n - - smtp\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an override twice",
+   "path": "postfix/master.cf",
+   "find": "  -o { smtpd_tls_security_level = encrypt }",
+   "replace": "  -o { smtpd_tls_security_level = encrypt }\n  -o { smtpd_tls_security_level = may }"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Postfix: the key from a path beside the revision",
+   "path": "postfix/main.cf",
+   "find": "/secrets/tls/key.pem, /secrets/tls/cert.pem",
+   "replace": "/revision/secrets/tls/key.pem, /revision/secrets/tls/cert.pem"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Postfix: the key from the revision",
+   "path": "postfix/main.cf",
+   "find": "/secrets/tls/key.pem, /secrets/tls/cert.pem",
+   "replace": "/revision/current/postfix/key.pem"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: another parameter that reads a key",
+   "path": "postfix/main.cf",
+   "find": "myhostname = mail.example.test",
+   "replace": "myhostname = mail.example.test\nsmtpd_tls_key_file = /secrets/tls/key.pem"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Postfix: a path beside the revision in another parameter",
+   "path": "postfix/main.cf",
+   "find": "maillog_file = /dev/stdout",
+   "replace": "maillog_file = /revision/secrets/log"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: a setting that is not listed",
+   "path": "dovecot/dovecot.conf",
+   "append": "auth_debug_passwords = yes\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: a setting that does not exist",
+   "path": "dovecot/dovecot.conf",
+   "append": "zz_no_such_setting = yes\n"
+  },
+  {
+   "kind": "include",
+   "what": "Dovecot: an include",
+   "path": "dovecot/dovecot.conf",
+   "append": "!include /etc/dovecot/local.conf\n"
+  },
+  {
+   "kind": "include",
+   "what": "Dovecot: an include that may be missing",
+   "path": "dovecot/dovecot.conf",
+   "append": "!include_try /revision/current/dovecot/local.conf\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: another sign-in mechanism",
+   "path": "dovecot/dovecot.conf",
+   "find": "auth_mechanisms = plain",
+   "replace": "auth_mechanisms = plain login"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: another protocol",
+   "path": "dovecot/dovecot.conf",
+   "find": "protocols = imap lmtp",
+   "replace": "protocols = imap lmtp submission"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: a script plugin that runs programs",
+   "path": "dovecot/dovecot.conf",
+   "find": "sieve_plugins =",
+   "replace": "sieve_plugins = sieve_extprograms"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: a script extension that is not listed",
+   "path": "dovecot/dovecot.conf",
+   "find": "sieve_extensions = fileinto",
+   "replace": "sieve_extensions = editheader fileinto"
+  },
+  {
+   "kind": "low port",
+   "what": "Dovecot: a listener on port 143",
+   "path": "dovecot/dovecot.conf",
+   "find": "    port = 0",
+   "replace": "    port = 143"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: the user file outside the revision",
+   "path": "dovecot/dovecot.conf",
+   "find": "/revision/current/dovecot/users",
+   "replace": "/srv/vmail/users"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: the administration service",
+   "path": "dovecot/dovecot.conf",
+   "append": "service doveadm {\n  inet_listener http {\n    port = 8080\n  }\n}\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a variable of the environment",
+   "path": "dovecot/dovecot.conf",
+   "find": "hostname = mail.example.test",
+   "replace": "hostname = %{env:HOSTNAME}"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a section left open",
+   "path": "dovecot/dovecot.conf",
+   "append": "namespace inbox {\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a setting twice",
+   "path": "dovecot/dovecot.conf",
+   "append": "auth_allow_cleartext = yes\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a section twice",
+   "path": "dovecot/dovecot.conf",
+   "append": "service auth {\n  inet_listener sign-in {\n    port = 12346\n  }\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a redirect",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "redirect \"someone@elsewhere.test\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: an extension that runs programs",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "require [\"vnd.dovecot.execute\"];\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: an extension that is not listed",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "require [\"editheader\"];\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Sieve: a word without its extension",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "find": "require [\"fileinto\", \"mailbox\", \"imap4flags\"];",
+   "replace": "require [\"fileinto\", \"imap4flags\"];"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Sieve: a comment",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "# a comment\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Sieve: a line end inside a string",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if header :is \"X-Spam\" \"a\nb\" { stop; }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a file no setting names",
+   "path": "dovecot/sieve/global/extra.txt",
+   "append": "x\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a script no setting names",
+   "path": "dovecot/sieve/extra.sieve",
+   "append": "stop;\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a script of no domain",
+   "path": "dovecot/sieve/domain/Not_A_Domain.sieve",
+   "append": "stop;\n"
+  },
+  {
+   "kind": "include",
+   "what": "Sieve: an include",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "include :global \"server\";\n"
+  },
+  {
+   "kind": "include",
+   "what": "Sieve: the include extension",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "require [\"include\"];\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a script path by another variable",
+   "path": "dovecot/dovecot.conf",
+   "find": "/sieve/mailbox/%{user}.sieve",
+   "replace": "/sieve/mailbox/%{user | lower}.sieve"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a script of no mailbox",
+   "path": "dovecot/sieve/mailbox/not-an-address.sieve",
+   "append": "stop;\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a password in the clear",
+   "path": "dovecot/passwd",
+   "append": "liam@example.test:{PLAIN}synthetic\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: a password scheme that is not listed",
+   "path": "dovecot/passwd",
+   "append": "liam@example.test:{SHA512-CRYPT}$6$c3ludGhldGlj$c3ludGhldGlj\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a user that is not a mailbox",
+   "path": "dovecot/users",
+   "append": "root::0:0::/root\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a directory outside the mail volume",
+   "path": "dovecot/users",
+   "append": "liam@example.test::1000:1000::/srv/vmail/../etc\n"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Dovecot: the key from a path beside the revision",
+   "path": "dovecot/dovecot.conf",
+   "find": "ssl_server_key_file = /secrets/tls/key.pem",
+   "replace": "ssl_server_key_file = /revision/secrets/tls/key.pem"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Dovecot: the key from the revision",
+   "path": "dovecot/dovecot.conf",
+   "find": "ssl_server_key_file = /secrets/tls/key.pem",
+   "replace": "ssl_server_key_file = /revision/current/dovecot/key.pem"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Dovecot: the certificate from the mail volume",
+   "path": "dovecot/dovecot.conf",
+   "find": "ssl_server_cert_file = /secrets/tls/cert.pem",
+   "replace": "ssl_server_cert_file = /srv/vmail/cert.pem"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Dovecot: a key path in another setting",
+   "path": "dovecot/dovecot.conf",
+   "find": "log_path = /dev/stderr",
+   "replace": "log_path = /secrets/tls/key.pem"
+  },
+  {
+   "kind": "other",
+   "what": "Dovecot: a service started by a shell",
+   "path": "dovecot/dovecot.conf",
+   "find": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp",
+   "replace": "  executable = /bin/sh"
+  },
+  {
+   "kind": "other",
+   "what": "Dovecot: the loader with a shell",
+   "path": "dovecot/dovecot.conf",
+   "find": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp",
+   "replace": "  executable = /lib64/ld-linux-x86-64.so.2 /bin/sh"
+  },
+  {
+   "kind": "other",
+   "what": "Dovecot: a service started by another service's program",
+   "path": "dovecot/dovecot.conf",
+   "find": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp",
+   "replace": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/imap-login"
+  },
+  {
+   "kind": "other",
+   "what": "Dovecot: the program with an argument",
+   "path": "dovecot/dovecot.conf",
+   "find": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp",
+   "replace": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp /tmp/x"
+  },
+  {
+   "kind": "chroot",
+   "what": "Dovecot: a service in a chroot",
+   "path": "dovecot/dovecot.conf",
+   "find": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp",
+   "replace": "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp\n  chroot = /srv/vmail"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Dovecot: the script service",
+   "path": "dovecot/dovecot.conf",
+   "append": "service script {\n  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/script\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: the controller",
+   "path": "rspamd/rspamd.conf",
+   "append": "worker \"controller\" {\n  bind_socket = \"*:11334\";\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a module the list keeps off",
+   "path": "rspamd/rspamd.conf",
+   "append": "rbl {\n  enabled = true;\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: the history module, kept off",
+   "path": "rspamd/rspamd.conf",
+   "append": "history_redis {\n  nrows = 200;\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a module option that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "append": "multimap {\n  blocked {\n    type = \"from\";\n  }\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a module that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "append": "greylist {\n  expire = 86400;\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a module kept off, turned on",
+   "path": "rspamd/rspamd.conf",
+   "find": "filters = \"dkim\";",
+   "replace": "filters = \"dkim,fuzzy_check\";"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a module that is not listed, turned on",
+   "path": "rspamd/rspamd.conf",
+   "find": "filters = \"dkim\";",
+   "replace": "filters = \"dkim,chartable\";"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: the reject action",
+   "path": "rspamd/rspamd.conf",
+   "find": "  add_header = 6;",
+   "replace": "  add_header = 6;\n  reject = 15;"
+  },
+  {
+   "kind": "low port",
+   "what": "Rspamd: the proxy on port 25",
+   "path": "rspamd/rspamd.conf",
+   "find": "bind_socket = \"*:11332\";",
+   "replace": "bind_socket = \"*:25\";"
+  },
+  {
+   "kind": "low port",
+   "what": "Rspamd: the scanner on another address",
+   "path": "rspamd/rspamd.conf",
+   "find": "bind_socket = \"127.0.0.1:11333\";",
+   "replace": "bind_socket = \"192.0.2.1:11333\";"
+  },
+  {
+   "kind": "include",
+   "what": "Rspamd: an include",
+   "path": "rspamd/rspamd.conf",
+   "append": ".include \"/etc/rspamd/local.d/options.inc\"\n"
+  },
+  {
+   "kind": "include",
+   "what": "Rspamd: an include by priority",
+   "path": "rspamd/rspamd.conf",
+   "append": ".include(try=true,priority=5) \"/revision/current/rspamd/local.conf\"\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: another variable",
+   "path": "rspamd/rspamd.conf",
+   "find": "path = \"$PLUGINSDIR\";",
+   "replace": "path = \"$CONFDIR/plugins.d\";"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a signing option that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "find": "  sign_local = false;",
+   "replace": "  sign_local = false;\n  use_redis = true;"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: an option of a domain that does not exist",
+   "path": "rspamd/rspamd.conf",
+   "find": "      selector = \"example-test-2026\";",
+   "replace": "      selector = \"example-test-2026\";\n      zz_unknown = true;"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: an option that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "find": "options {",
+   "replace": "options {\n  history_rows = 200;"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a second file",
+   "path": "rspamd/local.d/options.inc",
+   "append": "x = 1;\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a setting twice",
+   "path": "rspamd/rspamd.conf",
+   "find": "  milter = true;",
+   "replace": "  milter = true;\n  milter = false;"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a section twice",
+   "path": "rspamd/rspamd.conf",
+   "append": "actions {\n  add_header = 1;\n}\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: the bundled rules by a variable",
+   "path": "rspamd/rspamd.conf",
+   "append": "lua = \"$RULESDIR/rspamd.lua\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: the bundled rules by a path",
+   "path": "rspamd/rspamd.conf",
+   "append": "lua = \"/usr/share/rspamd/rules/rspamd.lua\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: the rules module turned on",
+   "path": "rspamd/rspamd.conf",
+   "find": "filters = \"dkim\";",
+   "replace": "filters = \"dkim,regexp\";"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a weight for a symbol of another group",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n",
+   "replace": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n    \"MISSING_FROM\" {\n      weight = 1;\n    }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a weight for a symbol that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n",
+   "replace": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n    \"ARC_REJECT\" {\n      weight = 1;\n    }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a weight for a symbol that does not exist",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n",
+   "replace": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n    \"ZZ_NO_SUCH_SYMBOL\" {\n      weight = 1;\n    }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a symbol twice",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n",
+   "replace": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n    \"R_SPF_FAIL\" {\n      weight = 1;\n    }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a description in the score table",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n",
+   "replace": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n    \"ARC_NA\" {\n      description = \"x\";\n    }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a weight of 100",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n",
+   "replace": "    \"R_SPF_FAIL\" {\n      weight = 3;\n    }\n    \"ARC_NA\" {\n      weight = 100;\n    }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a group that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "append": "group \"headers\" {\n  symbols {\n    \"MISSING_FROM\" {\n      weight = 2;\n    }\n  }\n}\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: an SPF option that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "find": "spf {\n  enabled = true;",
+   "replace": "spf {\n  enabled = true;\n  whitelist = \"x\";"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: reports sent out",
+   "path": "rspamd/rspamd.conf",
+   "find": "  reporting {\n    enabled = false;",
+   "replace": "  reporting {\n    enabled = false;\n    smtp = \"peer.test\";"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: the ARC module",
+   "path": "rspamd/rspamd.conf",
+   "append": "arc {\n  enabled = true;\n}\n"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Rspamd: the signing key from the revision",
+   "path": "rspamd/rspamd.conf",
+   "find": "path = \"/secrets/dkim/example-test-2026.key\";",
+   "replace": "path = \"/revision/current/rspamd/example-test-2026.key\";"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Rspamd: the signing key from the transport's secret",
+   "path": "rspamd/rspamd.conf",
+   "find": "path = \"/secrets/dkim/example-test-2026.key\";",
+   "replace": "path = \"/secrets/tls/key.pem\";"
+  },
+  {
+   "kind": "key from the revision",
+   "what": "Rspamd: a key path as a selector",
+   "path": "rspamd/rspamd.conf",
+   "find": "selector = \"example-test-2026\";",
+   "replace": "selector = \"/secrets/dkim/x.key\";"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: another pattern in the header table",
+   "path": "postfix/header_checks",
+   "append": "/^Subject:/ IGNORE\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header table puts a header into a message",
+   "path": "postfix/header_checks",
+   "find": "IGNORE",
+   "replace": "PREPEND X-Spam: Yes"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an empty header table",
+   "path": "postfix/header_checks",
+   "find": "/^X-Spam[[:space:]]*:/ IGNORE\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header table's pattern in a table of keys",
+   "path": "postfix/virtual_domains",
+   "append": "/^X-Spam[[:space:]]*:/ IGNORE\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a header table of another type",
+   "path": "postfix/main.cf",
+   "find": "regexp:$config_directory/header_checks",
+   "replace": "pcre:$config_directory/header_checks"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Postfix: a table of body patterns",
+   "path": "postfix/main.cf",
+   "append": "body_checks = regexp:$config_directory/header_checks\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header table outside the revision",
+   "path": "postfix/main.cf",
+   "find": "regexp:$config_directory/header_checks",
+   "replace": "regexp:/etc/postfix/header_checks"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a discard behind the new tests",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if allof (exists \"from\", not header :contains \"subject\" \"x\") { discard; }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a regular expression match",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if header :regex \"subject\" \"a.*\" { stop; }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a flag taken off",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "removeflag \"$fp_blocked_server\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Sieve: a test of the envelope",
+   "path": "dovecot/sieve/mailbox/olivia@example.test.sieve",
+   "append": "if not envelope :is \"from\" \"x@example.test\" { stop; }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Sieve: hasflag without its extension",
+   "path": "dovecot/sieve/mailbox/emma@example.test.sieve",
+   "find": "require [\"fileinto\", \"mailbox\", \"imap4flags\"];",
+   "replace": "require [\"fileinto\", \"mailbox\"];"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: another DMARC symbol option",
+   "path": "rspamd/rspamd.conf",
+   "find": "    dnsfail = \"ARC_DNSFAIL\";\n",
+   "replace": "    dnsfail = \"ARC_DNSFAIL\";\n    na = \"DMARC_NA\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a weight for a symbol that is not listed",
+   "path": "rspamd/rspamd.conf",
+   "find": "    \"ARC_DNSFAIL\" {\n      weight = 8;\n    }\n",
+   "replace": "    \"ARC_DNSFAIL\" {\n      weight = 8;\n    }\n    \"ARC_UNLISTED\" {\n      weight = 8;\n    }\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: another option of the dmarc module",
+   "path": "rspamd/rspamd.conf",
+   "find": "dmarc {\n",
+   "replace": "dmarc {\n  send_reports = true;\n"
+  }
+ ]
+}

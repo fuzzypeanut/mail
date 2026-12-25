@@ -4,13 +4,19 @@ if anyof (
   "pest@personal.test"
  ],
  address :is :domain "from" [
+  "all-levels.test",
   "spam.personal.test"
  ],
  address :matches :domain "from" [
+  "*.all-levels.test",
   "*.spam.personal.test"
- ]
+ ],
+ allof (exists "from", not address :matches :domain "from" "*"),
+ address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_personal";
+}
+if hasflag :is ["$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal"] {
  fileinto :create "Junk";
  stop;
 }

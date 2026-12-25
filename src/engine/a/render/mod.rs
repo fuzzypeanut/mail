@@ -245,6 +245,8 @@ impl Revision {
     pub fn hash(&self) -> String { digest(self.files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))) }
     /// For tests of the agents' checks: this revision with one file replaced by bytes the renderer would never write.
     #[cfg(test)]
+    pub fn empty() -> Revision { Revision { files: BTreeMap::new() } }
+    #[cfg(test)]
     pub fn with(mut self, path: &str, bytes: &[u8]) -> Revision { self.files.insert(path.to_owned(), bytes.to_vec()); self }
     /// The same over one program's files: what that program's agent reports.
     pub fn hash_of(&self, program: Program) -> String { digest(self.of(program)) }

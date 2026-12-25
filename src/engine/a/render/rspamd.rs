@@ -18,6 +18,16 @@
 use super::{Plan, Program, RenderError, Tree, paths, ports};
 use crate::engine::Sensitivity;
 
+/// The header the filter adds to a message it marks as spam, with the value `Yes`. The transport removes every copy a
+/// sender wrote (`postfix`), and the store's script files a message that has one (`dovecot`).
+pub(super) const SPAM_HEADER: &str = "X-Spam";
+
+/// The name under which the DMARC check reports that it could not decide: its policy lookup failed, or the SPF or
+/// key lookup it needed failed and nothing else passed. The check's own name for that result has no weight in the
+/// pinned program's inventory, so the template gives the result a name that has one (`dmarc.symbols.dnsfail`). The
+/// check that owns this name is not on, so nothing else can report under it.
+pub const DMARC_UNDECIDED: &str = "ARC_DNSFAIL";
+
 /// The group the pinned program's packaged configuration keeps these symbols in. Only the name is taken from it.
 pub(super) const SCORE_GROUP: &str = "policies";
 
@@ -29,7 +39,14 @@ pub(super) const SCORE_GROUP: &str = "policies";
 /// policy is junk at medium and high by itself, and at low only together with a hard SPF failure (reject) or with a
 /// hard SPF failure and a broken signature (quarantine); a hard SPF failure alone is never junk; nothing a domain
 /// does right earns a credit.
-pub const SCORES: [(&str, u32); 19] = [
+///
+/// A lookup that fails counts as the worst answer it could have brought, so that a domain whose name servers do not
+/// answer is never better off than one that publishes the strictest record: no SPF answer as a hard SPF failure, no
+/// key for a signature as a broken signature, and a DMARC check that could not be decided (`DMARC_UNDECIDED`) as a
+/// failure under a reject policy. The message is still accepted; whether it should be deferred instead is the
+/// owner's to say (PRD 0093, Order, step 8).
+pub const SCORES: [(&str, u32); 20] = [
+    (DMARC_UNDECIDED, 8),
     ("DMARC_NA", 0),
     ("DMARC_POLICY_ALLOW", 0),
     ("DMARC_POLICY_QUARANTINE", 6),
@@ -40,9 +57,9 @@ pub const SCORES: [(&str, u32); 19] = [
     ("R_DKIM_NA", 0),
     ("R_DKIM_PERMFAIL", 0),
     ("R_DKIM_REJECT", 1),
-    ("R_DKIM_TEMPFAIL", 0),
+    ("R_DKIM_TEMPFAIL", 1),
     ("R_SPF_ALLOW", 0),
-    ("R_SPF_DNSFAIL", 0),
+    ("R_SPF_DNSFAIL", 3),
     ("R_SPF_FAIL", 3),
     ("R_SPF_NA", 0),
     ("R_SPF_NEUTRAL", 0),
@@ -83,7 +100,7 @@ worker \"rspamd_proxy\" {{
   bind_socket = \"*:{}\";
   milter = true;
   allow_file_and_shm_inputs = false;
-  spam_header = \"X-Spam\";
+  spam_header = \"{SPAM_HEADER}\";
   upstream \"local\" {{
     default = true;
     hosts = \"127.0.0.1:{}\";
@@ -98,7 +115,7 @@ modules {{
 ", settings.limits.0.message_bytes, plain(&resolver)?, ports::SCANNER, ports::FILTER, ports::SCANNER, threshold(settings.sensitivity));
     text.push_str(&format!("group \"{SCORE_GROUP}\" {{\n  symbols {{\n"));
     for (symbol, weight) in SCORES { text.push_str(&format!("    \"{symbol}\" {{\n      weight = {weight};\n    }}\n")) }
-    text.push_str("  }\n}\nspf {\n  enabled = true;\n}\ndmarc {\n  reporting {\n    enabled = false;\n  }\n}\n");
+    text.push_str(&format!("  }}\n}}\nspf {{\n  enabled = true;\n}}\ndmarc {{\n  reporting {{\n    enabled = false;\n  }}\n  symbols {{\n    dnsfail = \"{DMARC_UNDECIDED}\";\n  }}\n}}\n"));
     if !plan.signing.is_empty() {
         text.push_str("dkim_signing {\n  sign_authenticated = true;\n  sign_local = false;\n  use_domain = \"header\";\n  allow_username_mismatch = false;\n  try_fallback = false;\n  domain {\n");
         for (domain, key) in &plan.signing {

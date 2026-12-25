@@ -1,9 +1,13 @@
 # Blocked senders of this settings fixture, for the Engine A harness (tests/engine-a.sh). Each line is one SMTP
 # session of the synthetic peer: the sender, then for each recipient the keyword its copy must carry in Junk, or "-"
-# when none of that recipient's lists names the sender and the copy must be in the inbox. Reserved .test names only.
+# when none of that recipient's lists names the sender and the copy must be in the inbox. A sender on the lists of more
+# than one level carries the keyword of each (PRD 0067 B-8), written here in the order server, organization, personal
+# with a comma between them. Reserved .test names only.
 pest@blocked-server.test olivia@example.test=$fp_blocked_server noah@second.test=$fp_blocked_server
 news@sub.blocked-server.test olivia@example.test=$fp_blocked_server noah@second.test=$fp_blocked_server
 seller@shop.test olivia@example.test=$fp_blocked_organization noah@second.test=-
 someone@blocked-second.test olivia@example.test=- noah@second.test=$fp_blocked_organization
 pest@personal.test olivia@example.test=$fp_blocked_personal noah@second.test=-
 other@shop.test olivia@example.test=- noah@second.test=-
+pest@all-levels.test olivia@example.test=$fp_blocked_server,$fp_blocked_organization,$fp_blocked_personal noah@second.test=$fp_blocked_server,$fp_blocked_organization
+other@all-levels.test olivia@example.test=$fp_blocked_server,$fp_blocked_personal noah@second.test=$fp_blocked_server,$fp_blocked_organization

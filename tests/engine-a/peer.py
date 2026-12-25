@@ -13,7 +13,7 @@ It stands for another mail server on the test network, under the synthetic domai
 It relays nothing and connects only to addresses the test resolver gave it. Standard library only.
 
 usage: python -I peer.py DIRECTORY RESOLVER TARGET_PORT CERTIFICATE KEY DKIM_KEY DKIM_SELECTOR
-DIRECTORY/outbox/NAME.json {"sender", "recipients", "subject"} -> DIRECTORY/sent/NAME.json; received mail goes to
+DIRECTORY/outbox/NAME.json {"sender", "recipients", "subject"[, "headers", "from"]} -> DIRECTORY/sent/NAME.json; received mail goes to
 DIRECTORY/received/N.eml and N.json.
 """
 import json, os, socket, socketserver, ssl, sys, threading, time
@@ -170,8 +170,11 @@ def deliver(request):
         out["stage"], out["code"] = "data", cmd("DATA")[0]
         if out["code"] != 354:
             return out
-        message = ("From: <%s>\r\nTo: %s\r\nSubject: %s\r\nMessage-ID: <%s@%s>\r\nDate: Fri, 25 Dec 2026 12:00:00 +0000\r\n\r\n%s\r\n"
-                   % (sender, ", ".join("<%s>" % r for r in recipients), subject, subject, DOMAIN, request.get("body", "synthetic body"))).encode()
+        # A request may name header fields of its own, as a sender that writes what it likes would, and a From address
+        # other than the envelope sender.
+        extra = "".join(line + "\r\n" for line in request.get("headers", []))
+        message = ("From: <%s>\r\nTo: %s\r\nSubject: %s\r\nMessage-ID: <%s@%s>\r\nDate: Fri, 25 Dec 2026 12:00:00 +0000\r\n%s\r\n%s\r\n"
+                   % (request.get("from", sender), ", ".join("<%s>" % r for r in recipients), subject, subject, DOMAIN, extra, request.get("body", "synthetic body"))).encode()
         # The peer signs for its own domain only. Mail in another domain's name leaves as a forger would send it.
         out["signed"] = sender.endswith("@" + DOMAIN) and request.get("sign", True)
         if out["signed"]:

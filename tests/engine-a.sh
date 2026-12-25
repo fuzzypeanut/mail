@@ -150,8 +150,12 @@ bash "$harness" verdict "$(cat "$work/state/out/subject-forged.txt")" R_SPF_FAIL
   || fail "the filter did not decide to mark the forged message"
 bash "$harness" verdict "$(cat "$work/state/out/subject-signed.txt")" R_SPF_ALLOW R_DKIM_ALLOW DMARC_POLICY_ALLOW | tee -a "$work/state/out/verdicts.txt" | grep -q ': no action, score 0\.00 ' \
   || fail "the filter did not pass the signed message with a score of nothing"
+bash "$harness" verdict "$(cat "$work/state/out/subject-unreachable.txt")" R_SPF_DNSFAIL ARC_DNSFAIL | tee -a "$work/state/out/verdicts.txt" | grep -q ': add header, ' \
+  || fail "the filter did not decide to mark the message of a domain whose lookups fail"
+grep -q '"name": "unreachable.test", "rcode": "SERVFAIL"' "$work/state/dns/queries.log" && grep -q '"name": "_dmarc.unreachable.test", "rcode": "SERVFAIL"' "$work/state/dns/queries.log" \
+  || fail "the test resolver did not fail the SPF and DMARC lookups for unreachable.test"
 cat "$work/state/out/verdicts.txt"
-echo "PASS the filter's own log gives the cause: SPF fail and the DMARC reject policy for the forged message, which it marked; SPF, DKIM and DMARC passes for the peer's signed message, which it left alone"
+echo "PASS the filter's own log gives the cause: SPF fail and the DMARC reject policy for the forged message, which it marked; SPF, DKIM and DMARC passes for the peer's signed message, which it left alone; failed SPF and DMARC lookups, which the test resolver answered with a server failure, for the message of the unreachable domain, which it marked"
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages"
 [ "$(bash "$harness" queued outside.test)" = 0 ] || fail "a message for another domain is queued"
 echo "PASS nothing is queued after the smoke cases, and nothing for a domain outside the engine (E-18, for the smoke cases only)"
@@ -193,20 +197,48 @@ live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
 live a_revision_the_checker_refuses_is_not_switched
 echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
+echo "PASS a revision that every program would take, with a setting outside the rendering allow-list, was refused by Mail itself before any agent was asked, and nothing of it was staged (E-4): $(value unlisted)"
 live revocation_ends_an_open_session_within_the_bound
 echo "PASS revoking a credential, and disabling a mailbox, ended two open IMAP sessions (one in IDLE) and refused a new sign-in within 5 seconds, measured from the request: $(value revocation); the confirmation Mail recorded is what the store's agent reported afterwards (E-16, E-8)"
+live a_stalled_receive_and_submit_do_not_delay_a_revocation
+echo "PASS with a receive and a submit of the adapter stalled in sessions with a transport that never answers, a revocation still ended the open session and refused a new sign-in within 5 seconds, confirmed by the engine: $(value stalled) (the adapter holds no lock a revocation needs while it talks to the transport)"
+# E-7: the live case asks for an agent to be killed by leaving a file; this loop kills that workload (SIGKILL, the
+# agent and its program together) and starts it again, then takes the file away.
+mkdir -p "$work/state/out/live"
+(
+  while :; do
+    for part in transport store filter; do
+      if [ -e "$work/state/out/live/kill-$part" ]; then
+        bash "$harness" kill "$part" >>"$work/state/out/live-kills.txt" 2>&1 || echo "FAIL kill $part" >>"$work/state/out/live-kills.txt"
+        rm -f "$work/state/out/live/kill-$part"
+      fi
+    done
+    sleep 0.2
+  done
+) &
+flusher=$!
+live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
+kill "$flusher" 2>/dev/null || true
+wait "$flusher" 2>/dev/null || true
+flusher=
+if grep -q '^FAIL' "$work/state/out/live-kills.txt" 2>/dev/null; then fail "a workload could not be killed and started again"; fi
+echo "PASS each of the three agents was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills): every workload came back running one whole revision, the one before or the new one, and said which, and Mail put the new revision in force everywhere by pushing it again: $(value killed)"
 contract_fails=${ENGINE_A_CONTRACT_FAILS-$(cat tests/engine-a/contract-fails.txt | grep -v '^#' | paste -sd'|')}
 live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
 echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); failed: $(value contract failed)"
 echo "PASS the contract fixtures ran to their end against Engine A through a witness that reads mailboxes over IMAP and the synthetic peer's received mail: $(value contract passed | grep -o '",' | grep -c . | awk '{print $1+1}') scenarios passed, 2 were refused as unsupported (aliases, quotas), and the scenarios that failed are exactly those listed in tests/engine-a/contract-fails.txt (E-2: not met while that list is not empty)"
+live a_switch_reloads_only_the_program_whose_part_changed
+echo "PASS a switch makes a program read its configuration again only when its own part of the revision changed: $(value reloads) (the same bytes under a new number reload nothing; another sensitivity reloads the filter alone; all three report the new number and hash each time)"
 # The transport retries what a part did not take while it reloaded; the queue is flushed while the burst runs.
 ( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live a_switch_during_a_delivery_burst_loses_no_acknowledged_mail
+echo "PASS revisions that change the filter's part were switched while mail kept arriving: $(value burst) (the store was not made to read its configuration again; no acknowledged message is missing and none is in the mailbox twice)"
+live a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail
+echo "PASS mailboxes were added while mail kept arriving, so the store read its part again each time: $(value burst-store) (no acknowledged message is missing; deliveredTwice counts messages the store kept and then answered with a temporary error while it reloaded, which the transport delivered again: reported, not refused; PRD 0093 records the measured rate)"
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
-echo "PASS revisions were switched while mail kept arriving: $(value burst) (no acknowledged message is missing; deliveredTwice counts messages the store kept and then answered with a temporary error while it reloaded, which the transport delivered again: reported, not refused)"
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the live cases"
 bash "$harness" staged 3
 bash "$harness" kill all
@@ -223,4 +255,4 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 9 smoke cases on Compose${helm:+ and the same 9 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"

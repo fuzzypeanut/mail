@@ -411,6 +411,8 @@ verdict "$(cat "$state/k3s-run/out/subject-forged.txt")" R_SPF_FAIL DMARC_POLICY
   || fail "the filter on K3s did not decide to mark the forged message"
 verdict "$(cat "$state/k3s-run/out/subject-signed.txt")" R_SPF_ALLOW R_DKIM_ALLOW DMARC_POLICY_ALLOW | tee -a "$state/out/verdicts-k3s.txt" | grep -q ': no action, score 0\.00 ' \
   || fail "the filter on K3s did not pass the signed message with a score of nothing"
+verdict "$(cat "$state/k3s-run/out/subject-unreachable.txt")" R_SPF_DNSFAIL ARC_DNSFAIL | tee -a "$state/out/verdicts-k3s.txt" | grep -q ': add header, ' \
+  || fail "the filter on K3s did not decide to mark the message of a domain whose lookups fail"
 tee -a "$log" <"$state/out/verdicts-k3s.txt"
 settle
 [ "$(queued | grep -c -F '@outside.test"' || true)" = 0 ] || fail "a message for another domain is queued on K3s"
@@ -438,7 +440,7 @@ cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/ou
 import json, sys
 results = json.load(open("/out/smoke.json"))
 failed = sorted(name for name, result in results.items() if result["result"] != "pass")
-if failed or len(results) != 9: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
+if failed or len(results) != 11: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
 print(len(results))')
 cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 # Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.

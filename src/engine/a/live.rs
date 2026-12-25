@@ -11,7 +11,7 @@
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
-use crate::{engine::contract::{self, Witness}, hosting::{Admitted, DnsProof, Hosting}, secret::Sealer};
+use crate::{engine::contract::{self, Witness}, hosting::{Admitted, AdmittedServer, DnsProof, Hosting}, secret::Sealer};
 use super::{*, render::{Deployment, Revision, Settings}, wire::Why};
 
 /// The synthetic peer, whose name and address the test resolver publishes: mail the cases hand over comes in its name.
@@ -35,7 +35,7 @@ async fn database() -> PgPool {
     sqlx::migrate!().run(&db).await.expect("Mail's migrations");
     db
 }
-fn checked(organization: &str) -> Checked { Checked { organization: organization.to_owned(), actor: Uuid::new_v4() } }
+fn checked(organization: &str) -> Checked { Checked::synthetic(organization, Uuid::new_v4()) }
 fn message(from: &str, subject: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: undisclosed-recipients:;\r\nSubject: {subject}\r\nMessage-ID: <{}@live.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n", Uuid::new_v4()).into_bytes()
 }
@@ -117,6 +117,16 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
     for (what, change) in [("domain.add", added), ("domain.verify", verified), ("mailbox.create", created), ("credential.issue", issued.change)] {
         assert_eq!(change.state, RevisionState::Active, "{what} was recorded as {change:?}");
     }
+    // What else the engine is configured from goes through the hosting layer into Mail's tables too: the sensitivity,
+    // blocked senders at the three levels and the name of a DKIM key (the key of the settings fixture, an operator secret).
+    let server = AdmittedServer::synthetic(organization, Uuid::new_v4());
+    let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    for (what, change) in [("sensitivity", hosting.sensitivity_set(&server, Sensitivity::High).await), ("the server's list", hosting.blocked_server_set(&server, &list(&["blocked-server.test"])).await),
+        ("the organization's list", hosting.blocked_organization_set(&who, &list(&["pest@blocked-organization.test"])).await),
+        ("the member's list", hosting.blocked_personal_set(&who, mailbox.0, &list(&["pest@blocked.test", "elsewhere.test"])).await),
+        ("the key name", hosting.dkim_set(&who, "live.test", Some("example-test-2026")).await)] {
+        assert_eq!(change.unwrap_or_else(|refused| panic!("{what}: {refused:?}")).state, RevisionState::Active, "{what}");
+    }
     let revisions = hosting.revisions(&who).await.expect("revisions");
     assert_eq!(revisions.active, revisions.target, "Mail's tables hold a revision that is not in force");
     let status = hosting.status(&who).await.expect("status");
@@ -141,7 +151,13 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
     again.attach(&db);
     let access = again.imap_access(&checked(organization), mailbox).await.expect("where the mailbox is served");
     let unchanged = again.status(Reach::Organization(&checked(organization))).await.expect("status");
-    assert_eq!((unchanged.active_revision, unchanged.pending_revision), (status.active_revision, None));
+    // The restart lost nothing: the sensitivity, the lists and the key name came back from Mail's tables, so the second
+    // adapter rendered the revision that is in force, byte for byte, and put no other in its place.
+    assert_eq!((unchanged.active_revision, unchanged.pending_revision), (status.active_revision, None), "a restart of Mail rendered another revision");
+    assert_eq!(unchanged.parts.iter().map(|part| &part.hash).collect::<Vec<_>>(), status.parts.iter().map(|part| &part.hash).collect::<Vec<_>>());
+    let rendered = again.inner.lock().await.model.settings(&again.binding.deployment, again.limits).map(|settings| render::render(&settings).expect("renders").hash()).expect("settings");
+    assert_eq!(rendered, status.parts[0].hash, "the restarted adapter's view does not render to the revision in force");
+    assert_eq!(again.inner.lock().await.model.sensitivity, Sensitivity::High);
     result("mail-path", &json!({"activeRevision": status.active_revision, "hash": status.parts[0].hash, "parts": status.parts, "folder": folder, "imap": access,
         "revisions": {"active": revisions.active.map(|r| r.revision), "target": revisions.target.map(|r| r.revision)}}));
 }
@@ -182,6 +198,14 @@ async fn a_revision_the_checker_refuses_is_not_switched() {
         assert!(after.iter().all(|state| state.staged.iter().all(|staged| staged.revision != number)), "the refused revision is still staged: {after:?}");
         refused.push(json!({"program": program.directory(), "revision": number, "reason": answer.refused}));
     }
+    // E-4: a revision every program would take, with a setting outside the rendering allow-list (the transport would
+    // relay through another host). Mail itself does not stage it: no agent is asked, and nothing of it is on a volume.
+    let unlisted = good.clone().with("postfix/main.cf", &[good.files()["postfix/main.cf"].as_slice(), b"relayhost = peer.test\n"].concat());
+    let number = next(&binding).await;
+    assert_eq!(binding.apply(number, &unlisted).await, Applied::Refused, "a revision that sets an identifier outside the allow-list was applied");
+    let after = binding.reports().await.map(|state| state.expect("an agent answers"));
+    assert_eq!(after, before, "a revision outside the allow-list changed what an agent reports");
+    result("unlisted", &json!({"revision": number, "setting": "relayhost", "departures": allowed::outside(&unlisted).len(), "stagedAnywhere": false}));
     // What is not a revision at all is refused before any checker runs.
     let number = next(&binding).await;
     let file = |path: &str, bytes: &[u8]| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) };
@@ -263,6 +287,69 @@ async fn revocation_ends_an_open_session_within_the_bound() {
         measured.push(json!({"case": case, "confirmedMs": confirmed.as_millis() as u64, "sessionsEndedMs": ended.as_millis() as u64, "signInRefusedMs": refused.as_millis() as u64, "boundMs": 5000}));
     }
     result("revocation", &json!(measured));
+}
+
+/// Finding C of the review of PR 46. A receive and a submit of the adapter whose sessions with the transport stall
+/// (here: a listener that accepts and never answers) hold nothing a revocation needs: with both stalled, revoking the
+/// credential still ends the open session and refuses a new sign-in within the 5 seconds of E-16.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_stalled_receive_and_submit_do_not_delay_a_revocation() {
+    let db = database().await;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+    let port = stalled.local_addr().expect("an address").port();
+    let (held, accepted) = (Arc::new(Mutex::new(Vec::new())), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let listener = { let (held, accepted) = (held.clone(), accepted.clone()); tokio::spawn(async move {
+        // Every session is taken and never answered.
+        while let Ok((session, _)) = stalled.accept().await { held.lock().expect("sessions").push(session); accepted.fetch_add(1, Ordering::SeqCst); }
+    }) };
+    let keys = Arc::new(FixtureKeys { secrets: Mutex::new(BTreeMap::new()) });
+    let engine = Arc::new(EngineA::new(binding(), generous(), Some(keys.clone()), 1000).introduced_as(PEER).handing_over_at("127.0.0.1", port));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-stall";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let _ = hosting.domain_add(&who, "stall.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("stall.test")).await.expect("the domain is verified");
+    let account = member(&db, organization).await;
+    let (mailbox, _) = hosting.mailbox_create(&who, "olivia@stall.test", account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    keys.secrets.lock().expect("secrets").insert(mailbox, secret.expose().to_owned());
+    let mut open = signed_in(&engine, "olivia@stall.test", &secret).await.expect("the credential signs in");
+    assert!(open.command("SELECT INBOX").await.expect("a folder").0);
+
+    // One receive and one submit, each now waiting for a transport that says nothing.
+    let receiving = { let engine = engine.clone(); tokio::spawn(async move {
+        engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec!["olivia@stall.test".into()], message: message("peer@peer.test", "Stalled") }).await
+    }) };
+    let submitting = { let engine = engine.clone(); tokio::spawn(async move {
+        let mail = Outbound { mailbox, sender: Address::parse("olivia@stall.test").expect("an address"), recipients: vec![Address::parse("peer@peer.test").expect("an address")], message: message("olivia@stall.test", "Stalled") };
+        engine.submit(&checked("org-stall"), &mail).await
+    }) };
+    let waited = Instant::now();
+    while accepted.load(Ordering::SeqCst) < 2 {
+        assert!(waited.elapsed() < Duration::from_secs(90), "the adapter opened {} of 2 sessions with the stalled transport", accepted.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let asked = Instant::now();
+    let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+    let confirmed = asked.elapsed();
+    assert!(open.ended(Duration::from_secs(30)).await, "the open session was not ended");
+    let ended = asked.elapsed();
+    let refused = loop {
+        if signed_in(&engine, "olivia@stall.test", &secret).await.is_none() { break asked.elapsed() }
+        assert!(asked.elapsed() < Duration::from_secs(30), "a new sign-in was still taken");
+    };
+    assert!(!receiving.is_finished() && !submitting.is_finished(), "the stalled sessions ended before the revocation was measured");
+    result("stalled", &json!({"stalledSessions": accepted.load(Ordering::SeqCst), "confirmed": revoked.confirmed, "confirmedMs": confirmed.as_millis() as u64, "sessionEndedMs": ended.as_millis() as u64,
+        "signInRefusedMs": refused.as_millis() as u64, "boundMs": 5000}));
+    assert!(revoked.confirmed, "the revocation was not confirmed by the engine while two sessions with the transport were stalled");
+    for (what, took) in [("confirmed", confirmed), ("the open session ended", ended), ("a new sign-in refused", refused)] {
+        assert!(took <= Duration::from_secs(5), "{what} after {took:?}, with a receive and a submit stalled");
+    }
+    receiving.abort(); submitting.abort(); listener.abort();
 }
 
 /// The secrets the contract fixtures issue, and the ones the witness had to issue to read a mailbox the fixtures give
@@ -349,55 +436,136 @@ async fn the_contract_fixtures_run_against_engine_a() {
     assert_eq!(report.failed.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), expected, "{:#?}", report.failed);
 }
 
-/// 4e. Revisions are switched while mail keeps arriving: every message the transport acknowledged is in the mailbox
-/// exactly once afterwards.
+/// How often each agent started its program or made it read its configuration again: transport, store, filter.
+async fn reads(binding: &Binding) -> [u64; 3] { binding.reports().await.map(|state| state.expect("an agent answers").reads) }
+
+/// 4f. A switch makes a program read its configuration again only when that program's own part of the revision
+/// changed: a revision with the same bytes reloads nothing, and a change to the filter's part alone reloads neither
+/// the store nor the transport. All three still report the new revision's number and hash.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
-async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
-    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
-    let (who, server, mailbox) = (checked("org-burst"), ServerChecked { actor: Uuid::new_v4() }, MailboxId(Uuid::new_v4()));
-    let (domain, address, secret) = (Domain::parse("burst.test").expect("a domain"), "olivia@burst.test", Credential::from("synthetic-burst-credential"));
-    for change in [engine.domain_add(&who, &domain).await, engine.domain_verify(&who, &domain).await,
-        engine.mailbox_create(&who, &Mailbox { id: mailbox, address: Address::parse(address).expect("an address"), account: Uuid::new_v4() }).await,
-        engine.credential_issue(&who, mailbox, CredentialId(Uuid::new_v4()), &secret).await] {
-        assert_eq!(change.expect("the change is made").state, RevisionState::Active);
+async fn a_switch_reloads_only_the_program_whose_part_changed() {
+    let binding = binding();
+    let settings = |sensitivity| Settings { deployment: Deployment { ..binding.deployment.clone() }, limits: generous(), sensitivity, blocked: Vec::new(), organizations: Vec::new() };
+    let first = render::render(&settings(Sensitivity::Medium)).expect("renders");
+    let mut number = next(&binding).await;
+    assert_eq!(binding.apply(number, &first).await, Applied::Active);
+    let mut steps = Vec::new();
+    let mut before = reads(&binding).await;
+    // The same revision under a new number, then one that differs in the filter's part only, then the first again.
+    for (what, revision) in [("the same bytes", first.clone()), ("another sensitivity", render::render(&settings(Sensitivity::High)).expect("renders")), ("the first again", first.clone())] {
+        let reports = binding.reports().await.map(|state| state.expect("an agent answers"));
+        let expected = [Program::Postfix, Program::Dovecot, Program::Rspamd].map(|program| revision::reloads(&reports[Program::ALL.iter().position(|p| *p == program).expect("a program")], &revision, program));
+        if what != "the same bytes" { assert_eq!(expected, [false, false, true], "{what}: the sensitivity is rendered into the filter's part only") } else { assert_eq!(expected, [false; 3]) }
+        number += 1;
+        assert_eq!(binding.apply(number, &revision).await, Applied::Active, "{what}");
+        let after = reads(&binding).await;
+        let read: Vec<u64> = after.iter().zip(before).map(|(after, before)| after - before).collect();
+        assert_eq!(read, expected.map(u64::from), "{what}: transport, store, filter were made to read their configuration {read:?} times");
+        let reports = binding.reports().await.map(|state| state.expect("an agent answers"));
+        assert!(reports.iter().all(|state| revision::runs(state, number, &revision.hash())), "{what}: {reports:?}");
+        steps.push(json!({"change": what, "revision": number, "reloaded": {"transport": read[0], "store": read[1], "filter": read[2]}}));
+        before = after;
     }
-    let (done, host) = (Arc::new(AtomicBool::new(false)), engine.binding.host(Program::Postfix).to_owned());
-    let greeting = PEER.to_owned();
-    let senders: Vec<_> = (0..3).map(|sender| {
-        let (done, host, greeting) = (done.clone(), host.clone(), greeting.clone());
+    result("reloads", &json!(steps));
+}
+
+/// E-7. An agent is killed (SIGKILL, with its whole workload) between the steps of putting a revision in force:
+/// after the stage, after the first program switched, and after all switched; each of the three agents in turn. When
+/// it is back, every program runs one whole revision, the one before or the new one, and says which; and Mail gets
+/// the new one in force everywhere by pushing it again. The harness does the killing: this case asks for it with a
+/// file and waits until the file is gone and the agent answers. (An agent stopped inside a step, between the link and
+/// the reload or while it writes, is the agent's own unit test: no moment between two requests reaches it.)
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges() {
+    let binding = binding();
+    let out = PathBuf::from(variable("FP_ENGINE_A_OUT"));
+    // Every revision here differs from the one before in all three programs' parts, so each switch is a real reload.
+    let revision = |step: u32| {
+        let limits = Limits::new(LimitValues { message_bytes: 26_214_400 - u64::from(step), connections_per_minute: 9_000 - step, messages_per_minute: 10_000, recipients_per_minute: 100_000,
+            sign_ins_per_minute: 10_000, recipients_per_message: 100, connections_per_mailbox: 50, sign_in_delay_seconds: 2 + step % 20 }).expect("limits");
+        render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("renders")
+    };
+    let reports = || async { binding.reports().await.map(|state| state.expect("an agent answers")) };
+    let whole = |state: &State| state.running && state.intact && state.loaded.is_some() && state.loaded == state.current;
+    let mut number = next(&binding).await;
+    let mut before = revision(0);
+    assert_eq!(binding.apply(number, &before).await, Applied::Active);
+    let (mut step, mut steps) = (0, Vec::new());
+    for (part, program) in [("transport", Program::Postfix), ("store", Program::Dovecot), ("filter", Program::Rspamd)] {
+        let slot = Program::ALL.iter().position(|p| *p == program).expect("a program");
+        for point in ["staged", "first-switched", "all-switched"] {
+            step += 1;
+            let (old, new) = (number, revision(step));
+            number += 1;
+            let hash = new.hash();
+            assert!([Program::Postfix, Program::Dovecot, Program::Rspamd].into_iter().all(|program| new.hash_of(program) != before.hash_of(program)), "a part did not change");
+            for staged in Program::ALL { assert!(binding.stage(staged, number, &hash, &new).await, "{part} {point}: {staged:?} did not stage"); }
+            if point != "staged" { assert!(binding.ask(Program::Dovecot, &Request::Switch { revision: number, hash: hash.clone() }, Duration::from_secs(90)).await.is_some_and(|answer| answer.refused.is_none())); }
+            if point == "all-switched" { assert_eq!(binding.switch(number, &hash, false).await, Applied::Active); }
+            // The kill, and the wait for the agent's return. No bound is stated for a restart; the wait only ends a case that hangs.
+            let asked = out.join(format!("kill-{part}"));
+            std::fs::write(&asked, b"").expect("the kill is asked for");
+            let waited = Instant::now();
+            while asked.exists() || binding.ask(program, &Request::Report {}, Duration::from_secs(5)).await.is_none() {
+                assert!(waited.elapsed() < Duration::from_secs(300), "{part} {point}: the agent did not come back");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let found = reports().await;
+            // One whole revision in each workload, and the killed one runs what its link named when it was killed.
+            for (index, state) in found.iter().enumerate() {
+                assert!(whole(state), "{part} {point}: {:?} does not run one whole revision: {state:?}", Program::ALL[index]);
+                let runs = state.loaded.as_ref().expect("loaded");
+                assert!((runs.revision == old && runs.hash == before.hash()) || (runs.revision == number && runs.hash == hash), "{part} {point}: {state:?}");
+            }
+            let expected = match point { "staged" => old, "first-switched" if program != Program::Dovecot => old, _ => number };
+            assert_eq!(found[slot].loaded.as_ref().map(|named| named.revision), Some(expected), "{part} {point}");
+            assert_eq!(found[slot].reads, 1, "{part} {point}: the agent that came back is a new one, and started its program once");
+            let ran: Vec<u64> = found.iter().map(|state| state.loaded.as_ref().map_or(0, |named| named.revision)).collect();
+            // Mail pushes the revision again: staged where it is missing, switched where it is not in force.
+            assert_eq!(binding.resume(number, &new).await, Applied::Active, "{part} {point}: Mail did not converge");
+            let after = reports().await;
+            assert!(after.iter().all(|state| revision::runs(state, number, &hash)), "{part} {point}: {after:?}");
+            steps.push(json!({"killed": part, "after": point, "revision": number, "ranAfterTheKill": {"transport": ran[0], "store": ran[1], "filter": ran[2]}, "before": old, "converged": true}));
+            before = new;
+        }
+    }
+    result("killed", &json!(steps));
+}
+
+struct Burst { acknowledged: Vec<Uuid>, deferred: u32, failed: u32 }
+/// Three senders that keep handing mail for one address to the transport until `done`, and at least forty messages each.
+fn senders(engine: &EngineA, address: &'static str, done: &Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle<Burst>> {
+    let host = engine.binding.host(Program::Postfix).to_owned();
+    (0..3).map(|sender| {
+        let (done, host) = (done.clone(), host.clone());
         tokio::spawn(async move {
-            let (mut acknowledged, mut deferred, mut failed) = (Vec::new(), 0u32, 0u32);
+            let mut burst = Burst { acknowledged: Vec::new(), deferred: 0, failed: 0 };
             let mut sent = 0;
-            // Until the switches are over, and at least forty messages each.
             while !done.load(Ordering::SeqCst) || sent < 40 {
                 sent += 1;
                 let token = Uuid::new_v4();
                 let mut text = format!("{}: {token}\r\n", mailer::TOKEN).into_bytes();
                 // The token is the Message-ID too, so that a message can be followed in the programs' own logs.
                 text.extend_from_slice(format!("From: peer@peer.test\r\nTo: undisclosed-recipients:;\r\nSubject: Burst {sender}/{sent}\r\nMessage-ID: <{token}@burst.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n").as_bytes());
-                match tokio::time::timeout(Duration::from_secs(60), mailer::send(&host, ports::INBOUND, None, &greeting, Some("peer@peer.test"), &[address], &text)).await {
-                    Ok(Ok(outcome)) if outcome.data.as_ref().is_some_and(mailer::Reply::positive) => acknowledged.push(token),
-                    Ok(Ok(_)) => deferred += 1,
-                    _ => failed += 1,
+                match tokio::time::timeout(Duration::from_secs(60), mailer::send(&host, ports::INBOUND, None, PEER, Some("peer@peer.test"), &[address], &text)).await {
+                    Ok(Ok(outcome)) if outcome.data.as_ref().is_some_and(mailer::Reply::positive) => burst.acknowledged.push(token),
+                    Ok(Ok(_)) => burst.deferred += 1,
+                    _ => burst.failed += 1,
                 }
             }
-            (acknowledged, deferred, failed)
+            burst
         })
-    }).collect();
-    let mut switched = Vec::new();
-    for sensitivity in [Sensitivity::Low, Sensitivity::High, Sensitivity::Medium, Sensitivity::Low, Sensitivity::High, Sensitivity::Medium] {
-        let change = engine.spam_sensitivity_set(&server, sensitivity).await.expect("the revision is switched");
-        assert_eq!(change.state, RevisionState::Active);
-        switched.push(change.revision);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    done.store(true, Ordering::SeqCst);
+    }).collect()
+}
+/// The end of a burst: what was acknowledged, and how many of those messages the mailbox holds not at all and twice.
+async fn counted(engine: &EngineA, address: &str, secret: &Credential, senders: Vec<tokio::task::JoinHandle<Burst>>) -> Value {
     let (mut acknowledged, mut deferred, mut failed) = (Vec::new(), 0, 0);
-    for sender in senders { let (tokens, later, lost) = sender.await.expect("a sender"); acknowledged.extend(tokens); deferred += later; failed += lost; }
+    for sender in senders { let burst = sender.await.expect("a sender"); acknowledged.extend(burst.acknowledged); deferred += burst.deferred; failed += burst.failed; }
     assert!(acknowledged.len() >= 60, "only {} messages were acknowledged", acknowledged.len());
     // The transport retries what the store or the filter did not take during a reload; the harness flushes its queue meanwhile.
-    let mut imap = signed_in(&engine, address, &secret).await.expect("the credential signs in");
+    let mut imap = signed_in(engine, address, secret).await.expect("the credential signs in");
     let end = Instant::now() + Duration::from_secs(300);
     let counts = loop {
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
@@ -406,12 +574,80 @@ async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     let missing = acknowledged.iter().filter(|token| !counts.contains_key(&token.to_string())).count();
-    let repeated: Vec<String> = acknowledged.iter().map(Uuid::to_string).filter(|token| counts.get(token).is_some_and(|count| *count > 1)).collect();
-    let twice = repeated.len();
-    result("burst", &json!({"revisionsSwitched": switched, "acknowledged": acknowledged.len(), "notAcknowledged": deferred, "sessionsBroken": failed, "inTheMailbox": acknowledged.len() - missing,
-        "missing": missing, "deliveredTwice": twice}));
-    // Nothing acknowledged may be lost. A second copy is counted and reported, not refused: when the store reloads it
-    // can answer the transport with a temporary error for a message it has already stored, and the transport, as SMTP
-    // requires, delivers it again. Nothing in Engine A removes that copy (E-33 asks for more, at a move).
-    assert_eq!(missing, 0, "of {} acknowledged messages", acknowledged.len());
+    let twice = acknowledged.iter().map(Uuid::to_string).filter(|token| counts.get(token).is_some_and(|count| *count > 1)).count();
+    json!({"acknowledged": acknowledged.len(), "notAcknowledged": deferred, "sessionsBroken": failed, "inTheMailbox": acknowledged.len() - missing, "missing": missing, "deliveredTwice": twice})
+}
+async fn burst_mailbox(engine: &EngineA, who: &Checked, address: &str, secret: &Credential) {
+    let (domain, mailbox) = (Domain::parse("burst.test").expect("a domain"), MailboxId(Uuid::new_v4()));
+    for change in [engine.domain_add(who, &domain).await, engine.domain_verify(who, &domain).await,
+        engine.mailbox_create(who, &Mailbox { id: mailbox, address: Address::parse(address).expect("an address"), account: Uuid::new_v4() }).await,
+        engine.credential_issue(who, mailbox, CredentialId(Uuid::new_v4()), secret).await] {
+        assert_eq!(change.expect("the change is made").state, RevisionState::Active);
+    }
+}
+
+/// 4e. Revisions that change the filter's part only are switched while mail keeps arriving. The store is not made
+/// to read its configuration again, so it interrupts no delivery: every message the transport acknowledged is in
+/// the mailbox exactly once afterwards.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let (who, server) = (checked("org-burst"), ServerChecked::synthetic(Uuid::new_v4()));
+    let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-burst-credential"));
+    burst_mailbox(&engine, &who, address, &secret).await;
+    let before = reads(&engine.binding).await;
+    let done = Arc::new(AtomicBool::new(false));
+    let senders = senders(&engine, address, &done);
+    let mut switched = Vec::new();
+    for sensitivity in [Sensitivity::Low, Sensitivity::High, Sensitivity::Medium, Sensitivity::Low, Sensitivity::High, Sensitivity::Medium] {
+        let change = engine.spam_sensitivity_set(&server, sensitivity).await.expect("the revision is switched");
+        assert_eq!(change.state, RevisionState::Active);
+        switched.push(change.revision);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    done.store(true, Ordering::SeqCst);
+    let after = reads(&engine.binding).await;
+    let mut found = counted(&engine, address, &secret, senders).await;
+    found["revisionsSwitched"] = json!(switched);
+    found["reloads"] = json!({"transport": after[0] - before[0], "store": after[1] - before[1], "filter": after[2] - before[2]});
+    result("burst", &found);
+    assert_eq!((after[0] - before[0], after[1] - before[1], after[2] - before[2]), (0, 0, 6), "a change to the filter's part reloaded another program");
+    assert_eq!(found["missing"], 0, "{found}");
+    // The store was not interrupted, so nothing it stored was answered with a temporary error and delivered again.
+    assert_eq!(found["deliveredTwice"], 0, "{found}");
+}
+
+/// 4g. The store's own part changes during a burst (mailboxes are added), so the store must read its configuration
+/// again. Nothing acknowledged may be lost. A second copy is counted and reported, not refused: a store that reloads
+/// can answer the transport with a temporary error for a message it has already stored, and the transport, as SMTP
+/// requires, delivers it again; the pinned programs do the same after any interrupted delivery (PRD 0094's oracle
+/// finding), and nothing in Engine A removes that copy. PRD 0093 records the measured rate (order step 8).
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let who = checked("org-burst");
+    let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-burst-credential"));
+    burst_mailbox(&engine, &who, address, &secret).await;
+    let before = reads(&engine.binding).await;
+    let done = Arc::new(AtomicBool::new(false));
+    let senders = senders(&engine, address, &done);
+    let mut switched = Vec::new();
+    for added in 0..6 {
+        let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: Address::parse(&format!("added{added}@burst.test")).expect("an address"), account: Uuid::new_v4() };
+        let change = engine.mailbox_create(&who, &mailbox).await.expect("the revision is switched");
+        assert_eq!(change.state, RevisionState::Active);
+        switched.push(change.revision);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    done.store(true, Ordering::SeqCst);
+    let after = reads(&engine.binding).await;
+    let mut found = counted(&engine, address, &secret, senders).await;
+    found["revisionsSwitched"] = json!(switched);
+    found["reloads"] = json!({"transport": after[0] - before[0], "store": after[1] - before[1], "filter": after[2] - before[2]});
+    result("burst-store", &found);
+    assert_eq!(after[1] - before[1], 6, "a new mailbox is in the store's part: the store reads it");
+    assert_eq!(after[2] - before[2], 0, "a new mailbox reloaded the filter");
+    assert_eq!(found["missing"], 0, "{found}");
 }

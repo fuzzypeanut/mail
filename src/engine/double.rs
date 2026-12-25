@@ -49,9 +49,14 @@ struct State {
     filed: BTreeMap<DeliveryId, Filed>,
     left: BTreeMap<DeliveryId, (String, Option<Domain>)>,
     leaked: Option<String>,
+    /// The operations of the hosting layer that were applied.
+    ledger: Ledger<()>,
 }
 
 pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault> }
+
+/// The content hash the double reports for a revision. It holds no configuration, so the hash is of the number.
+pub fn hash_of(revision: u64) -> String { Sha256::digest(revision.to_be_bytes()).iter().map(|byte| format!("{byte:02x}")).collect() }
 
 fn hashed(salt: &[u8; 16], secret: &Credential) -> Vec<u8> {
     Sha256::new().chain_update(salt).chain_update(secret.expose().as_bytes()).finalize().to_vec()
@@ -61,13 +66,14 @@ impl State {
     fn changed(&mut self, fault: Option<Fault>) -> Change {
         self.revision += 1;
         // The faulty double answers with a revision that status never reports.
-        Change { revision: self.revision + u64::from(fault == Some(Fault::ReportsPendingAsActive)), state: RevisionState::Active }
+        let revision = self.revision + u64::from(fault == Some(Fault::ReportsPendingAsActive));
+        Change { revision, state: RevisionState::Active, hash: content(&hash_of(revision)) }
     }
     fn domain(&mut self, who: &Checked, domain: &Domain) -> Result<&mut Hosted, Refusal> {
-        self.domains.get_mut(domain).filter(|hosted| hosted.organization == who.organization()).ok_or(Refusal::NotFound)
+        self.domains.get_mut(domain).filter(|hosted| who.covers(Scope::Organization(&hosted.organization))).ok_or(Refusal::NotFound)
     }
     fn mailbox(&mut self, who: &Checked, mailbox: MailboxId, fault: Option<Fault>) -> Result<&mut Box_, Refusal> {
-        self.mailboxes.get_mut(&mailbox).filter(|found| found.organization == who.organization() || fault == Some(Fault::CrossesOrganizations))
+        self.mailboxes.get_mut(&mailbox).filter(|found| who.covers(Scope::Organization(&found.organization)) || fault == Some(Fault::CrossesOrganizations))
             .ok_or(Refusal::NotFound)
     }
     /// The mailboxes an address delivers to, or why it takes no mail.
@@ -136,8 +142,25 @@ impl Double {
         Box::pin(std::future::ready(answer))
     }
     fn change<'a>(&'a self, operation: Operation, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
+        self.stepped(operation, move |state| { act(state)?; Ok(true) })
+    }
+    /// `act` answers whether it changed anything. If not, the revision in force is the answer.
+    fn stepped<'a>(&'a self, operation: Operation, act: impl FnOnce(&mut State) -> Result<bool, Refusal>) -> Asked<'a, Change> {
         let fault = self.fault;
-        self.ask(operation, |state| Change { revision: state.revision, state: RevisionState::Active }, move |state| { act(state)?; Ok(state.changed(fault)) })
+        let current = |state: &mut State| Change { revision: state.revision, state: RevisionState::Active, hash: content(&hash_of(state.revision)) };
+        self.ask(operation, current, move |state| Ok(if act(state)? { state.changed(fault) } else { current(state) }))
+    }
+
+    /// A change of the hosting layer, which names its operation in the proof: applied once. Asked again for the same
+    /// operation, nothing changes and the answer is the revision the double runs. Whatever the change is refused
+    /// with on its first question stays a refusal, and a refused operation is not remembered.
+    fn once<'a>(&'a self, operation: Operation, who: &'a Checked, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
+        self.stepped(operation, move |state| {
+            if state.ledger.seen(who)?.is_some() { return Ok(false) }
+            act(state)?;
+            state.ledger.record(who, ());
+            Ok(true)
+        })
     }
 
     /// What the contract's witness sees: the folder a delivery is in, read from the mailbox itself.
@@ -155,7 +178,7 @@ impl Engine for Double {
     fn unsupported(&self) -> Vec<Operation> { if self.fault == Some(Fault::AcceptsUnsupported) { Vec::new() } else { self.without.clone() } }
 
     fn domain_add<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        self.change(Operation::Domains, |state| {
+        self.once(Operation::Domains, who, |state| {
             // A domain belongs to exactly one organization, and no other organization can claim an overlapping one.
             if state.domains.iter().any(|(name, hosted)| name == domain || (hosted.organization != who.organization() && name.overlaps(domain))) {
                 return Err(Refusal::Conflict);
@@ -165,13 +188,13 @@ impl Engine for Double {
         })
     }
     fn domain_verify<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        self.change(Operation::Domains, |state| { state.domain(who, domain)?.verified = true; Ok(()) })
+        self.once(Operation::Domains, who, |state| { state.domain(who, domain)?.verified = true; Ok(()) })
     }
     fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        self.change(Operation::Domains, |state| { state.domain(who, domain)?.disabled = true; Ok(()) })
+        self.once(Operation::Domains, who, |state| { state.domain(who, domain)?.disabled = true; Ok(()) })
     }
     fn domain_remove<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        self.change(Operation::Domains, |state| {
+        self.once(Operation::Domains, who, |state| {
             state.domain(who, domain)?;
             // Mailboxes and aliases go first: a removal never takes mail with it by accident.
             if state.mailboxes.values().any(|found| &found.address.domain() == domain) || state.aliases.keys().any(|alias| &alias.domain() == domain) {
@@ -183,7 +206,7 @@ impl Engine for Double {
     }
 
     fn mailbox_create<'a>(&'a self, who: &'a Checked, mailbox: &'a Mailbox) -> Asked<'a, Change> {
-        self.change(Operation::Mailboxes, |state| {
+        self.once(Operation::Mailboxes, who, |state| {
             state.domain(who, &mailbox.address.domain())?;
             if state.mailboxes.contains_key(&mailbox.id) || state.mailboxes.values().any(|found| found.address == mailbox.address)
                 || state.aliases.contains_key(&mailbox.address) { return Err(Refusal::Conflict) }
@@ -193,7 +216,7 @@ impl Engine for Double {
         })
     }
     fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        self.change(Operation::Mailboxes, |state| {
+        self.once(Operation::Mailboxes, who, |state| {
             let found = state.mailbox(who, mailbox, None)?;
             if found.disabled { return Err(Refusal::Conflict) }
             found.disabled = true;
@@ -201,7 +224,7 @@ impl Engine for Double {
         })
     }
     fn mailbox_restore<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        self.change(Operation::Mailboxes, |state| {
+        self.once(Operation::Mailboxes, who, |state| {
             let found = state.mailbox(who, mailbox, None)?;
             if !found.disabled { return Err(Refusal::Conflict) }
             found.disabled = false;
@@ -209,7 +232,7 @@ impl Engine for Double {
         })
     }
     fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        self.change(Operation::Mailboxes, |state| {
+        self.once(Operation::Mailboxes, who, |state| {
             state.mailbox(who, mailbox, None)?;
             if state.aliases.values().any(|(_, targets)| targets.contains(&mailbox)) { return Err(Refusal::Conflict) }
             state.mailboxes.remove(&mailbox);
@@ -229,7 +252,7 @@ impl Engine for Double {
     }
     fn alias_remove<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, Change> {
         self.change(Operation::Aliases, |state| {
-            state.aliases.get(address).filter(|(organization, _)| organization == who.organization()).ok_or(Refusal::NotFound)?;
+            state.aliases.get(address).filter(|(organization, _)| who.covers(Scope::Organization(organization))).ok_or(Refusal::NotFound)?;
             state.aliases.remove(address);
             Ok(())
         })
@@ -237,7 +260,7 @@ impl Engine for Double {
 
     fn credential_issue<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId, secret: &'a Credential) -> Asked<'a, Change> {
         let fault = self.fault;
-        self.change(Operation::Credentials, move |state| {
+        self.once(Operation::Credentials, who, move |state| {
             let found = state.mailbox(who, mailbox, None)?;
             if found.credentials.contains_key(&credential) { return Err(Refusal::Conflict) }
             let salt = *Uuid::new_v4().as_bytes();
@@ -256,10 +279,14 @@ impl Engine for Double {
     fn credential_revoke<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId) -> Asked<'a, Revocation> {
         let fault = self.fault;
         self.ask(Operation::Credentials, |_| Revocation { sign_in_refused: true, open_sessions: 0 }, move |state| {
+            // The same revocation asked again: what the double holds now is the answer, as it was the first time.
+            let again = state.ledger.seen(who)?.is_some();
             let found = state.mailbox(who, mailbox, None)?;
+            if again { return Ok(Revocation { sign_in_refused: !found.credentials.contains_key(&credential), open_sessions: 0 }) }
             if !found.credentials.contains_key(&credential) { return Err(Refusal::NotFound) }
             if fault != Some(Fault::KeepsRevokedCredential) { found.credentials.remove(&credential); }
             state.revision += 1;
+            state.ledger.record(who, ());
             Ok(Revocation { sign_in_refused: true, open_sessions: 0 })
         })
     }
@@ -320,25 +347,29 @@ impl Engine for Double {
     }
 
     fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
-        self.change(Operation::BlockedSenders, move |state| {
+        // An organization's list and a member's are changes of the hosting layer, applied once; the server's is not.
+        let who = match list { Blocked::Server(_) => None, Blocked::Organization(who) | Blocked::Personal(who, _) => Some(who) };
+        self.stepped(Operation::BlockedSenders, move |state| {
+            if let Some(who) = who { if state.ledger.seen(who)?.is_some() { return Ok(false) } }
             let entries = entries.iter().map(|entry| entry.as_str().to_owned()).collect();
             match list {
                 Blocked::Server(_) => state.server_blocked = entries,
                 Blocked::Organization(who) => { state.organization_blocked.insert(who.organization().to_owned(), entries); }
                 Blocked::Personal(who, mailbox) => state.mailbox(who, mailbox, None)?.blocked = entries,
             }
-            Ok(())
+            if let Some(who) = who { state.ledger.record(who, ()) }
+            Ok(true)
         })
     }
 
     fn dkim_set<'a>(&'a self, who: &'a Checked, domain: &'a Domain, key: Option<&'a KeyReference>) -> Asked<'a, Change> {
-        self.change(Operation::Dkim, move |state| { state.domain(who, domain)?.key = key.cloned(); Ok(()) })
+        self.once(Operation::Dkim, who, move |state| { state.domain(who, domain)?.key = key.cloned(); Ok(()) })
     }
 
     fn status<'a>(&'a self, _reach: Reach<'a>) -> Asked<'a, Status> {
         let description = self.describe();
         self.ask(Operation::Status, |_| unreachable!("every engine reports status"), move |state| {
-            let hash = Sha256::digest(state.revision.to_be_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let hash = hash_of(state.revision);
             Ok(Status { interface: VERSION.into(), engine: description, healthy: true, active_revision: state.revision, pending_revision: None,
                 parts: [Part::Transport, Part::Store, Part::Filter].into_iter()
                     .map(|part| PartStatus { part, healthy: true, revision: state.revision, hash: hash.clone() }).collect(),
@@ -348,7 +379,7 @@ impl Engine for Double {
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         let fault = self.fault;
         self.ask(Operation::Status, |_| unreachable!("every engine reports status"), move |state| {
-            let filed = state.filed.get(&delivery).filter(|filed| filed.organization == who.organization() || fault == Some(Fault::CrossesOrganizations))
+            let filed = state.filed.get(&delivery).filter(|filed| who.covers(Scope::Organization(&filed.organization)) || fault == Some(Fault::CrossesOrganizations))
                 .ok_or(Refusal::NotFound)?;
             Ok(Diagnosis { delivery, mailbox: filed.mailbox, folder: filed.folder, cause: filed.cause, levels: filed.levels.clone(), revision: filed.revision })
         })

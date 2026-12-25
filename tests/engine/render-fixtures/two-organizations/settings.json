@@ -20,6 +20,7 @@
  "blocked": [
   "pest@blocked-server.test",
   "blocked-server.test",
+  "all-levels.test",
   "o\"quote\\slash@blocked-server.test"
  ],
  "organizations": [
@@ -34,7 +35,8 @@
    ],
    "blocked": [
     "blocked-organization.test",
-    "seller@shop.test"
+    "seller@shop.test",
+    "pest@all-levels.test"
    ],
    "mailboxes": [
     {
@@ -44,7 +46,8 @@
      "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$hiI3GvUmd2srkqNOHNMrVQ$BbM3Pv//LC8wPPOUGg6NhsN/oA4/s4inGXBM/VhwciE",
      "blocked": [
       "pest@personal.test",
-      "spam.personal.test"
+      "spam.personal.test",
+      "all-levels.test"
      ]
     },
     {
@@ -73,7 +76,8 @@
     }
    ],
    "blocked": [
-    "blocked-second.test"
+    "blocked-second.test",
+    "all-levels.test"
    ],
    "mailboxes": [
     {

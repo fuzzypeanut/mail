@@ -15,6 +15,8 @@ RUN target="$(uname -m)-unknown-linux-musl" && rustup target add "$target" && \
     CC=musl-gcc cargo auditable build --target "$target" --locked --release
 COPY src src
 COPY migrations migrations
+# The Engine A rendering allow-list is read into Mail when it is built: Mail checks a revision against it before staging (PRD 0093 E-4).
+COPY parity/engine-a-allow-list.json parity/engine-a-allow-list.json
 RUN target="$(uname -m)-unknown-linux-musl" && touch src/main.rs src/bin/fp-mail-engine-agent.rs && \
     CC=musl-gcc cargo auditable build --target "$target" --locked --release && \
     install -m 0555 "target/$target/release/fp-mail" /fp-mail && \
@@ -33,6 +35,7 @@ ENTRYPOINT ["/fp-mail-engine-agent"]
 # compared with its settings fixtures and their expected trees (PRD 0093); they are in this stage only.
 FROM build AS test
 COPY tests/engine/render-fixtures tests/engine/render-fixtures
+COPY tests/engine/allow-list-cases.json tests/engine/allow-list-cases.json
 RUN target="$(uname -m)-unknown-linux-musl" && CC=musl-gcc cargo test --target "$target" --locked --release
 
 # Test only, for tests/engine-a.sh: the revision the renderer writes for one settings fixture, as the directory
