@@ -205,7 +205,7 @@ async fn a_revision_the_checker_refuses_is_not_switched() {
     assert_eq!(binding.apply(number, &unlisted).await, Applied::Refused, "a revision that sets an identifier outside the allow-list was applied");
     let after = binding.reports().await.map(|state| state.expect("an agent answers"));
     assert_eq!(after, before, "a revision outside the allow-list changed what an agent reports");
-    refused.push(json!({"program": "postfix", "revision": number, "reason": "outside the rendering allow-list, refused by Mail before staging"}));
+    result("unlisted", &json!({"revision": number, "setting": "relayhost", "departures": allowed::outside(&unlisted).len(), "stagedAnywhere": false}));
     // What is not a revision at all is refused before any checker runs.
     let number = next(&binding).await;
     let file = |path: &str, bytes: &[u8]| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) };
