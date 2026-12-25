@@ -20,11 +20,9 @@ RUN target="$(uname -m)-unknown-linux-musl" && touch src/main.rs && \
     install -m 0555 "target/$target/release/fp-mail" /fp-mail
 
 # Unit tests: `docker build --target test .` reuses the cached dependency layers above. The Engine A renderer is
-# compared with its settings fixtures and their expected trees, and with the mounts of the hardening profile
-# (PRD 0093); they are in this stage only.
+# compared with its settings fixtures and their expected trees (PRD 0093); they are in this stage only.
 FROM build AS test
 COPY tests/engine/render-fixtures tests/engine/render-fixtures
-COPY deploy/engine-a/hardening.json deploy/engine-a/hardening.json
 RUN target="$(uname -m)-unknown-linux-musl" && CC=musl-gcc cargo test --target "$target" --locked --release
 
 # Test only, for tests/engine-a.sh: the revision the renderer writes for one settings fixture, as the directory

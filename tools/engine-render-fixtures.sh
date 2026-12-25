@@ -7,7 +7,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 image=$(docker build -q --target build .)
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e MAIL_RENDER_FIXTURES=write -e CARGO_TARGET_DIR=/tmp/target \
-  -v "$PWD/src:/src/src:ro" -v "$PWD/tests/engine/render-fixtures:/src/tests/engine/render-fixtures" \
-  -v "$PWD/deploy/engine-a/hardening.json:/src/deploy/engine-a/hardening.json:ro" "$image" \
+  -v "$PWD/src:/src/src:ro" -v "$PWD/tests/engine/render-fixtures:/src/tests/engine/render-fixtures" "$image" \
   sh -c 'cp -r /src/target /tmp/target && CC=musl-gcc cargo test --offline --target "$(uname -m)-unknown-linux-musl" --locked --release engine::a::render -- --test-threads 1'
 git status --short tests/engine/render-fixtures

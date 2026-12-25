@@ -486,18 +486,11 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
 
 #[test]
 fn keys_are_read_from_the_operator_secrets_the_definitions_mount_and_never_from_the_revision() {
-    // The hardening profile is the source of the mounts in the Compose file and the chart (tools/engine/definitions.py).
-    let profile: serde_json::Value = serde_json::from_slice(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/engine-a/hardening.json")).expect("the hardening profile")).expect("JSON");
-    let secret = |program: &str| -> String {
-        let mounts: Vec<&serde_json::Value> = profile["workloads"][program]["mounts"].as_array().expect("mounts").iter().filter(|mount| mount["kind"] == "secret").collect();
-        assert_eq!(mounts.len(), 1, "{program} mounts one operator secret");
-        assert_eq!(mounts[0]["read_only"], true, "{program}");
-        mounts[0]["path"].as_str().expect("a path").to_owned()
-    };
-    for program in ["postfix", "dovecot"] {
-        for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE] { assert_eq!(Path::new(path).parent().unwrap().to_str().unwrap(), secret(program), "{program}: {path}") }
-    }
-    assert_eq!(paths::DKIM_KEYS, secret("rspamd"));
+    // The mounts themselves are in the hardening profile, which the definitions are generated from. The self-tests
+    // of the definitions (tools/engine/test_definitions.py) hold that profile to the constants below, read from
+    // this module's source: the build of Mail itself names nothing of the engine's deployment files.
+    for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE] { assert_eq!(Path::new(path).parent().unwrap().to_str().unwrap(), "/secrets/tls", "{path}") }
+    assert_eq!(paths::DKIM_KEYS, "/secrets/dkim");
     for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE, paths::DKIM_KEYS] { assert!(path.starts_with("/secrets/") && !path.starts_with("/revision"), "{path}") }
     for name in names() {
         let rendered = render(&fixture(&name)).unwrap();
@@ -512,9 +505,8 @@ fn keys_are_read_from_the_operator_secrets_the_definitions_mount_and_never_from_
             }
         }
     }
-    // The queue volume is declared with the free space the largest message size needs: one and a half times it.
-    let queue = profile["workloads"]["postfix"]["mounts"].as_array().unwrap().iter().find(|mount| mount["name"] == "postfix-queue").expect("the queue volume");
-    assert!(queue["min_free_mib"].as_u64().expect("min_free_mib") * 1_048_576 >= MESSAGE_BYTES_MOST * 3 / 2);
+    // No setting asks for a larger message than the one the profile's queue volume is declared for (the same self-tests).
+    assert_eq!(MESSAGE_BYTES_MOST, 150 * 1_048_576);
     assert!(Limits::new(LimitValues { message_bytes: MESSAGE_BYTES_MOST + 1, connections_per_minute: 1, messages_per_minute: 1, recipients_per_minute: 1, sign_ins_per_minute: 1,
         recipients_per_message: 1, connections_per_mailbox: 1, sign_in_delay_seconds: 1 }).is_err());
 }

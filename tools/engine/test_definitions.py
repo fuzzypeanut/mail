@@ -107,6 +107,24 @@ class Profile(Case):
         mounts[0]["min_free_mib"] = 1
         self.assert_error(self.changed("dovecot", mounts=mounts), "only postfix-queue declares min_free_mib")
 
+    def test_the_profile_agrees_with_what_the_renderer_writes(self):
+        # The renderer's constants, read from its source: Mail's own build names nothing of the engine's deployment
+        # files, so the agreement is held here. A key path the renderer writes is inside the secret of each program
+        # that reads it, and the queue volume is declared for the largest message a setting may ask for.
+        import re
+        source = (ROOT / "src/engine/a/render/mod.rs").read_text()
+        constant = lambda name: re.search(r'pub const %s: &str = "([^"]+)";' % name, source).group(1)
+        secret = lambda program: [m["path"] for m in PROFILE["workloads"][program]["mounts"] if m["kind"] == "secret"]
+        for program in ("postfix", "dovecot"):
+            self.assertEqual(secret(program), [constant("TLS_KEY").rsplit("/", 1)[0]], program)
+            self.assertEqual(secret(program), [constant("TLS_CERTIFICATE").rsplit("/", 1)[0]], program)
+        self.assertEqual(secret("rspamd"), [constant("DKIM_KEYS")])
+        self.assertEqual(constant("REVISION"), "/revision/current")
+        most = int(re.search(r"pub const MESSAGE_BYTES_MOST: u64 = ([0-9_]+);", source).group(1).replace("_", ""))
+        queue = next(m for m in PROFILE["workloads"]["postfix"]["mounts"] if m["name"] == "postfix-queue")
+        self.assertGreaterEqual(queue["min_free_mib"] * 1048576, most * 3 // 2)
+        self.assertEqual(definitions.QUEUE[2] * 1048576, most * 3 // 2)
+
     def test_no_definition_passes_against_a_profile_that_fails(self):
         profile = copy.deepcopy(PROFILE)
         profile["workloads"]["dovecot"]["user"] = 0
