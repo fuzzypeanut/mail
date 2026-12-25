@@ -47,7 +47,7 @@ for host in hosts:
     program, _, address = host.partition("=")
     address = address or program
     report = ask(program, address, "mail", b'{"verb":"report"}')
-    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 1:
+    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 2:
         failed.append("%s: Mail's certificate got no report: %r" % (program, report))
         continue
     for who in ("stranger", "outsider", None):

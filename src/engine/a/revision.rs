@@ -134,6 +134,14 @@ impl Binding {
     }
 }
 
+/// Whether a switch to this revision makes a program read its configuration again. It does not when the program's own
+/// part of the revision (`Revision::hash_of`) is the one the agent reports in force with its files intact: then the
+/// agent moves the link and leaves the program alone. The agent decides by the same rule on what it holds.
+pub fn reloads(state: &State, revision: &Revision, program: Program) -> bool {
+    !(state.running && state.intact && state.loaded.is_some() && state.loaded == state.current
+        && state.loaded.as_ref().is_some_and(|loaded| loaded.part == revision.hash_of(program)))
+}
+
 /// Whether an agent's report says its program runs this revision: alive, loaded, and the files in force unchanged.
 pub fn runs(state: &State, number: u64, hash: &str) -> bool {
     state.running && state.intact && state.loaded.is_some() && state.loaded == state.current

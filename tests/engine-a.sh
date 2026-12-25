@@ -199,14 +199,18 @@ contract_fails=${ENGINE_A_CONTRACT_FAILS-$(cat tests/engine-a/contract-fails.txt
 live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
 echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); failed: $(value contract failed)"
 echo "PASS the contract fixtures ran to their end against Engine A through a witness that reads mailboxes over IMAP and the synthetic peer's received mail: $(value contract passed | grep -o '",' | grep -c . | awk '{print $1+1}') scenarios passed, 2 were refused as unsupported (aliases, quotas), and the scenarios that failed are exactly those listed in tests/engine-a/contract-fails.txt (E-2: not met while that list is not empty)"
+live a_switch_reloads_only_the_program_whose_part_changed
+echo "PASS a switch makes a program read its configuration again only when its own part of the revision changed: $(value reloads) (the same bytes under a new number reload nothing; another sensitivity reloads the filter alone; all three report the new number and hash each time)"
 # The transport retries what a part did not take while it reloaded; the queue is flushed while the burst runs.
 ( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live a_switch_during_a_delivery_burst_loses_no_acknowledged_mail
+echo "PASS revisions that change the filter's part were switched while mail kept arriving: $(value burst) (the store was not made to read its configuration again; no acknowledged message is missing and none is in the mailbox twice)"
+live a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail
+echo "PASS mailboxes were added while mail kept arriving, so the store read its part again each time: $(value burst-store) (no acknowledged message is missing; deliveredTwice counts messages the store kept and then answered with a temporary error while it reloaded, which the transport delivered again: reported, not refused; PRD 0093 records the measured rate)"
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
-echo "PASS revisions were switched while mail kept arriving: $(value burst) (no acknowledged message is missing; deliveredTwice counts messages the store kept and then answered with a temporary error while it reloaded, which the transport delivered again: reported, not refused)"
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the live cases"
 bash "$harness" staged 3
 bash "$harness" kill all

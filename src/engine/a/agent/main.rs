@@ -112,7 +112,7 @@ fn digest_of(directory: &Path) -> Option<String> {
     Some(wire::digest(found.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))))
 }
 
-struct Agent { program: &'static Program, root: PathBuf, child: Option<u32>, loaded: Option<Named> }
+struct Agent { program: &'static Program, root: PathBuf, child: Option<u32>, loaded: Option<Named>, reads: u64 }
 
 impl Agent {
     fn revisions(&self) -> PathBuf { self.root.join("revisions") }
@@ -139,13 +139,13 @@ impl Agent {
             .filter_map(|entry| self.named(entry.file_name().to_str()?)).filter(|named| Some(named) != current.as_ref()).collect();
         staged.sort_by(|a, b| (a.revision, &a.hash).cmp(&(b.revision, &b.hash)));
         State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
-            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged }
+            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads }
     }
 
     fn start(&mut self) -> bool {
         let spawned = Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn();
         match spawned {
-            Ok(child) => { self.child = Some(child.id()); log(&format!("started {}", self.program.name)); true }
+            Ok(child) => { self.child = Some(child.id()); self.reads += 1; log(&format!("started {}", self.program.name)); true }
             Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
         }
     }
@@ -163,6 +163,7 @@ impl Agent {
 
     fn reload(&mut self) -> bool {
         let Some(child) = self.child else { return false };
+        self.reads += 1;
         match self.program.reload {
             Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
             None => unsafe { libc::kill(child as libc::pid_t, libc::SIGHUP) == 0 },
@@ -235,7 +236,16 @@ impl Agent {
         if !self.intact(&named) { return Err(Why::HashMismatch) }
         if self.loaded.as_ref() == Some(&named) && self.current().as_ref() == Some(&named) && self.child.is_some() { return Ok(()) }
         let before = fs::read_link(self.root.join("current")).ok().and_then(|target| target.strip_prefix("revisions").ok().map(Path::to_path_buf));
+        // The program's own files in this revision are, byte for byte, the ones it runs: the revision is put in force
+        // for it by the link alone. It is not made to read them again, so a change to another program's part never
+        // interrupts this one (a store that reloads can answer a delivery it has stored with a temporary error).
+        let same = self.child.is_some() && self.loaded.as_ref().is_some_and(|loaded| loaded.part == named.part && self.current().as_ref() == Some(loaded) && self.intact(loaded));
         if !self.point(Some(&name)) { return Err(Why::Failed) }
+        if same {
+            log(&format!("revision {revision} {hash} is in force; {} runs the same files and was not made to read them again", self.program.name));
+            self.loaded = Some(named);
+            return Ok(())
+        }
         let loaded = if self.child.is_some() { self.reload() } else {
             // The first revision of this volume, or the program is down: it starts with what is in force now.
             self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
@@ -335,7 +345,7 @@ fn tls() -> Result<Arc<ServerConfig>, String> {
 fn run(program: &'static Program) -> Result<(), String> {
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { program, root: PathBuf::from(REVISION), child: None, loaded: None };
+    let mut agent = Agent { program, root: PathBuf::from(REVISION), child: None, loaded: None, reads: 0 };
     fs::create_dir_all(agent.revisions()).map_err(|error| format!("{REVISION} can not be written: {error}"))?;
     // A volume that already holds a revision in force: the program starts with it, if it is whole.
     match agent.current() {
@@ -403,5 +413,52 @@ mod tests {
             "olivia@*", "Olivia@example.test", "olivia@example", "../x@example.test", "olivia@example.test/..", "$(id)@example.test"] { assert!(!wire::is_user(user), "{user:?}") }
         for path in ["main.cf", "sieve/mailbox/olivia@example.test.sieve"] { assert!(wire::is_path(path), "{path}") }
         for path in ["", "/etc/passwd", "../main.cf", "a/../b", "a//b", "a/b/c/d/e", "Main.cf", "a b", "a\nb", "a/./b", "..", "a\\b"] { assert!(!wire::is_path(path), "{path:?}") }
+    }
+
+    /// A stand-in for a program: it runs until it is ended, has no checker, and every attempt to make it read its
+    /// configuration again fails. So a switch that succeeds here did not ask for one.
+    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]) };
+    fn volume(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("fp-agent-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("revisions")).expect("a volume");
+        root
+    }
+    fn files(content: &[(&str, &str)]) -> (Vec<wire::File>, String) {
+        let part = wire::digest(content.iter().map(|(path, text)| (*path, text.as_bytes())));
+        (content.iter().map(|(path, text)| wire::File { path: (*path).to_owned(), content: STANDARD.encode(text) }).collect(), part)
+    }
+    fn hash(byte: char) -> String { std::iter::repeat_n(byte, 64).collect() }
+    fn end(agent: &mut Agent) {
+        if let Some(child) = agent.child { unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL); libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
+        let _ = fs::remove_dir_all(&agent.root);
+    }
+
+    #[test]
+    fn a_switch_makes_the_program_read_again_only_when_its_own_part_changed() {
+        let mut agent = Agent { program: &STILL, root: volume("same-part"), child: None, loaded: None, reads: 0 };
+        let (same, part) = files(&[("main.cf", "a = 1\n"), ("tables/domains", "example.test OK\n")]);
+        agent.stage(1, &hash('1'), &part, &same).expect("the first revision is staged");
+        agent.switch(1, &hash('1')).expect("the program starts with the first revision");
+        assert_eq!((agent.reads, agent.state().running), (1, true));
+        // Another revision whose files for this program are the same bytes: in force by the link, and nothing is read again.
+        agent.stage(2, &hash('2'), &part, &same).expect("the second revision is staged");
+        agent.switch(2, &hash('2')).expect("a revision with the same part needs no reload, and this stand-in can not reload");
+        let state = agent.state();
+        assert_eq!(agent.reads, 1, "the program was made to read the same files again");
+        assert_eq!((state.loaded.as_ref().map(|named| named.revision), state.current.as_ref().map(|named| named.revision), state.intact, state.running), (Some(2), Some(2), true, true));
+        assert_eq!(fs::read_link(agent.root.join("current")).expect("current"), Path::new("revisions").join(format!("2-{}", hash('2'))));
+        // A revision that changes this program's files: it is asked to read them, and here that fails, so the one before stays.
+        let (other, changed) = files(&[("main.cf", "a = 2\n"), ("tables/domains", "example.test OK\n")]);
+        agent.stage(3, &hash('3'), &changed, &other).expect("the third revision is staged");
+        assert_eq!(agent.switch(3, &hash('3')), Err(Why::NotLoaded));
+        assert_eq!(agent.reads, 2 + 1, "a changed part asks for a reload, and the return to the revision before for another");
+        let state = agent.state();
+        assert_eq!((state.loaded.map(|named| named.revision), state.current.map(|named| named.revision)), (Some(2), Some(2)));
+        // Files in force that were changed by something else are not "the same": the program is asked to read the staged ones.
+        fs::write(agent.root.join("current/still/main.cf"), "a = 9\n").expect("a change behind the agent's back");
+        agent.stage(4, &hash('4'), &part, &same).expect("the fourth revision is staged");
+        assert_eq!(agent.switch(4, &hash('4')), Err(Why::NotLoaded));
+        end(&mut agent);
     }
 }

@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 
 /// The agents' one listener, on the engine's private network. Above 1023, like every listener of the engine.
 pub const PORT: u16 = 2610;
-pub const PROTOCOL: u32 = 1;
+/// 2: a report also says how often the program was made to read its configuration (`State::reads`).
+pub const PROTOCOL: u32 = 2;
 /// The largest request or answer. A revision of one program must fit.
 pub const FRAME_BYTES_MOST: usize = 96 * 1024 * 1024;
 pub const FILES_MOST: usize = 200_000;
@@ -90,6 +91,9 @@ pub struct State {
     /// The files `current` points at still hash to `part`.
     pub intact: bool,
     pub staged: Vec<Named>,
+    /// How often this agent started the program or made it read its configuration again, since the agent started.
+    /// A switch to a revision whose part for this program is the one it runs does neither.
+    pub reads: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
