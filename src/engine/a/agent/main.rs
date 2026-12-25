@@ -70,6 +70,14 @@ const SIGN_IN: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.c
 // The transport only. One line for each queued message; the agent counts the lines.
 const QUEUE: &[&str] = &["postqueue", "-c", "/revision/current/postfix", "-j"];
 
+/// The commands of the agent's own that are running now. The agent is the first process of its workload and collects
+/// every process that ends there, but not these: whoever started one collects it. The lock is held while one is
+/// started and while the agent looks for ended processes, so neither sees the other half-done.
+static OURS: std::sync::Mutex<std::collections::BTreeSet<u32>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+fn ours() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> { OURS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
+struct Ours(u32);
+impl Drop for Ours { fn drop(&mut self) { ours().remove(&self.0); } }
+
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: libc::c_int) { STOP.store(true, Ordering::SeqCst) }
 
@@ -87,8 +95,14 @@ struct Ran { code: Option<i32>, complained: bool, output: Vec<u8> }
 
 fn ran(command: &[&str], replace: (&str, &str)) -> Option<Ran> {
     let arguments: Vec<String> = command.iter().map(|argument| argument.replace(replace.0, replace.1)).collect();
-    let mut child = Command::new(&arguments[0]).args(&arguments[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|error| log(&format!("{} could not be run: {error}", command[0]))).ok()?;
+    let (mut child, _ours) = {
+        let mut running = ours();
+        let child = Command::new(&arguments[0]).args(&arguments[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|error| log(&format!("{} could not be run: {error}", command[0]))).ok()?;
+        running.insert(child.id());
+        let id = child.id();
+        (child, Ours(id))
+    };
     let (mut out, mut err) = (child.stdout.take()?, child.stderr.take()?);
     let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = out.read_to_end(&mut bytes); bytes });
     let errors = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = err.read_to_end(&mut bytes); bytes });
@@ -172,7 +186,7 @@ impl Agent {
     }
 
     fn start(&mut self) -> bool {
-        let spawned = Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn();
+        let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
             Ok(child) => { self.child = Some(child.id()); self.reads += 1; log(&format!("started {}", self.program.name)); true }
             Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
@@ -183,9 +197,13 @@ impl Agent {
     fn reap(&mut self) -> bool {
         let mut ended = false;
         loop {
-            let mut status = 0;
-            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if pid <= 0 { return ended }
+            let running = ours();
+            // Looks first and collects after: a command of the agent's own that ended is left to whoever started it.
+            let mut found: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe { libc::waitid(libc::P_ALL, 0, &mut found, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 { return ended }
+            let pid = unsafe { found.si_pid() };
+            if pid <= 0 || running.contains(&(pid as u32)) { return ended }
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG); }
             if Some(pid as u32) == self.child { self.child = None; self.loaded = None; ended = true; }
         }
     }
