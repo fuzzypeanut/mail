@@ -11,14 +11,16 @@
 # No mail service is started. Each program's own checker reads the tree at the path the deployment definitions mount
 # (/revision/current/<program>), in the pinned image, as the user and with the capabilities of the hardening profile
 # (deploy/engine-a/hardening.json), with a read-only root file system and no network at all: nothing is published and
-# nothing is reachable. The TLS key and certificate are test material made for the run and discarded with it.
+# nothing is reachable. The TLS key and certificate are test material made for the run and discarded with it; each
+# program sees them where the definitions mount its operator secret (/secrets/tls, and /secrets/dkim for the filter).
 #
 #   Postfix   postconf -n, -M and -P accept every parameter, service and override without a warning; postfix check
 #             finds nothing; every line of every table is found again by postmap -q
 #   Dovecot   doveconf accepts the file without a warning and reports the settings sign-in depends on as rendered;
 #             sievec compiles every generated script; doveadm pw verifies a rendered hash against its synthetic credential
 #   Rspamd    rspamadm configtest accepts the file; configdump -m names as enabled only the modules the template turns
-#             on, and none that the allow-list keeps off
+#             on (the SPF, DKIM and DMARC checks, and DKIM signing where a key is named), and none that the
+#             allow-list keeps off, among them the module that runs the program's bundled rules
 #
 # The host needs only Docker and bash. Linux AMD64 only. Containers are named mail-render-* and removed on exit.
 set -euo pipefail
@@ -68,7 +70,7 @@ for tree in "${trees[@]}"; do
   # ---- Postfix. The files of a revision belong to root and nobody else may write them, so the tree is copied in.
   docker run "${hardened[@]}" --name "$run-postfix" --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
     --tmpfs /var/lib/postfix:size=32m,mode=0700,uid=995,gid=995 --tmpfs /var/spool/postfix:size=32m --tmpfs /revision:size=16m \
-    -v "$PWD/$tree/postfix:/rendered:ro" -v "$work/secrets:/secrets:ro" "$postfix" sh -euc '
+    -v "$PWD/$tree/postfix:/rendered:ro" -v "$work/secrets/tls:/secrets/tls:ro" "$postfix" sh -euc '
       c=/revision/current/postfix
       mkdir -p /revision/current && cp -r /rendered "$c" && chmod -R go-w "$c"
       postconf -c "$c" -n >/tmp/n 2>/tmp/n.err || { cat /tmp/n.err; exit 1; }
@@ -102,7 +104,7 @@ for tree in "${trees[@]}"; do
 
   # ---- Dovecot, as the user of its image.
   docker run "${hardened[@]}" --name "$run-dovecot" --user 1000:1000 -e HOME=/tmp --tmpfs /run:size=16m,mode=0750,uid=1000,gid=1000 \
-    -v "$PWD/$tree/dovecot:/revision/current/dovecot:ro" -v "$work/secrets:/secrets:ro" --entrypoint /bin/sh "$dovecot" -euc '
+    -v "$PWD/$tree/dovecot:/revision/current/dovecot:ro" -v "$work/secrets/tls:/secrets/tls:ro" --entrypoint /bin/sh "$dovecot" -euc '
       c=/revision/current/dovecot/dovecot.conf
       doveconf -c "$c" -n >/tmp/n 2>/tmp/n.err || echo "doveconf failed" >>/tmp/n.err
       [ ! -s /tmp/n.err ] || { echo "doveconf reported:"; while read -r line; do echo "$line"; done </tmp/n.err; exit 1; }
@@ -128,7 +130,7 @@ for tree in "${trees[@]}"; do
 
   # ---- Rspamd, as the user of its image.
   docker run "${hardened[@]}" --name "$run-rspamd" --user 11333:11333 --tmpfs /var/lib/rspamd:size=64m,mode=0750,uid=11333,gid=11333 \
-    -v "$PWD/$tree/rspamd:/revision/current/rspamd:ro" -v "$work/secrets:/secrets:ro" --entrypoint /bin/sh "$rspamd" -euc '
+    -v "$PWD/$tree/rspamd:/revision/current/rspamd:ro" -v "$work/secrets/dkim:/secrets/dkim:ro" --entrypoint /bin/sh "$rspamd" -euc '
       c=/revision/current/rspamd/rspamd.conf
       rspamadm configtest -c "$c" >/tmp/test 2>&1 || { cat /tmp/test; exit 1; }
       grep -qx "syntax OK" /tmp/test || { cat /tmp/test; exit 1; }
@@ -136,9 +138,9 @@ for tree in "${trees[@]}"; do
       cat /tmp/modules
     ' >"$out/rspamd.txt" 2>&1 || { cat "$out/rspamd.txt" >&2; fail "$name: Rspamd does not accept the rendered configuration"; }
   enabled=$(sed -n 's/^Modules enabled: *//p' "$out/rspamd.txt" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
-  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing regexp "; else expected="dkim regexp "; fi
+  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc spf "; else expected="dkim dmarc spf "; fi
   [ "$enabled" = "$expected" ] || fail "$name: Rspamd enables \"$enabled\", the template turns on \"$expected\""
-  for off in rbl fuzzy_check gpt url_redirector external_services history_redis; do
+  for off in regexp rbl fuzzy_check gpt url_redirector external_services history_redis; do
     case " $enabled" in *" $off "*) fail "$name: Rspamd enables $off, which the first slice keeps off" ;; esac
   done
   for state in explicitly "no Redis" experimental failed; do

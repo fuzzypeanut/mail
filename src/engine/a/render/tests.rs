@@ -426,7 +426,144 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         let filter = text(&rendered, "rspamd/rspamd.conf");
         let sockets: Vec<&str> = filter.lines().filter_map(|line| line.trim().strip_prefix("bind_socket = ")).collect();
         assert_eq!(sockets, ["\"127.0.0.1:11333\";", "\"*:11332\";"], "{name}");
-        assert!(!filter.contains("controller") && !filter.contains("password") && !filter.contains(".include") && !filter.contains("reject"), "{name}");
+        assert!(!filter.contains("controller") && !filter.contains("password") && !filter.contains("include") && !filter.contains("lua"), "{name}");
+        // Nothing is refused or delayed by score: the one action marks the message.
+        let actions: Vec<&str> = filter.lines().skip_while(|line| *line != "actions {").skip(1).take_while(|line| *line != "}").collect();
+        assert!(actions.len() == 1 && actions[0].starts_with("  add_header = "), "{name}: {actions:?}");
         assert_eq!(filter.matches("allow_file_and_shm_inputs = false;").count(), 2, "{name}");
     }
+}
+
+#[test]
+fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
+    let table = rspamd::SCORES;
+    // Sorted, each symbol once, each a result of one of the three checks, each weight a small whole number.
+    assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0), "sorted and without a repeat");
+    for (symbol, weight) in table {
+        assert!(["R_SPF_", "R_DKIM_", "DMARC_"].iter().any(|check| symbol.starts_with(check)), "{symbol}");
+        assert!(symbol.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') && weight <= 8, "{symbol} {weight}");
+    }
+    let weight = |symbol: &str| table.iter().find(|(name, _)| *name == symbol).unwrap_or_else(|| panic!("{symbol} is not scored")).1;
+    let (low, medium, high) = (rspamd::threshold(Sensitivity::Low), rspamd::threshold(Sensitivity::Medium), rspamd::threshold(Sensitivity::High));
+    assert!(high < medium && medium < low);
+    // What the table is meant to decide. A pass earns nothing; a hard SPF failure alone is junk at no setting; a failed
+    // DMARC check under a reject or quarantine policy is junk at medium by itself; and with the worst of everything
+    // else a message whose domain only asks for reports (softfail) is junk at the high setting alone.
+    for pass in ["R_SPF_ALLOW", "R_DKIM_ALLOW", "R_DKIM_ALIGNED", "DMARC_POLICY_ALLOW", "DMARC_NA", "R_SPF_NA", "R_DKIM_NA", "R_SPF_NEUTRAL"] { assert_eq!(weight(pass), 0, "{pass}") }
+    assert!(weight("R_SPF_FAIL") < high && weight("R_SPF_FAIL") + weight("R_DKIM_REJECT") <= high);
+    assert!(weight("DMARC_POLICY_REJECT") >= medium && weight("DMARC_POLICY_QUARANTINE") >= medium && weight("DMARC_POLICY_QUARANTINE") <= weight("DMARC_POLICY_REJECT"));
+    assert!(weight("DMARC_POLICY_REJECT") < low && weight("DMARC_POLICY_REJECT") + weight("R_SPF_FAIL") >= low);
+    let softfail = weight("DMARC_POLICY_SOFTFAIL") + weight("R_SPF_FAIL") + weight("R_DKIM_REJECT");
+    assert!(softfail >= high && softfail < medium);
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let filter = text(&rendered, "rspamd/rspamd.conf");
+        // The whole table, once, in one group, and no other weight anywhere in the file.
+        let written: Vec<(&str, u32)> = filter.lines().collect::<Vec<_>>().windows(2).filter_map(|pair| {
+            let symbol = pair[0].strip_prefix("    \"")?.strip_suffix("\" {")?;
+            Some((symbol, pair[1].strip_prefix("      weight = ")?.strip_suffix(';')?.parse().ok()?))
+        }).collect();
+        assert_eq!(written, table, "{name}");
+        assert_eq!(filter.matches("weight = ").count(), table.len(), "{name}");
+        assert_eq!(filter.matches("group \"").count(), 1, "{name}");
+        assert!(filter.contains("group \"policies\" {\n  symbols {\n"), "{name}");
+        // The checks that are on, and nothing that sends a report or loads the program's bundled rules.
+        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n}\n"), "{name}");
+        for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
+    }
+    // The setting moves the threshold and nothing else.
+    let mut settings = fixture("two-organizations");
+    let mut seen = Vec::new();
+    for sensitivity in [Sensitivity::Low, Sensitivity::Medium, Sensitivity::High] {
+        settings.sensitivity = sensitivity;
+        let rendered = render(&settings).unwrap();
+        let filter = text(&rendered, "rspamd/rspamd.conf");
+        assert!(filter.contains(&format!("actions {{\n  add_header = {};\n}}\n", rspamd::threshold(sensitivity))));
+        seen.push(filter.replace(&format!("  add_header = {};\n", rspamd::threshold(sensitivity)), ""));
+    }
+    assert!(seen[0] == seen[1] && seen[1] == seen[2]);
+}
+
+#[test]
+fn keys_are_read_from_the_operator_secrets_the_definitions_mount_and_never_from_the_revision() {
+    // The hardening profile is the source of the mounts in the Compose file and the chart (tools/engine/definitions.py).
+    let profile: serde_json::Value = serde_json::from_slice(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/engine-a/hardening.json")).expect("the hardening profile")).expect("JSON");
+    let secret = |program: &str| -> String {
+        let mounts: Vec<&serde_json::Value> = profile["workloads"][program]["mounts"].as_array().expect("mounts").iter().filter(|mount| mount["kind"] == "secret").collect();
+        assert_eq!(mounts.len(), 1, "{program} mounts one operator secret");
+        assert_eq!(mounts[0]["read_only"], true, "{program}");
+        mounts[0]["path"].as_str().expect("a path").to_owned()
+    };
+    for program in ["postfix", "dovecot"] {
+        for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE] { assert_eq!(Path::new(path).parent().unwrap().to_str().unwrap(), secret(program), "{program}: {path}") }
+    }
+    assert_eq!(paths::DKIM_KEYS, secret("rspamd"));
+    for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE, paths::DKIM_KEYS] { assert!(path.starts_with("/secrets/") && !path.starts_with("/revision"), "{path}") }
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        for (path, bytes) in rendered.files() {
+            let file = std::str::from_utf8(bytes).unwrap();
+            assert!(!file.contains("/revision/secrets") && !file.contains("/revision/current/secrets"), "{name}: {path} reads a key from the revision");
+            // Whatever is read from /secrets is one of the three places, and only in the file of a program that mounts it.
+            for (at, _) in file.match_indices("/secrets/") {
+                let rest = &file[at..];
+                let known = if path.starts_with("rspamd/") { rest.starts_with("/secrets/dkim/") } else { rest.starts_with(paths::TLS_KEY) || rest.starts_with(paths::TLS_CERTIFICATE) };
+                assert!(known && (path == "postfix/main.cf" || path == "dovecot/dovecot.conf" || path == "rspamd/rspamd.conf"), "{name}: {path}: {}", &rest[..rest.len().min(40)]);
+            }
+        }
+    }
+    // The queue volume is declared with the free space the largest message size needs: one and a half times it.
+    let queue = profile["workloads"]["postfix"]["mounts"].as_array().unwrap().iter().find(|mount| mount["name"] == "postfix-queue").expect("the queue volume");
+    assert!(queue["min_free_mib"].as_u64().expect("min_free_mib") * 1_048_576 >= MESSAGE_BYTES_MOST * 3 / 2);
+    assert!(Limits::new(LimitValues { message_bytes: MESSAGE_BYTES_MOST + 1, connections_per_minute: 1, messages_per_minute: 1, recipients_per_minute: 1, sign_ins_per_minute: 1,
+        recipients_per_message: 1, connections_per_mailbox: 1, sign_in_delay_seconds: 1 }).is_err());
+}
+
+#[test]
+fn the_store_runs_without_a_capability_by_starting_three_services_through_the_loader() {
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let store = text(&rendered, "dovecot/dovecot.conf");
+        let lines: Vec<&str> = store.lines().collect();
+        let mut loaded = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let Some(value) = line.trim().strip_prefix("executable = ") else { continue };
+            // The line belongs to the service whose section it is in, and names that service's own program and no other.
+            let service = lines[..index].iter().rev().find_map(|line| line.strip_prefix("service ")?.strip_suffix(" {")).expect("inside a service");
+            assert_eq!(value, format!("/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/{service}"), "{name}");
+            loaded.push(service);
+        }
+        assert_eq!(loaded, dovecot::LOADED, "{name}");
+        assert!(!store.lines().any(|line| line.trim().starts_with("chroot = ") ), "{name}: a chroot is asked for");
+    }
+}
+
+/// Not a check: the entry point tests/engine-a.sh uses to get a revision directory from the renderer. The renderer
+/// itself writes no file; this writes what it returns, with the modes of `staging`.
+///   MAIL_RENDER_OUT=DIRECTORY [MAIL_RENDER_FIXTURE=two-organizations] cargo test -- --ignored write_a_fixture_revision
+#[test]
+#[ignore = "writes a revision directory for the Engine A harness; needs MAIL_RENDER_OUT"]
+fn write_a_fixture_revision() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = PathBuf::from(std::env::var("MAIL_RENDER_OUT").expect("MAIL_RENDER_OUT names the directory to write"));
+    let name = std::env::var("MAIL_RENDER_FIXTURE").unwrap_or_else(|_| "two-organizations".to_owned());
+    assert!(names().contains(&name), "{name} is not a settings fixture");
+    assert!(!out.exists() || fs::read_dir(&out).expect("a directory").next().is_none(), "{} is not empty", out.display());
+    let rendered = render(&fixture(&name)).expect("the fixture renders");
+    let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("a mode is set");
+    for program in Program::ALL {
+        for (path, bytes) in rendered.of(program) {
+            let file = out.join(program.directory()).join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("a directory is made");
+            fs::write(&file, bytes).expect("a file is written");
+            mode(&file, staging::file_mode(program));
+            let mut directory = file.parent();
+            while let Some(found) = directory.filter(|found| found.starts_with(&out) && *found != out) {
+                mode(found, staging::DIRECTORY_MODE);
+                directory = found.parent();
+            }
+        }
+    }
+    fs::write(out.join("revision.sha256"), format!("{}\n", rendered.hash())).expect("the hash is written");
+    println!("WROTE {name} revision {} to {}", rendered.hash(), out.display());
 }

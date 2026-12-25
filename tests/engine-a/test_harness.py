@@ -1,8 +1,8 @@
 """Self-tests of the Engine A harness's own parts, without a network: the test resolver, the DKIM verifier and the
-reading of a revision directory. Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
+signer the peer uses, the reading of a revision directory and of the filter's log. Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
 usage: python -I -B test_harness.py
 """
-import contextlib, io, json, os, pathlib, shutil, sys, tempfile, threading, time, unittest
+import base64, contextlib, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import dkim, dns, tool
@@ -62,10 +62,37 @@ class Verifier(unittest.TestCase):
         self.assertEqual(dkim._body(b"", "simple"), b"\r\n")
 
 
-class Revision(unittest.TestCase):
-    def plan(self, change=None):
+    def test_what_the_signer_signs_verifies_and_a_changed_copy_does_not(self):
         work = tempfile.mkdtemp()
-        shutil.copytree(HERE / "fixture/revision", work + "/revision")
+        subprocess.run(["openssl", "genrsa", "-out", work + "/key", "2048"], check=True, capture_output=True)
+        public = subprocess.run(["openssl", "rsa", "-in", work + "/key", "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+        asked, real = [], dkim.lookup
+        def lookup(name, kind, resolver, timeout=5):
+            asked.append((name, kind))
+            return 0, ["v=DKIM1; k=rsa; p=" + base64.b64encode(public).decode()]
+        dkim.lookup = lookup
+        try:
+            message = b"From: <a@peer.test>\r\nTo: <b@example.test>\r\nSubject: s\r\nMessage-ID: <s@peer.test>\r\n\r\nbody  text \r\n\r\n"
+            signed = dkim.sign(message, "peer.test", "peer-test-2026", work + "/key")
+            self.assertTrue(signed.endswith(message) and signed.startswith(b"DKIM-Signature: "))
+            self.assertEqual(dkim.verify(signed, "192.0.2.53")["result"], "pass")
+            self.assertEqual(asked, [("peer-test-2026._domainkey.peer.test", "TXT")])
+            self.assertEqual(dkim.verify(signed.replace(b"body", b"other"), "192.0.2.53")["result"], "fail")
+            self.assertEqual(dkim.verify(signed.replace(b"<a@peer.test>", b"<c@peer.test>"), "192.0.2.53")["result"], "fail")
+        finally:
+            dkim.lookup = real
+
+
+# The revision the harness runs: the expected tree of the renderer's two-organization fixture.
+RENDERED = HERE.parent / "engine/render-fixtures/two-organizations/expected"
+
+
+class Revision(unittest.TestCase):
+    def plan(self, change=None, plant=None):
+        work = tempfile.mkdtemp()
+        shutil.copytree(RENDERED, work + "/revision")
+        if plant:
+            pathlib.Path(work, "revision", plant[0]).write_text(plant[1])
         if change:
             path, old, new = change
             target = pathlib.Path(work, "revision", path)
@@ -80,11 +107,18 @@ class Revision(unittest.TestCase):
         self.assertEqual(self.plan(), {
             "PLAN_HOSTNAME": "mail.example.test", "PLAN_DOMAINS": "example.test,second.test", "PLAN_SMTP_PORT": "2525",
             "PLAN_SUBMISSION_PORT": "2587", "PLAN_IMAPS_PORT": "10993", "PLAN_RESOLVER": "192.0.2.53",
-            "PLAN_DKIM": "example.test:example-test-2026"})
+            "PLAN_MESSAGE_BYTES": "26214400", "PLAN_DKIM": "example.test:example-test-2026"})
 
     def test_refusals(self):
-        for change in (("postfix/main.cf", "/revision/secrets/tls/key.pem", "/secrets/tls/key.pem"),
-                       ("rspamd/rspamd.conf", "/revision/secrets/dkim/", "/secrets/dkim/"),
+        # A key is read from the workload's own operator secret and from nowhere else, least of all the revision.
+        for change in (("postfix/main.cf", "/secrets/tls/key.pem", "/revision/secrets/tls/key.pem"),
+                       ("postfix/main.cf", "/secrets/tls/key.pem", "/secrets/dkim/key.pem"),
+                       ("postfix/main.cf", "/secrets/tls/key.pem", "/var/spool/postfix/key.pem"),
+                       ("dovecot/dovecot.conf", "ssl_server_key_file = /secrets/tls/key.pem", "ssl_server_key_file = /revision/current/dovecot/key.pem"),
+                       ("dovecot/dovecot.conf", "ssl_server_cert_file = /secrets/tls/cert.pem", "ssl_server_cert_file = /secrets/cert.pem"),
+                       ("rspamd/rspamd.conf", "/secrets/dkim/", "/revision/current/rspamd/"),
+                       ("rspamd/rspamd.conf", "/secrets/dkim/", "/secrets/tls/"),
+                       ("postfix/virtual_domains", "second.test hosted", "peer.test hosted"),
                        ("postfix/virtual_domains", "second.test hosted", "second.example hosted"),
                        ("postfix/main.cf", "myhostname = mail.example.test", "myhostname = mail.example.org"),
                        ("postfix/master.cf", "2525 inet", "25 inet"),
@@ -93,13 +127,32 @@ class Revision(unittest.TestCase):
                 self.plan(change)
             self.assertTrue(str(refused.exception).startswith("FAIL "), change)
 
-    def test_the_fixture_is_synthetic(self):
-        for path in sorted((HERE / "fixture").rglob("*")):
-            if path.is_file():
-                text = path.read_text()
-                self.assertNotIn("PRIVATE KEY", text, path)
-                for address in __import__("re").findall(r"[\w.+-]+@([\w.-]+)", text):
-                    self.assertTrue(address.endswith(".test"), "%s names %s" % (path, address))
+    def test_a_revision_that_holds_a_key_is_refused(self):
+        for plant in (("rspamd/example-test-2026.key", "-----BEGIN PRIVATE KEY-----\nsynthetic marker, not a key\n"),
+                      ("postfix/cert.pem", "synthetic marker, not a certificate\n"),
+                      ("dovecot/note", "-----BEGIN CERTIFICATE-----\n")):
+            with self.assertRaises(SystemExit, msg=plant) as refused, contextlib.redirect_stderr(io.StringIO()):
+                self.plan(plant=plant)
+            self.assertIn("holds key material", str(refused.exception), plant)
+
+    def test_the_verdict_of_the_filter_is_read_from_its_log(self):
+        line = ("2026-12-25 12:00:00 #1(normal) <abc123>; task; rspamd_task_write_log: id: <smoke-x@peer.test>, qid: <Q1>, ip: 192.0.2.25, "
+                "from: <a@forged.test>, (default: F (add header): [11.00/6.00] [DMARC_POLICY_REJECT(8.00){forged.test;reject;},R_SPF_FAIL(3.00){-all;},R_DKIM_NA(0.00){}]), len: 1\n")
+        def verdict(text, *arguments):
+            out, real = io.StringIO(), sys.stdin
+            sys.stdin = io.StringIO(text)
+            try:
+                with contextlib.redirect_stdout(out):
+                    tool.verdict(*arguments)
+            finally:
+                sys.stdin = real
+            return out.getvalue()
+        self.assertEqual(verdict(line, "smoke-x", "R_SPF_FAIL", "DMARC_POLICY_REJECT"),
+                         "VERDICT smoke-x: add header, score 11.00 of 6.00, DMARC_POLICY_REJECT=8 R_DKIM_NA=0 R_SPF_FAIL=3\n")
+        for text, arguments in ((line, ("smoke-x", "R_DKIM_ALLOW")), (line, ("smoke-y",)), (line + line, ("smoke-x",)), ("", ("smoke-x",))):
+            with self.assertRaises(SystemExit, msg=arguments) as refused, contextlib.redirect_stderr(io.StringIO()):
+                verdict(text, *arguments)
+            self.assertTrue(str(refused.exception).startswith("FAIL "), arguments)
 
 
 if __name__ == "__main__":

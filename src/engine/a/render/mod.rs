@@ -44,7 +44,9 @@ pub mod ports {
     pub const SCANNER: u16 = 11333;
 }
 
-/// Where a program finds things that are not rendered. Provisional: the definitions do not mount the secrets yet.
+/// Where a program finds things that are not rendered. A private key is an operator secret: it is never part of a
+/// revision, and each workload reads its own from a read-only mount below `/secrets` that the deployment definitions
+/// give it (deploy/engine-a/hardening.json: the TLS key for Postfix and Dovecot, the DKIM keys for Rspamd).
 pub mod paths {
     pub const REVISION: &str = "/revision/current";
     pub const MAIL: &str = "/srv/vmail";
@@ -52,6 +54,24 @@ pub mod paths {
     pub const TLS_KEY: &str = "/secrets/tls/key.pem";
     pub const DKIM_KEYS: &str = "/secrets/dkim";
 }
+
+/// How a rendered revision is put in place for a program (measured by the harness, tests/engine-a). The renderer
+/// writes bytes and no file; whoever stages them, the agent of piece 8c or the writer of the tests, uses these.
+pub mod staging {
+    use super::Program;
+    pub const DIRECTORY_MODE: u32 = 0o755;
+    /// Postfix reads its configuration as root and refuses one that anybody else could write. The files of the other
+    /// two programs belong to the program's own user: readable by it and its group, by nobody else, and with the
+    /// owner's write bit, because Pigeonhole gives the directories it makes the mode of the script it runs (a script
+    /// without that bit yields a mailbox directory its owner can not write to). The revision volume is mounted read-only.
+    pub fn file_mode(program: Program) -> u32 {
+        match program { Program::Postfix => 0o644, Program::Dovecot | Program::Rspamd => 0o640 }
+    }
+}
+
+/// The largest maximum message size a setting may ask for. Postfix takes no mail while its queue volume has less free
+/// space than one and a half times its limit, so the definitions declare that much (hardening.json, min_free_mib).
+pub const MESSAGE_BYTES_MOST: u64 = 157_286_400;
 
 /// The user and group the Dovecot image runs as and stores mail as (deploy/engine-a/hardening.json).
 pub const STORE_USER: u32 = 1000;
@@ -144,7 +164,7 @@ pub struct LimitValues {
 pub struct Limits(LimitValues);
 impl Limits {
     pub fn new(values: LimitValues) -> Result<Limits, RenderError> {
-        let within = (65_536..=157_286_400).contains(&values.message_bytes) && (1..=10_000).contains(&values.connections_per_minute)
+        let within = (65_536..=MESSAGE_BYTES_MOST).contains(&values.message_bytes) && (1..=10_000).contains(&values.connections_per_minute)
             && (1..=10_000).contains(&values.messages_per_minute) && (1..=100_000).contains(&values.recipients_per_minute)
             && (1..=10_000).contains(&values.sign_ins_per_minute) && (1..=1_000).contains(&values.recipients_per_message)
             && (1..=1_000).contains(&values.connections_per_mailbox) && (1..=30).contains(&values.sign_in_delay_seconds);

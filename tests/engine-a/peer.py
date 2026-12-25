@@ -6,11 +6,13 @@ It stands for another mail server on the test network, under the synthetic domai
             the result of checking its DKIM signature against the test resolver (dkim.py).
   sends     a message for each request left in its outbox directory: it asks the test resolver for the MX of the
             recipient's domain, as another server would, and delivers there on the port the harness names, because
-            the engine has no capability to listen on port 25.
+            the engine has no capability to listen on port 25. Mail from its own domain is signed with its DKIM key,
+            which the test resolver publishes. A request may name another sender: such mail is sent unsigned, as a
+            host that forges a domain would send it.
 
 It relays nothing and connects only to addresses the test resolver gave it. Standard library only.
 
-usage: python -I peer.py DIRECTORY RESOLVER TARGET_PORT CERTIFICATE KEY
+usage: python -I peer.py DIRECTORY RESOLVER TARGET_PORT CERTIFICATE KEY DKIM_KEY DKIM_SELECTOR
 DIRECTORY/outbox/NAME.json {"sender", "recipients", "subject"} -> DIRECTORY/sent/NAME.json; received mail goes to
 DIRECTORY/received/N.eml and N.json.
 """
@@ -20,6 +22,7 @@ import dkim
 
 DOMAIN = "peer.test"
 directory, resolver, target_port, certificate, key = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+dkim_key, dkim_selector = sys.argv[6], sys.argv[7]
 for name in ("outbox", "sent", "received"):
     os.makedirs(os.path.join(directory, name), exist_ok=True)
 server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -167,8 +170,13 @@ def deliver(request):
         out["stage"], out["code"] = "data", cmd("DATA")[0]
         if out["code"] != 354:
             return out
-        f.write(("From: <%s>\r\nTo: %s\r\nSubject: %s\r\nMessage-ID: <%s@%s>\r\nDate: Fri, 25 Dec 2026 12:00:00 +0000\r\n\r\n%s\r\n.\r\n"
-                 % (sender, ", ".join("<%s>" % r for r in recipients), subject, subject, DOMAIN, request.get("body", "synthetic body"))).encode())
+        message = ("From: <%s>\r\nTo: %s\r\nSubject: %s\r\nMessage-ID: <%s@%s>\r\nDate: Fri, 25 Dec 2026 12:00:00 +0000\r\n\r\n%s\r\n"
+                   % (sender, ", ".join("<%s>" % r for r in recipients), subject, subject, DOMAIN, request.get("body", "synthetic body"))).encode()
+        # The peer signs for its own domain only. Mail in another domain's name leaves as a forger would send it.
+        out["signed"] = sender.endswith("@" + DOMAIN) and request.get("sign", True)
+        if out["signed"]:
+            message = dkim.sign(message, DOMAIN, dkim_selector, dkim_key)
+        f.write(message + b".\r\n")
         out["stage"], out["code"] = "end-of-data", reply(f)[0]
         cmd("QUIT")
         return out

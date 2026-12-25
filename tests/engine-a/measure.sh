@@ -16,7 +16,7 @@ id=${ENGINE_A_ID:?the runner sets ENGINE_A_ID}
 state=${ENGINE_A_STATE:?the runner sets ENGINE_A_STATE}
 [[ $id =~ ^mail-engine-a-test-[a-z0-9]+$ ]] || { echo "FAIL the harness only manages names that begin with mail-engine-a-test-" >&2; exit 2; }
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-accounts=$(realpath "${ENGINE_A_ACCOUNTS:-$here/fixture/accounts.txt}")
+accounts=$(realpath "${ENGINE_A_ACCOUNTS:?the runner sets ENGINE_A_ACCOUNTS}")
 net=${id}_engine variant=$id-measure user="$(id -u):$(id -g)"
 all=(CHOWN DAC_OVERRIDE FOWNER SETGID SETUID)
 # shellcheck disable=SC1091
@@ -46,7 +46,7 @@ run() { # run QUEUE_VOLUME CAPABILITY...: the transport with exactly these capab
   docker run -d --name "$variant" --network "$net" --network-alias postfix --user 0:0 --read-only --cap-drop ALL "${add[@]}" \
     --security-opt no-new-privileges:true --memory 256m --cpus 0.5 --pids-limit 256 \
     --tmpfs /tmp:size=16m,mode=1777,uid=0,gid=0 --tmpfs /var/lib/postfix:size=32m,mode=0700,uid=995,gid=995 \
-    -v "$queue:/var/spool/postfix" -v "${id}_postfix-revision:/revision:ro" "$image" postfix -c /revision/current/postfix start-fg >/dev/null
+    -v "$queue:/var/spool/postfix" -v "${id}_postfix-revision:/revision:ro" -v "${id}_postfix-tls:/secrets/tls:ro" "$image" postfix -c /revision/current/postfix start-fg >/dev/null
 }
 measure() { # measure LABEL QUEUE(used|new) CAPABILITY...
   local label=$1 kind=$2 queue starts=no receives=- sends=- why=; shift 2

@@ -13,9 +13,12 @@ This tool
              a writable root file system, a capability, a gain of privilege, a published port, another network, a
              host path, a missing limit, an unknown key.
 
-The workloads take their configuration from a mounted revision directory, /revision/current, which the renderer and
-the agents of order step 8 fill. Neither exists yet: the directory is a marked placeholder, so the programs find no
-configuration and do not start mail service. Nothing here renders configuration or starts anything.
+The workloads take their configuration from a mounted revision directory, /revision/current, which the agents of
+order step 8 fill with what the renderer writes (src/engine/a/render). The agents do not exist yet: outside the test
+harness the directory is a marked placeholder, so the programs find no configuration and do not start mail service.
+Private keys are never in a revision: each workload reads the ones it needs from an operator secret mounted
+read-only under /secrets (PRD 0093, Security and "Mail data and state"). Nothing here renders configuration or
+starts anything.
 
 Usage: python -I -B definitions.py generate ROOT OUT [--image-record FILE]
        python -I -B definitions.py check ROOT
@@ -38,8 +41,8 @@ NAME = "mail-engine-a"
 SELECTED = "engine-a"   # the Compose profile; the chart value is engine: a
 NETWORK = "engine"
 PART_OF = {"app.kubernetes.io/part-of": NAME}
-PLACEHOLDER = ("PLACEHOLDER: /revision is filled by the renderer and the agents of PRD 0093 order step 8, which are not "
-               "written. Until then it is empty, the program finds no configuration and no mail service starts.")
+PLACEHOLDER = ("PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The "
+               "agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.")
 PROFILE_KEYS = {"schema", "prd", "requirement", "engine", "status", "statement", "measured", "workloads"}
 WORKLOAD_KEYS = {"user", "group", "volume_group", "capabilities_added", "command", "limits", "mounts", "exceptions"}
 # The closed set of exceptions to the platform profile (owner decision 7). Each was measured on the pinned image
@@ -48,6 +51,15 @@ EXCEPTIONS = {
     "postfix": {"postfix-root-parent": None,
                 "postfix-capabilities": {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}},
 }
+# The operator secrets of each workload, by the name of the mount and its path: the TLS key and certificate for the two
+# programs that speak TLS, the DKIM keys for the filter that signs. A workload mounts exactly its own, read-only, and
+# no other program's. The paths are the ones the renderer writes (src/engine/a/render, paths).
+SECRETS = {"postfix": {"postfix-tls": "/secrets/tls"}, "dovecot": {"dovecot-tls": "/secrets/tls"}, "rspamd": {"rspamd-dkim": "/secrets/dkim"}}
+SECRET_MODE = 0o440   # on Kubernetes: readable by the workload's user or volume group, by nobody else
+# Postfix takes no mail while its queue volume has less free space than one and a half times the largest message it
+# accepts (measured in pieces 8b and 8d). The renderer accepts a maximum message size of up to 150 MiB, so the queue
+# volume must be declared with at least this much free space, in MiB.
+QUEUE = ("postfix", "postfix-queue", 225)
 SERVICE_KEYS = {"profiles", "image", "command", "user", "read_only", "cap_drop", "cap_add", "security_opt", "networks",
                 "mem_limit", "cpus", "pids_limit", "tmpfs", "volumes", "restart"}
 COMPOSE_KEYS = {"name", "services", "networks", "volumes"}
@@ -120,7 +132,7 @@ def profile_errors(profile):
         if (not isinstance(limits, dict) or set(limits) != {"cpu_millis", "memory_mib", "pids"}
                 or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits.values())):
             error("limits holds a positive cpu_millis, memory_mib and pids")
-        mounts, paths, revisions = workload["mounts"], [], 0
+        mounts, paths, revisions, secrets, free = workload["mounts"], [], 0, {}, {}
         for mount in mounts if isinstance(mounts, list) and mounts else [None]:
             kind = mount.get("kind") if isinstance(mount, dict) else None
             path = mount.get("path") if isinstance(mount, dict) else None
@@ -132,10 +144,17 @@ def profile_errors(profile):
                 good = (set(mount) == {"kind", "path", "size_mib", "mode", "uid", "gid"} and isinstance(mount["size_mib"], int)
                         and 0 < mount["size_mib"] <= 256 and isinstance(mount["mode"], str) and re.match(r"[01][0-7]{3}\Z", mount["mode"])
                         and all(isinstance(mount[k], int) and not isinstance(mount[k], bool) for k in ("uid", "gid")))
-            elif kind in ("volume", "revision"):
-                good = (set(mount) == {"kind", "name", "path", "read_only", "holds"} and text(mount["holds"])
+            elif kind in ("volume", "revision", "secret"):
+                keys = {"kind", "name", "path", "read_only", "holds"} | ({"min_free_mib"} if kind == "volume" and "min_free_mib" in mount else set())
+                good = (set(mount) == keys and text(mount["holds"])
                         and isinstance(mount["name"], str) and re.match(r"%s-[a-z]+\Z" % program, mount["name"])
                         and isinstance(mount["read_only"], bool))
+                if good and "min_free_mib" in mount:
+                    free[mount["name"]] = mount["min_free_mib"]
+                    good = isinstance(mount["min_free_mib"], int) and not isinstance(mount["min_free_mib"], bool) and 0 < mount["min_free_mib"] <= 1048576
+                if good and kind == "secret":
+                    secrets[mount["name"]] = mount["path"]
+                    good = mount["read_only"] is True
                 if good and kind == "revision":
                     revisions += 1
                     good = (mount["name"], mount["path"], mount["read_only"]) == (program + "-revision", "/revision", True) \
@@ -146,6 +165,16 @@ def profile_errors(profile):
                 error("the mount at %s is malformed" % path)
         if revisions != 1 or "/tmp" not in paths:
             error("a workload mounts exactly one read-only revision directory at /revision, and a scratch /tmp")
+        if secrets != SECRETS[program]:
+            error("mounts the operator secrets %s, read-only; a workload mounts exactly %s and no other program's keys"
+                  % (secrets or "none", ", ".join("%s at %s" % item for item in sorted(SECRETS[program].items()))))
+        if any(path == "/secrets" or path.startswith("/secrets/") for path in paths if path not in secrets.values()):
+            error("mounts something under /secrets that is not an operator secret")
+        if program == QUEUE[0] and not (isinstance(free.get(QUEUE[1]), int) and free[QUEUE[1]] >= QUEUE[2]):
+            error("the volume %s must declare min_free_mib of at least %d: Postfix takes no mail with less free space "
+                  "than one and a half times the largest message size" % (QUEUE[1], QUEUE[2]))
+        elif [name for name in free if (program, name) != QUEUE[:2]]:
+            error("only %s declares min_free_mib" % QUEUE[1])
     return errors
 
 
@@ -212,6 +241,10 @@ def manifests(profile, references):
                 volume = scratch_name(mount["path"])
                 volumes.append({"name": volume, "emptyDir": {"medium": "Memory", "sizeLimit": "%dMi" % mount["size_mib"]}})
                 mounts.append({"name": volume, "mountPath": mount["path"], "readOnly": False})
+            elif mount["kind"] == "secret":
+                # An operator secret is a Secret the operator creates, never a value of the chart and never a claim.
+                volumes.append({"name": mount["name"], "secret": {"secretName": "%s-%s" % (NAME, mount["name"]), "defaultMode": SECRET_MODE}})
+                mounts.append({"name": mount["name"], "mountPath": mount["path"], "readOnly": True})
             else:
                 volumes.append({"name": mount["name"], "persistentVolumeClaim": {
                     "claimName": "%s-%s" % (NAME, mount["name"]), "readOnly": mount["read_only"]}})
@@ -450,8 +483,8 @@ def statefulset_errors(spec, want, where):
     if container.get("name") != wanted_container["name"] or container.get("command") != wanted_container["command"]:
         errors.append("%s: the container name or command is not the one in the profile" % where)
     if container.get("volumeMounts") != wanted_container["volumeMounts"] or pod.get("volumes") != wanted["volumes"]:
-        errors.append("%s: the volumes and mounts are not exactly the claims and memory file systems in the profile "
-                      "(a host path, a secret, a projected or another volume is refused)" % where)
+        errors.append("%s: the volumes and mounts are not exactly the claims, operator secrets and memory file systems in the "
+                      "profile (a host path, another secret, a projected or another volume is refused)" % where)
     return errors
 
 

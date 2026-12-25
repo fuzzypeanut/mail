@@ -255,8 +255,8 @@ class Rendered(unittest.TestCase):
         self.assert_refused(conf, 'history_redis {\n  nrows = 200;\n}\n', "configures the module history_redis, which the allow-list says is off")
         self.assert_refused(conf, 'multimap {\n  blocked {\n    type = "from";\n  }\n}\n', "rspamd:module-option:multimap.blocked.type, which is not in parity/inventory")
         self.assert_refused(conf, 'greylist {\n  expire = 86400;\n}\n', "rspamd:module:greylist, " + outside)
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,chartable";'), "rspamd:module:chartable, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,chartable";'), "rspamd:module:chartable, " + outside)
         self.assert_refused(conf, lambda t: t.replace("  add_header = 6;", "  add_header = 6;\n  reject = 15;"), "rspamd:packaged-config-key:actions.reject, " + outside)
         self.assert_refused(conf, lambda t: t.replace('bind_socket = "*:11332";', 'bind_socket = "*:25";'), "a listener that is not on a port above 1023")
         self.assert_refused(conf, lambda t: t.replace('bind_socket = "127.0.0.1:11333";', 'bind_socket = "192.0.2.1:11333";'), "a listener that is not on a port above 1023")
@@ -269,6 +269,55 @@ class Rendered(unittest.TestCase):
         self.assert_refused("rspamd/local.d/options.inc", "x = 1;\n", "holds more than its one file")
         self.assert_refused(conf, lambda t: t.replace("  milter = true;", "  milter = true;\n  milter = false;"), "sets milter a second time in one section")
         self.assert_refused(conf, "actions {\n  add_header = 1;\n}\n", "a section that is there a second time")
+        # The program's bundled rule files are not loaded, and the module that would run them is not turned on.
+        self.assert_refused(conf, 'lua = "$RULESDIR/rspamd.lua";\n', "uses the variable $RULESDIR/rspamd.lua")
+        self.assert_refused(conf, 'lua = "/usr/share/rspamd/rules/rspamd.lua";\n', "rspamd:option:lua, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,regexp";'), "rspamd:module:regexp, " + outside)
+        # The score table: one weight for a listed symbol, in the group the pinned program keeps it in, and nothing else.
+        weight = '    "R_SPF_FAIL" {\n      weight = 3;\n    }\n'
+        self.assertIn(weight, (FIXTURES / "two-organizations/expected" / conf).read_text())
+        symbol = lambda name, inside="weight = 1;": lambda t: t.replace(weight, weight + '    "%s" {\n      %s\n    }\n' % (name, inside))
+        self.assert_refused(conf, symbol("MISSING_FROM"), "rspamd:packaged-config-key:group.policies.symbols.MISSING_FROM.weight, which is not in parity/inventory")
+        self.assert_refused(conf, symbol("ARC_REJECT"), "rspamd:symbol:ARC_REJECT, " + outside)
+        self.assert_refused(conf, symbol("ZZ_NO_SUCH_SYMBOL"), "rspamd:symbol:ZZ_NO_SUCH_SYMBOL, which is not in parity/inventory")
+        self.assert_refused(conf, symbol("R_SPF_FAIL"), "a section that is there a second time")
+        self.assert_refused(conf, symbol("ARC_NA", 'description = "x";'), "a group that holds something else than the weight of a symbol")
+        self.assert_refused(conf, symbol("ARC_NA", "weight = 100;"), "a group that holds something else than the weight of a symbol")
+        self.assert_refused(conf, lambda t: t.replace("  symbols {\n", "  max_score = 1;\n  symbols {\n"), "a group that holds something else than the weight of a symbol")
+        self.assert_refused(conf, 'group "headers" {\n  symbols {\n    "MISSING_FROM" {\n      weight = 2;\n    }\n  }\n}\n', "rspamd:symbol-group:headers, " + outside)
+        self.assert_refused(conf, 'group "spf" {\n  symbols {\n    "R_SPF_FAIL" {\n      weight = 9;\n    }\n  }\n}\n', "rspamd:packaged-config-key:group.spf.symbols.R_SPF_FAIL.weight, which is not in parity/inventory")
+        self.assert_refused(conf, lambda t: t.replace("spf {\n  enabled = true;", "spf {\n  enabled = true;\n  whitelist = \"x\";"), "rspamd:module-option:spf.whitelist, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("  reporting {\n    enabled = false;", "  reporting {\n    enabled = false;\n    smtp = \"peer.test\";"), "rspamd:module-option:dmarc.reporting.smtp, " + outside)
+        self.assert_refused(conf, "arc {\n  enabled = true;\n}\n", "rspamd:module:arc, " + outside)
+        # A key is read from the operator secret the definitions mount, never from the revision or anywhere else.
+        self.assert_refused(conf, lambda t: t.replace('path = "/secrets/dkim/example-test-2026.key";', 'path = "/revision/current/rspamd/example-test-2026.key";'), "is not the operator secret the definitions mount")
+        self.assert_refused(conf, lambda t: t.replace('path = "/secrets/dkim/example-test-2026.key";', 'path = "/secrets/tls/key.pem";'), "is not the operator secret the definitions mount")
+        self.assert_refused(conf, lambda t: t.replace('selector = "example-test-2026";', 'selector = "/secrets/dkim/x.key";'), "names a key or a path beside the revision")
+
+    def test_keys_and_the_loader(self):
+        outside = "which is not on the allow-list"
+        secret = "is not the operator secret the definitions mount"
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("/secrets/tls/key.pem, /secrets/tls/cert.pem", "/revision/secrets/tls/key.pem, /revision/secrets/tls/cert.pem"), secret)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("/secrets/tls/key.pem, /secrets/tls/cert.pem", "/revision/current/postfix/key.pem"), secret)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("myhostname = mail.example.test", "myhostname = mail.example.test\nsmtpd_tls_key_file = /secrets/tls/key.pem"),
+                            "postfix:parameter:smtpd_tls_key_file, " + outside)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("maillog_file = /dev/stdout", "maillog_file = /revision/secrets/log"), "names a key or a path beside the revision")
+        conf = "dovecot/dovecot.conf"
+        self.assert_refused(conf, lambda t: t.replace("ssl_server_key_file = /secrets/tls/key.pem", "ssl_server_key_file = /revision/secrets/tls/key.pem"), secret)
+        self.assert_refused(conf, lambda t: t.replace("ssl_server_cert_file = /secrets/tls/cert.pem", "ssl_server_cert_file = /srv/vmail/cert.pem"), secret)
+        self.assert_refused(conf, lambda t: t.replace("log_path = /dev/stderr", "log_path = /secrets/tls/key.pem"), "names a key or a path beside the revision")
+        # Nothing a revision says starts a program other than the service's own, through the image's loader.
+        loaded = "  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp"
+        self.assertIn(loaded, (FIXTURES / "two-organizations/expected" / conf).read_text())
+        started = "which is not the image's loader and that service's own program"
+        for other in ("/bin/sh", "/lib64/ld-linux-x86-64.so.2 /bin/sh", "/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/imap-login",
+                      "/dovecot/libexec/dovecot/lmtp -x", "/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/lmtp /tmp/x", "lmtp"):
+            self.assert_refused(conf, lambda t: t.replace(loaded, "  executable = " + other), started)
+        self.assert_refused(conf, "service script {\n  executable = /lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/script\n}\n", "dovecot:program:script, " + outside)
+        data = copy.deepcopy(self.data)
+        data["allow"]["identifiers"] = [e for e in data["allow"]["identifiers"] if e["id"] != "service_executable"]
+        errors = allow_list.rendered_outside_allow_list(data, FIXTURES / "two-organizations" / "expected")[0]
+        self.assertTrue(errors and all("dovecot:setting:service_executable, " + outside in e for e in errors), errors)
 
     def test_a_tree_that_is_not_a_revision_fails(self):
         self.assert_refused("extra/file", "x\n", "is not a revision of the three programs")

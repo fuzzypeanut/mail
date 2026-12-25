@@ -5,14 +5,15 @@ Run inside a client container on the test network, with the TARGET_* variables o
 at /peer and the harness directory at /harness. Writes /out/smoke.json and prints one PASS or FAIL line per case.
 usage: python -I smoke.py [CASE ...]
 """
-import json, os, socket, struct, sys, time, traceback
+import json, os, re, socket, struct, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I leaves the script's directory out
 import dkim
 from client import *
 
 RESOLVER = os.environ["TARGET_RESOLVER"]
-# The mailboxes the cases use: the first two organizations of the accounts file (the fixture's, or the one given for
-# another revision), the first mailbox of each, and the second where there is one.
+FORGED = "forged.test"   # tool.py publishes it: no host may send for it, and its policy is to reject
+# The mailboxes the cases use: the first two organizations of the accounts file of the settings fixture that was
+# rendered, the first mailbox of each, and the second where there is one.
 ACCOUNTS = list(accounts(os.environ.get("ENGINE_A_ACCOUNTS", "/accounts.txt")).values())
 ORGANIZATIONS = list(dict.fromkeys(a[2] for a in ACCOUNTS))
 if len(ORGANIZATIONS) < 2: sys.exit("the smoke cases need a mailbox with a credential in each of two organizations")
@@ -37,7 +38,8 @@ def expect(condition, what):
 
 _requests = 0
 def peer_sends(recipients, subject, sender=f"sender@{PEER}", wait=60):
-    """Asks the synthetic peer to deliver one message in one SMTP session, and returns what it saw."""
+    """Asks the synthetic peer to deliver one message in one SMTP session, and returns what it saw. The peer signs
+    mail of its own domain; mail in another domain's name leaves it unsigned."""
     global _requests
     _requests += 1
     name = f"{TAG}-{os.urandom(4).hex()}-{_requests}.json"   # never the name of an earlier run's request
@@ -75,6 +77,24 @@ def body_of(user, subject):
     text = "\n".join(c.cmd(f"UID FETCH {found[0][0]} (BODY.PEEK[TEXT])")[1]) if found and found[0] else ""
     c.close()
     return version, text
+
+def held(user, subject, folder):
+    """(the flags, the X-Spam header field) of the one copy of a subject in a folder, or None."""
+    c = Imap(user)
+    try:
+        if c.cmd(f'EXAMINE "{folder}"')[0] != "OK": return None
+        found = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
+        if not found or len(found[0]) != 1: return None
+        text = "\n".join(c.cmd(f"UID FETCH {found[0][0]} (FLAGS BODY.PEEK[HEADER.FIELDS (X-SPAM)])")[1])
+        flags = re.search(r"FLAGS \(([^)]*)\)", text)
+        header = re.search(r"^X-Spam:[ \t]*(.*?)[ \t\r]*$", text, re.M | re.I)
+        return (flags.group(1).split() if flags else []), (header.group(1) if header else None)
+    finally:
+        c.close()
+
+def note_subject(name, subject):
+    """Leaves a subject for the runner, which asks the filter's log what the filter decided for that message."""
+    with open(f"/out/subject-{name}.txt", "w") as f: f.write(subject + "\n")
 
 def submit(user, sender, rcpt, subject):
     """A signed-in submission. Returns the reply code of each stage."""
@@ -208,7 +228,71 @@ def nothing_leaves():
     return out
 
 
-names = sys.argv[1:] or list(CASES)
+@case("forged-mail-is-filed-as-junk")
+def forged():
+    """Mail in the name of a synthetic domain that publishes "nobody sends for us" (SPF) and a reject policy (DMARC),
+    sent unsigned by a host that domain does not name, is accepted and filed in the recipient's Junk folder with the
+    filter's header and Mail's spam keyword, not in the inbox. The runner reads the cause from the filter's log."""
+    subject = f"smoke-forged-{TAG}"
+    sent = peer_sends([OLIVIA[0]], subject, sender=f"billing@{FORGED}")
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and not sent.get("signed"), f"the forged message was not taken for filing: {sent}")
+    expect(copies(OLIVIA, subject, folder="Junk") == 1, "the forged message is not in Junk exactly once")
+    expect(copies(OLIVIA, subject, wait=0) == 0, "the forged message is in the inbox")
+    flags, header = held(OLIVIA, subject, "Junk")
+    expect(header == "Yes", f"the filed message does not carry the filter's header: {header!r}")
+    expect("$fp_spam" in flags, f"the filed message does not carry Mail's spam keyword: {flags}")
+    note_subject("forged", subject)
+    return {"accepted": sent["code"], "folder": "Junk", "flags": flags, "x_spam": header, "subject": subject}
+
+
+@case("signed-peer-mail-reaches-the-inbox")
+def signed():
+    """Mail the peer signs for its own domain, from the address its SPF record names, under its own reject policy,
+    is delivered to the inbox without the filter's header or the spam keyword. The runner reads the filter's log."""
+    subject = f"smoke-signed-{TAG}"
+    sent = peer_sends([NOAH[0]], subject)
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and sent.get("signed") is True, f"the signed message was not accepted: {sent}")
+    expect(copies(NOAH, subject) == 1, "the signed message is not in the inbox exactly once")
+    expect(copies(NOAH, subject, folder="Junk", wait=0) == 0, "the signed message is in Junk")
+    flags, header = held(NOAH, subject, "INBOX")
+    expect(header is None and "$fp_spam" not in flags, f"a correctly signed message was marked: {header!r} {flags}")
+    c = Imap(NOAH); c.cmd('EXAMINE "INBOX"')
+    found = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
+    raw = "\n".join(c.cmd(f"UID FETCH {found[0][0]} (BODY.PEEK[HEADER.FIELDS (DKIM-SIGNATURE)])")[1]); c.close()
+    expect(f"d={PEER}" in raw, "the delivered message does not carry the peer's signature")
+    note_subject("signed", subject)
+    return {"accepted": sent["code"], "folder": "INBOX", "flags": flags, "x_spam": header, "subject": subject}
+
+
+@case("without-the-filter-mail-is-deferred")
+def filter_down():
+    """Run by the runner while the filter is stopped: the transport answers the peer and a signed-in member with a
+    temporary error, accepts nothing, delivers nothing and sends nothing. It fails closed."""
+    subject, out = f"smoke-nofilter-{TAG}", {}
+    sent = peer_sends([OLIVIA[0]], subject + "-in")
+    codes = [c for c in [sent.get("code")] + list(sent.get("recipients", {}).values()) if c]
+    expect(not (sent["stage"] == "end-of-data" and sent["code"] == 250), f"mail was accepted without the filter: {sent}")
+    expect(codes and 400 <= codes[-1] < 500, f"the peer was not answered with a temporary error: {sent}")
+    out["inbound"] = {"stage": sent["stage"], "code": codes[-1]}
+    own = submit(OLIVIA, OLIVIA[0], f"sender@{PEER}", subject + "-out")
+    # The transport answers every command with the temporary error, STARTTLS included, so no sign-in is even possible.
+    refusals = [own[k] for k in ("starttls", "mail", "rcpt", "end_of_data") if own.get(k) not in (None, 220, 250)]
+    expect(own.get("end_of_data") != 250 and refusals and 400 <= refusals[0] < 500, f"a submission was not deferred without the filter: {own}")
+    out["submission"] = own
+    time.sleep(3)
+    for folder in ("INBOX", "Junk"):
+        expect(copies(OLIVIA, subject + "-in", folder=folder, wait=0) == 0, f"mail reached {folder} without the filter")
+    try:
+        peer_received(subject + "-out", wait=0)
+        raise Failed("the peer received mail that the filter never saw")
+    except Failed as failure:
+        expect("did not receive" in str(failure), str(failure))
+    return out
+
+
+# Cases that need the runner to change the harness first are run by name only.
+BY_NAME_ONLY = {"without-the-filter-mail-is-deferred"}
+names = sys.argv[1:] or [n for n in CASES if n not in BY_NAME_ONLY]
 unknown = [n for n in names if n not in CASES]
 if unknown: sys.exit("unknown case: " + ", ".join(unknown) + "\nknown: " + ", ".join(CASES))
 results, failed = {}, 0
@@ -224,5 +308,10 @@ for name in names:
     failed += results[name]["result"] != "pass"
     print(f"{'PASS' if results[name]['result'] == 'pass' else 'FAIL'} {name} ({results[name]['seconds']} s): "
           f"{' '.join(CASES[name].__doc__.split()) if results[name]['result'] == 'pass' else results[name]['reason']}", flush=True)
+# One record for the run: a later call adds its cases to those of the earlier ones.
+try:
+    with open("/out/smoke.json") as f: results = {**json.load(f), **results}
+except (FileNotFoundError, ValueError):
+    pass
 with open("/out/smoke.json", "w") as f: json.dump(results, f, indent=1, sort_keys=True)
 sys.exit(1 if failed else 0)

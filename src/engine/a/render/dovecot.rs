@@ -12,12 +12,24 @@
 //! - No script includes another. The pinned Pigeonhole stops with a memory fault when it loads the saved binary of a
 //!   script that includes one (seen on 2026-12-24 with 2.4.5), so the include extension is not loaded at all.
 //! - A script uses three extensions and no other is loaded: none can run a program, send mail or read a file.
+//! - Three services are started through the image's dynamic loader (`LOADED`). In the pinned image those three
+//!   program files carry the file capability `cap_sys_chroot`, and a workload that has dropped every capability may
+//!   not execute a file that asks for one. Started through the loader the file's capability is not consulted, and
+//!   Dovecot runs with no capability at all, which is stricter than a listed `SYS_CHROOT` exception (measured by the
+//!   harness of piece 8d). The two paths are fixed text of the template for the pinned AMD64 image; no value reaches
+//!   them, and the check of the rendered configuration refuses any other executable.
 
 use super::{Plan, Program, RenderError, SCRIPT_BYTES, STORE_USER, Tree, paths, ports};
 
 /// The keyword each level leaves on a message it filed, and the one the spam verdict leaves.
 pub(super) const KEYWORDS: [&str; 3] = ["$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal"];
 pub(super) const SPAM_KEYWORD: &str = "$fp_spam";
+
+/// The dynamic loader of the pinned Dovecot image (Linux AMD64) and the directory of its service programs.
+pub(super) const LOADER: &str = "/lib64/ld-linux-x86-64.so.2";
+pub(super) const SERVICE_PROGRAMS: &str = "/dovecot/libexec/dovecot";
+/// The services whose program file carries a file capability in the pinned image.
+pub(super) const LOADED: [&str; 3] = ["anvil", "imap-login", "lmtp"];
 
 /// A field of a user file: an address, an identifier or a hash. A colon or a line end would start another field.
 fn field(value: &str) -> Result<&str, RenderError> {
@@ -129,9 +141,11 @@ namespace inbox {{
 }}
 service anvil {{
   chroot =
+  executable = {loader} {programs}/anvil
 }}
 service imap-login {{
   chroot =
+  executable = {loader} {programs}/imap-login
   inet_listener imap {{
     port = 0
   }}
@@ -141,6 +155,7 @@ service imap-login {{
   }}
 }}
 service lmtp {{
+  executable = {loader} {programs}/lmtp
   inet_listener lmtp {{
     port = {delivery}
   }}
@@ -173,7 +188,7 @@ sieve_script level3-mailbox {{
   path = {revision}/sieve/mailbox/%{{user}}.sieve
   bin_path = ~/sieve-bin
 }}
-", certificate = paths::TLS_CERTIFICATE, key = paths::TLS_KEY, delay = limits.sign_in_delay_seconds, user = STORE_USER, connections = limits.connections_per_mailbox,
+", loader = LOADER, programs = SERVICE_PROGRAMS, certificate = paths::TLS_CERTIFICATE, key = paths::TLS_KEY, delay = limits.sign_in_delay_seconds, user = STORE_USER, connections = limits.connections_per_mailbox,
         imaps = ports::IMAPS, delivery = ports::DELIVERY, sign_in = ports::SIGN_IN, script = SCRIPT_BYTES))?;
 
     let (mut users, mut passwd) = (String::new(), String::new());

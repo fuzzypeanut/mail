@@ -3,7 +3,7 @@
 # The content is JSON, which is also YAML, so that the checks read exactly what the deployment tool reads.
 # Not released and not an installation instruction: the licence gate of PRD 0093 is closed.
 # Off by default: every service is in the profile engine-a, so no command starts one without --profile engine-a.
-# PLACEHOLDER: /revision is filled by the renderer and the agents of PRD 0093 order step 8, which are not written. Until then it is empty, the program finds no configuration and no mail service starts.
+# PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.
 {
  "name": "mail-engine-a",
  "services": {
@@ -47,6 +47,12 @@
      "type": "volume",
      "source": "postfix-revision",
      "target": "/revision",
+     "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "postfix-tls",
+     "target": "/secrets/tls",
      "read_only": true
     }
    ],
@@ -100,6 +106,12 @@
      "source": "dovecot-revision",
      "target": "/revision",
      "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "dovecot-tls",
+     "target": "/secrets/tls",
+     "read_only": true
     }
    ],
    "restart": "unless-stopped"
@@ -139,6 +151,12 @@
      "source": "rspamd-revision",
      "target": "/revision",
      "read_only": true
+    },
+    {
+     "type": "volume",
+     "source": "rspamd-dkim",
+     "target": "/secrets/dkim",
+     "read_only": true
     }
    ],
    "restart": "unless-stopped"
@@ -152,8 +170,11 @@
  "volumes": {
   "postfix-queue": {},
   "postfix-revision": {},
+  "postfix-tls": {},
   "dovecot-mail": {},
   "dovecot-revision": {},
-  "rspamd-revision": {}
+  "dovecot-tls": {},
+  "rspamd-revision": {},
+  "rspamd-dkim": {}
  }
 }

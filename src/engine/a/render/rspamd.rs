@@ -1,20 +1,55 @@
 //! Rspamd: one self-contained rspamd.conf, read from `/revision/current/rspamd/rspamd.conf`.
 //!
-//! The file includes nothing, so no packaged configuration takes part: a module is on only if it is named here. The
-//! compiled-in modules are the two in `filters`, and of the others only `dkim_signing` gets a section, and only while
-//! a domain has a key. Every module that looks something up at a third party, and the history, stay unconfigured.
+//! The file includes nothing, so no packaged configuration takes part, and it loads none of the program's bundled
+//! rule files: a check runs only if it is named here, and a result counts only if `SCORES` gives it a weight. The one
+//! compiled-in module in `filters` verifies DKIM signatures. Of the plugins, `spf` and `dmarc` get a section, and
+//! `dkim_signing` only while a domain has a key. Every module that looks something up at a third party, and the
+//! history, stay unconfigured. SPF, DKIM and DMARC are checked through the operator's resolver (owner decision 12).
 //!
 //! - The filter listens above 1023 for Postfix. The scanner behind it listens on the loopback address only. Neither
 //!   reads a file a client names. There is no controller, so no web interface, no password and no history.
 //! - Spam is marked with one header, which the store's script files in Junk. Nothing is refused by score.
-//! - NOT YET: no symbol is given a score here, so the program skips its checks and only its built-in test pattern
-//!   gives a verdict. The threshold below is rendered and nothing reaches it. SPF and DMARC are not configured.
-//!   PRD 0093 lists this under Order, step 8 (owner decision 12 is not met).
+//! - The scores are Mail's own table, `SCORES`: the results of the SPF, DKIM and DMARC checks and nothing else. It is
+//!   provisional (PRD 0093, Order, step 8). No weight, rule or text of the packaged configuration is used.
+//! - DMARC aggregate reports are off: the first slice sends nothing except to the synthetic peer.
 //! - Only mail from a signed-in sender is signed, for an active domain with a key, with the key an operator secret
 //!   holds. The selector is the key's name.
 
 use super::{Plan, Program, RenderError, Tree, paths, ports};
 use crate::engine::Sensitivity;
+
+/// The group the pinned program's packaged configuration keeps these symbols in. Only the name is taken from it.
+pub(super) const SCORE_GROUP: &str = "policies";
+
+/// Mail's own score table: every symbol the filter is told to count, with its weight. A symbol that is not here has no
+/// weight. A result that says nothing against a message is listed with 0, so that its check runs and the DMARC check
+/// can see it. In the order they are written.
+///
+/// With the thresholds of `threshold` (low 10, medium 6, high 4): a failed DMARC check under a reject or quarantine
+/// policy is junk at medium and high by itself, and at low only together with a hard SPF failure (reject) or with a
+/// hard SPF failure and a broken signature (quarantine); a hard SPF failure alone is never junk; nothing a domain
+/// does right earns a credit.
+pub const SCORES: [(&str, u32); 19] = [
+    ("DMARC_NA", 0),
+    ("DMARC_POLICY_ALLOW", 0),
+    ("DMARC_POLICY_QUARANTINE", 6),
+    ("DMARC_POLICY_REJECT", 8),
+    ("DMARC_POLICY_SOFTFAIL", 1),
+    ("R_DKIM_ALIGNED", 0),
+    ("R_DKIM_ALLOW", 0),
+    ("R_DKIM_NA", 0),
+    ("R_DKIM_PERMFAIL", 0),
+    ("R_DKIM_REJECT", 1),
+    ("R_DKIM_TEMPFAIL", 0),
+    ("R_SPF_ALLOW", 0),
+    ("R_SPF_DNSFAIL", 0),
+    ("R_SPF_FAIL", 3),
+    ("R_SPF_NA", 0),
+    ("R_SPF_NEUTRAL", 0),
+    ("R_SPF_PERMFAIL", 0),
+    ("R_SPF_PLUSALL", 0),
+    ("R_SPF_SOFTFAIL", 1),
+];
 
 /// The inside of a quoted string. The values written here are domains, key names and the resolver's address; anything
 /// that could end the string, start a variable or continue a line is refused, not escaped.
@@ -24,7 +59,7 @@ fn plain(value: &str) -> Result<&str, RenderError> {
 }
 
 /// The score from which mail is marked as spam.
-fn threshold(sensitivity: Sensitivity) -> u32 {
+pub(super) fn threshold(sensitivity: Sensitivity) -> u32 {
     match sensitivity { Sensitivity::Low => 10, Sensitivity::Medium => 6, Sensitivity::High => 4 }
 }
 
@@ -33,7 +68,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     let resolver = settings.deployment.resolver.to_string();
     let mut text = format!(
 "options {{
-  filters = \"dkim,regexp\";
+  filters = \"dkim\";
   local_addrs = [\"127.0.0.1\", \"::1\"];
   max_message = {};
   dns {{
@@ -60,8 +95,10 @@ actions {{
 modules {{
   path = \"$PLUGINSDIR\";
 }}
-lua = \"$RULESDIR/rspamd.lua\";
 ", settings.limits.0.message_bytes, plain(&resolver)?, ports::SCANNER, ports::FILTER, ports::SCANNER, threshold(settings.sensitivity));
+    text.push_str(&format!("group \"{SCORE_GROUP}\" {{\n  symbols {{\n"));
+    for (symbol, weight) in SCORES { text.push_str(&format!("    \"{symbol}\" {{\n      weight = {weight};\n    }}\n")) }
+    text.push_str("  }\n}\nspf {\n  enabled = true;\n}\ndmarc {\n  reporting {\n    enabled = false;\n  }\n}\n");
     if !plan.signing.is_empty() {
         text.push_str("dkim_signing {\n  sign_authenticated = true;\n  sign_local = false;\n  use_domain = \"header\";\n  allow_username_mismatch = false;\n  try_fallback = false;\n  domain {\n");
         for (domain, key) in &plan.signing {

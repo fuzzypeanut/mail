@@ -29,7 +29,7 @@ pause=docker.io/rancher/mirrored-pause@sha256:74c4244427b7312c5b901fe0f67cbc5368
 net=${id}_engine node=$id-k3s registry=$id-registry node_address=192.0.2.60 peer_address=192.0.2.25
 namespace=mail-engine-a
 user="$(id -u):$(id -g)"
-revision=$(cd "${ENGINE_A_REVISION:-$here/fixture/revision}" && pwd)
+revision=$(cd "${ENGINE_A_REVISION:?the runner sets ENGINE_A_REVISION}" && pwd)
 fail() { echo "FAIL $*" >&2; exit 1; }
 tool() { docker run --rm -i --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" python -I -B "/mail/tools/engine/$1" "${@:2}"; }
 kube() { docker exec -i "$node" kubectl "$@"; }
@@ -45,7 +45,8 @@ tool images.py admit /mail --image-record /work/record.json --manifests /work/ma
 tool definitions.py hardening /mail --manifests /work/manifests.yaml
 
 # The volumes the chart expects as claims: Docker volumes, mounted into the node and offered to the cluster by path.
-# The revision volumes are staged exactly as on Compose. The queue volume is empty, as a new claim is.
+# The revision volumes are staged exactly as on Compose. The queue volume is empty, as a new claim is. The keys are
+# not in a claim: the chart reads them from three Secrets, which are made below from the run's test keys.
 claims=(postfix-queue postfix-revision dovecot-mail dovecot-revision rspamd-revision)
 mounts=()
 for claim in "${claims[@]}"; do
@@ -55,7 +56,7 @@ done
 for program in postfix dovecot rspamd; do
   docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
     --security-opt no-new-privileges:true --read-only -v "${id}_k3s-$program-revision:/volume" -v "$revision:/input:ro" \
-    -v "$state/secrets:/secrets:ro" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py volume "$program" >/dev/null
+    -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py volume "$program" >/dev/null
 done
 # A path volume is not given to the pod's group by the kubelet, as a provisioned claim would be.
 docker run --rm --network none --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges:true --read-only \
@@ -101,6 +102,9 @@ apiVersion: v1
 kind: Namespace
 metadata: {name: outside, labels: {pod-security.kubernetes.io/enforce: baseline}}
 EOF
+# The operator secrets the chart names, with the run's test keys. They never touch a claim or the revision.
+docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" \
+  python -I -B /mail/tests/engine-a/tool.py secret-manifests /work/secrets "$namespace" | kube apply -f - >/dev/null
 for claim in "${claims[@]}"; do
   kube apply -f - >/dev/null <<EOF
 apiVersion: v1

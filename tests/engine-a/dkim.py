@@ -1,8 +1,9 @@
 """A DKIM verifier for the synthetic peer of the Engine A harness (PRD 0093 E-10: "a DKIM signature that the peer
-verifies against the test resolver"), and the small DNS client it and the smoke cases use.
+verifies against the test resolver"), the signer the peer uses on its own mail, so that the engine's filter has a
+signature to check (owner decision 12), and the small DNS client they and the smoke cases use.
 
 Written for this harness from RFC 6376: rsa-sha256 only, simple and relaxed canonicalization, the first signature of a
-message. The public key is asked of one resolver, given by address, and of no other. The RSA check itself is done by
+message. The public key is asked of one resolver, given by address, and of no other. The RSA operations are done by
 the openssl program of the pinned Python image; nothing here implements cryptography. Standard library only.
 """
 import base64, hashlib, os, re, socket, struct, subprocess, tempfile
@@ -166,3 +167,22 @@ def verify(message, resolver):
         return fail("the signature does not verify with the key the resolver gave")
     out["result"], out["reason"] = "pass", "verified with the key of %s._domainkey.%s from %s" % (tags["s"], tags["d"], resolver)
     return out
+
+
+def sign(message, domain, selector, key_path, headers=("from", "to", "subject", "date", "message-id")):
+    """The message with a DKIM-Signature of domain and selector in front: rsa-sha256, relaxed/relaxed, over the named
+    header fields and the whole body. The message has CRLF line ends. The key is a run-time test key."""
+    head, _, body = message.partition(b"\r\n\r\n")
+    fields = _fields(head)
+    present = [name for name in headers if any(n == name.encode() for n, _ in fields)]
+    digest = base64.b64encode(hashlib.sha256(_body(body, "relaxed")).digest()).decode()
+    value = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; h=%s; bh=%s; b=" % (domain, selector, ":".join(present), digest)
+    remaining, data = list(fields), b""
+    for name in present:
+        for i in range(len(remaining) - 1, -1, -1):
+            if remaining[i][0] == name.encode():
+                data += _relaxed_field(remaining.pop(i)[1]) + b"\r\n"
+                break
+    data += _relaxed_field(b"DKIM-Signature: " + value.encode())
+    made = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path], input=data, capture_output=True, check=True).stdout
+    return b"DKIM-Signature: " + value.encode() + base64.b64encode(made) + b"\r\n" + message

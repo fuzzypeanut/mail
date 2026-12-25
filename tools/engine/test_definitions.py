@@ -74,6 +74,39 @@ class Profile(Case):
         mounts[0]["path"] = "/etc/dovecot"
         self.assert_error(self.changed("dovecot", mounts=mounts), "outside the system directories")
 
+    def test_keys_come_only_from_the_workloads_own_read_only_operator_secret(self):
+        def mounts(program, change):
+            found = copy.deepcopy(PROFILE["workloads"][program]["mounts"])
+            change(found, next(i for i, m in enumerate(found) if m["kind"] == "secret"))
+            return self.changed(program, mounts=found)
+        for program, name, path in (("postfix", "postfix-tls", "/secrets/tls"), ("dovecot", "dovecot-tls", "/secrets/tls"), ("rspamd", "rspamd-dkim", "/secrets/dkim")):
+            secret = [m for m in PROFILE["workloads"][program]["mounts"] if m["kind"] == "secret"]
+            self.assertEqual([(m["name"], m["path"], m["read_only"]) for m in secret], [(name, path, True)])
+            self.assert_error(mounts(program, lambda found, at: found.pop(at)), "%s: mounts the operator secrets none" % program)
+            self.assert_error(mounts(program, lambda found, at: found[at].update(read_only=False)), "the mount at %s is malformed" % path)
+            self.assert_error(mounts(program, lambda found, at: found[at].update(path="/secrets")), "a workload mounts exactly")
+            self.assert_error(mounts(program, lambda found, at: found[at].update(kind="volume")), "a workload mounts exactly")
+        # The filter gets no TLS key, the store no DKIM key, and nothing else may sit under /secrets.
+        self.assert_error(mounts("rspamd", lambda found, at: found.append(dict(found[at], name="rspamd-tls", path="/secrets/tls"))), "and no other program's keys")
+        self.assert_error(mounts("dovecot", lambda found, at: found.append(dict(found[at], name="dovecot-dkim", path="/secrets/dkim"))), "and no other program's keys")
+        self.assert_error(mounts("dovecot", lambda found, at: found.append({"kind": "scratch", "path": "/secrets/more", "size_mib": 1, "mode": "0700", "uid": 1000, "gid": 1000})),
+                          "mounts something under /secrets that is not an operator secret")
+        # A key is never in the revision directory: no profile can put the revision under /secrets or a secret under /revision.
+        self.assert_error(mounts("rspamd", lambda found, at: found[at].update(path="/revision/secrets")), "a workload mounts exactly")
+
+    def test_queue_volume_declares_the_free_space_the_largest_message_needs(self):
+        def queue(change):
+            found = copy.deepcopy(PROFILE["workloads"]["postfix"]["mounts"])
+            change(next(m for m in found if m["name"] == "postfix-queue"))
+            return self.changed("postfix", mounts=found)
+        self.assertGreaterEqual(next(m for m in PROFILE["workloads"]["postfix"]["mounts"] if m["name"] == "postfix-queue")["min_free_mib"], 225)
+        self.assert_error(queue(lambda m: m.pop("min_free_mib")), "the volume postfix-queue must declare min_free_mib of at least 225")
+        self.assert_error(queue(lambda m: m.update(min_free_mib=224)), "the volume postfix-queue must declare min_free_mib of at least 225")
+        self.assert_error(queue(lambda m: m.update(min_free_mib="225")), "the mount at /var/spool/postfix is malformed")
+        mounts = copy.deepcopy(PROFILE["workloads"]["dovecot"]["mounts"])
+        mounts[0]["min_free_mib"] = 1
+        self.assert_error(self.changed("dovecot", mounts=mounts), "only postfix-queue declares min_free_mib")
+
     def test_no_definition_passes_against_a_profile_that_fails(self):
         profile = copy.deepcopy(PROFILE)
         profile["workloads"]["dovecot"]["user"] = 0
@@ -161,6 +194,13 @@ class Compose(Case):
         writable = copy.deepcopy(volumes)
         writable[1]["read_only"] = False
         self.service("dovecot", "the mounts are not exactly the named volumes", volumes=writable)
+
+        secret = copy.deepcopy(volumes)
+        self.assertEqual((secret[2]["source"], secret[2]["target"], secret[2]["read_only"]), ("dovecot-tls", "/secrets/tls", True))
+        secret[2]["read_only"] = False
+        self.service("dovecot", "the mounts are not exactly the named volumes", volumes=secret)
+        self.service("dovecot", "the mounts are not exactly the named volumes", volumes=volumes[:2])
+        self.service("dovecot", "the mounts are not exactly the named volumes", volumes=volumes + [{"type": "volume", "source": "rspamd-dkim", "target": "/secrets/dkim", "read_only": True}])
 
         def host(document):
             document["volumes"]["dovecot-mail"] = {"driver_opts": {"type": "none", "o": "bind", "device": "/srv"}}
@@ -257,6 +297,23 @@ class Manifests(Case):
             pod["volumes"][0] = {"name": pod["volumes"][0]["name"], "hostPath": {"path": "/srv/mail"}}
         self.workload("dovecot", "a host path", host_path)
         self.workload("dovecot", "a host path", lambda pod: pod["containers"][0]["volumeMounts"][1].update(readOnly=False))
+
+    def test_operator_secret_is_a_named_read_only_secret_and_nothing_else(self):
+        for program, name in (("postfix", "postfix-tls"), ("dovecot", "dovecot-tls"), ("rspamd", "rspamd-dkim")):
+            pod = next(d for d in definitions.manifests(PROFILE, REFERENCES) if (d["kind"], d["metadata"]["name"]) == ("StatefulSet", "mail-engine-a-" + program))["spec"]["template"]["spec"]
+            secrets = [v for v in pod["volumes"] if "secret" in v]
+            self.assertEqual(secrets, [{"name": name, "secret": {"secretName": "mail-engine-a-" + name, "defaultMode": 0o440}}])
+            self.assertIn({"name": name, "mountPath": "/secrets/" + name.split("-")[1], "readOnly": True}, pod["containers"][0]["volumeMounts"])
+
+            def volume(pod, change):
+                change(next(v for v in pod["volumes"] if "secret" in v))
+            message = "another secret, a projected or another volume is refused"
+            self.workload(program, message, lambda pod: volume(pod, lambda v: v["secret"].update(secretName="mail-engine-a-other")))
+            self.workload(program, message, lambda pod: volume(pod, lambda v: v["secret"].update(defaultMode=0o444)))
+            self.workload(program, message, lambda pod: volume(pod, lambda v: v["secret"].update(optional=True)))
+            self.workload(program, message, lambda pod: next(m for m in pod["containers"][0]["volumeMounts"] if m["name"] == name).update(readOnly=False))
+            self.workload(program, message, lambda pod: pod["volumes"].append({"name": "more", "secret": {"secretName": "mail-engine-a-postfix-tls"}}))
+            self.workload(program, message, lambda pod: pod["volumes"].append({"name": "token", "projected": {"sources": []}}))
 
     def test_another_container_fails(self):
         self.workload("rspamd", "pod: holds initContainers", lambda pod: pod.update(initContainers=[{"name": "i", "image": "x"}]))

@@ -1,0 +1,5 @@
+# The mailboxes of this settings fixture that have a credential, for the Engine A harness (tests/engine-a.sh):
+# address, credential, organization. Reserved .test names only; these exist nowhere else and open nothing. The
+# credential is the text the hash in settings.json was made from in the pinned Dovecot (README.md).
+olivia@example.test synthetic-credential-olivia org-first
+noah@second.test synthetic-credential-noah org-second

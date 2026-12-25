@@ -7,11 +7,12 @@
 #                      $ENGINE_A_ID-* or ${ENGINE_A_ID}_*, and nothing else is touched.
 #   ENGINE_A_STATE     a private directory for the files of one run: the image record, the generated definitions,
 #                      the test keys, the resolver's zone and query log, the peer's mail, target.env
-#   ENGINE_A_REVISION  the revision directory the workloads run (default: the hand-written fixture)
+#   ENGINE_A_REVISION  the revision directory the workloads run: what the renderer's writer wrote (tests/engine-a.sh
+#                      renders the two-organization settings fixture; there is no hand-written revision)
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
-#   harness.sh up | down | running | profile | isolation | kill PART | restart PART | settle | queued DOMAIN | disable ADDRESS |
-#              revoke ADDRESS | logs [LINES]
+#   harness.sh up | down | running | profile | isolation | kill PART | restart PART | stop PART | start PART | settle |
+#              queued DOMAIN | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
 set -euo pipefail
@@ -20,7 +21,8 @@ root=$(cd "$here/../.." && pwd)
 id=${ENGINE_A_ID:?the runner sets ENGINE_A_ID}
 state=${ENGINE_A_STATE:?the runner sets ENGINE_A_STATE}
 [[ $id =~ ^mail-engine-a-test-[a-z0-9]+$ ]] || { echo "FAIL the harness only manages names that begin with mail-engine-a-test-" >&2; exit 2; }
-revision=$(cd "${ENGINE_A_REVISION:-$here/fixture/revision}" && pwd)
+revision=${ENGINE_A_REVISION:-}
+[ -z "$revision" ] || revision=$(cd "$revision" && pwd)
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 # The registry of the test network: the CNCF Distribution registry 3.0.0 (Apache-2.0), unmodified, used in tests only.
 registry_image=registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
@@ -105,6 +107,7 @@ case ${1:-} in
     # The Postfix image is deployed by the digest of the manifest that was built and pushed. The Docker engine knows
     # that digest only with the containerd image store; with the older store it would have to pull the image back
     # from the registry, and for that the registry would need a port published on the host. None is published.
+    [ -n "$revision" ] || fail "ENGINE_A_REVISION names no revision directory; tests/engine-a.sh renders one"
     docker info --format '{{.DriverStatus}}' | grep -q io.containerd.snapshotter \
       || fail "the Docker engine does not use the containerd image store; without it the harness would need a published registry port, which it never opens"
     mkdir -p "$state/dns" "$state/peer" "$state/secrets" "$state/out"
@@ -155,11 +158,17 @@ c = http.client.HTTPConnection(sys.argv[1], timeout=2); c.request("GET", "/v2/")
     # Admission and hardening before anything of the engine exists. Then the volumes, the staged revision, the start.
     admit
     compose up --no-start >"$state/out/compose.txt" 2>&1 || { cat "$state/out/compose.txt" >&2; fail "the workloads could not be created"; }
+    # The revision goes into each program's revision volume, and its test keys into its operator secret: the two
+    # read-only mounts of the definitions. No key is put into a revision volume.
     for program in postfix dovecot rspamd; do
+      case $program in rspamd) secret=rspamd-dkim ;; *) secret=$program-tls ;; esac
       docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
-        --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume" -v "$revision:/input:ro" \
-        -v "$state/secrets:/secrets:ro" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py volume "$program"
+        --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume" -v "${id}_$secret:/secret" \
+        -v "$revision:/input:ro" -v "$state/secrets:/keys:ro" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py volume "$program"
     done
+    # The queue volume has the free space the profile declares for the largest message (hardening.json, min_free_mib).
+    docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true --read-only -v "${id}_postfix-queue:/var/spool/postfix:ro" \
+      -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py space postfix "$PLAN_MESSAGE_BYTES"
     admit >/dev/null
     compose up -d --no-recreate >"$state/out/compose.txt" 2>&1 || { cat "$state/out/compose.txt" >&2; fail "the workloads did not start"; }
     ready
@@ -169,7 +178,7 @@ c = http.client.HTTPConnection(sys.argv[1], timeout=2); c.request("GET", "/v2/")
     docker run -d --name "$peer" --network "$net" --ip "$peer_address" --network-alias peer.test --network-alias mx.peer.test \
       --user "$user" "${confined[@]}" --sysctl net.ipv4.ip_unprivileged_port_start=25 --tmpfs /tmp:size=16m \
       -v "$here:/harness:ro" -v "$state/peer:/peer" -v "$state/secrets/peer:/tls:ro" \
-      "$python" python -I -B /harness/peer.py /peer "$resolver" "$PLAN_SMTP_PORT" /tls/cert.pem /tls/key.pem >/dev/null
+      "$python" python -I -B /harness/peer.py /peer "$resolver" "$PLAN_SMTP_PORT" /tls/cert.pem /tls/key.pem /tls/peer-test-2026.key peer-test-2026 >/dev/null
     cat >"$state/target.env" <<EOF
 TARGET_NAME=engine-a
 TARGET_NETWORK=$net
@@ -232,6 +241,22 @@ EOF
     ready
     publish >/dev/null
     ;;
+  stop)
+    # A part is taken away and stays away, for the cases that show what the others do without it.
+    # shellcheck disable=SC2046
+    docker stop -t 10 $(containers "${2:-}") >/dev/null
+    ;;
+  start)
+    admit >/dev/null
+    # shellcheck disable=SC2046
+    docker start $(containers "${2:-}") >/dev/null
+    ready
+    publish >/dev/null
+    ;;
+  verdict)
+    # What the filter decided for the one message whose Message-ID holds this subject, from the filter's own log.
+    docker logs "$(workload rspamd)" 2>&1 | helper verdict "${2:?subject}" "${@:3}"
+    ;;
   settle)
     # Until the transport holds no message, for at most 120 seconds. Prints the number of messages still queued.
     for i in $(seq 240); do
@@ -257,5 +282,5 @@ EOF
       echo "--- $c"; docker logs --tail "${2:-60}" "$c" 2>&1 || true
     done
     ;;
-  *) echo "usage: harness.sh up|down|running|profile|isolation|kill PART|restart PART|settle|queued DOMAIN|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
+  *) echo "usage: harness.sh up|down|running|profile|isolation|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
 esac
