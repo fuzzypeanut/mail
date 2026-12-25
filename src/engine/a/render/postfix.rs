@@ -54,6 +54,10 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("virtual_mailbox_domains", "texthash:$config_directory/virtual_domains".to_owned()),
         ("virtual_mailbox_maps", "texthash:$config_directory/virtual_mailboxes".to_owned()),
         ("virtual_transport", format!("lmtp:inet:{store}:{}", ports::DELIVERY)),
+        // The store is found the way the filter and the sign-in service are: by the host's own name table, where the
+        // deployment puts the workloads' names. The delivery client would otherwise ask a resolver for it, and no
+        // resolver may be asked for a name of the engine.
+        ("lmtp_host_lookup", "native".to_owned()),
         ("smtpd_reject_unlisted_recipient", "yes".to_owned()),
         ("message_size_limit", limits.message_bytes.to_string()),
         ("smtpd_milters", format!("inet:{filter}:{}", ports::FILTER)),

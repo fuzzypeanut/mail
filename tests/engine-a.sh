@@ -7,7 +7,8 @@
 #                                      the filter taken away, the isolation of the test network and the hardening
 #                                      profile as the runtime reports it
 #   bash tests/engine-a.sh --measure   also measures Postfix with each of its five capabilities removed (about 3 minutes)
-#   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node (tests/engine-a/helm.sh)
+#   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
+#                                      smoke cases there, with test-only pods and policies (tests/engine-a/helm.sh)
 #   bash tests/engine-a.sh --keep      leaves the harness running and says how to stop it
 #   ENGINE_A_FIXTURE=NAME              the settings fixture to render (tests/engine/render-fixtures/NAME, which must
 #                                      have an accounts.txt; default two-organizations)
@@ -176,7 +177,7 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   mkdir -p "$ENGINE_A_EVIDENCE"
   cp "$work/state/record.json" "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
-  [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$ENGINE_A_EVIDENCE/"
+  [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 9 smoke cases on Compose with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+echo "PASS the Engine A harness: 9 smoke cases on Compose${helm:+ and the same 9 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"

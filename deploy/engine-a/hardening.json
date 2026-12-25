@@ -12,6 +12,29 @@
   "dovecot": "Runs as the image's own user vmail (1000) with no capability, with the rendered configuration (2026-12-25, tests/engine-a.sh). Three of the image's programs (anvil, imap-login, lmtp) carry the file capability cap_sys_chroot and can not be executed when every capability is dropped; the rendered configuration starts those three through the image's dynamic loader, which does not consult file capabilities, so no SYS_CHROOT exception is listed and Dovecot runs with none in force and none in its bounding set, on Compose and on K3s.",
   "rspamd": "Runs as the image's own user _rspamd (11333) and reports healthy with the packaged configuration; with the rendered configuration it runs under this profile unchanged (2026-12-25, tests/engine-a.sh)."
  },
+ "network": {
+  "statement": "How the workloads reach each other, and the only openings between them. The workloads are named by their programs (postfix, dovecot, rspamd): these are the names the renderer is given for the transport, the store and the filter, the Compose services carry them, and on Kubernetes the pod that opens a connection gets a host alias from that name to the fixed cluster address of the other workload's Service. No workload looks a name of the engine up in any resolver. On Kubernetes each link is one TCP port in one direction and the chart's policies deny everything else to and from the engine's pods, name lookup included; the address of the one resolver the settings name is written into the pods and nothing is opened to it. On Compose the three services share one internal network, where a port cannot be closed between them. tools/engine/definitions.py knows this closed set of links and refuses any other. Provisional: the ports are the renderer's (PRD 0093, order step 8, 8b provisional 1).",
+  "links": [
+   {
+    "from": "postfix",
+    "to": "dovecot",
+    "port": 2424,
+    "what": "Delivery of accepted mail to the store (LMTP)."
+   },
+   {
+    "from": "postfix",
+    "to": "dovecot",
+    "port": 12345,
+    "what": "The store checks a member's sign-in for the submission listener."
+   },
+   {
+    "from": "postfix",
+    "to": "rspamd",
+    "port": 11332,
+    "what": "The filter sees every message before it is accepted (milter)."
+   }
+  ]
+ },
  "workloads": {
   "postfix": {
    "user": 0,

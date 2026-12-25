@@ -23,32 +23,162 @@
    "Ingress",
    "Egress"
   ],
-  "ingress": [
-   {
-    "from": [
-     {
-      "podSelector": {
-       "matchLabels": {
-        "app.kubernetes.io/part-of": "mail-engine-a"
-       }
-      }
-     }
-    ]
+  "ingress": [],
+  "egress": []
+ }
+}
+---
+{
+ "apiVersion": "networking.k8s.io/v1",
+ "kind": "NetworkPolicy",
+ "metadata": {
+  "name": "mail-engine-a-postfix",
+  "labels": {
+   "app.kubernetes.io/part-of": "mail-engine-a",
+   "app.kubernetes.io/name": "mail-engine-a-postfix"
+  }
+ },
+ "spec": {
+  "podSelector": {
+   "matchLabels": {
+    "app.kubernetes.io/name": "mail-engine-a-postfix"
    }
+  },
+  "policyTypes": [
+   "Ingress",
+   "Egress"
   ],
+  "ingress": [],
   "egress": [
    {
     "to": [
      {
       "podSelector": {
        "matchLabels": {
-        "app.kubernetes.io/part-of": "mail-engine-a"
+        "app.kubernetes.io/name": "mail-engine-a-dovecot"
        }
       }
+     }
+    ],
+    "ports": [
+     {
+      "protocol": "TCP",
+      "port": 2424
+     },
+     {
+      "protocol": "TCP",
+      "port": 12345
+     }
+    ]
+   },
+   {
+    "to": [
+     {
+      "podSelector": {
+       "matchLabels": {
+        "app.kubernetes.io/name": "mail-engine-a-rspamd"
+       }
+      }
+     }
+    ],
+    "ports": [
+     {
+      "protocol": "TCP",
+      "port": 11332
      }
     ]
    }
   ]
+ }
+}
+---
+{
+ "apiVersion": "networking.k8s.io/v1",
+ "kind": "NetworkPolicy",
+ "metadata": {
+  "name": "mail-engine-a-dovecot",
+  "labels": {
+   "app.kubernetes.io/part-of": "mail-engine-a",
+   "app.kubernetes.io/name": "mail-engine-a-dovecot"
+  }
+ },
+ "spec": {
+  "podSelector": {
+   "matchLabels": {
+    "app.kubernetes.io/name": "mail-engine-a-dovecot"
+   }
+  },
+  "policyTypes": [
+   "Ingress",
+   "Egress"
+  ],
+  "ingress": [
+   {
+    "from": [
+     {
+      "podSelector": {
+       "matchLabels": {
+        "app.kubernetes.io/name": "mail-engine-a-postfix"
+       }
+      }
+     }
+    ],
+    "ports": [
+     {
+      "protocol": "TCP",
+      "port": 2424
+     },
+     {
+      "protocol": "TCP",
+      "port": 12345
+     }
+    ]
+   }
+  ],
+  "egress": []
+ }
+}
+---
+{
+ "apiVersion": "networking.k8s.io/v1",
+ "kind": "NetworkPolicy",
+ "metadata": {
+  "name": "mail-engine-a-rspamd",
+  "labels": {
+   "app.kubernetes.io/part-of": "mail-engine-a",
+   "app.kubernetes.io/name": "mail-engine-a-rspamd"
+  }
+ },
+ "spec": {
+  "podSelector": {
+   "matchLabels": {
+    "app.kubernetes.io/name": "mail-engine-a-rspamd"
+   }
+  },
+  "policyTypes": [
+   "Ingress",
+   "Egress"
+  ],
+  "ingress": [
+   {
+    "from": [
+     {
+      "podSelector": {
+       "matchLabels": {
+        "app.kubernetes.io/name": "mail-engine-a-postfix"
+       }
+      }
+     }
+    ],
+    "ports": [
+     {
+      "protocol": "TCP",
+      "port": 11332
+     }
+    ]
+   }
+  ],
+  "egress": []
  }
 }
 ---
@@ -101,6 +231,26 @@
    "spec": {
     "automountServiceAccountToken": false,
     "enableServiceLinks": false,
+    "dnsPolicy": "None",
+    "dnsConfig": {
+     "nameservers": [
+      "{{ .Values.resolver }}"
+     ]
+    },
+    "hostAliases": [
+     {
+      "ip": "{{ .Values.addresses.dovecot }}",
+      "hostnames": [
+       "dovecot"
+      ]
+     },
+     {
+      "ip": "{{ .Values.addresses.rspamd }}",
+      "hostnames": [
+       "rspamd"
+      ]
+     }
+    ],
     "securityContext": {
      "runAsUser": 0,
      "runAsGroup": 0,
@@ -230,10 +380,25 @@
   }
  },
  "spec": {
-  "clusterIP": "None",
+  "type": "ClusterIP",
+  "clusterIP": "{{ .Values.addresses.dovecot }}",
   "selector": {
    "app.kubernetes.io/name": "mail-engine-a-dovecot"
-  }
+  },
+  "ports": [
+   {
+    "name": "tcp-2424",
+    "protocol": "TCP",
+    "port": 2424,
+    "targetPort": 2424
+   },
+   {
+    "name": "tcp-12345",
+    "protocol": "TCP",
+    "port": 12345,
+    "targetPort": 12345
+   }
+  ]
  }
 }
 ---
@@ -268,6 +433,12 @@
    "spec": {
     "automountServiceAccountToken": false,
     "enableServiceLinks": false,
+    "dnsPolicy": "None",
+    "dnsConfig": {
+     "nameservers": [
+      "{{ .Values.resolver }}"
+     ]
+    },
     "securityContext": {
      "runAsUser": 1000,
      "runAsGroup": 1000,
@@ -390,10 +561,19 @@
   }
  },
  "spec": {
-  "clusterIP": "None",
+  "type": "ClusterIP",
+  "clusterIP": "{{ .Values.addresses.rspamd }}",
   "selector": {
    "app.kubernetes.io/name": "mail-engine-a-rspamd"
-  }
+  },
+  "ports": [
+   {
+    "name": "tcp-11332",
+    "protocol": "TCP",
+    "port": 11332,
+    "targetPort": 11332
+   }
+  ]
  }
 }
 ---
@@ -428,6 +608,12 @@
    "spec": {
     "automountServiceAccountToken": false,
     "enableServiceLinks": false,
+    "dnsPolicy": "None",
+    "dnsConfig": {
+     "nameservers": [
+      "{{ .Values.resolver }}"
+     ]
+    },
     "securityContext": {
      "runAsUser": 11333,
      "runAsGroup": 11333,

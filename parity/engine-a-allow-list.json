@@ -116,6 +116,7 @@
     {"product": "postfix", "kind": "parameter", "id": "compatibility_level", "use": "set", "basis": ["fixed by the template"]},
     {"product": "postfix", "kind": "parameter", "id": "config_directory", "use": "value", "basis": ["template (order step 8b): tables are named below the revision the program was started from"]},
     {"product": "postfix", "kind": "parameter", "id": "disable_vrfy_command", "use": "set", "basis": ["fixed by the template"]},
+    {"product": "postfix", "kind": "parameter", "id": "lmtp_host_lookup", "use": "set", "basis": ["template (order step 8, the chart's names): native, so that the store's name comes from the workload's own host table and is never asked of a resolver; the chart opens no name lookup"]},
     {"product": "postfix", "kind": "parameter", "id": "local_recipient_maps", "use": "set", "basis": ["template (order step 8b): empty: no system account is a recipient, and no service is kept only to look one up"]},
     {"product": "postfix", "kind": "parameter", "id": "maillog_file", "use": "set", "basis": ["template (order step 8b): the program logs to the container"]},
     {"product": "postfix", "kind": "parameter", "id": "message_size_limit", "use": "set", "basis": ["setting: maximum message size"]},

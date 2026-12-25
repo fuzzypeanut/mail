@@ -284,7 +284,81 @@ class Manifests(Case):
     def test_generated_manifests_pass(self):
         self.assertEqual(self.errors(lambda docs: None), [])
         kinds = sorted(d["kind"] for d in definitions.manifests(PROFILE, REFERENCES))
-        self.assertEqual(kinds, ["NetworkPolicy"] + ["Service"] * 3 + ["StatefulSet"] * 3)
+        self.assertEqual(kinds, ["NetworkPolicy"] * 4 + ["Service"] * 3 + ["StatefulSet"] * 3)
+
+    def rendered(self, change=None, dovecot="10.43.24.24", rspamd="10.43.113.32", resolver="192.0.2.53"):
+        """The manifests as helm template prints them for those values, with one change, and the check's errors."""
+        text = images.json.dumps(definitions.manifests(PROFILE, REFERENCES))
+        for expression, value in ((definitions.ADDRESSES["dovecot"], dovecot), (definitions.ADDRESSES["rspamd"], rspamd), (definitions.RESOLVER, resolver)):
+            text = text.replace(expression, value)
+        docs = images.json.loads(text)
+        if change:
+            change(docs)
+        return definitions.manifest_errors(docs, PROFILE)
+
+    def test_manifests_with_the_operators_addresses_pass(self):
+        self.assertEqual(self.rendered(), [])
+        self.assertEqual(self.rendered(dovecot="10.0.0.1", rspamd="10.0.0.2", resolver="10.0.0.3"), [])
+
+    def test_address_that_is_not_one_ipv4_address_or_is_used_twice_fails(self):
+        for value in ("dovecot", "10.43.24", "10.43.24.24/32", "0.0.0.0/0", "::1", "10.43.24.256", "None", ""):
+            self.assert_error(self.rendered(dovecot=value), "Service mail-engine-a-dovecot: is not the generated cluster-internal Service")
+            self.assert_error(self.rendered(resolver=value), "the name lookup is not the generated one")
+        self.assert_error(self.rendered(dovecot="10.43.0.9", rspamd="10.43.0.9"), "are not different addresses")
+
+    def pod_of(self, docs, program):
+        return next(d for d in docs if (d["kind"], d["metadata"]["name"]) == ("StatefulSet", "mail-engine-a-" + program))["spec"]["template"]["spec"]
+
+    def test_host_alias_to_another_address_or_name_fails(self):
+        message = "StatefulSet mail-engine-a-postfix: the name lookup is not the generated one"
+        self.assert_error(self.rendered(lambda docs: self.pod_of(docs, "postfix")["hostAliases"][0].update(ip="192.0.2.25")), message)
+        self.assert_error(self.rendered(lambda docs: self.pod_of(docs, "postfix")["hostAliases"][0].update(hostnames=["dovecot", "peer.test"])), message)
+        self.assert_error(self.rendered(lambda docs: self.pod_of(docs, "postfix")["hostAliases"].append({"ip": "192.0.2.25", "hostnames": ["relay"]})), message)
+        self.assert_error(self.rendered(lambda docs: self.pod_of(docs, "postfix").pop("hostAliases")), message)
+        # The addresses of the two workloads swapped: each alias no longer names the Service of its own workload.
+        def swapped(docs):
+            aliases = self.pod_of(docs, "postfix")["hostAliases"]
+            aliases[0]["ip"], aliases[1]["ip"] = aliases[1]["ip"], aliases[0]["ip"]
+        self.assert_error(self.rendered(swapped), message)
+        self.assert_error(self.rendered(lambda docs: self.pod_of(docs, "dovecot").update(hostAliases=[{"ip": "10.43.113.32", "hostnames": ["rspamd"]}])),
+                          "StatefulSet mail-engine-a-dovecot: the name lookup is not the generated one")
+
+    def test_cluster_resolver_search_list_or_second_resolver_fails(self):
+        for program in definitions.PROGRAMS:
+            message = "StatefulSet mail-engine-a-%s: the name lookup is not the generated one" % program
+            self.assert_error(self.rendered(lambda docs: self.pod_of(docs, program).update(dnsPolicy="ClusterFirst")), message)
+            self.assert_error(self.rendered(lambda docs: self.pod_of(docs, program).pop("dnsPolicy")), message)
+            self.assert_error(self.rendered(lambda docs: self.pod_of(docs, program).pop("dnsConfig")), message)
+            self.assert_error(self.rendered(lambda docs: self.pod_of(docs, program)["dnsConfig"]["nameservers"].append("10.43.0.10")), message)
+            self.assert_error(self.rendered(lambda docs: self.pod_of(docs, program)["dnsConfig"].update(searches=["svc.cluster.local"])), message)
+        self.assert_error(self.rendered(lambda docs: self.pod_of(docs, "rspamd")["dnsConfig"].update(nameservers=["192.0.2.54"])), "the pods ask different resolvers")
+
+    def test_written_chart_may_hold_only_the_address_expressions_where_the_generator_writes_them(self):
+        import tempfile
+        generated = definitions.generate(DATA, PROFILE)
+        def chart(change):
+            with tempfile.TemporaryDirectory() as work:
+                for path, content in generated.items():
+                    if path.startswith("chart/"):
+                        target = pathlib.Path(work, path[6:])
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(change(content) if path.endswith(images.CHART_TEMPLATE) else content)
+                try:
+                    return definitions.manifest_errors(images.chart_documents(work), PROFILE)
+                except ValueError as failure:
+                    return [str(failure)]
+        self.assertEqual(chart(lambda text: text), [])
+        refused = "not one gated block of documents without template actions"
+        image = REFERENCES["dovecot"]
+        self.assert_error(chart(lambda text: text.replace('"%s"' % image, '"{{ .Values.image }}"')), refused)
+        self.assert_error(chart(lambda text: text.replace('"port": 2424', '"port": {{ .Values.port }}')), refused)
+        self.assert_error(chart(lambda text: text.replace('"dnsPolicy": "None"', '"dnsPolicy": "{{ .Values.resolver }}"')), refused)
+        self.assert_error(chart(lambda text: text.replace('"type": "ClusterIP"', '"type": "{{ .Values.addresses.dovecot }}"')), refused)
+        self.assert_error(chart(lambda text: text.replace('"clusterIP": "None"', '"clusterIP": "{{ .Values.addresses.rspamd }}"')),
+                          "Service mail-engine-a-postfix: is not the generated cluster-internal Service")
+        # An expression where another one belongs: the store's Service at the filter's address.
+        self.assert_error(chart(lambda text: text.replace('"clusterIP": "{{ .Values.addresses.dovecot }}"', '"clusterIP": "{{ .Values.addresses.rspamd }}"')),
+                          "Service mail-engine-a-dovecot: is not the generated cluster-internal Service")
 
     def test_root_or_another_user_fails(self):
         self.workload("dovecot", "runs as user 0", lambda pod: pod["securityContext"].update(runAsUser=0))
@@ -348,24 +422,119 @@ class Manifests(Case):
             def apply(docs):
                 change(next(d for d in docs if d["kind"] == "Service"))
             return self.errors(apply)
-        self.assert_error(service(lambda d: d["spec"].update(type="NodePort", ports=[{"port": 25, "nodePort": 30025}])), "must be a headless cluster-internal Service")
-        self.assert_error(service(lambda d: d["spec"].update(type="LoadBalancer")), "must be a headless cluster-internal Service")
-        self.assert_error(service(lambda d: d["spec"].update(externalIPs=["192.0.2.1"])), "must be a headless cluster-internal Service")
+        message = "is not the generated cluster-internal Service"
+        self.assert_error(service(lambda d: d["spec"].update(type="NodePort", ports=[{"port": 25, "nodePort": 30025}])), message)
+        self.assert_error(service(lambda d: d["spec"].update(type="LoadBalancer")), message)
+        self.assert_error(service(lambda d: d["spec"].update(externalIPs=["192.0.2.1"])), message)
+        # Every Service, in the form helm template prints: the transport's has no port at all, the store's and the
+        # filter's exactly the ports of their links, on a cluster-internal address.
+        def named(program, change):
+            def apply(docs):
+                change(next(d for d in docs if (d["kind"], d["metadata"]["name"]) == ("Service", "mail-engine-a-" + program))["spec"])
+            return self.rendered(apply)
+        ports = {program: [p["port"] for p in next(d for d in definitions.manifests(PROFILE, REFERENCES)
+                                                   if (d["kind"], d["metadata"]["name"]) == ("Service", "mail-engine-a-" + program))["spec"].get("ports", [])]
+                 for program in definitions.PROGRAMS}
+        self.assertEqual(ports, {"postfix": [], "dovecot": [2424, 12345], "rspamd": [11332]})
+        smtp = {"name": "smtp", "protocol": "TCP", "port": 25, "targetPort": 2525}
+        self.assert_error(named("postfix", lambda spec: spec.update(ports=[smtp])), "Service mail-engine-a-postfix: " + message)
+        self.assert_error(named("postfix", lambda spec: spec.update(clusterIP="10.43.0.25", ports=[smtp])), "Service mail-engine-a-postfix: " + message)
+        self.assert_error(named("dovecot", lambda spec: spec["ports"].append({"name": "imaps", "protocol": "TCP", "port": 993, "targetPort": 10993})), "Service mail-engine-a-dovecot: " + message)
+        self.assert_error(named("dovecot", lambda spec: spec["ports"][0].update(nodePort=30024)), "Service mail-engine-a-dovecot: " + message)
+        self.assert_error(named("dovecot", lambda spec: spec.update(type="NodePort")), "Service mail-engine-a-dovecot: " + message)
+        self.assert_error(named("rspamd", lambda spec: spec.update(type="LoadBalancer")), "Service mail-engine-a-rspamd: " + message)
+        self.assert_error(named("rspamd", lambda spec: spec.update(externalIPs=["192.0.2.1"])), "Service mail-engine-a-rspamd: " + message)
+        self.assert_error(named("rspamd", lambda spec: spec.update(externalTrafficPolicy="Local")), "Service mail-engine-a-rspamd: " + message)
+        self.assert_error(named("rspamd", lambda spec: spec.update(loadBalancerIP="192.0.2.1")), "Service mail-engine-a-rspamd: " + message)
+        self.assert_error(named("rspamd", lambda spec: spec["ports"][0].update(port=11334, targetPort=11334)), "Service mail-engine-a-rspamd: " + message)
+        self.assert_error(named("rspamd", lambda spec: spec.update(selector={})), "Service mail-engine-a-rspamd: " + message)
         ingress = {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "mail"}, "spec": {}}
         self.assert_error(self.errors(lambda docs: docs.append(ingress)), "Ingress mail is not one of the engine's objects")
         self.assert_error(self.errors(lambda docs: docs.pop()), "is missing")
         self.assert_error(self.errors(lambda docs: docs.append(copy.deepcopy(docs[1]))), "is given twice")
 
     def test_opened_network_policy_fails(self):
-        def policy(change):
+        def policy(name, change):
             def apply(docs):
-                change(next(d for d in docs if d["kind"] == "NetworkPolicy")["spec"])
-            return self.errors(apply)
-        message = "must deny all traffic to and from the engine's pods except among themselves"
-        self.assert_error(policy(lambda spec: spec.update(egress=[{}])), message)
-        self.assert_error(policy(lambda spec: spec["ingress"][0]["from"].append({"ipBlock": {"cidr": "0.0.0.0/0"}})), message)
-        self.assert_error(policy(lambda spec: spec.update(policyTypes=["Ingress"])), message)
+                change(next(d for d in docs if (d["kind"], d["metadata"]["name"]) == ("NetworkPolicy", name))["spec"])
+            return self.errors(apply) + self.rendered(apply)
+        def refused(name, change):
+            errors = policy(name, change)
+            self.assertEqual(len([e for e in errors if e.startswith("NetworkPolicy %s: is not the generated policy" % name)]), 2, errors)
+        everyone, cluster_dns = {"ipBlock": {"cidr": "0.0.0.0/0"}}, {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}
+        dns = {"to": [cluster_dns], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}
+        # The policy that closes every pod of the engine opens nothing.
+        refused("mail-engine-a", lambda spec: spec.update(egress=[{}]))
+        refused("mail-engine-a", lambda spec: spec.update(ingress=[{}]))
+        refused("mail-engine-a", lambda spec: spec.update(egress=[dns]))
+        refused("mail-engine-a", lambda spec: spec.update(policyTypes=["Ingress"]))
+        refused("mail-engine-a", lambda spec: spec.pop("egress"))
+        refused("mail-engine-a", lambda spec: spec.update(podSelector={"matchLabels": {"app.kubernetes.io/name": "nothing"}}))
         self.assert_error(self.errors(lambda docs: docs.pop(0)), "NetworkPolicy mail-engine-a is missing")
+        # Each workload's policy opens the links of the profile and nothing else: no name lookup, no address block,
+        # no namespace, no other port, no other peer, no link in the other direction.
+        for program in definitions.PROGRAMS:
+            name = "mail-engine-a-" + program
+            refused(name, lambda spec: spec["egress"].append(dns))
+            refused(name, lambda spec: spec["egress"].append({"to": [everyone]}))
+            refused(name, lambda spec: spec["egress"].append({"to": [{"ipBlock": {"cidr": "192.0.2.53/32"}}], "ports": [{"protocol": "UDP", "port": 53}]}))
+            refused(name, lambda spec: spec["ingress"].append({"from": [everyone]}))
+            refused(name, lambda spec: spec["ingress"].append({"from": [{"namespaceSelector": {}}]}))
+            refused(name, lambda spec: spec["ingress"].append({"from": [{"podSelector": {}}], "ports": [{"protocol": "TCP", "port": 2525}]}))
+            refused(name, lambda spec: spec.update(policyTypes=["Ingress"]))
+            refused(name, lambda spec: spec.update(policyTypes=["Egress"]))
+        refused("mail-engine-a-postfix", lambda spec: spec["egress"][0]["ports"].append({"protocol": "TCP", "port": 10993}))
+        refused("mail-engine-a-postfix", lambda spec: spec["egress"][0].pop("ports"))
+        refused("mail-engine-a-postfix", lambda spec: spec["egress"][0]["to"].append(cluster_dns))
+        refused("mail-engine-a-postfix", lambda spec: spec["egress"][1]["ports"][0].update(port=11334))
+        refused("mail-engine-a-dovecot", lambda spec: spec["ingress"][0].pop("ports"))
+        refused("mail-engine-a-dovecot", lambda spec: spec["ingress"][0]["from"].append({"podSelector": {"matchLabels": {"app.kubernetes.io/name": "mail-engine-a-rspamd"}}}))
+        refused("mail-engine-a-dovecot", lambda spec: spec["ingress"][0]["ports"].append({"protocol": "TCP", "port": 10993}))
+        refused("mail-engine-a-rspamd", lambda spec: spec["ingress"][0]["from"][0].update(namespaceSelector={}))
+        self.assert_error(self.errors(lambda docs: docs.pop(2)), "NetworkPolicy mail-engine-a-dovecot is missing")
+        extra = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "mail-engine-a-lookup"},
+                 "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [dns]}}
+        self.assert_error(self.errors(lambda docs: docs.append(extra)), "NetworkPolicy mail-engine-a-lookup is not one of the engine's objects")
+
+    def test_generated_policies_open_exactly_the_links_of_the_profile(self):
+        docs = {d["metadata"]["name"]: d["spec"] for d in definitions.manifests(PROFILE, REFERENCES) if d["kind"] == "NetworkPolicy"}
+        self.assertEqual(docs["mail-engine-a"]["ingress"] + docs["mail-engine-a"]["egress"], [])
+        opened = set()
+        for program in definitions.PROGRAMS:
+            spec = docs["mail-engine-a-" + program]
+            self.assertEqual(spec["policyTypes"], ["Ingress", "Egress"])
+            for direction, key in (("ingress", "from"), ("egress", "to")):
+                for rule in spec[direction]:
+                    self.assertEqual(set(rule), {key, "ports"})
+                    self.assertEqual([set(peer) for peer in rule[key]], [{"podSelector"}])
+                    other = rule[key][0]["podSelector"]["matchLabels"]["app.kubernetes.io/name"].replace("mail-engine-a-", "")
+                    for port in rule["ports"]:
+                        self.assertEqual(port["protocol"], "TCP")
+                        opened.add((direction, other, program, port["port"]) if direction == "ingress" else (direction, program, other, port["port"]))
+        self.assertEqual(opened, {(d,) + link for d in ("ingress", "egress") for link in definitions.LINKS})
+        self.assertEqual(definitions.LINKS, (("postfix", "dovecot", 2424), ("postfix", "dovecot", 12345), ("postfix", "rspamd", 11332)))
+
+    def test_profile_with_another_link_fails(self):
+        def links(change):
+            profile = copy.deepcopy(PROFILE)
+            change(profile["network"])
+            return definitions.profile_errors(profile)
+        message = "the links between the workloads are not exactly"
+        self.assert_error(links(lambda n: n["links"].append({"from": "rspamd", "to": "postfix", "port": 2525, "what": "x"})), message)
+        self.assert_error(links(lambda n: n["links"].append({"from": "postfix", "to": "resolver", "port": 53, "what": "name lookup"})), message)
+        self.assert_error(links(lambda n: n["links"][0].update(port=10993)), message)
+        self.assert_error(links(lambda n: n["links"].pop()), message)
+        self.assert_error(links(lambda n: n["links"][0].pop("what")), "a link holds from, to, a port and what it carries")
+        self.assert_error(links(lambda n: n.update(dns=True)), "network holds a statement and the links")
+        profile = copy.deepcopy(PROFILE)
+        profile.pop("network")
+        self.assert_error(definitions.profile_errors(profile), "wrong schema or top-level keys")
+        # And the profile's ports are the renderer's.
+        import re
+        source = (ROOT / "src/engine/a/render/mod.rs").read_text()
+        port = lambda name: int(re.search(r"pub const %s: u16 = ([0-9_]+);" % name, source).group(1).replace("_", ""))
+        self.assertEqual([(link["to"], link["port"]) for link in PROFILE["network"]["links"]],
+                         [("dovecot", port("DELIVERY")), ("dovecot", port("SIGN_IN")), ("rspamd", port("FILTER"))])
 
 
 class Generated(Case):
@@ -426,11 +595,27 @@ class Generated(Case):
     def test_chart_has_one_value_and_no_value_for_an_image(self):
         generated = definitions.generate(DATA, PROFILE)
         schema = images.parse_json(generated["chart/values.schema.json"])
-        self.assertEqual(schema["properties"], {"engine": {"enum": ["none", "a"]}})
+        self.assertEqual(sorted(schema["properties"]), ["addresses", "engine", "resolver"])
+        self.assertEqual(schema["properties"]["engine"], {"enum": ["none", "a"]})
         self.assertIs(schema["additionalProperties"], False)
-        self.assertEqual(images.documents(generated["chart/values.yaml"], "values"), [{"engine": "none"}])
+        self.assertIs(schema["properties"]["addresses"]["additionalProperties"], False)
+        self.assertEqual(sorted(schema["properties"]["addresses"]["properties"]), ["dovecot", "rspamd"])
+        # Every value besides the selection is one IPv4 address and nothing else, so none can carry a name, a port,
+        # a range or a piece of a manifest.
+        import re
+        given = [schema["then"]["properties"]["resolver"]] + list(schema["then"]["properties"]["addresses"]["properties"].values())
+        self.assertEqual(len(given), 3)
+        for value in given:
+            self.assertEqual(set(value), {"type", "pattern"})
+            for good in ("10.43.24.24", "192.0.2.53", "0.0.0.0", "255.255.255.255"):
+                self.assertTrue(re.search(value["pattern"], good), good)
+            for bad in ("", "10.43.24", "10.43.24.24/32", "10.43.24.256", "dovecot", "10.43.24.24\n", '10.43.24.24", "x": "y', "::1", "010.1.1.1", "1.1.1.1 "):
+                self.assertFalse(re.search(value["pattern"].replace("$", r"\Z"), bad), bad)
+        self.assertEqual(images.documents(generated["chart/values.yaml"], "values"), [{"engine": "none", "addresses": {"dovecot": "", "rspamd": ""}, "resolver": ""}])
         template = generated["chart/" + images.CHART_TEMPLATE]
-        self.assertEqual(template.count("{{"), 2)
+        # The gate, and the three addresses where the generator writes them: two Services, two host aliases, three pods.
+        self.assertEqual(template.count("{{"), 2 + 2 + 2 + 3)
+        self.assertEqual(template.count("{{ .Values."), 7)
         self.assertTrue(template.startswith(images.GATE + "\n"))
 
     def test_image_record_puts_the_built_digest_in_the_definitions(self):

@@ -18,6 +18,9 @@ workload's revision volume, writing the test resolver's zone, and comparing what
   zone PLAN SECRETS OUT TRANSPORT_ADDRESS PEER_ADDRESS
                            writes the zone file of the test resolver: the hosted domains, the peer with its SPF, DKIM
                            and DMARC records, and a synthetic domain that publishes a reject policy and sends from nowhere
+  links ROOT REVISION      fails unless the transport's configuration connects to the other workloads by exactly the
+                           names and ports of the links in the hardening profile (deploy/engine-a/hardening.json,
+                           network), so that the renderer's inputs and the deployment definitions agree
   secret-manifests SECRETS NAMESPACE
                            prints the Kubernetes Secrets the chart expects, with the run's test keys
   verdict SUBJECT          reads the filter's log on standard input and prints what it decided for the one message with
@@ -50,6 +53,10 @@ FILE_MODES = {"postfix": 0o644, "dovecot": 0o640, "rspamd": 0o640}
 PEER, FORGED = "peer.test", "forged.test"
 PEER_SELECTOR = "peer-test-2026"
 PROBE = "leak-probe.invalid"
+# The name of an address of the test network (192.0.2.0/24) or of a pod of the K3s leg's node (10.42.0.0/16, the
+# range K3s gives a single node): the transport's pod asks its one resolver who connected. Refused, like every name
+# outside the zones; counted apart so that any other name still fails the run.
+REVERSE = re.compile(r"(\d+\.2\.0\.192|\d+\.\d+\.42\.10)\.in-addr\.arpa\Z")
 
 
 def fail(message):
@@ -259,6 +266,25 @@ def zone(plan_path, secrets, out, transport_address, peer_address):
     print("ZONES %s" % " ".join(zones))
 
 
+def links(root, revision):
+    """Where the rendered transport connects, against the links the definitions open."""
+    profile = json.loads(pathlib.Path(root, "deploy/engine-a/hardening.json").read_text())
+    wanted = sorted((link["to"], link["port"]) for link in profile["network"]["links"] if link["from"] == "postfix")
+    if any(link["from"] != "postfix" for link in profile["network"]["links"]):
+        fail("the profile holds a link that does not start at the transport; this check reads only the transport's configuration")
+    text = "".join((pathlib.Path(revision) / "postfix" / name).read_text() for name in ("main.cf", "master.cf"))
+    found = sorted({(host, int(port)) for host, port in re.findall(r"\binet:([A-Za-z0-9.-]+):(\d+)", text)})
+    if found != wanted:
+        fail("the revision connects to %s; the profile's links are %s. The renderer must be given the workloads' names "
+             "as the definitions carry them (postfix, dovecot, rspamd)." % (found, wanted))
+    for program in ("dovecot", "rspamd"):
+        other = "".join(p.read_text(errors="replace") for p in sorted((pathlib.Path(revision) / program).rglob("*")) if p.is_file())
+        if re.search(r"\binet:[A-Za-z0-9.-]+:\d+|\b(postfix|dovecot|rspamd):\d+", other):
+            fail("the configuration of %s names another workload; the profile has no link that starts there" % program)
+    print("PASS the revision connects to the other workloads by the names and ports of the profile's links and by nothing "
+          "else: %s" % ", ".join("%s:%d" % item for item in found))
+
+
 def secret_manifests(secrets, namespace):
     """The Secrets the chart names, mail-engine-a-MOUNT for each operator secret of the profile, with the run's test keys."""
     import base64
@@ -334,7 +360,7 @@ def isolation(network_path, queries_path, zone_path):
             errors.append("%s publishes a port: %s %s" % (name, host.get("PortBindings"), published))
         if sorted(settings.get("Networks") or {}) != [network["Name"]] or host.get("NetworkMode") != network["Name"]:
             errors.append("%s is on %s, not only on %s" % (name, sorted(settings.get("Networks") or {}), network["Name"]))
-    answered, outside, probes = {}, [], 0
+    answered, outside, probes, reverse = {}, [], 0, 0
     for line in pathlib.Path(queries_path).read_text().splitlines():
         entry = json.loads(line)
         name = entry["name"] or ""
@@ -342,6 +368,8 @@ def isolation(network_path, queries_path, zone_path):
             answered[entry["rcode"]] = answered.get(entry["rcode"], 0) + 1
         elif name == PROBE and entry["rcode"] == "REFUSED" and not entry["answers"]:
             probes += 1   # the smoke case that shows the resolver refuses a name outside its zones
+        elif REVERSE.match(name) and entry["rcode"] == "REFUSED" and not entry["answers"]:
+            reverse += 1
         else:
             outside.append("%s %s from %s (%s)" % (entry["type"], name, entry["from"], entry["rcode"]))
             if entry["rcode"] != "REFUSED" or entry["answers"]:
@@ -357,8 +385,9 @@ def isolation(network_path, queries_path, zone_path):
     if errors:
         fail("%d departures from the isolation of the test network" % len(errors))
     print("PASS %d containers, each on the internal network %s only, none with a published port; the resolver was asked "
-          "%d times for names in %s, and otherwise only %d times by the harness's own probe, which it refused"
-          % (len(containers), network["Name"], sum(answered.values()), ", ".join(zones), probes))
+          "%d times for names in %s, and otherwise only %d times by the harness's own probe and %d times for the name of "
+          "an address of the test network or of a pod of the K3s leg, all of which it refused"
+          % (len(containers), network["Name"], sum(answered.values()), ", ".join(zones), probes, reverse))
 
 
 CAPABILITY_BITS = {"CHOWN": 0, "DAC_OVERRIDE": 1, "FOWNER": 3, "SETGID": 6, "SETUID": 7}
@@ -420,7 +449,7 @@ def profile(root, status_directory):
 
 if __name__ == "__main__":
     command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
-    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2)}
+    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
     if command not in commands or len(arguments) != commands[command][1]:
         sys.exit("usage:" + __doc__.split("\n\n")[1])
