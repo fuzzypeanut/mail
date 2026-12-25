@@ -91,7 +91,7 @@ impl Binding {
         [transport, store, filter]
     }
 
-    async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool {
+    pub(super) async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool {
         let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
         let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
         self.ask(program, &request, Duration::from_secs(120)).await.is_some_and(|answer| answer.refused.is_none())
@@ -122,6 +122,18 @@ impl Binding {
             return Applied::Refused
         }
         self.switch(number, &hash, true).await
+    }
+
+    /// Takes up a revision that was left pending: it is staged again wherever it is not there whole (an agent that was
+    /// stopped while it wrote it, a volume that was replaced), which changes nothing where it is, and then switched
+    /// wherever it is not in force. Nothing is discarded: a program may run it already.
+    pub async fn resume(&self, number: u64, revision: &Revision) -> Applied {
+        let hash = revision.hash();
+        if !allowed::outside(revision).is_empty() { return Applied::Pending }
+        let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
+            self.stage(Program::Rspamd, number, &hash, revision));
+        if !(transport && store && filter) { return Applied::Pending }
+        self.switch(number, &hash, false).await
     }
 
     /// Switches the programs that do not run a staged revision yet. `untouched`: no program was asked to switch to

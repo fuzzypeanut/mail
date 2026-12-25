@@ -199,7 +199,12 @@ impl EngineA {
     /// and the engine runs what the model renders to.
     async fn ready(&self, inner: &mut Inner) -> Result<(), Refusal> {
         if let Some((number, hash)) = inner.pending.clone() {
-            if self.binding.switch(number, &hash, false).await != Applied::Active { return Err(Refusal::Deferred) }
+            if self.binding.switch(number, &hash, false).await != Applied::Active {
+                // An agent that was stopped in between may not hold the revision any more: Mail pushes it again. The
+                // model that renders to it is the one kept with it.
+                let rendered = render::render(&inner.model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
+                if rendered.hash() != hash || self.binding.resume(number, &rendered).await != Applied::Active { return Err(Refusal::Deferred) }
+            }
             self.settled(inner, number, hash).await;
         }
         if inner.ready { return Ok(()) }

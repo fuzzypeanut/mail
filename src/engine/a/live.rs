@@ -470,6 +470,70 @@ async fn a_switch_reloads_only_the_program_whose_part_changed() {
     result("reloads", &json!(steps));
 }
 
+/// E-7. An agent is killed (SIGKILL, with its whole workload) between the steps of putting a revision in force:
+/// after the stage, after the first program switched, and after all switched; each of the three agents in turn. When
+/// it is back, every program runs one whole revision, the one before or the new one, and says which; and Mail gets
+/// the new one in force everywhere by pushing it again. The harness does the killing: this case asks for it with a
+/// file and waits until the file is gone and the agent answers. (An agent stopped inside a step, between the link and
+/// the reload or while it writes, is the agent's own unit test: no moment between two requests reaches it.)
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges() {
+    let binding = binding();
+    let out = PathBuf::from(variable("FP_ENGINE_A_OUT"));
+    // Every revision here differs from the one before in all three programs' parts, so each switch is a real reload.
+    let revision = |step: u32| {
+        let limits = Limits::new(LimitValues { message_bytes: 26_214_400 - u64::from(step), connections_per_minute: 9_000 - step, messages_per_minute: 10_000, recipients_per_minute: 100_000,
+            sign_ins_per_minute: 10_000, recipients_per_message: 100, connections_per_mailbox: 50, sign_in_delay_seconds: 2 + step % 20 }).expect("limits");
+        render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("renders")
+    };
+    let reports = || async { binding.reports().await.map(|state| state.expect("an agent answers")) };
+    let whole = |state: &State| state.running && state.intact && state.loaded.is_some() && state.loaded == state.current;
+    let mut number = next(&binding).await;
+    let mut before = revision(0);
+    assert_eq!(binding.apply(number, &before).await, Applied::Active);
+    let (mut step, mut steps) = (0, Vec::new());
+    for (part, program) in [("transport", Program::Postfix), ("store", Program::Dovecot), ("filter", Program::Rspamd)] {
+        let slot = Program::ALL.iter().position(|p| *p == program).expect("a program");
+        for point in ["staged", "first-switched", "all-switched"] {
+            step += 1;
+            let (old, new) = (number, revision(step));
+            number += 1;
+            let hash = new.hash();
+            assert!([Program::Postfix, Program::Dovecot, Program::Rspamd].into_iter().all(|program| new.hash_of(program) != before.hash_of(program)), "a part did not change");
+            for staged in Program::ALL { assert!(binding.stage(staged, number, &hash, &new).await, "{part} {point}: {staged:?} did not stage"); }
+            if point != "staged" { assert!(binding.ask(Program::Dovecot, &Request::Switch { revision: number, hash: hash.clone() }, Duration::from_secs(90)).await.is_some_and(|answer| answer.refused.is_none())); }
+            if point == "all-switched" { assert_eq!(binding.switch(number, &hash, false).await, Applied::Active); }
+            // The kill, and the wait for the agent's return. No bound is stated for a restart; the wait only ends a case that hangs.
+            let asked = out.join(format!("kill-{part}"));
+            std::fs::write(&asked, b"").expect("the kill is asked for");
+            let waited = Instant::now();
+            while asked.exists() || binding.ask(program, &Request::Report {}, Duration::from_secs(5)).await.is_none() {
+                assert!(waited.elapsed() < Duration::from_secs(300), "{part} {point}: the agent did not come back");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let found = reports().await;
+            // One whole revision in each workload, and the killed one runs what its link named when it was killed.
+            for (index, state) in found.iter().enumerate() {
+                assert!(whole(state), "{part} {point}: {:?} does not run one whole revision: {state:?}", Program::ALL[index]);
+                let runs = state.loaded.as_ref().expect("loaded");
+                assert!((runs.revision == old && runs.hash == before.hash()) || (runs.revision == number && runs.hash == hash), "{part} {point}: {state:?}");
+            }
+            let expected = match point { "staged" => old, "first-switched" if program != Program::Dovecot => old, _ => number };
+            assert_eq!(found[slot].loaded.as_ref().map(|named| named.revision), Some(expected), "{part} {point}");
+            assert_eq!(found[slot].reads, 1, "{part} {point}: the agent that came back is a new one, and started its program once");
+            let ran: Vec<u64> = found.iter().map(|state| state.loaded.as_ref().map_or(0, |named| named.revision)).collect();
+            // Mail pushes the revision again: staged where it is missing, switched where it is not in force.
+            assert_eq!(binding.resume(number, &new).await, Applied::Active, "{part} {point}: Mail did not converge");
+            let after = reports().await;
+            assert!(after.iter().all(|state| revision::runs(state, number, &hash)), "{part} {point}: {after:?}");
+            steps.push(json!({"killed": part, "after": point, "revision": number, "ranAfterTheKill": {"transport": ran[0], "store": ran[1], "filter": ran[2]}, "before": old, "converged": true}));
+            before = new;
+        }
+    }
+    result("killed", &json!(steps));
+}
+
 struct Burst { acknowledged: Vec<Uuid>, deferred: u32, failed: u32 }
 /// Three senders that keep handing mail for one address to the transport until `done`, and at least forty messages each.
 fn senders(engine: &EngineA, address: &'static str, done: &Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle<Burst>> {

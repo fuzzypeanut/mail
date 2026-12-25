@@ -197,6 +197,27 @@ live revocation_ends_an_open_session_within_the_bound
 echo "PASS revoking a credential, and disabling a mailbox, ended two open IMAP sessions (one in IDLE) and refused a new sign-in within 5 seconds, measured from the request: $(value revocation); the confirmation Mail recorded is what the store's agent reported afterwards (E-16, E-8)"
 live a_stalled_receive_and_submit_do_not_delay_a_revocation
 echo "PASS with a receive and a submit of the adapter stalled in sessions with a transport that never answers, a revocation still ended the open session and refused a new sign-in within 5 seconds, confirmed by the engine: $(value stalled) (the adapter holds no lock a revocation needs while it talks to the transport)"
+# E-7: the live case asks for an agent to be killed by leaving a file; this loop kills that workload (SIGKILL, the
+# agent and its program together) and starts it again, then takes the file away.
+mkdir -p "$work/state/out/live"
+(
+  while :; do
+    for part in transport store filter; do
+      if [ -e "$work/state/out/live/kill-$part" ]; then
+        bash "$harness" kill "$part" >>"$work/state/out/live-kills.txt" 2>&1 || echo "FAIL kill $part" >>"$work/state/out/live-kills.txt"
+        rm -f "$work/state/out/live/kill-$part"
+      fi
+    done
+    sleep 0.2
+  done
+) &
+flusher=$!
+live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
+kill "$flusher" 2>/dev/null || true
+wait "$flusher" 2>/dev/null || true
+flusher=
+if grep -q '^FAIL' "$work/state/out/live-kills.txt" 2>/dev/null; then fail "a workload could not be killed and started again"; fi
+echo "PASS each of the three agents was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills): every workload came back running one whole revision, the one before or the new one, and said which, and Mail put the new revision in force everywhere by pushing it again: $(value killed)"
 contract_fails=${ENGINE_A_CONTRACT_FAILS-$(cat tests/engine-a/contract-fails.txt | grep -v '^#' | paste -sd'|')}
 live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
 echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); failed: $(value contract failed)"

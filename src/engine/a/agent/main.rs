@@ -46,20 +46,31 @@ struct Program {
     start: &'static [&'static str],
     /// The program's own checkers, run on a staged revision before it may be switched to.
     checks: &'static [Fixed],
-    /// How the running program is made to read `current` again. None: its main process is sent SIGHUP.
+    /// How the running program is made to read `current` again. None: its main process is sent SIGHUP, and the
+    /// agent waits to see that it started new workers (`reloaded`).
     reload: Option<&'static [&'static str]>,
+    /// A port of the program on this host that takes connections once it is ready for work, if the agent is to wait for that.
+    ready: Option<u16>,
 }
 
+/// Where the filter's proxy worker listens (the renderer's ports::FILTER): the port the transport hands mail to.
+const RSPAMD_PROXY: u16 = 11332;
+/// How long a program that is signalled has to show that it read its configuration again.
+const RELOADED_WITHIN: Duration = Duration::from_secs(30);
+/// The file in a volume that says a switch is under way, and from which revision: written before the link moves and
+/// removed when the switch has ended either way. An agent that finds it at its start was stopped in between.
+const SWITCHING: &str = "switching";
+
 const PROGRAMS: [Program; 3] = [
-    Program { name: "postfix", start: START_POSTFIX, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), checks: &[
+    Program { name: "postfix", start: START_POSTFIX, ready: None, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), checks: &[
         Fixed { command: &["postconf", "-c", STAGED, "-n"], silent: true },
         Fixed { command: &["postconf", "-c", STAGED, "-M"], silent: true },
         Fixed { command: &["postfix", "-c", STAGED, "check"], silent: false },
     ] },
-    Program { name: "dovecot", start: START_DOVECOT, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), checks: &[
+    Program { name: "dovecot", start: START_DOVECOT, ready: None, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), checks: &[
         Fixed { command: &["doveconf", "-c", "{staged}/dovecot.conf", "-n"], silent: true },
     ] },
-    Program { name: "rspamd", start: START_RSPAMD, reload: None, checks: &[
+    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), reload: None, checks: &[
         Fixed { command: &["rspamadm", "configtest", "-c", "{staged}/rspamd.conf"], silent: false },
     ] },
 ];
@@ -255,6 +266,10 @@ impl Agent {
     /// Collects every process that ended. True if the program's main process is among them.
     fn reap(&mut self) -> bool {
         let mut ended = false;
+        // The program itself first, by its own number: nothing else that waits to be collected can hide that it ended.
+        if let Some(child) = self.child {
+            if unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) } == child as libc::pid_t { self.child = None; self.loaded = None; ended = true; }
+        }
         loop {
             let running = ours();
             // Looks first and collects after: a command of the agent's own that ended is left to whoever started it.
@@ -272,8 +287,66 @@ impl Agent {
         self.reads += 1;
         match self.program.reload {
             Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
-            None => unsafe { libc::kill(child as libc::pid_t, libc::SIGHUP) == 0 },
+            None => self.reloaded(child, RELOADED_WITHIN),
         }
+    }
+
+    /// Signals the program's main process and waits to see that it read its configuration again. That the signal was
+    /// delivered says nothing: a main process that can not read the new configuration keeps its old workers. It is
+    /// confirmed when the main process, still alive, has a worker it did not have before, and takes connections at
+    /// its port if it has one to wait for.
+    fn reloaded(&self, main: u32, within: Duration) -> bool {
+        let before = children(main);
+        if unsafe { libc::kill(main as libc::pid_t, libc::SIGHUP) } != 0 { return false }
+        let end = Instant::now() + within;
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            if !alive(main) { return false }
+            let fresh = children(main).iter().any(|worker| !before.contains(worker));
+            if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()) { return true }
+            if Instant::now() >= end { log(&format!("{} was signalled and did not start new workers", self.program.name)); return false }
+        }
+    }
+
+    /// What an agent does first: clears what a stopped agent left half-done, and starts the program with the revision
+    /// in force, if it is whole. Whatever it finds, the program then runs one whole revision or does not run.
+    fn begin(&mut self) -> Result<(), String> {
+        fs::create_dir_all(self.revisions()).map_err(|error| format!("{} can not be written: {error}", self.root.display()))?;
+        // A revision that was being written or checked when the agent was stopped was never staged.
+        for entry in fs::read_dir(self.revisions()).into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(|name| name.starts_with(".incoming-")) { let _ = fs::remove_dir_all(entry.path()); }
+        }
+        let _ = fs::remove_file(self.root.join("current.next"));
+        // A switch that was under way: the link names the revision before or the new one, never anything between.
+        let interrupted = fs::read_to_string(self.root.join(SWITCHING)).ok();
+        if interrupted.is_some() { log("the agent was stopped during a switch"); }
+        match self.current() {
+            Some(current) if self.intact(&current) => {
+                let started = self.start();
+                // After an interrupted switch nobody saw the program take the revision the link names: the agent looks.
+                if started && (interrupted.is_none() || { std::thread::sleep(Duration::from_millis(500)); !self.reap() }) {
+                    self.loaded = Some(current);
+                } else if let Some(before) = interrupted.as_deref().map(str::trim).filter(|before| !before.is_empty()) {
+                    // The program did not take it, as it would have refused it in the switch: the one before is put back.
+                    let back = self.named(before).filter(|named| self.intact(named) && *named != current);
+                    match back {
+                        Some(named) if self.point(Some(Path::new(before))) && self.start() => {
+                            log(&format!("{} did not take revision {}; it runs revision {} again", self.program.name, current.revision, named.revision));
+                            self.loaded = Some(named);
+                        }
+                        _ => log("the program did not take the revision in force and the one before is not there whole; the program is not started"),
+                    }
+                } else if !started {
+                    return Err("the program could not be started".into())
+                } else {
+                    log("the program did not take the revision in force and there is none before it; the program is not started");
+                }
+            }
+            Some(_) => log("the revision in force is not the one that was staged; the program is not started"),
+            None => log("no revision is in force yet; the program starts with the first one"),
+        }
+        let _ = fs::remove_file(self.root.join(SWITCHING));
+        Ok(())
     }
 
     fn point(&self, name: Option<&Path>) -> bool {
@@ -295,7 +368,18 @@ impl Agent {
         // for it by the link alone. It is not made to read them again, so a change to another program's part never
         // interrupts this one (a store that reloads can answer a delivery it has stored with a temporary error).
         let same = self.child.is_some() && self.loaded.as_ref().is_some_and(|loaded| loaded.part == named.part && self.current().as_ref() == Some(loaded) && self.intact(loaded));
-        if !self.point(Some(&name)) { return Err(Why::Failed) }
+        // From here to the end of the switch the volume says that one is under way, and from which revision.
+        let marked = fs::write(self.root.join(SWITCHING), format!("{}\n", before.as_deref().and_then(Path::to_str).unwrap_or_default()))
+            .and_then(|_| fs::File::open(self.root.join(SWITCHING))?.sync_all());
+        if marked.is_err() { return Err(Why::Failed) }
+        let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same);
+        // Kept when the outcome is not known, so that the next start still knows which revision was before.
+        if outcome != Err(Why::NotRestored) { let _ = fs::remove_file(self.root.join(SWITCHING)); }
+        outcome
+    }
+
+    fn switched(&mut self, revision: u64, hash: &str, name: &Path, named: Named, before: Option<&Path>, same: bool) -> Result<(), Why> {
+        if !self.point(Some(name)) { return Err(Why::Failed) }
         if same {
             log(&format!("revision {revision} {hash} is in force; {} runs the same files and was not made to read them again", self.program.name));
             self.loaded = Some(named);
@@ -312,7 +396,7 @@ impl Agent {
         }
         // The one before is put back. It is reported as in force only if that was seen to succeed: the link is back
         // and the running program read it again. Where nothing ran before, nothing runs now.
-        let restored = self.point(before.as_deref());
+        let restored = self.point(before);
         let back = match (&before, self.child) {
             (Some(_), Some(_)) => restored && self.reload(),
             (_, None) => restored,
@@ -448,6 +532,18 @@ fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &
     Ok(())
 }
 
+/// The processes whose parent is this one, from /proc. The agent reads who is whose parent and nothing else.
+fn children(parent: u32) -> std::collections::BTreeSet<u32> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
+        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+        let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+        // "PID (NAME) STATE PARENT ...": the name can hold anything, so the fields are counted from its end.
+        let mut after = stat.rsplit_once(')')?.1.split_whitespace();
+        (after.next()? != "Z" && after.next()?.parse::<u32>().ok()? == parent).then_some(pid)
+    }).collect()
+}
+fn alive(pid: u32) -> bool { unsafe { libc::kill(pid as libc::pid_t, 0) == 0 } }
+
 fn tls() -> Result<Arc<ServerConfig>, String> {
     let wrong = |what: &str| format!("{SECRET}/{what} can not be used");
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -469,13 +565,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0 };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    fs::create_dir_all(agent.revisions()).map_err(|error| format!("{REVISION} can not be written: {error}"))?;
-    // A volume that already holds a revision in force: the program starts with it, if it is whole.
-    match agent.current() {
-        Some(current) if agent.intact(&current) => { if agent.start() { agent.loaded = Some(current) } else { return Err("the program could not be started".into()) } }
-        Some(_) => log("the revision in force is not the one that was staged; the program is not started"),
-        None => log("no revision is in force yet; the program starts with the first one"),
-    }
+    agent.begin()?;
     let listener = TcpListener::bind(("0.0.0.0", wire::PORT)).map_err(|error| format!("port {} can not be opened: {error}", wire::PORT))?;
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
     loop {
@@ -563,10 +653,10 @@ mod tests {
     /// Stand-ins for a program, each with a volume of its own under /tmp. They run until they are ended and have no
     /// checker. STILL can never be made to read its configuration again. FRAGILE reads it only if the revision in
     /// force holds a file named "loadable". JAMMED fails to read it and leaves the agent unable to move the link.
-    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]) };
-    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]) };
-    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]) };
-    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]) };
+    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None };
+    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None };
+    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None };
+    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None };
     fn volume_of(program: &'static Program) -> Agent {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
@@ -578,15 +668,24 @@ mod tests {
         let part = wire::digest(sorted.iter().map(|(path, text)| (*path, text.as_bytes())));
         (content.iter().map(|(path, text)| wire::File { path: (*path).to_owned(), content: STANDARD.encode(text) }).collect(), part)
     }
+    /// An agent collects every process that ends in its workload, so two agents in one process would take each
+    /// other's programs: the tests that start one run one at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn one() -> std::sync::MutexGuard<'static, ()> { ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
     fn hash(byte: char) -> String { std::iter::repeat_n(byte, 64).collect() }
     fn numbers(state: &State) -> (Option<u64>, Option<u64>) { (state.loaded.as_ref().map(|named| named.revision), state.current.as_ref().map(|named| named.revision)) }
+    /// The program and everything it started end at once, as they do when the agent, the first process of the workload, is killed.
+    fn stopped(agent: &mut Agent) {
+        if let Some(child) = agent.child.take() { unsafe { libc::kill(-(child as libc::pid_t), libc::SIGKILL); libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
+    }
     fn end(agent: &mut Agent) {
-        if let Some(child) = agent.child { unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL); libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
+        stopped(agent);
         let _ = fs::remove_dir_all(&agent.root);
     }
 
     #[test]
     fn a_switch_makes_the_program_read_again_only_when_its_own_part_changed() {
+        let _one = one();
         let mut agent = volume_of(&READS);
         let (same, part) = files(&[("main.cf", "a = 1\n"), ("loadable", "")]);
         agent.stage(1, &hash('1'), &part, &same).expect("the first revision is staged");
@@ -617,6 +716,7 @@ mod tests {
     /// only when the return to it was seen to succeed.
     #[test]
     fn a_failed_switch_reports_the_revision_before_only_when_the_return_to_it_succeeded() {
+        let _one = one();
         // The program does not read the new revision and reads the one before again: nothing changed, and the agent says so.
         let mut agent = volume_of(&FRAGILE);
         let (good, part) = files(&[("main.cf", "a = 1\n"), ("loadable", "")]);
@@ -654,6 +754,7 @@ mod tests {
     /// or could not run is never an answer.
     #[test]
     fn the_stores_answers_about_a_user_are_read_strictly_or_not_at_all() {
+        let _one = one();
         let user = "olivia@example.test";
         assert_eq!(sessions_in(b"username\t#\tservice\t(pids)\t(ips)\n", user), Some(0));
         assert_eq!(sessions_in(b"username\t#\tservice\t(pids)\t(ips)\nolivia@example.test\t2\timap\t(41 42)\t(192.0.2.40)\nolivia@example.test\t1\tlmtp\t(43)\t()\n", user), Some(3));
@@ -669,7 +770,7 @@ mod tests {
 
         // The agent of a store whose commands can not be run (there is no doveadm here): no count and no verdict, for
         // either verb, although the program runs the revision in force.
-        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None };
+        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None };
         let mut agent = volume_of(&DOVECOT);
         let (good, part) = files(&[("dovecot.conf", "protocols = imap\n")]);
         agent.stage(1, &hash('1'), &part, &good).expect("staged");
@@ -709,5 +810,105 @@ mod tests {
         places.pop();
         assert!(Place::take(&held, CONNECTIONS_MOST).is_some(), "a place that was given back was not given again");
         assert_eq!(held.load(Ordering::SeqCst), CONNECTIONS_MOST - 1, "the place taken in the line above was not given back when it was dropped");
+    }
+
+    /// The filter is told to read its configuration by a signal. That the signal was delivered is not taken as done:
+    /// the agent waits to see a worker the main process did not have before.
+    #[test]
+    fn a_signalled_program_has_reloaded_only_when_it_shows_new_workers() {
+        let _one = one();
+        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None };
+        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None };
+        let (files, part) = files(&[("main.cf", "a = 1\n")]);
+        for (program, expected) in [(&WORKERS, true), (&DEAF, false)] {
+            let mut agent = volume_of(program);
+            agent.stage(1, &hash('1'), &part, &files).expect("staged");
+            agent.switch(1, &hash('1')).expect("the program starts");
+            let main = agent.child.expect("a program");
+            // The stand-in has its first worker once it listens for the signal.
+            let waited = Instant::now();
+            while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
+            assert_eq!(agent.reloaded(main, Duration::from_secs(if expected { 20 } else { 2 })), expected, "{}", program.name);
+            end(&mut agent);
+        }
+    }
+
+    /// E-7. An agent can be stopped at any moment of a stage or a switch; its workload ends with it. Whatever it left
+    /// in the volume, the agent that starts next runs one whole revision, the one before or the new one, or nothing,
+    /// and reports that.
+    #[test]
+    fn an_agent_stopped_at_any_step_starts_again_with_one_whole_revision() {
+        let _one = one();
+        const WHOLE: Program = Program { name: "whole", start: &["sh", "-c", "test -f /tmp/fp-agent-test-whole/current/whole/loadable && exec sleep 600"], checks: &[],
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None };
+        fn again(mut agent: Agent) -> Agent {
+            stopped(&mut agent);
+            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0 };
+            next.begin().expect("the agent starts");
+            next
+        }
+        let whole = |agent: &Agent, revision: u64, what: &str| {
+            let state = agent.state();
+            assert_eq!((numbers(&state), state.running, state.intact), ((Some(revision), Some(revision)), true, true), "{what}");
+            assert!(!agent.root.join(SWITCHING).exists() && !agent.root.join("current.next").exists(), "{what}: the volume still says a switch is under way");
+            assert!(fs::read_dir(agent.revisions()).expect("revisions").flatten().all(|entry| !entry.file_name().to_string_lossy().starts_with('.')), "{what}: a half-written revision is still there");
+            state
+        };
+        let link = |agent: &Agent, revision: u64, byte: char| assert!(agent.point(Some(Path::new(&format!("{revision}-{}", hash(byte))))));
+        let mark = |agent: &Agent, revision: u64, byte: char| fs::write(agent.root.join(SWITCHING), format!("{revision}-{}\n", hash(byte))).expect("the mark");
+        let (first, part) = files(&[("main.cf", "a = 1\n"), ("loadable", "")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n"), ("loadable", "")]);
+        let (broken, third) = files(&[("main.cf", "a = 3\n")]);
+        let mut agent = volume_of(&WHOLE);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+
+        // Stopped while a revision was written or checked: what was written is gone, and was never staged.
+        let incoming = agent.revisions().join(format!(".incoming-2-{}", hash('2')));
+        fs::create_dir_all(incoming.join("whole")).expect("a directory");
+        fs::write(incoming.join("whole/main.cf"), "a = ").expect("half a file");
+        symlink("revisions/nothing", agent.root.join("current.next")).expect("a link that was being made");
+        let agent = again(agent);
+        assert!(whole(&agent, 1, "stopped during a stage").staged.is_empty());
+
+        // Stopped after the stage, before the switch: the one before runs, the new one is there to switch to.
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        let agent = again(agent);
+        assert_eq!(whole(&agent, 1, "stopped after a stage").staged.iter().map(|named| named.revision).collect::<Vec<u64>>(), [2]);
+
+        // Stopped in a switch before the link moved.
+        mark(&agent, 1, '1');
+        let agent = again(agent);
+        whole(&agent, 1, "stopped in a switch before the link moved");
+
+        // Stopped after the link moved, before the program read the revision: it starts with the new one, whole.
+        mark(&agent, 1, '1');
+        link(&agent, 2, '2');
+        let agent = again(agent);
+        whole(&agent, 2, "stopped in a switch after the link moved");
+
+        // The same with a revision the program does not take: the one before is put back, as the switch would have done.
+        agent.stage(3, &hash('3'), &third, &broken).expect("staged");
+        mark(&agent, 2, '2');
+        link(&agent, 3, '3');
+        let agent = again(agent);
+        whole(&agent, 2, "stopped in a switch to a revision the program does not take");
+
+        // Stopped while the one before was being put back: the link is back already.
+        mark(&agent, 2, '2');
+        let agent = again(agent);
+        whole(&agent, 2, "stopped while the revision before was put back");
+
+        // The program does not take the revision in force and the one before is gone: nothing runs, and the agent says so.
+        mark(&agent, 1, '1');
+        link(&agent, 3, '3');
+        fs::remove_dir_all(agent.revisions().join(format!("1-{}", hash('1')))).expect("the first revision is removed");
+        let mut agent = again(agent);
+        let state = agent.state();
+        assert_eq!((numbers(&state), state.running), ((None, Some(3)), false), "a program that runs nothing is reported as running a revision");
+        // And it takes a revision again when it is asked to.
+        agent.switch(2, &hash('2')).expect("the program starts with a revision it takes");
+        whole(&agent, 2, "switched after a start with nothing running");
+        end(&mut agent);
     }
 }
