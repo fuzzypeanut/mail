@@ -216,13 +216,15 @@ impl EngineA {
         act(&mut model)?;
         let rendered = render::render(&model.settings(&self.binding, self.limits).map_err(refused)?).map_err(refused)?;
         let hash = rendered.hash();
+        // What Mail rendered for this change: the hosting layer confirms the change by this hash, not by a number.
+        let acknowledged = content(&hash);
         // A change that renders to the same bytes (a domain that is not verified yet is not hosted) is in force already.
-        if let Some((number, active)) = &inner.active { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active }) } }
+        if let Some((number, active)) = &inner.active { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) } }
         inner.number += 1;
         let number = inner.number;
         match self.binding.apply(number, &rendered).await {
-            Applied::Active => { inner.model = model; self.settled(inner, number, hash).await; Ok(Change { revision: number, state: RevisionState::Active }) }
-            Applied::Pending => { inner.model = model; inner.pending = Some((number, hash)); Ok(Change { revision: number, state: RevisionState::Pending }) }
+            Applied::Active => { inner.model = model; self.settled(inner, number, hash).await; Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) }
+            Applied::Pending => { inner.model = model; inner.pending = Some((number, hash)); Ok(Change { revision: number, state: RevisionState::Pending, hash: acknowledged }) }
             Applied::Refused => Err(Refusal::Unavailable),
         }
     }

@@ -223,8 +223,19 @@ impl Refusal {
 pub enum RevisionState { Active, Pending }
 
 /// The configuration revision a change made. It is in force only once `state` is active: pending never counts.
+/// `hash` is the content hash of that revision as the engine made it for this change, the one its parts report in
+/// `Status` once they run it. It is how Mail tells this revision from any other with a number as high; an engine that
+/// gives none can not have a change confirmed by its number. It is not part of the serialized answer (contract 1.0.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Change { pub revision: u64, pub state: RevisionState }
+pub struct Change { pub revision: u64, pub state: RevisionState, #[serde(skip)] pub hash: Option<[u8; 32]> }
+
+/// A content hash as `PartStatus::hash` gives it: 64 hexadecimal digits, lower case. Anything else is no hash.
+pub fn content(hash: &str) -> Option<[u8; 32]> {
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) { return None }
+    let mut bytes = [0u8; 32];
+    for (at, byte) in bytes.iter_mut().enumerate() { *byte = u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16).ok()? }
+    Some(bytes)
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

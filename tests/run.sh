@@ -209,7 +209,7 @@ hosting_ran() {
 }
 mkdir "$root/dovecot-exchange"
 chmod 0777 "$root/dovecot-exchange"
-hosting_ran 7 hosting -- --ignored --skip pinned_dovecot
+hosting_ran 9 hosting -- --ignored --skip pinned_dovecot
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
 engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
@@ -224,7 +224,7 @@ for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_orga
     if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
 done
 [ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
-echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), a refusal writes nothing, one audit record without content for each operation (E-17), revocation through the engine (E-16), pending never active, nothing without an engine (E-1), and migration 0016 over the earlier schema; the runtime role can not change the hosting schema'
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), a refusal writes nothing, one audit record without content for each operation (E-17), revocation through the engine (E-16), pending never active, a change in force only by the generation acknowledged for it, nothing without an engine (E-1), and migration 0016 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1

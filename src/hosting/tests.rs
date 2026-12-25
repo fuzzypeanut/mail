@@ -84,12 +84,22 @@ async fn delivered(engine: &dyn Engine, recipients: &[String], subject: &str, bo
 
 /// An engine that is the test double, slowed down on request: its changes stay pending until released, and it can
 /// stop answering revocations.
-struct Lagging { inner: Double, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool }
+/// It can also report a generation a test names instead of its own (`says`: the number and the content hash of every
+/// part), and let another organization's change overtake one change before Mail asks for the status (`overtaken`).
+struct Lagging { inner: Double, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool, says: std::sync::Mutex<Option<(u64, String)>>,
+    overtaken: std::sync::Mutex<Option<(Checked, Domain)>> }
+/// The content hash the test double reports for a revision of its own.
+fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
-    fn new() -> Lagging { Lagging { inner: Double::new(), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false) } }
+    fn new() -> Lagging {
+        Lagging { inner: Double::new(), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), says: Default::default(), overtaken: Default::default() }
+    }
+    fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
     fn lag<'a>(&'a self, asked: Asked<'a, Change>) -> Asked<'a, Change> {
         Box::pin(async move {
             let change = asked.await?;
+            let overtaking = self.overtaken.lock().unwrap().take();
+            if let Some((who, domain)) = overtaking { self.inner.domain_add(&who, &domain).await.expect("the change that overtakes"); }
             if self.pending.load(Ordering::SeqCst) { return Ok(Change { state: RevisionState::Pending, ..change }) }
             self.held.store(change.revision, Ordering::SeqCst);
             Ok(change)
@@ -132,7 +142,12 @@ impl Engine for Lagging {
                 let held = self.held.load(Ordering::SeqCst);
                 status.pending_revision = Some(status.active_revision);
                 status.active_revision = held;
-                status.parts = status.parts.into_iter().map(|part| PartStatus { revision: held, ..part }).collect();
+                status.parts = status.parts.into_iter().map(|part| PartStatus { revision: held, hash: content(held), ..part }).collect();
+            }
+            if let Some((number, hash)) = self.says.lock().unwrap().clone() {
+                status.active_revision = number;
+                status.pending_revision = None;
+                status.parts = status.parts.into_iter().map(|part| PartStatus { revision: number, hash: hash.clone(), ..part }).collect();
             }
             Ok(status)
         })
@@ -217,12 +232,32 @@ fn a_revision_is_in_force_only_when_every_part_runs_it() {
             .map(|(part, revision)| PartStatus { part, healthy: true, revision, hash: String::new() }).collect(),
     };
     assert!(in_force(&status(4, None, [4, 4, 4], true), 4));
-    assert!(in_force(&status(5, None, [5, 5, 5], true), 4));
     assert!(in_force(&status(4, Some(5), [4, 4, 4], true), 4));
+    assert!(!in_force(&status(5, None, [5, 5, 5], true), 4), "a higher number is another revision");
     assert!(!in_force(&status(3, None, [3, 3, 3], true), 4), "an older revision is active");
     assert!(!in_force(&status(3, Some(4), [3, 3, 3], true), 4), "pending is not in force");
     assert!(!in_force(&status(4, None, [4, 3, 4], true), 4), "one part runs another revision");
     assert!(!in_force(&status(4, None, [4, 4, 4], false), 4), "the engine is not healthy");
+}
+
+#[test]
+fn a_generation_is_one_number_and_one_content_hash_on_every_part() {
+    let status = |active: u64, parts: [(u64, &str); 3]| Status {
+        interface: crate::engine::VERSION.into(), engine: Description { name: "test-double".into(), version: "1".into() }, healthy: true, active_revision: active,
+        pending_revision: None, queue: 0,
+        parts: [crate::engine::Part::Transport, crate::engine::Part::Store, crate::engine::Part::Filter].into_iter().zip(parts)
+            .map(|(part, (revision, hash))| PartStatus { part, healthy: true, revision, hash: hash.to_owned() }).collect(),
+    };
+    let (first, second) = ("ab".repeat(32), "cd".repeat(32));
+    assert_eq!(generation(&status(4, [(4, &first), (4, &first), (4, &first)])), Some((4, [0xab; 32])));
+    assert_eq!(generation(&status(4, [(4, &first), (4, &second), (4, &first)])), None, "one part runs other content under the same number");
+    assert_eq!(generation(&status(4, [(4, &first), (3, &first), (4, &first)])), None, "one part runs another revision");
+    for hash in ["", "ab", &"zz".repeat(32), &"ab".repeat(33), &"AB".repeat(31)] {
+        assert_eq!(generation(&status(4, [(4, hash), (4, hash), (4, hash)])), None, "{hash:?} is not a content hash");
+    }
+    let mut unhealthy = status(4, [(4, &first), (4, &first), (4, &first)]);
+    unhealthy.healthy = false;
+    assert_eq!(generation(&unhealthy), None);
 }
 
 /// Every operation of the layer, asked with input that would be refused for other reasons too.
@@ -689,4 +724,100 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(digests().await, before);
     db.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&owner).await.expect("the schema dropped");
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_is_in_force_only_by_the_generation_acknowledged_for_it_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let numbers = |revisions: Revisions| (revisions.target.map(|r| r.revision), revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision));
+    let recorded = || async {
+        sqlx::query_as::<_, (String, Option<i64>, Option<String>)>("SELECT state, engine_revision, encode(engine_hash, 'hex') FROM hosting_revision WHERE organization=$1 ORDER BY revision")
+            .bind(&first.name).fetch_all(&db).await.unwrap()
+    };
+    let (_, change) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
+    assert_eq!(change, Changed { revision: 1, state: RevisionState::Active });
+    // What is recorded is the generation: the engine's number for the change and the content hash every part reported.
+    assert_eq!(recorded().await, [("active".to_owned(), Some(1), Some(content(1)))]);
+
+    // Two changes that the engine takes and does not put in force: its revisions 2 and 3.
+    engine.pending.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await, Ok(Changed { revision: 2, state: RevisionState::Pending }));
+    let (_, change) = hosting.mailbox_create(&first.who, &format!("olivia@{}", first.domain), first.member).await.unwrap();
+    assert_eq!(change, Changed { revision: 3, state: RevisionState::Pending });
+    engine.pending.store(false, Ordering::SeqCst);
+    let unproven = [("active".to_owned(), Some(1), Some(content(1))), ("pending".to_owned(), Some(2), Some(content(2))), ("pending".to_owned(), Some(3), Some(content(3)))];
+
+    // The engine reports a higher number with content Mail never had acknowledged. That is no proof of either change.
+    engine.say(Some((9, "ab".repeat(32))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    assert_eq!(recorded().await, unproven);
+    // The number of the later change with other content is no proof either, and neither is a hash that is no hash.
+    for other in ["cd".repeat(32), String::new(), content(2)] {
+        engine.say(Some((3, other)));
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    }
+    assert_eq!(recorded().await, unproven);
+
+    // The engine acknowledges one of the two competing changes, the earlier one. Only that one is in force.
+    engine.say(Some((2, content(2))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    let states = || async { recorded().await.into_iter().map(|(state, _, _)| state).collect::<Vec<_>>() };
+    assert_eq!(states().await, ["active", "active", "pending"]);
+    // A higher number with other content says nothing about what was acknowledged, either way.
+    engine.say(Some((3, "cd".repeat(32))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    // The acknowledged number with other content: the engine does not run what it acknowledged. Not in force any more.
+    engine.say(Some((2, "cd".repeat(32))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    engine.say(Some((2, content(2))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+
+    // The engine goes backwards, to the generation before: the change it had acknowledged is no longer in force.
+    engine.say(Some((1, content(1))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    assert_eq!(states().await, ["active", "pending", "pending"]);
+    // The later generation in force, as acknowledged, proves the later change, and the earlier one with it: Mail's own
+    // record holds that generation for a later revision of this organization.
+    engine.say(Some((3, content(3))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), None, Some(3)));
+    assert_eq!(states().await, ["active", "active", "active"]);
+    // Backwards behind all of it, and forwards again one generation: each time exactly what is proven, no more.
+    engine.say(Some((1, content(1))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(1)));
+    engine.say(Some((2, content(2))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    // No generation at all (the parts disagree) changes nothing.
+    engine.say(Some((3, String::new())));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), Some(2)));
+    engine.say(None);
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), None, Some(3)));
+    assert_eq!(recorded().await, [("active".to_owned(), Some(1), Some(content(1))), ("active".to_owned(), Some(2), Some(content(2))), ("active".to_owned(), Some(3), Some(content(3)))]);
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_overtaken_by_another_is_not_in_force_by_the_others_revision_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    let numbers = |revisions: Revisions| (revisions.target.map(|r| r.revision), revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision));
+    // Two changes race: the engine answers the first organization's change with its revision 1, and before Mail asks
+    // for the status another change has made revision 2. The engine acknowledges the other one's revision.
+    *engine.overtaken.lock().unwrap() = Some((Checked::synthetic(&second.name, Uuid::new_v4()), Domain::parse(&second.domain).unwrap()));
+    let (_, change) = hosting.domain_add(&first.who, &first.domain).await.unwrap();
+    assert_eq!(change, Changed { revision: 1, state: RevisionState::Pending }, "a higher revision in force was taken for this change");
+    assert_eq!(engine.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision, 2);
+    // Asking again does not make it so: revision 2 is not one Mail had acknowledged for this organization.
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(1), Some(1), None));
+    // The organization's next change is acknowledged at its own generation, which Mail records, and which the engine
+    // made from the one before: that proves the overtaken change too.
+    assert_eq!(hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await, Ok(Changed { revision: 2, state: RevisionState::Active }));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(2), Some(1), None), "a change is confirmed only when Mail asks");
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(2), None, Some(2)));
+    let recorded: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as("SELECT state, engine_revision, encode(engine_hash, 'hex') FROM hosting_revision WHERE organization=$1 ORDER BY revision")
+        .bind(&first.name).fetch_all(&db).await.unwrap();
+    assert_eq!(recorded, [("active".to_owned(), Some(1), Some(content(1))), ("active".to_owned(), Some(3), Some(content(3)))], "each keeps the generation acknowledged for it");
 }

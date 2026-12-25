@@ -115,3 +115,11 @@ CREATE INDEX hosted_delivery_mailbox ON hosted_delivery (organization, mailbox_i
 -- The audit record of an engine operation also names the configuration revision (PRD 0093, "Audit"). Earlier records
 -- and those of every other operation have none.
 ALTER TABLE mail_audit ADD COLUMN revision bigint;
+
+-- Review of the hosting state (PRD 0093, the acknowledgement of a revision). The statements from here on were added
+-- after the tables above and change nothing in them but what they name.
+
+-- The generation an engine acknowledged for a revision: its own number (engine_revision, above) and the content hash of
+-- the revision it made for that change. A revision is active only while every part of the engine reports that number
+-- with that hash in force, or a later pair in this organization's own record. A higher number alone proves nothing.
+ALTER TABLE hosting_revision ADD COLUMN engine_hash bytea CHECK (octet_length(engine_hash) = 32);

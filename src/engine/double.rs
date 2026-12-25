@@ -53,6 +53,9 @@ struct State {
 
 pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault> }
 
+/// The content hash the double reports for a revision. It holds no configuration, so the hash is of the number.
+pub fn hash_of(revision: u64) -> String { Sha256::digest(revision.to_be_bytes()).iter().map(|byte| format!("{byte:02x}")).collect() }
+
 fn hashed(salt: &[u8; 16], secret: &Credential) -> Vec<u8> {
     Sha256::new().chain_update(salt).chain_update(secret.expose().as_bytes()).finalize().to_vec()
 }
@@ -61,7 +64,8 @@ impl State {
     fn changed(&mut self, fault: Option<Fault>) -> Change {
         self.revision += 1;
         // The faulty double answers with a revision that status never reports.
-        Change { revision: self.revision + u64::from(fault == Some(Fault::ReportsPendingAsActive)), state: RevisionState::Active }
+        let revision = self.revision + u64::from(fault == Some(Fault::ReportsPendingAsActive));
+        Change { revision, state: RevisionState::Active, hash: content(&hash_of(revision)) }
     }
     fn domain(&mut self, who: &Checked, domain: &Domain) -> Result<&mut Hosted, Refusal> {
         self.domains.get_mut(domain).filter(|hosted| who.covers(Scope::Organization(&hosted.organization))).ok_or(Refusal::NotFound)
@@ -137,7 +141,7 @@ impl Double {
     }
     fn change<'a>(&'a self, operation: Operation, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
         let fault = self.fault;
-        self.ask(operation, |state| Change { revision: state.revision, state: RevisionState::Active }, move |state| { act(state)?; Ok(state.changed(fault)) })
+        self.ask(operation, |state| Change { revision: state.revision, state: RevisionState::Active, hash: content(&hash_of(state.revision)) }, move |state| { act(state)?; Ok(state.changed(fault)) })
     }
 
     /// What the contract's witness sees: the folder a delivery is in, read from the mailbox itself.
@@ -338,7 +342,7 @@ impl Engine for Double {
     fn status<'a>(&'a self, _reach: Reach<'a>) -> Asked<'a, Status> {
         let description = self.describe();
         self.ask(Operation::Status, |_| unreachable!("every engine reports status"), move |state| {
-            let hash = Sha256::digest(state.revision.to_be_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let hash = hash_of(state.revision);
             Ok(Status { interface: VERSION.into(), engine: description, healthy: true, active_revision: state.revision, pending_revision: None,
                 parts: [Part::Transport, Part::Store, Part::Filter].into_iter()
                     .map(|part| PartStatus { part, healthy: true, revision: state.revision, hash: hash.clone() }).collect(),

@@ -12,8 +12,13 @@
 //! - A change writes its rows, its configuration revision and its one audit record in one transaction, and asks the
 //!   engine before that transaction commits. A refusal, by Mail or by the engine, rolls all of it back: nothing is
 //!   written and no revision changes.
-//! - A revision is recorded as active only when the engine answered active and its status agrees. Pending never
-//!   counts as in force (`Revisions`).
+//! - Each revision records the generation the engine acknowledged for it: the engine's own number for the change and
+//!   the content hash of the revision that was made for it (`engine::Change`). The revision is active only while the
+//!   engine's status shows in force, on every part, exactly that number with exactly that hash (`generation`,
+//!   `proven`). A higher number alone proves nothing. A later generation counts only if Mail's own ordered record of
+//!   this organization's revisions holds that number and hash for a later revision of the same organization. An engine
+//!   that reports a number with other content, or goes back behind what it acknowledged, takes the revision out of
+//!   force again. Pending never counts as in force (`Revisions`).
 //! - A revocation is different on purpose: Mail records it and refuses the credential itself even when the engine can
 //!   not confirm it, and says so (`Revoked::confirmed`). Only the engine's confirmation counts as revoked (E-16).
 //! - An audit record holds who, the kind of change, the identifier of the domain or mailbox, the revision and the
@@ -34,7 +39,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use crate::{App, Fault, secret::{Credential, Sealer}};
-use crate::engine::{Address, Change, Checked, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
+use crate::engine::{Address, Change, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
     SignIn, Status};
 
 #[cfg(test)]
@@ -126,6 +131,7 @@ struct Open<'a> { tx: Transaction<'static, Postgres>, engine: &'a dyn Engine, ch
 
 fn stored(value: u64) -> Result<i64, Refused> { i64::try_from(value).map_err(|_| Refused::Because(Refusal::Unavailable)) }
 fn number(value: i64) -> u64 { u64::try_from(value).unwrap_or_default() }
+fn number_of(value: i64) -> u64 { number(value) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
 /// A unique index refused the row: the name, address or identifier is taken.
 fn taken_error(error: sqlx::Error) -> Refused {
@@ -198,36 +204,91 @@ async fn content_hash(db: &mut sqlx::PgConnection, organization: &str) -> Result
 
 fn state_name(state: RevisionState) -> &'static str { match state { RevisionState::Active => "active", RevisionState::Pending => "pending" } }
 
-/// Whether the engine's status shows this revision of its own in force on every part.
+/// Whether the engine's status shows exactly this revision of its own in force on every part. A higher number is
+/// another revision, and says nothing about this one.
 fn in_force(status: &Status, engine_revision: u64) -> bool {
-    status.healthy && status.active_revision >= engine_revision && status.pending_revision.is_none_or(|pending| pending > engine_revision)
-        && status.parts.iter().all(|part| part.healthy && part.revision == status.active_revision)
+    status.healthy && status.active_revision == engine_revision && status.pending_revision.is_none_or(|pending| pending > engine_revision)
+        && !status.parts.is_empty() && status.parts.iter().all(|part| part.healthy && part.revision == status.active_revision)
+}
+
+/// The generation an engine's status shows in force: its number and the one content hash that every part reports for
+/// it. None while the parts disagree, a part is unhealthy or a hash is not 32 bytes in hexadecimal.
+fn generation(status: &Status) -> Option<(u64, [u8; 32])> {
+    if !in_force(status, status.active_revision) { return None }
+    let hash = &status.parts.first()?.hash;
+    if !status.parts.iter().all(|part| &part.hash == hash) { return None }
+    Some((status.active_revision, content(hash)?))
+}
+
+/// What a generation in force proves about a change. `acknowledged` is what the engine answered for the change: its
+/// own number for it and the content hash of the revision it made for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proven {
+    /// The engine runs exactly the revision it acknowledged for the change: the same number and the same content hash.
+    Exact,
+    /// The engine runs a later generation that Mail's ordered record of the organization holds, number and hash, as
+    /// acknowledged for a later revision of the same organization. That later desired state includes this change,
+    /// and an engine makes each revision from the one before.
+    Superseded,
+    No,
+}
+
+/// Compares a generation in force with what the engine acknowledged for one revision of the organization and with
+/// Mail's ordered record of the organization's revisions. A higher number is never enough: the number and the hash
+/// must be the change's own, or those Mail recorded for a later revision.
+async fn proven(db: &mut sqlx::PgConnection, organization: &str, revision: i64, acknowledged: (u64, Option<[u8; 32]>), generation: Option<&(u64, [u8; 32])>) -> Result<Proven, Refused> {
+    let Some((number, hash)) = generation else { return Ok(Proven::No) };
+    if *number == acknowledged.0 { return Ok(if acknowledged.1.as_ref() == Some(hash) { Proven::Exact } else { Proven::No }) }
+    if *number < acknowledged.0 { return Ok(Proven::No) }
+    let recorded: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_revision WHERE organization=$1 AND revision>$2 AND engine_revision=$3 AND engine_hash=$4)")
+        .bind(organization).bind(revision).bind(stored(*number)?).bind(hash.as_slice()).fetch_one(&mut *db).await?;
+    Ok(if recorded { Proven::Superseded } else { Proven::No })
+}
+
+/// Records as active each pending revision of the organization that the generation in force proves. And the other
+/// way: a revision recorded as active whose own generation is ahead of the one in force, or has the number in force
+/// with other content, is not in force any more and is pending again.
+async fn settle_pending(db: &mut sqlx::PgConnection, organization: &str, generation: Option<&(u64, [u8; 32])>) -> Result<(), Refused> {
+    let Some((number, hash)) = generation else { return Ok(()) };
+    sqlx::query("UPDATE hosting_revision SET state='pending', activated_at=NULL WHERE organization=$1 AND state='active' AND engine_hash IS NOT NULL
+        AND (engine_revision>$2 OR (engine_revision=$2 AND engine_hash<>$3))").bind(organization).bind(stored(*number)?).bind(hash.as_slice()).execute(&mut *db).await?;
+    let pending: Vec<(i64, i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT revision, engine_revision, engine_hash FROM hosting_revision
+        WHERE organization=$1 AND state='pending' AND engine_revision IS NOT NULL ORDER BY revision FOR UPDATE").bind(organization).fetch_all(&mut *db).await?;
+    for (revision, engine_revision, engine_hash) in pending {
+        let acknowledged = (number_of(engine_revision), engine_hash.and_then(|hash| <[u8; 32]>::try_from(hash).ok()));
+        if proven(&mut *db, organization, revision, acknowledged, generation).await? == Proven::No { continue }
+        sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2 AND state='pending'")
+            .bind(organization).bind(revision).execute(&mut *db).await?;
+    }
+    Ok(())
 }
 
 impl Open<'_> {
-    /// What the engine's answer to a change counts for. Active only if its status agrees; anything else is pending.
-    async fn settled(&self, change: Change) -> (&'static str, Option<u64>) {
-        let agreed = change.state == RevisionState::Active
-            && self.engine.status(Reach::Organization(self.checked)).await.is_ok_and(|status| in_force(&status, change.revision));
-        (if agreed { "active" } else { "pending" }, Some(change.revision))
+    /// What the engine's answer to a change counts for. Active only if the engine said so and its status shows in
+    /// force exactly the generation it acknowledged for this change; anything else is pending.
+    async fn settled(&mut self, change: Change) -> &'static str {
+        if change.state != RevisionState::Active { return "pending" }
+        let generation = self.engine.status(Reach::Organization(self.checked)).await.ok().as_ref().and_then(generation);
+        if generation.is_some_and(|(number, hash)| number == change.revision && change.hash == Some(hash)) { "active" } else { "pending" }
     }
 
     /// Records the next revision of the organization from what its tables say now.
-    async fn revise(&mut self, operation: &str, state: &'static str, engine_revision: Option<u64>) -> Result<i64, Refused> {
+    async fn revise(&mut self, operation: &str, state: &'static str, acknowledged: Option<Change>) -> Result<i64, Refused> {
         let hash = content_hash(&mut self.tx, self.checked.organization()).await?;
         let revision: i64 = sqlx::query_scalar("UPDATE hosting_organization SET revision=revision+1 WHERE organization=$1 RETURNING revision")
             .bind(self.checked.organization()).fetch_one(&mut *self.tx).await?;
-        sqlx::query("INSERT INTO hosting_revision (organization,revision,state,content_hash,engine_revision,operation,activated_at)
-            VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $3='active' THEN clock_timestamp() END)")
-            .bind(self.checked.organization()).bind(revision).bind(state).bind(hash).bind(engine_revision.map(stored).transpose()?).bind(operation)
+        sqlx::query("INSERT INTO hosting_revision (organization,revision,state,content_hash,engine_revision,operation,activated_at,engine_hash)
+            VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $3='active' THEN clock_timestamp() END,$7)")
+            .bind(self.checked.organization()).bind(revision).bind(state).bind(hash).bind(acknowledged.map(|change| stored(change.revision)).transpose()?).bind(operation)
+            .bind(acknowledged.and_then(|change| change.hash).map(|hash| hash.to_vec()))
             .execute(&mut *self.tx).await?;
         Ok(revision)
     }
 
     /// The end of an accepted change: its revision, its one audit record and the commit.
     async fn changed(mut self, action: &'static str, target: Uuid, change: Change) -> Result<Changed, Refused> {
-        let (state, engine_revision) = self.settled(change).await;
-        let revision = self.revise(action, state, engine_revision).await?;
+        let state = self.settled(change).await;
+        let revision = self.revise(action, state, Some(change)).await?;
         audit(&mut *self.tx, self.checked, action, Some(target), state, Some(revision)).await?;
         self.tx.commit().await?;
         Ok(Changed { revision: number(revision), state: if state == "active" { RevisionState::Active } else { RevisionState::Pending } })
@@ -499,19 +560,13 @@ impl<'a> Hosting<'a> {
         Ok(revisions(self.db, who.proof.organization()).await?)
     }
 
-    /// Asks the engine's status and records as active each pending revision that it shows in force. A target revision
-    /// is never confirmed this way: only what recorded it can.
+    /// Asks the engine's status and records as active each pending revision that the generation in force proves
+    /// (`proven`), and as pending again each one the engine has gone back behind. A target revision is never confirmed
+    /// this way: only what recorded it can.
     pub async fn revisions_confirm(&self, who: &'a Admitted) -> Result<Revisions, Refused> {
         let mut open = self.open(who).await?;
         let status = open.engine.status(Reach::Organization(open.checked)).await?;
-        let pending: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT revision, engine_revision FROM hosting_revision WHERE organization=$1 AND state='pending'
-            ORDER BY revision FOR UPDATE").bind(open.checked.organization()).fetch_all(&mut *open.tx).await?;
-        for (revision, engine_revision) in pending {
-            if engine_revision.is_some_and(|engine_revision| in_force(&status, number(engine_revision))) {
-                sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2")
-                    .bind(open.checked.organization()).bind(revision).execute(&mut *open.tx).await?;
-            }
-        }
+        settle_pending(&mut open.tx, open.checked.organization(), generation(&status).as_ref()).await?;
         let now = revisions(&mut *open.tx, open.checked.organization()).await?;
         let settled = now.active == now.target;
         audit(&mut *open.tx, open.checked, "hosting.revision.confirm", None, if settled { "active" } else { "pending" },
