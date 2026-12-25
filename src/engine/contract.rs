@@ -236,12 +236,12 @@ pub async fn run_all(engine: &dyn Engine, witness: &dyn Witness) -> Result<Repor
     let unsupported = engine.unsupported();
     let required: Vec<Operation> = serde_json::from_value(definition["required"].clone()).expect("required operations");
     if let Some(missing) = required.iter().find(|operation| unsupported.contains(operation)) { return Err(format!("the engine does not support {missing:?}, which every engine must")) }
-    let mut actors = Actors { organizations: BTreeMap::new(), server: ServerChecked { actor: Uuid::nil() } };
+    let mut actors = Actors { organizations: BTreeMap::new(), server: ServerChecked::synthetic(Uuid::nil()) };
     for (name, actor) in fixtures["actors"].as_object().expect("actors") {
         let id = actor["actor"].as_str().and_then(|id| id.parse().ok()).expect("an actor's identifier");
         match actor["organization"].as_str() {
-            Some(organization) => { actors.organizations.insert(name.clone(), Checked { organization: organization.to_owned(), actor: id }); }
-            None => actors.server = ServerChecked { actor: id },
+            Some(organization) => { actors.organizations.insert(name.clone(), Checked::synthetic(organization, id)); }
+            None => actors.server = ServerChecked::synthetic(id),
         }
     }
     let secrets: Vec<String> = serde_json::from_value(fixtures["secrets"].clone()).expect("secrets");

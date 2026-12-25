@@ -263,7 +263,7 @@ async fn without_an_engine_every_operation_is_refused_alike_and_the_database_is_
     let double = Double::new();
     assert_eq!(Hosting::new(&nowhere, Some(&double), &sealer).domain_add(&who, "example.test").await, Err(because(Refusal::Unavailable)));
     // And the engine was not asked for anything either: Mail's database comes first.
-    assert_eq!(double.status(Reach::Organization(&Checked::after(who.actor()))).await.unwrap().active_revision, 0);
+    assert_eq!(double.status(Reach::Organization(who.proof())).await.unwrap().active_revision, 0);
 }
 
 const DATABASE: &str = "needs the PostgreSQL of tests/run.sh";
@@ -441,7 +441,7 @@ async fn every_accepted_operation_writes_one_audit_record_without_content() {
     let (db, sealer, double) = (database().await, sealer(), Double::new());
     let hosting = Hosting::new(&db, Some(&double), &sealer);
     let first = organization(&db, "example.test").await;
-    let admin = first.who.actor().id;
+    let admin = first.who.actor();
     let mut expected: Vec<Record> = Vec::new();
     macro_rules! audited {
         ($action:expr, $target:expr, $outcome:expr, $revision:expr) => {
@@ -523,10 +523,10 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
     let first = organization(&db, "example.test").await;
     let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
-    let checked = Checked::after(first.who.actor());
+    let checked = first.who.proof();
     let secret = sealer.open(&issued.sealed, &first.name, first.member, mailbox.0).expect("the sealed credential");
     // What the engine itself says, asked directly with the secret: Mail's own refusal is not the evidence here.
-    let engine_accepts = || async { engine.credential_check(&checked, mailbox, &secret).await.unwrap().accepted };
+    let engine_accepts = || async { engine.credential_check(checked, mailbox, &secret).await.unwrap().accepted };
     let recorded = || async {
         sqlx::query_as::<_, (bool, Option<Uuid>, bool, Option<i64>)>("SELECT revoked_at IS NOT NULL, revoked_by, confirmed_at IS NOT NULL, revoked_revision FROM hosted_credential WHERE id=$1")
             .bind(issued.credential.0).fetch_one(&db).await.unwrap()
@@ -538,7 +538,7 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     // but it is not confirmed, its revision is a target only and the revision in force does not move.
     engine.deaf.store(true, Ordering::SeqCst);
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: false, revision: 5 }));
-    assert_eq!(recorded().await, (true, Some(first.who.actor().id), false, Some(5)));
+    assert_eq!(recorded().await, (true, Some(first.who.actor()), false, Some(5)));
     assert!(!hosting.credential_check(&first.who, mailbox.0, issued.credential.0, &issued.sealed).await.unwrap().accepted, "Mail acts first");
     assert!(engine_accepts().await, "the engine was not reached, which is why this is not confirmed");
     assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap(), [HostedCredential { id: issued.credential, revoked: Some(false) }]);
@@ -557,7 +557,7 @@ async fn a_revocation_is_recorded_and_takes_effect_through_the_engine() {
     engine.deaf.store(false, Ordering::SeqCst);
     let audits_before = audits(&db, &first.name).await.len();
     assert_eq!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await, Ok(Revoked { confirmed: true, revision: 5 }));
-    assert_eq!(recorded().await, (true, Some(first.who.actor().id), true, Some(5)));
+    assert_eq!(recorded().await, (true, Some(first.who.actor()), true, Some(5)));
     assert!(!engine_accepts().await, "the revocation took effect at the engine");
     assert_eq!(hosting.credentials(&first.who, mailbox.0).await.unwrap(), [HostedCredential { id: issued.credential, revoked: Some(true) }]);
     let revisions = hosting.revisions(&first.who).await.unwrap();

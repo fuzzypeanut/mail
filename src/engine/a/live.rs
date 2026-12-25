@@ -35,7 +35,7 @@ async fn database() -> PgPool {
     sqlx::migrate!().run(&db).await.expect("Mail's migrations");
     db
 }
-fn checked(organization: &str) -> Checked { Checked { organization: organization.to_owned(), actor: Uuid::new_v4() } }
+fn checked(organization: &str) -> Checked { Checked::synthetic(organization, Uuid::new_v4()) }
 fn message(from: &str, subject: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: undisclosed-recipients:;\r\nSubject: {subject}\r\nMessage-ID: <{}@live.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n", Uuid::new_v4()).into_bytes()
 }
@@ -355,7 +355,7 @@ async fn the_contract_fixtures_run_against_engine_a() {
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
-    let (who, server, mailbox) = (checked("org-burst"), ServerChecked { actor: Uuid::new_v4() }, MailboxId(Uuid::new_v4()));
+    let (who, server, mailbox) = (checked("org-burst"), ServerChecked::synthetic(Uuid::new_v4()), MailboxId(Uuid::new_v4()));
     let (domain, address, secret) = (Domain::parse("burst.test").expect("a domain"), "olivia@burst.test", Credential::from("synthetic-burst-credential"));
     for change in [engine.domain_add(&who, &domain).await, engine.domain_verify(&who, &domain).await,
         engine.mailbox_create(&who, &Mailbox { id: mailbox, address: Address::parse(address).expect("an address"), account: Uuid::new_v4() }).await,

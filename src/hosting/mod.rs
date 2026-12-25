@@ -3,7 +3,9 @@
 //! an engine for them.
 //!
 //! - Mail's database is the authority. An engine is told through `engine::Engine`, with the proof of Authorization
-//!   (`engine::Checked`) that only `Admitted` gives. An engine never decides who may do something.
+//!   (`engine::Checked`) that `Admitted` holds. That proof is made only where Authorization answered for the hosting
+//!   permission of one organization (`engine::proof`); every operation here acts on the proof's organization and checks
+//!   each row it reads against it. An engine never decides who may do something.
 //! - No engine is the default. Then every operation here is refused as `Refused::NoEngine` before a value is read, a
 //!   row is written or anything is contacted (E-1).
 //! - Input is made into the engine's typed values first (`Domain`, `Address`). Nothing takes configuration text.
@@ -25,15 +27,14 @@
 
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use fuzzypeanut_sdk::SettingsPermission;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version, password_hash::SaltString};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
-use crate::{Actor, App, Fault, secret::{Credential, Sealer}, settings};
-use crate::engine::{Address, Change, Checked, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState,
+use crate::{App, Fault, secret::{Credential, Sealer}};
+use crate::engine::{Address, Change, Checked, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Mailbox, MailboxId, Reach, Refusal, RevisionState, Scope,
     SignIn, Status};
 
 #[cfg(test)]
@@ -59,19 +60,19 @@ pub enum Refused {
 impl From<Refusal> for Refused { fn from(refusal: Refusal) -> Refused { Refused::Because(refusal) } }
 impl From<sqlx::Error> for Refused { fn from(_: sqlx::Error) -> Refused { Refused::Because(Refusal::Unavailable) } }
 
-/// Proof that Authorization admitted this request to manage hosting for the actor's organization. Every operation
-/// needs one, and it is the only source of the `engine::Checked` an engine is asked with.
-pub struct Admitted { who: Actor }
+/// Proof that Authorization admitted this request to manage hosting for one organization. Every operation needs one.
+/// It holds the `engine::Checked` that Authorization's decision made, and an engine is asked with that same proof:
+/// nothing here makes a proof from an actor, a claim or an organization's name.
+pub struct Admitted { proof: Checked }
 impl Admitted {
-    /// Asks Authorization, for this request only. Provisional: which platform permission lets an administrator manage
-    /// hosting is not decided, so this takes the most restrictive one Mail has for an organization, the settings
-    /// permission of an organization administrator, checked together with the delegation as `settings::permitted` does.
-    pub async fn organization(app: &App, headers: &HeaderMap) -> Result<Admitted, Fault> {
-        Ok(Admitted { who: settings::permitted(app, headers, SettingsPermission::Organization, None).await? })
-    }
-    pub fn actor(&self) -> &Actor { &self.who }
+    /// Asks Authorization, for this request only (`Checked::admit`). Provisional: which platform permission lets an
+    /// administrator manage hosting is not decided, so the proof is for the most restrictive one Mail has for an
+    /// organization (`Checked::PERMISSION`).
+    pub async fn organization(app: &App, headers: &HeaderMap) -> Result<Admitted, Fault> { Ok(Admitted { proof: Checked::admit(app, headers).await? }) }
+    pub fn proof(&self) -> &Checked { &self.proof }
+    pub fn actor(&self) -> Uuid { self.proof.actor() }
     #[cfg(test)]
-    pub fn synthetic(organization: &str, actor: Uuid) -> Admitted { Admitted { who: Actor { organization: organization.to_owned(), id: actor, groups: Vec::new() } } }
+    pub fn synthetic(organization: &str, actor: Uuid) -> Admitted { Admitted { proof: Checked::synthetic(organization, actor) } }
 }
 
 /// Proof that the DNS records of a domain were found by Mail's own check. Provisional: that check is not built, so
@@ -121,7 +122,7 @@ pub struct Revisions { pub target: Option<Revision>, pub pending: Option<Revisio
 pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer }
 
 /// A change in progress: the organization's row is locked, so its changes happen one after another.
-struct Open<'a> { tx: Transaction<'static, Postgres>, engine: &'a dyn Engine, checked: Checked, who: &'a Actor }
+struct Open<'a> { tx: Transaction<'static, Postgres>, engine: &'a dyn Engine, checked: &'a Checked }
 
 fn stored(value: u64) -> Result<i64, Refused> { i64::try_from(value).map_err(|_| Refused::Because(Refusal::Unavailable)) }
 fn number(value: i64) -> u64 { u64::try_from(value).unwrap_or_default() }
@@ -177,9 +178,9 @@ fn queue_identifier(value: &str) -> Result<&str, Refused> {
 }
 
 /// The one audit record of an operation: identifiers, the revision and the result.
-async fn audit(db: impl sqlx::PgExecutor<'_>, who: &Actor, action: &str, target: Option<Uuid>, outcome: &str, revision: Option<i64>) -> Result<(), sqlx::Error> {
+async fn audit(db: impl sqlx::PgExecutor<'_>, who: &Checked, action: &str, target: Option<Uuid>, outcome: &str, revision: Option<i64>) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO mail_audit (organization,actor,action,target,outcome,revision) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(&who.organization).bind(who.id).bind(action).bind(target).bind(outcome).bind(revision).execute(db).await?;
+        .bind(who.organization()).bind(who.actor()).bind(action).bind(target).bind(outcome).bind(revision).execute(db).await?;
     Ok(())
 }
 
@@ -207,18 +208,18 @@ impl Open<'_> {
     /// What the engine's answer to a change counts for. Active only if its status agrees; anything else is pending.
     async fn settled(&self, change: Change) -> (&'static str, Option<u64>) {
         let agreed = change.state == RevisionState::Active
-            && self.engine.status(Reach::Organization(&self.checked)).await.is_ok_and(|status| in_force(&status, change.revision));
+            && self.engine.status(Reach::Organization(self.checked)).await.is_ok_and(|status| in_force(&status, change.revision));
         (if agreed { "active" } else { "pending" }, Some(change.revision))
     }
 
     /// Records the next revision of the organization from what its tables say now.
     async fn revise(&mut self, operation: &str, state: &'static str, engine_revision: Option<u64>) -> Result<i64, Refused> {
-        let hash = content_hash(&mut self.tx, &self.who.organization).await?;
+        let hash = content_hash(&mut self.tx, self.checked.organization()).await?;
         let revision: i64 = sqlx::query_scalar("UPDATE hosting_organization SET revision=revision+1 WHERE organization=$1 RETURNING revision")
-            .bind(&self.who.organization).fetch_one(&mut *self.tx).await?;
+            .bind(self.checked.organization()).fetch_one(&mut *self.tx).await?;
         sqlx::query("INSERT INTO hosting_revision (organization,revision,state,content_hash,engine_revision,operation,activated_at)
             VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $3='active' THEN clock_timestamp() END)")
-            .bind(&self.who.organization).bind(revision).bind(state).bind(hash).bind(engine_revision.map(stored).transpose()?).bind(operation)
+            .bind(self.checked.organization()).bind(revision).bind(state).bind(hash).bind(engine_revision.map(stored).transpose()?).bind(operation)
             .execute(&mut *self.tx).await?;
         Ok(revision)
     }
@@ -227,23 +228,29 @@ impl Open<'_> {
     async fn changed(mut self, action: &'static str, target: Uuid, change: Change) -> Result<Changed, Refused> {
         let (state, engine_revision) = self.settled(change).await;
         let revision = self.revise(action, state, engine_revision).await?;
-        audit(&mut *self.tx, self.who, action, Some(target), state, Some(revision)).await?;
+        audit(&mut *self.tx, self.checked, action, Some(target), state, Some(revision)).await?;
         self.tx.commit().await?;
         Ok(Changed { revision: number(revision), state: if state == "active" { RevisionState::Active } else { RevisionState::Pending } })
     }
 
     /// A domain of this organization that is not removed, locked: its identifier, whether it is verified and disabled.
     async fn domain(&mut self, domain: &Domain) -> Result<(Uuid, bool, bool), Refused> {
-        let found: Option<(Uuid, String, bool)> = sqlx::query_as("SELECT id,verification,disabled FROM hosted_domain
-            WHERE organization=$1 AND name=$2 AND removed_at IS NULL FOR UPDATE").bind(&self.who.organization).bind(domain.as_str())
+        let found: Option<(String, Uuid, String, bool)> = sqlx::query_as("SELECT organization,id,verification,disabled FROM hosted_domain
+            WHERE organization=$1 AND name=$2 AND removed_at IS NULL FOR UPDATE").bind(self.checked.organization()).bind(domain.as_str())
             .fetch_optional(&mut *self.tx).await?;
-        found.map(|(id, verification, disabled)| (id, verification == "verified", disabled)).ok_or(Refusal::NotFound.into())
+        let (organization, id, verification, disabled) = found.ok_or(Refusal::NotFound)?;
+        // The row's own organization, checked against the proof: the query is not the only thing that keeps them apart.
+        self.checked.admits(Scope::Organization(&organization))?;
+        Ok((id, verification == "verified", disabled))
     }
 
     /// A mailbox of this organization that is not removed, locked: its member and whether it is disabled.
     async fn mailbox(&mut self, mailbox: Uuid) -> Result<(Uuid, bool), Refused> {
-        sqlx::query_as("SELECT account,disabled FROM hosted_mailbox WHERE organization=$1 AND id=$2 AND removed_at IS NULL FOR UPDATE")
-            .bind(&self.who.organization).bind(mailbox).fetch_optional(&mut *self.tx).await?.ok_or(Refusal::NotFound.into())
+        let found: Option<(String, Uuid, bool)> = sqlx::query_as("SELECT organization,account,disabled FROM hosted_mailbox WHERE organization=$1 AND id=$2 AND removed_at IS NULL FOR UPDATE")
+            .bind(self.checked.organization()).bind(mailbox).fetch_optional(&mut *self.tx).await?;
+        let (organization, account, disabled) = found.ok_or(Refusal::NotFound)?;
+        self.checked.admits(Scope::Organization(&organization))?;
+        Ok((account, disabled))
     }
 }
 
@@ -256,11 +263,13 @@ impl<'a> Hosting<'a> {
 
     async fn open(&self, who: &'a Admitted) -> Result<Open<'a>, Refused> {
         let engine = self.engine()?;
+        // A proof that covers no organization opens nothing.
+        who.proof.admits(who.proof.scope())?;
         let mut tx = self.db.begin().await?;
         // Creates or locks the organization's row. A refusal rolls a new row back with everything else.
         sqlx::query("INSERT INTO hosting_organization (organization) VALUES ($1) ON CONFLICT (organization) DO UPDATE SET organization=excluded.organization")
-            .bind(&who.who.organization).execute(&mut *tx).await?;
-        Ok(Open { tx, engine, checked: Checked::after(&who.who), who: &who.who })
+            .bind(who.proof.organization()).execute(&mut *tx).await?;
+        Ok(Open { tx, engine, checked: &who.proof })
     }
 
     // Domains.
@@ -275,12 +284,12 @@ impl<'a> Hosting<'a> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('org.fuzzypeanut.mail.hosted-domain', 0))").execute(&mut *open.tx).await?;
         let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_domain WHERE removed_at IS NULL AND (name=$2 OR (organization<>$1
             AND (right($2, length(name) + 1) = '.' || name OR right(name, length($2) + 1) = '.' || $2))))")
-            .bind(&open.who.organization).bind(domain.as_str()).fetch_one(&mut *open.tx).await?;
+            .bind(open.checked.organization()).bind(domain.as_str()).fetch_one(&mut *open.tx).await?;
         if taken { return Err(Refusal::Conflict.into()) }
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO hosted_domain (organization,id,name) VALUES ($1,$2,$3)").bind(&open.who.organization).bind(id).bind(domain.as_str())
+        sqlx::query("INSERT INTO hosted_domain (organization,id,name) VALUES ($1,$2,$3)").bind(open.checked.organization()).bind(id).bind(domain.as_str())
             .execute(&mut *open.tx).await.map_err(taken_error)?;
-        let change = open.engine.domain_add(&open.checked, &domain).await?;
+        let change = open.engine.domain_add(open.checked, &domain).await?;
         Ok((id, open.changed("hosting.domain.add", id, change).await?))
     }
 
@@ -290,8 +299,8 @@ impl<'a> Hosting<'a> {
         let (id, verified, _) = open.domain(&proof.domain).await?;
         if verified { return Err(Refusal::Conflict.into()) }
         sqlx::query("UPDATE hosted_domain SET verification='verified', verified_at=clock_timestamp() WHERE organization=$1 AND id=$2")
-            .bind(&open.who.organization).bind(id).execute(&mut *open.tx).await?;
-        let change = open.engine.domain_verify(&open.checked, &proof.domain).await?;
+            .bind(open.checked.organization()).bind(id).execute(&mut *open.tx).await?;
+        let change = open.engine.domain_verify(open.checked, &proof.domain).await?;
         open.changed("hosting.domain.verify", id, change).await
     }
 
@@ -302,8 +311,8 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who).await?;
         let (id, _, disabled) = open.domain(&domain).await?;
         if disabled { return Err(Refusal::Conflict.into()) }
-        sqlx::query("UPDATE hosted_domain SET disabled=true WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(id).execute(&mut *open.tx).await?;
-        let change = open.engine.domain_disable(&open.checked, &domain).await?;
+        sqlx::query("UPDATE hosted_domain SET disabled=true WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(id).execute(&mut *open.tx).await?;
+        let change = open.engine.domain_disable(open.checked, &domain).await?;
         open.changed("hosting.domain.disable", id, change).await
     }
 
@@ -314,11 +323,11 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who).await?;
         let (id, _, _) = open.domain(&domain).await?;
         let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_mailbox WHERE organization=$1 AND domain_id=$2 AND removed_at IS NULL)")
-            .bind(&open.who.organization).bind(id).fetch_one(&mut *open.tx).await?;
+            .bind(open.checked.organization()).bind(id).fetch_one(&mut *open.tx).await?;
         if used { return Err(Refusal::Conflict.into()) }
-        sqlx::query("UPDATE hosted_domain SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(id)
+        sqlx::query("UPDATE hosted_domain SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(id)
             .execute(&mut *open.tx).await?;
-        let change = open.engine.domain_remove(&open.checked, &domain).await?;
+        let change = open.engine.domain_remove(open.checked, &domain).await?;
         open.changed("hosting.domain.remove", id, change).await
     }
 
@@ -326,7 +335,7 @@ impl<'a> Hosting<'a> {
     pub async fn domains(&self, who: &Admitted) -> Result<Vec<HostedDomain>, Refused> {
         self.engine()?;
         let rows: Vec<(Uuid, String, String, bool)> = sqlx::query_as("SELECT id,name,verification,disabled FROM hosted_domain
-            WHERE organization=$1 AND removed_at IS NULL ORDER BY name").bind(&who.who.organization).fetch_all(self.db).await?;
+            WHERE organization=$1 AND removed_at IS NULL ORDER BY name").bind(who.proof.organization()).fetch_all(self.db).await?;
         Ok(rows.into_iter().map(|(id, name, verification, disabled)| HostedDomain { id, name, verified: verification == "verified", disabled }).collect())
     }
 
@@ -342,13 +351,13 @@ impl<'a> Hosting<'a> {
         let (domain, _, disabled) = open.domain(&address.domain()).await?;
         if disabled { return Err(Refusal::Disabled.into()) }
         let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM actor_access WHERE organization=$1 AND actor=$2 AND denied_at IS NULL)")
-            .bind(&open.who.organization).bind(account).fetch_one(&mut *open.tx).await?;
+            .bind(open.checked.organization()).bind(account).fetch_one(&mut *open.tx).await?;
         if !member { return Err(Refusal::NotFound.into()) }
         let local = address.as_str().split_once('@').map(|(local, _)| local).unwrap_or_default();
         let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: address.clone(), account };
         sqlx::query("INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ($1,$2,$3,$4,$5)")
-            .bind(&open.who.organization).bind(mailbox.id.0).bind(domain).bind(local).bind(account).execute(&mut *open.tx).await.map_err(taken_error)?;
-        let change = open.engine.mailbox_create(&open.checked, &mailbox).await?;
+            .bind(open.checked.organization()).bind(mailbox.id.0).bind(domain).bind(local).bind(account).execute(&mut *open.tx).await.map_err(taken_error)?;
+        let change = open.engine.mailbox_create(open.checked, &mailbox).await?;
         Ok((mailbox.id, open.changed("hosting.mailbox.create", mailbox.id.0, change).await?))
     }
 
@@ -357,8 +366,8 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who).await?;
         let (_, disabled) = open.mailbox(mailbox).await?;
         if disabled { return Err(Refusal::Conflict.into()) }
-        sqlx::query("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(mailbox).execute(&mut *open.tx).await?;
-        let change = open.engine.mailbox_disable(&open.checked, MailboxId(mailbox)).await?;
+        sqlx::query("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox).execute(&mut *open.tx).await?;
+        let change = open.engine.mailbox_disable(open.checked, MailboxId(mailbox)).await?;
         open.changed("hosting.mailbox.disable", mailbox, change).await
     }
 
@@ -367,8 +376,8 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who).await?;
         let (_, disabled) = open.mailbox(mailbox).await?;
         if !disabled { return Err(Refusal::Conflict.into()) }
-        sqlx::query("UPDATE hosted_mailbox SET disabled=false WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(mailbox).execute(&mut *open.tx).await?;
-        let change = open.engine.mailbox_restore(&open.checked, MailboxId(mailbox)).await?;
+        sqlx::query("UPDATE hosted_mailbox SET disabled=false WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox).execute(&mut *open.tx).await?;
+        let change = open.engine.mailbox_restore(open.checked, MailboxId(mailbox)).await?;
         open.changed("hosting.mailbox.restore", mailbox, change).await
     }
 
@@ -378,11 +387,11 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who).await?;
         open.mailbox(mailbox).await?;
         let usable: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_credential WHERE organization=$1 AND mailbox_id=$2 AND confirmed_at IS NULL)")
-            .bind(&open.who.organization).bind(mailbox).fetch_one(&mut *open.tx).await?;
+            .bind(open.checked.organization()).bind(mailbox).fetch_one(&mut *open.tx).await?;
         if usable { return Err(Refusal::Conflict.into()) }
-        sqlx::query("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(mailbox)
+        sqlx::query("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox)
             .execute(&mut *open.tx).await?;
-        let change = open.engine.mailbox_remove(&open.checked, MailboxId(mailbox)).await?;
+        let change = open.engine.mailbox_remove(open.checked, MailboxId(mailbox)).await?;
         open.changed("hosting.mailbox.remove", mailbox, change).await
     }
 
@@ -391,7 +400,7 @@ impl<'a> Hosting<'a> {
         self.engine()?;
         let rows: Vec<(Uuid, String, Uuid, bool)> = sqlx::query_as("SELECT m.id, m.local_part || '@' || d.name, m.account, m.disabled FROM hosted_mailbox m
             JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.organization=$1 AND m.removed_at IS NULL ORDER BY 2")
-            .bind(&who.who.organization).fetch_all(self.db).await?;
+            .bind(who.proof.organization()).fetch_all(self.db).await?;
         Ok(rows.into_iter().map(|(id, address, account, disabled)| HostedMailbox { id: MailboxId(id), address, account, disabled }).collect())
     }
 
@@ -407,12 +416,12 @@ impl<'a> Hosting<'a> {
         let (secret, hash) = hash_of(secret, salt).await?;
         let credential = CredentialId(Uuid::new_v4());
         sqlx::query("INSERT INTO hosted_credential (organization,id,mailbox_id,scheme,hash,issued_by) VALUES ($1,$2,$3,$4,$5,$6)")
-            .bind(&open.who.organization).bind(credential.0).bind(mailbox).bind(SCHEME).bind(&hash).bind(open.who.id)
+            .bind(open.checked.organization()).bind(credential.0).bind(mailbox).bind(SCHEME).bind(&hash).bind(open.checked.actor())
             .execute(&mut *open.tx).await.map_err(taken_error)?;
-        let sealed = self.sealer.seal(secret.expose(), &open.who.organization, account, mailbox).map_err(|_| Refused::Because(Refusal::Unavailable))?;
+        let sealed = self.sealer.seal(secret.expose(), open.checked.organization(), account, mailbox).map_err(|_| Refused::Because(Refusal::Unavailable))?;
         // The engine is asked before this transaction commits and can not read the row: it reads the hash from `credential_hash`.
         let _issuing = Issuing::of(credential.0, &hash);
-        let change = open.engine.credential_issue(&open.checked, MailboxId(mailbox), credential, &secret).await?;
+        let change = open.engine.credential_issue(open.checked, MailboxId(mailbox), credential, &secret).await?;
         Ok(Issued { credential, sealed, change: open.changed("hosting.credential.issue", mailbox, change).await? })
     }
 
@@ -420,17 +429,18 @@ impl<'a> Hosting<'a> {
     /// against its stored hash first. Mail refuses a revoked one itself, confirmed or not, without asking.
     pub async fn credential_check(&self, who: &Admitted, mailbox: Uuid, credential: Uuid, sealed: &[u8]) -> Result<SignIn, Refused> {
         let engine = self.engine()?;
-        let found: Option<(Uuid, bool, String)> = sqlx::query_as("SELECT m.account, c.revoked_at IS NOT NULL, c.hash FROM hosted_credential c
+        let found: Option<(String, Uuid, bool, String)> = sqlx::query_as("SELECT c.organization, m.account, c.revoked_at IS NOT NULL, c.hash FROM hosted_credential c
             JOIN hosted_mailbox m ON m.organization=c.organization AND m.id=c.mailbox_id
             WHERE c.organization=$1 AND c.mailbox_id=$2 AND c.id=$3 AND m.removed_at IS NULL")
-            .bind(&who.who.organization).bind(mailbox).bind(credential).fetch_optional(self.db).await?;
-        let (account, revoked, hash) = found.ok_or(Refusal::NotFound)?;
-        let secret = self.sealer.open(sealed, &who.who.organization, account, mailbox).ok_or(Refusal::Invalid)?;
+            .bind(who.proof.organization()).bind(mailbox).bind(credential).fetch_optional(self.db).await?;
+        let (organization, account, revoked, hash) = found.ok_or(Refusal::NotFound)?;
+        who.proof.admits(Scope::Organization(&organization))?;
+        let secret = self.sealer.open(sealed, who.proof.organization(), account, mailbox).ok_or(Refusal::Invalid)?;
         let (secret, own) = tokio::task::spawn_blocking(move || { let own = verified(&secret, &hash); (secret, own) }).await
             .map_err(|_| Refused::Because(Refusal::Unavailable))?;
         if !own { return Err(Refusal::Invalid.into()) }
-        let answer = if revoked { SignIn { accepted: false } } else { engine.credential_check(&Checked::after(&who.who), MailboxId(mailbox), &secret).await? };
-        audit(self.db, &who.who, "hosting.credential.check", Some(mailbox), if answer.accepted { "accepted" } else { "refused" }, None).await?;
+        let answer = if revoked { SignIn { accepted: false } } else { engine.credential_check(&who.proof, MailboxId(mailbox), &secret).await? };
+        audit(self.db, &who.proof, "hosting.credential.check", Some(mailbox), if answer.accepted { "accepted" } else { "refused" }, None).await?;
         Ok(answer)
     }
 
@@ -441,34 +451,34 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who).await?;
         open.mailbox(mailbox).await?;
         let found: Option<(Option<i64>, bool)> = sqlx::query_as("SELECT revoked_revision, confirmed_at IS NOT NULL FROM hosted_credential
-            WHERE organization=$1 AND mailbox_id=$2 AND id=$3 FOR UPDATE").bind(&open.who.organization).bind(mailbox).bind(credential)
+            WHERE organization=$1 AND mailbox_id=$2 AND id=$3 FOR UPDATE").bind(open.checked.organization()).bind(mailbox).bind(credential)
             .fetch_optional(&mut *open.tx).await?;
         let (recorded, done) = found.ok_or(Refusal::NotFound)?;
         if done { return Err(Refusal::Conflict.into()) }
-        let confirmed = open.engine.credential_revoke(&open.checked, MailboxId(mailbox), CredentialId(credential)).await
+        let confirmed = open.engine.credential_revoke(open.checked, MailboxId(mailbox), CredentialId(credential)).await
             .is_ok_and(|answer| answer.sign_in_refused && answer.open_sessions == 0);
         let revision = match recorded {
             None => {
                 sqlx::query("UPDATE hosted_credential SET revoked_at=clock_timestamp(), revoked_by=$4, revoked_revision=0 WHERE organization=$1 AND mailbox_id=$2 AND id=$3")
-                    .bind(&open.who.organization).bind(mailbox).bind(credential).bind(open.who.id).execute(&mut *open.tx).await?;
+                    .bind(open.checked.organization()).bind(mailbox).bind(credential).bind(open.checked.actor()).execute(&mut *open.tx).await?;
                 let revision = open.revise("hosting.credential.revoke", if confirmed { "active" } else { "target" }, None).await?;
-                sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(credential).bind(revision)
+                sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(credential).bind(revision)
                     .execute(&mut *open.tx).await?;
                 revision
             }
             Some(revision) => {
                 if confirmed {
                     sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2 AND state='target'")
-                        .bind(&open.who.organization).bind(revision).execute(&mut *open.tx).await?;
+                        .bind(open.checked.organization()).bind(revision).execute(&mut *open.tx).await?;
                 }
                 revision
             }
         };
         if confirmed {
-            sqlx::query("UPDATE hosted_credential SET confirmed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(&open.who.organization).bind(credential)
+            sqlx::query("UPDATE hosted_credential SET confirmed_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(credential)
                 .execute(&mut *open.tx).await?;
         }
-        audit(&mut *open.tx, open.who, "hosting.credential.revoke", Some(mailbox), if confirmed { "confirmed" } else { "unconfirmed" }, Some(revision)).await?;
+        audit(&mut *open.tx, open.checked, "hosting.credential.revoke", Some(mailbox), if confirmed { "confirmed" } else { "unconfirmed" }, Some(revision)).await?;
         open.tx.commit().await?;
         Ok(Revoked { confirmed, revision: number(revision) })
     }
@@ -477,7 +487,7 @@ impl<'a> Hosting<'a> {
     pub async fn credentials(&self, who: &Admitted, mailbox: Uuid) -> Result<Vec<HostedCredential>, Refused> {
         self.engine()?;
         let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as("SELECT id, revoked_at IS NOT NULL, confirmed_at IS NOT NULL FROM hosted_credential
-            WHERE organization=$1 AND mailbox_id=$2 ORDER BY issued_at, id").bind(&who.who.organization).bind(mailbox).fetch_all(self.db).await?;
+            WHERE organization=$1 AND mailbox_id=$2 ORDER BY issued_at, id").bind(who.proof.organization()).bind(mailbox).fetch_all(self.db).await?;
         Ok(rows.into_iter().map(|(id, revoked, confirmed)| HostedCredential { id: CredentialId(id), revoked: revoked.then_some(confirmed) }).collect())
     }
 
@@ -486,25 +496,25 @@ impl<'a> Hosting<'a> {
     /// The organization's revisions. Mail's own tables answer; no engine is asked.
     pub async fn revisions(&self, who: &Admitted) -> Result<Revisions, Refused> {
         self.engine()?;
-        Ok(revisions(self.db, &who.who.organization).await?)
+        Ok(revisions(self.db, who.proof.organization()).await?)
     }
 
     /// Asks the engine's status and records as active each pending revision that it shows in force. A target revision
     /// is never confirmed this way: only what recorded it can.
     pub async fn revisions_confirm(&self, who: &'a Admitted) -> Result<Revisions, Refused> {
         let mut open = self.open(who).await?;
-        let status = open.engine.status(Reach::Organization(&open.checked)).await?;
+        let status = open.engine.status(Reach::Organization(open.checked)).await?;
         let pending: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT revision, engine_revision FROM hosting_revision WHERE organization=$1 AND state='pending'
-            ORDER BY revision FOR UPDATE").bind(&open.who.organization).fetch_all(&mut *open.tx).await?;
+            ORDER BY revision FOR UPDATE").bind(open.checked.organization()).fetch_all(&mut *open.tx).await?;
         for (revision, engine_revision) in pending {
             if engine_revision.is_some_and(|engine_revision| in_force(&status, number(engine_revision))) {
                 sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2")
-                    .bind(&open.who.organization).bind(revision).execute(&mut *open.tx).await?;
+                    .bind(open.checked.organization()).bind(revision).execute(&mut *open.tx).await?;
             }
         }
-        let now = revisions(&mut *open.tx, &open.who.organization).await?;
+        let now = revisions(&mut *open.tx, open.checked.organization()).await?;
         let settled = now.active == now.target;
-        audit(&mut *open.tx, open.who, "hosting.revision.confirm", None, if settled { "active" } else { "pending" },
+        audit(&mut *open.tx, open.checked, "hosting.revision.confirm", None, if settled { "active" } else { "pending" },
             now.active.as_ref().map(|active| stored(active.revision)).transpose()?).await?;
         open.tx.commit().await?;
         Ok(now)
@@ -514,8 +524,8 @@ impl<'a> Hosting<'a> {
 
     /// The engine's status as this organization may see it.
     pub async fn status(&self, who: &Admitted) -> Result<Status, Refused> {
-        let status = self.engine()?.status(Reach::Organization(&Checked::after(&who.who))).await?;
-        audit(self.db, &who.who, "hosting.status.read", None, "success", None).await?;
+        let status = self.engine()?.status(Reach::Organization(&who.proof)).await?;
+        audit(self.db, &who.proof, "hosting.status.read", None, "success", None).await?;
         Ok(status)
     }
 
@@ -535,12 +545,13 @@ impl<'a> Hosting<'a> {
     /// asked about, and an answer about another mailbox is not passed on.
     pub async fn diagnose(&self, who: &Admitted, delivery: Uuid) -> Result<Diagnosis, Refused> {
         let engine = self.engine()?;
-        let mailbox: Option<Uuid> = sqlx::query_scalar("SELECT mailbox_id FROM hosted_delivery WHERE organization=$1 AND id=$2")
-            .bind(&who.who.organization).bind(delivery).fetch_optional(self.db).await?;
-        let mailbox = mailbox.ok_or(Refusal::NotFound)?;
-        let diagnosis = engine.diagnose(&Checked::after(&who.who), DeliveryId(delivery)).await?;
+        let found: Option<(String, Uuid)> = sqlx::query_as("SELECT organization, mailbox_id FROM hosted_delivery WHERE organization=$1 AND id=$2")
+            .bind(who.proof.organization()).bind(delivery).fetch_optional(self.db).await?;
+        let (organization, mailbox) = found.ok_or(Refusal::NotFound)?;
+        who.proof.admits(Scope::Organization(&organization))?;
+        let diagnosis = engine.diagnose(&who.proof, DeliveryId(delivery)).await?;
         if diagnosis.mailbox != MailboxId(mailbox) || diagnosis.delivery != DeliveryId(delivery) { return Err(Refusal::Unavailable.into()) }
-        audit(self.db, &who.who, "hosting.delivery.diagnose", Some(mailbox), "success", None).await?;
+        audit(self.db, &who.proof, "hosting.delivery.diagnose", Some(mailbox), "success", None).await?;
         Ok(diagnosis)
     }
 }

@@ -64,10 +64,10 @@ impl State {
         Change { revision: self.revision + u64::from(fault == Some(Fault::ReportsPendingAsActive)), state: RevisionState::Active }
     }
     fn domain(&mut self, who: &Checked, domain: &Domain) -> Result<&mut Hosted, Refusal> {
-        self.domains.get_mut(domain).filter(|hosted| hosted.organization == who.organization()).ok_or(Refusal::NotFound)
+        self.domains.get_mut(domain).filter(|hosted| who.covers(Scope::Organization(&hosted.organization))).ok_or(Refusal::NotFound)
     }
     fn mailbox(&mut self, who: &Checked, mailbox: MailboxId, fault: Option<Fault>) -> Result<&mut Box_, Refusal> {
-        self.mailboxes.get_mut(&mailbox).filter(|found| found.organization == who.organization() || fault == Some(Fault::CrossesOrganizations))
+        self.mailboxes.get_mut(&mailbox).filter(|found| who.covers(Scope::Organization(&found.organization)) || fault == Some(Fault::CrossesOrganizations))
             .ok_or(Refusal::NotFound)
     }
     /// The mailboxes an address delivers to, or why it takes no mail.
@@ -229,7 +229,7 @@ impl Engine for Double {
     }
     fn alias_remove<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, Change> {
         self.change(Operation::Aliases, |state| {
-            state.aliases.get(address).filter(|(organization, _)| organization == who.organization()).ok_or(Refusal::NotFound)?;
+            state.aliases.get(address).filter(|(organization, _)| who.covers(Scope::Organization(organization))).ok_or(Refusal::NotFound)?;
             state.aliases.remove(address);
             Ok(())
         })
@@ -348,7 +348,7 @@ impl Engine for Double {
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         let fault = self.fault;
         self.ask(Operation::Status, |_| unreachable!("every engine reports status"), move |state| {
-            let filed = state.filed.get(&delivery).filter(|filed| filed.organization == who.organization() || fault == Some(Fault::CrossesOrganizations))
+            let filed = state.filed.get(&delivery).filter(|filed| who.covers(Scope::Organization(&filed.organization)) || fault == Some(Fault::CrossesOrganizations))
                 .ok_or(Refusal::NotFound)?;
             Ok(Diagnosis { delivery, mailbox: filed.mailbox, folder: filed.folder, cause: filed.cause, levels: filed.levels.clone(), revision: filed.revision })
         })
