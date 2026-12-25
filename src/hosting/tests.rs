@@ -677,10 +677,12 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     let server_hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_hash FROM hosting_server_revision WHERE revision IN ($1,$2) ORDER BY revision")
         .bind(high.revision as i64).bind(listed.revision as i64).fetch_all(&db).await.unwrap();
     assert!(server_hashes.len() == 2 && server_hashes[0] != server_hashes[1], "the server's content hash does not cover its blocked senders");
-    let changes = [hosting.blocked_organization_set(&first.who, &shared).await.expect("the organization's list is set"),
-        hosting.blocked_personal_set(&first.who, first_mailbox.0, &personal).await.expect("the member's list is set"),
-        hosting.dkim_set(&first.who, &first.domain, Some("example-test-2026")).await.expect("the key is named")];
-    for change in changes {
+    for step in 0..3 {
+        let change = match step {
+            0 => hosting.blocked_organization_set(&first.who, &shared).await.expect("the organization's list is set"),
+            1 => hosting.blocked_personal_set(&first.who, first_mailbox.0, &personal).await.expect("the member's list is set"),
+            _ => hosting.dkim_set(&first.who, &first.domain, Some("example-test-2026")).await.expect("the key is named"),
+        };
         assert_eq!(change.state, RevisionState::Active);
         let revisions = hosting.revisions(&first.who).await.unwrap();
         assert_eq!(revisions.target.as_ref().map(|target| target.revision), Some(change.revision));
