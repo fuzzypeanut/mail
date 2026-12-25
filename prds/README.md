@@ -8,7 +8,7 @@ Product requirements for Mail. They were moved here from the [platform repositor
 
 ### Hosting engines (proposed)
 
-- [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. The owner approved the direction and its 18 decisions on 2026-12-23. Order step 7 is built (the engine interface, its contract fixtures against a test double, and the no-engine default); no engine exists. The platform index entry and the other platform edits are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
+- [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. The owner approved the direction and its 18 decisions on 2026-12-23. Order step 7 is built (the engine interface, its contract fixtures against a test double, and the no-engine default), and of step 8 Mail's own hosting state (tables and service layer, against the test double); no engine exists and nothing calls the hosting state. The platform index entry and the other platform edits are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
   - [Engine A licence review](0093-engine-a-licence-review.md): evidence for the 0093 licence gate from the three pinned images, with findings, the conditions to meet before an engine image is published, and the points still open for the owner. It approves nothing.
 
 ### Native hosting parity roadmap (proposed)
