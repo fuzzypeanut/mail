@@ -879,6 +879,42 @@ try {
     assert.deepEqual(puts, [['pat@pest.test', 'minelist-ui.test', 'gmail.com']], 'one write, with the entry that was confirmed')
     assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test', 'gmail.com'])
     assert.equal((await personal()).revision, before + 1)
+    // B-7: the question does not depend on the list that this window loaded. A second window takes gmail.com off the list;
+    // this one still shows it. Blocking it here writes on the latest list, where it is new, so it is asked about first.
+    const second = await tab.context().newPage()
+    await second.goto(origin + '/')
+    await second.locator('html[data-mounted=true]').waitFor()
+    await second.getByRole('button', {name: 'Mail settings'}).click()
+    await second.getByRole('list', {name: 'Your blocked senders'}).getByRole('button', {name: 'Remove gmail.com'}).click()
+    await second.locator('.mail-toast', {hasText: 'gmail.com is no longer blocked.'}).waitFor()
+    await second.close()
+    assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test'])
+    assert.equal(await list.getByText('gmail.com', {exact: true}).count(), 1, 'this window still shows the entry that the other one removed')
+    before = (await personal()).revision
+    puts.length = 0
+    await typed.fill('gmail.com')
+    await add.click()
+    await asks.waitFor()
+    await tab.waitForTimeout(1000)
+    assert.deepEqual(puts, [], 'nothing is sent before the member confirms')
+    assert.equal((await personal()).revision, before)
+    await asks.getByRole('button', {name: 'Cancel'}).click()
+    await asks.waitFor({state: 'detached'})
+    await tab.waitForTimeout(1000)
+    assert.deepEqual(puts, [], 'Cancel sent nothing')
+    assert.equal((await personal()).revision, before)
+    assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test'])
+    await add.click()
+    // The toast of the first block may still be shown, so the write itself is awaited.
+    const [written] = await Promise.all([tab.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith(route)),
+      asks.getByRole('button', {name: 'Block gmail.com'}).click()])
+    assert.equal(written.status(), 200)
+    await asks.waitFor({state: 'detached'})
+    await tab.waitForTimeout(1000)
+    assert.deepEqual(puts, [['pat@pest.test', 'minelist-ui.test', 'gmail.com']], 'one write, with the entry that was confirmed')
+    assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test', 'gmail.com'])
+    assert.equal((await personal()).revision, before + 1)
+    pass('a provider\'s domain that another window had removed, typed in a settings window that still listed it, was asked about: no write and no new revision before the answer or after Cancel, and one write of exactly gmail.com after confirming')
     // One sender at the provider is blocked without a question.
     await typed.fill('someone-0067@gmail.com')
     await add.click()

@@ -43,7 +43,9 @@
     } finally { sendersBusy = false }
   }
   // A domain is sent in its stored form, and the domain of a widely used provider only after the member has confirmed
-  // that form, as in the reader (B-7). An address is one sender and is sent as it was typed.
+  // that form, as in the reader (B-7). An address is one sender and is sent as it was typed. The question is asked every
+  // time, whatever the list shown here holds: that list is what this window last read, another window may have taken the
+  // domain off since, and the write is made on the latest list.
   let confirming = $state<{entry: string; provider: string}>()
   const invalid = (value: string) => `${value} could not be blocked. Enter an address such as person@example.com or a domain such as example.com.`
   function addSender(event: SubmitEvent) {
@@ -53,7 +55,7 @@
     confirming = undefined
     const wanted = asked(value)
     if (!wanted) { sendersError = invalid(value); return }
-    if (wanted.provider && !senders?.includes(wanted.entry)) { sendersError = ''; confirming = {entry: wanted.entry, provider: wanted.provider}; return }
+    if (wanted.provider) { sendersError = ''; confirming = {entry: wanted.entry, provider: wanted.provider}; return }
     void storeSender(wanted.entry, value)
   }
   async function storeSender(entry: string, typed: string) {
