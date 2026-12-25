@@ -4,7 +4,9 @@ import contextlib
 import copy
 import io
 import pathlib
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -48,6 +50,7 @@ class AllowList(unittest.TestCase):
         data = allow_list.load(ROOT)
         data["allow"]["identifiers"].append({"product": "rspamd", "kind": "option", "id": "zz_inventory_no_such_option",
                                              "use": "set", "basis": ["deliberately unknown"]})
+        data["allow"]["identifiers"].sort(key=lambda e: (e["product"], e["kind"], e["id"]))
         errors = self.errors(data)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("allow-list identifier rspamd:option:zz_inventory_no_such_option is not in parity/inventory", errors[0])
@@ -106,12 +109,171 @@ class AllowList(unittest.TestCase):
         data["allow"]["identifiers"] = []
         self.assert_error(data, "no identifiers")
 
-    def test_rendered_output_half_is_not_written(self):
+    def test_rendered_argument_needs_a_directory(self):
         with contextlib.redirect_stdout(io.StringIO()) as printed:
-            self.assertEqual(allow_list.main(["engine_allow_list.py", str(ROOT), "--rendered", "x"]), 2)
-        self.assertIn("order step 8", printed.getvalue())
-        with self.assertRaises(NotImplementedError):
-            allow_list.rendered_outside_allow_list({}, [])
+            self.assertEqual(allow_list.main(["engine_allow_list.py", str(ROOT), "--rendered"]), 2)
+        self.assertIn("--rendered needs the directory", printed.getvalue())
+
+
+FIXTURES = ROOT / "tests/engine/render-fixtures"
+
+
+class Rendered(unittest.TestCase):
+    """PRD 0093 E-4, second half. Each negative case changes one thing in a copy of a committed expected tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data = allow_list.load(ROOT)
+
+    def errors(self, tree):
+        return allow_list.rendered_outside_allow_list(self.data, tree)[0]
+
+    def changed(self, path, change, fixture="two-organizations"):
+        """The errors of the fixture with one file changed: change is text to append, or a function of the text."""
+        with tempfile.TemporaryDirectory() as work:
+            tree = pathlib.Path(work) / "revision"
+            shutil.copytree(FIXTURES / fixture / "expected", tree)
+            target = tree / path
+            before = target.read_text() if target.exists() else ""
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(before + change if isinstance(change, str) else change(before))
+            return self.errors(tree)
+
+    def assert_refused(self, path, change, fragment, fixture="two-organizations"):
+        errors = self.changed(path, change, fixture)
+        self.assertTrue(any(fragment in e for e in errors), f"{path}: expected an error containing {fragment!r}, got {errors}")
+
+    def test_committed_fixtures_set_only_what_is_listed(self):
+        names = sorted(p.name for p in FIXTURES.iterdir() if p.is_dir())
+        self.assertEqual(names, ["empty", "states", "two-organizations"])
+        for name in names:
+            errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
+            self.assertEqual(errors, [], name)
+            self.assertTrue(all(counts[product] > 0 for product in allow_list.PRODUCTS), name)
+
+    def test_an_unchanged_copy_passes(self):
+        self.assertEqual(self.changed("postfix/main.cf", ""), [])
+
+    def test_main_reports_a_rendered_identifier_outside_the_list(self):
+        with tempfile.TemporaryDirectory() as work:
+            tree = pathlib.Path(work) / "revision"
+            shutil.copytree(FIXTURES / "two-organizations" / "expected", tree)
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(allow_list.main(["engine_allow_list.py", str(ROOT), "--rendered", str(tree)]), 0)
+            self.assertIn("PASS 1 rendered revisions set and name only identifiers on the allow-list", printed.getvalue())
+            with (tree / "postfix/main.cf").open("a") as main:
+                main.write("relayhost = peer.test\n")
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(allow_list.main(["engine_allow_list.py", str(ROOT), "--rendered", str(tree)]), 1)
+            self.assertIn("postfix:parameter:relayhost, which is not on the allow-list", printed.getvalue())
+
+    def test_an_identifier_taken_off_the_list_fails(self):
+        data = copy.deepcopy(self.data)
+        data["allow"]["identifiers"] = [e for e in data["allow"]["identifiers"] if e["id"] != "milter_default_action"]
+        errors = allow_list.rendered_outside_allow_list(data, FIXTURES / "two-organizations" / "expected")[0]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("postfix:parameter:milter_default_action, which is not on the allow-list", errors[0])
+
+    def test_postfix(self):
+        outside = "which is not on the allow-list"
+        self.assert_refused("postfix/main.cf", "relayhost = peer.test\n", "postfix:parameter:relayhost, " + outside)
+        self.assert_refused("postfix/main.cf", "zz_no_such_parameter = yes\n", "postfix:parameter:zz_no_such_parameter, which is not in parity/inventory")
+        self.assert_refused("postfix/main.cf", "content_filter = scan:[127.0.0.1]:10025\n", "postfix:parameter:content_filter, " + outside)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("smtpd_relay_restrictions = ", "smtpd_relay_restrictions = permit_mynetworks, "),
+                            "postfix:restriction-name:permit_mynetworks, " + outside)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("texthash:$config_directory/virtual_mailboxes", "hash:$config_directory/virtual_mailboxes"),
+                            "postfix:lookup-table-type:hash, " + outside)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("texthash:$config_directory/virtual_mailboxes", "texthash:/etc/postfix/virtual"),
+                            "names a table the reader does not know")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("myhostname = mail.example.test", "myhostname = $mydomain"), "uses the variable $mydomain")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("myhostname = mail.example.test", "myhostname = mail.example.test\n  extra"), "is not one parameter and its value")
+        self.assert_refused("postfix/main.cf", "# mydestination = example.test\n", "is not one parameter and its value")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("smtpd_milters = inet:rspamd:11332", "smtpd_milters = inet:rspamd:25"), "is not a host and a port above 1023")
+        self.assert_refused("postfix/master.cf", "25 inet n - n - - smtpd\n", "is not a port above 1023")
+        self.assert_refused("postfix/master.cf", "smtp inet n - n - - smtpd\n", "is not a port above 1023")
+        self.assert_refused("postfix/master.cf", "0.0.0.0:2526 inet n - n - - smtpd\n", "is not a port above 1023")
+        self.assert_refused("postfix/master.cf", "pickup unix n - n 60 1 pickup\n", "postfix:master-service:pickup/unix, " + outside)
+        self.assert_refused("postfix/master.cf", "filter unix - n n - 10 pipe\n", "postfix:daemon-program:pipe, " + outside)
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("cleanup unix n - n", "cleanup unix n - y"), "runs in a chroot")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { smtpd_sasl_auth_enable = yes }", "  -o { smtpd_tls_wrappermode = yes }"),
+                            "postfix:parameter:smtpd_tls_wrappermode, " + outside)
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { smtpd_sasl_auth_enable = yes }", "  -o smtpd_sasl_auth_enable=yes"), "is not a service of eight fields")
+        self.assert_refused("postfix/transport", "example.test smtp:peer.test\n", "is a file no parameter names as a table")
+        self.assert_refused("postfix/held_recipients", "liam@example.test REJECT\n", "is not a key and a value of this table")
+        self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted extra\n", "is not a key and a value of this table")
+        # The last of two lines would win in the program, so one identifier is never set twice.
+        self.assert_refused("postfix/main.cf", "smtpd_tls_auth_only = no\n", "sets smtpd_tls_auth_only a second time")
+        self.assert_refused("postfix/master.cf", "smtp unix - - n - - smtp\n", "service smtp is there a second time")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { smtpd_tls_security_level = encrypt }", "  -o { smtpd_tls_security_level = encrypt }\n  -o { smtpd_tls_security_level = may }"),
+                            "sets smtpd_tls_security_level a second time for one service")
+
+    def test_dovecot(self):
+        outside = "which is not on the allow-list"
+        conf = "dovecot/dovecot.conf"
+        self.assert_refused(conf, "auth_debug_passwords = yes\n", "dovecot:setting:auth_debug_passwords, " + outside)
+        self.assert_refused(conf, "zz_no_such_setting = yes\n", "dovecot:setting:zz_no_such_setting, which is not in parity/inventory")
+        self.assert_refused(conf, "!include /etc/dovecot/local.conf\n", "is not a setting, a section or its end")
+        self.assert_refused(conf, lambda t: t.replace("auth_mechanisms = plain", "auth_mechanisms = plain login"), "dovecot:sasl-mechanism:LOGIN, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("protocols = imap lmtp", "protocols = imap lmtp submission"), "dovecot:program:submission, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("sieve_plugins =", "sieve_plugins = sieve_extprograms"), "dovecot:plugin:sieve_extprograms, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("sieve_extensions = fileinto", "sieve_extensions = editheader fileinto"), "dovecot:sieve-extension:editheader, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("    port = 0", "    port = 143"), "a listener on port 143")
+        self.assert_refused(conf, lambda t: t.replace("driver = passwd-file\n  passwd_file_path = /revision/current/dovecot/passwd", "driver = static\n  passwd_file_path = /revision/current/dovecot/passwd"),
+                            "dovecot:passdb-driver:static, which is not in parity/inventory")
+        self.assert_refused(conf, lambda t: t.replace("/revision/current/dovecot/users", "/srv/vmail/users"), "is outside the revision")
+        self.assert_refused(conf, "service doveadm {\n  inet_listener http {\n    port = 8080\n  }\n}\n", "dovecot:program:doveadm, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("hostname = mail.example.test", "hostname = %{env:HOSTNAME}"), "uses the variable %{env:HOSTNAME}")
+        self.assert_refused(conf, "namespace inbox {\n", "ends inside a section")
+        self.assert_refused(conf, "auth_allow_cleartext = yes\n", "sets auth_allow_cleartext a second time in one section")
+        self.assert_refused(conf, "service auth {\n  inet_listener sign-in {\n    port = 12346\n  }\n}\n", "section service auth is there a second time")
+        script = "dovecot/sieve/mailbox/olivia@example.test.sieve"
+        self.assert_refused(script, 'redirect "someone@elsewhere.test";\n', "'redirect', which no generated script uses")
+        self.assert_refused(script, 'require ["vnd.dovecot.execute"];\n', "dovecot:sieve-extension:vnd.dovecot.execute, which is not in parity/inventory")
+        self.assert_refused(script, 'require ["editheader"];\n', "dovecot:sieve-extension:editheader, " + outside)
+        self.assert_refused(script, lambda t: t.replace('require ["fileinto", "mailbox", "imap4flags"];', 'require ["fileinto", "imap4flags"];'),
+                            "uses ':create' without requiring mailbox")
+        self.assert_refused(script, "# a comment\n", "holds text that is no part of a generated script")
+        self.assert_refused(script, 'if header :is "X-Spam" "a\nb" { stop; }\n', "holds text that is no part of a generated script")
+        self.assert_refused("dovecot/sieve/global/extra.txt", "x\n", "is a file no setting names")
+        self.assert_refused("dovecot/sieve/extra.sieve", "stop;\n", "is a file no setting names")
+        self.assert_refused("dovecot/sieve/domain/Not_A_Domain.sieve", "stop;\n", "is a script of no domain")
+        # No script includes another: the pinned Pigeonhole faults on the saved binary of one that does.
+        self.assert_refused(script, 'include :global "server";\n', "'include', which no generated script uses")
+        self.assert_refused(script, 'require ["include"];\n', "dovecot:sieve-extension:include, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("/sieve/mailbox/%{user}.sieve", "/sieve/mailbox/%{user | lower}.sieve"), "is outside the revision")
+        self.assert_refused("dovecot/sieve/mailbox/not-an-address.sieve", "stop;\n", "is a script of no mailbox")
+        self.assert_refused("dovecot/passwd", "liam@example.test:{PLAIN}synthetic\n", "is not an address and one salted hash")
+        self.assert_refused("dovecot/passwd", "liam@example.test:{SHA512-CRYPT}$6$c3ludGhldGlj$c3ludGhldGlj\n", "dovecot:password-scheme:SHA512-CRYPT, " + outside)
+        self.assert_refused("dovecot/users", "root::0:0::/root\n", "is not an address, a user, a group and a directory below the mail volume")
+        self.assert_refused("dovecot/users", "liam@example.test::1000:1000::/srv/vmail/../etc\n", "is not an address, a user, a group and a directory below the mail volume")
+
+    def test_rspamd(self):
+        outside = "which is not on the allow-list"
+        conf = "rspamd/rspamd.conf"
+        self.assert_refused(conf, 'worker "controller" {\n  bind_socket = "*:11334";\n}\n', "rspamd:worker-type:controller, " + outside)
+        self.assert_refused(conf, 'rbl {\n  enabled = true;\n}\n', "configures the module rbl, which the allow-list says is off")
+        self.assert_refused(conf, 'history_redis {\n  nrows = 200;\n}\n', "configures the module history_redis, which the allow-list says is off")
+        self.assert_refused(conf, 'multimap {\n  blocked {\n    type = "from";\n  }\n}\n', "rspamd:module-option:multimap.blocked.type, which is not in parity/inventory")
+        self.assert_refused(conf, 'greylist {\n  expire = 86400;\n}\n', "rspamd:module:greylist, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,chartable";'), "rspamd:module:chartable, " + outside)
+        self.assert_refused(conf, lambda t: t.replace("  add_header = 6;", "  add_header = 6;\n  reject = 15;"), "rspamd:packaged-config-key:actions.reject, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('bind_socket = "*:11332";', 'bind_socket = "*:25";'), "a listener that is not on a port above 1023")
+        self.assert_refused(conf, lambda t: t.replace('bind_socket = "127.0.0.1:11333";', 'bind_socket = "192.0.2.1:11333";'), "a listener that is not on a port above 1023")
+        self.assert_refused(conf, '.include "/etc/rspamd/local.d/options.inc"\n', "is not a setting, a section or its end")
+        self.assert_refused(conf, lambda t: t.replace('path = "$PLUGINSDIR";', 'path = "$CONFDIR/plugins.d";'), "uses the variable $CONFDIR/plugins.d")
+        self.assert_refused(conf, lambda t: t.replace("  sign_local = false;", "  sign_local = false;\n  use_redis = true;"), "rspamd:module-option:dkim_signing.use_redis, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('      selector = "example-test-2026";', '      selector = "example-test-2026";\n      zz_unknown = true;'),
+                            "rspamd:module-option:dkim_signing.zz_unknown, which is not in parity/inventory")
+        self.assert_refused(conf, lambda t: t.replace("options {", "options {\n  history_rows = 200;"), "rspamd:option:options.history_rows, " + outside)
+        self.assert_refused("rspamd/local.d/options.inc", "x = 1;\n", "holds more than its one file")
+        self.assert_refused(conf, lambda t: t.replace("  milter = true;", "  milter = true;\n  milter = false;"), "sets milter a second time in one section")
+        self.assert_refused(conf, "actions {\n  add_header = 1;\n}\n", "a section that is there a second time")
+
+    def test_a_tree_that_is_not_a_revision_fails(self):
+        self.assert_refused("extra/file", "x\n", "is not a revision of the three programs")
+        with tempfile.TemporaryDirectory() as work:
+            self.assertTrue(any("is not a revision" in e for e in self.errors(work)))
 
 
 if __name__ == "__main__":

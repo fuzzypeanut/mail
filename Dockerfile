@@ -19,8 +19,10 @@ RUN target="$(uname -m)-unknown-linux-musl" && touch src/main.rs && \
     CC=musl-gcc cargo auditable build --target "$target" --locked --release && \
     install -m 0555 "target/$target/release/fp-mail" /fp-mail
 
-# Unit tests: `docker build --target test .` reuses the cached dependency layers above.
+# Unit tests: `docker build --target test .` reuses the cached dependency layers above. The Engine A renderer is
+# compared with its settings fixtures and their expected trees (PRD 0093); they are in this stage only.
 FROM build AS test
+COPY tests/engine/render-fixtures tests/engine/render-fixtures
 RUN target="$(uname -m)-unknown-linux-musl" && CC=musl-gcc cargo test --target "$target" --locked --release
 
 FROM scratch AS runtime

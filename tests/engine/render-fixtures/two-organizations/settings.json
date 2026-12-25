@@ -1,0 +1,91 @@
+{
+ "deployment": {
+  "hostname": "mail.example.test",
+  "transport": "postfix",
+  "store": "dovecot",
+  "filter": "rspamd",
+  "resolver": "192.0.2.53"
+ },
+ "limits": {
+  "messageBytes": 26214400,
+  "connectionsPerMinute": 60,
+  "messagesPerMinute": 120,
+  "recipientsPerMinute": 600,
+  "signInsPerMinute": 12,
+  "recipientsPerMessage": 100,
+  "connectionsPerMailbox": 10,
+  "signInDelaySeconds": 2
+ },
+ "sensitivity": "medium",
+ "blocked": [
+  "pest@blocked-server.test",
+  "blocked-server.test",
+  "o\"quote\\slash@blocked-server.test"
+ ],
+ "organizations": [
+  {
+   "id": "org-first",
+   "domains": [
+    {
+     "domain": "example.test",
+     "state": "active",
+     "dkim": "example-test-2026"
+    }
+   ],
+   "blocked": [
+    "blocked-organization.test",
+    "seller@shop.test"
+   ],
+   "mailboxes": [
+    {
+     "id": "0a000000-0000-4000-8000-000000000001",
+     "address": "olivia@example.test",
+     "enabled": true,
+     "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$hiI3GvUmd2srkqNOHNMrVQ$BbM3Pv//LC8wPPOUGg6NhsN/oA4/s4inGXBM/VhwciE",
+     "blocked": [
+      "pest@personal.test",
+      "spam.personal.test"
+     ]
+    },
+    {
+     "id": "0a000000-0000-4000-8000-000000000002",
+     "address": "liam@example.test",
+     "enabled": true,
+     "credential": null,
+     "blocked": []
+    },
+    {
+     "id": "0a000000-0000-4000-8000-000000000003",
+     "address": "emma@example.test",
+     "enabled": false,
+     "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$eZaMXsGSKtasQG/znCyicQ$1oxTYxKxnF1YAdjSJf4tO9S2NDwlLaKkH0onRrpTsmU",
+     "blocked": []
+    }
+   ]
+  },
+  {
+   "id": "org-second",
+   "domains": [
+    {
+     "domain": "second.test",
+     "state": "active",
+     "dkim": null
+    }
+   ],
+   "blocked": [
+    "blocked-second.test"
+   ],
+   "mailboxes": [
+    {
+     "id": "0b000000-0000-4000-8000-000000000001",
+     "address": "noah@second.test",
+     "enabled": true,
+     "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$xUky5+6uTrUCTTmmCUZfpg$AOFRRingvOSY5MXpt2UZuRHuoxCa947zVDdur+OE8aM",
+     "blocked": [
+      "olivia@example.test"
+     ]
+    }
+   ]
+  }
+ ]
+}

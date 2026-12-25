@@ -1,0 +1,77 @@
+{
+ "deployment": {
+  "hostname": "mx.second.test",
+  "transport": "mail-engine-a-postfix",
+  "store": "mail-engine-a-dovecot",
+  "filter": "mail-engine-a-rspamd",
+  "resolver": "2001:db8::53"
+ },
+ "limits": {
+  "messageBytes": 1048576,
+  "connectionsPerMinute": 10,
+  "messagesPerMinute": 20,
+  "recipientsPerMinute": 40,
+  "signInsPerMinute": 3,
+  "recipientsPerMessage": 5,
+  "connectionsPerMailbox": 2,
+  "signInDelaySeconds": 5
+ },
+ "sensitivity": "high",
+ "blocked": [],
+ "organizations": [
+  {
+   "id": "org-first",
+   "domains": [
+    {
+     "domain": "example.test",
+     "state": "disabled",
+     "dkim": "example-test-2026"
+    }
+   ],
+   "blocked": [],
+   "mailboxes": [
+    {
+     "id": "0a000000-0000-4000-8000-000000000001",
+     "address": "olivia@example.test",
+     "enabled": true,
+     "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$hiI3GvUmd2srkqNOHNMrVQ$BbM3Pv//LC8wPPOUGg6NhsN/oA4/s4inGXBM/VhwciE",
+     "blocked": []
+    }
+   ]
+  },
+  {
+   "id": "org-second",
+   "domains": [
+    {
+     "domain": "second.test",
+     "state": "unverified",
+     "dkim": "second-test-2026"
+    },
+    {
+     "domain": "hosted.second.test",
+     "state": "active",
+     "dkim": "hosted-second-test-2026"
+    }
+   ],
+   "blocked": [],
+   "mailboxes": [
+    {
+     "id": "0b000000-0000-4000-8000-000000000001",
+     "address": "noah@second.test",
+     "enabled": true,
+     "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$xUky5+6uTrUCTTmmCUZfpg$AOFRRingvOSY5MXpt2UZuRHuoxCa947zVDdur+OE8aM",
+     "blocked": [
+      "pest@personal.test"
+     ]
+    },
+    {
+     "id": "0b000000-0000-4000-8000-000000000002",
+     "address": "amara@hosted.second.test",
+     "enabled": true,
+     "credential": "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$eZaMXsGSKtasQG/znCyicQ$1oxTYxKxnF1YAdjSJf4tO9S2NDwlLaKkH0onRrpTsmU",
+     "blocked": []
+    }
+   ]
+  }
+ ]
+}

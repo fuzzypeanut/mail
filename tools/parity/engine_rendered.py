@@ -1,0 +1,488 @@
+"""PRD 0093 E-4, second half: the identifiers a rendered Engine A configuration sets.
+
+Reads a rendered revision tree (postfix/, dovecot/, rspamd/) in each program's own syntax and returns every
+identifier it sets or names as a value, as (product, kind, id, where). The reader is strict: it knows only the
+shapes the Engine A template writes, and a line, a file or a value it can not read exactly is an error, never
+skipped. An identifier that is not in parity/inventory under any kind it could have is an error too.
+
+What counts as an identifier is what the inventory has a kind for. A word the inventory has no kind for is held to
+a closed set below (CLOSED), so that it can not vary with a setting: the commands and tests of a script, the
+variables of the three programs, and the keywords of a value such as "yes" or "encrypt".
+
+The reader also refuses, in the rendered text itself: a network listener at or below port 1023, a Postfix service
+in a chroot or a table that needs compiling, a script that uses an extension it does not require, and a Rspamd
+section for a module the allow-list says is off.
+
+Standard library only.
+"""
+import pathlib
+import re
+
+DOMAIN = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+HOST = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*"
+ADDRESS = r"[a-z0-9._+-]+@" + DOMAIN
+KEY = r"[a-z0-9._+@-]+"
+
+# Words the inventory has no kind for, each held to exactly what the template writes.
+CLOSED = {
+    "postfix variable": {"$config_directory"},
+    "dovecot variable": {"%{user | lower}", "%{user}", "%{user | domain}"},
+    "rspamd variable": {"$PLUGINSDIR", "$RULESDIR/rspamd.lua"},
+    # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
+    "sieve word": {"require": None, "if": None, "anyof": None, "stop": None, "address": None, "header": None, ":is": None, ":matches": None,
+                   ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox", "addflag": "imap4flags"},
+}
+# Postfix parameters whose value is a lookup table, a list of restrictions, or another identifier of the inventory.
+POSTFIX_TABLES = {"virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_sender_login_maps"}
+POSTFIX_FILTERS = {"smtpd_milters", "non_smtpd_milters"}
+# Dovecot settings whose value names identifiers of the inventory, with their kind.
+DOVECOT_VALUES = {"passdb_driver": "passdb-driver", "userdb_driver": "userdb-driver", "mail_driver": "mail-storage-driver",
+                  "auth_mechanisms": "sasl-mechanism", "protocols": "program", "sieve_extensions": "sieve-extension",
+                  "sieve_plugins": "plugin", "mail_plugins": "plugin"}
+# Dovecot sections whose label is itself an identifier of the inventory.
+DOVECOT_LABELS = {"service": "program", "protocol": "program"}
+
+
+class Found:
+    def __init__(self, inventory):
+        self.known = {(product, item.get("kind"), item.get("id")) for product, inv in inventory.items()
+                      for item in inv.get("items", []) if isinstance(item, dict)}
+        self.items = []
+        self.errors = []
+
+    def use(self, product, kind, ident, where):
+        if (product, kind, ident) not in self.known:
+            self.error(where, f"sets or names {product}:{kind}:{ident}, which is not in parity/inventory")
+        self.items.append((product, kind, ident, where))
+
+    def first(self, product, candidates, where):
+        """The first (kind, id) of the candidates that the inventory holds."""
+        for kind, ident in candidates:
+            if (product, kind, ident) in self.known:
+                self.items.append((product, kind, ident, where))
+                return kind, ident
+        names = " or ".join(f"{product}:{kind}:{ident}" for kind, ident in candidates)
+        self.error(where, f"sets {names}, which is not in parity/inventory")
+        return None
+
+    def error(self, where, message):
+        self.errors.append(f"{where}: {message}")
+
+
+def lines_of(path, found, where):
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        found.error(where, "is not UTF-8 text")
+        return []
+    if text and not text.endswith("\n"):
+        found.error(where, "does not end with a line end")
+    if "\r" in text or "\0" in text:
+        found.error(where, "holds a carriage return or a NUL")
+    return text.split("\n")[:-1] if text else []
+
+
+# ---------------------------------------------------------------- Postfix
+
+def postfix_value(found, name, value, where, tables):
+    """The identifiers in the value of a main.cf parameter or a master.cf override."""
+    for variable in re.findall(r"\$[A-Za-z_{(][A-Za-z0-9_})]*", value):
+        if variable not in CLOSED["postfix variable"]:
+            found.error(where, f"{name} uses the variable {variable}")
+        else:
+            found.use("postfix", "parameter", variable[1:], where)
+
+    def table(spec):
+        match = re.fullmatch(r"([a-z]+):\$config_directory/([a-z_]+)", spec)
+        if not match:
+            found.error(where, f"{name} names a table the reader does not know: {spec!r}")
+            return None
+        found.use("postfix", "lookup-table-type", match.group(1), where)
+        return match.group(2)
+
+    if name in POSTFIX_TABLES:
+        tables[table(value)] = "plain"
+    elif name.endswith("_restrictions"):
+        for element in [part.strip() for part in value.split(",")]:
+            words = element.split(" ")
+            found.use("postfix", "restriction-name", words[0], where)
+            if re.fullmatch(r"check_[a-z_]+_access", words[0]) and len(words) == 2:
+                tables[table(words[1])] = "access"
+            elif len(words) != 1:
+                found.error(where, f"{name} holds a restriction the reader does not know: {element!r}")
+    elif name == "virtual_transport":
+        match = re.fullmatch(r"([a-z]+):inet:(" + HOST + r"):(\d+)", value)
+        if not match:
+            found.error(where, f"{name} is not a delivery program and a host: {value!r}")
+        else:
+            found.use("postfix", "daemon-program", match.group(1), where)
+    elif name in POSTFIX_FILTERS or name == "smtpd_sasl_path":
+        match = re.fullmatch(r"inet:(" + HOST + r"):(\d+)", value)
+        if not match or int(match.group(match.lastindex)) <= 1023:
+            found.error(where, f"{name} is not a host and a port above 1023: {value!r}")
+    elif name == "smtpd_sasl_type":
+        found.use("postfix", "sasl-server-type", value, where)
+    elif not re.fullmatch(r"[A-Za-z0-9 ,./:=>?_-]*", value):
+        found.error(where, f"{name} has a value the reader does not know: {value!r}")
+
+
+def postfix(root, found):
+    tables = {}
+    names = sorted(path.name for path in root.iterdir())
+    if any(not (root / name).is_file() for name in names):
+        found.error("postfix", "holds something that is not a file")
+        return
+    for required in ("main.cf", "master.cf"):
+        if required not in names:
+            found.error("postfix", f"has no {required}")
+            return
+    parameters = set()
+    for number, line in enumerate(lines_of(root / "main.cf", found, "postfix/main.cf"), 1):
+        where = f"postfix/main.cf:{number}"
+        match = re.fullmatch(r"([a-z0-9_]+) =(?: (\S.*))?", line)
+        if not match or line != line.rstrip():
+            found.error(where, f"is not one parameter and its value: {line!r}")
+            continue
+        if match.group(1) in parameters:
+            found.error(where, f"sets {match.group(1)} a second time")
+        parameters.add(match.group(1))
+        found.use("postfix", "parameter", match.group(1), where)
+        postfix_value(found, match.group(1), match.group(2) or "", where, tables)
+    service, services, overrides = None, set(), set()
+    for number, line in enumerate(lines_of(root / "master.cf", found, "postfix/master.cf"), 1):
+        where = f"postfix/master.cf:{number}"
+        override = re.fullmatch(r"  -o \{ ([a-z0-9_]+) = (\S.*) \}", line)
+        if override:
+            if service is None or service[1] != "inet":
+                found.error(where, "an override that belongs to no network service")
+            elif (service, override.group(1)) in overrides:
+                found.error(where, f"sets {override.group(1)} a second time for one service")
+            overrides.add((service, override.group(1)))
+            found.use("postfix", "parameter", override.group(1), where)
+            postfix_value(found, override.group(1), override.group(2), where, tables)
+            continue
+        fields = line.split(" ")
+        if len(fields) != 8 or not all(fields):
+            found.error(where, f"is not a service of eight fields: {line!r}")
+            continue
+        name, kind, private, unprivileged, chroot, wakeup, limit, program = fields
+        service = (name, kind)
+        if name in services:
+            found.error(where, f"service {name} is there a second time")
+        services.add(name)
+        found.use("postfix", "master-service-type", kind, where)
+        found.use("postfix", "daemon-program", program, where)
+        if chroot != "n":
+            found.error(where, f"service {name} runs in a chroot or leaves it to the default")
+        if not (private in ("n", "-") and unprivileged == "-" and re.fullmatch(r"-|\d+\??", wakeup) and re.fullmatch(r"-|\d+", limit)):
+            found.error(where, f"service {name} has a field the reader does not know")
+        if kind == "inet":
+            # A network service is named by the port the template chose. A name could carry an address to listen on.
+            if not re.fullmatch(r"\d+", name) or int(name) <= 1023:
+                found.error(where, f"network service {name!r} is not a port above 1023")
+        else:
+            found.use("postfix", "master-service", f"{name}/{kind}", where)
+    for parameter, value in (("virtual_transport", "lmtp"),):
+        if value not in services:
+            found.error("postfix/master.cf", f"has no service {value}, which {parameter} delivers through")
+    for name in names:
+        if name in ("main.cf", "master.cf"):
+            continue
+        where = f"postfix/{name}"
+        if name not in tables:
+            found.error(where, "is a file no parameter names as a table")
+            continue
+        for number, line in enumerate(lines_of(root / name, found, where), 1):
+            key, _, value = line.partition(" ")
+            good = re.fullmatch(KEY, key) and (re.fullmatch(r"[45]\d\d [245]\.\d\.\d [A-Za-z ]+", value) if tables[name] == "access"
+                                               else re.fullmatch(KEY, value))
+            if not good:
+                found.error(f"{where}:{number}", "is not a key and a value of this table")
+    for name in tables:
+        if name is not None and name not in names:
+            found.error("postfix", f"names the table {name}, which is not rendered")
+
+
+# ---------------------------------------------------------------- Dovecot
+
+def sieve(path, found, where, allowed_requires):
+    """A generated script: its extensions, and every word outside a string against the closed set."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        found.error(where, "is not UTF-8 text")
+        return
+    tokens, position = [], 0
+    pattern = re.compile(r'\s+|"((?:[^"\\\x00-\x1f]|\\["\\])*)"|(:?[a-z][a-z0-9_]*)|([\[\](){},;])')
+    while position < len(text):
+        match = pattern.match(text, position)
+        if not match:
+            found.error(where, f"holds text that is no part of a generated script, at character {position}")
+            return
+        position = match.end()
+        if match.group(1) is not None:
+            tokens.append(("string", match.group(1)))
+        elif match.group(2):
+            tokens.append(("word", match.group(2)))
+        elif match.group(3):
+            tokens.append(("sign", match.group(3)))
+    required, index = set(), 0
+    while index < len(tokens):
+        kind, value = tokens[index]
+        if kind == "word" and value == "require":
+            index += 1
+            if index >= len(tokens) or tokens[index] != ("sign", "["):
+                found.error(where, "has a require that is not a list")
+                return
+            index += 1
+            while index < len(tokens) and tokens[index] != ("sign", "]"):
+                if tokens[index][0] == "string":
+                    required.add(tokens[index][1])
+                    found.use("dovecot", "sieve-extension", tokens[index][1], where)
+                elif tokens[index] != ("sign", ","):
+                    found.error(where, "has a require that is not a list of names")
+                    return
+                index += 1
+        elif kind == "word":
+            if value not in CLOSED["sieve word"]:
+                found.error(where, f"uses {value!r}, which no generated script uses")
+            elif CLOSED["sieve word"][value] and CLOSED["sieve word"][value] not in required:
+                found.error(where, f"uses {value!r} without requiring {CLOSED['sieve word'][value]}")
+        index += 1
+    if not required <= allowed_requires:
+        found.error(where, f"requires {sorted(required - allowed_requires)}, which sieve_extensions does not load")
+
+
+def dovecot(root, found):
+    conf = root / "dovecot.conf"
+    if not conf.is_file():
+        found.error("dovecot", "has no dovecot.conf")
+        return
+    known = found.known
+    stack, settings, referenced, placed, opened = [], {}, set(), set(), set()
+    for number, line in enumerate(lines_of(conf, found, "dovecot/dovecot.conf"), 1):
+        where = f"dovecot/dovecot.conf:{number}"
+        text = line.strip()
+        if line != line.rstrip() or not text or line[:len(line) - len(line.lstrip())] != "  " * (len(stack) - (text == "}")):
+            found.error(where, f"is not indented as the template writes it: {line!r}")
+            continue
+        if text == "}":
+            if not stack:
+                found.error(where, "closes a section that is not open")
+            else:
+                stack.pop()
+            continue
+        section = re.fullmatch(r"([a-z_]+)(?: ([A-Za-z0-9-]+))? \{", text)
+        if section:
+            word, label = section.groups()
+            if label is None and ("dovecot", "setting", word) in known and not (stack and stack[-1][0] == "list"):
+                # A setting that is a list of names, written as a block: each line below is one name.
+                found.use("dovecot", "setting", word, where)
+                stack.append(("list", word))
+                if tuple(stack) in opened:
+                    found.error(where, f"section {word} is there a second time")
+                opened.add(tuple(stack))
+                continue
+            found.use("dovecot", "config-filter", word, where)
+            if label is None:
+                found.error(where, f"section {word} has no name")
+            elif ("dovecot", "setting", f"{word}_name") in known:
+                found.use("dovecot", "setting", f"{word}_name", where)
+            if label is not None and word in DOVECOT_LABELS:
+                found.use("dovecot", DOVECOT_LABELS[word], label, where)
+            stack.append((word, label))
+            if tuple(stack) in opened:
+                found.error(where, f"section {word} {label} is there a second time")
+            opened.add(tuple(stack))
+            continue
+        setting = re.fullmatch(r"([a-z0-9_]+) =(?: (\S.*))?", text)
+        if not setting:
+            found.error(where, f"is not a setting, a section or its end: {line!r}")
+            continue
+        key, value = setting.group(1), setting.group(2) or ""
+        if stack and stack[-1][0] == "list":
+            if value != "yes" or (tuple(stack), key) in placed:
+                found.error(where, f"{stack[-1][1]} holds something else than a name that is on, once")
+            placed.add((tuple(stack), key))
+            found.use("dovecot", DOVECOT_VALUES.get(stack[-1][1], "setting"), key, where)
+            continue
+        filters = [word for word, _ in stack if word != "list"]
+        candidates = [("setting", f"{filters[-1]}_{key}")] if filters else []
+        candidates.append(("setting", key))
+        resolved = found.first("dovecot", candidates, where)
+        if not resolved:
+            continue
+        name = resolved[1]
+        place = (tuple(stack), name)
+        if place in placed:
+            found.error(where, f"sets {name} a second time in one section")
+        placed.add(place)
+        settings.setdefault(name, []).append(value)
+        for variable in re.findall(r"%\{[^}]*\}|%[A-Za-z]|\$[A-Za-z_{]+", value):
+            if variable not in CLOSED["dovecot variable"]:
+                found.error(where, f"{name} uses the variable {variable}")
+        if name in DOVECOT_VALUES:
+            for word in value.split():
+                found.use("dovecot", DOVECOT_VALUES[name], word.upper() if name == "auth_mechanisms" else word, where)
+        elif name == "service_chroot":
+            if value:
+                found.error(where, "a service in a chroot, which needs a capability the workload does not have")
+        elif name == "inet_listener_port":
+            if not re.fullmatch(r"\d+", value) or 0 < int(value) <= 1023:
+                found.error(where, f"a listener on port {value}, which is not above 1023")
+        elif name in ("passwd_file_path", "sieve_script_path"):
+            match = re.fullmatch(r"/revision/current/dovecot/([a-z/]+?)(/%\{user\}\.sieve|/%\{user \| domain\}\.sieve|\.sieve)?", value)
+            if not match or (name == "passwd_file_path") != (match.group(2) is None):
+                found.error(where, f"{name} is outside the revision: {value!r}")
+            else:
+                kind = {None: "file", ".sieve": "script", "/%{user}.sieve": "mailbox", "/%{user | domain}.sieve": "domain"}[match.group(2)]
+                referenced.add((match.group(1), kind))
+        elif not re.fullmatch(r"[A-Za-z0-9 ./:@~\\_-]*|%\{user \| lower\}", value):
+            found.error(where, f"{name} has a value the reader does not know: {value!r}")
+    if stack:
+        found.error("dovecot/dovecot.conf", "ends inside a section")
+    extensions = set(" ".join(settings.get("sieve_extensions", [])).split())
+    files = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+    for name in files:
+        where = f"dovecot/{name}"
+        if name == "dovecot.conf":
+            continue
+        if name in ("passwd", "users"):
+            if (name, "file") not in referenced:
+                found.error(where, "is a user file no setting names")
+            for number, line in enumerate(lines_of(root / name, found, where), 1):
+                fields = line.split(":")
+                if name == "passwd":
+                    match = len(fields) == 2 and re.fullmatch(ADDRESS, fields[0]) and re.fullmatch(r"\{([A-Z0-9-]+)\}(\$[A-Za-z0-9+/=,$]+)", fields[1])
+                    if not match:
+                        found.error(f"{where}:{number}", "is not an address and one salted hash")
+                    else:
+                        found.use("dovecot", "password-scheme", match.group(1), f"{where}:{number}")
+                elif not (len(fields) == 6 and re.fullmatch(ADDRESS, fields[0]) and fields[1] == "" and fields[2].isdigit() and fields[3].isdigit()
+                          and fields[4] == "" and re.fullmatch(r"/srv/vmail/[a-z0-9-]+/[0-9a-f-]{36}", fields[5])):
+                    found.error(f"{where}:{number}", "is not an address, a user, a group and a directory below the mail volume")
+            continue
+        directory, _, script = name.rpartition("/")
+        stem = script[:-len(".sieve")]
+        if not script.endswith(".sieve") or not ((name[:-len(".sieve")], "script") in referenced or (directory, "mailbox") in referenced
+                                                 or (directory, "domain") in referenced):
+            found.error(where, "is a file no setting names")
+            continue
+        if (directory, "mailbox") in referenced and not re.fullmatch(ADDRESS, stem):
+            found.error(where, "is a script of no mailbox")
+        if (directory, "domain") in referenced and not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", stem):
+            found.error(where, "is a script of no domain")
+        sieve(root / name, found, where, extensions)
+
+
+# ---------------------------------------------------------------- Rspamd
+
+def rspamd_tree(lines, found):
+    """The settings of the one file as (path, value, line number). A path is the names of the sections around a key."""
+    stack, leaves, placed, opened = [], [], set(), set()
+    for number, line in enumerate(lines, 1):
+        where = f"rspamd/rspamd.conf:{number}"
+        text = line.strip()
+        if line != line.rstrip() or not text or line[:len(line) - len(line.lstrip())] != "  " * (len(stack) - (text == "}")):
+            found.error(where, f"is not indented as the template writes it: {line!r}")
+            continue
+        if text == "}":
+            if not stack:
+                found.error(where, "closes a section that is not open")
+            else:
+                stack.pop()
+            continue
+        section = re.fullmatch(r'(?:([a-z_]+)|"([a-z0-9.-]+)")(?: "([a-z_]+)")? \{', text)
+        if section:
+            stack.append((section.group(1) or section.group(2), section.group(3), section.group(2) is not None))
+            if tuple(stack) in opened:
+                found.error(where, "a section that is there a second time")
+            opened.add(tuple(stack))
+            continue
+        setting = re.fullmatch(r'([a-z_]+) = (true|false|\d+|"[^"\\\x00-\x1f]*"|\["[^"\\\x00-\x1f]*"(?:, "[^"\\\x00-\x1f]*")*\]);', text)
+        if not setting:
+            found.error(where, f"is not a setting, a section or its end: {line!r}")
+            continue
+        place = (tuple(stack), setting.group(1))
+        if place in placed:
+            found.error(where, f"sets {setting.group(1)} a second time in one section")
+        placed.add(place)
+        leaves.append((list(stack), setting.group(1), setting.group(2), where))
+    if stack:
+        found.error("rspamd/rspamd.conf", "ends inside a section")
+    return leaves
+
+
+def rspamd(root, found, off):
+    names = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+    if names != ["rspamd.conf"]:
+        found.error("rspamd", f"holds more than its one file: {names}")
+        return
+    for sections, key, value, where in rspamd_tree(lines_of(root / "rspamd.conf", found, "rspamd/rspamd.conf"), found):
+        for variable in re.findall(r"\$[A-Za-z_{][A-Za-z0-9_}/.]*", value):
+            if variable not in CLOSED["rspamd variable"]:
+                found.error(where, f"{key} uses the variable {variable}")
+        top = sections[0][0] if sections else key
+        path = []
+        for name, label, quoted in sections:
+            path.append(name)
+            if label is not None:
+                path.append(label)
+        path.append(key)
+        if top == "worker":
+            kind = sections[0][1]
+            if kind is None:
+                found.error(where, "a worker without a type")
+                continue
+            found.use("rspamd", "worker-type", kind, where)
+            rest = [name for section in sections[1:] for name in section[:2] if name is not None] + [key]
+            found.first("rspamd", [("option", ".".join(["workers", kind] + rest)), ("packaged-config-key", ".".join(["worker", kind] + rest))], where)
+            if key == "bind_socket":
+                match = re.fullmatch(r'"(\*|127\.0\.0\.1):(\d+)"', value)
+                if not match or int(match.group(2)) <= 1023:
+                    found.error(where, f"a listener that is not on a port above 1023: {value}")
+            continue
+        if any(label is not None for _, label, _ in sections):
+            found.error(where, "a named section outside a worker")
+            continue
+        if ("rspamd", "module", top) in found.known and top not in ("options", "actions", "modules", "lua", "logging"):
+            found.use("rspamd", "module", top, where)
+            if top in off:
+                found.error(where, f"configures the module {top}, which the allow-list says is off")
+            quoted = [index for index, section in enumerate(sections) if section[2]]
+            if quoted:
+                # A table keyed by a domain: the key is a value, and each entry holds options of the module itself.
+                if len(quoted) != 1 or quoted[0] != 2 or len(sections) != 3 or not re.fullmatch(DOMAIN, sections[2][0]):
+                    found.error(where, "a quoted section that is not one domain in a table of the module")
+                    continue
+                found.use("rspamd", "module-option", ".".join(path[:2]), where)
+                found.use("rspamd", "module-option", f"{top}.{key}", where)
+            else:
+                found.use("rspamd", "module-option", ".".join(path), where)
+            continue
+        if any(section[2] for section in sections):
+            found.error(where, "a quoted section outside a module")
+            continue
+        resolved = found.first("rspamd", [("option", ".".join(path)), ("packaged-config-key", ".".join(path))], where)
+        if resolved == ("option", "options.filters"):
+            for module in value.strip('"').split(","):
+                found.use("rspamd", "module", module, where)
+                if module in off:
+                    found.error(where, f"turns on the module {module}, which the allow-list says is off")
+
+
+def read(rendered, inventory, off=()):
+    """Every identifier the tree at rendered sets or names, and every error of reading it."""
+    found = Found(inventory)
+    root = pathlib.Path(rendered)
+    present = sorted(path.name for path in root.iterdir()) if root.is_dir() else []
+    extra = [name for name in present if name not in ("postfix", "dovecot", "rspamd", "revision.sha256")]
+    if extra or not all((root / program).is_dir() for program in ("postfix", "dovecot", "rspamd")):
+        found.error(str(rendered), f"is not a revision of the three programs (found {present})")
+        return found
+    if (root / "revision.sha256").exists() and not re.fullmatch(r"[0-9a-f]{64}\n", (root / "revision.sha256").read_text()):
+        found.error("revision.sha256", "is not one SHA-256")
+    postfix(root / "postfix", found)
+    dovecot(root / "dovecot", found)
+    rspamd(root / "rspamd", found, set(off))
+    return found

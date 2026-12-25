@@ -1,9 +1,10 @@
 # Container builds on AMD64 hosted runners (the backend workload and the frontend module, each a
 # scratch image with an image-contents check), plus the license policy and inventory, and the PRD 0072 parity inventory
 # and traceability check (tests/parity.sh), and the PRD 0093 engine image lock, admission check and Engine A deployment
-# definitions (tests/engine.sh). Unit, service and browser tests run in the Compatibility workflow against
-# the pinned platform. ARM64 builds are paused until stable 1.0 (https://github.com/fuzzypeanut/fuzzypeanut/issues/246); before
-# the pause, pull requests built on AMD64 only and the merge queue and main built both.
+# definitions (tests/engine.sh) and rendered configuration (tests/engine-render.sh). Unit, service and browser tests run
+# in the Compatibility workflow against the pinned platform. ARM64 builds are paused until stable 1.0
+# (https://github.com/fuzzypeanut/fuzzypeanut/issues/246); before the pause, pull requests built on AMD64 only and the
+# merge queue and main built both.
 name: CI
 on:
   pull_request:
@@ -76,13 +77,14 @@ jobs:
           persist-credentials: false
       - name: PRD 0072 inventory and traceability, PRD 0093 allow-list
         # The checker fails on unknown identifiers, duplicate keys or edges and malformed entries. The Engine A
-        # rendering allow-list (PRD 0093 E-4) fails on an identifier that the inventory does not hold. Then the
+        # rendering allow-list (PRD 0093 E-4) fails on an identifier that the inventory does not hold, and the
+        # rendered fixtures fail on an identifier that the allow-list does not hold. Then the
         # inventory is regenerated from the pinned reference oracles and compared with the committed files.
         run: bash tests/parity.sh
 
   engine:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -93,6 +95,11 @@ jobs:
         # departure from the profile must be refused, as written and as docker compose config and helm template
         # read them. Nothing is deployed: no engine image is pulled, built or started, on AMD64 only.
         run: bash tests/engine.sh
+      - name: PRD 0093 rendered configuration against the pinned programs
+        # The expected tree of every settings fixture is read by the programs' own checkers (postconf and postfix
+        # check, doveconf and sievec, rspamadm configtest) in the pinned images, without a network and without
+        # starting mail service. The two published images are pulled and the Postfix oracle is built for this.
+        run: bash tests/engine-render.sh
 
   # The required check. A job may be skipped only on a pull request; in the queue every job must pass. It reads the
   # result of each needed job, whatever the size of its matrix.
