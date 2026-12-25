@@ -14,12 +14,15 @@ This tool
              host path, a missing limit, an unknown key, and on Kubernetes any opening between or around the
              workloads beyond the links of the profile.
 
-The workloads take their configuration from a mounted revision directory, /revision/current, which the agents of
-order step 8 fill with what the renderer writes (src/engine/a/render). The agents do not exist yet: outside the test
-harness the directory is a marked placeholder, so the programs find no configuration and do not start mail service.
+The workloads take their configuration from a mounted revision directory, /revision/current. The first process of
+each workload is the Engine A agent (src/engine/a/agent, order step 8, 8c), which writes that directory with what Mail
+sends it and starts the program. The pinned program images are not changed: an install step copies the agent's one
+binary from the agent image of the lock into a small volume that each workload mounts read-only. What this adds to
+the profile is the closed set under "agent" in the profile and AGENT_OPENINGS below; the checks refuse anything
+more. The agent listens on one port, which no Service, no policy and no published port of these definitions opens.
 Private keys are never in a revision: each workload reads the ones it needs from an operator secret mounted
 read-only under /secrets (PRD 0093, Security and "Mail data and state"). Nothing here renders configuration or
-starts anything.
+starts anything. All of the agent's part is provisional and test-only while the gate is closed.
 
 Usage: python -I -B definitions.py generate ROOT OUT [--image-record FILE]
        python -I -B definitions.py check ROOT
@@ -42,10 +45,31 @@ NAME = "mail-engine-a"
 SELECTED = "engine-a"   # the Compose profile; the chart value is engine: a
 NETWORK = "engine"
 PART_OF = {"app.kubernetes.io/part-of": NAME}
-PLACEHOLDER = ("PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The "
-               "agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.")
-PROFILE_KEYS = {"schema", "prd", "requirement", "engine", "status", "statement", "measured", "network", "workloads"}
-WORKLOAD_KEYS = {"user", "group", "volume_group", "capabilities_added", "command", "limits", "mounts", "exceptions"}
+REVISION_NOTE = ("PROVISIONAL AND TEST-ONLY: /revision is written by the agent that is the first process of each workload (PRD 0093 "
+                 "order step 8, 8c) with what Mail sends it. Until Mail has staged a revision and switched to it the directory is "
+                 "empty, the agent starts no program and no mail service starts.")
+PROFILE_KEYS = {"schema", "prd", "requirement", "engine", "status", "statement", "measured", "network", "agent", "workloads"}
+WORKLOAD_KEYS = {"user", "group", "volume_group", "capabilities_added", "command", "program", "limits", "mounts", "exceptions"}
+# The agent (PRD 0093, order step 8, 8c): the lock's fourth image, which is not a workload. Everything it adds to the
+# definitions is fixed here, and the profile's "agent" section must say exactly this. The numbers are the agent's own
+# (src/engine/a/agent/main.rs, src/engine/a/wire.rs, and the stage engine-a-agent of the Dockerfile); the self-tests
+# hold them to the source. Another value needs a change here, in review.
+AGENT = images.AGENT
+AGENT_PORT = 2610
+AGENT_DIRECTORY = "/agent"
+AGENT_SECRET = "/secrets/agent"
+AGENT_INSTALL = {"user": 65532, "group": 65532, "command": ["/" + images.AGENT_BINARY, "install", AGENT_DIRECTORY],
+                 "volume": {"name": AGENT, "path": AGENT_DIRECTORY, "read_only": False, "size_mib": 16}, "network": "none"}
+AGENT_LIMITS_MOST = {"cpu_millis": 1000, "memory_mib": 64, "pids": 64}
+AGENT_KEYS = {"status", "statement", "image", "port", "install", "openings"}
+# The closed set of things the agent opens in the profile, by id and in this order. Each is listed in the profile with
+# what it is and why. An opening that is not here is refused, and so is one of these left out.
+AGENT_OPENINGS = ("agent-volume", "agent-first-process", "revision-writable", "agent-secret", "agent-listener")
+
+
+def agent_command(program):
+    """The first process of a workload: the agent, which starts the program."""
+    return ["%s/%s" % (AGENT_DIRECTORY, images.AGENT_BINARY), "run", program]
 # The closed set of exceptions to the platform profile (owner decision 7). Each was measured on the pinned image
 # (hardening.json, measured). Another exception needs a change here, in review, and its own measurement.
 EXCEPTIONS = {
@@ -55,7 +79,11 @@ EXCEPTIONS = {
 # The operator secrets of each workload, by the name of the mount and its path: the TLS key and certificate for the two
 # programs that speak TLS, the DKIM keys for the filter that signs. A workload mounts exactly its own, read-only, and
 # no other program's. The paths are the ones the renderer writes (src/engine/a/render, paths).
+# Beside it each workload mounts one more, its agent's: the key and certificate the agent answers Mail with and the CA
+# that issued Mail's. Exactly these two for each workload, and no third.
 SECRETS = {"postfix": {"postfix-tls": "/secrets/tls"}, "dovecot": {"dovecot-tls": "/secrets/tls"}, "rspamd": {"rspamd-dkim": "/secrets/dkim"}}
+for _program in PROGRAMS:
+    SECRETS[_program]["%s-agent" % _program] = AGENT_SECRET
 SECRET_MODE = 0o440   # on Kubernetes: readable by the workload's user or volume group, by nobody else
 # Postfix takes no mail while its queue volume has less free space than one and a half times the largest message it
 # accepts (measured in pieces 8b and 8d). The renderer accepts a maximum message size of up to 150 MiB, so the queue
@@ -73,8 +101,14 @@ LINKS = (("postfix", "dovecot", 2424), ("postfix", "dovecot", 12345), ("postfix"
 ADDRESSES = {target: "{{ .Values.addresses.%s }}" % target for target in sorted({link[1] for link in LINKS})}
 RESOLVER = "{{ .Values.resolver }}"
 IPV4 = r"((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
-SERVICE_KEYS = {"profiles", "image", "command", "user", "read_only", "cap_drop", "cap_add", "security_opt", "networks",
-                "mem_limit", "cpus", "pids_limit", "tmpfs", "volumes", "restart"}
+# The keys of a Compose service: a workload's, and the install step's, which has no network, no memory file system, no
+# capability and nothing it waits for. The command of each is its entrypoint, so that it is the first process whatever
+# the image names as its own; a command key may be present only as the null that docker compose config prints.
+SERVICE_KEYS = {"profiles", "image", "entrypoint", "user", "read_only", "cap_drop", "cap_add", "security_opt", "networks",
+                "mem_limit", "cpus", "pids_limit", "tmpfs", "volumes", "restart", "depends_on"}
+INSTALL_KEYS = {"profiles", "image", "entrypoint", "user", "read_only", "cap_drop", "security_opt", "network_mode",
+                "mem_limit", "cpus", "pids_limit", "volumes", "restart"}
+WAITS = {AGENT: {"condition": "service_completed_successfully"}}
 COMPOSE_KEYS = {"name", "services", "networks", "volumes"}
 HEADER = """# GENERATED by tools/engine/definitions.py from parity/engine-images.json and deploy/engine-a/hardening.json.
 # Do not edit: bash tests/engine.sh fails when this file differs from what the lock generates (PRD 0093 E-34).
@@ -101,14 +135,24 @@ def profile_errors(profile):
         errors.append("%s: not the PRD 0093 E-23 profile of Engine A" % PROFILE)
     network = profile["network"]
     links = network.get("links") if isinstance(network, dict) else None
-    if not isinstance(network, dict) or set(network) != {"statement", "links"} or not text(network["statement"]) or not isinstance(links, list):
-        errors.append("%s: network holds a statement and the links between the workloads" % PROFILE)
+    control = network.get("control") if isinstance(network, dict) else None
+    if (not isinstance(network, dict) or set(network) != {"statement", "links", "control"} or not text(network["statement"])
+            or not isinstance(links, list) or not isinstance(control, list)):
+        errors.append("%s: network holds a statement, the links between the workloads and the control list of the agents' listeners" % PROFILE)
     elif not all(isinstance(l, dict) and set(l) == {"from", "to", "port", "what"} and text(l["what"])
                  and isinstance(l["port"], int) and not isinstance(l["port"], bool) for l in links):
         errors.append("%s: a link holds from, to, a port and what it carries" % PROFILE)
     elif [(l["from"], l["to"], l["port"]) for l in links] != list(LINKS):
         errors.append("%s: the links between the workloads are not exactly %s; this check knows no other opening"
                       % (PROFILE, ", ".join("%s to %s on %d" % link for link in LINKS)))
+    if not errors:
+        if not all(isinstance(c, dict) and set(c) == {"to", "port", "what"} and text(c["what"]) for c in control):
+            errors.append("%s: a control entry holds to, a port and what it carries" % PROFILE)
+        elif [(c["to"], c["port"]) for c in control] != [(program, AGENT_PORT) for program in PROGRAMS] \
+                or any(isinstance(c["port"], bool) for c in control):
+            errors.append("%s: the control list is not exactly the agent's listener on port %d of %s, which the chart opens "
+                          "nowhere; this check knows no other listener" % (PROFILE, AGENT_PORT, ", ".join(PROGRAMS)))
+    errors += agent_errors(profile["agent"])
     if errors:
         return errors
     workloads = profile["workloads"]
@@ -149,15 +193,18 @@ def profile_errors(profile):
             error("adds a capability without a listed exception" if capabilities else "lists a capability exception it does not use")
         elif capabilities and not set(capabilities) <= known[program + "-capabilities"]:
             error("adds %s, which the measured exception does not cover" % ", ".join(sorted(set(capabilities) - known[program + "-capabilities"])))
-        command = workload["command"]
+        if workload["command"] != agent_command(program):
+            error("the command must be the agent's, %s: the agent is the first process of the workload and starts the "
+                  "program" % " ".join(agent_command(program)))
+        command = workload["program"]
         if (not isinstance(command, list) or not command or not all(text(c) for c in command)
-                or not any(c.startswith("/revision/current/") for c in command)):
-            error("the command must take the configuration from /revision/current/")
+                or not any(c.startswith("/revision/current/") for c in command) or command[0].startswith(AGENT_DIRECTORY + "/")):
+            error("the program must take the configuration from /revision/current/")
         limits = workload["limits"]
         if (not isinstance(limits, dict) or set(limits) != {"cpu_millis", "memory_mib", "pids"}
                 or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits.values())):
             error("limits holds a positive cpu_millis, memory_mib and pids")
-        mounts, paths, revisions, secrets, free = workload["mounts"], [], 0, {}, {}
+        mounts, paths, revisions, secrets, free, agents = workload["mounts"], [], 0, {}, {}, 0
         for mount in mounts if isinstance(mounts, list) and mounts else [None]:
             kind = mount.get("kind") if isinstance(mount, dict) else None
             path = mount.get("path") if isinstance(mount, dict) else None
@@ -169,6 +216,10 @@ def profile_errors(profile):
                 good = (set(mount) == {"kind", "path", "size_mib", "mode", "uid", "gid"} and isinstance(mount["size_mib"], int)
                         and 0 < mount["size_mib"] <= 256 and isinstance(mount["mode"], str) and re.match(r"[01][0-7]{3}\Z", mount["mode"])
                         and all(isinstance(mount[k], int) and not isinstance(mount[k], bool) for k in ("uid", "gid")))
+            elif kind == "agent":
+                agents += 1
+                good = (set(mount) == {"kind", "name", "path", "read_only", "holds"} and text(mount["holds"])
+                        and (mount["name"], mount["path"], mount["read_only"]) == (AGENT, AGENT_DIRECTORY, True))
             elif kind in ("volume", "revision", "secret"):
                 keys = {"kind", "name", "path", "read_only", "holds"} | ({"min_free_mib"} if kind == "volume" and "min_free_mib" in mount else set())
                 good = (set(mount) == keys and text(mount["holds"])
@@ -182,14 +233,16 @@ def profile_errors(profile):
                     good = mount["read_only"] is True
                 if good and kind == "revision":
                     revisions += 1
-                    good = (mount["name"], mount["path"], mount["read_only"]) == (program + "-revision", "/revision", True) \
-                        and mount["holds"].startswith("PLACEHOLDER")
+                    # Writable, and only because the agent that stages the revisions runs in this workload.
+                    good = (mount["name"], mount["path"], mount["read_only"]) == (program + "-revision", "/revision", False)
             else:
                 good = False
             if not good:
                 error("the mount at %s is malformed" % path)
         if revisions != 1 or "/tmp" not in paths:
-            error("a workload mounts exactly one read-only revision directory at /revision, and a scratch /tmp")
+            error("a workload mounts exactly one revision directory at /revision, and a scratch /tmp")
+        if agents != 1 or any((path == AGENT_DIRECTORY or path.startswith(AGENT_DIRECTORY + "/")) for path in paths if path != AGENT_DIRECTORY):
+            error("a workload mounts the agent volume exactly once, read-only at %s, and nothing else under it" % AGENT_DIRECTORY)
         if secrets != SECRETS[program]:
             error("mounts the operator secrets %s, read-only; a workload mounts exactly %s and no other program's keys"
                   % (secrets or "none", ", ".join("%s at %s" % item for item in sorted(SECRETS[program].items()))))
@@ -200,6 +253,45 @@ def profile_errors(profile):
                   "than one and a half times the largest message size" % (QUEUE[1], QUEUE[2]))
         elif [name for name in free if (program, name) != QUEUE[:2]]:
             error("only %s declares min_free_mib" % QUEUE[1])
+    return errors
+
+
+def agent_errors(agent):
+    """Every way the profile's agent section differs from the closed set this check knows."""
+    def error(message):
+        return ["%s: agent: %s" % (PROFILE, message)]
+    if not isinstance(agent, dict) or set(agent) != AGENT_KEYS:
+        return error("the section holds exactly %s" % ", ".join(sorted(AGENT_KEYS)))
+    errors = []
+    if agent["status"] != "provisional" or not text(agent["statement"]):
+        errors += error("the section is marked provisional and says what the agent is")
+    if agent["image"] != AGENT:
+        errors += error("the image is the lock entry %s and no other" % AGENT)
+    if agent["port"] != AGENT_PORT or isinstance(agent["port"], bool):
+        errors += error("the agent listens on port %d and no other" % AGENT_PORT)
+    install = agent["install"]
+    limits = install.get("limits") if isinstance(install, dict) else None
+    if not isinstance(install, dict) or set(install) != set(AGENT_INSTALL) | {"limits"}:
+        errors += error("install holds exactly %s" % ", ".join(sorted(set(AGENT_INSTALL) | {"limits"})))
+    else:
+        if any(isinstance(install[k], bool) for k in ("user", "group")) or (install["user"], install["group"]) != (AGENT_INSTALL["user"], AGENT_INSTALL["group"]):
+            errors += error("the install step runs as user %d, group %d, never as root or another user" % (AGENT_INSTALL["user"], AGENT_INSTALL["group"]))
+        if install["command"] != AGENT_INSTALL["command"]:
+            errors += error("the install step runs %s and nothing else" % " ".join(AGENT_INSTALL["command"]))
+        if install["volume"] != AGENT_INSTALL["volume"] or any(isinstance(v, bool) for k, v in install["volume"].items() if k != "read_only"):
+            errors += error("the install step mounts the volume %s at %s for writing, of %d MiB, and no other volume"
+                            % (AGENT, AGENT_DIRECTORY, AGENT_INSTALL["volume"]["size_mib"]))
+        if install["network"] != "none":
+            errors += error("the install step has no network")
+        if (not isinstance(limits, dict) or set(limits) != set(AGENT_LIMITS_MOST)
+                or not all(isinstance(v, int) and not isinstance(v, bool) and 0 < v <= AGENT_LIMITS_MOST[k] for k, v in limits.items())):
+            errors += error("install limits holds a positive cpu_millis, memory_mib and pids of at most %s"
+                            % ", ".join("%d" % AGENT_LIMITS_MOST[k] for k in ("cpu_millis", "memory_mib", "pids")))
+    openings = agent["openings"]
+    if not isinstance(openings, list) or not all(isinstance(o, dict) and set(o) == {"id", "what", "why"} and all(text(v) for v in o.values()) for o in openings):
+        errors += error("an opening holds an id, what it is and why it is needed")
+    elif [o["id"] for o in openings] != list(AGENT_OPENINGS):
+        errors += error("the openings are not exactly %s; this check knows no other opening for the agent" % ", ".join(AGENT_OPENINGS))
     return errors
 
 
@@ -215,7 +307,7 @@ def compose_service(workload, image):
     service = {
         "profiles": [SELECTED],
         "image": image,
-        "command": workload["command"],
+        "entrypoint": workload["command"],
         "user": "%d:%d" % (workload["user"], workload["group"]),
         "read_only": True,
         "cap_drop": ["ALL"],
@@ -228,17 +320,39 @@ def compose_service(workload, image):
         "volumes": [{"type": "volume", "source": m["name"], "target": m["path"], "read_only": m["read_only"]}
                     for m in workload["mounts"] if m["kind"] != "scratch"],
         "restart": "unless-stopped",
+        "depends_on": json.loads(json.dumps(WAITS)),
     }
     if workload["capabilities_added"]:
         service["cap_add"] = workload["capabilities_added"]
     return service
 
 
+def compose_install(install, image):
+    """The install step: it runs once, without a network, copies the agent into its volume and ends."""
+    return {
+        "profiles": [SELECTED],
+        "image": image,
+        "entrypoint": install["command"],
+        "user": "%d:%d" % (install["user"], install["group"]),
+        "read_only": True,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "network_mode": install["network"],
+        "mem_limit": "%dm" % install["limits"]["memory_mib"],
+        "cpus": install["limits"]["cpu_millis"] / 1000,
+        "pids_limit": install["limits"]["pids"],
+        "volumes": [{"type": "volume", "source": install["volume"]["name"], "target": install["volume"]["path"],
+                     "read_only": install["volume"]["read_only"]}],
+        "restart": "no",
+    }
+
+
 def compose(profile, references):
     workloads = profile["workloads"]
     return {
         "name": NAME,
-        "services": {p: compose_service(workloads[p], references[p]) for p in PROGRAMS},
+        "services": dict({p: compose_service(workloads[p], references[p]) for p in PROGRAMS},
+                         **{AGENT: compose_install(profile["agent"]["install"], references[AGENT])}),
         "networks": {NETWORK: {"internal": True}},
         "volumes": {m["name"]: {} for p in PROGRAMS for m in workloads[p]["mounts"] if m["kind"] != "scratch"},
     }
@@ -270,6 +384,8 @@ def manifests(profile, references):
             "spec": {"podSelector": {"matchLabels": selector_of(program)}, "policyTypes": ["Ingress", "Egress"],
                      "ingress": rules("from", program), "egress": rules("to", program)},
         })
+    install = profile["agent"]["install"]
+    install_limits = {"cpu": "%dm" % install["limits"]["cpu_millis"], "memory": "%dMi" % install["limits"]["memory_mib"]}
     for program in PROGRAMS:
         workload, name = profile["workloads"][program], "%s-%s" % (NAME, program)
         selector = selector_of(program)
@@ -286,6 +402,10 @@ def manifests(profile, references):
                 volume = scratch_name(mount["path"])
                 volumes.append({"name": volume, "emptyDir": {"medium": "Memory", "sizeLimit": "%dMi" % mount["size_mib"]}})
                 mounts.append({"name": volume, "mountPath": mount["path"], "readOnly": False})
+            elif mount["kind"] == "agent":
+                # The agent volume lives and ends with the pod: the install step below fills it before the workload starts.
+                volumes.append({"name": mount["name"], "emptyDir": {"sizeLimit": "%dMi" % install["volume"]["size_mib"]}})
+                mounts.append({"name": mount["name"], "mountPath": mount["path"], "readOnly": True})
             elif mount["kind"] == "secret":
                 # An operator secret is a Secret the operator creates, never a value of the chart and never a claim.
                 volumes.append({"name": mount["name"], "secret": {"secretName": "%s-%s" % (NAME, mount["name"]), "defaultMode": SECRET_MODE}})
@@ -307,7 +427,7 @@ def manifests(profile, references):
             lookup["hostAliases"] = aliases
         docs.append({
             "apiVersion": "apps/v1", "kind": "StatefulSet",
-            "metadata": {"name": name, "labels": labels, "annotations": {"fuzzypeanut.org/engine-a-configuration": PLACEHOLDER}},
+            "metadata": {"name": name, "labels": labels, "annotations": {"fuzzypeanut.org/engine-a-configuration": REVISION_NOTE}},
             "spec": {"replicas": 1, "serviceName": name, "selector": {"matchLabels": selector}, "template": {
                 "metadata": {"labels": labels},
                 "spec": {
@@ -317,6 +437,16 @@ def manifests(profile, references):
                     "securityContext": {"runAsUser": workload["user"], "runAsGroup": workload["group"],
                                         "runAsNonRoot": workload["user"] != 0, "fsGroup": workload["volume_group"],
                                         "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"}},
+                    # The install step: the agent image of the lock, as its own user, with no capability, copies the
+                    # agent's binary into the agent volume and ends. The only init container.
+                    "initContainers": [{
+                        "name": AGENT, "image": references[AGENT], "command": install["command"],
+                        "securityContext": {"runAsUser": install["user"], "runAsGroup": install["group"], "runAsNonRoot": True,
+                                            "allowPrivilegeEscalation": False, "privileged": False,
+                                            "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                        "resources": {"limits": install_limits, "requests": dict(install_limits)},
+                        "volumeMounts": [{"name": install["volume"]["name"], "mountPath": install["volume"]["path"],
+                                          "readOnly": install["volume"]["read_only"]}]}],
                     "containers": [{
                         "name": program, "image": references[program], "command": workload["command"],
                         "securityContext": {"allowPrivilegeEscalation": False, "privileged": False,
@@ -338,7 +468,7 @@ def generate(data, profile, record=None):
     chart = "\n---\n".join(dump(doc).rstrip("\n") for doc in manifests(profile, references))
     return {
         "compose.yaml": HEADER % ("Off by default: every service is in the profile %s, so no command starts one without --profile %s.\n# %s"
-                                  % (SELECTED, SELECTED, PLACEHOLDER)) + dump(compose(profile, references)),
+                                  % (SELECTED, SELECTED, REVISION_NOTE)) + dump(compose(profile, references)),
         "chart/Chart.yaml": HEADER % "The engine is a deployment of its own, apart from the Mail plugin (PRD 0093, Deployment)."
         + dump({"apiVersion": "v2", "name": NAME, "type": "application", "version": "0.0.0", "appVersion": "unreleased",
                 "description": "Mail hosting Engine A (PRD 0093): Postfix, Dovecot CE and Rspamd. Not released."}),
@@ -350,7 +480,7 @@ def generate(data, profile, record=None):
         + dump({"engine": "none", "addresses": {target: "" for target in ADDRESSES}, "resolver": ""}),
         "chart/values.schema.json": dump(values_schema()),
         # The gate comes first, so that with no engine selected the chart renders nothing at all, not even a comment.
-        "chart/" + images.CHART_TEMPLATE: images.GATE + "\n" + HEADER % PLACEHOLDER + chart + "\n" + images.GATE_END + "\n",
+        "chart/" + images.CHART_TEMPLATE: images.GATE + "\n" + HEADER % REVISION_NOTE + chart + "\n" + images.GATE_END + "\n",
     }
 
 
@@ -400,9 +530,9 @@ def compose_errors(document, profile):
         return ["the profile itself fails: " + e for e in errors]
     if not isinstance(document, dict) or not set(document) <= COMPOSE_KEYS or document.get("name") != NAME:
         return ["the Compose definition holds something other than name (%s), services, networks and volumes" % NAME]
-    services, wanted = document.get("services"), compose(profile, {p: None for p in PROGRAMS})
-    if not isinstance(services, dict) or set(services) != set(PROGRAMS):
-        return ["the Compose services must be exactly %s" % ", ".join(PROGRAMS)]
+    services, wanted = document.get("services"), compose(profile, {p: None for p in images.IMAGES})
+    if not isinstance(services, dict) or set(services) != set(wanted["services"]):
+        return ["the Compose services must be exactly %s, and %s, the install step of the agent" % (", ".join(PROGRAMS), AGENT)]
     network = (document.get("networks") or {}).get(NETWORK)
     if (set(document.get("networks") or {}) != {NETWORK} or not isinstance(network, dict) or network.get("internal") is not True
             or not set(network) <= {"internal", "name", "ipam"} or network.get("ipam") not in (None, {})):
@@ -410,15 +540,16 @@ def compose_errors(document, profile):
     volumes = document.get("volumes") or {}
     if set(volumes) != set(wanted["volumes"]) or not all(isinstance(v, dict) and set(v) <= {"name"} for v in volumes.values()):
         errors.append("the volumes must be exactly %s, each a plain named volume" % ", ".join(sorted(wanted["volumes"])))
-    for program in PROGRAMS:
+    for program in PROGRAMS + (AGENT,):
         service, want = services[program], wanted["services"][program]
+        allowed = INSTALL_KEYS if program == AGENT else SERVICE_KEYS
 
         def error(message):
             errors.append("Compose service %s: %s" % (program, message))
         if not isinstance(service, dict):
             error("malformed")
             continue
-        extra = sorted(k for k in service if k not in SERVICE_KEYS and not (k == "entrypoint" and service[k] is None))
+        extra = sorted(k for k in service if k not in allowed and not (k in ("command", "networks") and service[k] is None))
         if extra:
             error("holds %s, which the profile does not allow (a published port, a build, a device, a host namespace "
                   "and every other key are refused)" % ", ".join(extra))
@@ -435,24 +566,33 @@ def compose_errors(document, profile):
         if service.get("security_opt") != ["no-new-privileges:true"]:
             error("security_opt is not exactly no-new-privileges:true")
         networks = service.get("networks")
-        if (sorted(networks) if isinstance(networks, (list, dict)) else None) != [NETWORK] or (isinstance(networks, dict) and networks[NETWORK] is not None):
+        if program == AGENT:
+            if service.get("network_mode") != "none" or networks is not None:
+                error("has a network: the install step has none (network_mode none, and no networks)")
+        elif (sorted(networks) if isinstance(networks, (list, dict)) else None) != [NETWORK] or (isinstance(networks, dict) and networks[NETWORK] is not None):
             error("is on a network other than %s alone" % NETWORK)
         if megabytes(service.get("mem_limit")) != megabytes(want["mem_limit"]) or service.get("cpus") != want["cpus"] \
                 or service.get("pids_limit") != want["pids_limit"]:
             error("the limits are memory %r, cpus %r, pids %r, the profile says %s, %s, %s"
                   % (service.get("mem_limit"), service.get("cpus"), service.get("pids_limit"), want["mem_limit"], want["cpus"], want["pids_limit"]))
-        if service.get("command") != want["command"]:
-            error("the command is not the one in the profile")
-        if service.get("tmpfs") != want["tmpfs"]:
+        if service.get("entrypoint") != want["entrypoint"] or service.get("command") is not None:
+            error("the command is not the one in the profile: the entrypoint is %s, with no command beside it"
+                  % ("the agent's install step" if program == AGENT else "the agent, which starts the program"))
+        if service.get("tmpfs") != want.get("tmpfs"):
             error("the memory file systems are not those in the profile")
         mounts = service.get("volumes")
         found = [(m.get("type"), m.get("source"), m.get("target"), bool(m.get("read_only", False)))
                  if isinstance(m, dict) and set(m) <= {"type", "source", "target", "read_only", "volume"} and m.get("volume") in (None, {})
                  else None for m in mounts] if isinstance(mounts, list) else [None]
         if found != [(m["type"], m["source"], m["target"], m["read_only"]) for m in want["volumes"]]:
-            error("the mounts are not exactly the named volumes in the profile (a host path is refused)")
+            error("the mounts are not exactly the named volumes in the profile (a host path is refused)" if program != AGENT else
+                  "the mounts are not exactly the agent volume, for writing at %s (another volume and a host path are refused)" % AGENT_DIRECTORY)
         if service.get("restart") != want["restart"]:
             error("restart is not %s" % want["restart"])
+        waits = service.get("depends_on")
+        if program != AGENT and not (isinstance(waits, dict) and set(waits) == {AGENT} and isinstance(waits[AGENT], dict)
+                                     and {k: v for k, v in waits[AGENT].items() if not (k == "required" and v is True)} == WAITS[AGENT]):
+            error("does not wait for the install step alone to end well (depends_on %s, service_completed_successfully)" % AGENT)
     return errors
 
 
@@ -471,12 +611,24 @@ def keys_error(value, allowed, where):
     return ["%s: holds %s, which the profile does not allow" % (where, ", ".join(extra))] if extra else []
 
 
+def names_port(value, port):
+    """Whether a number of a Service or a policy is the port, or a range of ports holds it."""
+    if isinstance(value, dict):
+        first, last = value.get("port"), value.get("endPort")
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in (first, last)) and first <= port <= last:
+            return True
+        return any(names_port(v, port) for v in value.values())
+    if isinstance(value, list):
+        return any(names_port(v, port) for v in value)
+    return not isinstance(value, bool) and (value == port or value == str(port))
+
+
 def manifest_errors(docs, profile):
     """Every departure of the Kubernetes manifests, as written or as helm template prints them, from the profile."""
     errors = profile_errors(profile)
     if errors:
         return ["the profile itself fails: " + e for e in errors]
-    wanted = {(d["kind"], d["metadata"]["name"]): d for d in manifests(profile, {p: None for p in PROGRAMS})}
+    wanted = {(d["kind"], d["metadata"]["name"]): d for d in manifests(profile, {p: None for p in images.IMAGES})}
     docs, found = given_values(docs, errors), {}
     for doc in docs:
         key = (doc.get("kind"), (doc.get("metadata") or {}).get("name") if isinstance(doc.get("metadata"), dict) else None)
@@ -494,6 +646,9 @@ def manifest_errors(docs, profile):
         if doc.get("apiVersion") != want["apiVersion"] or doc["metadata"].get("labels") != want["metadata"]["labels"]:
             errors.append("%s: the apiVersion or the labels are not the generated ones" % where)
         spec = doc.get("spec")
+        if key[0] in ("NetworkPolicy", "Service") and names_port(spec, AGENT_PORT):
+            errors.append("%s: names the agent's port %d: the chart opens it in no Service and no policy (the route from Mail "
+                          "to the agents is the operator's binding)" % (where, AGENT_PORT))
         if not isinstance(spec, dict):
             errors.append("%s: no spec" % where)
         elif key[0] == "NetworkPolicy":
@@ -576,6 +731,7 @@ def statefulset_errors(spec, want, where):
         errors.append("%s: runAsNonRoot is %r, the profile says %s" % (where, context.get("runAsNonRoot"), wanted_context["runAsNonRoot"]))
     if context.get("seccompProfile") != {"type": "RuntimeDefault"}:
         errors.append("%s: the seccomp profile is not RuntimeDefault" % where)
+    errors += install_errors(pod.get("initContainers"), wanted["initContainers"][0], where)
     containers = pod.get("containers")
     if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
         return errors + ["%s: the pod must hold exactly one container" % where]
@@ -601,7 +757,38 @@ def statefulset_errors(spec, want, where):
         errors.append("%s: the container name or command is not the one in the profile" % where)
     if container.get("volumeMounts") != wanted_container["volumeMounts"] or pod.get("volumes") != wanted["volumes"]:
         errors.append("%s: the volumes and mounts are not exactly the claims, operator secrets and memory file systems in the "
-                      "profile (a host path, another secret, a projected or another volume is refused)" % where)
+                      "profile (a host path, another secret, a projected or another volume is refused), and the agent volume, "
+                      "which the workload mounts read-only" % where)
+    return errors
+
+
+def install_errors(found, want, where):
+    """Every departure of a pod's init containers from the one install step of the agent."""
+    if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict):
+        return ["%s: the pod must hold exactly one init container, the install step of the agent" % where]
+    step, where = found[0], where + " install step"
+    errors = keys_error(step, want, where)
+    if step.get("name") != want["name"] or step.get("command") != want["command"] or "args" in step:
+        errors.append("%s: the name or command is not the one in the profile: it runs %s and nothing else" % (where, " ".join(want["command"])))
+    security, wanted = step.get("securityContext"), want["securityContext"]
+    if not isinstance(security, dict):
+        return errors + ["%s: has no securityContext" % where]
+    errors += keys_error(security, wanted, where + " securityContext")
+    if (any(security.get(k) != wanted[k] or isinstance(security.get(k), bool) for k in ("runAsUser", "runAsGroup"))
+            or security.get("runAsNonRoot") is not True):
+        errors.append("%s: runs as user %r, group %r, runAsNonRoot %r, the profile says %d, %d and never root" % (
+            where, security.get("runAsUser"), security.get("runAsGroup"), security.get("runAsNonRoot"), wanted["runAsUser"], wanted["runAsGroup"]))
+    if security.get("readOnlyRootFilesystem") is not True:
+        errors.append("%s: the root file system is not read-only" % where)
+    if security.get("allowPrivilegeEscalation") is not False or security.get("privileged") is not False:
+        errors.append("%s: may gain privilege or is privileged" % where)
+    if security.get("capabilities") != {"drop": ["ALL"]}:
+        errors.append("%s: does not drop every capability, or adds one: the install step has none" % where)
+    if step.get("resources") != want["resources"]:
+        errors.append("%s: the limits and requests are %r, the profile says %r" % (where, step.get("resources"), want["resources"]))
+    if step.get("volumeMounts") != want["volumeMounts"]:
+        errors.append("%s: the mounts are not exactly the agent volume, for writing at %s (another volume, a secret and a "
+                      "claim are refused)" % (where, AGENT_DIRECTORY))
     return errors
 
 
@@ -652,9 +839,10 @@ def main(argv):
         if not errors:
             directory = pathlib.Path(root, DIRECTORY)
             errors = hardening(root, "--compose-file", directory / "compose.yaml") + hardening(root, "--chart", directory / "chart")
-            wanted = sorted(images.references(data["lock"]).values())
-            for form, path in (("--compose-file", directory / "compose.yaml"), ("--chart", directory / "chart")):
-                if sorted(reference for _, reference in images.found_images(form, path)) != wanted:
+            given = images.references(data["lock"])
+            for form, path, agents in (("--compose-file", directory / "compose.yaml", 1), ("--chart", directory / "chart", len(PROGRAMS))):
+                wanted = sorted([(given[p], "program") for p in PROGRAMS] + [(given[AGENT], AGENT)] * agents)
+                if sorted((reference, role) for _, reference, role in images.found_images(form, path)) != wanted:
                     errors.append("%s holds an image reference that %s does not give" % (path, images.LOCK))
         for program in PROGRAMS:
             workload = profile["workloads"][program]

@@ -3,7 +3,7 @@
 # Do not edit: bash tests/engine.sh fails when this file differs from what the lock generates (PRD 0093 E-34).
 # The content is JSON, which is also YAML, so that the checks read exactly what the deployment tool reads.
 # Not released and not an installation instruction: the licence gate of PRD 0093 is closed.
-# PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts.
+# PROVISIONAL AND TEST-ONLY: /revision is written by the agent that is the first process of each workload (PRD 0093 order step 8, 8c) with what Mail sends it. Until Mail has staged a revision and switched to it the directory is empty, the agent starts no program and no mail service starts.
 {
  "apiVersion": "networking.k8s.io/v1",
  "kind": "NetworkPolicy",
@@ -210,7 +210,7 @@
    "app.kubernetes.io/name": "mail-engine-a-postfix"
   },
   "annotations": {
-   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts."
+   "fuzzypeanut.org/engine-a-configuration": "PROVISIONAL AND TEST-ONLY: /revision is written by the agent that is the first process of each workload (PRD 0093 order step 8, 8c) with what Mail sends it. Until Mail has staged a revision and switched to it the directory is empty, the agent starts no program and no mail service starts."
   }
  },
  "spec": {
@@ -261,15 +261,55 @@
       "type": "RuntimeDefault"
      }
     },
+    "initContainers": [
+     {
+      "name": "agent",
+      "image": "mail-engine-a.invalid/test-built/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "command": [
+       "/fp-mail-engine-agent",
+       "install",
+       "/agent"
+      ],
+      "securityContext": {
+       "runAsUser": 65532,
+       "runAsGroup": 65532,
+       "runAsNonRoot": true,
+       "allowPrivilegeEscalation": false,
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       }
+      },
+      "resources": {
+       "limits": {
+        "cpu": "100m",
+        "memory": "32Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "32Mi"
+       }
+      },
+      "volumeMounts": [
+       {
+        "name": "agent",
+        "mountPath": "/agent",
+        "readOnly": false
+       }
+      ]
+     }
+    ],
     "containers": [
      {
       "name": "postfix",
       "image": "mail-engine-a.invalid/test-built/postfix@sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "command": [
-       "postfix",
-       "-c",
-       "/revision/current/postfix",
-       "start-fg"
+       "/agent/fp-mail-engine-agent",
+       "run",
+       "postfix"
       ],
       "securityContext": {
        "allowPrivilegeEscalation": false,
@@ -307,11 +347,21 @@
        {
         "name": "postfix-revision",
         "mountPath": "/revision",
-        "readOnly": true
+        "readOnly": false
        },
        {
         "name": "postfix-tls",
         "mountPath": "/secrets/tls",
+        "readOnly": true
+       },
+       {
+        "name": "postfix-agent",
+        "mountPath": "/secrets/agent",
+        "readOnly": true
+       },
+       {
+        "name": "agent",
+        "mountPath": "/agent",
         "readOnly": true
        },
        {
@@ -339,7 +389,7 @@
       "name": "postfix-revision",
       "persistentVolumeClaim": {
        "claimName": "mail-engine-a-postfix-revision",
-       "readOnly": true
+       "readOnly": false
       }
      },
      {
@@ -347,6 +397,19 @@
       "secret": {
        "secretName": "mail-engine-a-postfix-tls",
        "defaultMode": 288
+      }
+     },
+     {
+      "name": "postfix-agent",
+      "secret": {
+       "secretName": "mail-engine-a-postfix-agent",
+       "defaultMode": 288
+      }
+     },
+     {
+      "name": "agent",
+      "emptyDir": {
+       "sizeLimit": "16Mi"
       }
      },
      {
@@ -412,7 +475,7 @@
    "app.kubernetes.io/name": "mail-engine-a-dovecot"
   },
   "annotations": {
-   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts."
+   "fuzzypeanut.org/engine-a-configuration": "PROVISIONAL AND TEST-ONLY: /revision is written by the agent that is the first process of each workload (PRD 0093 order step 8, 8c) with what Mail sends it. Until Mail has staged a revision and switched to it the directory is empty, the agent starts no program and no mail service starts."
   }
  },
  "spec": {
@@ -449,15 +512,55 @@
       "type": "RuntimeDefault"
      }
     },
+    "initContainers": [
+     {
+      "name": "agent",
+      "image": "mail-engine-a.invalid/test-built/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "command": [
+       "/fp-mail-engine-agent",
+       "install",
+       "/agent"
+      ],
+      "securityContext": {
+       "runAsUser": 65532,
+       "runAsGroup": 65532,
+       "runAsNonRoot": true,
+       "allowPrivilegeEscalation": false,
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       }
+      },
+      "resources": {
+       "limits": {
+        "cpu": "100m",
+        "memory": "32Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "32Mi"
+       }
+      },
+      "volumeMounts": [
+       {
+        "name": "agent",
+        "mountPath": "/agent",
+        "readOnly": false
+       }
+      ]
+     }
+    ],
     "containers": [
      {
       "name": "dovecot",
       "image": "docker.io/dovecot/dovecot@sha256:6ab8facad1b795b11f429b8b73d8f15d3a44e58df397e76948846e2885065201",
       "command": [
-       "/dovecot/sbin/dovecot",
-       "-F",
-       "-c",
-       "/revision/current/dovecot/dovecot.conf"
+       "/agent/fp-mail-engine-agent",
+       "run",
+       "dovecot"
       ],
       "securityContext": {
        "allowPrivilegeEscalation": false,
@@ -488,11 +591,21 @@
        {
         "name": "dovecot-revision",
         "mountPath": "/revision",
-        "readOnly": true
+        "readOnly": false
        },
        {
         "name": "dovecot-tls",
         "mountPath": "/secrets/tls",
+        "readOnly": true
+       },
+       {
+        "name": "dovecot-agent",
+        "mountPath": "/secrets/agent",
+        "readOnly": true
+       },
+       {
+        "name": "agent",
+        "mountPath": "/agent",
         "readOnly": true
        },
        {
@@ -520,7 +633,7 @@
       "name": "dovecot-revision",
       "persistentVolumeClaim": {
        "claimName": "mail-engine-a-dovecot-revision",
-       "readOnly": true
+       "readOnly": false
       }
      },
      {
@@ -528,6 +641,19 @@
       "secret": {
        "secretName": "mail-engine-a-dovecot-tls",
        "defaultMode": 288
+      }
+     },
+     {
+      "name": "dovecot-agent",
+      "secret": {
+       "secretName": "mail-engine-a-dovecot-agent",
+       "defaultMode": 288
+      }
+     },
+     {
+      "name": "agent",
+      "emptyDir": {
+       "sizeLimit": "16Mi"
       }
      },
      {
@@ -587,7 +713,7 @@
    "app.kubernetes.io/name": "mail-engine-a-rspamd"
   },
   "annotations": {
-   "fuzzypeanut.org/engine-a-configuration": "PLACEHOLDER: /revision is filled by the agents of PRD 0093 order step 8 with what the renderer writes. The agents are not written. Until then it is empty, the program finds no configuration and no mail service starts."
+   "fuzzypeanut.org/engine-a-configuration": "PROVISIONAL AND TEST-ONLY: /revision is written by the agent that is the first process of each workload (PRD 0093 order step 8, 8c) with what Mail sends it. Until Mail has staged a revision and switched to it the directory is empty, the agent starts no program and no mail service starts."
   }
  },
  "spec": {
@@ -624,15 +750,55 @@
       "type": "RuntimeDefault"
      }
     },
+    "initContainers": [
+     {
+      "name": "agent",
+      "image": "mail-engine-a.invalid/test-built/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "command": [
+       "/fp-mail-engine-agent",
+       "install",
+       "/agent"
+      ],
+      "securityContext": {
+       "runAsUser": 65532,
+       "runAsGroup": 65532,
+       "runAsNonRoot": true,
+       "allowPrivilegeEscalation": false,
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       }
+      },
+      "resources": {
+       "limits": {
+        "cpu": "100m",
+        "memory": "32Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "32Mi"
+       }
+      },
+      "volumeMounts": [
+       {
+        "name": "agent",
+        "mountPath": "/agent",
+        "readOnly": false
+       }
+      ]
+     }
+    ],
     "containers": [
      {
       "name": "rspamd",
       "image": "docker.io/rspamd/rspamd@sha256:4ba41c2d0f8534945f8c49bd5dc297cd751ec18959892294b38a5015fb995eeb",
       "command": [
-       "/usr/bin/rspamd",
-       "-f",
-       "-c",
-       "/revision/current/rspamd/rspamd.conf"
+       "/agent/fp-mail-engine-agent",
+       "run",
+       "rspamd"
       ],
       "securityContext": {
        "allowPrivilegeEscalation": false,
@@ -658,11 +824,21 @@
        {
         "name": "rspamd-revision",
         "mountPath": "/revision",
-        "readOnly": true
+        "readOnly": false
        },
        {
         "name": "rspamd-dkim",
         "mountPath": "/secrets/dkim",
+        "readOnly": true
+       },
+       {
+        "name": "rspamd-agent",
+        "mountPath": "/secrets/agent",
+        "readOnly": true
+       },
+       {
+        "name": "agent",
+        "mountPath": "/agent",
         "readOnly": true
        },
        {
@@ -683,7 +859,7 @@
       "name": "rspamd-revision",
       "persistentVolumeClaim": {
        "claimName": "mail-engine-a-rspamd-revision",
-       "readOnly": true
+       "readOnly": false
       }
      },
      {
@@ -691,6 +867,19 @@
       "secret": {
        "secretName": "mail-engine-a-rspamd-dkim",
        "defaultMode": 288
+      }
+     },
+     {
+      "name": "rspamd-agent",
+      "secret": {
+       "secretName": "mail-engine-a-rspamd-agent",
+       "defaultMode": 288
+      }
+     },
+     {
+      "name": "agent",
+      "emptyDir": {
+       "sizeLimit": "16Mi"
       }
      },
      {
