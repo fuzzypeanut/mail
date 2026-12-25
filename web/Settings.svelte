@@ -4,7 +4,8 @@
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
   import {PreferenceConflict, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
-  import {BlockedFull, type BlockedSenders, type Changed} from './blocking'
+  import {asked, BlockedFull, type BlockedSenders, type Changed} from './blocking'
+  import BlockConfirm from './BlockConfirm.svelte'
   import {onMount, tick} from 'svelte'
 
   let {api, accounts, folders, current, notify, blocked, entry, onchange, onclose, notice}: {
@@ -41,12 +42,24 @@
       return false
     } finally { sendersBusy = false }
   }
-  async function addSender(event: SubmitEvent) {
+  // A domain is sent in its stored form, and the domain of a widely used provider only after the member has confirmed
+  // that form, as in the reader (B-7). An address is one sender and is sent as it was typed.
+  let confirming = $state<{entry: string; provider: string}>()
+  const invalid = (value: string) => `${value} could not be blocked. Enter an address such as person@example.com or a domain such as example.com.`
+  function addSender(event: SubmitEvent) {
     event.preventDefault()
     const value = newSender.trim()
-    if (!value) return
-    if (await changeSenders(() => blocked.add(value), changed => changed.after.length > changed.before.length ? `${value} is blocked.` : `${value} was already blocked.`,
-      `${value} could not be blocked. Enter an address such as person@example.com or a domain such as example.com.`)) newSender = ''
+    if (!value || sendersBusy) return
+    confirming = undefined
+    const wanted = asked(value)
+    if (!wanted) { sendersError = invalid(value); return }
+    if (wanted.provider && !senders?.includes(wanted.entry)) { sendersError = ''; confirming = {entry: wanted.entry, provider: wanted.provider}; return }
+    void storeSender(wanted.entry, value)
+  }
+  async function storeSender(entry: string, typed: string) {
+    confirming = undefined
+    if (await changeSenders(() => blocked.add(entry), changed => changed.after.length > changed.before.length ? `${entry} is blocked.` : `${entry} was already blocked.`,
+      invalid(typed)) && newSender.trim() === typed) newSender = ''
   }
   function removeSender(value: string) {
     void changeSenders(() => blocked.remove([value]), () => `${value} is no longer blocked.`, `${value} could not be removed.`)
@@ -228,9 +241,13 @@
           {:else}<li class="mail-muted">You have not blocked anyone.</li>{/each}
         </ul>
         <form class="mail-template-form" onsubmit={addSender}>
-          <label>Address or domain to block <input bind:value={newSender} maxlength="320" autocomplete="off" spellcheck="false" placeholder="person@example.com or example.com" /></label>
+          <label>Address or domain to block <input bind:value={newSender} oninput={() => confirming = undefined} maxlength="320" autocomplete="off" spellcheck="false" placeholder="person@example.com or example.com" /></label>
           <div class="mail-actions"><button type="submit" class="fp-button mail-button" disabled={sendersBusy || !newSender.trim()}>Block</button></div>
         </form>
+        {#if confirming}
+          {@const question = confirming}
+          <BlockConfirm id="settings" entry={question.entry} provider={question.provider} onconfirm={() => storeSender(question.entry, newSender.trim())} oncancel={() => confirming = undefined} />
+        {/if}
       {:else if !sendersError}<p class="mail-muted">Loading…</p>{/if}
       {#if sendersError}<p class="mail-banner error" role="alert">{sendersError}</p>{/if}
     </fieldset>

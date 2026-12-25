@@ -5,7 +5,8 @@
   import {type Api, base64ToBytes, codeText, explain, failure, longDate, person, size} from './api'
   import {FILES_CHUNK, Files, rechunk, transferError, type Remote} from './files'
   import type {Context, Detail, Mailbox, Summary} from './types'
-  import {BlockedFull, type BlockedSenders, domainEntry, senderEntry, widelyUsed} from './blocking'
+  import {asked, BlockedFull, type BlockedSenders, domainEntry, senderEntry} from './blocking'
+  import BlockConfirm from './BlockConfirm.svelte'
 
   let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
     api: Api; context: Context; filesBound?: boolean; canSend: (account: string) => boolean; seed: Summary; markRead: boolean
@@ -179,8 +180,9 @@
   function offer(message: Summary) {
     return canBlock(message.accountId) && message.folderRole !== 'sent' && message.folderRole !== 'drafts' ? senderEntry(message.from.address) : undefined
   }
-  function blockDomain(message: string, entry: string) {
-    const provider = widelyUsed(entry)
+  // `domain` is in its stored form (`domainEntry`): the question is about the entry that would be written.
+  function blockDomain(message: string, domain: string) {
+    const {entry, provider} = asked(domain) ?? {entry: domain}
     if (provider) blocks = {...blocks, [message]: {entry, state: 'confirm', provider}}
     else void block(message, entry)
   }
@@ -296,22 +298,18 @@
             {/if}
             {#if offer(message)}
               {@const sender = offer(message)!}
-              {@const domain = domainEntry(sender)!}
+              {@const domain = domainEntry(sender)}
               {@const busy = blocks[message.id]?.state === 'working'}
               <button type="button" class="mail-link-button" disabled={busy} title={`Block ${sender}`} onclick={() => block(message.id, sender)}>Block sender</button>
-              <button type="button" class="mail-link-button" disabled={busy} title={`Block everyone at ${domain}`} onclick={() => blockDomain(message.id, domain)}>Block domain</button>
+              {#if domain}
+                <button type="button" class="mail-link-button" disabled={busy} title={`Block everyone at ${domain}`} onclick={() => blockDomain(message.id, domain)}>Block domain</button>
+              {/if}
             {/if}
           </div>
           {#if blocks[message.id]}
             {@const change = blocks[message.id]}
             {#if change.state === 'confirm'}
-              <div class="mail-banner warning" role="alertdialog" aria-labelledby={`mail-block-title-${message.id}`} aria-describedby={`mail-block-text-${message.id}`}>
-                <strong id={`mail-block-title-${message.id}`}>Block everyone at {change.entry}?</strong>
-                <span id={`mail-block-text-${message.id}`}>Very many people use {change.provider}. Mail from every address at {change.entry} that arrives from now on will be moved to Junk.</span>
-                <button type="button" class="fp-button mail-button" onclick={() => block(message.id, change.entry)}>Block {change.entry}</button>
-                <!-- svelte-ignore a11y_autofocus -->
-                <button type="button" class="fp-button mail-button" autofocus onclick={() => dismiss(message.id)}>Cancel</button>
-              </div>
+              <BlockConfirm id={message.id} entry={change.entry} provider={change.provider} onconfirm={() => block(message.id, change.entry)} oncancel={() => dismiss(message.id)} />
             {:else if change.state === 'failed'}
               <p class="mail-banner error" role="alert">{change.text}
                 <button type="button" class="fp-button mail-button" onclick={() => change.again === 'undo' ? unblock(message.id, change.entry, change.added) : block(message.id, change.entry)}>Try again</button>

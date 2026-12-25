@@ -635,6 +635,8 @@ try {
     await deliver('Pest before the block', ['Pat Pest <pat@pest.test>'])
     await deliver('Bulk before the block', ['Bulk News <news@mail.bulkmail.test>'])
     await deliver('Provider before the block', [`Provider Person <${provider}>`])
+    await deliver('Fullwidth before the block', ['Wide Person <fullwidth-0067@gmail.com>'])
+    await deliver('Separator before the block', ['Stop Person <separator-0067@gmail.com>'])
     assert.deepEqual(await mine(), [])
 
     // B-7: Block sender, and its undo.
@@ -697,6 +699,64 @@ try {
     await status.getByText(`${provider} is no longer blocked.`).waitFor()
     assert.deepEqual(await mine(), [])
     pass('Block domain for gmail.com asked first: nothing was stored before the answer or after Cancel, and the domain was stored after confirming; one sender there was blocked without a question')
+
+    // B-7: the question is asked about the entry as it will be stored. A sender can spell a provider's domain so that it
+    // reads differently and is stored the same: fullwidth letters, or the ideographic full stop. The test mail server
+    // turns those characters into question marks, so the two From addresses get their spelling where the module reads
+    // them, in the answers of the Mail API; everything from the click to the stored entry is the real module and service.
+    const spellings = [['Fullwidth before the block', 'Wide Person', 'fullwidth-0067@gmail.com', 'fullwidth-0067@\uff47\uff4d\uff41\uff49\uff4c.com'],
+      ['Separator before the block', 'Stop Person', 'separator-0067@gmail.com', 'separator-0067@gmail\u3002com']]
+    const respell = async intercepted => {
+      // Only what the module reads about messages. The settings are read as the service stored them.
+      if (intercepted.request().method() !== 'GET' || intercepted.request().url().includes('/settings/')) return intercepted.fallback()
+      const response = await intercepted.fetch()
+      if (!(response.headers()['content-type'] ?? '').includes('json')) return intercepted.fulfill({response})
+      let body = await response.text()
+      for (const [, , delivered, spelled] of spellings) body = body.replaceAll(delivered, spelled)
+      return intercepted.fulfill({response, body})
+    }
+    // Every write of the personal settings that the module sends, with the list it carries.
+    const puts = []
+    tab.on('request', request => { if (request.method() === 'PUT' && request.url().endsWith(route)) puts.push(request.postDataJSON().values[setting]) })
+    await tab.route('**/api/v1/plugins/org.fuzzypeanut.mail/**', respell)
+    for (const [subject, name, delivered, spelled] of spellings) {
+      message = await open('Inbox', subject, name)
+      assert.equal(await message.getByRole('button', {name: 'Block sender'}).getAttribute('title'), `Block ${spelled}`, 'the reader has the From address as the sender spelled it')
+      const revision = (await personal()).revision
+      puts.length = 0
+      await message.getByRole('button', {name: 'Block domain'}).click()
+      const asks = message.getByRole('alertdialog', {name: 'Block everyone at gmail.com?'})
+      await asks.waitFor()
+      await tab.waitForTimeout(1000)
+      assert.deepEqual(puts, [], 'nothing is sent before the member confirms')
+      assert.equal((await personal()).revision, revision)
+      await asks.getByRole('button', {name: 'Cancel'}).click()
+      await asks.waitFor({state: 'detached'})
+      await tab.waitForTimeout(1000)
+      assert.deepEqual(puts, [], 'Cancel sent nothing')
+      assert.equal((await personal()).revision, revision)
+      assert.deepEqual(await mine(), [])
+      await message.getByRole('button', {name: 'Block domain'}).click()
+      await asks.getByRole('button', {name: 'Block gmail.com'}).click()
+      status = message.getByRole('status')
+      await status.getByText('gmail.com is blocked.').waitFor()
+      assert.deepEqual(puts, [['gmail.com']], 'one write, with the entry that was confirmed')
+      assert.deepEqual(await mine(), ['gmail.com'])
+      assert.equal((await personal()).revision, revision + 1)
+      await status.getByRole('button', {name: 'Undo'}).click()
+      await status.getByText('gmail.com is no longer blocked.').waitFor()
+      assert.deepEqual(await mine(), [])
+      // One sender is blocked without a question, in whatever spelling; the service stores the address in its own form.
+      await message.getByRole('button', {name: 'Block sender'}).click()
+      await status.getByText(`${spelled} is blocked.`).waitFor()
+      assert.equal(await message.getByRole('alertdialog').count(), 0)
+      assert.deepEqual(await mine(), [delivered])
+      await status.getByRole('button', {name: 'Undo'}).click()
+      await status.getByText(`${spelled} is no longer blocked.`).waitFor()
+      assert.deepEqual(await mine(), [])
+    }
+    await tab.unroute('**/api/v1/plugins/org.fuzzypeanut.mail/**', respell)
+    pass('Block domain for a From address that spells gmail.com with fullwidth letters, or with an ideographic full stop, asked about gmail.com: no write and no new revision before the answer or after Cancel, one write of exactly gmail.com after confirming, and Undo took it off; the one sender was blocked without a question')
 
     // The write follows the personal settings contract. 1. Another editor changes the list between this window's read
     // and its write: the service refuses the old revision, and the block is made again on top of the latest list.
@@ -793,6 +853,44 @@ try {
     await section.getByRole('button', {name: 'Block', exact: true}).click()
     await section.getByRole('alert').getByText('could not be blocked').waitFor()
     assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test'])
+    // B-7: a domain typed here is asked about like one from the reader, in the form in which it is stored.
+    const typed = section.getByLabel('Address or domain to block')
+    const add = section.getByRole('button', {name: 'Block', exact: true})
+    const asks = section.getByRole('alertdialog', {name: 'Block everyone at gmail.com?'})
+    before = (await personal()).revision
+    puts.length = 0
+    for (const spelled of ['gmail.com', '\uff27\uff2d\uff21\uff29\uff2c\u3002\uff43\uff4f\uff4d']) {
+      await typed.fill(spelled)
+      await add.click()
+      await asks.waitFor()
+      assert.match(await asks.innerText(), /Very many people use gmail\.com/)
+      await tab.waitForTimeout(1000)
+      assert.deepEqual(puts, [], 'nothing is sent before the member confirms')
+      await asks.getByRole('button', {name: 'Cancel'}).click()
+      await asks.waitFor({state: 'detached'})
+      await tab.waitForTimeout(1000)
+      assert.deepEqual(puts, [], 'Cancel sent nothing')
+      assert.equal((await personal()).revision, before)
+      assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test'])
+    }
+    await add.click()
+    await asks.getByRole('button', {name: 'Block gmail.com'}).click()
+    await list.getByText('gmail.com', {exact: true}).waitFor()
+    assert.deepEqual(puts, [['pat@pest.test', 'minelist-ui.test', 'gmail.com']], 'one write, with the entry that was confirmed')
+    assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test', 'gmail.com'])
+    assert.equal((await personal()).revision, before + 1)
+    // One sender at the provider is blocked without a question.
+    await typed.fill('someone-0067@gmail.com')
+    await add.click()
+    await list.getByText('someone-0067@gmail.com', {exact: true}).waitFor()
+    assert.equal(await section.getByRole('alertdialog').count(), 0)
+    assert.equal(puts.length, 2)
+    for (const entry of ['gmail.com', 'someone-0067@gmail.com']) {
+      await list.getByRole('button', {name: `Remove ${entry}`}).click()
+      await tab.locator('.mail-toast', {hasText: `${entry} is no longer blocked.`}).waitFor()
+    }
+    assert.deepEqual(await mine(), ['pat@pest.test', 'minelist-ui.test'])
+    pass('a widely used provider\'s domain typed in the settings, plainly or in fullwidth letters with an ideographic full stop, was asked about as gmail.com: no write and no new revision before the answer or after Cancel, and one write of exactly gmail.com after confirming; an address there was blocked without a question')
     await list.getByRole('button', {name: 'Remove pat@pest.test'}).click()
     await tab.locator('.mail-toast', {hasText: 'pat@pest.test is no longer blocked.'}).waitFor()
     assert.deepEqual(await mine(), ['minelist-ui.test'])

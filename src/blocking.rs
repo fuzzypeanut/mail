@@ -208,6 +208,24 @@ mod tests {
         assert_eq!(entry(" Bücher.Example. ").as_deref(), Some("xn--bcher-kva.example"));
     }
 
+    /// The module asks before it blocks a widely used provider's domain (B-7), and asks about the stored form of what
+    /// the member chose. That holds only if every spelling of a domain has one stored form, and if the service stores
+    /// that form as it is when the module sends it.
+    #[test]
+    fn every_spelling_of_a_domain_has_one_stored_form_which_is_stored_as_it_is() {
+        for spelled in ["gmail.com", "GMAIL.COM", " Gmail.Com. ", "\u{ff47}\u{ff4d}\u{ff41}\u{ff49}\u{ff4c}.com", "\u{ff27}\u{ff2d}\u{ff21}\u{ff29}\u{ff2c}\u{3002}\u{ff43}\u{ff4f}\u{ff4d}",
+            "gmail\u{3002}com", "gmail\u{ff0e}com", "gmail\u{ff61}com", "g\u{ad}mail.com"] {
+            assert_eq!(entry(spelled).as_deref(), Some("gmail.com"), "{spelled:?}");
+        }
+        assert_eq!(entry("test@\u{ff47}\u{ff4d}\u{ff41}\u{ff49}\u{ff4c}.com").as_deref(), Some("test@gmail.com"));
+        assert_eq!(entry("Test@gmail\u{3002}com").as_deref(), Some("test@gmail.com"));
+        for stored in ["gmail.com", "mail.gmail.com", "mail.bulkmail.test", "a-b.c-d.example", "163.com", "t-online.de", "xn--bcher-kva.example"] {
+            assert_eq!(entry(stored).as_deref(), Some(stored));
+        }
+        // A Punycode label is not another way to write an ASCII name.
+        assert_eq!(entry("xn--gmail-.com"), None);
+    }
+
     #[test]
     fn every_level_and_every_from_address_counts() {
         let lists = Lists::new(vec!["spammer.com".into()], vec!["mail.spammer.com".into()], vec!["me@example.org".into(), "spammer.com".into()]);
