@@ -252,7 +252,11 @@ class Host(http.server.BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
-        headers = {"Authorization": "Bearer " + mail.token("org-first", mail.alice_actor)}
+        # This host stands for both Gateways: a request for the server's or an organization's settings or for a diagnosis
+        # gets the delegation of the administrative Gateway, every other the workspace Gateway's (mail.gateway_of). In an
+        # installation the module is served by the workspace Gateway only; see VERIFICATION.md, "Needed from the platform".
+        path = self.path.removeprefix("/api/v1/plugins/org.fuzzypeanut.mail")
+        headers = {"Authorization": "Bearer " + mail.token("org-first", mail.alice_actor, mail.gateway_of(path))}
         for name in ("Content-Type", "If-Match"):
             if self.headers.get(name):
                 headers[name] = self.headers[name]
