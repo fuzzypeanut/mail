@@ -2285,7 +2285,7 @@ async fn a_change_of_the_server_that_the_engine_refuses_is_taken_back_hosting() 
     }
 }
 
-// An engine's definite refusal and an ambiguous one, for the server and for an organization (PRD 0093, piece 8c-5).
+// An engine's definite refusal and an ambiguous one, for the server and for an organization (PRD 0093, piece 8c-6).
 // Engine A answers "invalid" for a revision that a program's checker refused before anything was switched, and
 // "unavailable" when it can not say. The first is taken back and holds nothing back; the second keeps the intent, and
 // the next change waits, until the engine gives a definite answer.

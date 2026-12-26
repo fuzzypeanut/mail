@@ -1760,7 +1760,7 @@ async fn a_change_of_the_server_that_engine_a_refuses_is_taken_back() {
         "engineAfterRestart": restarted.active_revision, "activeRevision": end.active_revision, "hash": end.parts[0].hash}));
 }
 
-/// 8c-5. A definite refusal of the real engine: a program's own checker refuses the revision that a change renders
+/// 8c-6. A definite refusal of the real engine: a program's own checker refuses the revision that a change renders
 /// to, before anything is switched. The adapter answers the hosting layer "invalid", and Mail takes the change back,
 /// for the server and for an organization: the value before is in Mail's tables, the intent is closed and its
 /// revision refused, the agents hold nothing of the refused revision and run what they ran, and the next change is
