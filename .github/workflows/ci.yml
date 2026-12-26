@@ -2,7 +2,7 @@
 # scratch image with an image-contents check), plus the license policy and inventory, and the PRD 0072 parity inventory
 # and traceability check (tests/parity.sh), the PRD 0094 oracle transcripts (tests/transcripts.sh), and the PRD 0093 engine image lock, admission check and Engine A deployment
 # definitions (tests/engine.sh), rendered configuration (tests/engine-render.sh) and the Engine A test harness with its smoke
-# cases (tests/engine-a.sh). Unit, service and browser tests run in the Compatibility workflow against the pinned
+# cases (tests/engine-a.sh), on Compose in the job engine and on K3s in the job engine-k3s. Unit, service and browser tests run in the Compatibility workflow against the pinned
 # platform. ARM64 builds are paused until stable 1.0 (https://github.com/fuzzypeanut/fuzzypeanut/issues/246); before
 # the pause, pull requests built on AMD64 only and the merge queue and main built both.
 name: CI
@@ -84,10 +84,11 @@ jobs:
 
   engine:
     runs-on: ubuntu-24.04
-    # Measured on 2026-12-26: 33 min 47 s for the whole job (Compose and K3s) on the hosted runner, with 45 as the
-    # limit, and the pieces still to be joined add about 11 minutes. The next step is two jobs, Compose and K3s, not
-    # a higher limit (VERIFICATION.md).
-    timeout-minutes: 75
+    # The Engine A harness on Compose, with Mail's live cases. The K3s leg is the job engine-k3s, beside this one.
+    # Measured on 2026-12-26, when one job ran both: 31 min 20 s to 33 min 47 s for the job, of which the K3s leg took
+    # 2 min 37 s to 2 min 50 s. So this job is expected to take about 29 to 31 minutes, and about 11 more with the
+    # pieces still to be joined. Neither job has run on a hosted runner yet (VERIFICATION.md).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -119,10 +120,42 @@ jobs:
         # The three Engine A workloads, a synthetic peer and a test resolver on one internal network with no published
         # port, running the revision Mail's renderer returns for the two-organization settings fixture (the Dockerfile's
         # test stage is built for that, which is most of this job's time): refusals before start, nine smoke cases,
-        # the filter's verdicts and the filter taken away, the hardening profile as the runtime reports it, and the
-        # chart on a local K3s node: closed as shipped, then the same nine smoke cases with test-only pods and policies
-        # beside it. Test code only, on AMD64 only. Not run here: the capability measurement (--measure).
-        run: bash tests/engine-a.sh --helm
+        # the filter's verdicts and the filter taken away, the hardening profile as the runtime reports it, the lease
+        # cases and Mail's live cases. Test code only, on AMD64 only. Not run here: the chart on K3s, which is the job
+        # engine-k3s, and the capability measurement (--measure).
+        run: bash tests/engine-a.sh
+
+  engine-k3s:
+    runs-on: ubuntu-24.04
+    # The K3s leg of the Engine A harness, on a runner of its own. It shares no build with the job engine: what both
+    # need is the revision that Mail's renderer writes, from the Dockerfile's test stage (4 min 38 s of the run measured
+    # on 2026-12-26), and each builds it. An artifact would need a third job to build it first, with both jobs waiting,
+    # or this job waiting for the other; neither ends sooner than building it here beside the other job, and the image
+    # holds the whole build tree. Nothing is published to a registry outside the run's own test network. Expected:
+    # about 9 minutes (the test stage, the Postfix and agent images, 2 min 37 s to 2 min 50 s on K3s).
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Docker's containerd image store
+        # The same step as in the job engine, for the same reason.
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/docker
+          if [ -s /etc/docker/daemon.json ]; then sudo cat /etc/docker/daemon.json; else echo '{}'; fi \
+            | jq '.features."containerd-snapshotter" = true' >"$RUNNER_TEMP/daemon.json"
+          sudo install -m 0644 "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{.DriverStatus}}' | tee /dev/stderr | grep -q io.containerd.snapshotter
+      - name: PRD 0093 Engine A chart on K3s
+        # The revision Mail's renderer returns for the two-organization settings fixture and the harness of the job
+        # engine (the three workloads on Compose after admission and the hardening check, the synthetic peer, the test
+        # resolver, the registry inside the test network), without the cases on Compose. Then the chart on a local K3s
+        # node on that network: admission and the hardening check on what Helm renders, closed as shipped, no program
+        # without a lease, then the same smoke cases as on Compose with test-only pods and policies beside it, the
+        # agents' control link and the lease. Then the isolation of the test network. Test code only, on AMD64 only.
+        run: bash tests/engine-a.sh --helm-only
 
   transcripts:
     runs-on: ubuntu-24.04
@@ -140,7 +173,7 @@ jobs:
   # result of each needed job, whatever the size of its matrix.
   ci-required:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    needs: [build, licenses, parity, engine, transcripts]
+    needs: [build, licenses, parity, engine, engine-k3s, transcripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

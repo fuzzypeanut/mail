@@ -62,9 +62,28 @@ mkdir -p "$state/out" "$state/k3s" "$state/k3s-run/peer" "$state/k3s-run/out" "$
 # shellcheck disable=SC1091
 . "$state/plan.env"
 values=(--set engine=a --set "addresses.dovecot=$store_address" --set "addresses.rspamd=$filter_address" --set "resolver=$PLAN_RESOLVER")
+node_runs() { [ "$(docker inspect -f '{{.State.Running}}' "$node" 2>/dev/null)" = true ]; }
+host_state() { # the memory and the disk the host has left, on one line; a failure to read either is not one of the leg
+  local memory disk
+  memory=$(awk '/^MemAvailable:/ {printf "%d MiB of memory available", $2 / 1024}' /proc/meminfo 2>/dev/null || true)
+  disk=$(df -Pm / "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" 2>/dev/null | awk 'NR > 1 && !seen[$6]++ {printf "%s%d MiB free on %s", sep, $4, $6; sep = ", "}' || true)
+  echo "${memory:-memory not read}; ${disk:-disk not read}"
+}
+node_report() { # what the node's container says of itself. The node is removed at the end of the leg, and its log with it.
+  echo "--- the K3s node's container: $(docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom-killed={{.State.OOMKilled}} error="{{.State.Error}}" started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$node" 2>&1 || true)"
+  echo "--- the host now: $(host_state)"
+  echo "--- the kernel's log, lines about memory it took back (none, or not readable, when nothing follows)"
+  { dmesg 2>/dev/null || sudo -n dmesg 2>/dev/null || true; } | grep -iE 'out of memory|oom-kill|killed process' | tail -8 || true
+  echo "--- the K3s node's own log, its last 200 lines"
+  docker logs --tail 200 "$node" 2>&1 || true
+}
 cleanup() { # this leg's own containers and routes; the rest of the run is the runner's
   code=$?
-  if [ "$code" != 0 ] && docker inspect "$node" >/dev/null 2>&1; then
+  # A node that stopped answers nothing below: its state and its own log are what is left to read, and they are
+  # printed for every failure of the leg (2026-12-26: a hosted run lost the node while it took an image, and the log
+  # of that run holds neither).
+  if [ "$code" != 0 ] && docker inspect "$node" >/dev/null 2>&1; then node_report >&2; fi
+  if [ "$code" != 0 ] && node_runs; then
     {
       kube -n "$namespace" get pods,services,networkpolicies -o wide || true
       kube -n "$tests" get pods -o wide || true
@@ -123,14 +142,39 @@ cp -r "$state/secrets/control" "$state/k3s-run/keys/"
 cp "$state/secrets/control-ca/ca.pem" "$state/k3s-run/keys/control-ca/"
 cp "$accounts" "$state/k3s-run/accounts.txt"
 cp "$senders" "$state/k3s-run/senders.txt"
+note "HOST before the K3s node starts: $(host_state)"
 docker run -d --privileged --name "$node" --network "$net" --ip "$node_address" --tmpfs /run --tmpfs /var/run \
   -v "$state/k3s/registries.yaml:/etc/rancher/k3s/registries.yaml:ro" "${mounts[@]}" -v "$here:/engine-test/harness:ro" -v "$state/k3s-run:/engine-test/run" "$k3s_image" server \
   --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage \
   --node-ip "$node_address" --advertise-address "$node_address" --flannel-iface eth0 --pause-image "$pause" >/dev/null
-for _ in $(seq 90); do kube get node 2>/dev/null | grep -q ' Ready' && break; sleep 1; done
-kube wait --for=condition=Ready nodes --all --timeout=120s >/dev/null || { docker logs --tail 30 "$node" >&2; fail "the K3s node did not become ready"; }
+for _ in $(seq 90); do
+  node_runs || fail "the K3s node's container stopped before the node was ready"
+  kube get node 2>/dev/null | grep -q ' Ready' && break
+  sleep 1
+done
+kube wait --for=condition=Ready nodes --all --timeout=120s >/dev/null || fail "the K3s node did not become ready"
+# Ready is the kubelet's word. The images below go to the node's runtime directly, so the runtime and the API are
+# asked themselves before anything is sent: containerd answers on its socket, and the API server reports ready.
+settled=
+for _ in $(seq 60); do
+  node_runs || fail "the K3s node's container stopped after the node was ready"
+  if docker exec "$node" ctr -n k8s.io version >/dev/null 2>&1 && [ "$(kube get --raw /readyz 2>/dev/null)" = ok ]; then settled=1; break; fi
+  sleep 1
+done
+[ -n "$settled" ] || fail "the K3s node's runtime or its API did not answer within 60 seconds of the node being ready"
 
 # The images the node cannot pull: by the digests of the lock, from the Docker engine.
+carry() { # the Docker engine's name of an image, and what to call it: the image goes to the node's runtime, once
+  # An import is not tried again. When one fails, either the node's container has stopped, and a second attempt would
+  # only fail the same way, or the runtime refused the image, which is a result. Which it was is said here, and the
+  # node's state and log follow from the leg's cleanup.
+  local sent=0
+  docker save "$1" | docker exec -i "$node" ctr -n k8s.io images import - >/dev/null || sent=$?
+  docker rmi "$1" >/dev/null
+  [ "$sent" = 0 ] && return 0
+  if node_runs; then fail "the node did not take $2: its runtime refused the import or broke it off, with the node's container still running"; fi
+  fail "the node did not take $2: the K3s node's container stopped while the image was sent (its state and log follow)"
+}
 references=$(grep -o '"image": "[^"]*"' "$state/manifests.yaml" | cut -d'"' -f4)
 number=0
 for reference in $pause $references; do
@@ -141,8 +185,7 @@ for reference in $pause $references; do
   number=$((number + 1))
   carried="$id-carried:$number"
   docker tag "$reference" "$carried"
-  docker save "$carried" | docker exec -i "$node" ctr -n k8s.io images import - >/dev/null || { docker rmi "$carried" >/dev/null; fail "the node did not take $reference"; }
-  docker rmi "$carried" >/dev/null
+  carry "$carried" "$reference"
   digest=${reference#*@}
   held=$(docker exec "$node" ctr -n k8s.io images ls "name==docker.io/library/$carried" | awk 'NR == 2 {print $3}')
   [ "$held" = "$digest" ] || fail "the node holds $reference as \"$held\", not by its digest"
@@ -150,8 +193,7 @@ for reference in $pause $references; do
 done
 # The pinned Python image of the harness, for the test-only pods: under a name of this run, never pulled.
 docker tag "$python" "${tool_image#docker.io/library/}"
-docker save "${tool_image#docker.io/library/}" | docker exec -i "$node" ctr -n k8s.io images import - >/dev/null || { docker rmi "${tool_image#docker.io/library/}" >/dev/null; fail "the node did not take the harness's Python image"; }
-docker rmi "${tool_image#docker.io/library/}" >/dev/null
+carry "${tool_image#docker.io/library/}" "the harness's Python image"
 docker exec "$node" ctr -n k8s.io images ls "name==$tool_image" | grep -q "$tool_image" || fail "the node does not hold the harness's Python image"
 
 kube apply -f - >/dev/null <<EOF

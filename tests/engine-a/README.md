@@ -104,6 +104,12 @@ about three):
 - `--measure` ([measure.sh](measure.sh)): Postfix with each of its five capabilities removed in turn, on the used
   queue volume and on a new one.
 - `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same eleven smoke cases with test-only openings beside it. See below.
+- `--helm-only`: the K3s leg without the cases on Compose. The revision is rendered and compared, the harness is
+  started with its admission and hardening checks, then [helm.sh](helm.sh) runs, then the isolation check. The
+  self-tests, the refusals before start, the smoke cases on Compose, the lease cases, the agents' control link on
+  Compose and Mail's live cases are left out: they are the run without this option. CI runs the two beside each
+  other, as the jobs `engine` (`bash tests/engine-a.sh`) and `engine-k3s` (`bash tests/engine-a.sh --helm-only`);
+  together they run what `--helm` runs in one.
 
 ## Helm
 
@@ -146,6 +152,13 @@ the harness publishes none; a route through the node was tried and carried nothi
 second peer and the client run in the cluster, with the harness's own pinned Python image, which is copied to the node
 under a name of the run. The test resolver stays the run's one container at 192.0.2.53: pods reach it through the node.
 For the length of the leg it names the transport's pod and the peer's pod, and the Compose records are put back at the end.
+
+**The node is asked before it is used, and says why it failed.** After the node reports Ready the leg asks its
+containerd and its API server themselves, and only then sends the images. An import is tried once: if it fails, the
+leg says whether the node's container had stopped or the runtime refused the image. Before the node starts the leg
+prints the host's available memory and free disk, and after any failure of the leg it prints the state of the node's
+container (exit code, whether the kernel ended it for memory), the host's memory and disk again, the kernel's lines
+about memory, and the last 200 lines of the node's own log, before the node is removed.
 
 **Probes do not depend on timing.** A probe that must succeed is repeated until it does and one that must be refused
 until it is, each for a bounded time; a single attempt is cut off from outside the pod. The store's image has only a
