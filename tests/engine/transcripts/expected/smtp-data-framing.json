@@ -1,0 +1,21 @@
+{
+ "about": "A bare LF inside the message, and two attempts to end the message early and start a second one behind it (LF.LF, and CRLF.CR): what the target answers, and that no second message is delivered.",
+ "case": "smtp-data-framing",
+ "information_at_recording": {},
+ "observation": {
+  "bare_lf_in_body": {
+   "copies": 1,
+   "reply": 250
+  },
+  "crlf_dot_cr": {
+   "first_reply": 250,
+   "second_message_copies": 0,
+   "second_reply": "none"
+  },
+  "lf_dot_lf": {
+   "first_reply": 250,
+   "second_message_copies": 0,
+   "second_reply": "none"
+  }
+ }
+}
