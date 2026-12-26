@@ -261,6 +261,8 @@ echo "PASS mailboxes were added while mail kept arriving, so the store read its 
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
+live the_servers_values_are_replayed_after_a_restart_and_after_a_lost_answer
+echo "PASS the server's own values go through a durable intent against Engine A: $(value server-intent) (restart: Mail stopped after it committed a change of the sensitivity and before it asked; a new adapter read Mail's tables and the reconciler settled the intent at the revision the engine then ran. lostAnswer: the engine took a change of the server's list and Mail did not learn the answer; asked again for the same operation the adapter made no second revision. lostAnswerThenRestart: the same with a new adapter in between. Each revision of the server is recorded as active with the engine's number and hash for it)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=

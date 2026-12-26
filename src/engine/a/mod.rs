@@ -102,6 +102,8 @@ impl Model {
         let all = hosting::held(db).await.map_err(|_| Refusal::Unavailable)?;
         let entries = |list: Vec<String>| list.iter().map(|entry| Entry::parse(entry)).collect::<Result<Vec<_>, _>>().map_err(|_| Refusal::Unavailable);
         let mut model = Model { sensitivity: all.sensitivity, blocked: entries(all.blocked)?, organizations: BTreeMap::new() };
+        // The server's values that are read here include its changes that Mail committed and has no answer for.
+        for intended in all.resumed { ledger.seed_server(intended, Vec::new()); }
         for held in all.organizations {
             // The intents Mail committed and has no answer for are part of what is read here.
             for resumed in held.resumed { ledger.seed(&held.organization, resumed.intended, resumed.users); }
@@ -303,10 +305,16 @@ impl EngineA {
     }
 
     /// One change: the model with the change is rendered and put in force, or nothing changes.
-    /// A change that is not one of an organization's hosting layer: the server's sensitivity and blocked senders.
-    async fn direct(&self, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
+    /// A change of the server's own values: the sensitivity and the server's blocked senders. Asked by the hosting
+    /// layer, the server's proof names the operation, and one that the model already includes (`Ledger`) changes
+    /// nothing, like an organization's (`change`). A proof that names none is a change each time.
+    async fn server(&self, who: &ServerChecked, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
         let mut inner = self.inner.lock().await;
-        self.changed(&mut inner, act, false).await
+        self.ready(&mut inner, false).await?;
+        if inner.ledger.seen_server(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
+        let change = self.changed(&mut inner, act, false).await?;
+        inner.ledger.record_server(who, Vec::new());
+        Ok(change)
     }
     /// An operation of the hosting layer that the model already includes (`Ledger`) changes nothing: the model is rendered
     /// as it is, and the answer is the revision that puts in force.
@@ -680,15 +688,15 @@ impl Engine for EngineA {
         })
     }
 
-    fn spam_sensitivity_set<'a>(&'a self, _who: &'a ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> {
-        Box::pin(self.direct(move |model| { model.sensitivity = sensitivity; Ok(()) }))
+    fn spam_sensitivity_set<'a>(&'a self, who: &'a ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> {
+        Box::pin(self.server(who, move |model| { model.sensitivity = sensitivity; Ok(()) }))
     }
 
     fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
-        // An organization's list and a member's are changes of the hosting layer, with an intent; the server's is not.
+        // Each list is a change of the hosting layer, with an intent: an organization's, a member's and the server's.
         Box::pin(async move {
             match list {
-                Blocked::Server(_) => self.direct(move |model| { model.blocked = entries.to_vec(); Ok(()) }).await,
+                Blocked::Server(who) => self.server(who, move |model| { model.blocked = entries.to_vec(); Ok(()) }).await,
                 Blocked::Organization(who) => self.change(who, move |model| { model.organization(who).blocked = entries.to_vec(); Ok(()) }).await,
                 Blocked::Personal(who, mailbox) => self.change(who, move |model| { model.mailbox(who, mailbox)?.blocked = entries.to_vec(); Ok(()) }).await,
             }
