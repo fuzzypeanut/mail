@@ -187,6 +187,9 @@ struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads:
     lapses: u64,
     /// When the program was last started, on the clock of the lease.
     started: u64,
+    /// Until when the watcher may still be ending a program whose lease was over: what the agent can no longer find
+    /// (a process whose parent the watcher's request ended first) is gone by then, and nothing is started before.
+    clear: u64,
     /// The pipe to the process that stops the program when the lease is over, and that process.
     watch: Option<Watch>,
     /// That process is gone, or can not be told: the program may not run.
@@ -395,6 +398,7 @@ impl Agent {
         let Some(child) = self.child else { return };
         // Without a watcher (the unit tests that are not about the lease) nothing ends a program, and neither does this.
         if self.leased() || self.watch.is_none() { return }
+        self.clearing(self.until);
         ended(child, 0);
         unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
         (self.child, self.loaded) = (None, None);
@@ -450,7 +454,13 @@ impl Agent {
         Ok(())
     }
 
+    /// The watcher begins to end a program at the moment its lease is over, `over`, and ends everything of it within
+    /// `STOPS_WITHIN_MS`; the rest is for the watcher to be scheduled and to read the program's family once more.
+    fn clearing(&mut self, over: u64) { self.clear = over + wire::STOPS_WITHIN_MS + 200; }
+
     fn start(&mut self) -> bool {
+        // A program is not started beside what is left of the one before: Postfix refuses to ("already running").
+        while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
             Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
@@ -484,6 +494,7 @@ impl Agent {
     fn collect(&mut self) -> Result<(), String> {
         if self.reap() {
             if self.leased() { return Err(format!("{} ended", self.program.name)) }
+            self.clearing(self.until);
             self.lapses += 1;
             log(&format!("the lease is over: {} was stopped", self.program.name));
             self.tell();
@@ -598,6 +609,7 @@ impl Agent {
             // after the other, and the one before is not renewed meanwhile): the watcher is ending the program, or has.
             // That is no failure of the program. It is ended here, and started again with the revision now in force.
             let over = self.watch.is_some() && self.child.is_some() && self.until <= monotonic_ms();
+            if over { self.clearing(self.until) }
             self.until = self.offered;
             if over {
                 if let Some(child) = self.child.take() { ended(child, 0); unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
@@ -808,7 +820,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, watch: Some(watch), alone: false };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     agent.begin()?;
@@ -909,7 +921,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, watch: None, alone: false }
+        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false }
     }
     /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
     fn watched(program: &'static Program) -> Agent {
@@ -1115,6 +1127,43 @@ mod tests {
         end(&mut agent);
     }
 
+    /// E-29. The same, with a program like Postfix: its master is in a session of its own, is still there for a moment
+    /// after it was told to stop (here: until the watcher ends it), and a start beside a master that still runs fails ("the Postfix mail system is already running").
+    /// The watcher's request to stop ends the process the agent started first, and the master, which then has no parent
+    /// the agent could find it by, a moment later. Seen on the hosted runner: the agent started the program again while
+    /// that master still ran, the start failed, and the workload ended.
+    #[test]
+    fn a_program_started_again_after_its_lease_was_over_waits_for_the_one_before_to_be_gone() {
+        let _one = one();
+        const MASTER: Program = Program { name: "master", start: &["sh", "-c", concat!(
+            "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
+            "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
+            "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
+            checks: &[], reload: Some(&["sleep", "0.8"]), ready: None };
+        let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&MASTER);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        let began = monotonic_ms();
+        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // 700 ms of the lease are left when the switch begins and reading the revision takes 0.8 seconds: the agent is
+        // back 100 ms after the watcher told the program to stop, while the master is still stopping.
+        while monotonic_ms() < began + wire::LEASE_MS - 700 { std::thread::sleep(Duration::from_millis(10)); }
+        agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        let state = agent.state();
+        assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))), "the program did not start again beside the one that was stopping");
+        assert_ne!(agent.child, Some(main));
+        let again = agent.child.expect("a program");
+        std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
+        agent.collect().expect("the workload goes on");
+        assert_eq!((agent.child, agent.lapses), (Some(again), 1));
+        end(&mut agent);
+    }
+
     /// Finding A of the review of PR 46. A program that does not take a revision is reported as running the one before
     /// only when the return to it was seen to succeed.
     #[test]
@@ -1246,7 +1295,7 @@ mod tests {
             reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
-            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, watch: None, alone: false };
+            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false };
             next.begin().expect("the agent starts");
             // An agent that just started holds no lease, and its program does not run. Mail renews what the link names;
             // if the program does not take that, the link is back on the one before, and Mail renews that.
