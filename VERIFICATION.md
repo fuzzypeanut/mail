@@ -280,6 +280,18 @@ Changed in the case, not in the product: its sign-in after the revocation waits,
 
 **Not run.** `bash tests/engine-a.sh` (Compose or `--helm`) was not run on this branch by its author: the harness can run once on a machine and another run held it. No live case, smoke case or lease case has therefore run on the merged tree; the hosted run of the pull request is the first. `bash tests/parity.sh` without `--no-reproduce`, the browser, performance and signed suites were not run. The merge commits `fc80888` and `7cb523a` of the ledger branch were never built on that branch; they are built here as part of the whole.
 
+## Engine A: Mail's own client against a hosted mailbox (PRD 0093, E-11 first step, piece 8c-9, 2026-12-26)
+
+Test code, and two more names in the harness's test certificate, on the branch `feat/0093-e11-client`. **Written and not run: the Engine A harness was in use, so the case has been executed nowhere.** E-11 stays not met.
+
+- **One live case, not run**, wired into `tests/engine-a.sh` as the last live case: `mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_loses_nothing_while_the_engine_is_stopped`. Mail's destination policy, its IMAP and SMTP clients, the sealed credential, and the synchronization, delivery and Sent-copy workers against a mailbox of Engine A, with the account row `accounts::create` writes for an operator's provider. It holds: the refusals of the destination rules for the engine's addresses; synchronization of the peer's mail; read, flags, move, delete; one message relayed once, signed, with one Sent copy; and with every program stopped for at least 5 seconds an error that is not refused credentials, an unchanged cache, a queued submission, and the same cache, new mail and the waiting message once after the engine is back.
+- **The harness's certificate** now also carries the service names `postfix` and `dovecot` of its binding, because Mail's client verifies the certificate for the name it connects to. No rule of the client changed. Not run: no certificate was issued with the changed `tool.py`.
+- **Not exercised:** the routes and so the Authorization check of each request; the member's authorization evidence is the synthetic row of the live cases.
+- **Expected time in the hosted job:** about 5 minutes, estimated; at most about 20 if every wait ran to its limit.
+- **Still needed for E-11:** the account path, the operator's document for the hosted endpoints, the service suite with Engine A as provider, K3s. See the PRD, piece 8c-9.
+
+**Checks run on this branch:** `docker build --target test .` (the case compiles; it is ignored there), `bash tests/engine.sh`, `bash tests/parity.sh --no-reproduce`, `bash tests/dco.sh`. **Not run:** `bash tests/engine-a.sh`, anything under `tests/engine-a/`, `tests/compat.sh`.
+
 ## Engine A rendering allow-list and inventory (PRD 0093, order step 6)
 
 Planning and inventory only. This step added no engine, renderer, template, container definition or image (the definitions of step 8a are in the next section), and nothing here is evidence for any other requirement of [PRD 0093](prds/Todo/0093-mail-hosting-engines.md). Linux AMD64 only.

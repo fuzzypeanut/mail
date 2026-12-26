@@ -199,4 +199,6 @@ own should be used. What differs from the reference target, and what the suites 
 - The revocation case measures a time bound (5 seconds, E-16), so a very slow host can fail it. On the development
   host the engine confirmed after about 3 seconds.
 - The test keys of a run (two authorities, the engine's certificate, one certificate for each agent, Mail's, and two
-  that must be refused) are made by `tool.py keys` and leave with the run.
+  that must be refused) are made by `tool.py keys` and leave with the run. The engine's certificate carries the host name of
+  the revision and the service names `postfix` and `dovecot` of the binding: Mail's own mail client verifies a certificate
+  for the name it connects to (PRD 0093, piece 8c-9).
