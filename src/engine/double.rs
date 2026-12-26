@@ -134,6 +134,16 @@ impl Double {
     pub fn keeping(most: usize) -> Double { let double = Double::new(); double.state.lock().expect("double state").ledger = Ledger::keeping(most); double }
     /// The operations the double applied and was not told are resolved, oldest first.
     pub fn unresolved(&self) -> Vec<uuid::Uuid> { self.state.lock().expect("double state").ledger.unresolved() }
+    /// Every operation the double keeps, oldest first.
+    pub fn kept(&self) -> Vec<uuid::Uuid> { self.state.lock().expect("double state").ledger.all() }
+    /// An operation the double forgot is taken as applied again. The double can not know that it was: whoever calls
+    /// this read it in Mail's tables (`hosting::replayable`), as Engine A's adapter does. Kept beyond the bound, as a seed is.
+    pub fn readmit(&self, who: &Checked) -> Result<(), Refusal> {
+        let mut state = self.state.lock().expect("double state");
+        if state.ledger.seen(who)?.is_some() { return Ok(()) }
+        state.ledger.record(who, ());
+        Ok(())
+    }
     /// Mail will not ask for these operations again (`Ledger::resolve`). The double has no way to learn it by itself.
     pub fn resolve(&self, operations: &[uuid::Uuid]) { self.state.lock().expect("double state").ledger.resolve(operations.iter().copied()) }
     pub fn with(without: &[Operation], fault: Option<Fault>) -> Double {
@@ -160,11 +170,14 @@ impl Double {
     /// A change of the hosting layer, which names its operation in the proof: applied once. Asked again for the same
     /// operation, nothing changes and the answer is the revision the double runs. Whatever the change is refused
     /// with on its first question stays a refusal, and a refused operation is not remembered.
-    fn once<'a>(&'a self, operation: Operation, who: &'a Checked, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
+    fn once<'a>(&'a self, operation: Operation, who: &'a Checked, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> { self.applied(operation, who, false, act) }
+    /// A change that takes access away: never refused for want of room. It is kept beyond the ledger's bound.
+    fn taking<'a>(&'a self, operation: Operation, who: &'a Checked, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> { self.applied(operation, who, true, act) }
+    fn applied<'a>(&'a self, operation: Operation, who: &'a Checked, withdraws: bool, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
         self.stepped(operation, move |state| {
             if state.ledger.seen(who)?.is_some() { return Ok(false) }
             // No room to remember it: refused before anything changes.
-            state.ledger.admit(who)?;
+            if !withdraws { state.ledger.admit(who)?; }
             act(state)?;
             state.ledger.record(who, ());
             Ok(true)
@@ -199,7 +212,7 @@ impl Engine for Double {
         self.once(Operation::Domains, who, |state| { state.domain(who, domain)?.verified = true; Ok(()) })
     }
     fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        self.once(Operation::Domains, who, |state| { state.domain(who, domain)?.disabled = true; Ok(()) })
+        self.taking(Operation::Domains, who, |state| { state.domain(who, domain)?.disabled = true; Ok(()) })
     }
     fn domain_remove<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
         self.once(Operation::Domains, who, |state| {
@@ -224,7 +237,7 @@ impl Engine for Double {
         })
     }
     fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        self.once(Operation::Mailboxes, who, |state| {
+        self.taking(Operation::Mailboxes, who, |state| {
             let found = state.mailbox(who, mailbox, None)?;
             if found.disabled { return Err(Refusal::Conflict) }
             found.disabled = true;
@@ -240,7 +253,7 @@ impl Engine for Double {
         })
     }
     fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        self.once(Operation::Mailboxes, who, |state| {
+        self.taking(Operation::Mailboxes, who, |state| {
             state.mailbox(who, mailbox, None)?;
             if state.aliases.values().any(|(_, targets)| targets.contains(&mailbox)) { return Err(Refusal::Conflict) }
             state.mailboxes.remove(&mailbox);
@@ -292,8 +305,6 @@ impl Engine for Double {
             let found = state.mailbox(who, mailbox, None)?;
             if again { return Ok(Revocation { sign_in_refused: !found.credentials.contains_key(&credential), open_sessions: 0 }) }
             if !found.credentials.contains_key(&credential) { return Err(Refusal::NotFound) }
-            state.ledger.admit(who)?;
-            let found = state.mailbox(who, mailbox, None)?;
             if fault != Some(Fault::KeepsRevokedCredential) { found.credentials.remove(&credential); }
             state.revision += 1;
             state.ledger.record(who, ());

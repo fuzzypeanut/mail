@@ -18,6 +18,10 @@
 //! for a new change: a conflict, which Mail reads as a refusal and takes its own change back for. So only resolved
 //! operations make room, the oldest first. When every operation kept is unresolved a new one is not admitted
 //! (`admit`): the engine refuses it as deferred before it changes anything, and Mail keeps the intent and asks again.
+//! Three kinds of operation are not asked for room and are kept beyond the bound: what Mail's tables hold unsettled
+//! at a start (`seed`), an operation the tables hold as applied that the engine forgot and is asked for again, and
+//! a change that takes access away. The first two are bounded by Mail's tables. The third must never wait: an engine
+//! holds a withdrawal against everything else until it is confirmed, so nothing could be resolved to make its room.
 //! Being asked again for an operation makes it unresolved again.
 
 use std::{collections::{BTreeMap, VecDeque}, sync::atomic::{AtomicBool, Ordering}};
@@ -60,7 +64,8 @@ impl<T> Ledger<T> {
     /// Before an engine changes anything for an operation it has not seen: refused as deferred when there is no room
     /// for it. Nothing was changed, and the caller asks again.
     pub fn admit(&self, who: &Checked) -> Result<(), Refusal> { if self.room(who) { Ok(()) } else { Err(Refusal::Deferred) } }
-    /// The proof's operation is applied. It is unresolved.
+    /// The proof's operation is applied. It is unresolved. A caller that did not `admit` it first (a change that
+    /// takes access away) pushes the ledger over its bound rather than an unresolved operation out of it.
     pub fn record(&mut self, who: &Checked, kept: T) { if let Some(intended) = who.intended() { self.seed(who.organization(), intended, kept) } }
     /// An operation that what the engine holds already includes, and that Mail will ask for. It is unresolved. A seed
     /// is never refused: what Mail's tables hold unsettled at a start is kept whole, also beyond the bound, and then
@@ -74,6 +79,9 @@ impl<T> Ledger<T> {
     pub fn unresolved(&self) -> Vec<Uuid> {
         self.order.iter().filter(|id| self.applied.get(id).is_some_and(|applied| !applied.resolved.load(Ordering::Relaxed))).copied().collect()
     }
+    /// Every operation kept, oldest first.
+    #[cfg(test)]
+    pub fn all(&self) -> Vec<Uuid> { self.order.iter().copied().collect() }
     /// Mail will not ask for these operations again. They stay kept until their room is needed.
     pub fn resolve(&mut self, operations: impl IntoIterator<Item = Uuid>) {
         for id in operations { if let Some(applied) = self.applied.get(&id) { applied.resolved.store(true, Ordering::Relaxed) } }
@@ -182,6 +190,18 @@ mod tests {
         assert_eq!(double.domain_add(&who(0), &names[0]).await.map(|change| change.revision), Ok(4));
         assert_eq!(double.domain_add(&who(2), &names[2]).await.map(|change| change.revision), Ok(4));
         assert_eq!(double.domain_add(&who(1), &names[1]).await.err(), Some(Refusal::Deferred), "forgotten, so a new operation, and there is no room for one");
+        // A change that takes access away is not asked for room: it is applied and kept, over the bound, and
+        // answered as applied when it is asked again. Nothing else gets in for that.
+        let disable = Checked::operating("org-first", actor, operation(5));
+        assert_eq!(double.domain_disable(&disable, &names[0]).await.map(|change| change.revision), Ok(5));
+        assert_eq!(double.domain_disable(&disable, &names[0]).await.map(|change| change.revision), Ok(5));
+        assert_eq!(double.unresolved(), [operations[0].id, operations[2].id, operations[3].id, disable.intended().unwrap().id]);
+        assert_eq!(double.domain_add(&who(1), &names[1]).await.err(), Some(Refusal::Deferred));
+        // An operation the double forgot, which whoever asks read in Mail's tables: kept again, and a repetition.
+        double.readmit(&who(1)).expect("taken again");
+        assert_eq!(double.domain_add(&who(1), &names[1]).await.map(|change| change.revision), Ok(5));
+        assert_eq!(double.readmit(&Checked::operating("org-second", actor, operations[1])), Err(Refusal::Conflict), "the same identifier for another organization");
+        assert_eq!(double.kept().len(), 5);
     }
 
     fn asked(operation: Intended) -> Checked { Checked::operating("org-first", Uuid::new_v4(), operation) }
@@ -233,7 +253,7 @@ mod tests {
             assert_eq!(ledger.seen(&asked(*operation)), Ok(Some(&())));
         }
         assert_eq!(ledger.seen(&Checked::operating("org-second", Uuid::new_v4(), operations[7])), Err(Refusal::Conflict));
-        // A caller that records all the same (no engine here does) pushes nothing out.
+        // A caller that records all the same (an engine does for a change that takes access away) pushes nothing out.
         ledger.record(&new, ());
         assert!(operations.iter().all(|operation| kept(&ledger, *operation)) && ledger.applied.len() == KEPT + 1);
         // One of them is resolved, the newest: that is the room, and the older unresolved ones stay.

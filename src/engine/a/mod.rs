@@ -205,6 +205,9 @@ impl EngineA {
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
             kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO) }
     }
+    /// For the live cases: a ledger that keeps `most` operations.
+    #[cfg(test)]
+    fn remembering(mut self, most: usize) -> EngineA { self.inner.get_mut().ledger = Ledger::keeping(most); self }
     /// For the live cases: `receive` is mail from another server, and the transport is told that server's name.
     #[cfg(test)]
     fn introduced_as(mut self, name: &str) -> EngineA { self.introduces = Some(name.to_owned()); self }
@@ -313,17 +316,32 @@ impl EngineA {
     async fn change(&self, who: &Checked, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
         let mut inner = self.inner.lock().await;
         self.ready(&mut inner, false).await?;
-        if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
+        if self.known(&mut inner, who).await?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
         if !self.room(&mut inner, who).await { return Err(Refusal::Deferred) }
         let change = self.changed(&mut inner, act, false).await?;
         inner.ledger.record(who, Vec::new());
         Ok(change)
     }
+    /// What the ledger keeps for the proof's operation, if the model includes it. An operation the ledger does not hold
+    /// may still be one this engine applied: the ledger forgets resolved operations, and a start seeds only unsettled
+    /// intents. Mail asks for such an operation again when its revision went back to pending. So Mail's tables are
+    /// asked (`hosting::replayable`): if they hold it as acknowledged with exactly this identifier, organization and
+    /// content, it is recorded again and answered as a repetition. The model includes it, because the model is those
+    /// tables with what was applied since. Nothing the caller says decides this. Like a seed it is kept also beyond
+    /// the bound. When the tables can not be read the engine is unavailable; without tables nothing is taken again.
+    async fn known(&self, inner: &mut Inner, who: &Checked) -> Result<Option<Vec<String>>, Refusal> {
+        if let Some(kept) = inner.ledger.seen(who)?.cloned() { return Ok(Some(kept)) }
+        let (Some(db), Some(_)) = (self.source.get(), who.intended()) else { return Ok(None) };
+        let Some(users) = hosting::replayable(db, who).await.map_err(|_| Refusal::Unavailable)? else { return Ok(None) };
+        inner.ledger.record(who, users.clone());
+        Ok(Some(users))
+    }
     /// Whether the ledger can take the proof's operation without forgetting one that is not resolved. When it can
     /// not, Mail's tables are asked which of the unresolved ones are settled for good (`hosting::resolved`); those
     /// make room, the oldest first. Without the tables, or when they can not be read, nothing is resolved.
     /// A change that adds or gives something is refused as deferred without room, before the model changes. A
-    /// withdrawal of access is applied all the same and stays owed and unconfirmed until there is room.
+    /// withdrawal of access is never refused or held back for room: it is recorded beyond the bound. (Held back, it
+    /// would stay owed, every other call would be deferred, and nothing could be resolved to make the room.)
     async fn room(&self, inner: &mut Inner, who: &Checked) -> bool {
         if inner.ledger.room(who) { return true }
         if let Some(db) = self.source.get() {
@@ -388,7 +406,7 @@ impl EngineA {
         let done = async {
             let mut inner = self.inner.lock().await;
             self.ready(&mut inner, true).await?;
-            let users = match (inner.ledger.seen(who)?.cloned(), inner.owed.get(&key).cloned()) {
+            let users = match (self.known(&mut inner, who).await?, inner.owed.get(&key).cloned()) {
                 // Asked again, for an operation the model includes: the sessions of the same users are ended again.
                 (Some(ended), _) | (None, Some(ended)) => ended,
                 (None, None) => {
@@ -400,9 +418,7 @@ impl EngineA {
             };
             inner.owed.insert(key.clone(), users.clone());
             let mut change = self.changed(&mut inner, |_| Ok(()), true).await?;
-            // Confirmed only if it can be remembered: asked again after a lost answer, a forgotten withdrawal would
-            // be a conflict. Without room it stays owed, and Mail asks again.
-            if change.state == RevisionState::Active && self.end_sessions(&users).await == Some(0) && self.room(&mut inner, who).await {
+            if change.state == RevisionState::Active && self.end_sessions(&users).await == Some(0) {
                 inner.ledger.record(who, users);
                 inner.owed.remove(&key);
             } else { change.state = RevisionState::Pending }
@@ -443,9 +459,6 @@ impl EngineA {
         let confirmed = Revocation { sign_in_refused: !sign_in && current, open_sessions: sessions };
         // A confirmed revocation is over: asking again finds no such credential.
         if confirmed.sign_in_refused && sessions == 0 {
-            // The credential is gone from the store. The revocation is confirmed only if it can be remembered:
-            // without room it stays owed, the answer is "not now", and Mail asks again.
-            if !self.room(&mut inner, who).await { return Err(Refusal::Deferred) }
             if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) }
             inner.ledger.record(who, Vec::new());
             inner.owed.remove(key);
@@ -618,7 +631,7 @@ impl Engine for EngineA {
         Box::pin(async move {
             let mut inner = self.inner.lock().await;
             self.ready(&mut inner, false).await?;
-            if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
+            if self.known(&mut inner, who).await?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
             if !self.room(&mut inner, who).await { return Err(Refusal::Deferred) }
             {
                 let held = inner.model.held(who, mailbox)?;

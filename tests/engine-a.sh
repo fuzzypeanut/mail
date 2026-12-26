@@ -261,6 +261,9 @@ echo "PASS mailboxes were added while mail kept arriving, so the store read its 
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
+# The review of pull request 50: the adapter's ledger at its bound (four operations here).
+live a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one
+echo "PASS with the adapter's ledger full of operations that Mail's tables do not hold as settled, a new change was refused as deferred and neither the model nor the revision in force changed; a revocation was applied, confirmed and kept beyond the bound, with nothing owed; and once the reconciler had Mail's tables hold three of the operations as in force again, the deferred change was put in force and no unsettled operation had been forgotten: $(value room)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=
