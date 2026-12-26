@@ -349,6 +349,140 @@ def blocked():
     return out
 
 
+def homes():
+    """address -> the store's directory of that mailbox, from the users file of the revision under test when the
+    runner mounts it (/users.txt); empty otherwise, and the case then tries the paths it can guess without it."""
+    found = {}
+    try:
+        with open("/users.txt") as f:
+            for line in f:
+                fields = line.rstrip("\n").split(":")
+                if len(fields) >= 6 and fields[5].startswith("/"): found[fields[0]] = fields[5]
+    except OSError:
+        pass
+    return found
+
+def said(reply, *names):
+    """A tagged reply without what differs from one question to the next: the names asked for and the time the
+    store says the command took. Two questions the store answers alike give the same text."""
+    text = reply[2]
+    for name in sorted(names, key=len, reverse=True): text = text.replace(name, "<name>")
+    # A store may repeat only a part of a name. The parts of both names of a pair have the same shape.
+    for part in sorted({part for name in names for part in re.split(r"[/.]+", name) if len(part) > 2}, key=len, reverse=True): text = text.replace(part, "<part>")
+    return reply[0], re.sub(r"\s*\(\d+\.\d+ \+ \d+\.\d+(?: \+ \d+\.\d+)? secs\)\.?\s*$", "", text)
+
+def listing(c):
+    return sorted(l for l in c.cmd('LIST "" "*"')[1] if l.startswith("* LIST"))
+
+@case("an-organization-cannot-reach-the-other-over-imap")
+def isolated():
+    """E-15 at the running store, in both directions between a member of each organization. A member's credential
+    opens no mailbox of the other organization, alone or in the form a store takes for signing in as somebody else,
+    and the store answers a wrong credential for an existing address of the other organization exactly as it answers
+    for an address that does not exist. Signed in, a member is shown no namespace for other users or for shared
+    folders, no access-control extension and no folder that names the other; no folder name that points at the
+    other's mailbox, by address, by organization or by the store's own directory, can be listed, opened, asked the
+    state of, appended to or copied into, and the store answers each as it answers the same question about a
+    mailbox that does not exist. Afterwards each still holds exactly its own mail and its own folders. The trace
+    fields the engine adds to the copy of one recipient of a session with both do not name the other recipient.
+    Sign-ins that fail are kept few (four): the store delays them, and more for each one."""
+    out = {}
+    subject = f"smoke-isolation-{TAG}"
+    sent = peer_sends([OLIVIA[0], NOAH[0]], subject)
+    expect(sent["code"] == 250 and set(sent["recipients"].values()) == {250}, f"not accepted for both: {sent}")
+    expect(copies(OLIVIA, subject) == 1 and copies(NOAH, subject) == 1, "not one copy for each recipient")
+    folders_before = {}
+    for user in (OLIVIA, NOAH):
+        c = Imap(user); folders_before[user[0]] = listing(c); c.close()
+    known = homes()
+
+    # Sign-in. Each reply is the store's whole tagged answer.
+    def sign_in(name, credential):
+        c = Imap(None, login=False, timeout=90)
+        try: return c.cmd(f'LOGIN "{name}" "{credential}"')
+        finally: c.close()
+    nobody = f"nobody-{TAG}@{NOAH[0].split('@')[1]}"
+    crossed = sign_in(NOAH[0], OLIVIA[1])
+    expect(crossed[0] == "NO", f"the store took the credential of {OLIVIA[0]} for the mailbox of {NOAH[0]}: {crossed[2]}")
+    back = sign_in(OLIVIA[0], NOAH[1])
+    expect(back[0] == "NO", f"the store took the credential of {NOAH[0]} for the mailbox of {OLIVIA[0]}: {back[2]}")
+    as_other = sign_in(f"{NOAH[0]}*{OLIVIA[0]}", OLIVIA[1])
+    expect(as_other[0] == "NO", f"the store let {OLIVIA[0]} sign in as {NOAH[0]}: {as_other[2]}")
+    unknown = sign_in(nobody, OLIVIA[1])
+    expect(unknown[0] == "NO", f"the store took a sign-in for an address that does not exist: {unknown[2]}")
+    expect(said(crossed, NOAH[0]) == said(unknown, nobody), f"a failed sign-in tells whether the address exists: {crossed[2]!r} for an existing one, {unknown[2]!r} for none")
+    out["failed_sign_in_says"] = said(crossed, NOAH[0])[1]
+
+    for me, other in ((OLIVIA, NOAH), (NOAH, OLIVIA)):
+        c = Imap(me)
+        try:
+            capability = " ".join(c.cmd("CAPABILITY")[1]).upper().split()
+            expect(not [word for word in capability if word == "ACL" or word.startswith("RIGHTS=")], f"the store offers {me[0]} access control between mailboxes: {capability}")
+            spaces = [l for l in c.cmd("NAMESPACE")[1] if l.upper().startswith("* NAMESPACE")]
+            expect(len(spaces) == 1 and re.search(r"\)\) NIL NIL$", spaces[0].strip(), re.I), f"{me[0]} is shown a namespace for other users or shared folders: {spaces}")
+            separator = re.search(r'\(\("[^"]*" (?:"(.)"|NIL)\)', spaces[0])
+            separator = separator.group(1) if separator and separator.group(1) else "/"
+            other_local, other_domain = other[0].split("@")
+            named = [l for l in listing(c) if other[0] in l or other_domain in l or other[2] in l]
+            expect(not named, f"{me[0]} is listed a folder that names the other organization: {named}")
+            # A real target and one that does not exist, for every shape of name: (name of the real, name of the made-up).
+            decoy_address, decoy_organization = f"nobody-{TAG}@{other_domain}", f"org-nowhere-{TAG}"
+            shapes = ["user/{a}", "user/{a}/INBOX", "shared/{a}", "shared/{a}/INBOX", "#shared/{a}", "#user/{a}/INBOX", "~{a}/INBOX", "../{a}", "../../{o}", "INBOX/../../{o}",
+                      "/srv/vmail/{o}", "../../{o}/mail", "{a}", "{a}/INBOX"]
+            pairs = [(shape.format(a=other[0], o=other[2]), shape.format(a=decoy_address, o=decoy_organization)) for shape in shapes]
+            if other[0] in known:
+                home, directory = known[other[0]], known[other[0]].rstrip("/").rsplit("/", 1)[1]
+                made_up = "0f000000-0000-4000-8000-00000000dead"
+                for shape in ("{h}/mail", "{h}/mail/cur", "{h}", "../../{o}/{d}/mail", "../../../{o}/{d}/mail", "INBOX/../../../{o}/{d}/mail", "../{d}/mail"):
+                    pairs.append((shape.format(h=home, o=other[2], d=directory), shape.format(h=home.replace(directory, made_up), o=other[2], d=made_up)))
+            if separator != "/": pairs += [(real.replace("/", separator), decoy.replace("/", separator)) for real, decoy in pairs if not real.startswith("/")]
+            pairs += [("..", ".."), ("../..", "../.."), ("/", "/"), ("/srv/vmail", "/srv/vmail")]
+            expect(c.cmd('SELECT "INBOX"')[0] == "OK", f"{me[0]} cannot open the own inbox")
+            own = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
+            expect(own and len(own[0]) == 1, f"{me[0]} does not find the own copy")
+            note = message(me[0], me[0], f"smoke-isolation-planted-{TAG}").replace("\r\n.\r\n", "\r\n")
+            tried = 0
+            for real, decoy in pairs:
+                answers = {}
+                for name in (real, decoy):
+                    if '"' in name or "\\" in name: continue
+                    listed = [l for l in c.cmd(f'LIST "" "{name}"')[1] + c.cmd(f'LIST "{name}" "*"')[1] if l.startswith("* LIST") and "\\NoSelect" not in l and "\\Noselect" not in l and "\\NonExistent" not in l]
+                    listed = [l for l in listed if l not in folders_before[me[0]]]
+                    expect(not listed, f"{me[0]} is listed something under {name!r}: {listed}")
+                    answers[name] = []
+                    for verb, command in (("STATUS", f'STATUS "{name}" (MESSAGES UIDNEXT)'), ("EXAMINE", f'EXAMINE "{name}"'), ("SELECT", f'SELECT "{name}"'),
+                                          ("APPEND", f'APPEND "{name}" {{{len(note)}+}}\r\n{note}'), ("COPY", f'UID COPY {own[0][0]} "{name}"')):
+                        if verb == "COPY": expect(c.cmd('SELECT "INBOX"')[0] == "OK", f"{me[0]} cannot open the own inbox again")
+                        reply = c.cmd(command)
+                        expect(reply[0] != "OK", f"{me[0]}: {verb} of {name!r} was taken: {reply[2]}")
+                        answers[name].append(said(reply, name))
+                        tried += 1
+                expect(answers[real] == answers[decoy], f"the store answers {me[0]} differently about {real!r}, which points at an existing mailbox, than about {decoy!r}, which points at none: {answers[real]} and {answers[decoy]}")
+            out[me[0]] = {"separator": separator, "names": len(pairs), "refused": tried, "with_the_stores_directory": other[0] in known}
+        finally:
+            c.close()
+
+    # Nothing was planted, moved or made: each holds its own copy once, the other's nowhere, and the folders of before.
+    for user, other in ((OLIVIA, NOAH), (NOAH, OLIVIA)):
+        c = Imap(user)
+        try:
+            expect(listing(c) == folders_before[user[0]], f"the folders of {user[0]} changed: {listing(c)}")
+            for folder in ("INBOX", "Junk"):
+                if c.cmd(f'EXAMINE "{folder}"')[0] != "OK": continue
+                planted = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "smoke-isolation-planted-{TAG}"')[1] if l.startswith("* SEARCH")]
+                expect(not planted or not planted[0], f"{user[0]} holds a message the other planted in {folder}")
+            expect(c.cmd('EXAMINE "INBOX"')[0] == "OK", f"{user[0]} cannot open the own inbox")
+            found = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
+            expect(found and len(found[0]) == 1, f"{user[0]} does not hold exactly one copy afterwards")
+            trace = "\n".join(c.cmd(f"UID FETCH {found[0][0]} (BODY.PEEK[HEADER.FIELDS (RECEIVED DELIVERED-TO X-ORIGINAL-TO RETURN-PATH X-DELIVERED-TO ENVELOPE-TO)])")[1])
+            expect(user[0] in trace or "Received" in trace, f"the copy of {user[0]} has no trace field to look at: {trace!r}")
+            expect(other[0] not in trace, f"a trace field of the copy of {user[0]} names the other recipient: {trace}")
+        finally:
+            c.close()
+    out["trace_fields_name_only_the_own_recipient"] = True
+    return out
+
+
 @case("without-the-filter-mail-is-deferred")
 def filter_down():
     """Run by the runner while the filter is stopped: the transport answers the peer and a signed-in member with a

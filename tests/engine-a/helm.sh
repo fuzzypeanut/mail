@@ -513,7 +513,7 @@ cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/ou
 import json, sys
 results = json.load(open("/out/smoke.json"))
 failed = sorted(name for name, result in results.items() if result["result"] != "pass")
-if failed or len(results) != 11: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
+if failed or len(results) != 12: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
 print(len(results))')
 cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 # Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.

@@ -1,7 +1,7 @@
 # Engine A test harness (PRD 0093, order step 8, pieces 8d and 8c)
 
 Test code only. It starts the three Engine A workloads from the generated Compose definition, next to a synthetic
-peer mail server and a test resolver, on one internal Docker network, runs eleven smoke cases and takes everything
+peer mail server and a test resolver, on one internal Docker network, runs twelve smoke cases and takes everything
 down again. (A further case, `without-the-resolver-mail-is-deferred`, and the runner's lines that stop and start the
 test resolver for it were written on 2026-12-26 and have not been run.) The workloads run the revision that Mail's renderer returns for a settings fixture, and then (piece 8c)
 the revisions that Mail's own Engine A adapter renders and the agents stage. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
@@ -102,14 +102,14 @@ about three):
 - SIGKILL of all three workloads again: each agent starts its program with the revision Mail put in force.
 - `--measure` ([measure.sh](measure.sh)): Postfix with each of its five capabilities removed in turn, on the used
   queue volume and on a new one.
-- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same eleven smoke cases with test-only openings beside it. See below.
+- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same twelve smoke cases with test-only openings beside it. See below.
 
 ## Helm
 
 `tests/signed/k3s.sh` already runs a local K3s, so there is a Helm leg, with the same K3s image: [helm.sh](helm.sh). The
 node is a privileged container, as in that suite, on the internal test network only. It gets Postfix from the registry
 in that network and the two published images, checked by digest, from the Docker engine. **Mail flows on K3s, and the
-same eleven smoke cases pass there as on Compose**, from the same `smoke.py` and `peer.py`.
+same twelve smoke cases pass there as on Compose**, from the same `smoke.py` and `peer.py`.
 
 **What the chart does** (deploy/engine-a, generated; PRD 0093, order step 8, "Mail on Kubernetes"). The workloads are
 called `postfix`, `dovecot` and `rspamd`, as on Compose, and a revision connects to those names. The store and the

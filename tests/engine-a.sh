@@ -69,6 +69,7 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 smoke() { # the smoke cases, or the ones named, in a client container on the test network
   docker run --rm --name "$id-client" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
+    -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B /harness/smoke.py "$@"
 }
 
@@ -229,6 +230,9 @@ mkdir -p "$work/state/out/live"
 requests=$!
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
+# E-15 through Mail's own code and the running programs (written 2026-12-26 and NOT yet run when it was added).
+live two_organizations_on_engine_a_can_not_reach_each_other_through_mail_or_the_programs
+echo "PASS two organizations that Mail made on the one engine can not reach each other (E-15): the second's administrator was refused $(value isolation refusedThroughMail) operations of the hosting layer on the first's domain, mailbox, credential and deliveries, and $(value isolation refusedThroughTheEngineInterface) of the engine interface with its own proof; afterwards every program ran the revision of before and Mail held no new revision for either; the store took neither credential for the other's mailbox; two sessions with a recipient in each were filed by each recipient's lists only ($(value isolation filedByTheRecipientsListsOnly)); a mailbox the first disabled took nothing from the second"
 live a_revision_the_checker_refuses_is_not_switched
 echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
 echo "PASS a revision that every program would take, with a setting outside the rendering allow-list, was refused by Mail itself before any agent was asked, and nothing of it was staged (E-4): $(value unlisted)"
@@ -313,4 +317,4 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+echo "PASS the Engine A harness: 12 smoke cases on Compose${helm:+ and the same 12 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
