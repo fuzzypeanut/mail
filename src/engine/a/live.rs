@@ -1997,7 +1997,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let requested;
-    let (mut deferred, mut healed, mut completed, mut in_force_after, mut repeated) = (Vec::new(), None, 0usize, None, 0u32);
+    let (mut deferred, mut healed, mut completed, mut in_force_after, mut repeated, mut first_taken) = (Vec::new(), None, 0usize, None, 0u32, None);
     let revision = match cut {
         None => {
             requested = wall();
@@ -2039,6 +2039,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         in_force_after = Some(wall() - back);
+        let reported = Instant::now();
         // The mail Mail deferred is handed over again and delivered: as many as were deferred.
         // A transport that has just been started again, with the probe's sessions beside this one, may not answer the
         // first time (seen in the hosted run of 72d052c: unavailable, once, at the third rollout). A sender tries
@@ -2053,6 +2054,8 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
                     Err(refusal) => panic!("{case}: the mail Mail had deferred was not taken once the revision was in force: {refusal:?}"),
                 }
             };
+            // How long after Mail reported the revision as in force everywhere the transport took mail from Mail.
+            first_taken.get_or_insert(reported.elapsed().as_millis() as u64);
             assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{case}: {receipt:?}");
             if filed(engine, address, secret, receipt.recipients[0].deliveries[0], Duration::from_secs(120)).await.is_some() { completed += 1 }
         }
@@ -2101,7 +2104,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         "beforeTheRequest": got(0.0, requested), "withinTheBound": got(requested, requested + BOUND), "fromTheBoundToTenSeconds": got(requested + BOUND, window), "afterwards": got(window, end),
         "programsFromTheRequestToTheEnd": programs, "aProgramWasStoppedOrSilent": outage, "aProgramWasStoppedOrSilentInTheTenSeconds": outage_in_the_window,
         "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice,
-        "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated,
+        "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "firstHandOverTakenMsAfterInForceWasReported": first_taken,
         "takenByTheTransportWhileTheRolloutWasPartial": healed.map(|back| taken.iter().filter(|(at, _)| *at > requested && *at <= back).count()), "ofThoseInNoFolder": nowhere})
 }
 
