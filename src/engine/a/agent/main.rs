@@ -59,7 +59,9 @@ struct Program {
     /// How the running program is made to read `current` again. None: its main process is sent SIGHUP, and the
     /// agent waits to see that it started new workers (`reloaded`).
     reload: Option<&'static [&'static str]>,
-    /// A port of the program on this host that takes connections once it is ready for work, if the agent is to wait for that.
+    /// A port of the program on this host that takes connections once it is ready for work, if the agent is to wait
+    /// for that. A program that was started is answered for (as running, and its revision as in force) only once it
+    /// takes a connection there, or `SETTLES_MS` after its start (`Agent::listening`).
     ready: Option<u16>,
     /// The program's own commands wait before they read a configuration file that was written a moment ago, until it
     /// is two seconds old (the pinned transport: "pausing to let the file cool down", in steps of 300 ms; its checker
@@ -80,6 +82,10 @@ struct Program {
 
 /// Where the filter's proxy worker listens (the renderer's ports::FILTER): the port the transport hands mail to.
 const RSPAMD_PROXY: u16 = 11332;
+/// The transport's listener for mail from other servers, and the store's for deliveries from the transport: the
+/// ports of the profile's links. Each program opens all its listeners together.
+const POSTFIX_SMTP: u16 = 2525;
+const DOVECOT_LMTP: u16 = 2424;
 /// How long a program that is signalled has to show that it read its configuration again.
 const RELOADED_WITHIN: Duration = Duration::from_secs(30);
 /// The file in a volume that says a switch is under way, and from which revision: written before the link moves and
@@ -87,7 +93,7 @@ const RELOADED_WITHIN: Duration = Duration::from_secs(30);
 const SWITCHING: &str = "switching";
 
 const PROGRAMS: [Program; 3] = [
-    Program { name: "postfix", start: START_POSTFIX, ready: None, cools: true, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), told: &[], anew: None, checks: &[
+    Program { name: "postfix", start: START_POSTFIX, ready: Some(POSTFIX_SMTP), cools: true, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), told: &[], anew: None, checks: &[
         Fixed { command: &["postconf", "-c", STAGED, "-n"], silent: true },
         Fixed { command: &["postconf", "-c", STAGED, "-M"], silent: true },
         Fixed { command: &["postfix", "-c", STAGED, "check"], silent: false },
@@ -96,7 +102,7 @@ const PROGRAMS: [Program; 3] = [
     // answers the transport with a temporary error, so the transport delivers the message again (PRD 0093, order
     // step 8, "duplicates"). Its account files and its Sieve scripts are read at each sign-in, lookup and delivery,
     // by their path under `current`; only `dovecot.conf` is read at a start or a reload.
-    Program { name: "dovecot", start: START_DOVECOT, ready: None, cools: false, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), told: &["dovecot.conf"], anew: Some(STORE_LOOKUPS), checks: &[
+    Program { name: "dovecot", start: START_DOVECOT, ready: Some(DOVECOT_LMTP), cools: false, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), told: &["dovecot.conf"], anew: Some(STORE_LOOKUPS), checks: &[
         Fixed { command: &["doveconf", "-c", "{staged}/dovecot.conf", "-n"], silent: true },
     ] },
     Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), cools: false, reload: None, told: &[], anew: None, checks: &[
@@ -242,6 +248,8 @@ struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads:
     lapses: u64,
     /// When the program was last started, on the clock of the lease.
     started: u64,
+    /// The program took a connection on its port since that start, or was given `SETTLES_MS` to.
+    listens: bool,
     /// Until when the watcher may still be ending a program whose lease was over: what the agent can no longer find
     /// (a process whose parent the watcher's request ended first) is gone by then, and nothing is started before.
     clear: u64,
@@ -492,8 +500,7 @@ impl Agent {
         self.until = until;
         if !self.start() { return Err(Why::Failed) }
         if let Some(before) = interrupted {
-            std::thread::sleep(Duration::from_millis(500));
-            let took = !self.reap();
+            let took = self.took();
             let _ = fs::remove_file(self.root.join(SWITCHING));
             if !took {
                 let before = before.trim();
@@ -520,9 +527,36 @@ impl Agent {
         while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
-            Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
+            Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.listens = false; self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
             Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
         }
+    }
+
+    /// A program that was started takes no work until its listeners are open, which is later than its first process:
+    /// answered for before that, it is "running" and its revision "in force" while whoever acts on the answer is
+    /// refused the connection. So before the agent answers anything about a program it started, it waits until the
+    /// program takes a connection on its port, for at most `SETTLES_MS` since the start. After that time the agent
+    /// answers as it finds the program, and says in its log that the port was not seen open. The wait is made on the
+    /// agent's one thread of work, as the wait of a reload is: requests that arrive meanwhile hold their places.
+    fn listening(&mut self) {
+        let (Some(child), Some(port), false) = (self.child, self.program.ready, self.listens) else { return };
+        loop {
+            if !runs(child) { return }
+            if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
+                log(&format!("{} took a connection on port {port} {} ms after its start", self.program.name, monotonic_ms().saturating_sub(self.started)));
+                break
+            }
+            if monotonic_ms() >= self.started + SETTLES_MS { log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start", self.program.name)); break }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.listens = true;
+    }
+
+    /// Whether the program that was just started is still there once it had its time to show otherwise: until it
+    /// takes a connection on its port, or, for a program without one, half a second.
+    fn took(&mut self) -> bool {
+        if self.program.ready.is_some() { self.listening() } else { std::thread::sleep(Duration::from_millis(500)) }
+        !self.reap()
     }
 
     /// Collects every process that ended. True if the program's main process is among them.
@@ -684,7 +718,7 @@ impl Agent {
                 let named = self.loaded.take();
                 self.lapses += 1;
                 log(&format!("the lease was over during the switch: {} was stopped and starts again with revision {revision}", self.program.name));
-                if self.leased() && self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() } { self.loaded = named }
+                if self.leased() && self.start() && self.took() { self.loaded = named }
             }
             self.tell();
         }
@@ -793,7 +827,7 @@ impl Agent {
         let loaded = if self.child.is_some() { self.reload() || self.over(revision) } else {
             // The first revision of this volume, or the program is down: it starts with what is in force now.
             self.until = self.offered;
-            self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
+            self.start() && self.took()
         };
         if loaded {
             log(&format!("revision {revision} {hash} is in force"));
@@ -833,7 +867,7 @@ impl Agent {
         self.lapses += 1;
         log(&format!("the lease was over while {} was to read revision {revision}: it was stopped and starts again with that revision", self.program.name));
         self.until = self.offered;
-        self.leased() && self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
+        self.leased() && self.start() && self.took()
     }
 
     fn discard(&self, revision: u64, hash: &str) -> Result<(), Why> {
@@ -853,6 +887,8 @@ impl Agent {
         self.lapsed();
         let mut renewed = None;
         if let Request::Renew { revision, hash } = &request { renewed = Some(self.renew(*revision, hash, began)); }
+        // Whatever is answered now about a program that was just started is answered once it takes connections.
+        self.listening();
         let (mut sessions, mut sign_in, mut queued) = (None, None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
@@ -999,7 +1035,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: Some(watch), alone: false };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     agent.begin()?;
@@ -1100,7 +1136,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false }
+        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
     }
     /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
     fn watched(program: &'static Program) -> Agent {
@@ -1203,6 +1239,60 @@ mod tests {
         agent.stage(5, &hash('5'), &part, &again).expect("staged");
         agent.switch(5, &hash('5')).expect("the program reads the staged files");
         assert_eq!((agent.reads, numbers(&agent.state()), agent.state().intact), (3, (Some(5), Some(5)), true));
+        end(&mut agent);
+    }
+
+    /// A program with a port is answered for only once it takes a connection there: the switch that starts it, and
+    /// a report that follows a start by a renewal. One that never opens its port is answered for after the settle
+    /// time, as it is found. One that ends before it listens is not reported as started.
+    #[test]
+    fn a_started_program_is_answered_for_when_it_takes_connections() {
+        let _one = one();
+        const PORT: u16 = 39_417;
+        const LISTENS: Program = Program { name: "listens", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), told: &[], anew: None, cools: false };
+        const ENDS_FIRST: Program = Program { name: "endsfirst", start: &["sleep", "0.3"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), told: &[], anew: None, cools: false };
+        // The stand-in's port, opened by the test a while after the program was started.
+        let opens_after = |delay: u64| std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(delay)); let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port"); std::thread::sleep(Duration::from_millis(1500)); drop(listener); });
+        let mut agent = volume_of(&LISTENS);
+        let (first, part) = files(&[("main.conf", "a = 1\n")]);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        let port = opens_after(700);
+        let began = Instant::now();
+        agent.switch(1, &hash('1')).expect("the program starts with the first revision");
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(650) && took < Duration::from_millis(SETTLES_MS - 500), "the switch was answered after {took:?}; the port opened after 700 ms");
+        assert!(agent.listens && agent.state().running);
+        // Seen once, it is not waited for again.
+        let began = Instant::now();
+        assert!(agent.answer(Request::Report {}, None).state.running);
+        assert!(began.elapsed() < Duration::from_millis(300));
+        port.join().expect("the port's thread");
+        // Started by a renewal after its lease was over: the renewal's own answer waits for the port.
+        stopped(&mut agent);
+        agent.loaded = None;
+        assert!(agent.child.is_none() && !agent.answer(Request::Report {}, None).state.running);
+        let port = opens_after(600);
+        let began = Instant::now();
+        let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
+        let took = began.elapsed();
+        assert!(answer.refused.is_none() && answer.state.running && answer.state.leased, "{answer:?}");
+        assert!(took >= Duration::from_millis(550) && took < Duration::from_millis(SETTLES_MS - 500), "the renewal that started the program was answered after {took:?}; the port opened after 600 ms");
+        port.join().expect("the port's thread");
+        // The port never opens: answered after the settle time, as the program is found.
+        stopped(&mut agent);
+        agent.loaded = None;
+        let began = Instant::now();
+        let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
+        let took = began.elapsed();
+        assert!(answer.state.running && took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        end(&mut agent);
+        // A program that ends before it listens is not answered for as started.
+        let mut agent = volume_of(&ENDS_FIRST);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        let began = Instant::now();
+        assert!(agent.switch(1, &hash('1')).is_err(), "a program that ended was reported as started");
+        assert!(began.elapsed() < Duration::from_millis(SETTLES_MS - 500), "the agent waited for the port of a program that had ended: {:?}", began.elapsed());
+        assert!(!agent.state().running);
         end(&mut agent);
     }
 
@@ -1641,7 +1731,7 @@ mod tests {
             reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, told: &[], anew: None, cools: false };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
-            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false };
+            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false };
             next.begin().expect("the agent starts");
             // An agent that just started holds no lease, and its program does not run. Mail renews what the link names;
             // if the program does not take that, the link is back on the one before, and Mail renews that.

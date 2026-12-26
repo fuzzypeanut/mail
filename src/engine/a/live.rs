@@ -93,6 +93,31 @@ impl Watching {
             "refusedByTheStore": refused.len(), "noStoreAnswered": unanswered.len(), "triedAfterTheBound": later, "storeAnsweredBetweenTheBoundAndTheConfirmation": between})
     }
 }
+/// What a withdrawal of access may not cost, on any machine (PRD 0093, piece 8c-6): the bound on Mail's confirmation
+/// is the lease, not a number of seconds. Nothing is renewed from the request to the confirmation, so a withdrawal
+/// that is confirmed later than the lease that ran at the request stops programs, and the whole server takes no work
+/// until they are started again. Taken just before the request: how often each program was stopped for its lease so
+/// far, and when the oldest of the three leases is over at the earliest (the last renewal Mail sent that the agent
+/// took, plus the lease; the agent counts from the connection, which is not earlier).
+struct Leased { lapses: [u64; 3], ends: Instant }
+async fn leased(engine: &EngineA) -> Leased {
+    let lapses = lapses(&engine.binding).await;
+    let renewed = engine.binding.lease.renewed().map(|sent| sent.expect("Mail renewed every program's lease before the withdrawal was asked"));
+    Leased { lapses, ends: renewed.into_iter().min().expect("three programs") + Duration::from_millis(wire::LEASE_MS) }
+}
+impl Leased {
+    /// Right after the confirmation: no program was stopped for its lease since the request, and the confirmation
+    /// came before the lease that ran at the request was over. Both are added to what the case reports.
+    async fn kept(&self, engine: &EngineA, case: &str, asked: Instant, confirmed: Duration, seen: &mut Value) {
+        let after = lapses(&engine.binding).await;
+        let during: Vec<u64> = after.iter().zip(self.lapses).map(|(after, before)| after.saturating_sub(before)).collect();
+        let left = self.ends.saturating_duration_since(asked);
+        seen["lapsesFromTheRequestToTheConfirmation"] = json!({"transport": during[0], "store": during[1], "filter": during[2]});
+        seen["leaseLeftAtTheRequestMs"] = json!(left.as_millis() as u64);
+        assert_eq!(during, [0, 0, 0], "{case}: a program was stopped because its lease was over while the withdrawal was put in force (transport, store, filter): {seen}");
+        assert!(confirmed < left, "{case}: Mail had the confirmation after {confirmed:?}, and the lease that ran at the request had {left:?} left: {seen}");
+    }
+}
 /// Every token in the two folders a delivery can be filed in, with its folder.
 async fn tokens(imap: &mut mailer::Imap) -> Vec<(Folder, String)> {
     let mut found = Vec::new();
@@ -363,6 +388,7 @@ async fn revocation_ends_an_open_session_within_the_bound() {
         let sessions = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
         assert_eq!((sessions.sessions, sessions.sign_in), (Some(2), Some(true)), "{sessions:?}");
 
+        let leases = leased(&engine).await;
         let start = Instant::now();
         let watched = watching(&engine, address, &secret, vec![idle, quiet], start);
         if case == "revoke" {
@@ -372,7 +398,10 @@ async fn revocation_ends_an_open_session_within_the_bound() {
             assert_eq!(hosting.mailbox_disable(&who, mailbox.0).await.expect("the mailbox is disabled").state, RevisionState::Active);
         }
         let confirmed = start.elapsed();
-        let seen = watched.held(case, start, confirmed).await;
+        let mut kept = json!({});
+        leases.kept(&engine, case, start, confirmed, &mut kept).await;
+        let mut seen = watched.held(case, start, confirmed).await;
+        for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
         assert!(signed_in(&engine, address, &secret).await.is_none(), "{case}: a new sign-in was taken");
         let after = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
         assert_eq!((after.sessions, after.sign_in), (Some(0), Some(false)), "{after:?}");
@@ -432,12 +461,16 @@ async fn a_stalled_receive_and_submit_do_not_delay_a_revocation() {
         assert!(waited.elapsed() < Duration::from_secs(90), "the adapter opened {} of 2 sessions with the stalled transport", accepted.load(Ordering::SeqCst));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let leases = leased(&engine).await;
     let asked = Instant::now();
     let watched = watching(&engine, "olivia@stall.test", &secret, vec![open], asked);
     let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     let confirmed = asked.elapsed();
+    let mut kept = json!({});
+    leases.kept(&engine, "a receive and a submit stalled", asked, confirmed, &mut kept).await;
     assert!(!receiving.is_finished() && !submitting.is_finished(), "the stalled sessions ended before the revocation was measured");
     let mut seen = watched.held("a receive and a submit stalled", asked, confirmed).await;
+    for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
     seen["stalledSessions"] = json!(accepted.load(Ordering::SeqCst));
     seen["confirmed"] = json!(revoked.confirmed);
     result("stalled", &seen);
@@ -910,14 +943,18 @@ async fn a_revocation_takes_its_turn_from_a_change_that_is_being_staged() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(engine.inner.try_lock().is_err() && !changing.is_finished(), "the change does not hold the adapter");
 
+    let leases = leased(&engine).await;
     let asked = Instant::now();
     let watched = watching(&engine, "olivia@turn.test", &secret, vec![open], asked);
     let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     let confirmed = asked.elapsed();
+    let mut kept = json!({});
+    leases.kept(&engine, "another change being staged", asked, confirmed, &mut kept).await;
     let mut seen = watched.held("another change being staged", asked, confirmed).await;
     let gave_way = changing.await.expect("the change ends");
     engine.stall(Duration::ZERO);
     let again = engine.spam_sensitivity_set(&ServerChecked::synthetic(Uuid::new_v4()), Sensitivity::Low).await;
+    for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
     seen["confirmed"] = json!(revoked.confirmed);
     seen["theChangeWasAnswered"] = json!(format!("{:?}", gave_way.as_ref().map(|change| change.state)));
     seen["askedAgain"] = json!(format!("{:?}", again.as_ref().map(|change| change.state)));
