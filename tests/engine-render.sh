@@ -269,6 +269,10 @@ ZONE
 for name in peer unreachable; do
   printf 'From: Sender <billing@%s.test>\r\nTo: <noah@second.test>\r\nSubject: lookups %s\r\nMessage-ID: <lookups-%s@%s.test>\r\nDate: Sat, 26 Dec 2026 10:00:00 +0000\r\n\r\nSynthetic.\r\n' "$name" "$name" "$name" "$name" >"$lk/mail/$name.eml"
 done
+# The contract's spam pattern (src/engine/double.rs), in a message of the peer that is otherwise the one above.
+pattern=$(sed -n 's/^pub const SPAM_PATTERN: &str = "\(.*\)";$/\1/p' src/engine/double.rs)
+[ -n "$pattern" ] || fail "lookups: src/engine/double.rs names no spam pattern"
+printf 'From: Sender <billing@peer.test>\r\nTo: <noah@second.test>\r\nSubject: Test pattern\r\nMessage-ID: <pattern@peer.test>\r\nDate: Sat, 26 Dec 2026 10:00:00 +0000\r\n\r\n%s\r\n' "$pattern" >"$lk/mail/pattern.eml"
 chmod -R a+rwX "$lk"
 docker run -d "${hardened[@]}" --name "$run-rspamd" --user 11333:11333 --tmpfs /var/lib/rspamd:size=64m,mode=0750,uid=11333,gid=11333 \
   -v "$lk/rspamd:/revision/current/rspamd:ro" -v "$lk/dkim:/secrets/dkim:ro" -v "$lk/mail:/mail:ro" --entrypoint /bin/sh "$rspamd" \
@@ -309,6 +313,16 @@ resolver_up
 for _ in 1 2 3 4 5; do case $(scan peer) in no-action*) break ;; esac; sleep 1; done
 verdict back peer no-action 2 "R_SPF_ALLOW=0.00" "DMARC_POLICY_ALLOW=0.00"
 verdict back unreachable add-header 2 "R_SPF_DNSFAIL=3.00" "ARC_DNSFAIL=8.00[unreachable.test : server fail]"
+# The spam scenario of the contract, which Engine A does not pass (tests/engine-a/contract-fails.txt; PRD 0093, step 8,
+# "The spam scenario of the contract, measured"). Held here so that the reason stays the one that is written down: the
+# pinned filter, with the rendered configuration and a working resolver, does not score the contract's pattern. It
+# refuses the message itself, before any weight counts. When this stops being so, the scenario may pass: this line,
+# the PRD and the list of failing scenarios change together.
+gap=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test -F billing@peer.test -r noah@second.test /mail/pattern.eml 2>&1) || true
+{ grep -qx 'Action: reject' <<<"$gap" && grep -q '^Symbol: GTUBE (0.00)' <<<"$gap" && grep -q 'smtp_message: Gtube pattern' <<<"$gap" && grep -q '^Score: 0.00 / ' <<<"$gap"; } \
+  || { echo "$gap" >&2; fail "the pinned filter no longer refuses the contract's spam pattern unscored: see PRD 0093 (the spam scenario) and tests/engine-a/contract-fails.txt"; }
+grep -qx 'Spam is filed in Junk, and the diagnosis says so' tests/engine-a/contract-fails.txt || fail "the spam scenario is not listed as failing while the pinned filter refuses its pattern"
 docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
+echo "GAP the contract's spam pattern: the pinned filter with the rendered configuration refuses it unscored (action reject, GTUBE at 0, \"Gtube pattern\"), so nothing is filed in Junk and the scenario stays listed as failing"
 echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
 echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network and without taking mail"
