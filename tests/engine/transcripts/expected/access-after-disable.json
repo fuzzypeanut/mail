@@ -1,0 +1,27 @@
+{
+ "about": "An account is disabled in the place the target keeps its accounts, and nothing else is done (the adapter's \"disable\"). Observation, compared with the oracle: whether a new sign-in is refused, and whether a session in IDLE, one that fetches and one that appends are still open 8 seconds after the verb returned. The times to the first refusal and to each closure are measured on a monotonic clock and are information. Product acceptance is separate: the 5 second bound of 0093 E-16 is applied to those times, counted from the invocation of the verb, for every target but the oracle.",
+ "case": "access-after-disable",
+ "information_at_recording": {
+  "observed_for_seconds": 8.0,
+  "polled_every_seconds": 0.1,
+  "seconds_from_the_verbs_return": {
+   "appending_session_closed": null,
+   "fetching_session_closed": null,
+   "first_refused_new_sign_in": 2.015,
+   "idle_session_closed": null
+  },
+  "sign_in_attempts": 1,
+  "target_declares_bound_e16": "false",
+  "the_refused_sign_in_was_started_after_seconds": 0.0,
+  "the_verb_took_seconds": 0.15
+ },
+ "observation": {
+  "adapter_exit": 0,
+  "new_sign_in_refused": true,
+  "open_sessions_at_the_end_of_the_observation": {
+   "appending": "OK",
+   "fetching": "OK",
+   "idle": "OK"
+  }
+ }
+}

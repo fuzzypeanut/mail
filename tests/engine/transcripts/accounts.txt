@@ -1,0 +1,6 @@
+# Synthetic accounts of the transcript fixture: address, then password. Reserved .test names only; these exist
+# nowhere else. Every adapter provisions exactly these in the hosted domain example.test.
+alice@example.test alice-synthetic-pw-1
+bob@example.test bob-synthetic-pw-2
+carol@example.test carol-synthetic-pw-3
+dave@example.test dave-synthetic-pw-4

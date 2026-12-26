@@ -1,0 +1,32 @@
+{
+ "about": "STARTTLS on the SMTP port: offered, no sign-in offered there, TLS 1.2 or later negotiated, and not offered a second time. TLS 1.0 and 1.1 are refused on the SMTP port, the submission port and the IMAP TLS port.",
+ "case": "smtp-tls",
+ "information_at_recording": {},
+ "observation": {
+  "client_can_offer": {
+   "TLSv1": true,
+   "TLSv1.1": true
+  },
+  "old_versions": {
+   "imaps": {
+    "TLSv1": "refused",
+    "TLSv1.1": "refused"
+   },
+   "smtp": {
+    "TLSv1": "refused",
+    "TLSv1.1": "refused"
+   },
+   "submission": {
+    "TLSv1": "refused",
+    "TLSv1.1": "refused"
+   }
+  },
+  "smtp": {
+   "negotiated": "TLSv1.3",
+   "offers_sign_in": false,
+   "offers_starttls": true,
+   "offers_starttls_again": false,
+   "starttls_code": 220
+  }
+ }
+}

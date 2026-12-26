@@ -1,6 +1,6 @@
 # Container builds on AMD64 hosted runners (the backend workload and the frontend module, each a
-# scratch image with an image-contents check), plus the license policy and inventory, and the PRD 0072 parity inventory
-# and traceability check (tests/parity.sh). Unit, service and browser tests run in the Compatibility workflow against
+# scratch image with an image-contents check), plus the license policy and inventory, the PRD 0072 parity inventory
+# and traceability check (tests/parity.sh), and the PRD 0094 oracle transcripts (tests/transcripts.sh). Unit, service and browser tests run in the Compatibility workflow against
 # the pinned platform. ARM64 builds are paused until stable 1.0 (https://github.com/fuzzypeanut/fuzzypeanut/issues/246); before
 # the pause, pull requests built on AMD64 only and the merge queue and main built both.
 name: CI
@@ -79,11 +79,23 @@ jobs:
         # inventory is regenerated from the pinned reference oracles and compared with the committed files.
         run: bash tests/parity.sh
 
+  transcripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: PRD 0094 oracle transcripts
+        # The cases of the Mailhold audit against the pinned Postfix and Dovecot oracles on an isolated network, compared
+        # with the recorded expectations. No Mailhold code. The whole suite runs; the kill case runs two cycles.
+        run: bash tests/transcripts.sh
+
   # The required check. A job may be skipped only on a pull request; in the queue every job must pass. It reads the
   # result of each needed job, whatever the size of its matrix.
   ci-required:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    needs: [build, licenses, parity]
+    needs: [build, licenses, parity, transcripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
