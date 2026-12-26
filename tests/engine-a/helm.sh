@@ -9,6 +9,9 @@
 #      lock and the run's image record.
 #   3. With the shipped chart alone: the workloads reach each other on the links of the profile and on nothing
 #      else, nothing outside them reaches them, and they reach nothing outside themselves, a resolver included.
+#   3a. Before any of that: with the shipped chart alone no program of the engine runs at all, because a program runs
+#      only under a lease (E-29) and the chart opens no route to the agents. The one test-only opening of the control
+#      port (k3s-test-control-policy.yaml) is added for the keeper of the leases, in the client's pod, and stays.
 #   4. The test-only openings of k3s-test-policy.yaml are added: for the synthetic peer, the test resolver and the
 #      smoke client, each by its one pod or address and its one port. They are test code and no part of the chart.
 #   5. The smoke cases of smoke.py, the same file that runs on Compose, with the filter's verdicts and the filter
@@ -255,19 +258,51 @@ looks_up() { # program, name: the pod's own name lookup gives an address
   timeout 30 docker exec "$node" kubectl -n "$namespace" exec "mail-engine-a-$1-0" -- getent hosts "$2" >/dev/null 2>&1
 }
 
+# ---- No lease, no program (E-29 on K3s). With the shipped chart alone nothing reaches an agent: the chart opens no
+# route to the control port, from Mail or anyone. Each agent runs and listens, and none has started its program: no
+# port of the engine takes a connection, inside its own pod either.
+for program in postfix dovecot rspamd; do open_to "the agent of $program does not listen on 2610 on K3s" within "$program" 127.0.0.1 2610; done
+unleased=0
+for port in "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT"; do unleased=$((unleased + 1)); closed_to "postfix listens on $port on K3s although nobody renewed a lease" within postfix 127.0.0.1 "$port"; done
+for port in "$PLAN_IMAPS_PORT" 2424 12345; do unleased=$((unleased + 1)); closed_to "dovecot listens on $port on K3s although nobody renewed a lease" within dovecot 127.0.0.1 "$port"; done
+unleased=$((unleased + 1)); closed_to "rspamd listens on 11332 on K3s although nobody renewed a lease" within rspamd 127.0.0.1 11332
+for program in postfix dovecot rspamd; do
+  kube -n "$namespace" logs "mail-engine-a-$program-0" 2>&1 | grep -q "starts when Mail renews its lease" || fail "the agent of $program on K3s did not say that its program waits for a lease"
+  ! kube -n "$namespace" logs "mail-engine-a-$program-0" 2>&1 | grep -q "fp-mail-engine-agent: started " || fail "the agent of $program on K3s started its program without a lease"
+done
+note "PASS with the shipped chart alone, which opens no route to the agents' control port, each agent on K3s runs, holds the staged revision and has started no program: none of the engine's $unleased ports takes a connection, inside its own pod either (E-29: no lease, no program)"
+
+# ---- The test-only pods, in their own namespace: a synthetic peer and the smoke client. And the one test-only
+# opening this leg needs before anything of the engine runs: the agents' control port, for the client's pod alone
+# (k3s-test-control-policy.yaml), where the keeper of the leases stands in the place of Mail.
+sed -e "s|@IMAGE@|$tool_image|g" -e "s/@UID@/$(id -u)/g" -e "s/@GID@/$(id -g)/g" -e "s/@RESOLVER@/$PLAN_RESOLVER/g" -e "s/@SMTP@/$PLAN_SMTP_PORT/g" \
+  "$here/k3s-test-pods.yaml" | grep -v '^#' >"$state/k3s/test-pods.yaml"
+sed -e "s/@RESOLVER@/$PLAN_RESOLVER/g" -e "s/@SMTP@/$PLAN_SMTP_PORT/g" -e "s/@SUBMISSION@/$PLAN_SUBMISSION_PORT/g" -e "s/@IMAPS@/$PLAN_IMAPS_PORT/g" \
+  "$here/k3s-test-policy.yaml" | grep -v '^#' >"$state/k3s/test-policy.yaml"
+! grep -q '@[A-Z]*@' "$state/k3s/test-pods.yaml" "$state/k3s/test-policy.yaml" || fail "a test-only manifest holds a placeholder this leg does not fill"
+kube apply -f - <"$state/k3s/test-pods.yaml" >/dev/null
+kube -n "$tests" wait --for=condition=Ready pod/peer pod/client --timeout=120s >/dev/null || fail "the test-only pods did not start"
+grep -v '^#' "$here/k3s-test-control-policy.yaml" >"$state/k3s/test-control-policy.yaml"
+kube -n "$namespace" apply -f - <"$state/k3s/test-control-policy.yaml" >/dev/null
+keeper_hosts() { printf 'postfix=%s\ndovecot=%s\nrspamd=%s\n' "$transport" "$store" "$filter" >"$state/k3s-run/out/keeper-hosts"; }
+keeper_start() {
+  rm -f "$state/k3s-run/out/keeper-stop"
+  docker exec -d "$node" kubectl -n "$tests" exec client -- /bin/sh -c 'KEEPER_STOP=/out/keeper-stop exec python -I -B /harness/keeper.py /keys @/out/keeper-hosts >>/out/keeper.log 2>&1'
+}
+keeper_hosts
+keeper_start
+
 # ---- The listeners, inside each pod, and how the pods look names up.
 for port in "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT"; do open_to "postfix does not listen on $port on K3s" within postfix 127.0.0.1 "$port"; done
 for port in "$PLAN_IMAPS_PORT" 2424 12345; do open_to "dovecot does not listen on $port on K3s" within dovecot 127.0.0.1 "$port"; done   # and the control of the store's own probe
 open_to "rspamd does not listen on 11332 on K3s" within rspamd 127.0.0.1 11332
-# The agent, the first process of each pod, listens on its control port inside the pod.
-for program in postfix dovecot rspamd; do open_to "the agent of $program does not listen on 2610 on K3s" within "$program" 127.0.0.1 2610; done
 for program in postfix dovecot rspamd; do
   asked=$(kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c 'while read -r line; do echo "$line"; done </etc/resolv.conf' | tr -s '\n' ' ')
   [ "$asked" = "nameserver $PLAN_RESOLVER " ] || fail "$program on K3s would ask \"$asked\", not only the resolver the revision names"
 done
 [ "$(kube -n "$namespace" exec mail-engine-a-postfix-0 -- getent hosts dovecot | tr -s ' ')" = "$store_address dovecot" ] || fail "the transport does not know the store by its fixed address"
 [ "$(kube -n "$namespace" exec mail-engine-a-postfix-0 -- getent hosts rspamd | tr -s ' ')" = "$filter_address rspamd" ] || fail "the transport does not know the filter by its fixed address"
-note "PASS the three pods run under the chart's security settings and listen; each would ask only the resolver $PLAN_RESOLVER, and the transport knows dovecot and rspamd by host aliases for their fixed cluster addresses, with no name lookup (E-23)"
+note "PASS with their leases renewed by the keeper in the client's pod, the three pods run their programs under the chart's security settings and listen; each would ask only the resolver $PLAN_RESOLVER, and the transport knows dovecot and rspamd by host aliases for their fixed cluster addresses, with no name lookup (E-23)"
 
 # ---- Nothing is published.
 [ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
@@ -278,22 +313,15 @@ services=$(kube -n "$namespace" get services -o jsonpath='{range .items[*]}{.met
 [ -z "$(kube -n "$namespace" get pods -o jsonpath='{range .items[*]}{.spec.hostNetwork}{.spec.containers[*].ports}{end}')" ] || fail "a pod of the engine uses the host's network or declares a port"
 [ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
 
-# ---- The test-only pods, in their own namespace: a synthetic peer and the smoke client. They change nothing of the
-# engine's namespace, which still holds the chart's objects and no other.
-sed -e "s|@IMAGE@|$tool_image|g" -e "s/@UID@/$(id -u)/g" -e "s/@GID@/$(id -g)/g" -e "s/@RESOLVER@/$PLAN_RESOLVER/g" -e "s/@SMTP@/$PLAN_SMTP_PORT/g" \
-  "$here/k3s-test-pods.yaml" | grep -v '^#' >"$state/k3s/test-pods.yaml"
-sed -e "s/@RESOLVER@/$PLAN_RESOLVER/g" -e "s/@SMTP@/$PLAN_SMTP_PORT/g" -e "s/@SUBMISSION@/$PLAN_SUBMISSION_PORT/g" -e "s/@IMAPS@/$PLAN_IMAPS_PORT/g" \
-  "$here/k3s-test-policy.yaml" | grep -v '^#' >"$state/k3s/test-policy.yaml"
-! grep -q '@[A-Z]*@' "$state/k3s/test-pods.yaml" "$state/k3s/test-policy.yaml" || fail "a test-only manifest holds a placeholder this leg does not fill"
-kube apply -f - <"$state/k3s/test-pods.yaml" >/dev/null
-kube -n "$tests" wait --for=condition=Ready pod/peer pod/client --timeout=120s >/dev/null || fail "the test-only pods did not start"
+# ---- The engine's namespace holds the chart's policies and the one test-only opening of the control port (above).
 peer=$(kube -n "$tests" get pod peer -o jsonpath='{.status.podIP}')
 [[ $peer =~ ^[0-9.]+$ ]] || fail "the cluster did not report the peer's address"
 policies=$(kube get networkpolicies -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{end}')
-[ "$policies" = "$namespace/mail-engine-a $namespace/mail-engine-a-dovecot $namespace/mail-engine-a-postfix $namespace/mail-engine-a-rspamd " ] \
-  || fail "the cluster holds the policies \"$policies\", not exactly the chart's"
+[ "$policies" = "$namespace/mail-engine-a $namespace/mail-engine-a-dovecot $namespace/mail-engine-a-postfix $namespace/mail-engine-a-rspamd $namespace/test-only-control " ] \
+  || fail "the cluster holds the policies \"$policies\", not exactly the chart's and the test-only opening of the control port"
 
-# ---- The shipped chart alone.
+# ---- The shipped chart, with the one test-only opening of the control port to the client's pod. Without that
+# opening no program runs (above), and a refusal below would show nothing.
 # The controls: without them a refusal below could be a probe that never works.
 open_to "the transport cannot reach the store on 2424 by its name, which the chart allows" within postfix dovecot 2424
 open_to "the transport cannot reach the store on 12345 by its name, which the chart allows" within postfix dovecot 12345
@@ -317,8 +345,8 @@ for target in "$transport $PLAN_SMTP_PORT" "$transport $PLAN_SUBMISSION_PORT" "$
 done
 no "the synthetic peer reached the transport with only the shipped chart applied" beside peer "$transport" "$PLAN_SMTP_PORT"
 # The agents' control port: the chart opens it to nobody, the other workloads included (the route from Mail is the
-# operator's and an owner question).
-for target in "$transport" "$store" "$filter"; do no "a pod outside the engine reached an agent at $target" beside client "$target" 2610; done
+# operator's and an owner question). Only the client's pod reaches it, through the test-only opening.
+for target in "$transport" "$store" "$filter"; do no "a pod outside the engine, other than the client's, reached an agent at $target" beside peer "$target" 2610; done
 no "the transport reached the store's agent" within postfix "$store" 2610
 no "the transport reached the filter's agent" within postfix "$filter" 2610
 no "the store reached the transport's agent" within dovecot "$transport" 2610
@@ -332,7 +360,7 @@ for program in postfix dovecot rspamd; do
 done
 no "the transport looked a name up with only the shipped chart applied" looks_up postfix mx.peer.test
 no "the filter's pod looked a name up with only the shipped chart applied" looks_up rspamd mx.peer.test
-note "PASS the shipped chart alone is closed (E-20, on Helm): no Service is published and none has a port but the store's 2424 and 12345 and the filter's 11332; there is no Ingress, host port or host network; the transport reaches the store and the filter on exactly those ports by name; and $shut other connections were refused: among the workloads, from pods of another namespace into the engine by pod and by cluster address, from each workload to a pod of another namespace, the test network, the node and the cluster's API address, and every name lookup"
+note "PASS the shipped chart is closed (E-20, on Helm; with the one test-only opening of the agents' control port to the client's pod, without which no program of the engine runs): no Service is published and none has a port but the store's 2424 and 12345 and the filter's 11332; there is no Ingress, host port or host network; the transport reaches the store and the filter on exactly those ports by name; and $shut other connections were refused: among the workloads, from pods of another namespace into the engine by pod and by cluster address, from each workload to a pod of another namespace, the test network, the node and the cluster's API address, and every name lookup"
 
 # ---- The test-only openings: the peer's pod, the client's pod and the test resolver, each by its port. Not part of the chart.
 kube -n "$namespace" apply -f - <"$state/k3s/test-policy.yaml" >/dev/null
@@ -425,6 +453,9 @@ tool images.py admit /mail --image-record /work/record.json --manifests /work/ma
 tool definitions.py hardening /mail --manifests /work/manifests.yaml >/dev/null
 kube -n "$namespace" scale statefulset mail-engine-a-rspamd --replicas=1 >/dev/null
 kube -n "$namespace" rollout status statefulset/mail-engine-a-rspamd --timeout=180s >/dev/null
+# The filter's pod is a new one, with a new address and an agent that holds no lease: the keeper is told where it is.
+filter=$(kube -n "$namespace" get pod mail-engine-a-rspamd-0 -o jsonpath='{.status.podIP}')
+keeper_hosts
 open_to "rspamd does not listen again on K3s" within rspamd 127.0.0.1 11332
 open_to "the transport does not reach the filter again" within postfix rspamd 11332
 open_to "the engine on K3s does not greet the client again" greets
@@ -436,6 +467,48 @@ settle
 filter=$(kube -n "$namespace" get pod mail-engine-a-rspamd-0 -o jsonpath='{.status.podIP}')   # the filter's pod is a new one
 open_to "the client cannot reach the new filter pod's agent" beside client "$filter" 2610
 kube -n "$tests" exec client -- python -I -B /harness/control.py /keys "postfix=$transport" "dovecot=$store" "rspamd=$filter" | tee -a "$log"
+# control.py takes every place of each agent for a while: nobody renews meanwhile, the program stops, and starts
+# again with the keeper's next renewal.
+open_to "the engine on K3s does not greet the client again after the control link was probed" greets
+# ---- The lease on K3s, at the level of the control link (E-29). The keeper stops: nobody renews. From the client's
+# pod, every 200 ms: the transport greets nobody and the store offers no sign-in, within 5 seconds, and for 2 seconds
+# more. Each agent then reports no program and one lapse more. With the keeper back the engine greets again.
+report() { kube -n "$tests" exec client -- python -I -B /harness/keeper.py /keys --report "postfix=$transport" "dovecot=$store" "rspamd=$filter"; }
+before=$(report | sed 's/.*lapses=\([0-9]*\).*/\1/' | tr '\n' ' ')
+[ "$(report | grep -c 'running=True leased=True')" = 3 ] || { report >&2; fail "a program on K3s does not run under a lease before the keeper is stopped"; }
+lapse=$(kube -n "$tests" exec client -- env "${target[@]}" python -I -c '
+import os, socket, ssl, sys, time
+E = os.environ
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); tls.check_hostname = False; tls.verify_mode = ssl.CERT_NONE
+def smtp():
+    try:
+        with socket.create_connection((E["TARGET_SMTP_HOST"], int(E["TARGET_SMTP_PORT"])), timeout=2) as s: return s.recv(200).startswith(b"220")
+    except OSError: return False
+def imap():
+    try:
+        with tls.wrap_socket(socket.create_connection((E["TARGET_IMAP_HOST"], int(E["TARGET_IMAPS_PORT"])), timeout=2)) as s: return s.recv(200).startswith(b"* OK")
+    except (OSError, ssl.SSLError): return False
+if not (smtp() and imap()): sys.exit("FAIL the engine does not take work before the keeper is stopped")
+open("/out/keeper-stop", "w").close()
+moment, last, attempts = time.time(), {"smtp": 0.0, "imap": 0.0}, 0
+while time.time() < moment + 7:
+    began = time.time()
+    for name, probe in (("smtp", smtp), ("imap", imap)):
+        if probe(): last[name] = time.time() - moment
+        elif time.time() - moment > 5: attempts += 1
+    time.sleep(max(0.0, 0.2 - (time.time() - began)))
+late = sorted(name for name, at in last.items() if at > 5)
+if late or not attempts: sys.exit("FAIL %s still took work %.1f s after the last renewal could have been sent" % (", ".join(late) or "nothing was asked", max(last.values())))
+print("the transport last greeted %.2f s and the store last offered a sign-in %.2f s after the keeper was stopped, and %d attempts in the 2 seconds after the bound were not taken" % (last["smtp"], last["imap"], attempts))') \
+  || fail "the engine on K3s took work without a lease"
+after=$(report | sed 's/.*lapses=\([0-9]*\).*/\1/' | tr '\n' ' ')
+[ "$(report | grep -c 'running=False leased=False')" = 3 ] || { report >&2; fail "an agent on K3s reports a program or a lease although nobody renews"; }
+expected=$(for count in $before; do printf '%s ' $((count + 1)); done)
+[ "$after" = "$expected" ] || fail "the lapses on K3s went from \"$before\" to \"$after\"; each program was to stop once"
+keeper_start
+open_to "the engine on K3s does not greet the client again after its leases were renewed" greets
+[ "$(report | grep -c 'running=True leased=True')" = 3 ] || { report >&2; fail "a program on K3s did not start again when its lease was renewed"; }
+note "PASS the lease on K3s, at the level of the control link: with nobody renewing, $lapse; each agent then reported no program and one lapse more; with renewals back all three programs run again. Mail's own adapter is not run on K3s (the chart opens no route from Mail to the agents), so the cases with Mail (a revocation during a cut, a partial rollout) are shown on Compose only (E-29)"
 cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/out:ro" "$python" python -I -c '
 import json, sys
 results = json.load(open("/out/smoke.json"))

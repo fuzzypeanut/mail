@@ -12,7 +12,14 @@ use sha2::{Digest, Sha256};
 /// The agents' one listener, on the engine's private network. Above 1023, like every listener of the engine.
 pub const PORT: u16 = 2610;
 /// 2: a report also says how often the program was made to read its configuration (`State::reads`).
-pub const PROTOCOL: u32 = 2;
+/// 3: the lease (`Request::Renew`, `State::leased`, `State::lapses`).
+pub const PROTOCOL: u32 = 3;
+/// How long a lease lasts, in milliseconds, counted by the agent from the moment it took the connection that carried
+/// the renewal or the switch: before Mail sent that request, whatever happened to it afterwards. Provisional (PRD
+/// 0093, E-29): with the time the program is given to stop (`STOPS_WITHIN_MS`) it stays below the 5 seconds of E-16.
+pub const LEASE_MS: u64 = 3_000;
+/// How long a program whose lease lapsed has to stop by itself before every process of it is ended.
+pub const STOPS_WITHIN_MS: u64 = 300;
 /// The largest request or answer. A revision of one program must fit.
 pub const FRAME_BYTES_MOST: usize = 96 * 1024 * 1024;
 pub const FILES_MOST: usize = 200_000;
@@ -40,6 +47,10 @@ pub enum Request {
     Stage { revision: u64, hash: String, part: String, files: Vec<File> },
     /// Put a staged revision in force atomically and make the program read it.
     Switch { revision: u64, hash: String },
+    /// The lease: Mail still holds this revision to be the one in force. Moves nothing. If the program's agent has that
+    /// revision in force, whole, the program may take work until the lease is over (`LEASE_MS`), and is started with
+    /// it if it does not run. Any other revision is refused and renews nothing.
+    Renew { revision: u64, hash: String },
     /// Remove a staged revision that is not in force.
     Discard { revision: u64, hash: String },
     /// The store only: end every open session of one user, then count what is left.
@@ -71,6 +82,8 @@ pub enum Why {
     /// The program did not take the revision, and the one before could not be confirmed in force again (the link could
     /// not be put back, or the program did not read it): what the program runs is not known, and nothing is reported as loaded.
     NotRestored,
+    /// A renewal names a revision that is not the one in force here, or came too late to be one.
+    NotInForce,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }
@@ -97,6 +110,10 @@ pub struct State {
     /// How often this agent started the program or made it read its configuration again, since the agent started.
     /// A switch to a revision whose part for this program is the one it runs does neither.
     pub reads: u64,
+    /// The program runs under a lease that is not over. Without one it does not run: it takes no work.
+    pub leased: bool,
+    /// How often this agent's program was stopped because its lease was over, since the agent started.
+    pub lapses: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

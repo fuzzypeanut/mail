@@ -12,8 +12,10 @@
 #   ENGINE_A_SENDERS   the blocked senders of the settings fixture (senders.txt), for the smoke case that uses them
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
-#   harness.sh up | down | running | profile | isolation | kill PART | restart PART | stop PART | start PART | settle |
+#   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
 #              control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
+#              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
+#              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
 #              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
@@ -32,7 +34,7 @@ platform=linux/amd64
 # The test network's addresses are from the range reserved for documentation (192.0.2.0/24), which is routed nowhere.
 # The resolver's address is the one a revision names for the filter.
 subnet=192.0.2.0/24 resolver=192.0.2.53 peer_address=192.0.2.25 mail_address=192.0.2.40
-net=${id}_engine registry=$id-registry dns=$id-dns peer=$id-peer database=$id-db
+net=${id}_engine registry=$id-registry dns=$id-dns peer=$id-peer database=$id-db keeper=$id-keeper
 built=$registry:5000/postfix built_agent=$registry:5000/agent
 # The PostgreSQL of the live cases, the one of tests/run.sh. Synthetic data; it leaves with the run.
 postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -85,6 +87,22 @@ while waiting and time.time() < end:
 if waiting: sys.exit("not ready: " + ", ".join(sorted(waiting)))
 ' "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT" "$PLAN_IMAPS_PORT" || { "$0" logs 40 >&2; fail "the engine did not become ready"; }
 }
+agents() { # every agent takes connections on its control port (a program without a lease does not run, its agent does)
+  docker run --rm --network "$net" --user "$user" "${confined[@]}" "$python" python -I -c '
+import socket, sys, time
+end, waiting = time.time() + 90, {"postfix", "dovecot", "rspamd"}
+while waiting and time.time() < end:
+    for name in list(waiting):
+        try: socket.create_connection((name, 2610), timeout=3).close(); waiting.discard(name)
+        except OSError: pass
+    if waiting: time.sleep(0.3)
+if waiting: sys.exit("no agent answers at: " + ", ".join(sorted(waiting)))' || { "$0" logs 40 >&2; fail "an agent did not come back"; }
+}
+keep() { # the keeper of the leases, in the place of Mail (keeper.py); $1: seconds every renewal is held back
+  docker rm -f "$keeper" >/dev/null 2>&1 || true
+  docker run -d --name "$keeper" --network "$net" --user "$user" "${confined[@]}" -e "KEEPER_DELAY=${1:-0}" -v "$here:/harness:ro" -v "$state/secrets:/keys:ro" \
+    "$python" python -I -B /harness/keeper.py /keys postfix dovecot rspamd >/dev/null
+}
 admit() { # the checks that run before every start: the image references against the lock, and the hardening profile
   docker compose "${definition[@]}" --profile engine-a config --format json >"$state/compose.json"
   tool images.py admit /mail --image-record /work/record.json --compose-json /work/compose.json
@@ -119,7 +137,7 @@ case ${1:-} in
     cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
     # So do the other synthetic domains the live cases and the contract fixtures name: senders that publish nothing,
     # and domains that Mail hosts only during a case. A name outside every zone would fail the isolation check.
-    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test blocked-organization.test blocked.test third.test unhosted.test; do
+    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test; do
       grep -qF -- "@$extra" "$state/senders.txt" || echo "someone@$extra" >>"$state/senders.txt"
     done
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
@@ -198,6 +216,8 @@ c = http.client.HTTPConnection(sys.argv[1], timeout=2); c.request("GET", "/v2/")
       -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py space postfix "$PLAN_MESSAGE_BYTES"
     admit >/dev/null
     compose up -d --no-recreate >"$state/out/compose.txt" 2>&1 || { cat "$state/out/compose.txt" >&2; fail "the workloads did not start"; }
+    # No program runs without a lease (E-29), and there is no Mail here: the keeper renews what each agent has in force.
+    keep
     ready
     "$0" running
 
@@ -218,6 +238,9 @@ TARGET_IMAPS_PORT=$PLAN_IMAPS_PORT
 TARGET_RESOLVER=$resolver
 TARGET_DOMAINS=$PLAN_DOMAINS
 EOF
+    ;;
+  ready)
+    ready
     ;;
   running)
     # The digests of the running workloads, read from the runtime, against the lock and the run's image record.
@@ -254,13 +277,72 @@ EOF
     docker image rm "$built:build" >/dev/null 2>&1 || true
     ;;
   kill)
+    # "agents": only the agents are waited for. Their programs start when the revision in force is renewed, which
+    # is Mail's to do in a live case.
     # shellcheck disable=SC2046
     docker kill -s KILL $(containers "${2:-}") >/dev/null
     admit >/dev/null
     # shellcheck disable=SC2046
     docker start $(containers "$2") >/dev/null
-    ready
+    if [ "${3:-}" = agents ]; then agents; else ready; fi
     publish >/dev/null
+    ;;
+  keeper)
+    case ${2:-} in
+      start) keep "${3:-0}" ;;
+      stop) docker rm -f "$keeper" >/dev/null 2>&1 || true ;;
+      *) fail "keeper start [DELAY] | keeper stop" ;;
+    esac
+    ;;
+  leases)
+    # What each agent reports about its program and its lease, asked with Mail's test certificate.
+    docker run --rm --network "$net" --user "$user" "${confined[@]}" -v "$here:/harness:ro" -v "$state/secrets:/keys:ro" \
+      "$python" python -I -B /harness/keeper.py /keys --report postfix dovecot rspamd
+    ;;
+  programs)
+    # The processes of a workload that are not its agent's: the program and everything it started. None: it takes no work.
+    docker top "$(containers "${2:-}")" -eo pid,comm | awk 'NR > 1 && $2 != "fp-mail-engine-" {print $2}' | sort | uniq -c | awk '{printf "%s%s x%s", sep, $2, $1; sep=", "} END {print ""}'
+    ;;
+  hang | unhang)
+    # The agent alone is stopped where it stands (and continued): the first process of the workload, signalled by the
+    # runtime. Its program and the watcher of its lease go on.
+    case $1 in hang) signal=STOP ;; *) signal=CONT ;; esac
+    docker kill -s "$signal" "$(containers "${2:-}")" >/dev/null
+    ;;
+  partition)
+    # The control link is cut with the test network itself: Mail's container, or one workload, leaves the network.
+    if [ "${2:-}" = mail ]; then docker network disconnect "$net" "$id-mail"; else
+      c=$(containers "${2:-}")
+      docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$c" >"$state/partition-$2.address"
+      docker network disconnect "$net" "$c"
+    fi
+    ;;
+  heal)
+    if [ "${2:-}" = mail ]; then docker network connect --ip "$mail_address" "$net" "$id-mail"; else
+      c=$(containers "${2:-}")
+      case $2 in transport) service=postfix ;; store) service=dovecot ;; filter) service=rspamd ;; *) fail "heal transport|store|filter|mail" ;; esac
+      docker network connect --ip "$(cat "$state/partition-$2.address")" --alias "$service" "$net" "$c"
+      rm -f "$state/partition-$2.address"
+    fi
+    ;;
+  probe)
+    # probe start NAME ACCOUNT | probe stop NAME: probe.py beside the engine, writing to out/live/probe-NAME.jsonl.
+    # ACCOUNT is a file name in out/live that a case writes (the member whose sign-in is tried).
+    name=${3:?a name}
+    mkdir -p "$state/out/live"
+    case ${2:-} in
+      start)
+        rm -f "$state/out/live/probe-$name.jsonl" "$state/out/live/probe-$name.stop"
+        docker run -d --name "$id-probe-$name" --network "$net" --user "$user" "${confined[@]}" --env-file "$state/target.env" -v "$here:/harness:ro" -v "$state/out/live:/out" \
+          "$python" python -I -B /harness/probe.py run "/out/probe-$name.jsonl" "/out/${4:?an account file}" "/out/probe-$name.stop" >/dev/null
+        ;;
+      stop)
+        : >"$state/out/live/probe-$name.stop"
+        docker wait "$id-probe-$name" >/dev/null 2>&1 || true
+        docker rm -f "$id-probe-$name" >/dev/null 2>&1 || true
+        ;;
+      *) fail "probe start NAME ACCOUNT | probe stop NAME" ;;
+    esac
     ;;
   restart)
     admit >/dev/null
@@ -315,6 +397,9 @@ EOF
     # The agents' control link, asked without Mail's code: who gets an answer, and that nothing outside the verbs does.
     docker run --rm --network "$net" --user "$user" "${confined[@]}" -v "$here:/harness:ro" -v "$state/secrets:/keys:ro" \
       "$python" python -I -B /harness/control.py /keys postfix dovecot rspamd
+    # With every place of an agent taken by slow peers nobody renews its lease, and its program stops, as it must.
+    # The keeper renews again once the places are free.
+    ready
     ;;
   mail)
     # Live cases of Mail's own code (src/engine/a/live.rs) against the running engine: the unit-test binary of the Dockerfile's stage engine-a-live,
@@ -340,11 +425,18 @@ EOF
       case $argument in *=*) settings+=(-e "$argument") ;; *) names+=("$argument") ;; esac
     done
     mkdir -p "$state/out/live"
+    # Mail renews the leases itself in a live case. The keeper stands in for it again afterwards, and the engine is
+    # waited for, whatever the case left.
+    "$0" keeper stop
+    code=0
     docker run --rm --name "$id-mail" --network "$net" --ip "$mail_address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
       --read-only --tmpfs /tmp:size=64m -v "$state/secrets/binding:/binding:ro" -v "$state/peer:/peer:ro" -v "$state/out/live:/out" \
       -e FP_ENGINE_A_BINDING=/binding -e FP_ENGINE_A_PEER=/peer -e FP_ENGINE_A_OUT=/out \
       -e FP_ENGINE_A_DATABASE_URL=postgres://postgres:synthetic-live-database@db/fp_mail "${settings[@]}" \
-      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}"
+      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}" || code=$?
+    "$0" keeper start
+    [ "$code" = 0 ] || exit "$code"
+    ready
     ;;
   staged)
     # Every revision the agents hold, as they staged it, read by the allow-list reader (E-4): the revision each volume
@@ -376,7 +468,7 @@ for found in sorted(pathlib.Path("/volume/revisions").iterdir()):
     echo "PASS $count revisions that the agents staged, read from the three revision volumes, set and name only identifiers on the allow-list (E-4)"
     ;;
   logs)
-    for c in "$(workload postfix)" "$(workload dovecot)" "$(workload rspamd)" "$id-agent-1" "$peer" "$dns" "$registry"; do
+    for c in "$(workload postfix)" "$(workload dovecot)" "$(workload rspamd)" "$id-agent-1" "$keeper" "$peer" "$dns" "$registry"; do
       echo "--- $c"; docker logs --tail "${2:-60}" "$c" 2>&1 || true
     done
     ;;

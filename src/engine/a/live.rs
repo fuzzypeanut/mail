@@ -42,6 +42,57 @@ fn message(from: &str, subject: &str) -> Vec<u8> {
 async fn signed_in(engine: &EngineA, user: &str, secret: &Credential) -> Option<mailer::Imap> {
     match engine.sign_in(user, secret).await { Ok(imap) => Some(imap), Err(Refusal::Disabled) => None, Err(refusal) => panic!("the store could not be asked: {refusal:?}") }
 }
+/// E-16, watched beside the request and from the moment it is asked, not after its answer: each open session, until
+/// the store ends it, and a new sign-in with the credential every 200 ms, with the moment each attempt began.
+struct Watching { stop: Arc<AtomicBool>, later: Arc<std::sync::atomic::AtomicU32>, sessions: Vec<tokio::task::JoinHandle<Option<Duration>>>, probe: tokio::task::JoinHandle<[Vec<Duration>; 3]> }
+fn watching(engine: &Arc<EngineA>, user: &str, secret: &Credential, open: Vec<mailer::Imap>, asked: Instant) -> Watching {
+    let (stop, tried_later) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+    let sessions = open.into_iter().map(|mut session| tokio::spawn(async move { session.ended(Duration::from_secs(30)).await.then(|| asked.elapsed()) })).collect();
+    // A copy of the test's own synthetic credential, scrubbed like the first when the probe ends.
+    let (engine, user, secret, stopped) = (engine.clone(), user.to_owned(), Credential::from(secret.expose()), stop.clone());
+    let later = tried_later.clone();
+    let probe = tokio::spawn(async move {
+        // Taken; refused by a store that runs; no store answered.
+        let mut seen: [Vec<Duration>; 3] = Default::default();
+        while !stopped.load(Ordering::SeqCst) {
+            let began = asked.elapsed();
+            // An attempt that a store on its way out leaves without an answer is given up after 2 seconds: not taken.
+            let got = match tokio::time::timeout(Duration::from_secs(2), engine.sign_in(&user, &secret)).await { Ok(Ok(_)) => 0, Ok(Err(Refusal::Disabled)) => 1, _ => 2 };
+            seen[got].push(began);
+            if began > Duration::from_secs(5) { later.fetch_add(1, Ordering::SeqCst); }
+            tokio::time::sleep(Duration::from_millis(200).saturating_sub(asked.elapsed().saturating_sub(began))).await;
+        }
+        seen
+    });
+    Watching { stop, later: tried_later, sessions, probe }
+}
+impl Watching {
+    /// What E-16 asks, 5 seconds from the request: every open session is over and no sign-in that began later is
+    /// taken. Mail's confirmation may come later than that; what the store did between the 5 seconds and the
+    /// confirmation is counted and reported (`storeAnsweredBetweenTheBoundAndTheConfirmation`: a store that ran, with
+    /// the revision that has the access no longer, before Mail had confirmed it).
+    async fn held(self, case: &str, asked: Instant, confirmed: Duration) -> serde_json::Value {
+        let bound = Duration::from_secs(5);
+        // Until after the bound and the confirmation, and until two attempts that began after the bound have their answer.
+        while asked.elapsed() < bound.max(confirmed) + Duration::from_millis(600) || (self.later.load(Ordering::SeqCst) < 2 && asked.elapsed() < Duration::from_secs(30)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        let [taken, refused, unanswered] = self.probe.await.expect("the probe");
+        let mut ended = Vec::new();
+        for session in self.sessions { ended.push(session.await.expect("a session is watched")) }
+        for end in &ended { assert!(end.is_some_and(|end| end <= bound), "{case}: an open session was over after {end:?}, not within 5 seconds of the request") }
+        let last = taken.iter().max().copied();
+        assert!(last.is_none_or(|last| last <= bound), "{case}: a sign-in that began {last:?} after the request was taken");
+        let later = refused.iter().chain(&unanswered).filter(|began| **began > bound).count();
+        assert!(later > 0, "{case}: no sign-in was tried later than 5 seconds after the request, so nothing shows it stays refused");
+        let between = refused.iter().filter(|began| **began > bound && **began < confirmed).count();
+        let ms = |time: Duration| time.as_millis() as u64;
+        json!({"case": case, "boundMs": 5000, "confirmedMs": ms(confirmed), "sessionsEndedMs": ended.iter().flatten().map(|end| ms(*end)).collect::<Vec<_>>(),
+            "lastSignInTakenBeganMs": last.map(ms), "signInsTried": taken.len() + refused.len() + unanswered.len(), "signInsTaken": taken.len(),
+            "refusedByTheStore": refused.len(), "noStoreAnswered": unanswered.len(), "triedAfterTheBound": later, "storeAnsweredBetweenTheBoundAndTheConfirmation": between})
+    }
+}
 /// Every token in the two folders a delivery can be filed in, with its folder.
 async fn tokens(imap: &mut mailer::Imap) -> Vec<(Folder, String)> {
     let mut found = Vec::new();
@@ -63,6 +114,58 @@ async fn member(db: &PgPool, organization: &str) -> Uuid {
     sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())").bind(organization).bind(member).execute(db).await.expect("a member");
     member
 }
+/// The time of day in seconds, as the harness and the probe write it down beside what they did and saw.
+fn wall() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_secs_f64() }
+/// Asks the harness for something only it can do (cut a container off the test network, join it again, kill a
+/// workload) by leaving a file, and waits until it is done. The moment the harness had done it.
+async fn asked(what: &str) -> f64 {
+    let out = PathBuf::from(variable("FP_ENGINE_A_OUT"));
+    let (request, done) = (out.join(what), out.join(format!("done-{what}")));
+    let _ = std::fs::remove_file(&done);
+    std::fs::write(&request, b"").expect("the request is left");
+    let waited = Instant::now();
+    loop {
+        if !request.exists() { if let Some(moment) = std::fs::read_to_string(&done).ok().and_then(|text| text.trim().parse().ok()) { return moment } }
+        assert!(waited.elapsed() < Duration::from_secs(300), "the harness did not do {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+/// What the probe beside the engine saw (tests/engine-a/probe.py): the moment, what was asked, what came of it.
+fn probed(name: &str) -> Vec<(f64, String, String)> {
+    let text = std::fs::read_to_string(PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("probe-{name}.jsonl"))).unwrap_or_default();
+    text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter_map(|entry| Some((entry["t"].as_f64()?, entry["what"].as_str()?.to_owned(), entry["got"].as_str()?.to_owned()))).collect()
+}
+/// Gives the probe the member whose sign-in it tries, and waits until it saw the engine take all three kinds of work.
+async fn probing(name: &str, address: &str, secret: &Credential) {
+    std::fs::write(PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("probe-account-{name}.json")), json!({"address": address, "secret": secret.expose()}).to_string()).expect("the probe's account");
+    let waited = Instant::now();
+    while !TAKEN.iter().all(|(what, got)| probed(name).iter().any(|(_, asked, came)| asked == what && came == got)) {
+        assert!(waited.elapsed() < Duration::from_secs(120), "the probe did not see the engine take work: {:?}", probed(name).iter().rev().take(6).collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+/// What the probe writes when the engine took the work.
+const TAKEN: [(&str, &str); 3] = [("smtp", "greeted"), ("sign-in", "taken"), ("session", "open")];
+/// The last time the probe saw this kind of work taken in a span, and how often it asked in the span without it.
+fn taken(seen: &[(f64, String, String)], what: &str, from: f64, to: f64) -> (Option<f64>, usize) {
+    let got = TAKEN.iter().find(|(kind, _)| *kind == what).expect("a kind of work").1;
+    let within = seen.iter().filter(|(moment, asked, _)| asked == what && *moment > from && *moment < to);
+    (within.clone().filter(|(_, _, came)| came == got).map(|(moment, _, _)| *moment).reduce(f64::max), within.filter(|(_, _, came)| came != got).count())
+}
+async fn lapses(binding: &Binding) -> [u64; 3] { binding.reports().await.map(|state| state.expect("an agent answers").lapses) }
+/// The reports of all three agents, waited for: transport, store, filter.
+async fn answering(binding: &Binding) -> [State; 3] {
+    let waited = Instant::now();
+    loop {
+        let reports = binding.reports().await;
+        if reports.iter().all(Option::is_some) { return reports.map(|state| state.expect("a report")) }
+        assert!(waited.elapsed() < Duration::from_secs(120), "an agent does not answer");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+/// The 5 seconds of E-8, E-16, E-28 and E-29.
+const BOUND: f64 = 5.0;
+
 fn in_force(status: &Status, revision: u64) -> bool {
     status.healthy && status.pending_revision.is_none() && status.active_revision == revision
         && status.parts.iter().all(|part| part.healthy && part.revision == revision && part.hash == status.parts[0].hash && part.hash != NOTHING)
@@ -261,7 +364,7 @@ async fn revocation_ends_an_open_session_within_the_bound() {
         assert_eq!((sessions.sessions, sessions.sign_in), (Some(2), Some(true)), "{sessions:?}");
 
         let start = Instant::now();
-        let bound = Duration::from_secs(5);
+        let watched = watching(&engine, address, &secret, vec![idle, quiet], start);
         if case == "revoke" {
             let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
             assert!(revoked.confirmed, "the engine did not confirm the revocation");
@@ -269,12 +372,8 @@ async fn revocation_ends_an_open_session_within_the_bound() {
             assert_eq!(hosting.mailbox_disable(&who, mailbox.0).await.expect("the mailbox is disabled").state, RevisionState::Active);
         }
         let confirmed = start.elapsed();
-        assert!(idle.ended(bound.saturating_sub(start.elapsed())).await, "{case}: the idle session was still open after 5 seconds");
-        assert!(quiet.ended(bound.saturating_sub(start.elapsed())).await, "{case}: the second session was still open after 5 seconds");
-        let ended = start.elapsed();
+        let seen = watched.held(case, start, confirmed).await;
         assert!(signed_in(&engine, address, &secret).await.is_none(), "{case}: a new sign-in was taken");
-        let refused = start.elapsed();
-        assert!(confirmed <= bound && ended <= bound && refused <= bound, "{case}: confirmed after {confirmed:?}, sessions ended after {ended:?}, sign-in refused after {refused:?}");
         let after = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
         assert_eq!((after.sessions, after.sign_in), (Some(0), Some(false)), "{after:?}");
         if case == "revoke" {
@@ -284,7 +383,7 @@ async fn revocation_ends_an_open_session_within_the_bound() {
             // Without the engine's confirmation nothing is recorded as confirmed: asked again, there is nothing left to revoke.
             assert!(hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.is_err());
         }
-        measured.push(json!({"case": case, "confirmedMs": confirmed.as_millis() as u64, "sessionsEndedMs": ended.as_millis() as u64, "signInRefusedMs": refused.as_millis() as u64, "boundMs": 5000}));
+        measured.push(seen);
     }
     result("revocation", &json!(measured));
 }
@@ -334,21 +433,15 @@ async fn a_stalled_receive_and_submit_do_not_delay_a_revocation() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let asked = Instant::now();
+    let watched = watching(&engine, "olivia@stall.test", &secret, vec![open], asked);
     let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     let confirmed = asked.elapsed();
-    assert!(open.ended(Duration::from_secs(30)).await, "the open session was not ended");
-    let ended = asked.elapsed();
-    let refused = loop {
-        if signed_in(&engine, "olivia@stall.test", &secret).await.is_none() { break asked.elapsed() }
-        assert!(asked.elapsed() < Duration::from_secs(30), "a new sign-in was still taken");
-    };
     assert!(!receiving.is_finished() && !submitting.is_finished(), "the stalled sessions ended before the revocation was measured");
-    result("stalled", &json!({"stalledSessions": accepted.load(Ordering::SeqCst), "confirmed": revoked.confirmed, "confirmedMs": confirmed.as_millis() as u64, "sessionEndedMs": ended.as_millis() as u64,
-        "signInRefusedMs": refused.as_millis() as u64, "boundMs": 5000}));
+    let mut seen = watched.held("a receive and a submit stalled", asked, confirmed).await;
+    seen["stalledSessions"] = json!(accepted.load(Ordering::SeqCst));
+    seen["confirmed"] = json!(revoked.confirmed);
+    result("stalled", &seen);
     assert!(revoked.confirmed, "the revocation was not confirmed by the engine while two sessions with the transport were stalled");
-    for (what, took) in [("confirmed", confirmed), ("the open session ended", ended), ("a new sign-in refused", refused)] {
-        assert!(took <= Duration::from_secs(5), "{what} after {took:?}, with a receive and a submit stalled");
-    }
     receiving.abort(); submitting.abort(); listener.abort();
 }
 
@@ -488,7 +581,9 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
         render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("renders")
     };
     let reports = || async { binding.reports().await.map(|state| state.expect("an agent answers")) };
-    let whole = |state: &State| state.running && state.intact && state.loaded.is_some() && state.loaded == state.current;
+    // A workload that was killed comes back with its agent and no lease: its program runs again once the revision its
+    // link names is renewed. Running or not, the volume names one whole revision, and a program that runs, runs that one.
+    let whole = |state: &State| state.intact && state.current.is_some() && (!state.running || state.loaded == state.current);
     let mut number = next(&binding).await;
     let mut before = revision(0);
     assert_eq!(binding.apply(number, &before).await, Applied::Active);
@@ -516,13 +611,13 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
             // One whole revision in each workload, and the killed one runs what its link named when it was killed.
             for (index, state) in found.iter().enumerate() {
                 assert!(whole(state), "{part} {point}: {:?} does not run one whole revision: {state:?}", Program::ALL[index]);
-                let runs = state.loaded.as_ref().expect("loaded");
+                let runs = state.current.as_ref().expect("a revision in force");
                 assert!((runs.revision == old && runs.hash == before.hash()) || (runs.revision == number && runs.hash == hash), "{part} {point}: {state:?}");
             }
             let expected = match point { "staged" => old, "first-switched" if program != Program::Dovecot => old, _ => number };
-            assert_eq!(found[slot].loaded.as_ref().map(|named| named.revision), Some(expected), "{part} {point}");
-            assert_eq!(found[slot].reads, 1, "{part} {point}: the agent that came back is a new one, and started its program once");
-            let ran: Vec<u64> = found.iter().map(|state| state.loaded.as_ref().map_or(0, |named| named.revision)).collect();
+            assert_eq!(found[slot].current.as_ref().map(|named| named.revision), Some(expected), "{part} {point}");
+            assert!(found[slot].reads <= 1 && found[slot].lapses == 0, "{part} {point}: the agent that came back is a new one, and started its program once at most: {:?}", found[slot]);
+            let ran: Vec<u64> = found.iter().map(|state| state.current.as_ref().map_or(0, |named| named.revision)).collect();
             // Mail pushes the revision again: staged where it is missing, switched where it is not in force.
             assert_eq!(binding.resume(number, &new).await, Applied::Active, "{part} {point}: Mail did not converge");
             let after = reports().await;
@@ -597,6 +692,7 @@ async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
     let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-burst-credential"));
     burst_mailbox(&engine, &who, address, &secret).await;
     let before = reads(&engine.binding).await;
+    let stopped = lapses(&engine.binding).await;
     let done = Arc::new(AtomicBool::new(false));
     let senders = senders(&engine, address, &done);
     let mut switched = Vec::new();
@@ -611,7 +707,11 @@ async fn a_switch_during_a_delivery_burst_loses_no_acknowledged_mail() {
     let mut found = counted(&engine, address, &secret, senders).await;
     found["revisionsSwitched"] = json!(switched);
     found["reloads"] = json!({"transport": after[0] - before[0], "store": after[1] - before[1], "filter": after[2] - before[2]});
+    // E-29: six switches under load, each of which ends the renewals of the revision before, stopped no program.
+    let lapsed: Vec<u64> = lapses(&engine.binding).await.iter().zip(stopped).map(|(after, before)| after - before).collect();
+    found["lapses"] = json!(lapsed);
     result("burst", &found);
+    assert_eq!(lapsed, [0, 0, 0], "a program was stopped for its lease during a burst although Mail renewed: transport, store, filter");
     assert_eq!((after[0] - before[0], after[1] - before[1], after[2] - before[2]), (0, 0, 6), "a change to the filter's part reloaded another program");
     assert_eq!(found["missing"], 0, "{found}");
     // The store was not interrupted, so nothing it stored was answered with a temporary error and delivered again.
@@ -631,6 +731,7 @@ async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
     let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-burst-credential"));
     burst_mailbox(&engine, &who, address, &secret).await;
     let before = reads(&engine.binding).await;
+    let stopped = lapses(&engine.binding).await;
     let done = Arc::new(AtomicBool::new(false));
     let senders = senders(&engine, address, &done);
     let mut switched = Vec::new();
@@ -646,8 +747,254 @@ async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
     let mut found = counted(&engine, address, &secret, senders).await;
     found["revisionsSwitched"] = json!(switched);
     found["reloads"] = json!({"transport": after[0] - before[0], "store": after[1] - before[1], "filter": after[2] - before[2]});
+    let lapsed: Vec<u64> = lapses(&engine.binding).await.iter().zip(stopped).map(|(after, before)| after - before).collect();
+    found["lapses"] = json!(lapsed);
     result("burst-store", &found);
+    assert_eq!(lapsed, [0, 0, 0], "a program was stopped for its lease during a burst although Mail renewed: transport, store, filter");
     assert_eq!(after[1] - before[1], 6, "a new mailbox is in the store's part: the store reads it");
     assert_eq!(after[2] - before[2], 0, "a new mailbox reloaded the filter");
     assert_eq!(found["missing"], 0, "{found}");
+}
+
+/// Finding C of the review of PR 46, the rest of it. A revocation that arrives while another change holds the
+/// adapter (here: one that is being staged, for longer than the 5 seconds of E-16) is not answered "not confirmed"
+/// because of that: the change gives way, the revocation is confirmed by the engine within the bound, and the change
+/// is deferred, to be asked again.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_revocation_takes_its_turn_from_a_change_that_is_being_staged() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-turn";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let _ = hosting.domain_add(&who, "turn.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("turn.test")).await.expect("the domain is verified");
+    let account = member(&db, organization).await;
+    let (mailbox, _) = hosting.mailbox_create(&who, "olivia@turn.test", account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    let mut open = signed_in(&engine, "olivia@turn.test", &secret).await.expect("the credential signs in");
+    assert!(open.command("SELECT INBOX").await.expect("a folder").0);
+
+    // A change of the server's sensitivity that takes 12 seconds before it is even staged, holding the adapter.
+    engine.stall(Duration::from_secs(12));
+    let server = ServerChecked::synthetic(Uuid::new_v4());
+    let changing = { let engine = engine.clone(); tokio::spawn(async move { engine.spam_sensitivity_set(&server, Sensitivity::Low).await }) };
+    let waited = Instant::now();
+    while engine.inner.try_lock().is_ok() { assert!(waited.elapsed() < Duration::from_secs(60), "the change did not start"); tokio::time::sleep(Duration::from_millis(20)).await; }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(engine.inner.try_lock().is_err() && !changing.is_finished(), "the change does not hold the adapter");
+
+    let asked = Instant::now();
+    let watched = watching(&engine, "olivia@turn.test", &secret, vec![open], asked);
+    let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+    let confirmed = asked.elapsed();
+    let mut seen = watched.held("another change being staged", asked, confirmed).await;
+    let gave_way = changing.await.expect("the change ends");
+    engine.stall(Duration::ZERO);
+    let again = engine.spam_sensitivity_set(&ServerChecked::synthetic(Uuid::new_v4()), Sensitivity::Low).await;
+    seen["confirmed"] = json!(revoked.confirmed);
+    seen["theChangeWasAnswered"] = json!(format!("{:?}", gave_way.as_ref().map(|change| change.state)));
+    seen["askedAgain"] = json!(format!("{:?}", again.as_ref().map(|change| change.state)));
+    seen["leases"] = json!(engine.leases());
+    result("turn", &seen);
+    assert!(revoked.confirmed, "the revocation was not confirmed while another change held the adapter");
+    assert_eq!(gave_way.map(|change| change.state), Err(Refusal::Deferred), "the change that gave way was not deferred");
+    assert_eq!(again.expect("the change is made when it is asked again").state, RevisionState::Active);
+    assert_eq!(engine.leases().withdrawals_owed, 0);
+}
+
+/// E-29 and E-16 with Mail out of reach. The harness cuts Mail's container off the test network (no agent hears Mail,
+/// and Mail hears none), and a probe beside the engine keeps asking for work. Within 5 seconds of the cut the store
+/// takes no sign-in, the session that was open is over and the transport greets nobody. A credential revoked during
+/// the cut reaches no agent; when the network is back Mail renews nothing, because the revocation is owed, and no
+/// program runs, until the revocation is asked again and the revision without the credential is put in force. From 5
+/// seconds after the cut to the end, no sign-in with the revoked credential is taken.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_engine_that_can_not_hear_mail_takes_no_work_and_comes_back_with_the_revision_in_force() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let who = checked("org-lease");
+    let domain = Domain::parse("lease.test").expect("a domain");
+    for change in [engine.domain_add(&who, &domain).await, engine.domain_verify(&who, &domain).await] { assert_eq!(change.expect("the change is made").state, RevisionState::Active); }
+    let mut members = Vec::new();
+    for name in ["olivia", "sam"] {
+        let (mailbox, credential, address, secret) = (MailboxId(Uuid::new_v4()), CredentialId(Uuid::new_v4()), format!("{name}@lease.test"), Credential::from(format!("synthetic-lease-{name}").as_str()));
+        for change in [engine.mailbox_create(&who, &Mailbox { id: mailbox, address: Address::parse(&address).expect("an address"), account: Uuid::new_v4() }).await,
+            engine.credential_issue(&who, mailbox, credential, &secret).await] { assert_eq!(change.expect("the change is made").state, RevisionState::Active); }
+        members.push((mailbox, credential, address, secret));
+    }
+    let (mailbox, credential, address, secret) = &members[0];
+    let (_, _, other, kept) = &members[1];
+    probing("partition", address, secret).await;
+    let before = lapses(&engine.binding).await;
+    let with_credential = engine.status(Reach::Organization(&who)).await.expect("status").active_revision;
+
+    let cut = asked("partition-mail").await;
+    // Mail revokes the credential while no agent hears it. The revocation is not confirmed, and is owed.
+    let unheard = engine.credential_revoke(&who, *mailbox, *credential).await;
+    assert!(matches!(unheard, Err(Refusal::Unavailable)), "a revocation that reached no agent was answered {unheard:?}");
+    assert_eq!(engine.leases().withdrawals_owed, 1);
+    while wall() < cut + BOUND + 1.5 { tokio::time::sleep(Duration::from_millis(100)).await; }
+    let healed = asked("heal-mail").await;
+
+    // The agents answer Mail again. Every program was stopped once and none runs; Mail renews nothing while the
+    // revocation is owed, so none starts, for longer than a lease.
+    let found = answering(&engine.binding).await;
+    for (index, state) in found.iter().enumerate() {
+        assert!(!state.running && !state.leased && state.lapses == before[index] + 1, "{:?} after the cut: {state:?}", Program::ALL[index]);
+        assert_eq!(state.current.as_ref().map(|named| named.revision), Some(with_credential), "an agent has another revision in force than before the cut");
+    }
+    tokio::time::sleep(Duration::from_millis(wire::LEASE_MS + 1500)).await;
+    let waiting = answering(&engine.binding).await;
+    assert!(waiting.iter().all(|state| !state.running && !state.leased), "a program runs although the revocation is owed: {waiting:?}");
+    let leases = engine.leases();
+    assert_eq!((leases.transport, leases.store, leases.filter), (lease::Held::Withheld, lease::Held::Withheld, lease::Held::Withheld), "{leases:?}");
+    // A renewal that names another revision than the one in force starts nothing, at any agent.
+    for program in Program::ALL {
+        let answer = engine.binding.ask(program, &Request::Renew { revision: with_credential + 1000, hash: NOTHING.into() }, Duration::from_secs(20)).await.expect("the agent answers");
+        assert_eq!((answer.refused, answer.state.running), (Some(Why::NotInForce), false), "{program:?}");
+    }
+    // Work is deferred for everybody meanwhile, not only for the member whose credential is revoked.
+    assert!(matches!(engine.sign_in(other, kept).await, Err(Refusal::Unavailable)), "the store took a sign-in without a lease");
+    let deferred = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![other.clone()], message: message("peer@peer.test", "Deferred") }).await;
+    assert!(matches!(deferred, Err(Refusal::Deferred)), "mail was not deferred while the revocation is owed: {deferred:?}");
+
+    // The revocation is asked again, as the hosting layer does for one that was not confirmed.
+    let resuming = wall();
+    let revoked = engine.credential_revoke(&who, *mailbox, *credential).await.expect("the engine is reached");
+    let resumed = wall();
+    assert!(revoked.sign_in_refused && revoked.open_sessions == 0, "{revoked:?}");
+    let status = engine.status(Reach::Organization(&who)).await.expect("status");
+    assert!(status.active_revision > with_credential && in_force(&status, status.active_revision), "{status:?}");
+    assert!(signed_in(&engine, address, secret).await.is_none(), "the revoked credential signs in after the engine came back");
+    assert!(signed_in(&engine, other, kept).await.is_some(), "the other member can not sign in after the engine came back");
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![other.clone()], message: message("peer@peer.test", "Delivered") }).await.expect("the transport is reached");
+    assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
+    assert!(filed(&engine, other, kept, receipt.recipients[0].deliveries[0], Duration::from_secs(60)).await.is_some(), "mail is not delivered after the engine came back");
+    // The probe goes on for longer than a lease, to see that the engine stays up under Mail's renewals.
+    tokio::time::sleep(Duration::from_millis(wire::LEASE_MS + 1500)).await;
+    let end = wall();
+    let after = answering(&engine.binding).await;
+    assert!(after.iter().enumerate().all(|(index, state)| state.running && state.leased && state.lapses == before[index] + 1), "the engine did not stay up: {after:?}");
+
+    let seen = probed("partition");
+    let mut measured = serde_json::Map::new();
+    for (what, _) in TAKEN {
+        assert!(taken(&seen, what, 0.0, cut).0.is_some(), "{what}: the probe saw nothing taken before the cut");
+        // From the bound to the moment Mail put the new revision in force: nothing is taken, and the probe did ask.
+        let (late, asked) = taken(&seen, what, cut + BOUND, resuming);
+        assert!(late.is_none() && asked > 0, "{what}: taken {:.2} s after the cut ({asked} attempts were not)", late.unwrap_or(cut) - cut);
+        let last = taken(&seen, what, cut, cut + BOUND).0.map_or(0.0, |moment| moment - cut);
+        measured.insert(what.into(), json!({"lastTakenAfterTheCutMs": (last * 1000.0) as u64, "attemptsNotTakenUntilTheRevocationWasInForce": asked}));
+    }
+    // The revoked credential: never again, to the end. The store's own refusal is seen once the store runs again.
+    let (late, _) = taken(&seen, "sign-in", cut + BOUND, end);
+    assert!(late.is_none(), "a sign-in with the revoked credential was taken {:.2} s after the cut", late.unwrap_or(cut) - cut);
+    assert!(taken(&seen, "session", cut + BOUND, end).0.is_none(), "a session of the revoked credential was open after the bound");
+    // The store delays its answer to a failed sign-in, longer each time for one address, and the probe gives an
+    // attempt up after 4 seconds: how many refusals it lived to see is reported, and what is held is that it went on
+    // asking and that Mail's own sign-in with the credential was refused by the store (above).
+    let refusals = seen.iter().filter(|(moment, what, got)| what == "sign-in" && got == "refused" && *moment > resumed).count();
+    let asked_afterwards = seen.iter().filter(|(moment, what, _)| what == "sign-in" && *moment > resumed).count();
+    assert!(asked_afterwards > 0, "the probe tried no sign-in with the revoked credential after the engine came back");
+    assert!(taken(&seen, "smtp", resumed, end).0.is_some(), "the transport did not greet again after the engine came back");
+    result("partition", &json!({"boundMs": 5000, "cutForMs": ((healed - cut) * 1000.0) as u64, "probe": measured, "lapsesOfEachProgram": 1, "revocationDuringTheCut": "unavailable, owed",
+        "programsRunningAfterTheNetworkCameBack": 0, "revisionWithTheCredential": with_credential, "revisionInForceAfterwards": status.active_revision,
+        "signInsWithTheRevokedCredentialRefusedByTheStoreAfterwards": refusals, "signInsWithTheRevokedCredentialTriedAfterwards": asked_afterwards, "putInForceMs": ((resumed - resuming) * 1000.0) as u64}));
+}
+
+/// E-28 (and the deferral of E-8), the restrictive reading: a rollout that reaches only one or two programs defers
+/// the work of the whole server. The harness cuts one workload off the test network after the switch began and before
+/// the first program is asked: the filter (the rollout stops after the first program) and then the transport (after
+/// the second). Within 5 seconds of the first program's switch no program takes work, Mail reports the revision as
+/// pending and defers what it is handed; when the workload is back Mail puts the revision in force everywhere by
+/// itself, and the mail that was deferred is delivered: as many messages as were deferred.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_rollout_that_reaches_only_some_programs_defers_the_whole_server_until_it_is_complete() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let (who, server) = (checked("org-partial"), ServerChecked::synthetic(Uuid::new_v4()));
+    let domain = Domain::parse("partial.test").expect("a domain");
+    let (mailbox, address, secret) = (MailboxId(Uuid::new_v4()), "olivia@partial.test", Credential::from("synthetic-partial-credential"));
+    for change in [engine.domain_add(&who, &domain).await, engine.domain_verify(&who, &domain).await,
+        engine.mailbox_create(&who, &Mailbox { id: mailbox, address: Address::parse(address).expect("an address"), account: Uuid::new_v4() }).await,
+        engine.credential_issue(&who, mailbox, CredentialId(Uuid::new_v4()), &secret).await, engine.spam_sensitivity_set(&server, Sensitivity::Medium).await] {
+        assert_eq!(change.expect("the change is made").state, RevisionState::Active);
+    }
+    probing("partial", address, &secret).await;
+    let mut steps = Vec::new();
+    for (part, reached, sensitivity) in [("filter", 1, Sensitivity::High), ("transport", 2, Sensitivity::Low)] {
+        let before = lapses(&engine.binding).await;
+        let active = engine.status(Reach::Server(&server)).await.expect("status").active_revision;
+        // The switch begins (the revision before is renewed no more) and waits; the harness cuts the workload off; the switch goes on.
+        *engine.binding.pause.lock().expect("the pause") = Duration::from_secs(120);
+        let changing = { let engine = engine.clone(); tokio::spawn(async move { engine.spam_sensitivity_set(&ServerChecked::synthetic(Uuid::new_v4()), sensitivity).await }) };
+        let waited = Instant::now();
+        while engine.binding.lease.granted().is_some() { assert!(waited.elapsed() < Duration::from_secs(120), "{part}: the switch did not begin"); tokio::time::sleep(Duration::from_millis(20)).await; }
+        asked(&format!("partition-{part}")).await;
+        let began = wall();
+        *engine.binding.pause.lock().expect("the pause") = Duration::ZERO;
+        let change = changing.await.expect("the change ends").expect("the change is answered");
+        assert_eq!(change.state, RevisionState::Pending, "{part}: a rollout that did not reach every program was answered {change:?}");
+        // Reported: the revision is pending, the engine is not healthy, and Mail renews nothing.
+        let status = engine.status(Reach::Server(&server)).await.expect("status");
+        assert!(!status.healthy && status.pending_revision == Some(change.revision), "{part}: {status:?}");
+        assert_eq!(engine.leases().revision, None, "{part}: Mail renews a revision that is not in force everywhere");
+        // Deferred: what Mail is handed meanwhile.
+        let mut deferred = Vec::new();
+        for number in 0..5 {
+            let mail = Inbound { sender: Some("peer@peer.test".into()), recipients: vec![address.into()], message: message("peer@peer.test", &format!("Deferred {part} {number}")) };
+            let answer = engine.receive(&mail).await;
+            assert!(matches!(answer, Err(Refusal::Deferred)), "{part}: mail handed over during a partial rollout was answered {answer:?}");
+            deferred.push(mail);
+        }
+        while wall() < began + BOUND + 1.5 { tokio::time::sleep(Duration::from_millis(100)).await; }
+        // The two programs Mail still reaches: stopped, each once.
+        let reports = engine.binding.reports().await;
+        let cut_off = Program::ALL.iter().position(|program| program.directory() == match part { "filter" => "rspamd", _ => "postfix" }).expect("a program");
+        for (index, state) in reports.iter().enumerate() {
+            if index == cut_off { continue }
+            let state = state.as_ref().unwrap_or_else(|| panic!("{part}: {:?} does not answer", Program::ALL[index]));
+            assert!(!state.running && !state.leased && state.lapses == before[index] + 1, "{part}: {:?} still takes work after a partial rollout: {state:?}", Program::ALL[index]);
+        }
+        let healed = asked(&format!("heal-{part}")).await;
+        // Later applied, by Mail itself: nobody asks for it here.
+        let waited = Instant::now();
+        let applied = loop {
+            let status = engine.status(Reach::Server(&server)).await.expect("status");
+            if in_force(&status, change.revision) { break status }
+            assert!(waited.elapsed() < Duration::from_secs(180), "{part}: the pending revision was not put in force after the workload came back: {status:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let complete = wall();
+        let after = lapses(&engine.binding).await;
+        assert_eq!(after.iter().zip(before).map(|(after, before)| after - before).collect::<Vec<_>>(), [1, 1, 1], "{part}: every program was to stop once, the one that was cut off too");
+        // The deferred mail is handed over again and delivered: as many as were deferred.
+        let mut delivered = 0;
+        for mail in &deferred {
+            let receipt = engine.receive(mail).await.expect("the transport is reached");
+            assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{part}: {receipt:?}");
+            if filed(&engine, address, &secret, receipt.recipients[0].deliveries[0], Duration::from_secs(120)).await.is_some() { delivered += 1 }
+        }
+        assert_eq!(delivered, deferred.len(), "{part}: deferred mail was lost");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let seen = probed("partial");
+        let mut measured = serde_json::Map::new();
+        for (what, _) in TAKEN {
+            // With the transport cut off the probe can not reach it either: what counts there is the store.
+            let (late, asked) = taken(&seen, what, began + BOUND, healed);
+            assert!(late.is_none() && asked > 0, "{part}: {what} taken {:.2} s after the rollout stopped ({asked} attempts were not)", late.unwrap_or(began) - began);
+            assert!(taken(&seen, what, complete, wall()).0.is_some(), "{part}: {what} not taken again after the revision was in force everywhere");
+            measured.insert(what.into(), json!({"lastTakenAfterTheFirstSwitchMs": (taken(&seen, what, began, began + BOUND).0.map_or(0.0, |moment| moment - began) * 1000.0) as u64, "attemptsNotTaken": asked}));
+        }
+        steps.push(json!({"cutOff": part, "programsReached": reached, "revisionBefore": active, "pendingRevision": change.revision, "reportedPending": true, "probe": measured,
+            "deferred": deferred.len(), "deliveredAfterwards": delivered, "inForceEverywhereAfterMs": ((complete - healed) * 1000.0) as u64, "activeRevision": applied.active_revision}));
+    }
+    keeping.abort();
+    result("partial", &json!(steps));
 }

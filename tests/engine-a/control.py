@@ -11,7 +11,8 @@ not one of the agent's verbs, with Mail's certificate, is refused as malformed a
 
 Then slow peers (review of PR 46, finding D). The agent gives a connection 10 seconds to finish its handshake and
 holds at most 8 at once. With 7 peers connected that say nothing or send one byte a second, Mail's report is still
-answered within 5 seconds; with all 8 places taken Mail gets no answer at once (so a revocation is not confirmed:
+answered within 5 seconds of first being asked (a renewal of the lease, which is Mail as well, may hold the eighth
+place for a moment; the report is then closed at once and asked again, and the 5 seconds run on); with all 8 places taken Mail gets no answer at once (so a revocation is not confirmed:
 closed, not open); every slow peer is closed within 15 seconds of connecting, however it dribbles; and after that
 Mail is answered again.
 """
@@ -85,7 +86,19 @@ def timed(program, address):
 
 def slow_peers(program, address, failed):
     peers = [Slow(address, index % 2 == 1) for index in range(PLACES - 1)]
-    answer, took = timed(program, address)
+    # Whoever renews the lease (the harness's keeper, once a second, for a moment each time) is Mail too and takes
+    # the last place while it is answered. A report that meets it is closed at once and asked again: what is held is
+    # that Mail has its answer within ANSWERED_WITHIN seconds of first asking, beside the slow peers.
+    began, asked = time.monotonic(), 0
+    while True:
+        answer, _ = timed(program, address)
+        asked += 1
+        took = time.monotonic() - began
+        if answer is not None or took > ANSWERED_WITHIN:
+            break
+        time.sleep(0.1)
+    if asked > 1:
+        print("NOTE %s: Mail's report beside %d slow peers was asked %d times (a renewal held the last place)" % (program, len(peers), asked))
     if not answer or answer.get("refused") is not None or took > ANSWERED_WITHIN:
         failed.append("%s: with %d slow peers connected Mail's report took %.1f s: %r" % (program, len(peers), took, answer and answer.get("refused")))
     served = took
@@ -125,16 +138,25 @@ for host in hosts:
     program, _, address = host.partition("=")
     address = address or program
     report = ask(program, address, "mail", b'{"verb":"report"}')
-    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 2:
+    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 3:
         failed.append("%s: Mail's certificate got no report: %r" % (program, report))
         continue
     for who in ("stranger", "outsider", None):
         if ask(program, address, who, b'{"verb":"report"}') is not None:
             failed.append("%s: answered %s" % (program, who or "a client without a certificate"))
-    for document in (b'{"verb":"run","command":["id"]}', b'{"verb":"report","command":"id"}', b'{"verb":"stage"}', b'["report"]', b"id\n"):
+    for document in (b'{"verb":"run","command":["id"]}', b'{"verb":"report","command":"id"}', b'{"verb":"stage"}', b'["report"]', b"id\n",
+                     b'{"verb":"renew"}', b'{"verb":"renew","revision":1,"hash":"' + b"0" * 64 + b'","seconds":86400}', b'{"verb":"lease","seconds":86400}'):
         answer = ask(program, address, "mail", document)
         if not answer or answer.get("refused") != "malformed" or answer["state"] != report["state"]:
             failed.append("%s: %r was not refused as malformed with nothing changed: %r" % (program, document, answer))
+    # The lease: a renewal names a revision and nothing else, and one that names another revision than the one in
+    # force renews nothing and changes nothing.
+    other = json.dumps({"verb": "renew", "revision": 4000000000, "hash": "0" * 64}).encode()
+    answer = ask(program, address, "mail", other)
+    if not answer or answer.get("refused") != "not-in-force" or answer["state"] != report["state"]:
+        failed.append("%s: a renewal of a revision that is not in force was not refused with nothing changed: %r" % (program, answer))
+    if not (report["state"]["running"] and report["state"]["leased"]):
+        failed.append("%s: the program does not run under a lease although the keeper renews it: %r" % (program, report["state"]))
     slow_peers(program, address, failed)
     state = report["state"]
     print("AGENT %s running=%s intact=%s loaded=%s current=%s staged=%d" % (program, state["running"], state["intact"],
@@ -146,4 +168,5 @@ if failed:
 print("PASS each of %d agents answers Mail's certificate with its report; answers no certificate of the same authority under another name, "
       "none under Mail's name from another authority and no client without one; and refuses what is not one of its verbs. "
       "Beside %d peers that never finish a handshake it answers Mail within %d s, with all %d places taken it answers nobody, "
-      "and it closes each slow peer within %d s" % (len(hosts), PLACES - 1, ANSWERED_WITHIN, PLACES, CLOSED_WITHIN))
+      "and it closes each slow peer within %d s. A renewal names a revision and nothing else, and one of a revision that is not in force renews nothing"
+      % (len(hosts), PLACES - 1, ANSWERED_WITHIN, PLACES, CLOSED_WITHIN))

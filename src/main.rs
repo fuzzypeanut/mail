@@ -242,6 +242,7 @@ async fn main() -> Result<()> {
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
     let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
     selected.attach(&db);
+    selected.keep();
     let engine = selected.engine.clone();
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
         .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;

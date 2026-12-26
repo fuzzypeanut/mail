@@ -10,12 +10,20 @@
 //! engine's private network, inside TLS 1.3, and answers only a client whose certificate the operator's CA issued
 //! for Mail's name.
 //!
+//! The lease (E-29). The program runs only while Mail keeps saying that the revision in force here is still the one
+//! in force: a renewal, or the switch that put it in force, lets it run for `wire::LEASE_MS` from the moment the agent
+//! took that connection. When the time is over the program is stopped, so it takes no sign-in and no mail and its
+//! open sessions end; a renewal that names the revision in force starts it again. The stopping is not left to this
+//! process, which can hang: a second process of this same binary, forked before anything else is set up, holds
+//! nothing but a pipe from the agent and a clock, and ends the program when the time it was last told is over or the
+//! agent is gone. It runs no command and reads nothing of the workload.
+//!
 //! Provisional, all of it: PRD 0093, order step 8, "8c: the agents and the revision protocol" lists each choice.
 
 #[path = "../wire.rs"]
 mod wire;
 
-use std::{collections::BTreeMap, fs, io::{Read, Write}, net::{TcpListener, TcpStream}, os::unix::{fs::{PermissionsExt, symlink}, process::CommandExt}, path::{Path, PathBuf},
+use std::{collections::BTreeMap, fs, io::{Read, Write}, net::{TcpListener, TcpStream}, os::{fd::FromRawFd, unix::{fs::{PermissionsExt, symlink}, process::CommandExt}}, path::{Path, PathBuf},
     process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned, pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject}, server::WebPkiClientVerifier};
@@ -171,7 +179,125 @@ fn digest_of(directory: &Path) -> Option<String> {
 #[derive(Clone)]
 struct Volume { program: &'static Program, root: PathBuf }
 
-struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads: u64 }
+struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads: u64,
+    /// When the lease is over, on the clock of `monotonic_ms`. 0: there was none yet.
+    until: u64,
+    /// What a switch that is under way gives the program if it takes the revision.
+    offered: u64,
+    lapses: u64,
+    /// When the program was last started, on the clock of the lease.
+    started: u64,
+    /// Until when the watcher may still be ending a program whose lease was over: what the agent can no longer find
+    /// (a process whose parent the watcher's request ended first) is gone by then, and nothing is started before.
+    clear: u64,
+    /// The pipe to the process that stops the program when the lease is over, and that process.
+    watch: Option<Watch>,
+    /// That process is gone, or can not be told: the program may not run.
+    alone: bool }
+struct Watch { pipe: fs::File, pid: u32 }
+
+/// The clock of the lease: the same for the agent and the process that watches it, and never set back.
+fn monotonic_ms() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now); }
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+/// How long after its start a program may answer its reload command with a failure that says nothing about the revision.
+const SETTLES_MS: u64 = 3_000;
+/// A lease with less than this left is over for the agent: the watcher may be ending the program already.
+const LEASE_MARGIN_MS: u64 = 50;
+
+/// The processes that descend from the ones in `known`, added to it, as /proc names them now. A program is not one
+/// process group: Postfix's master makes a session of its own, so a signal to the group of what the agent started
+/// reaches the script that started the master and not the master.
+fn family(known: &mut std::collections::BTreeSet<u32>) {
+    loop {
+        let Ok(entries) = fs::read_dir("/proc") else { return };
+        let mut grew = false;
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+            if known.contains(&pid) { continue }
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+            let parent = stat.rsplit_once(')').and_then(|(_, after)| after.split_whitespace().nth(1)?.parse::<u32>().ok());
+            if parent.is_some_and(|parent| known.contains(&parent)) { grew |= known.insert(pid); }
+        }
+        if !grew { return }
+    }
+}
+/// The process is there and is more than an entry that waits to be collected.
+fn runs(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| !after.trim_start().starts_with('Z')))
+}
+
+/// Ends a program whose lease is over, with everything it started, in whatever group or session: it is told to stop,
+/// and after `within` milliseconds every process of it is ended, whether it stopped or not. Before they are ended
+/// they are held where they stand, so that none starts another that is not seen. A process that outlived its parent
+/// before it was first seen here is not found; the family is read every 10 ms while the program is told to stop.
+fn ended(program: u32, within: u64) {
+    let group = -(program as libc::pid_t);
+    let (mut known, mut told) = (std::collections::BTreeSet::from([program]), std::collections::BTreeSet::new());
+    let stop = monotonic_ms() + within;
+    while within > 0 {
+        family(&mut known);
+        for pid in &known { if told.insert(*pid) { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM); } } }
+        if monotonic_ms() >= stop || !known.iter().any(|pid| runs(*pid)) { break }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    loop {
+        unsafe { libc::kill(group, libc::SIGSTOP); }
+        for pid in &known { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGSTOP); } }
+        let before = known.len();
+        family(&mut known);
+        if known.len() == before { break }
+    }
+    unsafe { libc::kill(group, libc::SIGKILL); }
+    for pid in &known { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL); } }
+}
+
+/// The watcher: reads what the agent tells it (16 bytes: when the lease is over, and the program's process), and ends
+/// the program at that moment unless it was told a later one first. When the agent is gone it ends the program and
+/// returns. It never extends a lease by itself.
+fn watching(pipe: libc::c_int) {
+    let (mut until, mut program) = (0u64, 0u32);
+    loop {
+        let wait = if program == 0 { -1 } else { until.saturating_sub(monotonic_ms()).min(60_000) as libc::c_int };
+        let mut asked = libc::pollfd { fd: pipe, events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut asked, 1, wait) } > 0 {
+            let (mut message, mut read) = ([0u8; 16], 0);
+            while read < message.len() {
+                let got = unsafe { libc::read(pipe, message[read..].as_mut_ptr().cast(), message.len() - read) };
+                if got < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue }
+                if got <= 0 {
+                    if program != 0 { ended(program, wire::STOPS_WITHIN_MS) }
+                    return
+                }
+                read += got as usize;
+            }
+            until = u64::from_be_bytes(message[..8].try_into().expect("8 bytes"));
+            program = u32::from_be_bytes(message[8..12].try_into().expect("4 bytes"));
+            continue
+        }
+        if program != 0 && monotonic_ms() >= until { ended(program, wire::STOPS_WITHIN_MS); program = 0 }
+    }
+}
+
+/// Starts the watcher as a process of its own. Called before the agent has a thread, a key or a listener.
+fn watch() -> Result<Watch, String> {
+    let mut ends = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 { return Err("the lease watcher's pipe could not be made".into()) }
+    match unsafe { libc::fork() } {
+        -1 => Err("the lease watcher could not be started".into()),
+        0 => {
+            unsafe { libc::close(ends[1]); }
+            watching(ends[0]);
+            unsafe { libc::_exit(0) }
+        }
+        pid => {
+            unsafe { libc::close(ends[0]); }
+            Ok(Watch { pipe: unsafe { fs::File::from_raw_fd(ends[1]) }, pid: pid as u32 })
+        }
+    }
+}
 impl std::ops::Deref for Agent { type Target = Volume; fn deref(&self) -> &Volume { &self.volume } }
 
 impl Volume {
@@ -252,13 +378,92 @@ impl Agent {
             .filter_map(|entry| self.named(entry.file_name().to_str()?)).filter(|named| Some(named) != current.as_ref()).collect();
         staged.sort_by(|a, b| (a.revision, &a.hash).cmp(&(b.revision, &b.hash)));
         State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
-            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads }
+            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads, leased: self.child.is_some() && self.leased(), lapses: self.lapses }
     }
 
+    fn leased(&self) -> bool { self.until > monotonic_ms() + LEASE_MARGIN_MS }
+
+    /// Tells the watcher when the lease is over and which process is the program's.
+    fn tell(&mut self) {
+        let Some(watch) = &mut self.watch else { return };
+        let mut message = [0u8; 16];
+        message[..8].copy_from_slice(&self.until.to_be_bytes());
+        message[8..12].copy_from_slice(&self.child.unwrap_or(0).to_be_bytes());
+        if watch.pipe.write_all(&message).is_err() { self.alone = true }
+    }
+
+    /// The lease is over and the program is still there, because the watcher is about to end it or is ending it:
+    /// the agent ends it now, so that nothing it answers afterwards speaks of a program that is on its way out.
+    fn lapsed(&mut self) {
+        let Some(child) = self.child else { return };
+        // Without a watcher (the unit tests that are not about the lease) nothing ends a program, and neither does this.
+        if self.leased() || self.watch.is_none() { return }
+        self.clearing(self.until);
+        ended(child, 0);
+        unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+        (self.child, self.loaded) = (None, None);
+        self.lapses += 1;
+        log(&format!("the lease is over: {} was stopped", self.program.name));
+        self.tell();
+    }
+
+    /// A renewal: Mail still holds this revision to be the one in force. `began`: when the agent took the connection
+    /// it came on. Nothing is moved; the program is started if it does not run.
+    fn renew(&mut self, revision: u64, hash: &str, began: u64) -> Result<(), Why> {
+        if !wire::is_hash(hash) { return Err(Why::Malformed) }
+        let current = self.current().filter(|current| current.revision == revision && current.hash == hash).ok_or(Why::NotInForce)?;
+        if !self.intact(&current) { return Err(Why::HashMismatch) }
+        let until = began + wire::LEASE_MS;
+        // A renewal that waited here until its own time was over renews nothing.
+        if until <= monotonic_ms() + LEASE_MARGIN_MS { return Err(Why::NotInForce) }
+        match self.child {
+            // The program runs something else than the link names (a switch whose outcome is not known).
+            Some(_) if self.loaded.as_ref() != Some(&current) => return Err(Why::NotInForce),
+            Some(_) => {}
+            None => self.resume(current, until)?,
+        }
+        self.until = self.until.max(until);
+        self.tell();
+        Ok(())
+    }
+
+    /// Starts the program with the revision in force, under a lease. After a switch that an agent was stopped in,
+    /// nobody saw the program take the revision the link names: the agent looks, and if the program did not take it,
+    /// the link goes back to the one before, as the switch would have put it, and nothing runs until that is renewed.
+    fn resume(&mut self, current: Named, until: u64) -> Result<(), Why> {
+        let interrupted = fs::read_to_string(self.root.join(SWITCHING)).ok();
+        self.until = until;
+        if !self.start() { return Err(Why::Failed) }
+        if let Some(before) = interrupted {
+            std::thread::sleep(Duration::from_millis(500));
+            let took = !self.reap();
+            let _ = fs::remove_file(self.root.join(SWITCHING));
+            if !took {
+                let before = before.trim();
+                let back = Some(before).filter(|before| !before.is_empty()).and_then(|before| self.named(before)).filter(|named| self.intact(named) && *named != current);
+                match back {
+                    Some(named) if self.point(Some(Path::new(before))) =>
+                        log(&format!("{} did not take revision {}; revision {} is in force again and starts when it is renewed", self.program.name, current.revision, named.revision)),
+                    _ => log("the program did not take the revision in force and the one before is not there whole; the program is not started"),
+                }
+                self.tell();
+                return Err(Why::NotLoaded)
+            }
+        }
+        self.loaded = Some(current);
+        Ok(())
+    }
+
+    /// The watcher begins to end a program at the moment its lease is over, `over`, and ends everything of it within
+    /// `STOPS_WITHIN_MS`; the rest is for the watcher to be scheduled and to read the program's family once more.
+    fn clearing(&mut self, over: u64) { self.clear = over + wire::STOPS_WITHIN_MS + 200; }
+
     fn start(&mut self) -> bool {
+        // A program is not started beside what is left of the one before: Postfix refuses to ("already running").
+        while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
-            Ok(child) => { self.child = Some(child.id()); self.reads += 1; log(&format!("started {}", self.program.name)); true }
+            Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
             Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
         }
     }
@@ -279,14 +484,47 @@ impl Agent {
             if pid <= 0 || running.contains(&(pid as u32)) { return ended }
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG); }
             if Some(pid as u32) == self.child { self.child = None; self.loaded = None; ended = true; }
+            if self.watch.as_ref().is_some_and(|watch| watch.pid == pid as u32) { self.alone = true; }
         }
+    }
+
+    /// Collects what ended. Under a lease the program ended by itself, and the workload ends with it (the error).
+    /// Without one it was stopped because the lease was over, and the agent stays, to start it again when the revision
+    /// in force is renewed. Without its watcher the agent lets nothing run.
+    fn collect(&mut self) -> Result<(), String> {
+        if self.reap() {
+            if self.leased() { return Err(format!("{} ended", self.program.name)) }
+            self.clearing(self.until);
+            self.lapses += 1;
+            log(&format!("the lease is over: {} was stopped", self.program.name));
+            self.tell();
+        }
+        if self.alone {
+            if let Some(child) = self.child { ended(child, 0) }
+            return Err(format!("the lease watcher is gone: {} does not run without it", self.program.name))
+        }
+        Ok(())
     }
 
     fn reload(&mut self) -> bool {
         let Some(child) = self.child else { return false };
         self.reads += 1;
+        // A program that was started a moment ago and has a port to wait for is given until it takes connections
+        // there, for at most `SETTLES_MS` since its start: signalled while it still loads, it starts no new workers.
+        if let Some(port) = self.program.ready {
+            while monotonic_ms() < self.started + SETTLES_MS && runs(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         match self.program.reload {
-            Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
+            // A program that was started a moment ago may not take the command yet (Postfix answers "not running"
+            // until its master holds its lock). That is no refusal of the revision: it is asked again until the
+            // program has had `SETTLES_MS` since its start.
+            Some(command) => loop {
+                if fixed(command, ("", ""), false).is_some_and(|(done, _)| done) { break true }
+                if monotonic_ms() >= self.started + SETTLES_MS || !runs(child) { break false }
+                std::thread::sleep(Duration::from_millis(200));
+            },
             None => self.reloaded(child, RELOADED_WITHIN),
         }
     }
@@ -295,21 +533,29 @@ impl Agent {
     /// delivered says nothing: a main process that can not read the new configuration keeps its old workers. It is
     /// confirmed when the main process, still alive, has a worker it did not have before, and takes connections at
     /// its port if it has one to wait for.
+    ///
+    /// The wait ends at once when the main process has ended (an entry that only waits to be collected is not a
+    /// process that can start workers: `kill(pid, 0)` still finds it, so the process is read from /proc), and when the
+    /// program's lease is over: the watcher is ending the program then, with the workers it started for the signal,
+    /// and nothing more can be learnt from it. Seen on the hosted runner: the filter was signalled in the moment its
+    /// lease was over, and the agent waited twice `RELOADED_WITHIN` for workers of a process that had ended.
     fn reloaded(&self, main: u32, within: Duration) -> bool {
         let before = children(main);
         if unsafe { libc::kill(main as libc::pid_t, libc::SIGHUP) } != 0 { return false }
         let end = Instant::now() + within;
         loop {
             std::thread::sleep(Duration::from_millis(50));
-            if !alive(main) { return false }
+            if !runs(main) { log(&format!("{} ended while it was to read its configuration again", self.program.name)); return false }
+            if self.watch.is_some() && self.until <= monotonic_ms() { return false }
             let fresh = children(main).iter().any(|worker| !before.contains(worker));
             if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()) { return true }
             if Instant::now() >= end { log(&format!("{} was signalled and did not start new workers", self.program.name)); return false }
         }
     }
 
-    /// What an agent does first: clears what a stopped agent left half-done, and starts the program with the revision
-    /// in force, if it is whole. Whatever it finds, the program then runs one whole revision or does not run.
+    /// What an agent does first: clears what a stopped agent left half-done. It starts nothing: the program runs under
+    /// a lease, and an agent that just started holds none. Whatever it finds, the program later runs one whole revision
+    /// or does not run (`resume`).
     fn begin(&mut self) -> Result<(), String> {
         fs::create_dir_all(self.revisions()).map_err(|error| format!("{} can not be written: {error}", self.root.display()))?;
         // A revision that was being written or checked when the agent was stopped was never staged.
@@ -318,34 +564,12 @@ impl Agent {
         }
         let _ = fs::remove_file(self.root.join("current.next"));
         // A switch that was under way: the link names the revision before or the new one, never anything between.
-        let interrupted = fs::read_to_string(self.root.join(SWITCHING)).ok();
-        if interrupted.is_some() { log("the agent was stopped during a switch"); }
+        if self.root.join(SWITCHING).exists() { log("the agent was stopped during a switch"); }
         match self.current() {
-            Some(current) if self.intact(&current) => {
-                let started = self.start();
-                // After an interrupted switch nobody saw the program take the revision the link names: the agent looks.
-                if started && (interrupted.is_none() || { std::thread::sleep(Duration::from_millis(500)); !self.reap() }) {
-                    self.loaded = Some(current);
-                } else if let Some(before) = interrupted.as_deref().map(str::trim).filter(|before| !before.is_empty()) {
-                    // The program did not take it, as it would have refused it in the switch: the one before is put back.
-                    let back = self.named(before).filter(|named| self.intact(named) && *named != current);
-                    match back {
-                        Some(named) if self.point(Some(Path::new(before))) && self.start() => {
-                            log(&format!("{} did not take revision {}; it runs revision {} again", self.program.name, current.revision, named.revision));
-                            self.loaded = Some(named);
-                        }
-                        _ => log("the program did not take the revision in force and the one before is not there whole; the program is not started"),
-                    }
-                } else if !started {
-                    return Err("the program could not be started".into())
-                } else {
-                    log("the program did not take the revision in force and there is none before it; the program is not started");
-                }
-            }
+            Some(current) if self.intact(&current) => log(&format!("revision {} is in force; {} starts when Mail renews its lease", current.revision, self.program.name)),
             Some(_) => log("the revision in force is not the one that was staged; the program is not started"),
             None => log("no revision is in force yet; the program starts with the first one"),
         }
-        let _ = fs::remove_file(self.root.join(SWITCHING));
         Ok(())
     }
 
@@ -356,13 +580,24 @@ impl Agent {
         done.and_then(|_| fs::File::open(&self.root)?.sync_all()).map_err(|error| log(&format!("current could not be switched: {error}"))).is_ok()
     }
 
-    fn switch(&mut self, revision: u64, hash: &str) -> Result<(), Why> {
+    #[cfg(test)]
+    fn switch(&mut self, revision: u64, hash: &str) -> Result<(), Why> { self.switch_at(revision, hash, monotonic_ms()) }
+
+    /// `began`: when the agent took the connection the request came on. A switch that puts the revision in force is
+    /// also its first lease, from that moment and not from the end of the switch.
+    fn switch_at(&mut self, revision: u64, hash: &str, began: u64) -> Result<(), Why> {
         if !wire::is_hash(hash) { return Err(Why::Malformed) }
+        self.lapsed();
+        self.offered = began + wire::LEASE_MS;
         let directory = self.directory((revision, hash));
         let name = PathBuf::from(directory.file_name().ok_or(Why::Malformed)?);
         let named = self.named(name.to_str().ok_or(Why::Malformed)?).filter(|_| revision > 0).ok_or(Why::NotStaged)?;
         if !self.intact(&named) { return Err(Why::HashMismatch) }
-        if self.loaded.as_ref() == Some(&named) && self.current().as_ref() == Some(&named) && self.child.is_some() { return Ok(()) }
+        if self.loaded.as_ref() == Some(&named) && self.current().as_ref() == Some(&named) && self.child.is_some() {
+            self.until = self.until.max(self.offered);
+            self.tell();
+            return Ok(())
+        }
         let before = fs::read_link(self.root.join("current")).ok().and_then(|target| target.strip_prefix("revisions").ok().map(Path::to_path_buf));
         // The program's own files in this revision are, byte for byte, the ones it runs: the revision is put in force
         // for it by the link alone. It is not made to read them again, so a change to another program's part never
@@ -375,6 +610,23 @@ impl Agent {
         let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same);
         // Kept when the outcome is not known, so that the next start still knows which revision was before.
         if outcome != Err(Why::NotRestored) { let _ = fs::remove_file(self.root.join(SWITCHING)); }
+        // The lease is for the revision that was asked for: a program that kept the one before keeps the lease it had.
+        if outcome.is_ok() {
+            // The lease the program had was over before this one could be given (a rollout takes the programs one
+            // after the other, and the one before is not renewed meanwhile): the watcher is ending the program, or has.
+            // That is no failure of the program. It is ended here, and started again with the revision now in force.
+            let over = self.watch.is_some() && self.child.is_some() && self.until <= monotonic_ms();
+            if over { self.clearing(self.until) }
+            self.until = self.offered;
+            if over {
+                if let Some(child) = self.child.take() { ended(child, 0); unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
+                let named = self.loaded.take();
+                self.lapses += 1;
+                log(&format!("the lease was over during the switch: {} was stopped and starts again with revision {revision}", self.program.name));
+                if self.leased() && self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() } { self.loaded = named }
+            }
+            self.tell();
+        }
         outcome
     }
 
@@ -385,8 +637,9 @@ impl Agent {
             self.loaded = Some(named);
             return Ok(())
         }
-        let loaded = if self.child.is_some() { self.reload() } else {
+        let loaded = if self.child.is_some() { self.reload() || self.over(revision) } else {
             // The first revision of this volume, or the program is down: it starts with what is in force now.
+            self.until = self.offered;
             self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
         };
         if loaded {
@@ -411,6 +664,25 @@ impl Agent {
         Err(Why::NotRestored)
     }
 
+    /// The program did not show that it read the revision, and its lease was over meanwhile: the watcher was ending
+    /// it while it was asked. That says nothing about the revision, and nothing about the program. What is left of
+    /// the program is ended here and collected, and it is started with the revision the link names now, under the
+    /// lease this switch offers: the same as a program that is down when a switch reaches it. False when the lease
+    /// was not over (the program itself did not take the revision), or when the start fails.
+    fn over(&mut self, revision: u64) -> bool {
+        let Some(child) = self.child else { return false };
+        if self.watch.is_none() || self.until > monotonic_ms() { return false }
+        self.clearing(self.until);
+        self.child = None;
+        self.loaded = None;
+        ended(child, 0);
+        unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+        self.lapses += 1;
+        log(&format!("the lease was over while {} was to read revision {revision}: it was stopped and starts again with that revision", self.program.name));
+        self.until = self.offered;
+        self.leased() && self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
+    }
+
     fn discard(&self, revision: u64, hash: &str) -> Result<(), Why> {
         if revision == 0 || !wire::is_hash(hash) { return Err(Why::Malformed) }
         if self.current().is_some_and(|current| current.revision == revision && current.hash == hash) { return Err(Why::InForce) }
@@ -420,7 +692,14 @@ impl Agent {
     }
 
     /// `staged`: for a stage request, what checking and staging it gave, if the connection did that already.
-    fn answer(&mut self, request: Request, staged: Option<Result<(), Why>>) -> Answer {
+    #[cfg(test)]
+    fn answer(&mut self, request: Request, staged: Option<Result<(), Why>>) -> Answer { self.answer_at(request, staged, monotonic_ms()) }
+
+    /// `began`: when the agent took the connection the request came on.
+    fn answer_at(&mut self, request: Request, staged: Option<Result<(), Why>>, began: u64) -> Answer {
+        self.lapsed();
+        let mut renewed = None;
+        if let Request::Renew { revision, hash } = &request { renewed = Some(self.renew(*revision, hash, began)); }
         let (mut sessions, mut sign_in, mut queued) = (None, None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
@@ -430,7 +709,8 @@ impl Agent {
         let done = match &request {
             Request::Report {} => Ok(()),
             Request::Stage { revision, hash, part, files } => match staged { Some(done) => done, None => self.stage(*revision, hash, part, files) },
-            Request::Switch { revision, hash } => self.switch(*revision, hash),
+            Request::Renew { .. } => renewed.unwrap_or(Err(Why::Failed)),
+            Request::Switch { revision, hash } => self.switch_at(*revision, hash, began),
             Request::Discard { revision, hash } => self.discard(*revision, hash),
             Request::EndSessions { user } => store(user).and_then(|_| {
                 // The command answers with a failure when the user has no session, which is what is wanted: the count decides.
@@ -493,14 +773,16 @@ impl Place {
 impl Drop for Place { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
 
 /// A request for the agent, from the connection that read it. None: what came was not a request.
-struct Asked { request: Option<Request>, staged: Option<Result<(), Why>>, answer: std::sync::mpsc::Sender<Answer> }
+struct Asked { request: Option<Request>, staged: Option<Result<(), Why>>, answer: std::sync::mpsc::Sender<Answer>,
+    /// When the agent took the connection, on the clock of the lease.
+    began: u64 }
 /// Revisions are checked and staged one after the other.
 static STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One connection, in a thread of its own: the handshake, the client's name, one request, one answer, each within its
 /// time. The agent itself answers, one request after the other; only the checking and staging of a revision, which
 /// touches the volume and nothing of the agent, is done here, so that the agent stays free for other requests meanwhile.
-fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>) -> Result<(), String> {
+fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>, began: u64) -> Result<(), String> {
     let wrong = |error: &dyn std::fmt::Display| error.to_string();
     tcp.set_nonblocking(false).map_err(|e| wrong(&e))?;
     let mut stream = StreamOwned::new(ServerConnection::new(tls.clone()).map_err(|e| wrong(&e))?, Timed { socket: tcp, until: Instant::now() + HANDSHAKE_WITHIN });
@@ -522,7 +804,7 @@ fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &
         _ => None,
     };
     let (answer, answered) = std::sync::mpsc::channel();
-    agent.send(Asked { request, staged, answer }).map_err(|_| "the agent is stopping")?;
+    agent.send(Asked { request, staged, answer, began }).map_err(|_| "the agent is stopping")?;
     let answer = answered.recv_timeout(WORK_WITHIN).map_err(|_| "the agent did not answer in time")?;
     let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|e| wrong(&e))?).ok_or("an answer beyond the limit")?;
     stream.sock.until = Instant::now() + ANSWER_WITHIN;
@@ -560,9 +842,11 @@ fn tls() -> Result<Arc<ServerConfig>, String> {
 }
 
 fn run(program: &'static Program) -> Result<(), String> {
+    // First of all, while this process is one thread and holds no key: the process that ends the program when its lease is over.
+    let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0 };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     agent.begin()?;
@@ -577,13 +861,13 @@ fn run(program: &'static Program) -> Result<(), String> {
             }
             return Ok(())
         }
-        if agent.reap() { return Err(format!("{} ended", program.name)) }
+        agent.collect()?;
         // Every request that a connection has read whole, one after the other.
         let mut idle = true;
         while let Ok(asked) = inbox.try_recv() {
             idle = false;
             let answer = match asked.request {
-                Some(request) => agent.answer(request, asked.staged),
+                Some(request) => agent.answer_at(request, asked.staged, asked.began),
                 None => Answer { refused: Some(Why::Malformed), state: agent.state(), sessions: None, sign_in: None, queued: None },
             };
             let _ = asked.answer.send(answer);
@@ -593,10 +877,11 @@ fn run(program: &'static Program) -> Result<(), String> {
         match listener.accept() {
             Ok((tcp, _)) => match Place::take(&held, CONNECTIONS_MOST) {
                 Some(place) => {
+                    let began = monotonic_ms();
                     let (tls, volume, asked) = (tls.clone(), agent.volume.clone(), asked.clone());
                     let spawned = std::thread::Builder::new().name("connection".into()).spawn(move || {
                         let _place = place;
-                        if let Err(error) = connection(tcp, &tls, &volume, &asked) { log(&format!("a connection was refused: {error}")) }
+                        if let Err(error) = connection(tcp, &tls, &volume, &asked, began) { log(&format!("a connection was refused: {error}")) }
                     });
                     if let Err(error) = spawned { log(&format!("a connection could not be served: {error}")) }
                 }
@@ -634,15 +919,16 @@ mod tests {
         assert_eq!(PROGRAMS.map(|program| program.name), wire::PROGRAMS);
         let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain([program.start]))
             .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE]);
+        // The lease adds no command: a program whose lease is over is ended by signals to its own process group.
         for command in all {
             assert!(!["sh", "bash", "/bin/sh", "env", "xargs", "sudo"].contains(&command[0]), "{command:?}");
             assert!(command.iter().filter(|argument| argument.contains('{')).count() <= 1, "{command:?}");
             assert!(command.iter().all(|argument| !argument.contains('{') || argument.starts_with(STAGED) || *argument == USER), "{command:?}");
         }
         // A request is one of the verbs with exactly its own fields, and nothing else.
-        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
+        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#, r#"{"verb":"renew","revision":1,"hash":"00"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
         for request in [r#"{"verb":"report","command":"id"}"#, r#"{"verb":"queue","flush":true}"#, r#"{"verb":"run","command":["id"]}"#, r#"{"verb":"exec"}"#, r#"{"verb":"stage"}"#,
-            r#"{"verb":"switch","revision":1,"hash":"00","force":true}"#, r#"{"verb":"Report"}"#, r#"["report"]"#, r#""report""#] { assert!(wire::request(request.as_bytes()).is_none(), "{request}") }
+            r#"{"verb":"switch","revision":1,"hash":"00","force":true}"#, r#"{"verb":"renew"}"#, r#"{"verb":"renew","revision":1,"hash":"00","seconds":600}"#, r#"{"verb":"renew","revision":1,"hash":"00","until":0}"#, r#"{"verb":"Report"}"#, r#"["report"]"#, r#""report""#] { assert!(wire::request(request.as_bytes()).is_none(), "{request}") }
         for user in ["olivia@example.test", "first.last+tag@mail.example.test"] { assert!(wire::is_user(user), "{user}") }
         for user in ["", "olivia", "*@example.test", "-A", "-f@example.test", "olivia@example.test other@example.test", "olivia@example.test\n", "o?ivia@example.test",
             "olivia@*", "Olivia@example.test", "olivia@example", "../x@example.test", "olivia@example.test/..", "$(id)@example.test"] { assert!(!wire::is_user(user), "{user:?}") }
@@ -661,7 +947,17 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0 }
+        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false }
+    }
+    /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
+    fn watched(program: &'static Program) -> Agent {
+        let mut agent = volume_of(program);
+        let mut ends = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read = ends[0];
+        std::thread::spawn(move || { watching(read); unsafe { libc::close(read); } });
+        agent.watch = Some(Watch { pipe: unsafe { fs::File::from_raw_fd(ends[1]) }, pid: 0 });
+        agent
     }
     fn files(content: &[(&str, &str)]) -> (Vec<wire::File>, String) {
         let sorted: BTreeMap<&str, &str> = content.iter().copied().collect();
@@ -709,6 +1005,188 @@ mod tests {
         agent.stage(4, &hash('4'), &changed, &other).expect("the fourth revision is staged");
         agent.switch(4, &hash('4')).expect("the program reads the staged files");
         assert_eq!((agent.reads, numbers(&agent.state()), agent.state().intact), (3, (Some(4), Some(4)), true));
+        end(&mut agent);
+    }
+
+    /// E-29. A program runs only under a lease, which only a renewal or a switch that names the revision in force
+    /// gives, for `wire::LEASE_MS` from the moment the agent took the connection. When it is over the program and
+    /// everything it started are ended, by the watcher alone if the agent does nothing, and at once when the agent is gone.
+    #[test]
+    fn a_program_runs_only_under_a_lease_and_is_ended_when_the_lease_is_over() {
+        let _one = one();
+        // A program that does not stop when it is told to, with a worker in a session of its own, as Postfix's master
+        // is: a signal to the program's group does not reach the worker, only the end of everything it started does.
+        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None };
+        fn gone(pid: u32) -> bool { !alive(pid) || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| after.trim_start().starts_with('Z'))) }
+        let worker_of = |main: u32| {
+            let waited = Instant::now();
+            loop {
+                if let Some(worker) = children(main).into_iter().next() { return worker }
+                assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // The 5 seconds of E-16 and E-29, from the last renewal: the lease and the time to stop are below it.
+        let bound = 5_000;
+        assert!(wire::LEASE_MS + wire::STOPS_WITHIN_MS < bound);
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&LEASED);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        assert_eq!(agent.renew(1, &hash('1'), monotonic_ms()), Err(Why::NotInForce), "a renewal put a revision in force");
+        assert!(!agent.state().running);
+        agent.switch_at(1, &hash('1'), monotonic_ms()).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        let worker = worker_of(main);
+        assert!(agent.state().leased);
+        // What renews nothing: a revision that is staged and not in force, and a renewal older than a lease.
+        assert_eq!(agent.renew(2, &hash('2'), monotonic_ms()), Err(Why::NotInForce));
+        assert_eq!(agent.renew(1, &hash('1'), monotonic_ms() - wire::LEASE_MS), Err(Why::NotInForce));
+        // Renewed in time, for longer than two leases: the same process runs on, and nothing was stopped.
+        let kept = monotonic_ms();
+        let mut renewed = kept;
+        while monotonic_ms() < kept + 2 * wire::LEASE_MS + 500 {
+            renewed = monotonic_ms();
+            agent.renew(1, &hash('1'), renewed).expect("renewed");
+            agent.collect().expect("the program runs on");
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        assert_eq!((agent.child, agent.lapses, agent.reads), (Some(main), 0, 1), "a program whose lease was renewed in time was stopped");
+        // No renewal any more: stopped when the lease is over, not before, and its worker with it.
+        while agent.child.is_some() {
+            agent.collect().expect("a program stopped for its lease is no failure of the workload");
+            assert!(monotonic_ms() < renewed + bound, "the program still ran {bound} ms after its last renewal");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped_after = monotonic_ms() - renewed;
+        assert!(stopped_after >= wire::LEASE_MS, "the program was stopped {stopped_after} ms after a renewal, before its lease was over");
+        let waited = Instant::now();
+        while !gone(worker) { assert!(waited.elapsed() < Duration::from_secs(2), "the program's worker outlived the lease"); std::thread::sleep(Duration::from_millis(5)); }
+        let state = agent.state();
+        assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (false, false, 1, (None, Some(1))));
+        // A report changes nothing, and neither does a renewal of another revision: only one of the revision in force starts it again.
+        assert!(!agent.answer(Request::Report {}, None).state.running);
+        assert_eq!(agent.answer(Request::Renew { revision: 2, hash: hash('2') }, None).refused, Some(Why::NotInForce));
+        assert!(!agent.state().running, "a renewal of a revision that is not in force started the program");
+        let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
+        assert_eq!((answer.refused, answer.state.running, answer.state.leased, answer.state.reads, numbers(&answer.state)), (None, true, true, 2, (Some(1), Some(1))));
+        // An agent that hangs (it does nothing here): the watcher ends the program without it.
+        let (main, began) = (agent.child.expect("a program"), monotonic_ms());
+        let worker = worker_of(main);
+        while !(gone(main) && gone(worker)) {
+            assert!(monotonic_ms() < began + bound, "with the agent doing nothing the program still ran {bound} ms after its last renewal");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let hung_after = monotonic_ms() - began;
+        agent.collect().expect("stopped for its lease");
+        assert_eq!((agent.child, agent.lapses), (None, 2));
+        // An agent that is gone (its end of the pipe closes): the program is ended at once, lease or not.
+        agent.renew(1, &hash('1'), monotonic_ms()).expect("renewed");
+        let (main, began) = (agent.child.expect("a program"), monotonic_ms());
+        let worker = worker_of(main);
+        agent.watch = None;
+        while !(gone(main) && gone(worker)) {
+            assert!(monotonic_ms() < began + wire::LEASE_MS, "the program outlived its agent until the lease was over");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("LEASE stopped {stopped_after} ms after the last renewal; with the agent doing nothing {hung_after} ms; lease {} ms, time to stop {} ms, bound {bound} ms", wire::LEASE_MS, wire::STOPS_WITHIN_MS);
+        let _ = agent.reap();
+        end(&mut agent);
+    }
+
+    /// A switch that reaches a program a moment after it was started (an agent that came back, started its program for
+    /// a renewal, and is asked to switch at once) is not refused because the program does not take its reload command
+    /// yet: seen on the hosted runner with Postfix, where Mail's one attempt then left the revision pending.
+    #[test]
+    fn a_program_that_was_just_started_is_given_time_before_its_reload_counts_as_a_refusal() {
+        let _one = one();
+        // The reload command fails for the first second after the start, as Postfix's does until its master is up.
+        const LATE: Program = Program { name: "late", start: &["sh", "-c", "sleep 1; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None };
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = volume_of(&LATE);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        assert!(!Path::new("/tmp/fp-agent-test-late/up").exists(), "the stand-in was ready before the switch was asked");
+        agent.switch(2, &hash('2')).expect("the switch waits for a program that was just started");
+        assert_eq!(numbers(&agent.state()), (Some(2), Some(2)));
+        // A reload that fails once the program has had its time is a refusal, as before.
+        fs::remove_file("/tmp/fp-agent-test-late/up").expect("the stand-in's sign");
+        let (third, more) = files(&[("main.cf", "a = 3\n")]);
+        agent.stage(3, &hash('3'), &more, &third).expect("staged");
+        while monotonic_ms() < agent.started + SETTLES_MS { std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(agent.switch(3, &hash('3')), Err(Why::NotRestored), "the reload fails for the revision before as well, so what runs is not known");
+        end(&mut agent);
+    }
+
+    /// E-29. A switch that takes longer than what is left of the lease (the last program of a rollout: the revision
+    /// before is not renewed while the others switch) ends with the watcher ending the program. That is not the
+    /// program ending by itself, which would end the workload: the program is started again with the new revision.
+    #[test]
+    fn a_lease_that_is_over_during_a_switch_restarts_the_program_and_does_not_end_the_workload() {
+        let _one = one();
+        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "1.2"]), ready: None };
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&SLOW);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        let began = monotonic_ms();
+        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // 700 ms of the lease are left when the switch begins, and reading the revision takes 1.2 seconds.
+        while monotonic_ms() < began + wire::LEASE_MS - 700 { std::thread::sleep(Duration::from_millis(10)); }
+        agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        let state = agent.state();
+        assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
+        assert_ne!(agent.child, Some(main), "the program the watcher was ending was reported as running");
+        let again = agent.child.expect("a program");
+        // The watcher finishes with the program it was ending, and leaves the new one alone.
+        std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
+        agent.collect().expect("the workload goes on");
+        assert_eq!((agent.child, agent.lapses), (Some(again), 1));
+        end(&mut agent);
+    }
+
+    /// E-29. The same, with a program like Postfix: its master is in a session of its own, is still there for a moment
+    /// after it was told to stop (here: until the watcher ends it), and a start beside a master that still runs fails ("the Postfix mail system is already running").
+    /// The watcher's request to stop ends the process the agent started first, and the master, which then has no parent
+    /// the agent could find it by, a moment later. Seen on the hosted runner: the agent started the program again while
+    /// that master still ran, the start failed, and the workload ended.
+    #[test]
+    fn a_program_started_again_after_its_lease_was_over_waits_for_the_one_before_to_be_gone() {
+        let _one = one();
+        const MASTER: Program = Program { name: "master", start: &["sh", "-c", concat!(
+            "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
+            "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
+            "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
+            checks: &[], reload: Some(&["sleep", "0.8"]), ready: None };
+        let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&MASTER);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        let began = monotonic_ms();
+        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // 700 ms of the lease are left when the switch begins and reading the revision takes 0.8 seconds: the agent is
+        // back 100 ms after the watcher told the program to stop, while the master is still stopping.
+        while monotonic_ms() < began + wire::LEASE_MS - 700 { std::thread::sleep(Duration::from_millis(10)); }
+        agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        let state = agent.state();
+        assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))), "the program did not start again beside the one that was stopping");
+        assert_ne!(agent.child, Some(main));
+        let again = agent.child.expect("a program");
+        std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
+        agent.collect().expect("the workload goes on");
+        assert_eq!((agent.child, agent.lapses), (Some(again), 1));
         end(&mut agent);
     }
 
@@ -833,6 +1311,56 @@ mod tests {
         }
     }
 
+    /// E-29, seen on the hosted runner with the filter (measured on the pinned Rspamd: its new workers are there 70 to
+    /// 910 ms after the signal; signalled in the moment the watcher ends it, it logs broken pipes to its workers and
+    /// ends). The lease is over while the signalled program has not shown new workers yet. The agent does not wait
+    /// for workers of a main process that has ended, and does not report the revision as refused: the program is
+    /// started again with it, as it is when a lease is over during any other switch.
+    #[test]
+    fn a_signalled_program_whose_lease_is_over_before_it_shows_new_workers_is_started_again_with_the_revision() {
+        let _one = one();
+        // New workers 600 ms after the signal, and no other new process meanwhile (the wait is the shell's own loop
+        // over /proc/uptime); told to stop, the main process ends at once.
+        const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
+            "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 60 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
+            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None };
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&SIGNALLED);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        let began = monotonic_ms();
+        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // 300 ms of the lease are left when the program is signalled.
+        while monotonic_ms() < began + wire::LEASE_MS - 300 { std::thread::sleep(Duration::from_millis(10)); }
+        let asked = monotonic_ms();
+        agent.switch_at(2, &hash('2'), asked).expect("a revision the program would have read is not refused because its lease was over");
+        let took = monotonic_ms() - asked;
+        assert!(took < 2_500, "the agent waited {took} ms for workers of a program that had ended: every other lease is over by then");
+        let state = agent.state();
+        assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
+        assert_ne!(agent.child, Some(main), "the program the watcher ended was reported as running");
+        let again = agent.child.expect("a program");
+        std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
+        agent.collect().expect("the workload goes on");
+        assert_eq!((agent.child, agent.lapses), (Some(again), 1));
+        end(&mut agent);
+
+        // A main process that ended by itself under a lease is seen as ended at once, not after the whole wait.
+        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None };
+        let mut agent = volume_of(&ENDS);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        let main = agent.child.expect("a program");
+        let waited = Instant::now();
+        while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
+        let waited = Instant::now();
+        assert!(!agent.reloaded(main, Duration::from_secs(20)) && waited.elapsed() < Duration::from_secs(5), "an ended main process was waited for");
+        end(&mut agent);
+    }
+
     /// E-7. An agent can be stopped at any moment of a stage or a switch; its workload ends with it. Whatever it left
     /// in the volume, the agent that starts next runs one whole revision, the one before or the new one, or nothing,
     /// and reports that.
@@ -843,8 +1371,17 @@ mod tests {
             reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
-            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0 };
+            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false };
             next.begin().expect("the agent starts");
+            // An agent that just started holds no lease, and its program does not run. Mail renews what the link names;
+            // if the program does not take that, the link is back on the one before, and Mail renews that.
+            assert!(!next.state().running, "a program runs although its agent holds no lease");
+            let first = next.current();
+            if let Some(current) = &first {
+                if next.renew(current.revision, &current.hash, monotonic_ms()).is_err() {
+                    if let Some(back) = next.current().filter(|back| Some(back) != first.as_ref()) { next.renew(back.revision, &back.hash, monotonic_ms()).expect("the revision before starts"); }
+                }
+            }
             next
         }
         let whole = |agent: &Agent, revision: u64, what: &str| {

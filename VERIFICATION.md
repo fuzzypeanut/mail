@@ -355,6 +355,25 @@ Harness only, as before. No verb was added to the agent; hardening.json, the Net
 
 **First-slice steps.** As the section above, with the settings of step 1 now kept across a restart. Step 5 does not pass for the test pattern. Steps 4 and 8 are not closed.
 
+## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
+
+Provisional and in the harness only. What was built, the defects found on the way, every measured number, the limits and the owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-3". Linux AMD64 only.
+
+Run on 2026-12-26 on the head of this piece:
+
+| Check | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0. Mail's unit tests: 79 passed, 32 ignored (they need PostgreSQL or the harness). The agent's: 10 passed, among them the lease (a program that ignores the request to stop, with a worker in a session of its own), a lease that is over during a switch, a switch that reaches a program that was just started, and a program like Postfix (a master in a session of its own that is still there for a moment) started again after its lease was over; the last failed before its change. With that test the agent's count is 11. |
+| `bash tests/engine.sh`, `bash tests/engine-render.sh`, `bash tests/parity.sh --no-reproduce` | each exit 0, on the final tree: the agent's two source hashes in `parity/engine-images.json` are the ones of its sources. |
+| `bash tests/engine-a.sh --helm` | exit 0, 74 lines of PASS: the smoke cases, the lease cases without Mail (`tests/engine-a/lease.sh`), the live cases of Mail's adapter with the lease, and the K3s leg. One complete run. Six earlier runs of this piece failed, each at a defect or a test error that the PRD lists. |
+| `bash tests/engine-a.sh` (Compose only), after two test-timing corrections | exit 0, 51 lines of PASS, on the head. The run before it failed at the second of those two errors; the first hosted run of this piece failed at the first. The K3s leg was not run again locally after them. |
+
+Not run for this piece: `tests/compat.sh`, the browser tests, `tools/licenses.sh` (no dependency changed), the Release workflow, anything on ARM64.
+
+**Defect 6 of the piece (the filter signalled as its lease ran out; branch `fix/0093-filter-reload`, 2026-12-26).** The cause, the measurements on the pinned Rspamd image and the fix are in the PRD, "Piece 8c-3", defect 6. Run on that branch: `docker build --target test .` exit 0 (Mail 79 passed, 32 ignored; the agent 12 passed, among them `a_signalled_program_whose_lease_is_over_before_it_shows_new_workers_is_started_again_with_the_revision`); the same build on a copy of the tree without the three changes to the agent: exit 101, that test alone failed, with `NotRestored`, after 107 s; `bash tests/engine.sh` exit 0, 21 lines of PASS, after the agent's source hash in `parity/engine-images.json` was written again (it failed before that, as it should). The measurements were made with a scratch script that is not in the repository: the pinned Rspamd started alone with the fixture's rendered configuration, its main process's children and its port read every 50 ms; 39 runs with one or two signals, 4 with a signal and then the request to stop. **Not run: `bash tests/engine-a.sh`, so nothing shows the fix with the real filter under the real watcher; `tests/engine-render.sh`, `tests/parity.sh`, `tests/compat.sh`.**
+
+What the run does not show is in the PRD under "Requirements now (8c-3)" and "Limits": an agent paused during a settings change or a revocation, Mail's adapter on K3s, sessions that fetch or append, and whether a store that runs between the 5 seconds and Mail's confirmation is acceptable.
+
 ## Engine A renderer: review findings (PRD 0093, order step 8, 2026-12-25)
 
 Renderer, its fixtures, the allow-list, the reader of rendered revisions and harness test code. Nothing is deployed outside the harness. The findings, the known differences and the owner question are in the [PRD](prds/Todo/0093-mail-hosting-engines.md#order), step 8, "Review of the renderer". All of it is provisional.

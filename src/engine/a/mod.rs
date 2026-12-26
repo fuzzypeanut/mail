@@ -14,6 +14,11 @@
 //! - Revoking a credential or disabling a mailbox ends the user's open sessions through the store's agent, and the
 //!   answer is what the store reported afterwards, never what Mail assumes (E-16).
 //!
+//! - Every program runs under a lease that Mail renews (`lease`, E-29). A withdrawal of access (a revoked credential, a
+//!   disabled or removed mailbox, a disabled domain) is owed from the moment it is asked for until the engine confirms
+//!   it: meanwhile nothing is renewed, nothing that does not carry it is put in force, every other change is deferred
+//!   and a change that is being staged gives way to it. So access ends within the lease whatever the agents do.
+//!
 //! Provisional, each listed in the PRD under order step 8, "8c": one Mail service drives one engine; the sensitivity,
 //! the blocked senders and the DKIM key names have no table yet (the hosting layer's point 12) and live in this
 //! adapter's memory; the limits are constants; a message's delivery is recognised by a token header that the adapter
@@ -21,6 +26,7 @@
 #![allow(dead_code)]
 
 pub mod allowed;
+pub mod lease;
 pub mod mailer;
 pub mod render;
 pub mod revision;
@@ -47,9 +53,13 @@ pub const LIMITS: LimitValues = LimitValues { message_bytes: 26_214_400, connect
     sign_ins_per_minute: 12, recipients_per_message: 100, connections_per_mailbox: 10, sign_in_delay_seconds: 2 };
 /// The longest one session with the transport may take. The adapter's lock is not held meanwhile.
 const HAND_OVER: Duration = Duration::from_secs(60);
-/// How long a revocation waits for the adapter's turn. The interface gives it 5 seconds to end access (E-16): one
-/// that can not start in time is answered as unavailable, which the hosting layer records as not confirmed.
-const REVOCATION_TURN: Duration = Duration::from_secs(2);
+/// How long a revocation waits for the adapter's turn. A change that is being staged gives way to it at once, and no
+/// other change starts while it waits, so what it can still wait for is a switch that is under way. The interface gives
+/// it 5 seconds to end access (E-16): one that can not start in time is answered as unavailable, which the hosting
+/// layer records as not confirmed; the revocation stays owed, so the engine takes no sign-in until it is confirmed.
+const REVOCATION_TURN: Duration = Duration::from_secs(4);
+/// How often Mail looks whether the engine runs what it should, when nothing asks (`EngineA::keeping`).
+const CONVERGE_EVERY: Duration = Duration::from_secs(2);
 const NOTHING: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const KEYWORDS: [(&str, Level); 3] = [("$fp_blocked_server", Level::Server), ("$fp_blocked_organization", Level::Organization), ("$fp_blocked_personal", Level::Personal)];
 const SPAM_KEYWORD: &str = "$fp_spam";
@@ -144,13 +154,23 @@ struct Inner {
     deliveries: BTreeMap<DeliveryId, Delivered>,
     /// The hosting layer's operations that the model includes, each with the users whose sessions it ends.
     ledger: Ledger<Vec<String>>,
+    /// The withdrawals of access that the model includes and the engine has not confirmed (`Lease::withhold`), each
+    /// with the users whose sessions it ends. The model keeps a withdrawal from the moment it is asked for, whether
+    /// the engine could be told or not: no revision rendered afterwards gives that access back.
+    owed: BTreeMap<String, Vec<String>>,
+    /// Revisions that were being staged when a withdrawal took their turn. They are in force nowhere and are removed
+    /// with the next revision that is.
+    abandoned: Vec<(u64, String)>,
 }
 
 pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys>>, keep: usize, source: OnceLock<PgPool>, inner: Mutex<Inner>,
     /// The name `receive` gives the transport for the server the mail comes from. Mail's own name unless a test says otherwise.
     introduces: Option<String>,
     /// For the live cases only: another place to hand mail to than the transport, to see what a stalled session does.
-    transport: Option<(String, u16)> }
+    transport: Option<(String, u16)>,
+    /// For the live cases only: a change waits this long before it is staged, to see what a withdrawal does meanwhile.
+    /// Zero otherwise.
+    stalls: std::sync::Mutex<Duration> }
 
 /// The identifier of one delivery of a message the adapter handed over: from the message's token and the recipient.
 pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
@@ -183,13 +203,42 @@ impl EngineA {
         let seen = [(); 3].map(|_| (0, NOTHING.to_owned()));
         EngineA { binding, limits, keys, keep: keep.max(1), source: OnceLock::new(), inner: Mutex::new(Inner { ready: false,
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
-            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default() }), introduces: None, transport: None }
+            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO) }
     }
     /// For the live cases: `receive` is mail from another server, and the transport is told that server's name.
     #[cfg(test)]
     fn introduced_as(mut self, name: &str) -> EngineA { self.introduces = Some(name.to_owned()); self }
     #[cfg(test)]
     fn handing_over_at(mut self, host: &str, port: u16) -> EngineA { self.transport = Some((host.to_owned(), port)); self }
+    #[cfg(test)]
+    fn stall(&self, before_the_stage: Duration) { *self.stalls.lock().expect("the stall") = before_the_stage }
+
+    /// What Mail renews and what it last learned about each program's lease. Not part of `Status`, whose form is the
+    /// interface's (`contract.json`): a part without a lease is unhealthy there.
+    pub fn leases(&self) -> lease::Leases { self.binding.lease.leases() }
+    /// The renewal loops end, and nothing is renewed any more: every program stops when its lease is over.
+    pub fn release_engine(&self) { self.binding.lease.stop() }
+
+    /// Runs beside Mail while Engine A is selected (`engine::Selected::keep`): when no revision is renewed although
+    /// nothing is owed (Mail just started, a rollout stopped half-way, the engine was out of reach), Mail looks again
+    /// and puts in force what its tables say. The work is `ready`, as before any change; this only asks for it when
+    /// nobody else does. It ends when the adapter is dropped or `release_engine` was called.
+    pub async fn keeping(adapter: std::sync::Weak<EngineA>) {
+        loop {
+            {
+                let Some(engine) = adapter.upgrade() else { return };
+                if engine.binding.lease.pass(true).is_none() { return }
+                if engine.binding.lease.granted().is_none() && engine.binding.lease.owed().is_empty() {
+                    let mut inner = engine.inner.lock().await;
+                    let _ = engine.ready(&mut inner, false).await;
+                }
+            }
+            tokio::time::sleep(CONVERGE_EVERY).await;
+        }
+    }
+
+    /// Whether the model includes every withdrawal that is owed: only then may a revision rendered from it be put in force.
+    fn clears(&self, inner: &Inner) -> bool { self.binding.lease.owed().iter().all(|key| inner.owed.contains_key(key)) }
     /// Mail's database, the authority for what is hosted. Attached once, before the first call.
     pub fn attach(&self, db: &PgPool) { let _ = self.source.set(db.clone()); }
 
@@ -201,8 +250,11 @@ impl EngineA {
 
     /// Before anything is asked of the engine: the model is read, a pending revision is finished or the call deferred,
     /// and the engine runs what the model renders to.
-    async fn ready(&self, inner: &mut Inner) -> Result<(), Refusal> {
-        if let Some((number, hash)) = inner.pending.clone() {
+    /// `withdrawing`: the call is a withdrawal of access. Every other call is deferred while one is owed; a withdrawal
+    /// does not finish a pending revision first, because its own revision takes that one's place.
+    async fn ready(&self, inner: &mut Inner, withdrawing: bool) -> Result<(), Refusal> {
+        if !withdrawing && !self.binding.lease.owed().is_empty() { return Err(Refusal::Deferred) }
+        if let Some((number, hash)) = inner.pending.clone().filter(|_| !withdrawing) {
             if self.binding.switch(number, &hash, false).await != Applied::Active {
                 // An agent that was stopped in between may not hold the revision any more: Mail pushes it again. The
                 // model that renders to it is the one kept with it.
@@ -221,12 +273,15 @@ impl EngineA {
         let hash = rendered.hash();
         let running = states[0].loaded.clone().filter(|loaded| loaded.hash == hash && states.iter().all(|state| revision::runs(state, loaded.revision, &hash)));
         match running {
-            Some(loaded) => inner.active = Some((loaded.revision, hash)),
+            // The engine runs what the tables say: Mail renews it from here on.
+            Some(loaded) => { self.binding.grant(loaded.revision, &hash); inner.active = Some((loaded.revision, hash)) }
             None => {
                 inner.number += 1;
                 match self.binding.apply(inner.number, &rendered).await {
                     Applied::Active => self.settled(inner, inner.number, hash).await,
-                    Applied::Pending => { inner.pending = Some((inner.number, hash)); inner.model = model; inner.ready = true; return Err(Refusal::Deferred) }
+                    // Staged everywhere and not switched (a withdrawal is owed) or switched in part: the call that
+                    // comes next takes it up, or puts a revision in its place.
+                    Applied::Pending | Applied::Withheld => { inner.pending = Some((inner.number, hash)); inner.model = model; inner.ready = true; return Err(Refusal::Deferred) }
                     Applied::Refused => return Err(Refusal::Unavailable),
                 }
             }
@@ -244,26 +299,30 @@ impl EngineA {
         while inner.kept.len() > self.keep {
             if let Some((old, hash)) = inner.kept.pop_front() { self.binding.discard(old, &hash).await; }
         }
+        for (old, hash) in std::mem::take(&mut inner.abandoned) { self.binding.discard(old, &hash).await; }
     }
 
     /// One change: the model with the change is rendered and put in force, or nothing changes.
     /// A change that is not one of an organization's hosting layer: the server's sensitivity and blocked senders.
     async fn direct(&self, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
         let mut inner = self.inner.lock().await;
-        self.changed(&mut inner, act).await
+        self.changed(&mut inner, act, false).await
     }
     /// An operation of the hosting layer that the model already includes (`Ledger`) changes nothing: the model is rendered
     /// as it is, and the answer is the revision that puts in force.
     async fn change(&self, who: &Checked, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
         let mut inner = self.inner.lock().await;
-        self.ready(&mut inner).await?;
-        if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(())).await }
-        let change = self.changed(&mut inner, act).await?;
+        self.ready(&mut inner, false).await?;
+        if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
+        let change = self.changed(&mut inner, act, false).await?;
         inner.ledger.record(who, Vec::new());
         Ok(change)
     }
-    async fn changed(&self, inner: &mut Inner, act: impl FnOnce(&mut Model) -> Result<(), Refusal>) -> Result<Change, Refusal> {
-        self.ready(inner).await?;
+    /// `withdrawing`: the change is a withdrawal of access, which the model already includes (`Inner::owed`). Any other
+    /// change is deferred while a withdrawal is owed, and gives way to one that is asked for while it is being staged:
+    /// nothing was switched then, and the call can be made again.
+    async fn changed(&self, inner: &mut Inner, act: impl FnOnce(&mut Model) -> Result<(), Refusal>, withdrawing: bool) -> Result<Change, Refusal> {
+        self.ready(inner, withdrawing).await?;
         let mut model = inner.model.clone();
         act(&mut model)?;
         let rendered = render::render(&model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
@@ -271,13 +330,29 @@ impl EngineA {
         // What Mail rendered for this change: the hosting layer confirms the change by this hash, not by a number.
         let acknowledged = content(&hash);
         // A change that renders to the same bytes (a domain that is not verified yet is not hosted) is in force already.
-        if let Some((number, active)) = &inner.active { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) } }
+        if let Some((number, active)) = inner.active.as_ref().filter(|_| inner.pending.is_none()) { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) } }
+        // Another withdrawal is owed that this model does not include yet: it is waiting for its turn, and its revision
+        // carries this one too.
+        if withdrawing && !self.clears(inner) { return Err(Refusal::Deferred) }
         inner.number += 1;
         let number = inner.number;
-        match self.binding.apply(number, &rendered).await {
+        // A revision that takes the place of one that is in force on some programs was not "untouched" anywhere.
+        let untouched = inner.pending.is_none();
+        let staged = if withdrawing { self.binding.staged(number, &rendered).await } else {
+            let least = *self.stalls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let staging = async { tokio::time::sleep(least).await; self.binding.staged(number, &rendered).await };
+            tokio::select! {
+                biased;
+                _ = self.binding.lease.owing() => { inner.abandoned.push((number, hash)); return Err(Refusal::Deferred) }
+                staged = staging => staged,
+            }
+        };
+        if !staged { return Err(Refusal::Unavailable) }
+        match self.binding.switch_as(number, &hash, untouched, withdrawing).await {
             Applied::Active => { inner.model = model; self.settled(inner, number, hash).await; Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) }
             Applied::Pending => { inner.model = model; inner.pending = Some((number, hash)); Ok(Change { revision: number, state: RevisionState::Pending, hash: acknowledged }) }
             Applied::Refused => Err(Refusal::Unavailable),
+            Applied::Withheld => { inner.abandoned.push((number, hash)); Err(Refusal::Deferred) }
         }
     }
 
@@ -293,29 +368,80 @@ impl EngineA {
     }
 
     /// A change that takes access away: once its revision is in force, the open sessions of the users are ended, and
-    /// the change counts as active only if the store then reports none.
-    async fn withdrawn(&self, who: &Checked, act: impl FnOnce(&mut Model) -> Result<Vec<String>, Refusal>) -> Result<Change, Refusal> {
-        let mut inner = self.inner.lock().await;
-        self.ready(&mut inner).await?;
-        let mut users = Vec::new();
-        let mut change = match inner.ledger.seen(who)?.cloned() {
-            // Asked again for an operation the model includes: the sessions of the same users are ended again.
-            Some(ended) => { users = ended; self.changed(&mut inner, |_| Ok(())).await? }
+    /// the change counts as active only if the store then reports none. `key` names the withdrawal: it is owed from
+    /// here until it is active, or until it is refused for a reason that is not the engine's.
+    async fn withdrawn(&self, key: String, who: &Checked, act: impl FnOnce(&mut Model) -> Result<Vec<String>, Refusal>) -> Result<Change, Refusal> {
+        self.binding.lease.withhold(&key);
+        let done = async {
+            let mut inner = self.inner.lock().await;
+            self.ready(&mut inner, true).await?;
+            let users = match (inner.ledger.seen(who)?.cloned(), inner.owed.get(&key).cloned()) {
+                // Asked again, for an operation the model includes: the sessions of the same users are ended again.
+                (Some(ended), _) | (None, Some(ended)) => ended,
+                (None, None) => {
+                    let mut model = inner.model.clone();
+                    let users = act(&mut model)?;
+                    inner.model = model;
+                    users
+                }
+            };
+            inner.owed.insert(key.clone(), users.clone());
+            let mut change = self.changed(&mut inner, |_| Ok(()), true).await?;
+            if change.state == RevisionState::Active && self.end_sessions(&users).await == Some(0) {
+                inner.ledger.record(who, users);
+                inner.owed.remove(&key);
+            } else { change.state = RevisionState::Pending }
+            Ok(change)
+        }.await;
+        self.settle(&key, match &done { Ok(change) => change.state == RevisionState::Active, Err(refusal) => !matches!(refusal, Refusal::Unavailable | Refusal::Deferred) });
+        done
+    }
+    async fn revoke(&self, key: &str, who: &Checked, mailbox: MailboxId, credential: CredentialId) -> Result<Revocation, Refusal> {
+        // A revocation does not queue without a bound behind a switch that is under way.
+        let mut inner = tokio::time::timeout(REVOCATION_TURN, self.inner.lock()).await.map_err(|_| Refusal::Unavailable)?;
+        self.ready(&mut inner, true).await?;
+        // The same revocation asked again: the sessions are ended and the store is asked again, as the first time.
+        let again = inner.ledger.seen(who)?.is_some();
+        let user = match inner.owed.get(key).and_then(|users| users.first().cloned()) {
+            Some(user) => user,
             None => {
-                let change = self.changed(&mut inner, |model| { users = act(model)?; Ok(()) }).await?;
-                inner.ledger.record(who, users.clone());
-                change
+                let held = inner.model.held(who, mailbox)?;
+                let user = held.address.as_str().to_owned();
+                if held.credential.as_ref().is_some_and(|(id, _)| *id == credential) {
+                    // The credential leaves the model now, and the store's sign-in file with the revision put in force below.
+                    let held = inner.model.mailbox(who, mailbox)?;
+                    held.credential = None;
+                    held.revoking.push(credential);
+                } else if !held.revoking.contains(&credential) && !again { return Err(Refusal::NotFound) }
+                inner.owed.insert(key.to_owned(), vec![user.clone()]);
+                user
             }
         };
-        if self.end_sessions(&users).await != Some(0) { change.state = RevisionState::Pending }
-        Ok(change)
+        self.changed(&mut inner, |_| Ok(()), true).await?;
+        // Open sessions are ended, and then the store says what is left and whether it would take a sign-in.
+        self.end_sessions(std::slice::from_ref(&user)).await.ok_or(Refusal::Unavailable)?;
+        let answer = self.binding.ask(Program::Dovecot, &Request::Sessions { user }, Duration::from_secs(20)).await.filter(|answer| answer.refused.is_none()).ok_or(Refusal::Unavailable)?;
+        let (sessions, sign_in) = (answer.sessions.ok_or(Refusal::Unavailable)?, answer.sign_in.ok_or(Refusal::Unavailable)?);
+        // The answer confirms the revocation only if it comes from a store that runs the revision without the
+        // credential: the active one, loaded, linked and intact. From any other store it confirms nothing.
+        let current = inner.pending.is_none() && inner.active.as_ref().is_some_and(|(number, hash)| revision::runs(&answer.state, *number, hash));
+        let confirmed = Revocation { sign_in_refused: !sign_in && current, open_sessions: sessions };
+        // A confirmed revocation is over: asking again finds no such credential.
+        if confirmed.sign_in_refused && sessions == 0 {
+            if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) }
+            inner.ledger.record(who, Vec::new());
+            inner.owed.remove(key);
+        }
+        Ok(confirmed)
     }
+    /// A withdrawal that is confirmed, or refused for a reason that is not the engine's, is owed no longer.
+    fn settle(&self, key: &str, over: bool) { if over { self.binding.lease.release(key) } }
 
     async fn status_now(&self, reach: Reach<'_>) -> Result<Status, Refusal> {
         let mut inner = self.inner.lock().await;
         // Mail keeps trying to finish a revision that is not in force everywhere.
         if let Some((number, hash)) = inner.pending.clone() {
-            if self.binding.switch(number, &hash, false).await == Applied::Active { self.settled(&mut inner, number, hash).await; }
+            if self.binding.switch_as(number, &hash, false, self.clears(&inner)).await == Applied::Active { self.settled(&mut inner, number, hash).await; }
         }
         let reports = self.binding.reports().await;
         let mut parts = Vec::new();
@@ -323,7 +449,8 @@ impl EngineA {
             let healthy = match &reports[index] {
                 Some(state) => {
                     inner.seen[index] = state.loaded.as_ref().map_or((0, NOTHING.to_owned()), |loaded| (loaded.revision, loaded.hash.clone()));
-                    state.running && state.intact && state.loaded.is_some() && state.loaded == state.current
+                    // A program without a lease takes no work.
+                    state.running && state.leased && state.intact && state.loaded.is_some() && state.loaded == state.current
                 }
                 // A part that does not answer is unhealthy, with the revision it last reported.
                 None => false,
@@ -418,7 +545,7 @@ impl Engine for EngineA {
         Box::pin(self.change(who, move |model| { model.domain(who, domain)?.verified = true; Ok(()) }))
     }
     fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(who, move |model| {
+        Box::pin(self.withdrawn(format!("domain/{}/{}", who.organization(), domain.as_str()), who, move |model| {
             model.domain(who, domain)?.disabled = true;
             Ok(model.organization(who).mailboxes.values().filter(|held| &held.address.domain() == domain).map(|held| held.address.as_str().to_owned()).collect())
         }))
@@ -443,7 +570,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(who, move |model| {
+        Box::pin(self.withdrawn(format!("mailbox/{}/{}", who.organization(), mailbox.0), who, move |model| {
             let held = model.mailbox(who, mailbox)?;
             if held.disabled { return Err(Refusal::Conflict) }
             held.disabled = true;
@@ -459,7 +586,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(who, move |model| {
+        Box::pin(self.withdrawn(format!("mailbox/{}/{}", who.organization(), mailbox.0), who, move |model| {
             let address = model.mailbox(who, mailbox)?.address.as_str().to_owned();
             model.organization(who).mailboxes.remove(&mailbox);
             Ok(vec![address])
@@ -472,8 +599,8 @@ impl Engine for EngineA {
     fn credential_issue<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId, secret: &'a Credential) -> Asked<'a, Change> {
         Box::pin(async move {
             let mut inner = self.inner.lock().await;
-            self.ready(&mut inner).await?;
-            if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(())).await }
+            self.ready(&mut inner, false).await?;
+            if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
             {
                 let held = inner.model.held(who, mailbox)?;
                 // One credential for each mailbox in the first slice, and an identifier is never used twice.
@@ -481,7 +608,7 @@ impl Engine for EngineA {
             }
             // The hash is the one Mail's own table keeps, in the form the store checks.
             let hash = CredentialHash::parse(&format!("{{{}}}{}", CredentialHash::SCHEME, hosting::credential_hash(credential, secret).await?)).map_err(|_| Refusal::Unavailable)?;
-            let change = self.changed(&mut inner, move |model| { model.mailbox(who, mailbox)?.credential = Some((credential, hash)); Ok(()) }).await?;
+            let change = self.changed(&mut inner, move |model| { model.mailbox(who, mailbox)?.credential = Some((credential, hash)); Ok(()) }, false).await?;
             inner.ledger.record(who, Vec::new());
             Ok(change)
         })
@@ -490,7 +617,7 @@ impl Engine for EngineA {
         Box::pin(async move {
             let address = {
                 let mut inner = self.inner.lock().await;
-                self.ready(&mut inner).await?;
+                self.ready(&mut inner, false).await?;
                 inner.model.held(who, mailbox)?.address.clone()
             };
             // The store itself is asked: a sign-in over IMAP inside TLS, as Mail's client makes it.
@@ -499,31 +626,13 @@ impl Engine for EngineA {
     }
     fn credential_revoke<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId) -> Asked<'a, Revocation> {
         Box::pin(async move {
-            // A revocation does not queue without a bound behind a change that is being staged or switched.
-            let mut inner = tokio::time::timeout(REVOCATION_TURN, self.inner.lock()).await.map_err(|_| Refusal::Unavailable)?;
-            self.ready(&mut inner).await?;
-            // The same revocation asked again: the sessions are ended and the store is asked again, as the first time.
-            let again = inner.ledger.seen(who)?.is_some();
-            let held = inner.model.held(who, mailbox)?;
-            let user = held.address.as_str().to_owned();
-            if held.credential.as_ref().is_some_and(|(id, _)| *id == credential) {
-                // The credential leaves the store's sign-in file with the next revision, which is put in force now.
-                self.changed(&mut inner, |model| { let held = model.mailbox(who, mailbox)?; held.credential = None; held.revoking.push(credential); Ok(()) }).await?;
-            } else if !held.revoking.contains(&credential) && !again { return Err(Refusal::NotFound) }
-            // Open sessions are ended, and then the store says what is left and whether it would take a sign-in.
-            self.end_sessions(std::slice::from_ref(&user)).await.ok_or(Refusal::Unavailable)?;
-            let answer = self.binding.ask(Program::Dovecot, &Request::Sessions { user }, Duration::from_secs(20)).await.filter(|answer| answer.refused.is_none()).ok_or(Refusal::Unavailable)?;
-            let (sessions, sign_in) = (answer.sessions.ok_or(Refusal::Unavailable)?, answer.sign_in.ok_or(Refusal::Unavailable)?);
-            // The answer confirms the revocation only if it comes from a store that runs the revision without the
-            // credential: the active one, loaded, linked and intact. From any other store it confirms nothing.
-            let current = inner.pending.is_none() && inner.active.as_ref().is_some_and(|(number, hash)| revision::runs(&answer.state, *number, hash));
-            let confirmed = Revocation { sign_in_refused: !sign_in && current, open_sessions: sessions };
-            // A confirmed revocation is over: asking again finds no such credential.
-            if confirmed.sign_in_refused && sessions == 0 {
-                if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) }
-                inner.ledger.record(who, Vec::new());
-            }
-            Ok(confirmed)
+            // Owed from here on: no lease is renewed and nothing that still holds the credential is put in force
+            // until the store confirms that it is gone, however long that takes and whatever this call returns.
+            let key = format!("credential/{}/{}/{}", who.organization(), mailbox.0, credential.0);
+            self.binding.lease.withhold(&key);
+            let done = self.revoke(&key, who, mailbox, credential).await;
+            self.settle(&key, match &done { Ok(revoked) => revoked.sign_in_refused && revoked.open_sessions == 0, Err(refusal) => !matches!(refusal, Refusal::Unavailable | Refusal::Deferred) });
+            done
         })
     }
 
@@ -534,7 +643,7 @@ impl Engine for EngineA {
         Box::pin(async move {
             let revision = {
                 let mut inner = self.inner.lock().await;
-                self.ready(&mut inner).await?;
+                self.ready(&mut inner, false).await?;
                 inner.active.as_ref().map_or(0, |(number, _)| *number)
             };
             let (token, receipt) = self.hand_over(None, mail.sender.as_deref(), &mail.recipients, &mail.message).await?;
@@ -548,7 +657,7 @@ impl Engine for EngineA {
             let Some(keys) = &self.keys else { return Err(Refusal::Unsupported) };
             let (user, revision) = {
                 let mut inner = self.inner.lock().await;
-                self.ready(&mut inner).await?;
+                self.ready(&mut inner, false).await?;
                 let held = inner.model.held(who, mail.mailbox)?;
                 if held.disabled { return Err(Refusal::Disabled) }
                 (held.address.as_str().to_owned(), inner.active.as_ref().map_or(0, |(number, _)| *number))
@@ -564,7 +673,7 @@ impl Engine for EngineA {
     fn imap_access<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Access> {
         Box::pin(async move {
             let mut inner = self.inner.lock().await;
-            self.ready(&mut inner).await?;
+            self.ready(&mut inner, false).await?;
             let held = inner.model.held(who, mailbox)?;
             if held.disabled { return Err(Refusal::Disabled) }
             Ok(Access { host: self.binding.host(Program::Dovecot).to_owned(), port: ports::IMAPS, tls: true, username: held.address.as_str().to_owned() })
