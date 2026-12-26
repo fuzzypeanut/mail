@@ -1435,7 +1435,7 @@ mod tests {
         // over /proc/uptime); told to stop, the main process ends at once.
         const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
             "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 60 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
-            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None };
+            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, told: &[] };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = watched(&SIGNALLED);
@@ -1461,7 +1461,7 @@ mod tests {
         end(&mut agent);
 
         // A main process that ended by itself under a lease is seen as ended at once, not after the whole wait.
-        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None };
+        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[] };
         let mut agent = volume_of(&ENDS);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.switch(1, &hash('1')).expect("the program starts");
