@@ -238,7 +238,9 @@ pub fn nothing_changed(before: Option<&State>, answer: &Answer) -> bool {
 
 /// Whether a switch to this revision makes a program read its configuration again. It does not when the program's own
 /// part of the revision (`Revision::hash_of`) is the one the agent reports in force with its files intact: then the
-/// agent moves the link and leaves the program alone. The agent decides by the same rule on what it holds.
+/// agent moves the link and leaves the program alone. The agent decides by the same rule on what it holds. The agent
+/// of the store goes further, which this does not say: it also leaves the store alone when the part differs only in
+/// files the store reads at each use (PRD 0093, piece 8c-4).
 pub fn reloads(state: &State, revision: &Revision, program: Program) -> bool {
     !(state.running && state.intact && state.loaded.is_some() && state.loaded == state.current
         && state.loaded.as_ref().is_some_and(|loaded| loaded.part == revision.hash_of(program)))
