@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "meaning": "Protocol profiles of the native listeners (MAIL-0072-02). Each profile names the reference kind whose inventory identifiers bound what the listener may advertise and the capability that owns the listener's negotiation. The lists are derived from parity/assignments by tools/parity/conformance.py: exact-interoperability and native-equivalent identifiers may be advertised, excluded and replaced ones never, anything else is unknown and may not be advertised. sasl_never lists sign-in mechanisms that no listener offers, with or without TLS. An organization's selection can only narrow a profile.",
+  "sasl_never": [
+    {"mechanism": "CRAM-MD5", "disposition": "D-6"},
+    {"mechanism": "DIGEST-MD5", "disposition": "D-6"},
+    {"mechanism": "NTLM", "disposition": "D-6"},
+    {"mechanism": "GSSAPI", "disposition": "D-6"},
+    {"mechanism": "GSS-SPNEGO", "disposition": "D-6"},
+    {"mechanism": "ANONYMOUS", "disposition": "D-6"},
+    {"mechanism": "APOP", "disposition": "D-6"}
+  ],
+  "profiles": [
+    {"id": "smtp-ingress", "protocol": "smtp", "product": "postfix", "kind": "ehlo-keyword", "capability": "MAIL-0075-03"},
+    {"id": "submission", "protocol": "smtp", "product": "dovecot", "kind": "submission-ehlo-keyword", "capability": "MAIL-0075-02"},
+    {"id": "lmtp", "protocol": "lmtp", "product": "dovecot", "kind": "lmtp-lhlo-keyword", "capability": "MAIL-0079-04"},
+    {"id": "imap", "protocol": "imap", "product": "dovecot", "kind": "imap-capability", "capability": "MAIL-0080-01"},
+    {"id": "pop3", "protocol": "pop3", "product": "dovecot", "kind": "pop3-capability", "capability": "MAIL-0081-01"},
+    {"id": "managesieve", "protocol": "managesieve", "product": "dovecot", "kind": "managesieve-capability", "capability": "MAIL-0085-03"},
+    {"id": "sieve", "protocol": "sieve", "product": "dovecot", "kind": "sieve-extension", "capability": "MAIL-0085-01"}
+  ]
+}

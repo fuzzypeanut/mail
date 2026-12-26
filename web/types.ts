@@ -42,7 +42,9 @@ export type Body = {
   html: string | null; text: string; images: Image[]; remoteBlocked: number; attachments: Attachment[]
   replyTo: Mailbox[]; to: Mailbox[]; cc: Mailbox[]; bcc: Mailbox[]; listUnsubscribe: string | null; invitation: Invitation | null
 }
-export type Detail = Summary & {body: Body; messageId: string | null; allAttachments: Attachment[]}
+/** For a message in Junk: the levels whose blocked senders match it now, and the member's own entries that do (PRD 0067 B-8). */
+export type BlockedBy = {levels: ('server' | 'organization' | 'personal')[]; entries: string[]}
+export type Detail = Summary & {body: Body; messageId: string | null; allAttachments: Attachment[]; blockedBy?: BlockedBy}
 export type DraftAttachment = {id: string; name: string; contentType: string; size: number; received: number}
 export type Draft = {
   id: string; accountId: string; revision: number; to: Mailbox[]; cc: Mailbox[]; bcc: Mailbox[]; subject: string; html: string

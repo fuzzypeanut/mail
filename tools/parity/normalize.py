@@ -1,6 +1,9 @@
 """Turn raw oracle introspection output into the committed PRD 0072 inventory files.
 
-Usage: python -I normalize.py BASELINE RAWDIR OUTDIR
+Usage: python -I normalize.py BASELINE RAWDIR OUTDIR [TRANSCRIPTDIR]
+
+With TRANSCRIPTDIR it also writes reference.json: what each reference listener advertised in each phase of the live
+probes (clear, after STARTTLS, after sign-in), as identifiers only (MAIL-0072-02).
 
 Only identifiers, the value types the introspection itself reports, and a source locator are kept. Descriptive text
 printed by the reference programs or found in public documentation is never written out (licence review is a gate).
@@ -602,13 +605,128 @@ def rspamd(baseline, raw):
     return inv
 
 
-def main(baseline_path, rawdir, outdir):
+def smtp_replies(lines):
+    """The keyword lists of each complete multi-line 250 reply, in order, with the mechanisms of its AUTH line."""
+    replies, current, first = [], None, True
+    for line in lines:
+        match = re.match(r"^250([- ])(.*)$", line.rstrip("\r"))
+        if not match:
+            current, first = None, True
+            continue
+        if first:
+            current = {"advertised": [], "mechanisms": []}
+        else:
+            words = match.group(2).split()
+            current["advertised"].append(words[0])
+            if words[0] == "AUTH":
+                current["mechanisms"] += words[1:]
+        first = match.group(1) == " "
+        if first:
+            replies.append(current)
+    return replies
+
+
+def pop3_listings(text):
+    """The capability listings of each CAPA reply, in order, with the mechanisms of its SASL line."""
+    listings, current = [], None
+    for line in text.replace("\r", "").split("\n"):
+        if line == "CAPA":
+            current = {"advertised": [], "mechanisms": []}
+        elif current is not None and line == ".":
+            listings.append(current)
+            current = None
+        elif current is not None and line and not line.startswith("+OK"):
+            words = line.split()
+            current["advertised"].append(words[0])
+            if words[0] == "SASL":
+                current["mechanisms"] += words[1:]
+    return listings
+
+
+def imap_listings(text):
+    """The capability lists of each untagged CAPABILITY reply, in order, with the mechanisms of its AUTH= items."""
+    return [{"advertised": tokens.split(), "mechanisms": [t[5:] for t in tokens.split() if t.startswith("AUTH=")]}
+            for tokens in re.findall(r"^\* CAPABILITY ([^\r\n]*)", text, re.M)]
+
+
+def managesieve_listing(text):
+    pairs = re.findall(r'^"([A-Z0-9-]+)"(?: "([^"]*)")?$', text.replace("\r", ""), re.M)
+    return {"advertised": [name for name, _ in pairs],
+            "mechanisms": [m for name, value in pairs if name == "SASL" for m in value.split()]}
+
+
+def transcripts(raw):
+    """What each reference listener advertised in each phase of the live probes. Identifiers only: no banner, host
+    name, argument or reply text is kept. Every phase must be present, or the run stops."""
+    found = []
+
+    def phase(ident, product, protocol, kind, tls, authenticated, listing):
+        expect(listing and listing["advertised"], f"transcripts: no capabilities for {ident}")
+        found.append({"id": ident, "product": product, "protocol": protocol, "kind": kind, "tls": tls,
+                      "authenticated": authenticated, "advertised": sorted(set(listing["advertised"])),
+                      "mechanisms": sorted(set(listing["mechanisms"]))})
+
+    default = smtp_replies(read(raw / "postfix", "ehlo.txt").splitlines())
+    expect(len(default) == 1, "transcripts: the default Postfix EHLO reply is incomplete")
+    phase("postfix-smtp-default-clear", "postfix", "smtp", "ehlo-keyword", False, False, default[0])
+    chat = [m.group(1) for m in re.finditer(r"^posttls-finger: < (.*)$", read(raw / "postfix", "ehlo-tls.txt"), re.M)]
+    replies = smtp_replies(chat)
+    expect(len(replies) == 2, "transcripts: Postfix did not reply to EHLO both before and after STARTTLS")
+    phase("postfix-smtp-tls-enabled-clear", "postfix", "smtp", "ehlo-keyword", False, False, replies[0])
+    phase("postfix-smtp-tls-enabled-tls", "postfix", "smtp", "ehlo-keyword", True, False, replies[1])
+
+    dovecot_raw = raw / "dovecot"
+    clear = imap_listings(read(dovecot_raw, "live-imap-clear.txt"))
+    tls_text = read(dovecot_raw, "live-imap-tls.txt")
+    before, logged_in, after = tls_text.partition("\nb OK")
+    expect(clear and logged_in and imap_listings(before) and imap_listings(after), "transcripts: incomplete IMAP phases")
+    phase("dovecot-imap-clear", "dovecot", "imap", "imap-capability", False, False, clear[-1])
+    phase("dovecot-imap-tls", "dovecot", "imap", "imap-capability", True, False, imap_listings(before)[0])
+    phase("dovecot-imap-authenticated", "dovecot", "imap", "imap-capability", True, True, imap_listings(after)[-1])
+    clear = pop3_listings(read(dovecot_raw, "live-pop3-clear.txt"))
+    tls_text = read(dovecot_raw, "live-pop3-tls.txt")
+    before, logged_in, after = tls_text.partition("+OK Logged in.")
+    expect(clear and logged_in and pop3_listings(before) and pop3_listings(after), "transcripts: incomplete POP3 phases")
+    phase("dovecot-pop3-clear", "dovecot", "pop3", "pop3-capability", False, False, clear[-1])
+    phase("dovecot-pop3-tls", "dovecot", "pop3", "pop3-capability", True, False, pop3_listings(before)[-1])
+    phase("dovecot-pop3-authenticated", "dovecot", "pop3", "pop3-capability", True, True, pop3_listings(after)[-1])
+    for name, protocol, kind, tls in (("live-submission-clear.txt", "smtp", "submission-ehlo-keyword", False),
+                                      ("live-submission-tls.txt", "smtp", "submission-ehlo-keyword", True),
+                                      ("live-lmtp-tls.txt", "lmtp", "lmtp-lhlo-keyword", True)):
+        replies = smtp_replies(read(dovecot_raw, name).splitlines())
+        expect(len(replies) == 1, f"transcripts: no complete reply in {name}")
+        service = "submission" if "submission" in name else "lmtp"
+        phase(f"dovecot-{service}-{'tls' if tls else 'clear'}", "dovecot", protocol, kind, tls, False, replies[0])
+    tls_text = read(dovecot_raw, "live-managesieve-tls.txt")
+    expect("TLS negotiation successful" in tls_text, "transcripts: no ManageSieve TLS phase")
+    phase("dovecot-managesieve-clear", "dovecot", "managesieve", "managesieve-capability", False, False,
+          managesieve_listing(read(dovecot_raw, "live-managesieve-clear.txt")))
+    phase("dovecot-managesieve-tls", "dovecot", "managesieve", "managesieve-capability", True, False,
+          managesieve_listing(tls_text))
+    return found
+
+
+def write_transcripts(found, path):
+    lines = ["{", '  "schema": 1,', '  "generated_by": "bash tools/parity-inventory.sh",',
+             '  "meaning": "What each pinned reference listener advertised in each phase of the live probes '
+             '(tools/parity/introspect-*.sh): identifiers only, sorted. tls: the phase ran inside TLS. authenticated: '
+             'after sign-in.",', '  "transcripts": [']
+    lines += ["    " + json.dumps(entry, ensure_ascii=False) + ("," if index < len(found) - 1 else "")
+              for index, entry in enumerate(found)]
+    pathlib.Path(path).write_text("\n".join(lines + ["  ]", "}"]) + "\n")
+
+
+def main(baseline_path, rawdir, outdir, transcriptdir=None):
     baseline = json.loads(pathlib.Path(baseline_path).read_text())
     raw = pathlib.Path(rawdir)
     out = pathlib.Path(outdir)
     for name, build in (("postfix", postfix), ("dovecot", dovecot), ("rspamd", rspamd)):
         count = build(baseline, raw / name).write(out / f"{name}.json")
         print(f"{name}: {count} identifiers")
+    if transcriptdir is not None:
+        found = transcripts(raw)
+        write_transcripts(found, pathlib.Path(transcriptdir) / "reference.json")
+        print(f"transcripts: {len(found)} phases")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+{
+  "profile": "smtp-ingress",
+  "tls": true,
+  "authenticated": false,
+  "advertised": [
+    "AUTH",
+    "PIPELINING",
+    "SIZE"
+  ],
+  "mechanisms": []
+}

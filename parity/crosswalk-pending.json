@@ -1,34 +1,5 @@
 {
   "schema": 1,
   "meaning": "Crosswalk keys that name no identifier in the pinned inventory under the exact rules of tools/parity/check.py. Each needs an introspected or public-metadata source, a reviewed correction of the crosswalk, or an owner decision. The checker fails on any other key without an inventory match, and on entries here that start to match. Entries are removed, never added, by tooling.",
-  "pending": [
-    {"family":"Dovecot / auth RFCs","identifier":"XOAUTH2"},
-    {"family":"Dovecot / formats","identifier":"Maildir"},
-    {"family":"Dovecot / plugins","identifier":"apparmor"},
-    {"family":"Postfix / extensions","identifier":"BDAT"},
-    {"family":"Postfix / extensions","identifier":"DANE"},
-    {"family":"Postfix / extensions","identifier":"HAProxy"},
-    {"family":"Postfix / extensions","identifier":"MTA-STS"},
-    {"family":"Postfix / extensions","identifier":"Null-MX"},
-    {"family":"Postfix / extensions","identifier":"SRV"},
-    {"family":"Postfix / extensions","identifier":"TLS-RPT"},
-    {"family":"Postfix / manpages","identifier":"BDB"},
-    {"family":"Postfix / manpages","identifier":"CDB"},
-    {"family":"Postfix / manpages","identifier":"ETRN"},
-    {"family":"Postfix / manpages","identifier":"bounce.cf"},
-    {"family":"Postfix / manpages","identifier":"main.cf"},
-    {"family":"Postfix / manpages","identifier":"master.cf"},
-    {"family":"Postfix / manpages","identifier":"virtual-table"},
-    {"family":"Rspamd / modules","identifier":"elasticsearch"},
-    {"family":"Rspamd / protocols","identifier":"HTTP-JSON"},
-    {"family":"Rspamd / protocols","identifier":"HTTPCrypt"},
-    {"family":"Rspamd / protocols","identifier":"Milter"},
-    {"family":"Rspamd / protocols","identifier":"RSPAMC"},
-    {"family":"Rspamd / protocols","identifier":"spamc"},
-    {"family":"Rspamd / removed aliases","identifier":"surbl"},
-    {"family":"Rspamd / removed aliases","identifier":"url_reputation"},
-    {"family":"Rspamd / removed aliases","identifier":"url_tags"},
-    {"family":"Rspamd / workers","identifier":"fuzzy-storage"},
-    {"family":"Rspamd / workers","identifier":"proxy"}
-  ]
+  "pending": []
 }

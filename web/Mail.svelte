@@ -10,6 +10,7 @@
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
   import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
   import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
+  import {BlockedSenders} from './blocking'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -36,10 +37,11 @@
   let changedDrafts = $state<string[]>([])
   let composeId = $state<string>()
   let composer = $state<{flush: () => Promise<boolean>}>()
-  let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'}>()
+  let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
   const store = new PreferenceStore(api)
+  const blocked = new BlockedSenders(api)
   // The preferences as they were last read or written, with the revision that belongs to them. A settings form takes
   // its own copy of this when it opens.
   let current = $state.raw<Loaded>(unloaded)
@@ -733,10 +735,13 @@
           onremoved={async () => { sheet = undefined; notice('Account removed.'); await refreshAccounts(); await select({kind: 'unified', name: 'inbox'}) }} />
       {/key}
     {:else if sheet?.kind === 'settings'}
-      <Settings {api} {accounts} {folders} {current} {notify} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+      {#key sheet.entry}
+        <Settings {api} {accounts} {folders} {current} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+      {/key}
     {:else if opened}
       {#key opened.id}
-        <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened} markRead={prefs.markRead}
+        <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened}
+          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} onentry={entry => sheet = {kind: 'settings', entry}} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
           onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void refreshAccounts() }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />

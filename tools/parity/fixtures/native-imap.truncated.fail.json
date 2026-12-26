@@ -1,0 +1,5 @@
+{
+  "profile": "imap",
+  "tls": true,
+  "advertised": [
+    "IMAP4rev1"

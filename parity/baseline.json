@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "status": "inventory-baseline",
-  "statement": "Reference versions for the PRD 0072 source inventory (MAIL-0072-01). For Engine B these pins are the inventory baseline only, not an owner decision: the owner's minimum patch releases and optional build flags for the native implementation are still open questions in PRD 0072. The reference programs are test oracles for the native implementation and are never part of a Mail image. For Engine A, PRD 0093 owner decision 1 chooses these versions for the first slice, deployed as separate containers.",
+  "status": "provisional-baseline",
+  "statement": "Reference versions for the PRD 0072 source inventory (MAIL-0072-01). By provisional answer P-4 (2026-12-25, the owner may change it) these pins are also the minimum patch releases and the only reference build for Engine B, and their optional features are the ones these builds contain. The reference programs are test oracles for the native implementation and are never part of a Mail image. For Engine A, PRD 0093 owner decision 1 chooses these versions for the first slice, deployed as separate containers.",
   "platform": "linux/amd64",
   "references": {
     "postfix": {
@@ -46,47 +46,20 @@
   "tooling": {
     "python": "python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
   },
-  "open_owner_questions": [
-    {
-      "id": "OQ-1",
-      "topic": "NFS storage",
-      "capabilities": [
-        "MAIL-0079-12"
-      ]
-    },
-    {
-      "id": "OQ-2",
-      "topic": "Fuzzy-hash exchange with Rspamd servers",
-      "capabilities": [
-        "MAIL-0088-05"
-      ]
-    },
-    {
-      "id": "OQ-3",
-      "topic": "Supported platforms and container profiles",
-      "capabilities": []
-    },
-    {
-      "id": "OQ-4",
-      "topic": "Optional build flags and minimum patch releases of the reference programs",
-      "capabilities": [
-        "MAIL-0072-01"
-      ]
-    },
-    {
-      "id": "OQ-5",
-      "topic": "Vendor-only features",
-      "capabilities": []
-    },
-    {
-      "id": "OQ-6",
-      "topic": "Rule and data licenses",
-      "capabilities": []
-    },
-    {
-      "id": "OQ-7",
-      "topic": "Capacity targets",
-      "capabilities": []
-    }
+  "supported_profiles": {
+    "platforms": ["linux/amd64"],
+    "deployments": ["signed Compose package", "Helm on K3s"],
+    "paused": ["linux/arm64 until stable 1.0"]
+  },
+  "open_owner_questions": [],
+  "provisional_owner_answers_note": "Provisional, 2026-12-25: recommended answer applied so work can continue; the owner may change it. Each entry answers the open owner question it names.",
+  "provisional_owner_answers": [
+    {"id":"P-1","question":"OQ-1","topic":"NFS storage","outcome":"Excluded","status":"provisional","date":"2026-12-25","capabilities":["MAIL-0079-12"],"answer":"The native store is not supported on NFS or any other shared network filesystem. Supported storage is PostgreSQL and the approved blob storage on local or block volumes. High availability on a shared volume is not offered. Dovecot's NFS settings have no equivalent and migration reports them.","evidence":"Atomic metadata and blob operations pass under the supported storage provider. A storage path on NFS is refused at start-up with a clear error where it can be detected, and is documented as unsupported otherwise."},
+    {"id":"P-2","question":"OQ-2","topic":"Fuzzy-hash exchange with Rspamd servers","outcome":"Excluded","status":"provisional","date":"2026-12-25","capabilities":["MAIL-0088-05"],"answer":"No fuzzy protocol listener, no client for remote Rspamd fuzzy storages (the public one included) and no replication with Rspamd fuzzy workers. Fuzzy matching uses the native local store only (MAIL-0088-04), which replaces the storage role of the fuzzy worker. Migration reports every configured fuzzy rule and server.","evidence":"No fuzzy listener exists. A configuration that names a remote fuzzy server is refused with a clear error. The migration report lists the fuzzy rules of a sample configuration."},
+    {"id":"P-3","question":"OQ-3","topic":"Supported platforms and container profiles","outcome":"Restricted","status":"provisional","date":"2026-12-25","capabilities":[],"answer":"linux/amd64 OCI containers only, run by the signed Compose package or by Helm on K3s, the two profiles this repository already tests. ARM64 stays paused until stable 1.0. No bare-metal packages, no other operating systems and no other orchestrators.","evidence":"Signed Compose and K3s suites pass on linux/amd64. No other platform is built or claimed."},
+    {"id":"P-4","question":"OQ-4","topic":"Optional build flags and minimum patch releases of the reference programs","outcome":"Restricted","status":"provisional","date":"2026-12-25","capabilities":["MAIL-0072-01"],"answer":"The pinned inventory baseline is the minimum and the only reference build: Postfix 3.11.8 from the listed Debian packages, Dovecot CE 2.4.5 with Pigeonhole 2.4.5 and Rspamd 4.3.4 from the official images at the pinned digests. The optional features are exactly those these builds contain. A feature they lack is outside the denominator and is listed as not in baseline, never dropped silently. A later patch release becomes the reference only by regenerating the inventory and reviewing the difference.","evidence":"bash tests/parity.sh regenerates the inventory from the pinned builds and fails on any difference."},
+    {"id":"P-5","question":"OQ-5","topic":"Vendor-only features","outcome":"Excluded","status":"provisional","date":"2026-12-25","capabilities":[],"answer":"Features that exist only in a commercial edition or a vendor-hosted service, such as Dovecot Pro, are not part of the target. The denominator is what the pinned open-source builds expose. A module of those builds that only talks to a third-party service stays in the inventory under its capability and is off by default.","evidence":"The inventory comes only from the pinned open-source builds. No capability requires a commercial edition or a hosted service."},
+    {"id":"P-6","question":"OQ-6","topic":"Rule and data licenses","outcome":"Restricted","status":"provisional","date":"2026-12-25","capabilities":[],"answer":"No upstream rule, score, map, list, language data, template text or documentation prose is copied into this repository or into a Mail artifact. The inventory keeps names, value types and source locators only. The native implementation ships rules written independently, and upstream symbol names serve as identifiers for migration mapping. Third-party data feeds (DNS lists, URL lists, public fuzzy storage, phishing feeds) are never on by default: the operator enables each one and accepts its provider's terms. Shipping any upstream rule or data needs a licence review and the owner's approval first.","evidence":"The inventory checker rejects any item field other than identifier, type, state, section and source. No third-party feed is enabled in a default installation."},
+    {"id":"P-7","question":"OQ-7","topic":"Capacity targets","outcome":"Restricted","status":"provisional","date":"2026-12-25","capabilities":["MAIL-0092-05"],"answer":"One committed target profile: the existing synthetic suite of 20 accounts and 10,200 messages on a single linux/amd64 node, with measured p95 and p99 disclosed, no acknowledged message lost, and outcome equivalence with the reference for the inventoried identifiers. Larger household and enterprise profiles are deferred to MAIL-0092-05 and are not promised.","evidence":"The existing synthetic suite passes on the native engine and its measured p95 and p99 are recorded next to the reference's on the same hardware."}
   ]
 }
