@@ -265,6 +265,15 @@ Changed in the case, not in the product: its sign-in after the revocation waits,
 
 **Not run.** `bash tests/engine-a.sh` (Compose or `--helm`) was not run on this branch by its author: the harness can run once on a machine and another run held it. No live case, smoke case or lease case has therefore run on the merged tree; the hosted run of the pull request is the first. `bash tests/parity.sh` without `--no-reproduce`, the browser, performance and signed suites were not run. The merge commits `fc80888` and `7cb523a` of the ledger branch were never built on that branch; they are built here as part of the whole.
 
+## Engine A: a setting probed every 200 ms (PRD 0093, E-8 and E-28 on Compose, piece 8c-8, 2026-12-26)
+
+Test code only, on the branch `feat/0093-e8-probes`. **Written and not run: the Engine A harness was in use, so neither case has been executed anywhere.** E-8 and E-28 stay not met.
+
+- **Two live cases, not run**, wired into `tests/engine-a.sh` after the partial-rollout case of 8c-3: `a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change` and `..._when_the_rollout_stops_after_one_or_two_programs`. For the blocked senders of each of the three levels, mail of the sender goes to the transport every 200 ms from before the change until 10 seconds after the request; each message taken is looked up in the mailbox. Held: none taken later than 5 seconds after the request is in the inbox; none is in no folder or in both; the sender's mail is filed in Junk after the request (undisturbed: between 5 and 10 seconds). In the partial cases Mail defers three messages and delivers three afterwards. They compile with the unit tests (`docker build --target test .`).
+- **Outage kept apart.** Each result reports, for each program from the request to the end, how long it was stopped, how long its agent did not answer and how often its lease lapsed, and what the probe got in each span. Nothing passes because nobody answered.
+- **Expected time in the hosted job:** about 1.5 minutes and about 6 minutes, estimated.
+- **Not covered:** the sensitivity, a disabled domain or mailbox, a revoked credential, the limits, K3s. See the PRD, piece 8c-8.
+
 ## Engine A rendering allow-list and inventory (PRD 0093, order step 6)
 
 Planning and inventory only. This step added no engine, renderer, template, container definition or image (the definitions of step 8a are in the next section), and nothing here is evidence for any other requirement of [PRD 0093](prds/Todo/0093-mail-hosting-engines.md). Linux AMD64 only.
