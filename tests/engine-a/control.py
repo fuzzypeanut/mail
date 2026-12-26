@@ -11,7 +11,8 @@ not one of the agent's verbs, with Mail's certificate, is refused as malformed a
 
 Then slow peers (review of PR 46, finding D). The agent gives a connection 10 seconds to finish its handshake and
 holds at most 8 at once. With 7 peers connected that say nothing or send one byte a second, Mail's report is still
-answered within 5 seconds; with all 8 places taken Mail gets no answer at once (so a revocation is not confirmed:
+answered within 5 seconds of first being asked (a renewal of the lease, which is Mail as well, may hold the eighth
+place for a moment; the report is then closed at once and asked again, and the 5 seconds run on); with all 8 places taken Mail gets no answer at once (so a revocation is not confirmed:
 closed, not open); every slow peer is closed within 15 seconds of connecting, however it dribbles; and after that
 Mail is answered again.
 """
@@ -85,7 +86,19 @@ def timed(program, address):
 
 def slow_peers(program, address, failed):
     peers = [Slow(address, index % 2 == 1) for index in range(PLACES - 1)]
-    answer, took = timed(program, address)
+    # Whoever renews the lease (the harness's keeper, once a second, for a moment each time) is Mail too and takes
+    # the last place while it is answered. A report that meets it is closed at once and asked again: what is held is
+    # that Mail has its answer within ANSWERED_WITHIN seconds of first asking, beside the slow peers.
+    began, asked = time.monotonic(), 0
+    while True:
+        answer, _ = timed(program, address)
+        asked += 1
+        took = time.monotonic() - began
+        if answer is not None or took > ANSWERED_WITHIN:
+            break
+        time.sleep(0.1)
+    if asked > 1:
+        print("NOTE %s: Mail's report beside %d slow peers was asked %d times (a renewal held the last place)" % (program, len(peers), asked))
     if not answer or answer.get("refused") is not None or took > ANSWERED_WITHIN:
         failed.append("%s: with %d slow peers connected Mail's report took %.1f s: %r" % (program, len(peers), took, answer and answer.get("refused")))
     served = took
