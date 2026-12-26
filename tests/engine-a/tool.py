@@ -143,10 +143,10 @@ def keys(revision, out):
         openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=" + subject,
                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
                 "-keyout", str(directory / "ca-key.pem"), "-out", str(directory / "ca.pem"))
-    def issued(ca, directory, name, usage):
+    def issued(ca, directory, name, usage, also=()):
         directory.mkdir(parents=True, exist_ok=True)
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name, "-keyout", str(directory / "key.pem"), "-out", str(directory / "request.pem"))
-        (directory / "extensions").write_text("subjectAltName=DNS:%s\nextendedKeyUsage=%s\nbasicConstraints=critical,CA:FALSE\n" % (name, usage))
+        (directory / "extensions").write_text("subjectAltName=%s\nextendedKeyUsage=%s\nbasicConstraints=critical,CA:FALSE\n" % (",".join("DNS:" + n for n in (name,) + tuple(also)), usage))
         openssl("x509", "-req", "-in", str(directory / "request.pem"), "-CA", str(ca / "ca.pem"), "-CAkey", str(ca / "ca-key.pem"), "-CAcreateserial",
                 "-days", "2", "-extfile", str(directory / "extensions"), "-out", str(directory / "cert.pem"))
         for used in ("request.pem", "extensions"):
@@ -155,9 +155,12 @@ def keys(revision, out):
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=mx.peer.test",
             "-keyout", str(out / "peer" / "key.pem"), "-out", str(out / "peer" / "cert.pem"))
     # The engine's own certificate, for the name the revision gives the server, from a test authority of this run:
-    # Mail verifies it as any client would.
+    # Mail verifies it as any client would. It also carries the two names under which the binding below says the
+    # transport and the store are reached on the engine's network: Mail's own mail client (src/net.rs) connects to
+    # the name of an approved destination and verifies the certificate for that same name, so a certificate for the
+    # host name alone would be refused there (PRD 0093, piece 8c-9).
     authority(out / "engine-ca", "mail-engine-a-test engine authority")
-    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth")
+    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth", ("postfix", "dovecot"))
     # The control link (PRD 0093 order step 8, 8c): a second authority of this run issues one certificate to each
     # agent and one to Mail. Each agent's operator secret holds its own key, its certificate and the authority's
     # certificate; Mail's binding holds its own. "stranger" is from the same authority under another name, and

@@ -396,6 +396,390 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
         "revisions": {"active": revisions.active.map(|r| r.revision), "target": revisions.target.map(|r| r.revision)}}));
 }
 
+/// The provider under which the operator of this run approves the engine's own store and submission as mail
+/// destinations of Mail's client (the egress document of `net::Policy`). Only this case uses it.
+const CLIENT_PROVIDER: &str = "engine-a-live";
+
+/// Whether Mail's IMAP client reaches a destination under a set of approved destinations: None, or why not.
+async fn reads_at(policy: &crate::net::Policy, provider: &str, endpoint: &crate::net::Endpoint, user: &str, secret: &Credential) -> Option<crate::net::Failure> {
+    match crate::imap::connect(policy, crate::imap::Login { provider, endpoint: endpoint.clone(), username: user, credential: secret }).await {
+        Ok(connection) => { crate::imap::logout(connection).await; None }
+        Err(failure) => Some(failure),
+    }
+}
+/// The same for Mail's submission client.
+async fn submits_at(policy: &crate::net::Policy, provider: &str, endpoint: &crate::net::Endpoint, user: &str, secret: &Credential) -> Option<crate::net::Failure> {
+    let hello = user.rsplit_once('@').map(|(_, domain)| domain).unwrap_or_default();
+    match crate::smtp::connect(policy, &crate::smtp::Login { provider, endpoint: endpoint.clone(), username: user, credential: secret, hello }).await {
+        Ok(connection) => { crate::smtp::quit(connection).await; None }
+        Err(failure) => Some(failure),
+    }
+}
+/// Asks for a synchronization of the account the way the route does (`accounts::sync_now`: the flag, then the wake)
+/// and waits until the worker (`sync::spawn`) has ended that pass and every pass it asked for itself. The account's
+/// status and status code afterwards.
+async fn synchronized(app: &crate::App, account: Uuid) -> (String, Option<String>) {
+    sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account).execute(&app.db).await.expect("the request for a synchronization");
+    app.wake.notify_waiters();
+    let waited = Instant::now();
+    loop {
+        let (requested, held, status, code): (bool, bool, String, Option<String>) = sqlx::query_as("SELECT sync_requested, sync_claim IS NOT NULL, status, status_code FROM account WHERE id=$1")
+            .bind(account).fetch_one(&app.db).await.expect("the account");
+        if !requested && !held { return (status, code) }
+        assert!(waited.elapsed() < Duration::from_secs(180), "Mail's synchronization of the account did not end: {status} {code:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+/// What Mail's cache holds of the messages with a subject: the message, its folder and the folder's role, its UID,
+/// seen, flagged, and the state of its body.
+type Cached = (Uuid, String, Option<String>, i64, bool, bool, String);
+async fn cached(db: &PgPool, account: Uuid, subject: &str) -> Vec<Cached> {
+    sqlx::query_as("SELECT m.id, f.name, f.role, m.uid, m.seen, m.flagged, m.body_state FROM message m JOIN folder f ON f.id=m.folder_id WHERE m.account_id=$1 AND m.subject=$2 ORDER BY m.id")
+        .bind(account).bind(subject).fetch_all(db).await.expect("Mail's cache")
+}
+/// Synchronizes until the cache holds the message with the subject, once.
+async fn arrived(app: &crate::App, account: Uuid, subject: &str) -> Cached {
+    let waited = Instant::now();
+    loop {
+        let (status, code) = synchronized(app, account).await;
+        assert_eq!((status.as_str(), &code), ("connected", &None), "a synchronization failed while {subject} was waited for");
+        let mut found = cached(&app.db, account, subject).await;
+        assert!(found.len() <= 1, "Mail's cache holds {subject} {} times", found.len());
+        if let Some(found) = found.pop() { return found }
+        assert!(waited.elapsed() < Duration::from_secs(120), "{subject} did not reach Mail's cache");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+/// Everything Mail's cache holds of the account: message, folder, validity, UID, seen, flagged, subject.
+async fn cache(db: &PgPool, account: Uuid) -> Vec<(Uuid, Uuid, i64, i64, bool, bool, String)> {
+    sqlx::query_as("SELECT id, folder_id, uidvalidity, uid, seen, flagged, subject FROM message WHERE account_id=$1 ORDER BY id").bind(account).fetch_all(db).await.expect("Mail's cache")
+}
+/// One connection of the account, as the service's routes open it (`messages::per_folder`), with the folder selected.
+async fn opened(app: &crate::App, account: &crate::accounts::Account, folder: &str) -> crate::imap::Connection {
+    let mut connection = crate::accounts::connect_imap(app, account).await.expect("Mail's client signs in to the hosted mailbox");
+    crate::imap::select(&mut connection, folder).await.expect("the folder is selected");
+    connection
+}
+/// A message to the synthetic peer, queued the way the service queues one that has no draft (`scheduling::submit`):
+/// the message and its copy from `mime::assemble`, the row, the wake. The delivery worker (`send::spawn`) does the rest.
+async fn queued(app: &crate::App, account: &crate::accounts::Account, subject: &str) -> Uuid {
+    let message_id = crate::drafts::new_message_id(&account.email);
+    let (from, to) = (account.sender(), [crate::mime::Mailbox { name: "Peer".into(), address: "peer@peer.test".into() }]);
+    let outgoing = crate::mime::Outgoing { from: &from, to: &to, cc: &[], bcc: &[], subject, html: "<p>A synthetic message from a hosted mailbox.</p>", message_id: &message_id,
+        in_reply_to: None, refs: &[], date: chrono::Utc::now().timestamp(), attachments: Vec::new(), extra_parts: Vec::new() };
+    let (raw, copy) = (crate::mime::assemble(&outgoing, false).expect("the message"), crate::mime::assemble(&outgoing, true).expect("its copy"));
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,copy,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued')")
+        .bind(&account.organization).bind(account.actor).bind(id).bind(account.id).bind(&message_id).bind(subject).bind(&account.email).bind(vec!["peer@peer.test".to_owned()])
+        .bind(&raw).bind(&copy).execute(&app.db).await.expect("the submission is queued");
+    app.wake.notify_waiters();
+    id
+}
+/// A submission's status, the state of its Sent copy, its error code, its attempts, and whether Mail still holds its content.
+async fn submission(db: &PgPool, id: Uuid) -> (String, String, Option<String>, i32, bool) {
+    sqlx::query_as("SELECT status, sent_copy, error_code, attempts, raw IS NOT NULL OR copy IS NOT NULL FROM submission WHERE id=$1").bind(id).fetch_one(db).await.expect("the submission")
+}
+/// Waits until the delivery worker has relayed the submission and the Sent-copy worker has found the copy it appended.
+/// A submission that failed, whose outcome is unknown or whose copy is missing fails the case. The attempts it took.
+async fn relayed_with_its_copy(db: &PgPool, id: Uuid, within: Duration) -> i32 {
+    let waited = Instant::now();
+    loop {
+        let (status, copy, code, attempts, _) = submission(db, id).await;
+        assert!(matches!(status.as_str(), "queued" | "sending" | "relayed"), "the submission ended as {status} ({code:?}) after {attempts} attempts");
+        assert!(matches!(copy.as_str(), "pending" | "appended" | "reconciled"), "the Sent copy ended as {copy}");
+        if status == "relayed" && copy == "reconciled" { return attempts }
+        assert!(waited.elapsed() < within, "the submission is {status} ({code:?}) and its Sent copy {copy} after {} s", waited.elapsed().as_secs());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+/// What the synthetic peer kept of mail with a subject: one record for each message it received.
+fn kept_by_the_peer(subject: &str) -> Vec<Value> {
+    let received = PathBuf::from(variable("FP_ENGINE_A_PEER")).join("received");
+    std::fs::read_dir(received).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok()).filter(|record| record["subject"] == subject).collect()
+}
+/// Waits for the peer to have the message, then says that it has it once, for the one recipient, from the member,
+/// with a DKIM signature of the hosted domain that verifies against the test resolver.
+async fn the_peer_has_it_signed_once(subject: &str, sender: &str, domain: &str) {
+    let waited = Instant::now();
+    while kept_by_the_peer(subject).is_empty() {
+        assert!(waited.elapsed() < Duration::from_secs(90), "the peer did not receive {subject}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // A second copy would follow the first at once or never: the case looks again at its end.
+    let kept = kept_by_the_peer(subject);
+    assert_eq!(kept.len(), 1, "the peer received {subject} {} times", kept.len());
+    assert_eq!((kept[0]["sender"].as_str(), &kept[0]["recipients"], kept[0]["dkim"]["result"].as_str(), kept[0]["dkim"]["domain"].as_str()),
+        (Some(sender), &json!(["peer@peer.test"]), Some("pass"), Some(domain)), "{}", kept[0]);
+}
+/// Whether each program runs, as its agent reports it: transport, store, filter. None: the agent did not answer.
+async fn programs(binding: &Binding) -> [Option<bool>; 3] { binding.reports().await.map(|state| state.map(|state| state.running)) }
+
+/// 8c-9, the first step of E-11. Mail's own client code against a hosted mailbox on the real engine: `net::Policy`
+/// (operator-approved destinations, the address rules, the certificate check), `imap` and `smtp` (the connections),
+/// `accounts::connect_imap` and `connect_smtp` (the sealed credential), the synchronization worker (`sync`), the
+/// delivery and Sent-copy workers (`send`), `messages::raw`, `folders::ensure_role`, `mime::assemble`.
+///
+/// No route turns a hosted mailbox into an account, and the case invents none. It writes the account row that
+/// `accounts::create` writes for a provider of the operator's document, after the same `Policy::admit` of both
+/// endpoints: the provider's endpoints are where the adapter says the mailbox is served (`imap_access`) and the
+/// transport's submission port, and the credential is the sealed one `Hosting::credential_issue` returned, which
+/// opens under the account's own identifiers when the account is the mailbox and its owner the mailbox's member.
+/// What stands in for Authorization is synthetic, as in every case here: `Admitted::synthetic` for the
+/// administrator, and for the member the `actor_access` row a verified request leaves (`member`), without which no
+/// worker touches the account. No route runs, so the check of each request is not exercised, and the changes a
+/// member asks for (flags, move, delete) are made with the client functions `messages::per_folder` calls, in its
+/// order, and read back through a synchronization.
+///
+/// Then Mail stops renewing (a switch that began and did not end) and every program stops when its lease is over:
+/// Mail's client must fail without a second way in, mark nothing as lost, and go on when the engine is back.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_loses_nothing_while_the_engine_is_stopped() {
+    use crate::net::{Endpoint, Failure, Policy, Security};
+    const DOMAIN: &str = "example.test";
+    const ADDRESS: &str = "olivia@example.test";
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    prepared(&engine).await;
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-client";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let owner = member(&db, organization).await;
+    // A domain whose signing key the test resolver publishes: the peer verifies the signature against it.
+    let (_, added) = hosting.domain_add(&who, DOMAIN).await.expect("the domain is added");
+    let verified = hosting.domain_verify(&who, &DnsProof::synthetic(DOMAIN)).await.expect("the domain is verified");
+    let key = hosting.dkim_set(&who, DOMAIN, Some("example-test-2026")).await.expect("the key is named");
+    let (mailbox, created) = hosting.mailbox_create(&who, ADDRESS, owner).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    for (what, change) in [("domain.add", added), ("domain.verify", verified), ("dkim.set", key), ("mailbox.create", created), ("credential.issue", issued.change)] {
+        assert_eq!(change.state, RevisionState::Active, "{what} was recorded as {change:?}");
+    }
+    let secret = sealer.open(&issued.sealed, organization, owner, mailbox.0).expect("the sealed credential opens");
+    let tag = Uuid::new_v4().simple().to_string()[..8].to_owned();
+
+    // Where the mailbox is served, as the adapter says it, and the transport's submission port: the two destinations.
+    let access = engine.imap_access(&checked(organization), mailbox).await.expect("where the mailbox is served");
+    assert!(access.tls && access.username == ADDRESS, "{access:?}");
+    let store = Endpoint { host: access.host.clone(), port: access.port, security: Security::Tls };
+    let transport = Endpoint { host: engine.binding.host(Program::Postfix).to_owned(), port: render::ports::SUBMISSION, security: Security::Starttls };
+    let authority = std::fs::read_to_string(Path::new(&variable("FP_ENGINE_A_BINDING")).join("engine-ca.pem")).expect("the authority of the engine's certificate");
+    // The operator's document: nothing, or the one provider with or without leave for a private address and with or
+    // without the authority of the run.
+    let destinations = |public: bool, approved: Option<(bool, Option<&str>)>| {
+        let providers: Vec<Value> = approved.into_iter().map(|(private, ca)| json!({"id": CLIENT_PROVIDER, "name": "The hosted mail of this run", "imap": store, "smtp": transport,
+            "ca": ca, "allowPrivate": private, "sentCopy": "append"})).collect();
+        Policy::load(json!({"allowPublicHosts": public, "providers": providers}).to_string().as_bytes()).expect("a document of approved destinations")
+    };
+    // The rules hold for the engine's own addresses as for any provider's. Each line: what the operator approved, what
+    // the store's client and the submission client got, and what they must get.
+    let approved = destinations(false, Some((true, Some(&authority))));
+    let wrong = Credential::from("synthetic-wrong-guess");
+    let elsewhere = Endpoint { port: render::ports::INBOUND, ..transport.clone() };
+    let mut rules = Vec::new();
+    for (what, policy, provider, to_store, to_transport, credential, expected) in [
+        ("nothing is approved", destinations(false, None), CLIENT_PROVIDER, &store, &transport, &secret, Some(Failure::Policy)),
+        ("only public servers of the member's choice are approved", destinations(true, None), "custom", &store, &transport, &secret, Some(Failure::Policy)),
+        ("the provider is approved without leave for a private address", destinations(false, Some((false, Some(&authority)))), CLIENT_PROVIDER, &store, &transport, &secret, Some(Failure::Policy)),
+        ("the provider is approved without the authority of its certificate", destinations(false, Some((true, None))), CLIENT_PROVIDER, &store, &transport, &secret, Some(Failure::Tls)),
+        ("another port of an approved host", destinations(false, Some((true, Some(&authority)))), CLIENT_PROVIDER, &elsewhere, &elsewhere, &secret, Some(Failure::Policy)),
+        ("the provider is approved and the secret is not the member's", destinations(false, Some((true, Some(&authority)))), CLIENT_PROVIDER, &store, &transport, &wrong, Some(Failure::Authentication)),
+        ("the provider is approved", destinations(false, Some((true, Some(&authority)))), CLIENT_PROVIDER, &store, &transport, &secret, None),
+    ] {
+        let got = (reads_at(&policy, provider, to_store, ADDRESS, credential).await, submits_at(&policy, provider, to_transport, ADDRESS, credential).await);
+        assert_eq!(got, (expected, expected), "{what}: the store's client and the submission client");
+        rules.push(json!({"approved": what, "client": expected.map_or("signed in", Failure::code)}));
+    }
+
+    // Mail as it runs, without its listener: the operator's destinations, the sealing key, the workers. Authorization
+    // is named and never asked, because no route is called.
+    let readiness = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key of the run");
+    let app = Arc::new(crate::App {
+        db: db.clone(),
+        authorization: fuzzypeanut_sdk::Client::new("https://authorization.invalid/", authority.as_bytes()).expect("a client that is never used"),
+        principal: "fp.workload.mail-live-case".into(),
+        readiness: ring::signature::Ed25519KeyPair::from_pkcs8(readiness.as_ref()).expect("the key"),
+        policy: approved,
+        sealer: Sealer::new(&[7; 32]).expect("a key"),
+        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        wake: tokio::sync::Notify::new(),
+        sending: crate::send::Limits::from_env(),
+        engine: Some(engine.clone() as Arc<dyn crate::engine::Engine>),
+    });
+    // The account row of `accounts::create`, for the operator's provider, after its two admissions.
+    let preset = app.policy.provider(CLIENT_PROVIDER).expect("the approved provider").clone();
+    assert!(app.policy.admit(CLIENT_PROVIDER, &preset.imap).is_ok() && app.policy.admit(CLIENT_PROVIDER, &preset.smtp).is_ok(), "the operator's provider is not admitted");
+    sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,
+        smtp_host,smtp_port,smtp_security,username,sealed_credential,sent_copy,status,retention_days) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'connected',NULL)")
+        .bind(organization).bind(owner).bind(mailbox.0).bind("Olivia").bind(ADDRESS).bind(CLIENT_PROVIDER)
+        .bind(&preset.imap.host).bind(preset.imap.port as i32).bind(preset.imap.security.as_str())
+        .bind(&preset.smtp.host).bind(preset.smtp.port as i32).bind(preset.smtp.security.as_str())
+        .bind(&access.username).bind(&issued.sealed).bind(preset.sent_copy.as_deref().unwrap_or("append")).execute(&db).await.expect("the account");
+    let actor = crate::Actor { organization: organization.to_owned(), id: owner, groups: Vec::new() };
+    let account = crate::accounts::owned(&app, &actor, mailbox.0).await.expect("the member's account");
+    crate::sync::spawn(app.clone());
+    crate::send::spawn(app.clone());
+
+    // 1. Synchronization: the folders of the empty mailbox, then what the peer delivered.
+    assert_eq!(synchronized(&app, account.id).await, ("connected".to_owned(), None), "the first synchronization");
+    let roles: Vec<String> = sqlx::query_scalar("SELECT role FROM folder WHERE account_id=$1 AND role IS NOT NULL ORDER BY role").bind(account.id).fetch_all(&db).await.expect("the folders");
+    assert_eq!(roles, ["drafts", "inbox", "junk", "sent", "trash"], "the standard folders of a hosted mailbox, as Mail's client lists them");
+    let subjects: Vec<String> = ["read", "move", "delete"].iter().map(|what| format!("E-11 {what} {tag}")).collect();
+    for subject in &subjects {
+        let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![ADDRESS.into()], message: message("peer@peer.test", subject) }).await.expect("the transport is reached");
+        assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
+    }
+    let mut delivered = Vec::new();
+    for subject in &subjects { delivered.push(arrived(&app, account.id, subject).await) }
+    assert!(delivered.iter().all(|found| !found.4 && !found.5), "new mail is seen or flagged in Mail's cache: {delivered:?}");
+    let filed_in: Vec<&str> = delivered.iter().map(|found| found.1.as_str()).collect();
+
+    // 2. Read, with the flags. The body comes through `messages::raw`, from the cache or from the store.
+    let read = delivered[0].clone();
+    let (located, raw) = crate::messages::raw(&app, &actor, read.0).await.expect("the message is read");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(located.uid == read.3 && text.contains(&format!("Subject: {}", subjects[0])) && text.contains("A synthetic message.") && text.contains(mailer::TOKEN), "what Mail read is not the message");
+    let mut connection = opened(&app, &account, &read.1).await;
+    let (by_move, exactly, condstore) = (connection.move_supported, connection.moves_exactly(), connection.condstore);
+    for change in ["+FLAGS.SILENT (\\Seen)", "+FLAGS.SILENT (\\Flagged)"] { crate::imap::store(&mut connection, &[read.3 as u32], change).await.expect("the flag is stored") }
+    crate::imap::logout(connection).await;
+    let flagged = arrived(&app, account.id, &subjects[0]).await;
+    assert_eq!((flagged.0, flagged.4, flagged.5), (read.0, true, true), "the store's flags after a synchronization: {flagged:?}");
+    let mut connection = opened(&app, &account, &read.1).await;
+    crate::imap::store(&mut connection, &[read.3 as u32], "-FLAGS.SILENT (\\Flagged)").await.expect("the flag is taken off");
+    crate::imap::logout(connection).await;
+    let unflagged = arrived(&app, account.id, &subjects[0]).await;
+    assert_eq!((unflagged.0, unflagged.4, unflagged.5), (read.0, true, false), "the store's flags after the flag was taken off: {unflagged:?}");
+    assert!(cached(&db, account.id, &subjects[1]).await.iter().chain(&cached(&db, account.id, &subjects[2]).await).all(|other| !other.4 && !other.5), "a flag reached another message");
+
+    // 3. Move to another folder, which Mail creates on the store the first time it is needed.
+    let archive = crate::folders::ensure_role(&app, &account, "archive").await.expect("the archive folder is created");
+    let moving = delivered[1].clone();
+    assert_ne!(moving.1, archive);
+    let mut connection = opened(&app, &account, &moving.1).await;
+    crate::imap::move_to(&mut connection, &[moving.3 as u32], &archive, crate::imap::Removal::Mailbox, || async { Ok::<(), Failure>(()) }).await.expect("the message is moved");
+    crate::imap::logout(connection).await;
+    let moved = arrived(&app, account.id, &subjects[1]).await;
+    assert_eq!((moved.1.as_str(), moved.2.as_deref(), moved.4), (archive.as_str(), Some("archive"), false), "where the moved message is in Mail's cache: {moved:?}");
+
+    // 4. Delete: these messages and no others.
+    let deleting = delivered[2].clone();
+    let mut connection = opened(&app, &account, &deleting.1).await;
+    crate::imap::expunge(&mut connection, &[deleting.3 as u32]).await.expect("the message is deleted");
+    crate::imap::logout(connection).await;
+    assert_eq!(synchronized(&app, account.id).await, ("connected".to_owned(), None));
+    assert!(cached(&db, account.id, &subjects[2]).await.is_empty(), "the deleted message is still in Mail's cache");
+    let left: Vec<String> = cache(&db, account.id).await.into_iter().map(|row| row.6).collect();
+    assert!(left.len() == 2 && left.contains(&subjects[0]) && left.contains(&subjects[1]), "after one message was deleted Mail's cache holds {left:?}");
+
+    // 5. A message through the submission listener: relayed once, signed for the hosted domain when the peer has it,
+    // and its copy in Sent once, appended by Mail (the transport keeps none) and found again by its Message-ID.
+    let first = format!("E-11 sent {tag}");
+    let sent = queued(&app, &account, &first).await;
+    let attempts = relayed_with_its_copy(&db, sent, Duration::from_secs(120)).await;
+    assert_eq!(attempts, 1, "the submission took {attempts} attempts with the engine running");
+    assert!(!submission(&db, sent).await.4, "Mail still holds the content of a message whose copy is in Sent");
+    the_peer_has_it_signed_once(&first, ADDRESS, DOMAIN).await;
+    let copy = arrived(&app, account.id, &first).await;
+    assert_eq!((copy.2.as_deref(), copy.4), (Some("sent"), true), "the Sent copy in Mail's cache: {copy:?}");
+
+    // 6. Mail stops renewing, as while a switch is under way, and nothing puts a revision in force: every program
+    // stops when its lease is over. Nothing of the engine answers Mail's client for as long as that lasts.
+    let before = cache(&db, account.id).await;
+    assert_eq!(before.len(), 3, "{before:?}");
+    keeping.abort();
+    let renewed = engine.binding.lease.suspend().expect("a revision was renewed");
+    let stopping = Instant::now();
+    while programs(&engine.binding).await != [Some(false); 3] {
+        assert!(stopping.elapsed() < Duration::from_secs(30), "the programs still run {} s after Mail stopped renewing: {:?}", stopping.elapsed().as_secs(), programs(&engine.binding).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (stopped_after, down) = (stopping.elapsed(), Instant::now());
+    // The synchronization fails as a server that is not there, not as refused credentials (which would ask the member
+    // for a new secret and pause the account), and takes nothing out of the cache.
+    let (status, code) = synchronized(&app, account.id).await;
+    assert!(status == "error" && code.as_deref().is_some_and(|code| code != Failure::Authentication.code() && code != Failure::Policy.code()), "the account after a synchronization without the store: {status} {code:?}");
+    assert_eq!(cache(&db, account.id).await, before, "a synchronization without the store changed Mail's cache");
+    // A member's change has nowhere to go and changes nothing; what was read before is still read, from the cache.
+    let unreachable = crate::accounts::connect_imap(&app, &account).await.err().expect("Mail's client signed in to a store that does not run");
+    assert!(!matches!(unreachable, Failure::Authentication | Failure::Policy), "{unreachable:?}");
+    let (_, again) = crate::messages::raw(&app, &actor, read.0).await.expect("a message Mail had read is read while the store is stopped");
+    assert_eq!(again, raw);
+    // A message sent now waits: not relayed, not failed, not of unknown outcome, and no copy is claimed.
+    let second = format!("E-11 sent while stopped {tag}");
+    let waiting = queued(&app, &account, &second).await;
+    let tried = Instant::now();
+    let held_back = loop {
+        let (status, copy, code, attempts, held) = submission(&db, waiting).await;
+        assert!(matches!(status.as_str(), "queued" | "sending") && copy == "pending" && held, "a submission without the transport is {status} ({code:?}), its copy {copy}");
+        if status == "queued" && attempts >= 1 { break code }
+        assert!(tried.elapsed() < Duration::from_secs(60), "the delivery worker did not try the submission");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(held_back.as_deref().is_some_and(|code| code != Failure::Authentication.code()), "why the submission waits: {held_back:?}");
+    assert!(kept_by_the_peer(&second).is_empty(), "the peer has a message that was sent while the transport did not run");
+    let status: String = sqlx::query_scalar("SELECT status FROM account WHERE id=$1").bind(account.id).fetch_one(&db).await.expect("the account");
+    assert_eq!(status, "error", "the account while the engine is stopped");
+    // For at least the 5 seconds of the bound, with every program still stopped at their end.
+    tokio::time::sleep(Duration::from_secs(5).saturating_sub(down.elapsed())).await;
+    assert_eq!(programs(&engine.binding).await, [Some(false); 3], "a program ran again although Mail renews nothing");
+    assert_eq!(cache(&db, account.id).await, before, "Mail's cache changed while the engine was stopped");
+    let down_for = down.elapsed();
+
+    // 7. Mail renews its revision again, and the client goes on by itself: the same messages under the same
+    // identifiers, mail that arrives afterwards, and the message that waited, once. The stop above took the renewed
+    // revision away by hand, where the adapter does it only inside a switch that it then finishes as a pending
+    // revision; with nothing pending the adapter has nothing to finish (`ready`), so the case gives back exactly
+    // what it took, as a switch does that changed nothing (`Binding::switch`). The renewals start the programs.
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let returning = Instant::now();
+    engine.binding.grant(renewed.0, &renewed.1);
+    prepared(&engine).await;
+    while programs(&engine.binding).await != [Some(true); 3] {
+        assert!(returning.elapsed() < Duration::from_secs(120), "the programs do not run again: {:?}", programs(&engine.binding).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let back_after = returning.elapsed();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let (status, code) = synchronized(&app, account.id).await;
+        if status == "connected" { break }
+        assert!(status == "error" && returning.elapsed() < Duration::from_secs(180), "the account does not synchronize again: {status} {code:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(cache(&db, account.id).await, before, "what Mail's cache holds after the engine came back is not what it held before");
+    let later = format!("E-11 after {tag}");
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![ADDRESS.into()], message: message("peer@peer.test", &later) }).await.expect("the transport is reached");
+    assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
+    arrived(&app, account.id, &later).await;
+    // The worker tries the message that waited again at the time it set itself (two minutes after the first failure).
+    let attempts = relayed_with_its_copy(&db, waiting, Duration::from_secs(360)).await;
+    the_peer_has_it_signed_once(&second, ADDRESS, DOMAIN).await;
+    let copy = arrived(&app, account.id, &second).await;
+    assert_eq!((copy.2.as_deref(), copy.4), (Some("sent"), true), "the Sent copy of the message that waited: {copy:?}");
+    // At the end: each message once at the peer and once in Sent, and everything from before still there.
+    assert_eq!(synchronized(&app, account.id).await, ("connected".to_owned(), None));
+    for subject in [&first, &second] {
+        assert_eq!((kept_by_the_peer(subject).len(), cached(&db, account.id, subject).await.len()), (1, 1), "{subject}: at the peer, and in Sent");
+    }
+    let end = cache(&db, account.id).await;
+    assert!(before.iter().all(|row| end.contains(row)) && end.len() == before.len() + 2, "Mail's cache at the end: {end:?}");
+    let unknown: i64 = sqlx::query_scalar("SELECT count(*) FROM submission WHERE account_id=$1 AND status <> 'relayed'").bind(account.id).fetch_one(&db).await.expect("the submissions");
+    assert_eq!(unknown, 0, "a submission is not relayed at the end");
+    keeping.abort();
+    let ms = |time: Duration| time.as_millis() as u64;
+    result("client", &json!({"provider": {"imap": store, "smtp": transport, "allowPrivate": true, "authority": "the engine authority of the run"}, "rules": rules,
+        "folders": roles, "deliveredTo": filed_in, "server": {"move": by_move, "exactRemoval": exactly, "condstore": condstore}, "archive": archive,
+        "sent": {"attempts": 1, "copy": "appended by Mail, then found by its Message-ID", "signedFor": DOMAIN},
+        "stopped": {"revisionRenewedBefore": renewed.0, "programsStoppedAfterMs": ms(stopped_after), "stoppedForAtLeastMs": ms(down_for), "account": {"status": "error", "code": code},
+            "client": unreachable.code(), "cacheUnchanged": true, "submission": {"status": "queued", "code": held_back}},
+        "back": {"programsRunAfterMs": ms(back_after), "synchronizationsUntilConnected": tries, "cacheAsBefore": true, "waitingSubmissionAttempts": attempts, "relayedOnce": true}}));
+}
+
 fn base(binding: &Binding) -> Revision {
     render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits: generous(), sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("an empty installation renders")
 }
