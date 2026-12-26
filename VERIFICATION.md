@@ -463,6 +463,16 @@ Every hosting row carries its organization, every primary key starts with it, an
 
 `tests/run.sh` also checks that all eighteen ran, that the runtime role can not drop a hosting table, a key or a reference between organizations' rows, or the audit column, and its existing checks at the end (append-only audit, no content in any audit record) now cover the hosting records too. The existing phases are unchanged.
 
+**Review of pull request 50, item 2 (2026-12-26): the ledger.** The rule and what is not shown are in the [PRD](prds/Todo/0093-mail-hosting-engines.md#order), step 8, "Third review". Run on the commit that changed the code, on Linux AMD64:
+
+| Check | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0. Mail's unit tests: 84 passed, 33 ignored; the agent's: 9 passed. Two earlier attempts failed: one when the builder lost an intermediate image ("unable to find image") after the tests had not yet run, one at a compile error in a new test. |
+| `bash tests/compat.sh pinned service` | exit 0, 186 lines of PASS, among them the hosting state line, which `tests/run.sh` prints only when all eighteen PostgreSQL tests ran and passed. One attempt before it failed while building the image, at the same "unable to find image", before any test. |
+| `bash tests/parity.sh --no-reproduce`, `bash tests/dco.sh` | each exit 0. |
+
+Not run: `bash tests/engine-a.sh` and anything under `tests/engine-a/` (so nothing of this against Engine A), the browser and performance suites, `tests/engine.sh`, `tests/engine-render.sh`, `tools/licenses.sh` (no dependency changed), the Release workflow, anything on ARM64.
+
 While this was written, six planted defects were each caught by one of these tests: a diagnosis and a mailbox looked up without the organization, a revocation counted as confirmed without the engine, a second audit record, an engine's "active" believed without its status, and a change written outside the transaction before the engine was asked (that one made the run hang, and was stopped by hand, instead of failing an assertion).
 
 **Not verified.**
