@@ -249,6 +249,20 @@ bash "$harness" probe start partial probe-account-partial.json
 live a_rollout_that_reaches_only_some_programs_defers_the_whole_server_until_it_is_complete
 bash "$harness" probe stop partial
 echo "PASS a rollout that reached one program (the filter cut off the test network) and one that reached two (the transport cut off): Mail reported the revision as pending and renewed nothing, deferred the mail it was handed, and within 5 seconds of the first program's switch no program took work; with the workload back Mail put the revision in force everywhere by itself, and every deferred message was delivered: $(value partial) (E-28, E-8: deferral for the whole server, the restrictive reading)"
+# E-8 and E-28, a setting probed every 200 ms: the blocked senders of each level, in an undisturbed rollout (48 seconds
+# in the hosted run of 72d052c) and with the rollout stopped after the first program for two levels and after the
+# second for the third (three rollouts, about 100 seconds each in that run, in which the third failed). The second case stops every program by the lease while
+# the transport may hold mail it took a moment before, so the queue is flushed while it runs.
+live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
+echo "PASS a sender newly blocked at the server's, an organization's and a member's level, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
+( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+flusher=$!
+live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+kill "$flusher" 2>/dev/null || true
+wait "$flusher" 2>/dev/null || true
+flusher=
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS the same probe with the rollout stopped after the first program (the filter cut off the test network) and after the second (the transport cut off), for each level: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, Mail deferred what it was handed and as many messages were delivered afterwards, and once the revision was in force everywhere the sender's mail was filed in Junk (E-8, E-28, Compose). For how long each program was stopped by its lease and what the probe got meanwhile is in the result; that outage is the deferral and is not counted as the setting at work: $(value e8-partial)"
 # E-7: the live case asks for an agent to be killed by leaving a file (kill-PART, above).
 live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
