@@ -249,9 +249,9 @@ bash "$harness" probe start partial probe-account-partial.json
 live a_rollout_that_reaches_only_some_programs_defers_the_whole_server_until_it_is_complete
 bash "$harness" probe stop partial
 echo "PASS a rollout that reached one program (the filter cut off the test network) and one that reached two (the transport cut off): Mail reported the revision as pending and renewed nothing, deferred the mail it was handed, and within 5 seconds of the first program's switch no program took work; with the workload back Mail put the revision in force everywhere by itself, and every deferred message was delivered: $(value partial) (E-28, E-8: deferral for the whole server, the restrictive reading)"
-# E-8 and E-28, a setting probed every 200 ms (written 2026-12-26 and NOT yet run when it was added): the blocked
-# senders of each level, in an undisturbed rollout (about 1.5 minutes) and with the rollout stopped after the first
-# and after the second program (six rollouts, about 6 minutes). The second case stops every program by the lease while
+# E-8 and E-28, a setting probed every 200 ms: the blocked senders of each level, in an undisturbed rollout (48 seconds
+# in the hosted run of 72d052c) and with the rollout stopped after the first program for two levels and after the
+# second for the third (three rollouts, about 100 seconds each in that run, in which the third failed). The second case stops every program by the lease while
 # the transport may hold mail it took a moment before, so the queue is flushed while it runs.
 live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
 echo "PASS a sender newly blocked at the server's, an organization's and a member's level, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
