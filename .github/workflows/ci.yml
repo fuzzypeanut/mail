@@ -84,7 +84,10 @@ jobs:
 
   engine:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Measured on 2026-12-26: 33 min 47 s for the whole job (Compose and K3s) on the hosted runner, with 45 as the
+    # limit, and the pieces still to be joined add about 11 minutes. The next step is two jobs, Compose and K3s, not
+    # a higher limit (VERIFICATION.md).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -121,8 +124,6 @@ jobs:
         # beside it. Test code only, on AMD64 only. Not run here: the capability measurement (--measure).
         run: bash tests/engine-a.sh --helm
 
-  # The required check. A job may be skipped only on a pull request; in the queue every job must pass. It reads the
-  # result of each needed job, whatever the size of its matrix.
   transcripts:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
