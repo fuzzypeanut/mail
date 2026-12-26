@@ -15,7 +15,9 @@ use super::{*, double::{Double, Fault, SPAM_PATTERN}};
 pub const FIXTURES: &str = include_str!("fixtures.json");
 /// Each published version of the definition with the SHA-256 of `contract.json`. An entry is never edited: a change
 /// to the definition is a new version and a new line.
-const LOCKED: [(&str, &str); 1] = [("1.0.0", "7d129f346b974697caa6835e5b985638eab961215c01941eaaedf7c4792d9fdf")];
+/// 1.1.0 (provisional, 2026-12-26): the tenth refusal, `too_large`, for values that are each valid and together more
+/// than an engine can hold. Nothing else changed.
+const LOCKED: [(&str, &str); 2] = [("1.0.0", "7d129f346b974697caa6835e5b985638eab961215c01941eaaedf7c4792d9fdf"), ("1.1.0", "9f681989ecd3dfa6951a9f49b7b38019c5d109ea36aa8cadcccd1dd3af6f1edc")];
 
 /// What the fixtures observe without asking the engine's own opinion: the mailbox itself and the server mail left for.
 /// For Engine A this is an IMAP read of the mailbox and the synthetic peer.
@@ -336,7 +338,7 @@ fn the_definition_is_one_versioned_file_that_matches_the_interface() {
     assert_eq!(calls.len(), answers.len());
     for call in &calls { assert!(definition["shapes"].get(answers[*call].as_str().unwrap()).is_some(), "{call}") }
     let all = [Refusal::Unsupported, Refusal::Invalid, Refusal::NotFound, Refusal::Conflict, Refusal::Disabled, Refusal::UnknownRecipient, Refusal::SenderNotOwned,
-        Refusal::Deferred, Refusal::Unavailable];
+        Refusal::Deferred, Refusal::Unavailable, Refusal::TooLarge];
     assert_eq!(definition["refusals"], json!(all));
     for refusal in all { assert!(!refusal.message().is_empty()) }
 }

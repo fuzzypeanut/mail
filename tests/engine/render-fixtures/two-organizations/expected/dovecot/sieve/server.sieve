@@ -12,7 +12,12 @@ if anyof (
   "*.all-levels.test",
   "*.blocked-server.test"
  ],
- allof (exists "from", not address :matches :domain "from" "*"),
+ allof (exists "from", not address :matches :domain "from" "*", header :matches "from" [
+  "*@*all-levels.test*",
+  "*@*blocked-server.test*",
+  "*o\"quote\\\\slash@blocked-server.test*",
+  "*pest@blocked-server.test*"
+ ]),
  address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_server";

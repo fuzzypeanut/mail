@@ -1,5 +1,5 @@
 {
- "contract": "1.0.0",
+ "contract": "1.1.0",
  "about": "Contract fixtures of the engine interface (PRD 0093 E-2). They run against the test double now, and unchanged against Engine A and each native part later. Scenarios run in order against one fresh engine. Synthetic names under .test only. '$name' in a step's input is a value kept by an earlier step, and '$spam' is the filter's standard test pattern.",
  "actors": {
   "first": {
@@ -2000,7 +2000,7 @@
      "call": "status.read",
      "with": {},
      "gives": {
-      "interface": "1.0.0",
+      "interface": "1.1.0",
       "healthy": true,
       "pendingRevision": null
      }
@@ -2010,7 +2010,7 @@
      "call": "status.read",
      "with": {},
      "gives": {
-      "interface": "1.0.0",
+      "interface": "1.1.0",
       "healthy": true,
       "pendingRevision": null
      }
@@ -2020,7 +2020,7 @@
      "call": "status.read",
      "with": {},
      "gives": {
-      "interface": "1.0.0"
+      "interface": "1.1.0"
      }
     },
     {

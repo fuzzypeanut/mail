@@ -11,7 +11,11 @@ if anyof (
   "*.all-levels.test",
   "*.spam.personal.test"
  ],
- allof (exists "from", not address :matches :domain "from" "*"),
+ allof (exists "from", not address :matches :domain "from" "*", header :matches "from" [
+  "*@*all-levels.test*",
+  "*pest@personal.test*",
+  "*@*spam.personal.test*"
+ ]),
  address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_personal";

@@ -51,8 +51,9 @@ helper() { # tests/engine-a/tool.py with its arguments, without a network
 definition=(-f "$state/generated/compose.yaml")
 [ -z "${ENGINE_A_OVERRIDE:-}" ] || definition+=(-f "$ENGINE_A_OVERRIDE")
 compose() { docker compose -p "$id" "${definition[@]}" --profile engine-a "$@"; }
-containers() { # containers transport|store|filter|all
+containers() { # containers transport|store|filter|all, and for stop and start also resolver (the test resolver)
   case $1 in
+    resolver) echo "$dns" ;;
     transport) workload postfix ;;
     store) workload dovecot ;;
     filter) workload rspamd ;;

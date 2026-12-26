@@ -375,8 +375,25 @@ def filter_down():
     return out
 
 
+@case("without-the-resolver-mail-is-deferred")
+def resolver_down():
+    """Run by the runner while the test resolver is stopped, after a case that delivered to the same domain: mail the
+    peer signs for its own domain, which is filed nowhere while the resolver answers, is answered with a temporary
+    error at the end of the message and reaches neither the inbox nor Junk. The loss of the resolver defers mail;
+    it does not file it."""
+    subject = f"smoke-noresolver-{TAG}"
+    sent = peer_sends([OLIVIA[0]], subject, wait=90)
+    expect(sent.get("remembered") is True, f"the peer still got an answer from the resolver, or had no address to use: {sent}")
+    expect(not (sent["stage"] == "end-of-data" and sent["code"] == 250), f"mail was accepted while no lookup was answered: {sent}")
+    expect(sent["stage"] == "end-of-data" and 400 <= (sent["code"] or 0) < 500, f"the peer was not answered with a temporary error at the end of the message: {sent}")
+    time.sleep(3)
+    for folder in ("INBOX", "Junk"):
+        expect(copies(OLIVIA, subject, folder=folder, wait=0) == 0, f"mail reached {folder} while no lookup was answered")
+    return {"stage": sent["stage"], "code": sent["code"], "subject": subject}
+
+
 # Cases that need the runner to change the harness first are run by name only.
-BY_NAME_ONLY = {"without-the-filter-mail-is-deferred"}
+BY_NAME_ONLY = {"without-the-filter-mail-is-deferred", "without-the-resolver-mail-is-deferred"}
 names = sys.argv[1:] or [n for n in CASES if n not in BY_NAME_ONLY]
 unknown = [n for n in names if n not in CASES]
 if unknown: sys.exit("unknown case: " + ", ".join(unknown) + "\nknown: " + ", ".join(CASES))

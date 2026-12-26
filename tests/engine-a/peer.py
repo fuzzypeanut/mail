@@ -132,19 +132,31 @@ def reply(f):
             return (int(line[:3]) if line[:3].isdigit() else 0), lines
 
 
+REMEMBERED = {}   # the last address the test resolver gave for the exchanger of a domain
+
+
 def deliver(request):
     """One SMTP session to the MX of the first recipient's domain, with every recipient of the request."""
     sender, recipients, subject = request["sender"], request["recipients"], request["subject"]
     out = {"subject": subject, "stage": "resolve", "code": None, "recipients": {}}
-    rcode, exchangers = dkim.lookup(recipients[0].split("@")[1], "MX", resolver)
-    out["mx"] = sorted(exchangers)
-    if not exchangers:
-        return out
-    host = sorted(exchangers)[0][1]
-    rcode, addresses = dkim.lookup(host, "A", resolver)
+    domain = recipients[0].split("@")[1]
+    try:
+        rcode, exchangers = dkim.lookup(domain, "MX", resolver)
+        out["mx"] = sorted(exchangers)
+        if not exchangers:
+            return out
+        host = sorted(exchangers)[0][1]
+        rcode, addresses = dkim.lookup(host, "A", resolver)
+    except OSError:
+        # The test resolver does not answer (the runner took it away): the address it gave for this domain before,
+        # and no other. Without one the request fails as it did.
+        if domain not in REMEMBERED:
+            raise
+        addresses, out["remembered"] = [REMEMBERED[domain]], True
     out["address"] = addresses[:1]
     if not addresses:
         return out
+    REMEMBERED[domain] = addresses[0]
     s = socket.create_connection((addresses[0], target_port), timeout=30)
     f = s.makefile("rwb", 0)
     def cmd(line):

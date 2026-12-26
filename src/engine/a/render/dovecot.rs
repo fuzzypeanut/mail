@@ -21,6 +21,7 @@
 //!   harness of piece 8d). The two paths are fixed text of the template for the pinned AMD64 image; no value reaches
 //!   them, and the check of the rendered configuration refuses any other executable.
 
+use std::{collections::BTreeMap, sync::OnceLock};
 use super::{Plan, Program, RenderError, SCRIPT_BYTES, STORE_USER, Tree, paths, ports, rspamd::SPAM_HEADER};
 
 /// The keyword each level leaves on a message it filed, and the one the spam verdict leaves.
@@ -55,79 +56,182 @@ pub(super) fn sieve_string(value: &str) -> Result<String, RenderError> {
 
 /// The full stops other than the ASCII one that IDNA reads as a full stop.
 const MAPPED_STOPS: [&str; 3] = ["\u{3002}", "\u{ff0e}", "\u{ff61}"];
-/// The most places of a name before the @ whose letter is written in both cases, in every combination.
-const CASED_PLACES: usize = 4;
+/// The most spellings of one name before the @ that are written out one by one. A name with more is written as one
+/// test for each of its letters instead (`Spelled::Places`).
+const SPELLINGS_MOST: usize = 16;
+/// The most spellings of one domain's letters outside ASCII that are written out. A domain with more is written in
+/// lower case and with all of them as capitals.
+const DOMAIN_SPELLINGS_MOST: usize = 4;
+
+/// For a letter, every other character outside ASCII that Mail's comparison lowers to it (`str::to_lowercase`, as
+/// `blocking` uses it): its capital, and signs such as the Kelvin sign for k. The store's comparison ignores case
+/// for the ASCII letters only, so these are the spellings a script has to name itself.
+fn lowered_to(letter: char) -> &'static [char] {
+    static TABLE: OnceLock<BTreeMap<char, Vec<char>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table: BTreeMap<char, Vec<char>> = BTreeMap::new();
+        for other in '\u{80}'..=char::MAX {
+            let mut lower = other.to_lowercase();
+            if let (Some(first), None) = (lower.next(), lower.next()) { if first != other { table.entry(first).or_default().push(other) } }
+        }
+        table
+    });
+    table.get(&letter).map_or(&[], Vec::as_slice)
+}
+
+/// One place of a name: the text the entry holds there, then every other text Mail lowers to it.
+fn places(text: &str, ascii: bool) -> Vec<Vec<String>> {
+    let (mut places, mut letters) = (Vec::new(), text.chars().peekable());
+    while let Some(letter) = letters.next() {
+        // The one capital that lowers to two characters: the dotted capital I, to i and a combining dot.
+        if ascii && letter == 'i' && letters.peek() == Some(&'\u{307}') {
+            letters.next();
+            places.push(vec!["i\u{307}".to_owned(), "\u{130}".to_owned()]);
+            continue;
+        }
+        let mut spellings = vec![letter.to_string()];
+        if ascii || !letter.is_ascii() { spellings.extend(lowered_to(letter).iter().map(char::to_string)) }
+        // A capital sigma at the end of a word is lowered to the final form, which is no capital's own lower case.
+        if letter == '\u{3c2}' { spellings.push("\u{3a3}".to_owned()) }
+        places.push(spellings);
+    }
+    places
+}
+
+/// Every combination of the places' spellings, the entry's own first, or None when there are more than `most`.
+fn combinations(places: &[Vec<String>], most: usize) -> Option<Vec<String>> {
+    let count = places.iter().try_fold(1usize, |count, place| count.checked_mul(place.len()).filter(|count| *count <= most))?;
+    Some((0..count).map(|mut index| places.iter().map(|place| { let chosen = &place[index % place.len()]; index /= place.len(); chosen.as_str() }).collect()).collect())
+}
 
 /// The spellings of an entry's domain that the store compares. Mail stores a domain in its ASCII form
 /// (`blocking::entry`). The pinned store reads the domain of a From address through IDNA into its Unicode form, in
 /// lower case and with mapped letters and full stops replaced, and it keeps the domain as it was written when that
 /// conversion fails. So both forms are written: the Unicode form for a domain the store could convert, the ASCII form
 /// for one it could not. A domain without an international label has one spelling.
-fn domain_spellings(domain: &str) -> Result<Vec<String>, RenderError> {
+///
+/// The second list is for a domain the store kept as written, where a capital outside ASCII is still a capital: the
+/// Unicode form with those letters as capitals, in every mixture for up to `DOMAIN_SPELLINGS_MOST` spellings and
+/// beyond that with all of them as capitals. Each is a spelling that IDNA converts to the entry.
+fn domain_spellings(domain: &str) -> Result<(Vec<String>, Vec<String>), RenderError> {
     // Letters, digits, hyphens and dots, so a pattern made of it holds exactly the wildcard the template writes.
     if !domain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) { return Err(RenderError::Invalid("blocked sender")) }
     let mut spellings = vec![domain.to_owned()];
     let (unicode, converted) = idna::domain_to_unicode(domain);
     // The Unicode form is letters of other alphabets and the same ASCII characters. Anything else is not written.
-    let plain = unicode.chars().all(|c| if c.is_ascii() { c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-') } else { !c.is_control() && !c.is_whitespace() });
-    if converted.is_ok() && plain && unicode != domain { spellings.push(unicode) }
-    Ok(spellings)
+    let plain = |text: &str| text.chars().all(|c| if c.is_ascii() { c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-') } else { !c.is_control() && !c.is_whitespace() });
+    if converted.is_err() || !plain(&unicode) || unicode == domain { return Ok((spellings, Vec::new())) }
+    let places = places(&unicode, false);
+    let written = combinations(&places, DOMAIN_SPELLINGS_MOST).unwrap_or_else(|| vec![unicode.clone(), places.iter().map(|place| place.get(1).unwrap_or(&place[0]).as_str()).collect()]);
+    let capitals = written.into_iter().filter(|spelling| *spelling != unicode && plain(spelling) && idna::domain_to_ascii(spelling).is_ok_and(|ascii| ascii == domain)).collect();
+    spellings.push(unicode);
+    Ok((spellings, capitals))
 }
 
-/// The spellings of the name before the @. Mail compares it in lower case, in every alphabet. The store's comparison
-/// ignores case for ASCII letters only, so each other letter that has one capital is written in both cases: every
-/// combination for up to `CASED_PLACES` such letters, and beyond that the name in lower case and with all of them
-/// as capitals.
-fn local_spellings(local: &str) -> Vec<String> {
-    let capital = |c: char| {
-        if c.is_ascii() { return None }
-        let mut upper = c.to_uppercase();
-        let (first, more) = (upper.next()?, upper.next());
-        let mut back = first.to_lowercase();
-        (more.is_none() && first != c && back.next() == Some(c) && back.next().is_none()).then_some(first)
-    };
-    let letters: Vec<(char, Option<char>)> = local.chars().map(|c| (c, capital(c))).collect();
-    let places = letters.iter().filter(|(_, capital)| capital.is_some()).count();
-    let spelled = |choose: &dyn Fn(usize) -> bool| {
-        let mut place = 0;
-        letters.iter().map(|(c, capital)| match capital {
-            Some(capital) => { place += 1; if choose(place - 1) { *capital } else { *c } }
-            None => *c,
-        }).collect::<String>()
-    };
-    if places > CASED_PLACES { return vec![spelled(&|_| false), spelled(&|_| true)] }
-    (0..1usize << places).map(|bits| spelled(&|place| bits >> place & 1 == 1)).collect()
+/// How the name before the @ is written.
+enum Spelled {
+    /// Every spelling Mail lowers to the entry, each compared whole.
+    Each(Vec<String>),
+    /// Too many for that. `shape` is the name as a pattern in which each letter that has several spellings of the same
+    /// length is any bytes of that length; `pins` gives, for each such letter, a pattern for each spelling that holds
+    /// it at its place and anything before and after. A name matches all of them exactly when it is one of the
+    /// spellings. `both` is the name in lower case and with every such letter as a capital, for a header the store
+    /// finds no address in.
+    Places { shape: String, pins: Vec<Vec<String>>, both: Vec<String> },
+}
+
+/// A text as a pattern that matches only itself.
+fn literal(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '\\') { pattern.push('\\') }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// The spellings of the name before the @. Mail compares it in lower case, in every alphabet (`blocking`). The
+/// store's comparison ignores case for ASCII letters only, so every other character Mail lowers to a letter of the
+/// name is written too: all combinations while they are at most `SPELLINGS_MOST`, each kept only if Mail does lower
+/// it to the entry. Beyond that the name is written place by place, which needs spellings of one length: a spelling
+/// of another length (the Kelvin sign for k, the dotted capital I) is then not written.
+fn local_spellings(local: &str) -> Spelled {
+    let places = places(local, true);
+    if let Some(spellings) = combinations(&places, SPELLINGS_MOST) {
+        return Spelled::Each(spellings.into_iter().filter(|spelling| spelling == local || spelling.to_lowercase() == local).collect())
+    }
+    let (mut shape, mut pins, mut offset) = (String::new(), Vec::new(), 0);
+    let (mut lower, mut capitals) = (String::new(), String::new());
+    for place in &places {
+        let own = &place[0];
+        let same: Vec<&String> = place.iter().filter(|spelling| spelling.len() == own.len()).collect();
+        lower.push_str(own);
+        capitals.push_str(same.get(1).copied().unwrap_or(own));
+        if same.len() > 1 {
+            shape.push_str(&"?".repeat(own.len()));
+            pins.push(same.iter().map(|spelling| format!("{}{}*", "?".repeat(offset), literal(spelling))).collect());
+        } else {
+            shape.push_str(&literal(own));
+        }
+        offset += own.len();
+    }
+    Spelled::Places { shape, pins, both: vec![lower, capitals] }
 }
 
 /// The test of one list: an address entry matches that sender, a domain entry matches the domain and every name below
 /// it, as Mail's own matching does (`blocking`, PRD 0067 B-1; the table of tests/engine/render-fixtures/blocked-matching
 /// is run against both).
 ///
-/// Where the store can not read a sender as Mail does, a list that is not empty takes the sender as blocked, which is
-/// the more restrictive reading (PRD 0093 files such mail in Junk and loses nothing): a From header in which the store
-/// finds no address, such as one whose domain ends in the root dot, and a domain that still holds a mapped full stop,
-/// which the store's conversion would have replaced had it succeeded.
+/// A From header in which the store finds no address, such as one whose domain ends in the root dot, is compared as
+/// text: it is blocked when it holds an entry's address, or an entry's domain anywhere after an @. One pattern for each
+/// spelling is all a list of the longest entries has room for within the script limit, so the text is not held to
+/// where a name begins or ends. A header
+/// with no address that names no entry is not blocked.
+///
+/// Where the store leaves a domain unconverted that still holds a mapped full stop, which its conversion would have
+/// replaced had it succeeded, the script can not compare, and a list that is not empty takes the sender as blocked.
+/// That is the more restrictive reading (PRD 0093 files such mail in Junk and loses nothing).
 fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
     if entries.is_empty() { return Ok(None) }
-    let (mut addresses, mut domains, mut below) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut addresses, mut domains, mut below, mut named, mut placed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in entries {
         match entry.rsplit_once('@') {
             Some((local, domain)) => {
-                for domain in domain_spellings(domain)? {
-                    for local in local_spellings(local) { addresses.push(sieve_string(&format!("{local}@{domain}"))?) }
+                let (spellings, capitals) = domain_spellings(domain)?;
+                match local_spellings(local) {
+                    Spelled::Each(locals) => {
+                        for domain in &spellings {
+                            for local in &locals { addresses.push(sieve_string(&format!("{local}@{domain}"))?) }
+                        }
+                        for domain in spellings.iter().chain(&capitals) {
+                            for local in &locals { named.push(sieve_string(&format!("*{}@{domain}*", literal(local)))?) }
+                        }
+                    }
+                    Spelled::Places { shape, pins, both } => {
+                        let mut tests = vec![format!("address :matches :all \"from\" [{}]", spellings.iter().map(|domain| sieve_string(&format!("{shape}@{domain}"))).collect::<Result<Vec<_>, _>>()?.join(", "))];
+                        for pin in pins { tests.push(format!("address :matches :all \"from\" [{}]", pin.iter().map(|pattern| sieve_string(pattern)).collect::<Result<Vec<_>, _>>()?.join(", "))) }
+                        placed.push(format!(" allof (\n  {}\n )", tests.join(",\n  ")));
+                        for domain in spellings.iter().chain(&capitals) {
+                            for local in &both { named.push(sieve_string(&format!("*{}@{domain}*", literal(local)))?) }
+                        }
+                    }
                 }
             }
             None => {
-                for domain in domain_spellings(entry)? {
+                let (spellings, capitals) = domain_spellings(entry)?;
+                for domain in &spellings { domains.push(sieve_string(domain)?) }
+                for domain in spellings.iter().chain(&capitals) {
                     below.push(sieve_string(&format!("*.{domain}"))?);
-                    domains.push(sieve_string(&domain)?);
+                    named.push(sieve_string(&format!("*@*{domain}*"))?);
                 }
             }
         }
     }
-    let mut tests: Vec<String> = [("address :is :all \"from\"", addresses), ("address :is :domain \"from\"", domains), ("address :matches :domain \"from\"", below)].into_iter()
-        .filter(|(_, strings)| !strings.is_empty()).map(|(test, strings)| format!(" {test} [\n  {}\n ]", strings.join(",\n  "))).collect();
-    tests.push(" allof (exists \"from\", not address :matches :domain \"from\" \"*\")".to_owned());
+    let list = |strings: &[String]| format!("[\n  {}\n ]", strings.join(",\n  "));
+    let mut tests: Vec<String> = [("address :is :all \"from\"", &addresses), ("address :is :domain \"from\"", &domains), ("address :matches :domain \"from\"", &below)].into_iter()
+        .filter(|(_, strings)| !strings.is_empty()).map(|(test, strings)| format!(" {test} {}", list(strings))).collect();
+    tests.extend(placed);
+    tests.push(format!(" allof (exists \"from\", not address :matches :domain \"from\" \"*\", header :matches \"from\" {})", list(&named)));
     tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.map(|stop| format!("\"{stop}\"")).join(", ")));
     Ok(Some(format!("anyof (\n{}\n)", tests.join(",\n"))))
 }

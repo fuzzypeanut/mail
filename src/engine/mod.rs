@@ -37,7 +37,7 @@ pub mod double;
 
 pub const INTERFACE: &str = "org.fuzzypeanut.mail.engine";
 /// The version of the one definition in `contract.json`. A test fails if that file changes under the same version.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 pub const DEFINITION: &str = include_str!("contract.json");
 
 /// Operator configuration, like the approved destinations: delivered beside them, never one of the settings levels.
@@ -208,6 +208,8 @@ pub enum Refusal {
     Deferred,
     /// The engine can not be reached or is not healthy.
     Unavailable,
+    /// The values are each valid, and together they are more than this engine can hold. Its message says what to shorten.
+    TooLarge,
 }
 impl Refusal {
     pub fn message(self) -> &'static str {
@@ -221,6 +223,8 @@ impl Refusal {
             Refusal::SenderNotOwned => "This mailbox can not send from that address.",
             Refusal::Deferred => "Mail hosting is busy. Try again shortly.",
             Refusal::Unavailable => "Mail hosting is temporarily unavailable.",
+            // Engine A: a blocked-senders list whose generated filter would pass `a::render::SCRIPT_BYTES`.
+            Refusal::TooLarge => "This list is too large for mail hosting: the filter made from it would be larger than 8 MiB. Remove entries or shorten the longest ones. Names in other alphabets take the most room.",
         }
     }
 }
