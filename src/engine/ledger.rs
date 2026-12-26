@@ -12,6 +12,11 @@
 //! The ledger lives as long as the engine's adapter. An adapter that rebuilds what it holds from Mail's tables when it
 //! starts (Engine A) seeds it there with the intents those tables already include.
 //!
+//! A change of the server's own values (the sensitivity, the server's blocked senders) is kept the same way, under the
+//! server's proof and for no organization. An identifier applied for the server is never a repetition for an
+//! organization, nor the other way round. It is resolved, admitted and forgotten by the same rules as an
+//! organization's: it is no withdrawal of access, so it is asked for room.
+//!
 //! It is bounded, and it never forgets an operation that is not resolved (the review of pull request 50). An operation
 //! is resolved when the engine was told that Mail will not ask for it again (`resolve`: for Engine A, Mail's tables
 //! say so). Until then Mail may ask again, and an engine that had forgotten the operation would take the repetition
@@ -26,12 +31,13 @@
 
 use std::{collections::{BTreeMap, VecDeque}, fmt, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use uuid::Uuid;
-use super::{Checked, Intended, Refusal};
+use super::{Checked, Intended, Refusal, ServerChecked};
 
 /// The operations kept. An intent is asked about again soon after it was made or not at all.
 const KEPT: usize = 4096;
 
-struct Applied<T> { organization: String, content: [u8; 32], kept: T, resolved: AtomicBool }
+/// `organization`: the one the operation was applied for; none for an operation of the server.
+struct Applied<T> { organization: Option<String>, content: [u8; 32], kept: T, resolved: AtomicBool }
 
 /// What an operator is told of a ledger, when it changes: numbers only, never an operation, an organization or an
 /// address. An engine's adapter writes each as one line where Mail writes its other operational failures.
@@ -77,7 +83,19 @@ impl<T> Ledger<T> {
         let Some(intended) = who.intended() else { return Ok(None) };
         match self.applied.get(&intended.id) {
             None => Ok(None),
-            Some(applied) if applied.organization == who.organization() && applied.content == intended.content => {
+            Some(applied) if applied.organization.as_deref() == Some(who.organization()) && applied.content == intended.content => {
+                applied.resolved.store(false, Ordering::Relaxed);
+                Ok(Some(&applied.kept))
+            }
+            Some(_) => Err(Refusal::Conflict),
+        }
+    }
+    /// The same for a change of the server. A conflict: the identifier was applied for an organization or with other content.
+    pub fn seen_server(&self, who: &ServerChecked) -> Result<Option<&T>, Refusal> {
+        let Some(intended) = who.intended() else { return Ok(None) };
+        match self.applied.get(&intended.id) {
+            None => Ok(None),
+            Some(applied) if applied.organization.is_none() && applied.content == intended.content => {
                 applied.resolved.store(false, Ordering::Relaxed);
                 Ok(Some(&applied.kept))
             }
@@ -86,15 +104,21 @@ impl<T> Ledger<T> {
     }
     /// Whether the proof's operation can be recorded without forgetting an unresolved one: it names none, it is kept
     /// already, fewer than the bound are kept, or one that is kept is resolved.
-    pub fn room(&self, who: &Checked) -> bool {
-        let Some(intended) = who.intended() else { return true };
+    pub fn room(&self, who: &Checked) -> bool { self.takes(who.intended()) }
+    /// The same for a change of the server, which is asked for room like an organization's.
+    pub fn room_server(&self, who: &ServerChecked) -> bool { self.takes(who.intended()) }
+    fn takes(&self, intended: Option<Intended>) -> bool {
+        let Some(intended) = intended else { return true };
         self.applied.contains_key(&intended.id) || self.order.len() < self.most || self.applied.values().any(|applied| applied.resolved.load(Ordering::Relaxed))
     }
     /// Before an engine changes anything for an operation it has not seen: refused as deferred when there is no room
     /// for it. Nothing was changed, and the caller asks again.
-    pub fn admit(&self, who: &Checked) -> Result<(), Refusal> {
-        let new = who.intended().is_some_and(|intended| !self.applied.contains_key(&intended.id));
-        if self.room(who) { if new { self.full.store(false, Ordering::Relaxed) } return Ok(()) }
+    pub fn admit(&self, who: &Checked) -> Result<(), Refusal> { self.admitted(who.intended()) }
+    /// The same for a change of the server.
+    pub fn admit_server(&self, who: &ServerChecked) -> Result<(), Refusal> { self.admitted(who.intended()) }
+    fn admitted(&self, intended: Option<Intended>) -> Result<(), Refusal> {
+        let new = intended.is_some_and(|intended| !self.applied.contains_key(&intended.id));
+        if self.takes(intended) { if new { self.full.store(false, Ordering::Relaxed) } return Ok(()) }
         self.full.store(true, Ordering::Relaxed);
         self.deferred.fetch_add(1, Ordering::Relaxed);
         Err(Refusal::Deferred)
@@ -123,8 +147,13 @@ impl<T> Ledger<T> {
     /// An operation that what the engine holds already includes, and that Mail will ask for. It is unresolved. A seed
     /// is never refused: what Mail's tables hold unsettled at a start is kept whole, also beyond the bound, and then
     /// nothing new is admitted until enough of it is resolved.
-    pub fn seed(&mut self, organization: &str, intended: Intended, kept: T) {
-        let applied = Applied { organization: organization.to_owned(), content: intended.content, kept, resolved: AtomicBool::new(false) };
+    pub fn seed(&mut self, organization: &str, intended: Intended, kept: T) { self.keep(Some(organization.to_owned()), intended, kept) }
+    /// The server's proof's operation is applied. It is unresolved.
+    pub fn record_server(&mut self, who: &ServerChecked, kept: T) { if let Some(intended) = who.intended() { self.seed_server(intended, kept) } }
+    /// An operation of the server that what the engine holds already includes, and that Mail will ask for. Like `seed`.
+    pub fn seed_server(&mut self, intended: Intended, kept: T) { self.keep(None, intended, kept) }
+    fn keep(&mut self, organization: Option<String>, intended: Intended, kept: T) {
+        let applied = Applied { organization, content: intended.content, kept, resolved: AtomicBool::new(false) };
         if self.applied.insert(intended.id, applied).is_none() { self.order.push_back(intended.id) }
         self.shed();
     }
@@ -214,6 +243,68 @@ mod tests {
         let removed = double.mailbox_remove(&Checked::operating("org-first", actor, remove), mailbox.id).await.expect("removed");
         assert_eq!(double.mailbox_remove(&Checked::operating("org-first", actor, remove), mailbox.id).await.map(|change| change.revision), Ok(removed.revision));
         assert_eq!(double.mailbox_remove(&Checked::operating("org-first", actor, operation(6)), mailbox.id).await.err(), Some(Refusal::NotFound), "gone already, by another operation");
+    }
+
+    #[tokio::test]
+    async fn the_servers_operation_is_taken_once_and_is_never_an_organizations() {
+        use crate::engine::Sensitivity;
+        let (double, actor) = (Double::new(), Uuid::new_v4());
+        let plain = ServerChecked::synthetic(actor);
+        let revision = || async { double.status(Reach::Server(&plain)).await.unwrap().active_revision };
+        let (set, list) = (operation(1), operation(2));
+        let entries = [Entry::parse("pest@blocked.test").unwrap()];
+        // Applied once; asked again for the same operation nothing changes, whoever the administrator is.
+        let applied = double.spam_sensitivity_set(&ServerChecked::operating(actor, set), Sensitivity::High).await.expect("the change");
+        for _ in 0..3 {
+            let again = double.spam_sensitivity_set(&ServerChecked::operating(Uuid::new_v4(), set), Sensitivity::High).await.expect("the same operation again");
+            assert_eq!((again.revision, again.hash, revision().await), (applied.revision, applied.hash, applied.revision));
+        }
+        let listed = double.blocked_senders_set(Blocked::Server(&ServerChecked::operating(actor, list)), &entries).await.expect("the list");
+        assert_eq!(double.blocked_senders_set(Blocked::Server(&ServerChecked::operating(actor, list)), &entries).await.map(|change| change.revision), Ok(listed.revision));
+        assert_eq!(revision().await, applied.revision + 1);
+        // The same identifier with other content is not that operation, under either call.
+        let other = Intended { content: [9; 32], ..set };
+        assert_eq!(double.spam_sensitivity_set(&ServerChecked::operating(actor, other), Sensitivity::Low).await.err(), Some(Refusal::Conflict));
+        assert_eq!(double.blocked_senders_set(Blocked::Server(&ServerChecked::operating(actor, other)), &entries).await.err(), Some(Refusal::Conflict));
+        // The server's identifier is no organization's operation, and an organization's is not the server's.
+        let domain = Domain::parse("example.test").unwrap();
+        assert_eq!(double.domain_add(&Checked::operating("org-first", actor, set), &domain).await.err(), Some(Refusal::Conflict));
+        assert_eq!(double.blocked_senders_set(Blocked::Organization(&Checked::operating("org-first", actor, list)), &entries).await.err(), Some(Refusal::Conflict));
+        let add = operation(3);
+        double.domain_add(&Checked::operating("org-first", actor, add), &domain).await.expect("a domain");
+        let before = revision().await;
+        assert_eq!(double.spam_sensitivity_set(&ServerChecked::operating(actor, add), Sensitivity::Low).await.err(), Some(Refusal::Conflict));
+        assert_eq!(revision().await, before, "a refusal or a repetition made a revision");
+        // A call that names no operation is a change each time, as before.
+        double.spam_sensitivity_set(&plain, Sensitivity::Low).await.expect("a change");
+        double.spam_sensitivity_set(&plain, Sensitivity::Low).await.expect("a change");
+        assert_eq!(revision().await, before + 2);
+        // The ledger by itself: the server's operation is seen under the server's proof only.
+        let mut ledger = Ledger::default();
+        ledger.seed_server(set, ());
+        assert_eq!(ledger.seen_server(&ServerChecked::operating(actor, set)), Ok(Some(&())));
+        assert_eq!(ledger.seen_server(&plain), Ok(None));
+        assert_eq!(ledger.seen(&Checked::operating("org-first", actor, set)), Err(Refusal::Conflict));
+        assert_eq!(ledger.seen(&Checked::operating("", actor, set)), Err(Refusal::Conflict), "the empty name is not the server");
+        ledger.seed("org-first", add, ());
+        assert_eq!(ledger.seen_server(&ServerChecked::operating(actor, add)), Err(Refusal::Conflict));
+        // The server's operation by the ledger's rule: unresolved when applied, refused as deferred without room and
+        // before anything changes, forgotten only when resolved, and unresolved again when it is asked for again.
+        let small = Double::keeping(2);
+        let (first, second, third) = (operation(4), operation(5), operation(6));
+        small.spam_sensitivity_set(&ServerChecked::operating(actor, first), Sensitivity::High).await.expect("the first");
+        small.blocked_senders_set(Blocked::Server(&ServerChecked::operating(actor, second)), &entries).await.expect("the second");
+        assert_eq!(small.unresolved(), [first.id, second.id]);
+        assert_eq!(small.spam_sensitivity_set(&ServerChecked::operating(actor, third), Sensitivity::Low).await.err(), Some(Refusal::Deferred));
+        assert_eq!(small.blocked_senders_set(Blocked::Server(&ServerChecked::operating(actor, third)), &[]).await.err(), Some(Refusal::Deferred));
+        assert_eq!(small.server_values(), (Some(Sensitivity::High), vec!["pest@blocked.test".to_owned()]), "a deferred change of the server changed something");
+        small.resolve(&[first.id]);
+        assert_eq!(small.unresolved(), [second.id]);
+        small.spam_sensitivity_set(&ServerChecked::operating(actor, first), Sensitivity::High).await.expect("asked for again");
+        assert_eq!(small.unresolved(), [first.id, second.id], "asked for again, it is not resolved");
+        small.resolve(&[first.id]);
+        small.spam_sensitivity_set(&ServerChecked::operating(actor, third), Sensitivity::Low).await.expect("room, once one is resolved");
+        assert_eq!((small.kept(), small.server_values().0), (vec![second.id, third.id], Some(Sensitivity::Low)));
     }
 
     #[tokio::test]

@@ -146,6 +146,13 @@ impl Double {
         state.ledger.record(who, ());
         Ok(())
     }
+    /// The same for an operation of the server (`hosting::replayable_server`).
+    pub fn readmit_server(&self, who: &ServerChecked) -> Result<(), Refusal> {
+        let mut state = self.state.lock().expect("double state");
+        if state.ledger.seen_server(who)?.is_some() { return Ok(()) }
+        state.ledger.record_server(who, ());
+        Ok(())
+    }
     /// Mail will not ask for these operations again (`Ledger::resolve`). The double has no way to learn it by itself.
     pub fn resolve(&self, operations: &[uuid::Uuid]) { self.state.lock().expect("double state").ledger.resolve(operations.iter().copied()) }
     pub fn with(without: &[Operation], fault: Option<Fault>) -> Double {
@@ -189,6 +196,11 @@ impl Double {
     /// What the contract's witness sees: the folder a delivery is in, read from the mailbox itself.
     pub fn stored(&self, mailbox: MailboxId, delivery: DeliveryId) -> Option<Folder> {
         self.state.lock().expect("double state").mailboxes.get(&mailbox).and_then(|found| found.stored.get(&delivery).copied())
+    }
+    /// What a test of the hosting layer sees: the server's own values as the double holds them.
+    pub fn server_values(&self) -> (Option<Sensitivity>, Vec<String>) {
+        let state = self.state.lock().expect("double state");
+        (state.sensitivity, state.server_blocked.clone())
     }
     /// What the contract's witness sees: a delivery that left for another server, and the domain that signed it.
     pub fn departed(&self, delivery: DeliveryId) -> Option<(String, Option<Domain>)> {
@@ -365,22 +377,32 @@ impl Engine for Double {
         })
     }
 
-    fn spam_sensitivity_set<'a>(&'a self, _who: &'a ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> {
-        self.change(Operation::Spam, move |state| { state.sensitivity = Some(sensitivity); Ok(()) })
+    fn spam_sensitivity_set<'a>(&'a self, who: &'a ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> {
+        // A change of the hosting layer when the server's proof names its operation: applied once, like `once`.
+        self.stepped(Operation::Spam, move |state| {
+            if state.ledger.seen_server(who)?.is_some() { return Ok(false) }
+            // No room to remember it: refused before anything changes.
+            state.ledger.admit_server(who)?;
+            state.sensitivity = Some(sensitivity);
+            state.ledger.record_server(who, ());
+            Ok(true)
+        })
     }
 
     fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
-        // An organization's list and a member's are changes of the hosting layer, applied once; the server's is not.
-        let who = match list { Blocked::Server(_) => None, Blocked::Organization(who) | Blocked::Personal(who, _) => Some(who) };
+        // Each list is a change of the hosting layer when its proof names the operation, and is then applied once.
         self.stepped(Operation::BlockedSenders, move |state| {
-            if let Some(who) = who { if state.ledger.seen(who)?.is_some() { return Ok(false) } state.ledger.admit(who)?; }
+            match list {
+                Blocked::Server(who) => { if state.ledger.seen_server(who)?.is_some() { return Ok(false) } state.ledger.admit_server(who)?; }
+                Blocked::Organization(who) | Blocked::Personal(who, _) => { if state.ledger.seen(who)?.is_some() { return Ok(false) } state.ledger.admit(who)?; }
+            }
             let entries = entries.iter().map(|entry| entry.as_str().to_owned()).collect();
             match list {
                 Blocked::Server(_) => state.server_blocked = entries,
                 Blocked::Organization(who) => { state.organization_blocked.insert(who.organization().to_owned(), entries); }
                 Blocked::Personal(who, mailbox) => state.mailbox(who, mailbox, None)?.blocked = entries,
             }
-            if let Some(who) = who { state.ledger.record(who, ()) }
+            match list { Blocked::Server(who) => state.ledger.record_server(who, ()), Blocked::Organization(who) | Blocked::Personal(who, _) => state.ledger.record(who, ()) }
             Ok(true)
         })
     }

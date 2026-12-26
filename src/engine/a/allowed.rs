@@ -567,6 +567,18 @@ mod tests {
         revision
     }
 
+    /// What the live case of a checker's refusal plants is not refused here, so it reaches the program's checker.
+    #[test]
+    fn the_text_a_checker_refuses_in_the_live_case_passes_the_allow_list() {
+        let (path, from, to) = super::super::CHECKER_REFUSES;
+        for name in ["empty", "states", "two-organizations"] {
+            let good = fixture(name);
+            let text = String::from_utf8(good.files()[path].clone()).expect("text");
+            assert_eq!(text.matches(from).count(), 1, "{name}");
+            assert_eq!(outside(&good.clone().with(path, text.replace(from, to).as_bytes())), Vec::<String>::new(), "{name}");
+        }
+    }
+
     /// PRD 0093 E-4. The fixture trees may be staged, and every planted case of tests/engine/allow-list-cases.json is
     /// refused. tools/parity/test_engine_allow_list.py holds the Python reader to the same file, so the two agree on it.
     #[test]
