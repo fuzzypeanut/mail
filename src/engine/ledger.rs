@@ -24,7 +24,7 @@
 //! holds a withdrawal against everything else until it is confirmed, so nothing could be resolved to make its room.
 //! Being asked again for an operation makes it unresolved again.
 
-use std::{collections::{BTreeMap, VecDeque}, sync::atomic::{AtomicBool, Ordering}};
+use std::{collections::{BTreeMap, VecDeque}, fmt, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use uuid::Uuid;
 use super::{Checked, Intended, Refusal};
 
@@ -33,13 +33,42 @@ const KEPT: usize = 4096;
 
 struct Applied<T> { organization: String, content: [u8; 32], kept: T, resolved: AtomicBool }
 
+/// What an operator is told of a ledger, when it changes: numbers only, never an operation, an organization or an
+/// address. An engine's adapter writes each as one line where Mail writes its other operational failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// A new change was refused for want of room: every operation kept is one Mail may ask for again.
+    Full { kept: usize, bound: usize },
+    /// A new change was admitted again. `deferred`: how many were refused while there was no room.
+    Room { deferred: u64 },
+    /// More operations are kept than the bound: changes that took access away, or what was unsettled at a start.
+    Over { kept: usize, bound: usize },
+    /// Within the bound again. `most`: the most that were kept meanwhile.
+    Within { most: usize },
+}
+impl fmt::Display for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Notice::Full { kept, bound } => write!(f, "the ledger of applied operations has no room: all {kept} it keeps (bound {bound}) are not settled in Mail's tables, and new changes are deferred until one is"),
+            Notice::Room { deferred } => write!(f, "the ledger of applied operations has room again; {deferred} requests for a change were deferred meanwhile"),
+            Notice::Over { kept, bound } => write!(f, "the ledger of applied operations keeps {kept}, over its bound of {bound}: operations that took access away or were unsettled at the start stay until Mail's tables settle them"),
+            Notice::Within { most } => write!(f, "the ledger of applied operations is within its bound again; it kept up to {most}"),
+        }
+    }
+}
+
 /// `T` is what the engine needs to answer a repetition (for Engine A, the users whose sessions the change ends).
-pub struct Ledger<T> { applied: BTreeMap<Uuid, Applied<T>>, order: VecDeque<Uuid>, most: usize }
+pub struct Ledger<T> { applied: BTreeMap<Uuid, Applied<T>>, order: VecDeque<Uuid>, most: usize,
+    /// For `notices`: whether the last new operation found no room, how many did since there was room, and what was
+    /// last told (no room; over the bound, with the most kept since).
+    full: AtomicBool, deferred: AtomicU64, told: (bool, Option<usize>) }
 impl<T> Default for Ledger<T> { fn default() -> Self { Ledger::keeping(KEPT) } }
 
 impl<T> Ledger<T> {
     /// A ledger that keeps `most` operations (at least one).
-    pub fn keeping(most: usize) -> Ledger<T> { Ledger { applied: BTreeMap::new(), order: VecDeque::new(), most: most.max(1) } }
+    pub fn keeping(most: usize) -> Ledger<T> {
+        Ledger { applied: BTreeMap::new(), order: VecDeque::new(), most: most.max(1), full: AtomicBool::new(false), deferred: AtomicU64::new(0), told: (false, None) }
+    }
     /// Whether the proof's operation was applied before. `Ok(Some)`: this very operation, for the same organization and
     /// with the same content; it was asked for again, so it is not resolved. `Ok(None)`: not seen, or the proof names
     /// no operation. A conflict: the identifier was applied for another organization or with other content, so this
@@ -63,7 +92,31 @@ impl<T> Ledger<T> {
     }
     /// Before an engine changes anything for an operation it has not seen: refused as deferred when there is no room
     /// for it. Nothing was changed, and the caller asks again.
-    pub fn admit(&self, who: &Checked) -> Result<(), Refusal> { if self.room(who) { Ok(()) } else { Err(Refusal::Deferred) } }
+    pub fn admit(&self, who: &Checked) -> Result<(), Refusal> {
+        let new = who.intended().is_some_and(|intended| !self.applied.contains_key(&intended.id));
+        if self.room(who) { if new { self.full.store(false, Ordering::Relaxed) } return Ok(()) }
+        self.full.store(true, Ordering::Relaxed);
+        self.deferred.fetch_add(1, Ordering::Relaxed);
+        Err(Refusal::Deferred)
+    }
+    /// How many operations are kept beyond the bound.
+    pub fn over(&self) -> usize { self.order.len().saturating_sub(self.most) }
+    /// What changed since this was last asked, for the operator: no room or room again, over the bound or within it.
+    /// Nothing while nothing changes, so a ledger that stays full is told once.
+    pub fn notices(&mut self) -> Vec<Notice> {
+        let (mut notices, full, kept) = (Vec::new(), self.full.load(Ordering::Relaxed), self.order.len());
+        if full != self.told.0 {
+            notices.push(if full { Notice::Full { kept, bound: self.most } } else { Notice::Room { deferred: self.deferred.swap(0, Ordering::Relaxed) } });
+            self.told.0 = full;
+        }
+        match (self.over() > 0, self.told.1) {
+            (true, None) => { notices.push(Notice::Over { kept, bound: self.most }); self.told.1 = Some(kept) }
+            (true, Some(most)) => self.told.1 = Some(most.max(kept)),
+            (false, Some(most)) => { notices.push(Notice::Within { most }); self.told.1 = None }
+            (false, None) => {}
+        }
+        notices
+    }
     /// The proof's operation is applied. It is unresolved. A caller that did not `admit` it first (a change that
     /// takes access away) pushes the ledger over its bound rather than an unresolved operation out of it.
     pub fn record(&mut self, who: &Checked, kept: T) { if let Some(intended) = who.intended() { self.seed(who.organization(), intended, kept) } }
@@ -297,6 +350,63 @@ mod tests {
         ledger.resolve([first.id]);
         ledger.record(&asked(first), ());
         assert_eq!(ledger.unresolved().first(), Some(&first.id));
+    }
+
+    #[test]
+    fn an_operator_is_told_once_when_there_is_no_room_and_when_the_bound_is_exceeded_and_never_what_is_kept() {
+        let mut ledger = Ledger::keeping(2);
+        let (first, second, third) = (operation(1), operation(1), operation(1));
+        for operation in [first, second] { assert_eq!(ledger.admit(&asked(operation)), Ok(())); ledger.record(&asked(operation), ()); }
+        assert_eq!(ledger.notices(), [], "nothing to tell of a ledger at its bound");
+        // No room: told once, however often a change is refused.
+        for _ in 0..3 { assert_eq!(ledger.admit(&asked(third)), Err(Refusal::Deferred)) }
+        assert_eq!(ledger.notices(), [Notice::Full { kept: 2, bound: 2 }]);
+        assert_eq!(ledger.admit(&asked(third)), Err(Refusal::Deferred));
+        assert_eq!(ledger.admit(&asked(first)), Ok(()), "an operation that is kept says nothing about room");
+        assert_eq!(ledger.notices(), []);
+        // A change that takes access away is recorded without room: over the bound, told once.
+        let (withdrawal, another) = (operation(2), operation(2));
+        ledger.record(&asked(withdrawal), ());
+        assert_eq!((ledger.over(), ledger.notices()), (1, vec![Notice::Over { kept: 3, bound: 2 }]));
+        ledger.record(&asked(another), ());
+        assert_eq!((ledger.over(), ledger.notices()), (2, vec![]));
+        // Mail settles: within the bound, then room, each told once, with what happened meanwhile.
+        ledger.resolve([withdrawal.id, another.id]);
+        assert_eq!(ledger.notices(), [Notice::Within { most: 4 }]);
+        ledger.resolve([first.id]);
+        assert_eq!(ledger.admit(&asked(third)), Ok(()));
+        ledger.record(&asked(third), ());
+        assert_eq!(ledger.notices(), [Notice::Room { deferred: 4 }]);
+        assert_eq!(ledger.notices(), []);
+        // The lines are numbers and fixed words: no identifier, organization or address.
+        for notice in [Notice::Full { kept: 4096, bound: 4096 }, Notice::Room { deferred: 7 }, Notice::Over { kept: 4100, bound: 4096 }, Notice::Within { most: 4100 }] {
+            let line = notice.to_string();
+            assert!(line.starts_with("the ledger of applied operations ") && !line.contains('@') && !line.contains("org-") && !line.contains(&first.id.to_string()), "{line}");
+            assert!(line.split(|c: char| !c.is_ascii_digit()).filter(|number| !number.is_empty()).all(|number| ["4096", "4100", "7"].contains(&number)), "{line}");
+        }
+    }
+
+    #[test]
+    fn changes_that_take_access_away_pass_through_a_full_ledger_and_leave_it_one_over_its_bound_at_most() {
+        // Full of operations Mail has not settled. Each withdrawal is recorded without room; Mail settles it with the
+        // engine's answer, and the engine asks Mail's tables whenever it is over its bound, so the one before goes.
+        let mut ledger = Ledger::default();
+        let waiting: Vec<Intended> = (0..KEPT).map(|_| operation(1)).collect();
+        for operation in &waiting { ledger.record(&asked(*operation), ()) }
+        let mut settled = Vec::new();
+        for round in 0..10_000 {
+            let withdrawal = operation(2);
+            ledger.record(&asked(withdrawal), ());
+            // What the adapter does when it is over the bound: what Mail's tables hold as settled is resolved.
+            if ledger.over() > 0 { ledger.resolve(settled.drain(..)) }
+            assert_eq!(ledger.over(), 1, "round {round}");
+            settled.push(withdrawal.id);
+        }
+        assert_eq!(ledger.unresolved().len(), KEPT + 1);
+        assert!(waiting.iter().all(|operation| kept(&ledger, *operation)), "an unsettled operation was forgotten");
+        // Withdrawals Mail does not settle (lost answers) stay, each one: that is what is not bounded by a number here.
+        for _ in 0..5 { ledger.record(&asked(operation(3)), ()); ledger.resolve(settled.drain(..)); }
+        assert_eq!(ledger.over(), 5);
     }
 
     #[test]

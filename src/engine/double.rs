@@ -134,6 +134,8 @@ impl Double {
     pub fn keeping(most: usize) -> Double { let double = Double::new(); double.state.lock().expect("double state").ledger = Ledger::keeping(most); double }
     /// The operations the double applied and was not told are resolved, oldest first.
     pub fn unresolved(&self) -> Vec<uuid::Uuid> { self.state.lock().expect("double state").ledger.unresolved() }
+    /// How many operations the double keeps beyond its ledger's bound.
+    pub fn over(&self) -> usize { self.state.lock().expect("double state").ledger.over() }
     /// Every operation the double keeps, oldest first.
     pub fn kept(&self) -> Vec<uuid::Uuid> { self.state.lock().expect("double state").ledger.all() }
     /// An operation the double forgot is taken as applied again. The double can not know that it was: whoever calls

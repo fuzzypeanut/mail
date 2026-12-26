@@ -79,6 +79,9 @@ pub enum Refused {
     /// Mail or the engine refused, with the interface's own reason. A database that can not be reached is
     /// `Refusal::Unavailable`.
     Because(Refusal),
+    /// The reconciler only: an engine refused, with this reason, a change it had acknowledged, when it was asked for
+    /// it again. That change's revision stays pending. Everything else was reconciled.
+    Denied(Refusal),
 }
 impl From<Refusal> for Refused { fn from(refusal: Refusal) -> Refused { Refused::Because(refusal) } }
 impl From<sqlx::Error> for Refused { fn from(_: sqlx::Error) -> Refused { Refused::Because(Refusal::Unavailable) } }
@@ -259,6 +262,18 @@ enum Settled {
     Pending,
     /// The engine refused it, and Mail took it back.
     Refused(Refusal),
+}
+
+/// What the running service writes of a run of the reconciler, where Mail writes its other operational failures: one
+/// line, or none when everything is settled or no engine is selected. A count and the interface's fixed words for a
+/// refusal; never an organization, a domain, an address or an identifier.
+pub fn report(result: &Result<Reconciled, Refused>) -> Option<String> {
+    match result {
+        Ok(Reconciled { remaining: 0, .. }) | Err(Refused::NoEngine) => None,
+        Ok(Reconciled { remaining, .. }) => Some(format!("mail hosting reconciler: {remaining} changes are not settled with the engine; each is asked for again with its organization's next change")),
+        Err(Refused::Denied(refusal)) => Some(format!("mail hosting reconciler: the engine refused a change it had acknowledged ({}); the revision of that change stays pending", refusal.message())),
+        Err(Refused::Because(refusal)) => Some(format!("mail hosting reconciler: stopped before it was done ({})", refusal.message())),
+    }
 }
 
 /// What `reconcile` found and left.
@@ -898,7 +913,7 @@ impl<'a> Hosting<'a> {
             for row in passed { if let Some(refusal) = self.again(engine, &intent_of(row)?).await? { denied.get_or_insert(refusal); } }
         }
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)").bind(only).fetch_one(self.db).await?;
-        if let Some(refusal) = denied { return Err(refusal.into()) }
+        if let Some(refusal) = denied { return Err(Refused::Denied(refusal)) }
         Ok(Reconciled { organizations: organizations.len(), remaining: number(remaining) })
     }
 

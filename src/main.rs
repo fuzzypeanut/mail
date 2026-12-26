@@ -268,7 +268,9 @@ async fn main() -> Result<()> {
     // before the last stop is replayed now. Without one this does nothing: no engine is the default.
     if app.engine.is_some() {
         let app = app.clone();
-        tokio::spawn(async move { let _ = hosting::Hosting::of(&app).reconcile().await; });
+        // Its result is not dropped: what is left unsettled, and an engine that refuses a change it had acknowledged,
+        // are written where the workers write their failures.
+        tokio::spawn(async move { if let Some(line) = hosting::report(&hosting::Hosting::of(&app).reconcile().await) { eprintln!("{line}") } });
     }
     let router = Router::new()
         .route(&route("/providers"), get(accounts::providers))
