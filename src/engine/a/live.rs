@@ -163,6 +163,19 @@ async fn answering(binding: &Binding) -> [State; 3] {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+/// Waits until the adapter has put in force what its model renders to. A case that starts right after another one
+/// ended can find a program that does not take a new revision at once (the filter, signalled twice within seconds
+/// of its start, after the kill case): the adapter's first rollout is then partial, Mail defers every call, as E-28
+/// says, and finishes the rollout when it is asked again. A case whose first call must be answered waits here first.
+async fn prepared(engine: &EngineA) -> u64 {
+    let waited = Instant::now();
+    loop {
+        let ready = { let mut inner = engine.inner.lock().await; engine.ready(&mut inner, false).await };
+        if ready.is_ok() { return waited.elapsed().as_millis() as u64 }
+        assert!(waited.elapsed() < Duration::from_secs(240), "the adapter did not put its first revision in force: {ready:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
 /// The 5 seconds of E-8, E-16, E-28 and E-29.
 const BOUND: f64 = 5.0;
 
@@ -520,8 +533,9 @@ async fn the_contract_fixtures_run_against_engine_a() {
     let engine = Arc::new(EngineA::new(binding(), generous(), Some(keys.clone()), 1000).introduced_as(PEER));
     assert_eq!(engine.unsupported(), [Operation::Aliases, Operation::Quotas]);
     let witness = LiveWitness { engine: engine.clone(), keys, mailboxes, peer: PathBuf::from(variable("FP_ENGINE_A_PEER")) };
+    let prepared = prepared(&engine).await;
     let report = contract::run_all(&*engine, &witness).await.expect("the fixtures start");
-    result("contract", &json!({"engine": engine.describe(), "interface": crate::engine::VERSION, "steps": report.steps, "passed": report.passed, "refusedAsUnsupported": report.refused,
+    result("contract", &json!({"engine": engine.describe(), "firstRevisionInForceAfterMs": prepared, "interface": crate::engine::VERSION, "steps": report.steps, "passed": report.passed, "refusedAsUnsupported": report.refused,
         "failed": report.failed.iter().map(|(name, error)| json!({"scenario": name, "error": error})).collect::<Vec<_>>()}));
     assert_eq!(report.passed.len() + report.refused.len() + report.failed.len(), 12, "{report:?}");
     assert_eq!(report.refused, ["An alias delivers to mailboxes of its own organization until it is removed", "A storage limit is set and read with the usage"]);
@@ -957,6 +971,7 @@ async fn an_organizations_intent_is_replayed_once_after_mail_stopped_at_each_ste
 
     // The first life of Mail.
     let first = adapter();
+    prepared(&first).await;
     let (start, refused) = {
         let hosting = Hosting::new(&db, Some(&*first), &sealer);
         let _ = hosting.domain_add(&who, "intent.test").await.expect("the domain is added");
@@ -1056,6 +1071,7 @@ async fn an_agent_killed_after_the_engine_applied_a_change_and_before_mail_recor
     let db = database().await;
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     engine.attach(&db);
+    prepared(&engine).await;
     let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
     let sealer = Sealer::new(&[7; 32]).expect("a key");
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
@@ -1112,6 +1128,7 @@ async fn an_organizations_change_cut_off_in_the_middle_of_its_rollout_is_pending
     let db = database().await;
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     engine.attach(&db);
+    prepared(&engine).await;
     let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
     let sealer = Sealer::new(&[7; 32]).expect("a key");
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
