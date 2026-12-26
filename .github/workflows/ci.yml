@@ -121,7 +121,9 @@ jobs:
         # test stage is built for that, which is most of this job's time): refusals before start, nine smoke cases,
         # the filter's verdicts and the filter taken away, the hardening profile as the runtime reports it, and the
         # chart on a local K3s node: closed as shipped, then the same nine smoke cases with test-only pods and policies
-        # beside it. Test code only, on AMD64 only. Not run here: the capability measurement (--measure).
+        # beside it. Since piece 8c-12 also the open-relay transcript (E-18) and the reachability test from outside
+        # the test network (E-20), each on Compose and on K3s. Test code only, on AMD64 only. Not run here: the
+        # capability measurement (--measure).
         run: bash tests/engine-a.sh --helm
 
   transcripts:

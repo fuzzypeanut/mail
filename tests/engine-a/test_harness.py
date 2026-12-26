@@ -1,11 +1,12 @@
 """Self-tests of the Engine A harness's own parts, without a network: the test resolver, the DKIM verifier and the
-signer the peer uses, the reading of a revision directory and of the filter's log. Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
+signer the peer uses, the reading of a revision directory and of the filter's log, and the reachability test's probe
+and judgement (E-20: a published port fails it). Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
 usage: python -I -B test_harness.py
 """
 import base64, contextlib, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import dkim, dns, tool
+import dkim, dns, reach, tool
 
 ZONE = {"zones": ["example.test", "peer.test", "unreachable.test"], "failing": ["unreachable.test"], "records": {
     "unreachable.test": {"TXT": ["v=spf1 -all"]},
@@ -210,6 +211,112 @@ class Isolation(unittest.TestCase):
         for name in ("dovecot", "rspamd", "1.0.0.10.in-addr.arpa", "1.1.168.192.in-addr.arpa", "25.2.0.192.in-addr.arpa.example.test",
                      "x.25.2.0.192.in-addr.arpa", "example.test", "leak-probe.invalid", "7.100.51.198.in-addr.arpa"):
             self.assertFalse(tool.REVERSE.match(name), name)
+
+
+class Reach(unittest.TestCase):
+    """The reachability test of E-20 (reach.py) fails when a port is published, and only then. The probe is shown on
+    the loopback interface; what both vantage points would find is given to the judgement as they write it."""
+    RUN, HOST, NODE = "192.0.2.7", "203.0.113.9", "192.0.2.60"   # documentation addresses
+
+    def judged(self, mode, outside=(), host=(), baseline=None, bound=()):
+        work = pathlib.Path(tempfile.mkdtemp())
+        names = {self.RUN: "run-postfix-1"} if mode == "compose" else {self.NODE: "the K3s node"}
+        (work / "plan.json").write_text(json.dumps({"mode": mode, "names": names, "own": ["127.0.0.1", self.HOST], "bound": list(bound), "mail": [25, 2525]}))
+        for name, found in (("outside", outside), ("host", host)):
+            (work / (name + ".json")).write_text(json.dumps({"control": True, "asked": 4, "open": [list(f) for f in found], "addresses": ["127.0.0.1"]}))
+        if baseline is not None: (work / "baseline.json").write_text(json.dumps({"ports": baseline, "open": []}))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                reach.judge(mode, str(work))
+            return out.getvalue()
+        finally:
+            shutil.rmtree(work)
+
+    def refused(self, *arguments, **more):
+        with self.assertRaises(SystemExit) as failed:
+            self.judged(*arguments, **more)
+        self.assertEqual(failed.exception.code, 1)
+
+    def test_the_probe_tells_an_open_port_from_a_closed_one(self):
+        import socket
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        def greet():
+            taken = listener.accept()[0]
+            taken.sendall(b"220 synthetic\r\n")
+            taken.close()
+        threading.Thread(target=greet, daemon=True).start()
+        self.assertEqual(reach.connects(("127.0.0.1", port)), ["127.0.0.1", port, "220 synthetic"])
+        listener.close()
+        self.assertIsNone(reach.connects(("127.0.0.1", port)))
+        self.assertIn("127.0.0.1", reach.addresses())
+
+    def test_nothing_reachable_passes_and_says_what_the_host_reaches_on_the_bridge(self):
+        said = self.judged("compose", host=[(self.RUN, 2525, "220 mail.example.test ESMTP")], baseline=[])
+        self.assertIn("PASS reachability on Compose", said)
+        self.assertIn("MEASURED, NOT REFUSED: from the host's own network namespace 1 listeners", said)
+
+    def test_a_published_port_fails_from_either_vantage_point(self):
+        self.refused("compose", host=[("127.0.0.1", 2525, "220 x")], baseline=[])
+        self.refused("compose", host=[(self.HOST, 25, "")], baseline=[])
+        self.refused("compose", outside=[(self.HOST, 2525, "220 x")], baseline=[])
+        self.refused("compose", host=[(self.HOST, 2525, "")])   # without a baseline nothing is excused
+        self.refused("compose", bound=[2526], baseline=[])      # a publication Docker did not carry out is one all the same
+
+    def test_a_container_of_the_run_that_answers_outside_its_network_fails(self):
+        self.refused("compose", outside=[(self.RUN, 2525, "220 x")], baseline=[])
+
+    def test_a_port_that_answered_before_the_run_is_said_not_to_be_shown(self):
+        said = self.judged("compose", host=[(self.HOST, 25, "220 another program")], baseline=[25])
+        self.assertIn("NOT SHOWN for the ports 25", said)
+        self.refused("compose", host=[(self.HOST, 25, ""), (self.HOST, 2525, "")], baseline=[25])
+
+    def test_the_node_may_answer_the_host_on_its_api_port_only(self):
+        said = self.judged("k3s", host=[(self.NODE, reach.API, "")], baseline=[])
+        self.assertIn("control: the host does reach the node", said)
+        self.assertIn("the host does not reach the node at all", self.judged("k3s", baseline=[]))
+        self.refused("k3s", host=[(self.NODE, 2525, "220 x")], baseline=[])
+        self.refused("k3s", host=[(self.NODE, 30025, "220 x")], baseline=[])
+        self.refused("k3s", outside=[(self.NODE, reach.API, "")], baseline=[])
+        self.refused("k3s", host=[(self.HOST, 2525, "")], baseline=[])
+
+    def test_the_plan_asks_every_address_of_the_run_and_of_the_host(self):
+        work = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work)
+        (work / "addresses.json").write_text(json.dumps({"addresses": ["127.0.0.1", self.HOST]}))
+        (work / "inspect.json").write_text(json.dumps([{"Name": "/run-postfix-1", "Config": {"ExposedPorts": {"8025/tcp": {}}},
+            "HostConfig": {"PortBindings": {"2525/tcp": [{"HostIp": "", "HostPort": "8125"}]}},
+            "NetworkSettings": {"Ports": {"2525/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8125"}]}, "Networks": {"run_engine": {"IPAddress": self.RUN}}}}]))
+        reach.plan("compose", str(work), ["192.0.2.40", "2525", "2587", "", "10993"])
+        outside = {tuple(t) for t in json.loads((work / "ask-outside.json").read_text())["targets"]}
+        host = {tuple(t) for t in json.loads((work / "ask-host.json").read_text())["targets"]}
+        self.assertEqual(outside, host)
+        for wanted in ((self.RUN, 2525), (self.RUN, 8025), (self.RUN, 2610), ("192.0.2.40", 25), (self.HOST, 8125), ("127.0.0.1", 8125), (self.HOST, 993)):
+            self.assertIn(wanted, outside)
+        self.assertEqual(json.loads((work / "plan.json").read_text())["bound"], [8125])
+        reach.plan("k3s", str(work), [self.NODE, "2525", "30993"])
+        host = {tuple(t) for t in json.loads((work / "ask-host.json").read_text())["targets"]}
+        for wanted in ((self.NODE, 2525), (self.NODE, 30000), (self.NODE, 32767), (self.NODE, 30993), (self.NODE, reach.API), (self.HOST, 30993)):
+            self.assertIn(wanted, host)
+        self.assertNotIn((self.NODE, 30000), {tuple(t) for t in json.loads((work / "ask-outside.json").read_text())["targets"]})
+
+    def test_a_definition_that_publishes_or_leaves_the_internal_network_is_refused(self):
+        shipped = HERE.parent.parent / "deploy" / "engine-a" / "compose.yaml"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            reach.static([str(shipped)])
+        self.assertIn("none of its 4 services has a published port", out.getvalue())
+        found = reach.definition(shipped)
+        for change in (lambda d: d["services"]["postfix"].update(ports=["25:2525"]),
+                       lambda d: d["services"]["dovecot"].update(network_mode="host"),
+                       lambda d: d["services"]["rspamd"].pop("networks"),
+                       lambda d: d["networks"]["engine"].update(internal=False),
+                       lambda d: d["networks"].update(open={})):
+            changed = json.loads(json.dumps(found))
+            change(changed)
+            with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+                f.write("# a comment line, as the generated file has them\n" + json.dumps(changed)); f.flush()
+                with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                    reach.static([f.name])
 
 
 if __name__ == "__main__":

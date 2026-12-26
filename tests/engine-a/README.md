@@ -71,6 +71,22 @@ about three):
 - **The filter's verdicts** (`harness.sh verdict`): the filter's own log must give SPF fail and the DMARC reject
   policy for the forged message, SPF, DKIM and DMARC passes with a sum of 0 for the signed one, and the failed SPF
   and DMARC lookups for the message of `unreachable.test`, which the resolver's query log shows as server failures.
+- **The open-relay transcript** ([relay.py](relay.py), E-18; written on 2026-12-26 and **not yet run in the harness**):
+  74 attempts to make the engine take mail it must not take, from the smoke client, each answered by the engine and
+  each reply recorded (`out/relay.json`, `out/relay-transcript.txt`; the lines of the run say each one). Refused
+  means a permanent error at MAIL or RCPT. Then `harness.sh relayed open-relay-victim`: the transport's own log must
+  hold the refusals and no line of a delivery agent for a recipient of the transcript, its queue must be empty, the
+  peer must have received nothing, and mail for `postmaster` without a domain, which no server may refuse, must have
+  been delivered to the store and nowhere else. **With the revision as it is rendered today it fails**: mail for an
+  address literal of the server itself is taken, and mail for `postmaster` leaves for the server's own name (PRD
+  0093, piece 8c-12, which also says what was run outside the harness).
+- **Reachability from outside** ([reach.sh](reach.sh), [reach.py](reach.py), E-20; written on 2026-12-26 and **not yet
+  run in the harness**): before the run, which mail ports already answer at the host's addresses; after the first
+  smoke cases and at the end, that the default Compose file and the run's definition publish nothing, that no mail
+  port at any address of the run answers a container on a network outside the run's, that none answers at any IPv4
+  address of the host from that container or from the host's network namespace, and that Docker reports no host port
+  bound to a container of the run. On K3s (`--helm`), twice: the node's address on the same ports from both, and on
+  the whole node port range from the host.
 - **The filter taken away** (`harness.sh stop filter`, the case `without-the-filter-mail-is-deferred`,
   `harness.sh start filter`): temporary errors, nothing delivered or sent, and delivery again afterwards.
 - The queue is empty afterwards. The hardening profile as the runtime reports it (`harness.sh profile`: user,
@@ -187,13 +203,22 @@ own should be used. What differs from the reference target, and what the suites 
   DKIM result in `peer/received`.
 - Postfix finds `peer.test` through Docker's own resolver on the network (the peer's alias), not through the test
   resolver. Rspamd and the peer use the test resolver.
-- `stop PART`, `start PART`, `verdict SUBJECT [SYMBOL ...]`, `control`, `mail TEST...` and `staged [AT_LEAST]` are
-  this harness's own verbs.
+- `stop PART`, `start PART`, `verdict SUBJECT [SYMBOL ...]`, `relayed NAME`, `control`, `mail TEST...` and
+  `staged [AT_LEAST]` are this harness's own verbs.
 
 ## Limits to know
 
 - The host can reach the containers' addresses, as with any Docker network. "No published port" and "internal
-  network" are what is asserted, not that the host is shut out.
+  network" are what is asserted, not that the host is shut out. The reachability test measures this and says how many
+  listeners the host reaches; it refuses only an answer at an address of the host itself.
+- The reachability test asks IPv4 addresses of this machine only. On K3s it does not ask the pods' or Services'
+  addresses from outside the node: nothing outside has a route to them, and the probe would leave the machine. Mail's
+  own container exists only during a live case; its address is asked while nothing listens there. A mail port that
+  already answered at the host before the run (another program of the machine) is reported as not shown.
+- The store answers a sign-in from an address later after each failed one from it (4, 8, 15 seconds), and the
+  transport waits 10 seconds for the store. A case that fails a sign-in on purpose must be followed by one that is
+  taken before the third failure, or the next sign-in from that client gets a temporary error. relay.py does that and
+  runs after the cases that sign in.
 - Docker reports the Rspamd container as unhealthy: the image's own health check asks a controller the revision does
   not run. The harness uses its own readiness probes.
 - Two runs at once cannot share the fixed test range; the second fails at once with that message.

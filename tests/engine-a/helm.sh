@@ -361,6 +361,10 @@ done
 no "the transport looked a name up with only the shipped chart applied" looks_up postfix mx.peer.test
 no "the filter's pod looked a name up with only the shipped chart applied" looks_up rspamd mx.peer.test
 note "PASS the shipped chart is closed (E-20, on Helm; with the one test-only opening of the agents' control port to the client's pod, without which no program of the engine runs): no Service is published and none has a port but the store's 2424 and 12345 and the filter's 11332; there is no Ingress, host port or host network; the transport reaches the store and the filter on exactly those ports by name; and $shut other connections were refused: among the workloads, from pods of another namespace into the engine by pod and by cluster address, from each workload to a pod of another namespace, the test network, the node and the cluster's API address, and every name lookup"
+# E-20 from outside the cluster, with the shipped chart: the node's address is asked on every mail port from a
+# container outside the run's network and from the host, and on the whole node port range from the host
+# (tests/engine-a/reach.sh). Written on 2026-12-26 and NOT run when it was added.
+ENGINE_A_ID=$id ENGINE_A_STATE=$state bash "$here/reach.sh" k3s | tee -a "$log"
 
 # ---- The test-only openings: the peer's pod, the client's pod and the test resolver, each by its port. Not part of the chart.
 kube -n "$namespace" apply -f - <"$state/k3s/test-policy.yaml" >/dev/null
@@ -509,6 +513,26 @@ keeper_start
 open_to "the engine on K3s does not greet the client again after its leases were renewed" greets
 [ "$(report | grep -c 'running=True leased=True')" = 3 ] || { report >&2; fail "a program on K3s did not start again when its lease was renewed"; }
 note "PASS the lease on K3s, at the level of the control link: with nobody renewing, $lapse; each agent then reported no program and one lapse more; with renewals back all three programs run again. Mail's own adapter is not run on K3s (the chart opens no route from Mail to the agents), so the cases with Mail (a revocation during a cut, a partial rollout) are shown on Compose only (E-29)"
+# ---- E-18 on K3s: the open-relay transcript, the same file as on Compose, from the client's pod. It runs here, after
+# every case that signs in: the store answers sign-ins from an address later after a failed one (relay.py). Then the
+# transport itself is asked, as on Compose (harness.sh relayed). Written on 2026-12-26 and NOT run when it was added.
+kube -n "$tests" exec client -- env "${target[@]}" python -I -B /harness/relay.py | tee "$state/out/relay-k3s.txt" | tee -a "$log"
+victim=open-relay-victim
+sleep 5   # a message the transport took is handed to a delivery agent at once; its line is in the log by now
+kube -n "$namespace" logs mail-engine-a-postfix-0 >"$state/out/relay-transport-k3s.log" 2>&1
+refusals=$(grep -c -E "reject: .* to=<[^>]*$victim" "$state/out/relay-transport-k3s.log" || true)
+[ "$refusals" -gt 0 ] || fail "the transport's log on K3s holds no refusal for an address with $victim, so it shows nothing"
+if grep -E "to=<[^>]*$victim[^>]*>,.* status=" "$state/out/relay-transport-k3s.log" >&2; then fail "the transport on K3s handed a message for an address with $victim to a delivery agent"; fi
+settle
+[ "$(queued | grep -c -F "$victim" || true)" = 0 ] || fail "the transport's queue on K3s holds an address with $victim"
+postmaster=$(grep -E "orig_to=<postmaster>|to=<postmaster[@>]" "$state/out/relay-transport-k3s.log" | grep " status=" || true)
+if grep -q '^POSTMASTER ' "$state/out/relay-k3s.txt" && [ -z "$postmaster" ]; then fail "the transcript's message for postmaster was taken on K3s and the transport's log does not say where it went"; fi
+if [ -n "$postmaster" ] && grep -v -E "relay=dovecot\[[^ ]*, .* status=sent " <<<"$postmaster" >&2; then
+  fail "mail for postmaster without a domain was taken on K3s and not delivered inside the engine (the lines above)"
+fi
+[ "$(queued | grep -c -F '@outside.test"' || true)" = 0 ] || fail "a message for another domain is queued on K3s after the open-relay transcript"
+if grep -rlF "$victim" "$state/k3s-run/peer/received" >&2; then fail "the synthetic peer on K3s received a message for an address with $victim"; fi
+note "PASS the open-relay transcript on K3s: $(grep -c '^REFUSED' "$state/out/relay-k3s.txt") attempts, each refused with a permanent error and its reply recorded; the transport's own log holds $refusals refusals for the transcript's recipient addresses and not one line of a delivery agent for any of them, its queue is empty, and the peer's pod received nothing for one (E-18)"
 cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/out:ro" "$python" python -I -c '
 import json, sys
 results = json.load(open("/out/smoke.json"))
@@ -519,4 +543,6 @@ cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 # Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.
 [ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
 [ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
+# E-20 again from outside the cluster, now with the test-only openings applied and after mail flowed.
+ENGINE_A_ID=$id ENGINE_A_STATE=$state bash "$here/reach.sh" k3s | tee -a "$log"
 note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone mail is deferred, and delivered again when it is back; nothing is queued (E-23, protocol level)"
