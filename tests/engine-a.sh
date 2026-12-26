@@ -264,6 +264,16 @@ flusher=
 # The review of pull request 50: the adapter's ledger at its bound (four operations here).
 live a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one
 echo "PASS with the adapter's ledger full of operations that Mail's tables do not hold as settled, a new change was refused as deferred and neither the model nor the revision in force changed; a revocation was applied, confirmed and kept beyond the bound, with nothing owed; and once the reconciler had Mail's tables hold three of the operations as in force again, the deferred change was put in force and no unsettled operation had been forgotten: $(value room)"
+# The review of pull requests 47 and 50: an organization's intents against the real engine. Mail stopped at each step
+# of a change and a new adapter over the same database; an agent killed between the engine applying and Mail
+# recording (kill-store, above); a rollout cut off after the first program (partition-filter, heal-filter).
+live an_organizations_intent_is_replayed_once_after_mail_stopped_at_each_step_and_an_engines_refusal_is_taken_back
+echo "PASS an organization's intent against the real engine: a change the engine refused was taken back in Mail and made no revision; Mail stopped before the intent's commit left nothing; stopped after it, a new adapter rendered the change from Mail's tables and the replay was answered with that revision; stopped after the engine applied it, a new adapter made no revision and the replay was answered with the one in force; and after Mail's commit of the answer failed the same adapter answered a repetition. Each time Mail's record and the three agents' reports named the same number and hash: $(value intent-replay)"
+live an_agent_killed_after_the_engine_applied_a_change_and_before_mail_recorded_it_costs_no_second_application
+live an_organizations_change_cut_off_in_the_middle_of_its_rollout_is_pending_in_mail_and_in_force_once
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS the store's workload was killed after the engine applied an organization's change and before Mail recorded it: the replay was answered as a repetition, Mail recorded the change as in force only when all three programs ran the revision again, and that was the revision the engine had applied, number and hash: $(value intent-killed)"
+echo "PASS an organization's change whose rollout was cut off after the first program (the filter off the test network) was acknowledged and pending in Mail with the generation the engine named, never active while the filter was away, and in force afterwards as that same revision, put there by Mail itself and recorded by the reconciler: $(value intent-cut)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=

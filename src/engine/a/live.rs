@@ -901,6 +901,272 @@ async fn a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_
         "reconciled": [format!("{first:?}"), format!("{second:?}")], "leases": engine.leases()}));
 }
 
+/// The revision all three agents run, waited for: its number and hash. One whole revision, the same everywhere.
+async fn running(binding: &Binding) -> (u64, String) {
+    let waited = Instant::now();
+    loop {
+        let reports = binding.reports().await;
+        if let Some(named) = reports[0].as_ref().and_then(|state| state.loaded.clone()) {
+            if reports.iter().all(|state| state.as_ref().is_some_and(|state| revision::runs(state, named.revision, &named.hash))) { return (named.revision, named.hash) }
+        }
+        assert!(waited.elapsed() < Duration::from_secs(180), "the three agents do not run one revision: {reports:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+/// Mail's record of an organization's changes, in the order of their revisions: the operation, the intent's state, how
+/// often the engine was asked, the revision's state, and the generation the engine acknowledged (number, hash).
+type Intents = Vec<(String, String, i32, String, Option<i64>, Option<String>)>;
+async fn intents(db: &PgPool, organization: &str) -> Intents {
+    sqlx::query_as("SELECT i.operation, i.state, i.attempts, r.state, r.engine_revision, encode(r.engine_hash, 'hex') FROM hosting_intent i
+        JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision WHERE i.organization=$1 ORDER BY i.revision").bind(organization).fetch_all(db).await.expect("Mail's record")
+}
+fn settled(operation: &str, attempts: i32, (number, hash): &(u64, String)) -> (String, String, i32, String, Option<i64>, Option<String>) {
+    (operation.to_owned(), "acknowledged".to_owned(), attempts, "active".to_owned(), Some(i64::try_from(*number).expect("a number")), Some(hash.clone()))
+}
+fn unsettled(operation: &str, attempts: i32) -> (String, String, i32, String, Option<i64>, Option<String>) {
+    (operation.to_owned(), "pending".to_owned(), attempts, "target".to_owned(), None, None)
+}
+const STOPPED: Option<crate::hosting::Refused> = Some(crate::hosting::Refused::Because(Refusal::Unavailable));
+
+/// The organization's intents against the real engine (the review of pull requests 47 and 50; until here they were
+/// shown with the test double only). Mail stops at each step of a change, as a crash or a failed commit stops it
+/// (`Hosting::breaking`), and the change is replayed. A restart of Mail is a new adapter and a new binding over the same
+/// database. The adapter before is dropped (it renews nothing any more) just before the new one is first used, or just
+/// after, so the programs still run under the lease they hold: a restart of Mail within the 5 seconds of a lease.
+///   - before the intent is committed: nothing is left, in Mail or in the engine;
+///   - after the intent is committed and before the engine is asked: the new adapter renders the change from Mail's
+///     tables, and its answer to the replay is that revision;
+///   - after the engine applied it and before Mail knew: the new adapter finds the engine running what the tables say
+///     and makes no revision; the replay is answered with the one in force;
+///   - Mail's commit of the engine's answer fails: the same adapter answers the replay as the repetition it is.
+/// And an engine's refusal of a change that Mail's tables allowed is taken back (the adapter holds a domain for
+/// another organization that Mail's tables do not hold, put there by asking the adapter directly).
+/// Each time: Mail's tables and what the three agents report agree on the number and the hash, and a replay or a
+/// second run of the reconciler makes no revision.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_organizations_intent_is_replayed_once_after_mail_stopped_at_each_step_and_an_engines_refusal_is_taken_back() {
+    use crate::hosting::Step;
+    let db = database().await;
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let organization = "org-intent";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let adapter = || { let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER)); engine.attach(&db); engine };
+    let create = "hosting.mailbox.create";
+    let mut steps = Vec::new();
+
+    // The first life of Mail.
+    let first = adapter();
+    let (start, refused) = {
+        let hosting = Hosting::new(&db, Some(&*first), &sealer);
+        let _ = hosting.domain_add(&who, "intent.test").await.expect("the domain is added");
+        let _ = hosting.domain_verify(&who, &DnsProof::synthetic("intent.test")).await.expect("the domain is verified");
+        let (_, created) = hosting.mailbox_create(&who, "olivia@intent.test", member(&db, organization).await).await.expect("the mailbox is created");
+        assert_eq!(created.state, RevisionState::Active);
+        let start = running(&first.binding).await;
+        assert_eq!(intents(&db, organization).await.pop(), Some(settled(create, 1, &start)), "Mail's record and the agents' reports differ");
+
+        // A refusal of the engine. Mail's tables allow the domain; the adapter holds it for another organization.
+        first.domain_add(&checked("org-intent-elsewhere"), &Domain::parse("taken-intent.test").expect("a domain")).await.expect("the adapter holds a domain Mail's tables do not");
+        let start = running(&first.binding).await;
+        let refused = hosting.domain_add(&who, "taken-intent.test").await.err();
+        assert_eq!(refused, Some(crate::hosting::Refused::Because(Refusal::Conflict)));
+        let record = intents(&db, organization).await;
+        assert_eq!(record.last().map(|row| (row.0.as_str(), row.1.as_str(), row.2, row.3.as_str(), row.4)), Some(("hosting.domain.add", "refused", 1, "refused", None)), "the refused change was not taken back");
+        assert_eq!(hosting.domains(&who).await.expect("the domains").len(), 1, "Mail's tables keep the domain the engine refused");
+        assert_eq!(running(&first.binding).await, start, "a refused change made a revision");
+        // Asked again it is a new change, and refused again: a refusal is never remembered as applied.
+        assert_eq!(hosting.domain_add(&who, "taken-intent.test").await.err(), refused);
+        assert_eq!(intents(&db, organization).await.len(), record.len() + 1);
+
+        // Mail stops before the intent is committed: nothing is left anywhere.
+        let before = intents(&db, organization).await;
+        hosting.breaking(Some(Step::IntentCommit));
+        assert_eq!(hosting.mailbox_create(&who, "sam@intent.test", member(&db, organization).await).await.err(), STOPPED);
+        assert_eq!((intents(&db, organization).await, hosting.mailboxes(&who).await.expect("the mailboxes").len(), running(&first.binding).await), (before, 1, start.clone()));
+        // Mail stops after the intent is committed and before the engine is asked.
+        hosting.breaking(Some(Step::AfterIntent));
+        assert_eq!(hosting.mailbox_create(&who, "sam@intent.test", member(&db, organization).await).await.err(), STOPPED);
+        assert_eq!(intents(&db, organization).await.pop(), Some(unsettled(create, 0)));
+        assert_eq!(running(&first.binding).await, start, "the engine was told of a change before Mail asked it");
+        (start, format!("{refused:?}"))
+    };
+    // The second life: the adapter starts from Mail's tables, which hold the change, and the reconciler replays it.
+    let second = adapter();
+    let committed = {
+        let hosting = Hosting::new(&db, Some(&*second), &sealer);
+        drop(first);
+        let reconciled = hosting.reconcile_of(organization).await.expect("the reconciler runs");
+        let committed = running(&second.binding).await;
+        assert!(committed.0 > start.0 && committed.1 != start.1, "the change is not in force: {committed:?} after {start:?}");
+        assert_eq!(intents(&db, organization).await.pop(), Some(settled(create, 1, &committed)), "{reconciled:?}");
+        // Nothing is left to replay, and running the reconciler again makes no revision.
+        assert_eq!(hosting.reconcile_of(organization).await.map(|reconciled| reconciled.remaining), Ok(0));
+        assert_eq!(running(&second.binding).await, committed);
+        steps.push(json!({"stoppedAt": "after the intent, before the engine", "revisionBefore": start.0, "revisionAfterTheReplay": committed.0, "engineAsked": 1}));
+
+        // Mail stops after the engine applied the next change and before Mail recorded anything of its answer.
+        hosting.breaking(Some(Step::AfterEngine));
+        assert_eq!(hosting.mailbox_create(&who, "kim@intent.test", member(&db, organization).await).await.err(), STOPPED);
+        assert_eq!(intents(&db, organization).await.pop(), Some(unsettled(create, 1)));
+        committed
+    };
+    let applied = running(&second.binding).await;
+    assert!(applied.0 > committed.0 && applied.1 != committed.1, "the engine did not apply the change: {applied:?}");
+    // The third life: the engine runs what the tables say, so the adapter makes no revision, and the replay is
+    // answered with the revision in force. Applied once: the same number and the same hash.
+    let third = adapter();
+    {
+        let hosting = Hosting::new(&db, Some(&*third), &sealer);
+        let reconciled = hosting.reconcile_of(organization).await.expect("the reconciler runs");
+        drop(second);
+        assert_eq!(running(&third.binding).await, applied, "a change the engine had applied was applied again after a restart of Mail");
+        assert_eq!(intents(&db, organization).await.pop(), Some(settled(create, 2, &applied)), "{reconciled:?}");
+        steps.push(json!({"stoppedAt": "after the engine applied, before Mail recorded", "revisionApplied": applied.0, "revisionAfterTheReplay": applied.0, "engineAsked": 2}));
+
+        // Mail's commit of the engine's answer fails. The same adapter is asked again and answers a repetition.
+        hosting.breaking(Some(Step::AcknowledgementCommit));
+        assert_eq!(hosting.mailbox_create(&who, "lee@intent.test", member(&db, organization).await).await.err(), STOPPED);
+        hosting.breaking(None);
+        let lost = running(&third.binding).await;
+        assert!(lost.0 > applied.0 && lost.1 != applied.1, "the engine did not apply the change: {lost:?}");
+        assert_eq!(intents(&db, organization).await.pop(), Some(unsettled(create, 1)));
+        assert_eq!(hosting.reconcile_of(organization).await.map(|reconciled| reconciled.remaining), Ok(0));
+        assert_eq!(running(&third.binding).await, lost, "the repetition of a change made a revision");
+        assert_eq!(intents(&db, organization).await.pop(), Some(settled(create, 2, &lost)));
+        steps.push(json!({"stoppedAt": "Mail's commit of the answer", "revisionApplied": lost.0, "revisionAfterTheReplay": lost.0, "engineAsked": 2}));
+
+        // The end state: four mailboxes, every revision of Mail in force or refused, and the engine healthy on the last.
+        let revisions = hosting.revisions_confirm(&who).await.expect("revisions");
+        assert_eq!((revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision)), (None, revisions.target.map(|r| r.revision)));
+        assert_eq!(hosting.mailboxes(&who).await.expect("the mailboxes").len(), 4);
+        let status = hosting.status(&who).await.expect("status");
+        assert!(in_force(&status, lost.0) && status.parts[0].hash == lost.1, "{status:?}");
+    }
+    result("intent-replay", &json!({"refusal": refused, "steps": steps}));
+}
+
+/// An agent is killed (SIGKILL, with its whole workload) after the engine applied an organization's change and
+/// before Mail recorded the answer. The store's workload comes back with the revision its volume names and no lease.
+/// Mail's replay is answered as a repetition; Mail records the change as in force only when all three programs run
+/// the revision again, and it is the revision the engine applied, number and hash: nothing was applied twice.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_agent_killed_after_the_engine_applied_a_change_and_before_mail_recorded_it_costs_no_second_application() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-killed";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let _ = hosting.domain_add(&who, "killed.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("killed.test")).await.expect("the domain is verified");
+    let before = running(&engine.binding).await;
+    hosting.breaking(Some(crate::hosting::Step::AfterEngine));
+    assert_eq!(hosting.mailbox_create(&who, "olivia@killed.test", member(&db, organization).await).await.err(), STOPPED);
+    hosting.breaking(None);
+    let applied = running(&engine.binding).await;
+    assert!(applied.0 > before.0 && applied.1 != before.1, "the engine did not apply the change: {applied:?}");
+    assert_eq!(intents(&db, organization).await.pop(), Some(unsettled("hosting.mailbox.create", 1)));
+
+    let killed = asked("kill-store").await;
+    let back = answering(&engine.binding).await;
+    assert_eq!(back[1].current.as_ref().map(|named| (named.revision, named.hash.clone())), Some(applied.clone()), "the store's volume does not name the revision that was applied: {:?}", back[1]);
+    // The replay, until Mail has it in force. While the store's program is not running again the engine is not
+    // healthy, and Mail records the change as acknowledged and pending, never as active.
+    let (waited, mut runs, mut early) = (Instant::now(), 0, Vec::new());
+    loop {
+        runs += 1;
+        let reconciled = hosting.reconcile_of(organization).await.expect("the reconciler runs");
+        let row = intents(&db, organization).await.pop().expect("the intent");
+        if row.3 == "active" { break }
+        early.push(format!("{}/{}", row.1, row.3));
+        assert!(waited.elapsed() < Duration::from_secs(180), "the change was not in force after the store came back: {row:?} {reconciled:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(running(&engine.binding).await, applied, "the change was applied a second time after the kill");
+    let row = intents(&db, organization).await.pop().expect("the intent");
+    assert_eq!((row.1.as_str(), row.3.as_str(), row.4, row.5.as_deref()), ("acknowledged", "active", Some(i64::try_from(applied.0).expect("a number")), Some(applied.1.as_str())));
+    assert!(row.2 >= 2, "the engine was not asked again: {row:?}");
+    let status = hosting.status(&who).await.expect("status");
+    assert!(in_force(&status, applied.0), "{status:?}");
+    assert_eq!(hosting.reconcile_of(organization).await.map(|reconciled| reconciled.remaining), Ok(0));
+    assert_eq!(running(&engine.binding).await, applied);
+    keeping.abort();
+    result("intent-killed", &json!({"revisionBefore": before.0, "revisionApplied": applied.0, "killedAt": killed, "reconcilerRuns": runs, "recordedBeforeItWasInForce": early, "engineAsked": row.2,
+        "inForceAfterMs": waited.elapsed().as_millis() as u64}));
+}
+
+/// The answer to an organization's change is "not in force": the harness cuts the filter's workload off the test
+/// network after the switch began, so the rollout reaches the store and stops. Mail records the change as
+/// acknowledged and pending, with the generation the engine named. When the workload is back Mail puts that same
+/// revision in force by itself, and the reconciler then records the change as active by that generation: the number
+/// and the hash of the revision that was cut off, and no other. (An answer lost after the engine applied a change
+/// everywhere can not be made with the network from here: no moment between a request and its answer is reachable.
+/// The case above stops Mail at that point instead.)
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_organizations_change_cut_off_in_the_middle_of_its_rollout_is_pending_in_mail_and_in_force_once() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-cut";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let _ = hosting.domain_add(&who, "cut.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("cut.test")).await.expect("the domain is verified");
+    let before = running(&engine.binding).await;
+    let account = member(&db, organization).await;
+
+    // The switch begins and waits; the harness cuts the filter off; the switch goes on and reaches the store only.
+    *engine.binding.pause.lock().expect("the pause") = Duration::from_secs(120);
+    let changing = {
+        let (engine, db, who) = (engine.clone(), db.clone(), Admitted::synthetic(organization, Uuid::new_v4()));
+        tokio::spawn(async move {
+            let sealer = Sealer::new(&[7; 32]).expect("a key");
+            Hosting::new(&db, Some(&*engine), &sealer).mailbox_create(&who, "olivia@cut.test", account).await.map(|(_, change)| change)
+        })
+    };
+    let waited = Instant::now();
+    while engine.binding.lease.granted().is_some() { assert!(waited.elapsed() < Duration::from_secs(120), "the switch did not begin"); tokio::time::sleep(Duration::from_millis(20)).await; }
+    asked("partition-filter").await;
+    *engine.binding.pause.lock().expect("the pause") = Duration::ZERO;
+    let change = changing.await.expect("the change ends").expect("the change is answered");
+    assert_eq!(change.state, RevisionState::Pending, "a rollout that did not reach every program was recorded as {change:?}");
+    let status = engine.status(Reach::Organization(&checked(organization))).await.expect("status");
+    let pending = status.pending_revision.expect("the engine reports a pending revision");
+    assert!(pending > before.0 && !status.healthy, "{status:?}");
+    let row = intents(&db, organization).await.pop().expect("the intent");
+    assert_eq!((row.1.as_str(), row.2, row.3.as_str(), row.4), ("acknowledged", 1, "pending", Some(i64::try_from(pending).expect("a number"))), "Mail's record of a change that is not in force");
+    let named = row.5.clone().expect("the hash the engine named");
+    // While the filter is away the reconciler changes nothing of that.
+    let _ = hosting.reconcile_of(organization).await;
+    assert_eq!(intents(&db, organization).await.pop().map(|row| row.3), Some("pending".to_owned()), "a revision that is not in force everywhere was recorded as active");
+
+    let healed = asked("heal-filter").await;
+    // Mail puts the pending revision in force by itself; nobody asks for it here.
+    let waited = Instant::now();
+    loop {
+        let status = engine.status(Reach::Organization(&checked(organization))).await.expect("status");
+        if in_force(&status, pending) { break }
+        assert!(waited.elapsed() < Duration::from_secs(180), "the pending revision was not put in force after the filter came back: {status:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let complete = wall();
+    assert_eq!(running(&engine.binding).await, (pending, named.clone()), "what is in force is not the revision that was cut off");
+    assert_eq!(hosting.reconcile_of(organization).await.map(|reconciled| reconciled.remaining), Ok(0));
+    assert_eq!(intents(&db, organization).await.pop(), Some(settled("hosting.mailbox.create", 1, &(pending, named.clone()))), "Mail's record after the rollout was complete");
+    let revisions = hosting.revisions(&who).await.expect("revisions");
+    assert_eq!((revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision)), (None, revisions.target.map(|r| r.revision)));
+    assert_eq!(running(&engine.binding).await, (pending, named), "the reconciler made a revision");
+    keeping.abort();
+    result("intent-cut", &json!({"revisionBefore": before.0, "pendingRevision": pending, "inForceEverywhereAfterMs": ((complete - healed) * 1000.0) as u64, "engineAsked": 1}));
+}
+
 /// E-29 and E-16 with Mail out of reach. The harness cuts Mail's container off the test network (no agent hears Mail,
 /// and Mail hears none), and a probe beside the engine keeps asking for work. Within 5 seconds of the cut the store
 /// takes no sign-in, the session that was open is over and the transport greets nobody. A credential revoked during
