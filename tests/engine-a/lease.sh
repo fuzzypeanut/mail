@@ -41,6 +41,19 @@ until_after() { # MOMENT SECONDS: waits until that long after the moment
 checked() { # MOMENT UNTIL WHAT...: what the probe saw
   docker run --rm --network none --user "$user" -v "$here:/harness:ro" -v "$state/out/live:/out:ro" "$python" python -I -B /harness/probe.py check /out/probe-lease.jsonl "$1" "$bound" "$2" "${@:3}"
 }
+again() { # UNTIL WHAT...: waits until the probe has asked for each WHAT after UNTIL and it was taken, so that the check
+  # that follows judges what the probe saw and not how soon after the moment it was asked (SMTP comes every 1.25 s).
+  local what got
+  for what in "${@:2}"; do
+    case $what in smtp) got=greeted ;; sign-in) got=taken ;; session) got=open ;; esac
+    for _ in $(seq 100); do
+      awk -v end="$1" -v what="\"what\": \"$what\"" -v got="\"got\": \"$got\"" 'match($0, /"t": [0-9.]+/) && substr($0, RSTART + 5, RLENGTH - 5) + 0 > end + 0 && index($0, what) && index($0, got) { found = 1 } END { exit !found }' \
+        "$state/out/live/probe-lease.jsonl" && continue 2
+      sleep 0.2
+    done
+    return 0   # not taken again within 20 seconds: the check that follows says so
+  done
+}
 lapses() { h leases | awk '{ for (i = 2; i <= NF; i++) if ($i ~ /^lapses=/) { sub("lapses=", "", $i); n[$1] = $i } } END { print n["postfix"], n["dovecot"], n["rspamd"] }'; }   # transport, store, filter: the agents answer in no fixed order
 all_leased() { [ "$(h leases | grep -c 'running=True leased=True')" = 3 ]; }
 
@@ -69,8 +82,8 @@ for part in store transport filter; do
   h ready
   read -r t1 s1 f1 <<<"$(lapses)"
   case $part in
-    store) seen=$(checked "$moment" "$end" sign-in session); expected="$t0 $((s0 + 1)) $f0" ;;
-    transport) seen=$(checked "$moment" "$end" smtp); expected="$((t0 + 1)) $s0 $f0" ;;
+    store) again "$end" sign-in session; seen=$(checked "$moment" "$end" sign-in session); expected="$t0 $((s0 + 1)) $f0" ;;
+    transport) again "$end" smtp; seen=$(checked "$moment" "$end" smtp); expected="$((t0 + 1)) $s0 $f0" ;;
     filter) seen="the transport and the store were left alone" expected="$t0 $s0 $((f0 + 1))" ;;
   esac
   [ "$t1 $s1 $f1" = "$expected" ] || fail "with the $part's agent hung the lapses went from $t0 $s0 $f0 to $t1 $s1 $f1 (transport, store, filter); only the $part's was to lapse, once"
@@ -90,6 +103,7 @@ for part in store transport filter; do [ -z "$(h programs "$part")" ] || fail "t
 h keeper start
 end=$(now)
 h ready
+again "$end" smtp sign-in session
 seen=$(checked "$moment" "$end" smtp sign-in session)
 all_leased || { h leases >&2; fail "a program did not start again when its lease was renewed"; }
 echo "PASS with nobody renewing (the keeper stopped: Mail out of reach of every agent) no program ran any more:$took after the last renewal at the latest; $seen; the store's agent, killed and started again meanwhile, started nothing; with renewals back all three programs run again (E-29)"

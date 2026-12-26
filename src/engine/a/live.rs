@@ -895,12 +895,16 @@ async fn an_engine_that_can_not_hear_mail_takes_no_work_and_comes_back_with_the_
     let (late, _) = taken(&seen, "sign-in", cut + BOUND, end);
     assert!(late.is_none(), "a sign-in with the revoked credential was taken {:.2} s after the cut", late.unwrap_or(cut) - cut);
     assert!(taken(&seen, "session", cut + BOUND, end).0.is_none(), "a session of the revoked credential was open after the bound");
+    // The store delays its answer to a failed sign-in, longer each time for one address, and the probe gives an
+    // attempt up after 4 seconds: how many refusals it lived to see is reported, and what is held is that it went on
+    // asking and that Mail's own sign-in with the credential was refused by the store (above).
     let refusals = seen.iter().filter(|(moment, what, got)| what == "sign-in" && got == "refused" && *moment > resumed).count();
-    assert!(refusals > 0, "the store that came back did not refuse the revoked credential to the probe");
+    let asked_afterwards = seen.iter().filter(|(moment, what, _)| what == "sign-in" && *moment > resumed).count();
+    assert!(asked_afterwards > 0, "the probe tried no sign-in with the revoked credential after the engine came back");
     assert!(taken(&seen, "smtp", resumed, end).0.is_some(), "the transport did not greet again after the engine came back");
     result("partition", &json!({"boundMs": 5000, "cutForMs": ((healed - cut) * 1000.0) as u64, "probe": measured, "lapsesOfEachProgram": 1, "revocationDuringTheCut": "unavailable, owed",
         "programsRunningAfterTheNetworkCameBack": 0, "revisionWithTheCredential": with_credential, "revisionInForceAfterwards": status.active_revision,
-        "signInsWithTheRevokedCredentialRefusedByTheStoreAfterwards": refusals, "putInForceMs": ((resumed - resuming) * 1000.0) as u64}));
+        "signInsWithTheRevokedCredentialRefusedByTheStoreAfterwards": refusals, "signInsWithTheRevokedCredentialTriedAfterwards": asked_afterwards, "putInForceMs": ((resumed - resuming) * 1000.0) as u64}));
 }
 
 /// E-28 (and the deferral of E-8), the restrictive reading: a rollout that reaches only one or two programs defers
