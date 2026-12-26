@@ -204,6 +204,80 @@ fn the_agent_and_the_renderer_stage_with_the_same_modes_and_hash() {
     assert_ne!(delivery(&token, "olivia@example.test"), delivery(&Uuid::from_u128(8), "olivia@example.test"));
 }
 
+/// The longest label of the letter, after the text, whose encoded form has at most `room` bytes.
+fn longest_label(text: &str, letter: char, room: usize) -> String {
+    let mut label = text.to_owned();
+    loop {
+        let longer = format!("{label}{letter}");
+        if idna::domain_to_ascii(&longer).is_ok_and(|ascii| ascii.len() <= room) { label = longer } else { return label }
+    }
+}
+/// `count` blocked domains in another alphabet, as the settings store them: each a name of its own with `letters`
+/// Cyrillic letters in labels of 40, or with as many as a domain can hold when `letters` is None.
+fn international(count: usize, letters: Option<usize>) -> Vec<Entry> {
+    let rest = match letters {
+        Some(_) => "test".to_owned(),
+        None => format!("{}.{}.{}.test", longest_label("", '\u{436}', 63), longest_label("", '\u{434}', 63), longest_label("", '\u{43b}', 63)),
+    };
+    (0..count).map(|index| {
+        let first = match letters { Some(letters) => format!("{index:05}{}", (0..letters).map(|at| if at > 0 && at % 40 == 0 { ".\u{436}" } else { "\u{436}" }).collect::<String>()), None => longest_label(&format!("{index:05}"), '\u{436}', (248 - idna::domain_to_ascii(&rest).expect("a name").len()).min(63)) };
+        let stored = crate::blocking::entry(&format!("{first}.{rest}")).unwrap_or_else(|| panic!("{first}.{rest} is no entry PRD 0067 stores ({:?})", idna::domain_to_ascii(&format!("{first}.{rest}"))));
+        assert!(stored.len() <= 253 && stored.starts_with("xn--"), "{stored}");
+        Entry::parse(&stored).expect("an entry")
+    }).collect()
+}
+
+/// PRD 0067 B-13 allows 10,000 entries in a shared list and 1,000 in a member's. The renderer writes every spelling of
+/// an international name the store may compare, so a list that is valid entry by entry can pass the script limit. What
+/// the administrator then gets, through the adapter's one path for a change of settings (`Model::after`, which
+/// `changed` calls before it numbers, stages or switches anything): a refusal that says what to do and names no
+/// entry, and the model, and so the revision in force, as before.
+#[test]
+fn a_full_international_list_beyond_the_script_limit_is_refused_with_what_to_shorten_and_the_revision_before_stays() {
+    let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
+        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address") };
+    let (who, mailbox) = (checked("org-sized"), MailboxId(Uuid::from_u128(1)));
+    let mut model = Model { sensitivity: Sensitivity::Medium, blocked: international(20, Some(8)), organizations: BTreeMap::new() };
+    let own = model.organization(&who);
+    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, key: None });
+    own.mailboxes.insert(mailbox, Held { address: Address::parse("olivia@example.test").expect("an address"), disabled: false, credential: None, revoking: Vec::new(), blocked: international(20, Some(8)) });
+    own.blocked = international(20, Some(8));
+    let (_, working) = model.after(|_| Ok(()), &deployment, generous()).expect("the working revision");
+    let largest = |revision: &Revision| revision.files().iter().filter(|(path, _)| path.ends_with(".sieve")).map(|(_, bytes)| bytes.len()).max().expect("a script");
+
+    // The largest lists of the longest international names: the two shared lists do not fit, a member's does.
+    let longest = international(render::SHARED_ENTRIES, None);
+    assert!(longest.iter().all(|entry| entry.as_str().len() >= 240), "the longest names");
+    type Act<'a> = Box<dyn FnOnce(&mut Model) -> Result<(), Refusal> + 'a>;
+    let shared: [(&str, Act); 2] = [("the server's list", Box::new(|model| { model.blocked = longest.clone(); Ok(()) })),
+        ("the organization's list", Box::new(|model| { model.organization(&who).blocked = longest.clone(); Ok(()) }))];
+    for (list, act) in shared {
+        let refusal = model.after(act, &deployment, generous()).err().unwrap_or_else(|| panic!("{list} was rendered"));
+        assert_eq!(refusal, Refusal::TooLarge, "{list}");
+        // Bounded and actionable: the limit, what to shorten, and nothing of the list.
+        let message = refusal.message();
+        assert_eq!(render::SCRIPT_BYTES, 8 * 1024 * 1024);
+        assert!(message.len() <= 240 && message.contains("8 MiB") && message.contains("Remove entries or shorten the longest ones"), "{message}");
+        assert!(!message.contains('@') && !message.contains("xn--") && !message.contains(".test") && message.is_ascii(), "{message}");
+        // Nothing changed: the model renders to the revision that was in force, byte for byte.
+        let (_, after) = model.after(|_| Ok(()), &deployment, generous()).expect("the revision before");
+        assert!(after == working && after.hash() == working.hash(), "{list}: the revision before");
+    }
+    let (_, personal) = model.after(|model| { model.mailbox(&who, mailbox)?.blocked = longest[..render::PERSONAL_ENTRIES].to_vec(); Ok(()) }, &deployment, generous()).expect("a member's full list of the longest names");
+    assert!(largest(&personal) <= render::SCRIPT_BYTES, "{}", largest(&personal));
+
+    // What does fit: the largest shared list of international names of `FITS` letters each, and not one letter more.
+    let sized = |letters: usize| model.after(|model| { model.organization(&who).blocked = international(render::SHARED_ENTRIES, Some(letters)); Ok(()) }, &deployment, generous());
+    let (_, fits) = sized(FITS).expect("10,000 international names of this length fit");
+    assert!(largest(&fits) <= render::SCRIPT_BYTES && largest(&fits) > render::SCRIPT_BYTES * 3 / 4, "{}", largest(&fits));
+    assert_eq!(sized(FITS + 1).err(), Some(Refusal::TooLarge), "one letter more");
+    // A list over the count is refused before, as a value out of its range.
+    assert_eq!(model.after(|model| { model.blocked = international(render::SHARED_ENTRIES + 1, Some(1)); Ok(()) }, &deployment, generous()).err(), Some(Refusal::Invalid));
+}
+/// The most Cyrillic letters, after five digits, in each name of a shared list of 10,000 international domains that
+/// still renders below the script limit. Measured, and held by the test above.
+const FITS: usize = 49;
+
 #[test]
 fn a_binding_is_read_whole_or_not_at_all() {
     let nowhere = Binding::load(Path::new("/nonexistent/engine-a")).err().expect("no binding").to_string();

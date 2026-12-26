@@ -6,9 +6,14 @@ if anyof (
  ],
  address :matches :domain "from" [
   "*.xn--strae-oqa.test",
-  "*.straße.test"
+  "*.straße.test",
+  "*.straẞe.test"
  ],
- allof (exists "from", not address :matches :domain "from" "*"),
+ allof (exists "from", not address :matches :domain "from" "*", header :matches "from" [
+  "*@*xn--strae-oqa.test*",
+  "*@*straße.test*",
+  "*@*straẞe.test*"
+ ]),
  address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_personal";

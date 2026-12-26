@@ -140,8 +140,9 @@ async fn delivered(engine: &dyn Engine, recipients: &[String], subject: &str, bo
 /// for the status (`overtaken`). It counts what it was asked (`asked`), and with a `witness` it reads, on a
 /// connection of its own, what Mail had committed at the moment it was asked (`seen`). While it has open `sessions` of a
 /// user, a change that takes access away is in its configuration and not finished: it answers pending, and a
-/// revocation reports the sessions.
-struct Lagging { inner: Double, sessions: AtomicU32, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool, down: AtomicBool, lose: AtomicBool, asked: AtomicU64,
+/// revocation reports the sessions. When it is `sized` it refuses a list of blocked senders that Engine A's renderer refuses
+/// as too large for a script, with that engine's refusal.
+struct Lagging { inner: Double, sized: AtomicBool, sessions: AtomicU32, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool, down: AtomicBool, lose: AtomicBool, asked: AtomicU64,
     says: std::sync::Mutex<Option<(u64, String)>>, overtaken: std::sync::Mutex<Option<(Checked, Domain)>>, witness: Option<PgPool>, seen: std::sync::Mutex<Vec<(i64, i64, i64)>>,
     /// The operation each change of the server's own values was asked under, as the server's proof named it.
     named: std::sync::Mutex<Vec<Option<crate::engine::Intended>>>,
@@ -151,11 +152,36 @@ struct Lagging { inner: Double, sessions: AtomicU32, pending: AtomicBool, held: 
     /// The engine answers every change with this refusal and changes nothing, as an engine does that will not have
     /// the change (`Invalid`) or can not say (`Unavailable`, `Deferred`).
     refuse: std::sync::Mutex<Option<Refusal>> }
+/// Whether Engine A's renderer refuses these blocked senders because the script made from them is larger than the store
+/// takes (`render::SCRIPT_BYTES`): the one case its adapter answers as too large. They are rendered as the server's
+/// list; an organization's list is written by the same code.
+fn beyond_the_script_limit(entries: &[Entry]) -> bool {
+    use crate::engine::a::{self, render};
+    let deployment = render::Deployment { hostname: Domain::parse("mail.example.test").unwrap(), transport: render::Host::parse("postfix").unwrap(), store: render::Host::parse("dovecot").unwrap(),
+        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap() };
+    let settings = render::Settings { deployment, limits: render::Limits::new(a::LIMITS).unwrap(), sensitivity: Sensitivity::Medium, blocked: entries.to_vec(), organizations: Vec::new() };
+    matches!(render::render(&settings), Err(render::RenderError::TooLarge("script")))
+}
+/// `count` blocked domains in another alphabet, as PRD 0067 stores them: each a name of its own, as long as a domain can
+/// be. Synthetic names under the reserved `test`.
+fn longest_names(count: usize) -> Vec<String> {
+    let letter = |code: u32| char::from_u32(code).expect("a letter");
+    let label = |start: &str, letter: char, room: usize| {
+        let mut label = start.to_owned();
+        loop {
+            let longer = format!("{label}{letter}");
+            if idna::domain_to_ascii(&longer).is_ok_and(|ascii| ascii.len() <= room) { label = longer } else { return label }
+        }
+    };
+    let rest = format!("{}.{}.{}.test", label("", letter(0x436), 63), label("", letter(0x434), 63), label("", letter(0x43b), 63));
+    let room = (248 - idna::domain_to_ascii(&rest).expect("a name").len()).min(63);
+    (0..count).map(|index| crate::blocking::entry(&format!("{}.{rest}", label(&format!("{index:05}"), letter(0x436), room))).expect("an entry PRD 0067 stores")).collect()
+}
 /// The content hash the test double reports for a revision of its own.
 fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
     fn new() -> Lagging {
-        Lagging { inner: Double::new(), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
+        Lagging { inner: Double::new(), sized: AtomicBool::new(false), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
             lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default() }
     }
     fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
@@ -251,7 +277,8 @@ impl Engine for Lagging {
         self.lag_server(who, move || self.inner.spam_sensitivity_set(who, sensitivity))
     }
     fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
-        match list { Blocked::Server(who) => self.lag_server(who, move || self.inner.blocked_senders_set(list, entries)), _ => self.lag(None, move || self.inner.blocked_senders_set(list, entries)) }
+        let ask = move || -> Asked<'a, Change> { if self.is(&self.sized) && beyond_the_script_limit(entries) { Box::pin(async { Err(Refusal::TooLarge) }) } else { self.inner.blocked_senders_set(list, entries) } };
+        match list { Blocked::Server(who) => self.lag_server(who, ask), _ => self.lag(None, ask) }
     }
     fn dkim_set<'a>(&'a self, who: &'a Checked, domain: &'a Domain, key: Option<&'a KeyReference>) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.dkim_set(who, domain, key)) }
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> {
@@ -976,6 +1003,88 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     // Without those rows the revision is another one: this is what a restart lost before the rows existed.
     let bare = render::render(&render::Settings { deployment: deployment.clone(), limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).unwrap();
     assert_ne!(read.files().get("rspamd/rspamd.conf"), bare.files().get("rspamd/rspamd.conf"));
+}
+
+/// PRD 0067 B-13 allows 10,000 entries in a shared list. Each can be a valid international name, and Engine A's renderer
+/// then refuses the script made from them as too large (`Refusal::TooLarge`, interface 1.1.0). Through the hosting
+/// layer: the caller gets that refusal, whose message names the limit and what to shorten and holds no entry. Of the
+/// server's list nothing is written. Of the organization's list, which is an intent: the list, every other row and the
+/// revisions are as before; the intent and its revision are recorded as refused, with two audit records that hold no
+/// entry; nothing is kept of the value that was replaced; and the next change is taken.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_list_too_large_for_the_engine_is_refused_with_the_limit_and_everything_stays_as_before_hosting() {
+    let (db, sealer, mut engine) = (database().await, sealer(), Lagging::new());
+    engine.witness = Some(db.clone());
+    engine.sized.store(true, Ordering::SeqCst);
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let (_, mailbox, _) = hosted(&hosting, &first, "olivia").await;
+    let working = vec!["planted-shared@blocked-organization.test".to_owned(), "blocked-organization.test".to_owned()];
+    let personal = vec!["planted-personal@personal.test".to_owned()];
+    let set = hosting.blocked_organization_set(&first.who, &working).await.expect("the working list is set");
+    hosting.blocked_personal_set(&first.who, mailbox.0, &personal).await.expect("the member's list is set");
+
+    let longest = longest_names(SHARED_ENTRIES_MOST);
+    assert!(longest.iter().all(|entry| entry.len() >= 240 && entry.starts_with("xn--")) && beyond_the_script_limit(&entries(&longest, SHARED_ENTRIES_MOST).expect("valid entries")));
+    assert!(!beyond_the_script_limit(&entries(&working, SHARED_ENTRIES_MOST).unwrap()));
+    // Everything Mail holds for the organization except its audit records, its intents and revisions that are refused
+    // ones, and the counter of its revision numbers (a refused revision keeps its number).
+    let held = || async {
+        sqlx::query_scalar::<_, String>("SELECT coalesce(md5(string_agg(x, '|' ORDER BY x)), 'nothing') FROM (
+            SELECT 'domain' || to_jsonb(t)::text x FROM hosted_domain t WHERE organization=$1
+            UNION ALL SELECT 'mailbox' || to_jsonb(t)::text FROM hosted_mailbox t WHERE organization=$1
+            UNION ALL SELECT 'credential' || to_jsonb(t)::text FROM hosted_credential t WHERE organization=$1
+            UNION ALL SELECT 'revision' || to_jsonb(t)::text FROM hosting_revision t WHERE organization=$1 AND state<>'refused'
+            UNION ALL SELECT 'intent' || to_jsonb(t)::text FROM hosting_intent t WHERE organization=$1 AND state<>'refused'
+            UNION ALL SELECT 'before' || to_jsonb(t)::text FROM hosting_intent_before t WHERE organization=$1
+            UNION ALL SELECT 'delivery' || to_jsonb(t)::text FROM hosted_delivery t WHERE organization=$1
+            UNION ALL SELECT 'blocked' || to_jsonb(t)::text FROM hosted_blocked_organization t WHERE organization=$1
+            UNION ALL SELECT 'personal' || to_jsonb(t)::text FROM hosted_blocked_personal t WHERE organization=$1) s").bind(&first.name).fetch_one(&db).await.expect("what is held")
+    };
+    let stored = |table: &'static str| { let (db, longest) = (&db, &longest); async move {
+        sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table} WHERE entry = ANY($1)")).bind(longest).fetch_one(db).await.expect("a count")
+    } };
+    let before = (held().await, snapshot(&db, &first.name).await, hosting.revisions(&first.who).await.unwrap(), intents(&db, &first.name).await, audits(&db, &first.name).await);
+    assert_eq!(numbers(before.2.clone()), (Some(set.revision + 1), None, Some(set.revision + 1)));
+    let asked = engine.asked.load(Ordering::SeqCst);
+
+    // What the caller gets: the refusal, whose text is bounded, names the limit and what to do, and holds no entry.
+    let refusal = hosting.blocked_organization_set(&first.who, &longest).await.expect_err("the organization's list was taken");
+    assert_eq!(refusal, because(Refusal::TooLarge));
+    assert_eq!(hosting.blocked_server_set(&server, &longest).await, Err(because(Refusal::TooLarge)), "the server's list");
+    let Refused::Because(reason) = refusal else { panic!("no reason") };
+    let message = reason.message();
+    assert!(message.len() <= 240 && message.contains("8 MiB") && message.contains("Remove entries or shorten the longest ones"), "{message}");
+    assert!(message.is_ascii() && !message.contains('@') && !message.contains("xn--") && !message.contains(".test") && longest.iter().all(|entry| !message.contains(entry.as_str())), "{message}");
+    assert_eq!(engine.asked.load(Ordering::SeqCst), asked + 2, "the engine is asked once for each list");
+
+    // The server's list: nothing was written, not an entry and not an audit record.
+    assert_eq!((stored("hosting_server_blocked").await, snapshot(&db, server.organization()).await.as_str()), (0, "nothing"));
+    // The organization's list: the lists, every other row and the revisions are as before.
+    assert_eq!(held().await, before.0, "a refused list changed a row");
+    assert_eq!((hosting.blocked_organization(&first.who).await.as_ref(), hosting.blocked_personal(&first.who, mailbox.0).await.as_ref()), (Ok(&working), Ok(&personal)));
+    assert_eq!((stored("hosted_blocked_organization").await, stored("hosted_blocked_personal").await), (0, 0));
+    assert_eq!(hosting.revisions(&first.who).await.unwrap(), before.2, "a refused list changed a revision or its content hash");
+    // What is added: the intent, recorded as refused after the engine was asked once, its revision as refused, and the
+    // two audit records of that intent. None holds an entry, and nothing is kept of the value that was replaced.
+    let refused = number_signed(set.revision + 2);
+    let now = intents(&db, &first.name).await;
+    assert_eq!((&now[..now.len() - 1], now.last()), (&before.3[..], Some(&(refused, "hosting.blocked.organization.set".to_owned(), "refused".to_owned(), false, 1))));
+    assert_eq!(sqlx::query_as::<_, (i64, String)>("SELECT revision, state FROM hosting_revision WHERE organization=$1 AND state='refused'").bind(&first.name).fetch_all(&db).await.unwrap(), [(refused, "refused".to_owned())]);
+    let records = audits(&db, &first.name).await;
+    let record = |outcome: &str| (first.who.actor(), "hosting.blocked.organization.set".to_owned(), None, outcome.to_owned(), Some(refused));
+    assert_eq!((&records[..records.len() - 2], &records[records.len() - 2..]), (&before.4[..], &[record("intent"), record("refused")][..]));
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hosting_intent_before WHERE organization=$1").bind(&first.name).fetch_one(&db).await.unwrap(), 0);
+    for row in rows(&db, &first.name, false).await { assert!(!row.contains("xn--") && longest.iter().take(3).all(|entry| !row.contains(entry.as_str())), "a row holds an entry of the refused list: {}", &row[..row.len().min(200)]); }
+    assert_ne!(snapshot(&db, &first.name).await, before.1, "the refusal is recorded");
+
+    // The engine itself is where it was, and the next change is taken: a list that fits.
+    let next = hosting.blocked_organization_set(&first.who, &working[..1]).await.expect("a list that fits");
+    assert_eq!((next.revision, next.state), (set.revision + 3, RevisionState::Active));
+    assert_eq!(hosting.blocked_organization(&first.who).await.as_deref(), Ok(&working[..1]));
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(set.revision + 3), None, Some(set.revision + 3)));
 }
 
 #[tokio::test]

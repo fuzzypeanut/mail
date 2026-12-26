@@ -142,6 +142,13 @@ impl Model {
         })).collect::<Result<Vec<_>, RenderError>>()?;
         Ok(render::Settings { deployment: deployment.clone(), limits, sensitivity: self.sensitivity, blocked: self.blocked.clone(), organizations })
     }
+    /// The model after one change and the revision it renders to, or a refusal and nothing: this model is not changed.
+    fn after(&self, act: impl FnOnce(&mut Model) -> Result<(), Refusal>, deployment: &render::Deployment, limits: Limits) -> Result<(Model, render::Revision), Refusal> {
+        let mut model = self.clone();
+        act(&mut model)?;
+        let rendered = render::render(&model.settings(deployment, limits).map_err(refused)?).map_err(refused)?;
+        Ok((model, rendered))
+    }
 }
 
 struct Delivered { organization: String, mailbox: MailboxId, address: String, token: Uuid, revision: u64 }
@@ -215,7 +222,11 @@ fn definite(alone: bool, withdrawing: bool) -> bool { alone && !withdrawing }
 #[cfg(test)]
 const CHECKER_REFUSES: (&str, &str, &str) = ("dovecot/dovecot.conf", "auth_allow_cleartext = no\n", "auth_allow_cleartext = perhaps\n");
 
-fn refused(error: RenderError) -> Refusal { match error { RenderError::Conflict(_) => Refusal::Conflict, RenderError::Invalid(_) | RenderError::TooLarge(_) => Refusal::Invalid } }
+/// A generated script beyond the store's limit is the one refusal an administrator can act on: the list is valid and
+/// too large once every spelling is written out. Its message names the limit and what to shorten, and no entry.
+fn refused(error: RenderError) -> Refusal {
+    match error { RenderError::Conflict(_) => Refusal::Conflict, RenderError::TooLarge("script") => Refusal::TooLarge, RenderError::Invalid(_) | RenderError::TooLarge(_) => Refusal::Invalid }
+}
 
 impl EngineA {
     /// The adapter for the binding in one directory. Nothing is contacted until the first call.
@@ -431,9 +442,8 @@ impl EngineA {
     /// nothing was switched then, and the call can be made again.
     async fn changed(&self, inner: &mut Inner, act: impl FnOnce(&mut Model) -> Result<(), Refusal>, withdrawing: bool) -> Result<Change, Refusal> {
         self.ready(inner, withdrawing).await?;
-        let mut model = inner.model.clone();
-        act(&mut model)?;
-        let rendered = render::render(&model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
+        // Refused here, nothing was numbered, staged or switched: the revision before stays the one in force.
+        let (model, rendered) = inner.model.after(act, &self.binding.deployment, self.limits)?;
         #[cfg(test)]
         let rendered = self.spoiled(rendered);
         let hash = rendered.hash();

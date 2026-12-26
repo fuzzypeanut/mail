@@ -123,7 +123,9 @@ fn every_fixture_renders_to_its_expected_tree() {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String> }
+/// `right` and `disposition` are the disposition of a difference against PRD 0067 B-1: which side is right, and why
+/// the difference stands. Every one is provisional until the owner has answered.
+struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String>, right: Option<String>, disposition: Option<String> }
 
 /// The match table of blocked senders (tests/engine/render-fixtures/blocked-matching): for every case of cases.json,
 /// what Mail's own matching (src/blocking.rs) answers, and the script the renderer writes for a mailbox whose own list
@@ -159,6 +161,12 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
             (other, _) => panic!("case {number}: {other:?} is not a difference from Mail's answer ({blocks})"),
         };
         assert_eq!(case.engine.is_some(), case.why.as_deref().is_some_and(|why| !why.is_empty()), "case {number}: a difference has a reason, and only a difference");
+        // A difference that stands has a disposition against PRD 0067: which side is right, why, and that the owner has not answered.
+        assert_eq!(case.engine.is_some(), case.right.is_some() && case.disposition.is_some(), "case {number}: a difference has a disposition, and only a difference");
+        if let (Some(right), Some(disposition)) = (&case.right, &case.disposition) {
+            assert!(right == "mail" || right == "engine", "case {number}: {right:?} is neither side");
+            assert!(disposition.starts_with("Provisional, awaiting the owner. ") && disposition.len() > 80, "case {number}: the disposition");
+        }
         if let Some(difference) = &case.engine { differences.push((number, difference.as_str())) }
         assert!(!case.sender.chars().any(|c| c.is_control()), "case {number}");
         table.push_str(&format!("{number:03} {script:03} {} {}\n", if blocks { "blocks" } else { "passes" }, if files_it { "junk" } else { "inbox" }));
@@ -185,8 +193,8 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
     }
 }
 /// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
-const MATCH_MISSES: usize = 4;
-const MATCH_FILES: usize = 6;
+const MATCH_MISSES: usize = 3;
+const MATCH_FILES: usize = 5;
 
 #[test]
 fn the_same_values_give_the_same_bytes_in_any_order() {
@@ -412,12 +420,18 @@ fn the_spam_header_is_the_filters_alone() {
         for (path, bytes) in rendered.files() {
             let Some(user) = path.strip_prefix("dovecot/sieve/mailbox/") else { continue };
             let script = std::str::from_utf8(bytes).unwrap();
-            assert_eq!(script.matches("header ").count(), 1, "{name}: {user}: one header is read");
+            // The one header whose value decides is the filter's. A blocked-senders test may read the From header as text,
+            // for a header the store finds no address in, and no other.
+            assert_eq!(script.matches("header :is \"X-Spam\"").count(), 1, "{name}: {user}: the filter's header is read once");
+            assert_eq!(script.matches("header ").count(), 1 + script.matches("header :matches \"from\" [").count(), "{name}: {user}: no other header is read");
             assert!(script.ends_with("if header :is \"X-Spam\" \"Yes\" {\n addflag \"$fp_spam\";\n fileinto :create \"Junk\";\n stop;\n}\n"), "{name}: {user}");
         }
-        // The scripts above the member's read no header at all.
+        // The scripts above the member's read no header but From.
         for (path, bytes) in rendered.files() {
-            if path.ends_with(".sieve") && !path.starts_with("dovecot/sieve/mailbox/") { assert!(!std::str::from_utf8(bytes).unwrap().contains("header "), "{name}: {path}") }
+            if path.ends_with(".sieve") && !path.starts_with("dovecot/sieve/mailbox/") {
+                let script = std::str::from_utf8(bytes).unwrap();
+                assert!(!script.contains("X-Spam") && script.matches("header ").count() == script.matches("header :matches \"from\" [").count(), "{name}: {path}");
+            }
         }
     }
 }
@@ -609,6 +623,13 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
         assert_eq!(filter.matches("\"ARC_").count(), 2, "{name}");
         assert!(!filter.contains("\narc {"), "{name}");
         for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
+        // A lookup the resolver does not answer defers the message: the filter gives up before the program would take
+        // the lookup as failed (five seconds, its packaged value, which the template leaves alone) and answers with a
+        // temporary error. Neither of the program's two lookup timings is set, here or under their older names.
+        assert_eq!(filter.matches("  soft_reject_on_timeout = true;\n  task_timeout = 4;\n").count(), 1, "{name}");
+        assert!(rspamd::LOOKUP_SECONDS == 4 && rspamd::LOOKUP_SECONDS < 5, "below the five seconds after which a lookup counts as failed");
+        assert_eq!(filter.matches("timeout").count(), 2, "{name}: no other timing is set");
+        assert!(!filter.contains("retransmits") && !filter.contains("soft_reject =") && !filter.contains("force_actions"), "{name}");
     }
     // The setting moves the threshold and nothing else.
     let mut settings = fixture("two-organizations");
