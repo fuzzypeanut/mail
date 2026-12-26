@@ -314,9 +314,22 @@ impl EngineA {
         let mut inner = self.inner.lock().await;
         self.ready(&mut inner, false).await?;
         if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
+        if !self.room(&mut inner, who).await { return Err(Refusal::Deferred) }
         let change = self.changed(&mut inner, act, false).await?;
         inner.ledger.record(who, Vec::new());
         Ok(change)
+    }
+    /// Whether the ledger can take the proof's operation without forgetting one that is not resolved. When it can
+    /// not, Mail's tables are asked which of the unresolved ones are settled for good (`hosting::resolved`); those
+    /// make room, the oldest first. Without the tables, or when they can not be read, nothing is resolved.
+    /// A change that adds or gives something is refused as deferred without room, before the model changes. A
+    /// withdrawal of access is applied all the same and stays owed and unconfirmed until there is room.
+    async fn room(&self, inner: &mut Inner, who: &Checked) -> bool {
+        if inner.ledger.room(who) { return true }
+        if let Some(db) = self.source.get() {
+            if let Ok(resolved) = hosting::resolved(db, &inner.ledger.unresolved()).await { inner.ledger.resolve(resolved) }
+        }
+        inner.ledger.room(who)
     }
     /// `withdrawing`: the change is a withdrawal of access, which the model already includes (`Inner::owed`). Any other
     /// change is deferred while a withdrawal is owed, and gives way to one that is asked for while it is being staged:
@@ -387,7 +400,9 @@ impl EngineA {
             };
             inner.owed.insert(key.clone(), users.clone());
             let mut change = self.changed(&mut inner, |_| Ok(()), true).await?;
-            if change.state == RevisionState::Active && self.end_sessions(&users).await == Some(0) {
+            // Confirmed only if it can be remembered: asked again after a lost answer, a forgotten withdrawal would
+            // be a conflict. Without room it stays owed, and Mail asks again.
+            if change.state == RevisionState::Active && self.end_sessions(&users).await == Some(0) && self.room(&mut inner, who).await {
                 inner.ledger.record(who, users);
                 inner.owed.remove(&key);
             } else { change.state = RevisionState::Pending }
@@ -428,6 +443,9 @@ impl EngineA {
         let confirmed = Revocation { sign_in_refused: !sign_in && current, open_sessions: sessions };
         // A confirmed revocation is over: asking again finds no such credential.
         if confirmed.sign_in_refused && sessions == 0 {
+            // The credential is gone from the store. The revocation is confirmed only if it can be remembered:
+            // without room it stays owed, the answer is "not now", and Mail asks again.
+            if !self.room(&mut inner, who).await { return Err(Refusal::Deferred) }
             if let Ok(held) = inner.model.mailbox(who, mailbox) { held.revoking.retain(|id| *id != credential) }
             inner.ledger.record(who, Vec::new());
             inner.owed.remove(key);
@@ -601,6 +619,7 @@ impl Engine for EngineA {
             let mut inner = self.inner.lock().await;
             self.ready(&mut inner, false).await?;
             if inner.ledger.seen(who)?.is_some() { return self.changed(&mut inner, |_| Ok(()), false).await }
+            if !self.room(&mut inner, who).await { return Err(Refusal::Deferred) }
             {
                 let held = inner.model.held(who, mailbox)?;
                 // One credential for each mailbox in the first slice, and an identifier is never used twice.

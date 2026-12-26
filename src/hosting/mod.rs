@@ -1391,6 +1391,15 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
     Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, organizations: held })
 }
 
+/// Of the operations named, those Mail will not ask an engine for again: the intent is settled, and its revision is
+/// in force or was refused. An intent that is acknowledged while its revision is pending is asked for again
+/// (`again`), and an identifier these tables do not hold says nothing: neither is among them.
+/// No member asks for this: an engine's adapter does, for its ledger, when the ledger has no room (`engine::Ledger`).
+pub async fn resolved(db: &PgPool, operations: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT i.id FROM hosting_intent i JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND r.state IN ('active','refused')").bind(operations).fetch_all(db).await
+}
+
 /// The revisions of an organization as `Revisions` defines them.
 async fn revisions(db: impl sqlx::PgExecutor<'_>, organization: &str) -> Result<Revisions, sqlx::Error> {
     let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as("SELECT revision, state, content_hash FROM hosting_revision WHERE organization=$1 AND state<>'refused' ORDER BY revision")

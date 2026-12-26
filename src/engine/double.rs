@@ -130,6 +130,12 @@ impl Double {
     pub fn new() -> Double { Double::with(&[], None) }
     /// A double that can not do some operations, as Engine A's first slice can not do aliases and quotas.
     pub fn without(operations: &[Operation]) -> Double { Double::with(operations, None) }
+    /// A double whose ledger keeps `most` operations.
+    pub fn keeping(most: usize) -> Double { let double = Double::new(); double.state.lock().expect("double state").ledger = Ledger::keeping(most); double }
+    /// The operations the double applied and was not told are resolved, oldest first.
+    pub fn unresolved(&self) -> Vec<uuid::Uuid> { self.state.lock().expect("double state").ledger.unresolved() }
+    /// Mail will not ask for these operations again (`Ledger::resolve`). The double has no way to learn it by itself.
+    pub fn resolve(&self, operations: &[uuid::Uuid]) { self.state.lock().expect("double state").ledger.resolve(operations.iter().copied()) }
     pub fn with(without: &[Operation], fault: Option<Fault>) -> Double {
         Double { state: Mutex::new(State::default()), without: without.to_vec(), fault }
     }
@@ -157,6 +163,8 @@ impl Double {
     fn once<'a>(&'a self, operation: Operation, who: &'a Checked, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
         self.stepped(operation, move |state| {
             if state.ledger.seen(who)?.is_some() { return Ok(false) }
+            // No room to remember it: refused before anything changes.
+            state.ledger.admit(who)?;
             act(state)?;
             state.ledger.record(who, ());
             Ok(true)
@@ -284,6 +292,8 @@ impl Engine for Double {
             let found = state.mailbox(who, mailbox, None)?;
             if again { return Ok(Revocation { sign_in_refused: !found.credentials.contains_key(&credential), open_sessions: 0 }) }
             if !found.credentials.contains_key(&credential) { return Err(Refusal::NotFound) }
+            state.ledger.admit(who)?;
+            let found = state.mailbox(who, mailbox, None)?;
             if fault != Some(Fault::KeepsRevokedCredential) { found.credentials.remove(&credential); }
             state.revision += 1;
             state.ledger.record(who, ());
@@ -350,7 +360,7 @@ impl Engine for Double {
         // An organization's list and a member's are changes of the hosting layer, applied once; the server's is not.
         let who = match list { Blocked::Server(_) => None, Blocked::Organization(who) | Blocked::Personal(who, _) => Some(who) };
         self.stepped(Operation::BlockedSenders, move |state| {
-            if let Some(who) = who { if state.ledger.seen(who)?.is_some() { return Ok(false) } }
+            if let Some(who) = who { if state.ledger.seen(who)?.is_some() { return Ok(false) } state.ledger.admit(who)?; }
             let entries = entries.iter().map(|entry| entry.as_str().to_owned()).collect();
             match list {
                 Blocked::Server(_) => state.server_blocked = entries,

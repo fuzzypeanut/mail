@@ -11,43 +11,87 @@
 //!
 //! The ledger lives as long as the engine's adapter. An adapter that rebuilds what it holds from Mail's tables when it
 //! starts (Engine A) seeds it there with the intents those tables already include.
+//!
+//! It is bounded, and it never forgets an operation that is not resolved (the review of pull request 50). An operation
+//! is resolved when the engine was told that Mail will not ask for it again (`resolve`: for Engine A, Mail's tables
+//! say so). Until then Mail may ask again, and an engine that had forgotten the operation would take the repetition
+//! for a new change: a conflict, which Mail reads as a refusal and takes its own change back for. So only resolved
+//! operations make room, the oldest first. When every operation kept is unresolved a new one is not admitted
+//! (`admit`): the engine refuses it as deferred before it changes anything, and Mail keeps the intent and asks again.
+//! Being asked again for an operation makes it unresolved again.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{collections::{BTreeMap, VecDeque}, sync::atomic::{AtomicBool, Ordering}};
 use uuid::Uuid;
 use super::{Checked, Intended, Refusal};
 
 /// The operations kept. An intent is asked about again soon after it was made or not at all.
 const KEPT: usize = 4096;
 
+struct Applied<T> { organization: String, content: [u8; 32], kept: T, resolved: AtomicBool }
+
 /// `T` is what the engine needs to answer a repetition (for Engine A, the users whose sessions the change ends).
-pub struct Ledger<T> { applied: BTreeMap<Uuid, (String, [u8; 32], T)>, order: VecDeque<Uuid> }
-impl<T> Default for Ledger<T> { fn default() -> Self { Ledger { applied: BTreeMap::new(), order: VecDeque::new() } } }
+pub struct Ledger<T> { applied: BTreeMap<Uuid, Applied<T>>, order: VecDeque<Uuid>, most: usize }
+impl<T> Default for Ledger<T> { fn default() -> Self { Ledger::keeping(KEPT) } }
 
 impl<T> Ledger<T> {
+    /// A ledger that keeps `most` operations (at least one).
+    pub fn keeping(most: usize) -> Ledger<T> { Ledger { applied: BTreeMap::new(), order: VecDeque::new(), most: most.max(1) } }
     /// Whether the proof's operation was applied before. `Ok(Some)`: this very operation, for the same organization and
-    /// with the same content. `Ok(None)`: not seen, or the proof names no operation. A conflict: the identifier was
-    /// applied for another organization or with other content, so this is not that change.
+    /// with the same content; it was asked for again, so it is not resolved. `Ok(None)`: not seen, or the proof names
+    /// no operation. A conflict: the identifier was applied for another organization or with other content, so this
+    /// is not that change.
     pub fn seen(&self, who: &Checked) -> Result<Option<&T>, Refusal> {
         let Some(intended) = who.intended() else { return Ok(None) };
         match self.applied.get(&intended.id) {
             None => Ok(None),
-            Some((organization, content, kept)) if organization == who.organization() && *content == intended.content => Ok(Some(kept)),
+            Some(applied) if applied.organization == who.organization() && applied.content == intended.content => {
+                applied.resolved.store(false, Ordering::Relaxed);
+                Ok(Some(&applied.kept))
+            }
             Some(_) => Err(Refusal::Conflict),
         }
     }
-    /// The proof's operation is applied.
+    /// Whether the proof's operation can be recorded without forgetting an unresolved one: it names none, it is kept
+    /// already, fewer than the bound are kept, or one that is kept is resolved.
+    pub fn room(&self, who: &Checked) -> bool {
+        let Some(intended) = who.intended() else { return true };
+        self.applied.contains_key(&intended.id) || self.order.len() < self.most || self.applied.values().any(|applied| applied.resolved.load(Ordering::Relaxed))
+    }
+    /// Before an engine changes anything for an operation it has not seen: refused as deferred when there is no room
+    /// for it. Nothing was changed, and the caller asks again.
+    pub fn admit(&self, who: &Checked) -> Result<(), Refusal> { if self.room(who) { Ok(()) } else { Err(Refusal::Deferred) } }
+    /// The proof's operation is applied. It is unresolved.
     pub fn record(&mut self, who: &Checked, kept: T) { if let Some(intended) = who.intended() { self.seed(who.organization(), intended, kept) } }
-    /// An operation that what the engine holds already includes.
+    /// An operation that what the engine holds already includes, and that Mail will ask for. It is unresolved. A seed
+    /// is never refused: what Mail's tables hold unsettled at a start is kept whole, also beyond the bound, and then
+    /// nothing new is admitted until enough of it is resolved.
     pub fn seed(&mut self, organization: &str, intended: Intended, kept: T) {
-        if self.applied.insert(intended.id, (organization.to_owned(), intended.content, kept)).is_none() { self.order.push_back(intended.id) }
-        while self.order.len() > KEPT { if let Some(oldest) = self.order.pop_front() { self.applied.remove(&oldest); } }
+        let applied = Applied { organization: organization.to_owned(), content: intended.content, kept, resolved: AtomicBool::new(false) };
+        if self.applied.insert(intended.id, applied).is_none() { self.order.push_back(intended.id) }
+        self.shed();
+    }
+    /// The operations kept that are not resolved, oldest first.
+    pub fn unresolved(&self) -> Vec<Uuid> {
+        self.order.iter().filter(|id| self.applied.get(id).is_some_and(|applied| !applied.resolved.load(Ordering::Relaxed))).copied().collect()
+    }
+    /// Mail will not ask for these operations again. They stay kept until their room is needed.
+    pub fn resolve(&mut self, operations: impl IntoIterator<Item = Uuid>) {
+        for id in operations { if let Some(applied) = self.applied.get(&id) { applied.resolved.store(true, Ordering::Relaxed) } }
+        self.shed();
+    }
+    /// Down to the bound, by forgetting resolved operations only, the oldest first.
+    fn shed(&mut self) {
+        while self.order.len() > self.most {
+            let Some(at) = self.order.iter().position(|id| self.applied.get(id).is_none_or(|applied| applied.resolved.load(Ordering::Relaxed))) else { return };
+            if let Some(oldest) = self.order.remove(at) { self.applied.remove(&oldest); }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Address, CredentialId, Domain, Engine, Mailbox, MailboxId, Reach, RevisionState, ServerChecked, double::Double};
+    use crate::engine::{Address, Blocked, CredentialId, Entry, Domain, Engine, Mailbox, MailboxId, Reach, RevisionState, ServerChecked, double::Double};
     use crate::secret::Credential;
 
     fn operation(content: u8) -> Intended { Intended { id: Uuid::new_v4(), content: [content; 32] } }
@@ -111,16 +155,147 @@ mod tests {
         assert_eq!(double.mailbox_remove(&Checked::operating("org-first", actor, operation(6)), mailbox.id).await.err(), Some(Refusal::NotFound), "gone already, by another operation");
     }
 
+    #[tokio::test]
+    async fn an_engine_with_no_room_refuses_a_new_operation_before_it_changes_anything() {
+        let (double, actor) = (Double::keeping(3), Uuid::new_v4());
+        let server = ServerChecked::synthetic(Uuid::new_v4());
+        let revision = || async { double.status(Reach::Server(&server)).await.unwrap().active_revision };
+        let names = ["one.test", "two.test", "three.test", "four.test"].map(|name| Domain::parse(name).unwrap());
+        let operations = [operation(1), operation(2), operation(3), operation(4)];
+        let who = |at: usize| Checked::operating("org-first", actor, operations[at]);
+        for at in 0..3 { double.domain_add(&who(at), &names[at]).await.expect("a domain"); }
+        assert_eq!(double.unresolved(), operations[..3].iter().map(|operation| operation.id).collect::<Vec<_>>());
+        // Full of operations Mail may ask for again. A fourth is refused as deferred, as often as it is asked, under
+        // every kind of change, and nothing changed: no revision, no domain, no list.
+        for _ in 0..2 { assert_eq!(double.domain_add(&who(3), &names[3]).await.err(), Some(Refusal::Deferred)) }
+        assert_eq!(double.domain_verify(&who(3), &names[0]).await.err(), Some(Refusal::Deferred));
+        assert_eq!(double.blocked_senders_set(Blocked::Organization(&who(3)), &[Entry::parse("spam.test").unwrap()]).await.err(), Some(Refusal::Deferred));
+        assert_eq!(revision().await, 3);
+        assert_eq!(double.domain_verify(&Checked::operating("org-first", actor, operations[3]), &names[3]).await.err(), Some(Refusal::Deferred), "the refused domain was not added, or this would not be asked");
+        // Each of the three is still answered as applied.
+        for at in 0..3 { assert_eq!(double.domain_add(&who(at), &names[at]).await.map(|change| change.revision), Ok(3), "operation {at}") }
+        assert_eq!(double.unresolved().len(), 3, "nothing was forgotten");
+        // Mail settled the second: the fourth is taken, the second is forgotten, the first and third are not.
+        double.resolve(&[operations[1].id]);
+        assert_eq!(double.domain_add(&who(3), &names[3]).await.map(|change| change.revision), Ok(4));
+        assert_eq!(double.unresolved(), [operations[0].id, operations[2].id, operations[3].id]);
+        assert_eq!(double.domain_add(&who(0), &names[0]).await.map(|change| change.revision), Ok(4));
+        assert_eq!(double.domain_add(&who(2), &names[2]).await.map(|change| change.revision), Ok(4));
+        assert_eq!(double.domain_add(&who(1), &names[1]).await.err(), Some(Refusal::Deferred), "forgotten, so a new operation, and there is no room for one");
+    }
+
+    fn asked(operation: Intended) -> Checked { Checked::operating("org-first", Uuid::new_v4(), operation) }
+    fn kept(ledger: &Ledger<()>, operation: Intended) -> bool { ledger.applied.contains_key(&operation.id) }
+
     #[test]
-    fn a_ledger_keeps_a_bounded_number_of_operations() {
+    fn a_full_ledger_of_resolved_operations_forgets_the_oldest_resolved_one() {
         let mut ledger = Ledger::default();
-        let first = operation(1);
-        ledger.seed("org-first", first, ());
-        ledger.seed("org-first", first, ());
-        for _ in 0..KEPT - 1 { ledger.seed("org-first", operation(1), ()) }
-        assert_eq!(ledger.seen(&Checked::operating("org-first", Uuid::new_v4(), first)), Ok(Some(&())));
-        ledger.seed("org-first", operation(1), ());
-        assert_eq!(ledger.seen(&Checked::operating("org-first", Uuid::new_v4(), first)), Ok(None), "the oldest is forgotten");
+        let operations: Vec<Intended> = (0..KEPT).map(|_| operation(1)).collect();
+        for operation in &operations { ledger.seed("org-first", *operation, ()) }
+        ledger.seed("org-first", operations[0], ());
+        assert_eq!((ledger.applied.len(), ledger.order.len()), (KEPT, KEPT), "the same operation twice is one");
+        ledger.resolve(operations.iter().map(|operation| operation.id));
+        assert!(ledger.unresolved().is_empty());
+        assert!(operations.iter().all(|operation| kept(&ledger, *operation)), "a resolved operation stays until its room is needed");
+        // One more: the oldest goes, and no other.
+        let next = asked(operation(2));
+        assert_eq!(ledger.admit(&next), Ok(()));
+        ledger.record(&next, ());
+        assert!(!kept(&ledger, operations[0]) && operations[1..].iter().all(|operation| kept(&ledger, *operation)), "the oldest resolved one, and only that");
+        assert_eq!(ledger.seen(&next), Ok(Some(&())));
+        assert_eq!(ledger.seen(&asked(operations[0])), Ok(None), "the oldest is forgotten");
+        // And so on, in the order they were applied.
+        for expected in 1..4 {
+            let next = asked(operation(2));
+            assert_eq!(ledger.admit(&next), Ok(()));
+            ledger.record(&next, ());
+            assert!(!kept(&ledger, operations[expected]) && kept(&ledger, operations[expected + 1]));
+        }
         assert_eq!((ledger.applied.len(), ledger.order.len()), (KEPT, KEPT));
+    }
+
+    #[test]
+    fn a_full_ledger_of_unresolved_operations_refuses_a_new_one_and_forgets_nothing() {
+        let mut ledger = Ledger::default();
+        let operations: Vec<Intended> = (0..KEPT).map(|_| operation(1)).collect();
+        for (at, operation) in operations.iter().enumerate() {
+            assert_eq!(ledger.admit(&asked(*operation)), Ok(()), "room for operation {at}");
+            ledger.record(&asked(*operation), ());
+        }
+        let new = asked(operation(2));
+        for _ in 0..3 { assert_eq!(ledger.admit(&new), Err(Refusal::Deferred), "a refusal the caller acts on: it asks again") }
+        assert_eq!(ledger.seen(&new), Ok(None), "a refused operation is not remembered");
+        assert_eq!(ledger.admit(&Checked::synthetic("org-first", Uuid::new_v4())), Ok(()), "a call that names no operation needs no room");
+        assert_eq!(ledger.unresolved(), operations.iter().map(|operation| operation.id).collect::<Vec<_>>(), "all of them, oldest first");
+        // Each one is still answered as applied, and only as itself.
+        for operation in &operations {
+            assert_eq!(ledger.admit(&asked(*operation)), Ok(()), "an operation that is kept is asked again freely");
+            assert_eq!(ledger.seen(&asked(*operation)), Ok(Some(&())));
+        }
+        assert_eq!(ledger.seen(&Checked::operating("org-second", Uuid::new_v4(), operations[7])), Err(Refusal::Conflict));
+        // A caller that records all the same (no engine here does) pushes nothing out.
+        ledger.record(&new, ());
+        assert!(operations.iter().all(|operation| kept(&ledger, *operation)) && ledger.applied.len() == KEPT + 1);
+        // One of them is resolved, the newest: that is the room, and the older unresolved ones stay.
+        ledger.resolve([operations[KEPT - 1].id]);
+        assert!(!kept(&ledger, operations[KEPT - 1]) && operations[..KEPT - 1].iter().all(|operation| kept(&ledger, *operation)));
+        assert_eq!(ledger.applied.len(), KEPT);
+        assert_eq!(ledger.admit(&asked(operation(3))), Err(Refusal::Deferred), "full of unresolved ones again");
+    }
+
+    #[test]
+    fn an_unresolved_operation_outlasts_any_number_of_resolved_ones() {
+        let mut ledger = Ledger::default();
+        let (waiting, later) = (operation(1), operation(1));
+        ledger.record(&asked(waiting), ());
+        for round in 0..3 * KEPT {
+            if round == KEPT { ledger.record(&asked(later), ()) }
+            let passing = asked(operation(2));
+            assert_eq!(ledger.admit(&passing), Ok(()), "round {round}");
+            ledger.record(&passing, ());
+            ledger.resolve([passing.intended().unwrap().id]);
+            assert!(ledger.applied.len() <= KEPT);
+        }
+        assert_eq!(ledger.unresolved(), [waiting.id, later.id]);
+        assert_eq!(ledger.seen(&asked(waiting)), Ok(Some(&())), "the first operation, {} resolved ones later", 3 * KEPT);
+        assert_eq!(ledger.seen(&asked(later)), Ok(Some(&())));
+    }
+
+    #[test]
+    fn an_operation_asked_for_again_is_unresolved_again() {
+        let mut ledger = Ledger::keeping(2);
+        let (first, second) = (operation(1), operation(1));
+        ledger.record(&asked(first), ());
+        ledger.record(&asked(second), ());
+        ledger.resolve([first.id, second.id, Uuid::new_v4()]);
+        // Mail asks for the first again (a revision that went back to pending): it is not the one that makes room.
+        assert_eq!(ledger.seen(&asked(first)), Ok(Some(&())));
+        assert_eq!(ledger.unresolved(), [first.id]);
+        ledger.record(&asked(operation(2)), ());
+        assert!(kept(&ledger, first) && !kept(&ledger, second));
+        // Recorded again (a revocation that is confirmed twice), a resolved operation is unresolved too.
+        ledger.resolve([first.id]);
+        ledger.record(&asked(first), ());
+        assert_eq!(ledger.unresolved().first(), Some(&first.id));
+    }
+
+    #[test]
+    fn a_start_keeps_every_unsettled_operation_and_admits_nothing_new_until_enough_are_resolved() {
+        // What Mail's tables hold unsettled is seeded whole, also when it is more than the bound.
+        let mut ledger = Ledger::keeping(4);
+        let seeded: Vec<Intended> = (0..6).map(|_| operation(1)).collect();
+        for operation in &seeded { ledger.seed("org-first", *operation, ()) }
+        assert_eq!(ledger.unresolved().len(), 6);
+        // The replay of each is answered as applied; a new operation is deferred.
+        for operation in &seeded { assert_eq!((ledger.admit(&asked(*operation)), ledger.seen(&asked(*operation))), (Ok(()), Ok(Some(&())))) }
+        let new = asked(operation(2));
+        assert_eq!(ledger.admit(&new), Err(Refusal::Deferred));
+        // Two are resolved: the ledger is at its bound, with no room. A third: there is room.
+        ledger.resolve(seeded[..2].iter().map(|operation| operation.id));
+        assert_eq!((ledger.applied.len(), ledger.admit(&new)), (4, Err(Refusal::Deferred)));
+        ledger.resolve([seeded[2].id]);
+        assert_eq!(ledger.admit(&new), Ok(()));
+        ledger.record(&new, ());
+        assert!(!kept(&ledger, seeded[2]) && seeded[3..].iter().all(|operation| kept(&ledger, *operation)) && ledger.applied.len() == 4);
     }
 }
