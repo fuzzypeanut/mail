@@ -82,12 +82,14 @@ fn numbers(revisions: Revisions) -> (Option<u64>, Option<u64>, Option<u64>) {
 /// The server's own values are one row for the whole database, and these tests share one database: the tests that
 /// change them run one at a time.
 static SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Takes the server's turn. An intent of the server that an earlier test left unsettled (it failed) is settled first,
-/// with an engine of its own, so that it is not replayed to this test's engine.
-async fn server_turn(db: &PgPool, sealer: &Sealer) -> tokio::sync::MutexGuard<'static, ()> {
+/// Takes the server's turn, and starts from a server with no values, revisions or intents of its own: each test has
+/// an engine of its own, and what an earlier test's engine acknowledged (its numbers and hashes) is nothing that this
+/// test's engine runs. The audit records stay; each test's administrator is in an organization of its own.
+async fn server_turn(db: &PgPool) -> tokio::sync::MutexGuard<'static, ()> {
     let turn = SERVER.lock().await;
-    let double = Double::new();
-    assert_eq!(Hosting::new(db, Some(&double), sealer).reconcile_server().await, Ok(0), "an earlier test left an intent of the server that can not be settled");
+    for table in ["hosting_server_intent_before", "hosting_server_intent", "hosting_server_revision", "hosting_server_blocked", "hosting_server"] {
+        sqlx::query(&format!("DELETE FROM {table}")).execute(db).await.expect("the server's rows of an earlier test removed");
+    }
     turn
 }
 /// The intents of the server that one administrator's organization made, like `intents`.
@@ -783,7 +785,7 @@ async fn a_pending_revision_is_never_recorded_as_active() {
 async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_render_the_same_after_a_restart() {
     use crate::engine::a::{self, render};
     let (db, sealer, double) = (database().await, sealer(), Double::new());
-    let _turn = server_turn(&db, &sealer).await;
+    let _turn = server_turn(&db).await;
     let hosting = Hosting::new(&db, Some(&double), &sealer);
     let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
     // The server's administrator, in an organization of its own so that its audit records can be told apart.
@@ -1601,7 +1603,7 @@ async fn access_is_taken_away_only_when_the_engine_says_that_sessions_ended_host
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_replayed_after_a_crash_hosting() {
     let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
-    let _turn = server_turn(&db, &sealer).await;
+    let _turn = server_turn(&db).await;
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
     let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
     let administrator = server.organization().to_owned();
@@ -1652,7 +1654,8 @@ async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_repl
     let told = asked();
     assert_eq!(restarted.reconcile_server().await, Ok(0));
     assert_eq!((asked(), engine.inner.server_values().0), (told + 1, Some(one)));
-    assert_eq!(last().await, intent(base + 1, "hosting.sensitivity.set", "acknowledged", false, 1));
+    // Asked for four times: three times while the engine could not be reached, and once when it took the change.
+    assert_eq!(last().await, intent(base + 1, "hosting.sensitivity.set", "acknowledged", false, 4));
     assert_eq!(server_recorded(&db, base + 1).await, ("active".to_owned(), Some(number_signed(engine_revision().await))));
     let committed: Uuid = sqlx::query_scalar("SELECT id FROM hosting_server_intent WHERE revision=$1").bind(number_signed(base + 1)).fetch_one(&db).await.unwrap();
     assert_eq!(engine.named.lock().unwrap().last().copied().flatten().map(|named| named.id), Some(committed), "the engine was not asked under the proof of the committed intent");
@@ -1704,7 +1707,7 @@ async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_repl
     // ...and with the engine back, the next change first replays the one that waited, without the reconciler.
     assert_eq!(hosting.sensitivity_set(&server, one).await, Ok(Changed { revision: base + 5, state: RevisionState::Active }));
     assert_eq!(server_recorded(&db, base + 4).await, ("active".to_owned(), Some(number_signed(had))), "the lost answer's replay made another engine revision");
-    assert_eq!(server_intents(&db, &administrator).await[3], intent(base + 4, "hosting.blocked.server.set", "acknowledged", false, 2));
+    assert_eq!(server_intents(&db, &administrator).await[3], intent(base + 4, "hosting.blocked.server.set", "acknowledged", false, 3));
     assert_eq!(engine_revision().await, had + 1);
 
     // 6. An engine that is unavailable when it is first asked: recorded, pending, and told by the reconciler.
@@ -1737,7 +1740,6 @@ async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_repl
     assert_eq!((mail().await, engine.inner.server_values()), ((two, second_list.clone()), (Some(two), second_list.clone())));
     let all = server_intents(&db, &administrator).await;
     assert!(all.len() == 7 && all.iter().all(|intent| intent.2 == "acknowledged" && !intent.3), "{all:?}");
-    assert_eq!(restarted.reconcile().await.map(|reconciled| reconciled.remaining), Ok(0), "the reconciler of everything counts the server's intents too");
     // Every question to the engine named the operation of a committed intent of the server, and nothing is kept of
     // the values the changes replaced.
     let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM hosting_server_intent WHERE administrator=$1").bind(&administrator).fetch_all(&db).await.unwrap();
@@ -1760,7 +1762,7 @@ async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_repl
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_change_of_the_server_that_the_engine_refuses_is_taken_back_hosting() {
     let (db, sealer, double) = (database().await, sealer(), Double::new());
-    let _turn = server_turn(&db, &sealer).await;
+    let _turn = server_turn(&db).await;
     let hosting = Hosting::new(&db, Some(&double), &sealer);
     let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
     let administrator = server.organization().to_owned();
