@@ -3,7 +3,9 @@ mod accounts;
 mod blocking;
 mod content;
 mod drafts;
+mod engine;
 mod groups;
+mod hosting;
 mod sharing_directory;
 mod folders;
 mod imap;
@@ -63,6 +65,9 @@ pub struct App {
     pub sync_slots: Arc<tokio::sync::Semaphore>,
     pub wake: tokio::sync::Notify,
     pub sending: send::Limits,
+    /// The hosting engine the operator selected (PRD 0093). None is the default: Mail then starts no engine workload and
+    /// opens no mail listener, and `hosting`, the only code that asks an engine, refuses everything. No route calls it.
+    pub engine: Option<Arc<dyn engine::Engine>>,
 }
 
 #[derive(Deserialize)]
@@ -229,11 +234,16 @@ async fn main() -> Result<()> {
         sqlx::migrate!().run(&db).await?;
         return Ok(());
     }
+    // Fail closed: a selection Mail does not understand stops it before it connects to anything.
+    let selected = engine::selected()?;
     let bundle = Path::new(BUNDLE);
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
     let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    selected.attach(&db);
+    selected.keep();
+    let engine = selected.engine.clone();
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
         .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
     ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
@@ -250,10 +260,18 @@ async fn main() -> Result<()> {
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, policy, sealer,
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(),
+        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());
+    // PRD 0093: with an engine selected, what Mail committed and the engine was not told, or did not acknowledge,
+    // before the last stop is replayed now. Without one this does nothing: no engine is the default.
+    if app.engine.is_some() {
+        let app = app.clone();
+        // Its result is not dropped: what is left unsettled, and an engine that refuses a change it had acknowledged,
+        // are written where the workers write their failures.
+        tokio::spawn(async move { if let Some(line) = hosting::report(&hosting::Hosting::of(&app).reconcile().await) { eprintln!("{line}") } });
+    }
     let router = Router::new()
         .route(&route("/providers"), get(accounts::providers))
         .route(&route("/accounts"), get(accounts::list).post(accounts::create).put(accounts::update).delete(accounts::remove))

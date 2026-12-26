@@ -1,0 +1,350 @@
+{
+ "schema": 1,
+ "prd": "0093",
+ "requirement": "E-23",
+ "engine": "A",
+ "status": "provisional",
+ "statement": "The hardening profile of each Engine A workload, and the source of the security settings, limits and mounts in the generated Compose file and chart. The platform profile is: not root, a read-only root file system, every capability dropped, no gain of privilege, no published port, a private network only, declared limits. A workload departs from it only by an exception listed here, and tools/engine/definitions.py refuses any exception outside the closed set it knows. Listing an exception approves nothing: the operator of each deployment approves it (owner decision 7). Private keys are operator secrets mounted read-only under /secrets and are never in the revision directory. The first process of each workload is the Engine A agent, which starts the program; what that adds is the closed set under agent, and tools/engine/definitions.py refuses anything beyond it. Provisional: first measured on the bare images with a minimal or packaged configuration; since 2026-12-25 the test harness (tests/engine-a.sh) runs the three workloads under this profile with a rendered revision and compares what the runtime reports with this file. The limits are starting values, not measured.",
+ "measured": {
+  "date": "2026-12-24",
+  "how": "Each image was started alone without a network, with a read-only root file system, every capability dropped and no-new-privileges, with memory file systems on the paths listed under mounts.",
+  "postfix": "As uid 995 (postfix): 'postfix: fatal: the postfix command is reserved for the superuser', and master exits 1. As uid 0 with no capability the start fails at chown of the queue directories. As uid 0 with CHOWN, DAC_OVERRIDE, FOWNER, SETGID and SETUID the master runs as root, every other process as postfix, and a synthetic message is queued and attempted. Without any one of the five the start fails (chown, find, chmod, setuid, setgid). Measured again with a harness revision (2026-12-24, tests/engine-a.sh --measure): on a new empty queue volume the start fails with any one of the five removed; on an initialised queue volume it starts without CHOWN or FOWNER, so the five stay while the workload initialises its own queue.",
+  "dovecot": "Runs as the image's own user vmail (1000) with no capability, with the rendered configuration (2026-12-25, tests/engine-a.sh). Three of the image's programs (anvil, imap-login, lmtp) carry the file capability cap_sys_chroot and can not be executed when every capability is dropped; the rendered configuration starts those three through the image's dynamic loader, which does not consult file capabilities, so no SYS_CHROOT exception is listed and Dovecot runs with none in force and none in its bounding set, on Compose and on K3s.",
+  "rspamd": "Runs as the image's own user _rspamd (11333) and reports healthy with the packaged configuration; with the rendered configuration it runs under this profile unchanged (2026-12-25, tests/engine-a.sh)."
+ },
+ "network": {
+  "statement": "How the workloads reach each other, and the only openings between them. The workloads are named by their programs (postfix, dovecot, rspamd): these are the names the renderer is given for the transport, the store and the filter, the Compose services carry them, and on Kubernetes the pod that opens a connection gets a host alias from that name to the fixed cluster address of the other workload's Service. No workload looks a name of the engine up in any resolver. On Kubernetes each link is one TCP port in one direction and the chart's policies deny everything else to and from the engine's pods, name lookup included; the address of the one resolver the settings name is written into the pods and nothing is opened to it. On Compose the three services share one internal network, where a port cannot be closed between them. tools/engine/definitions.py knows this closed set of links and refuses any other. The list control is not a link and is opened by nothing here: it records that the agent in each workload listens on one TCP port, 2610, for Mail. No Service of the chart holds that port, no policy allows it, and nothing publishes it, so as shipped nothing reaches an agent; on Compose the port is reachable only from the other two services on the internal network, where the agent answers no one without a certificate issued for Mail's name. How Mail reaches the agents is the operator's binding and an owner question (agent, openings). Provisional: the ports are the renderer's (PRD 0093, order step 8, 8b provisional 1).",
+  "links": [
+   {
+    "from": "postfix",
+    "to": "dovecot",
+    "port": 2424,
+    "what": "Delivery of accepted mail to the store (LMTP)."
+   },
+   {
+    "from": "postfix",
+    "to": "dovecot",
+    "port": 12345,
+    "what": "The store checks a member's sign-in for the submission listener."
+   },
+   {
+    "from": "postfix",
+    "to": "rspamd",
+    "port": 11332,
+    "what": "The filter sees every message before it is accepted (milter)."
+   }
+  ],
+  "control": [
+   {
+    "to": "postfix",
+    "port": 2610,
+    "what": "The agent in the postfix workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard. Not opened by the chart or the Compose file."
+   },
+   {
+    "to": "dovecot",
+    "port": 2610,
+    "what": "The agent in the dovecot workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard. Not opened by the chart or the Compose file."
+   },
+   {
+    "to": "rspamd",
+    "port": 2610,
+    "what": "The agent in the rspamd workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard. Not opened by the chart or the Compose file."
+   }
+  ]
+ },
+ "agent": {
+  "status": "provisional",
+  "statement": "The Engine A agent (PRD 0093, Configuration is generated only by Mail; order step 8, 8c): one small static program of FuzzyPeanut's own, src/engine/a/agent. The pinned program images are not changed. An install step copies the agent's one binary from the agent image of the lock into a small volume; each workload mounts that volume read-only, and the agent is the workload's first process, which writes the revision volume with what Mail sends it and starts the program with the command under program. Everything this adds to the platform profile is listed under openings, and tools/engine/definitions.py knows that list, the install step, the image name and the port as a closed set and refuses anything else. Provisional and test-only: the agent image is test-built, the licence gate is closed, and listing an opening approves nothing.",
+  "image": "agent",
+  "port": 2610,
+  "install": {
+   "user": 65532,
+   "group": 65532,
+   "command": [
+    "/fp-mail-engine-agent",
+    "install",
+    "/agent"
+   ],
+   "limits": {
+    "cpu_millis": 100,
+    "memory_mib": 32,
+    "pids": 16
+   },
+   "volume": {
+    "name": "agent",
+    "path": "/agent",
+    "read_only": false,
+    "size_mib": 16
+   },
+   "network": "none"
+  },
+  "openings": [
+   {
+    "id": "agent-volume",
+    "what": "A volume named agent, written once by the install step and mounted read-only at /agent in each workload. On Compose one named volume for the three services; in the chart an emptyDir of each pod, filled by the pod's init container.",
+    "why": "The program images stay exactly the pinned ones, so the agent's binary has to come from outside them. The workloads cannot write it."
+   },
+   {
+    "id": "agent-first-process",
+    "what": "The command of each workload is /agent/fp-mail-engine-agent run PROGRAM. The agent starts the program with the command recorded under program, which is the command the workload had before. The agent runs as the workload's user with the workload's capabilities: in the transport that is uid 0 with the five capabilities Postfix keeps, and Postfix's own start script, which no longer is the first process, stays as a second root process that waits for the master process (measured by the harness: the root processes are the agent, postfix-script and master).",
+    "why": "The agent checks and switches revisions and starts the program only when a revision is in force. It runs only commands compiled into it and has no shell."
+   },
+   {
+    "id": "revision-writable",
+    "what": "The revision volume is mounted for writing in its workload.",
+    "why": "The agent that stages the revisions runs in the workload, as the workload's user. Before, the volume was read-only and nothing in the workload could write configuration; now the workload's own user can."
+   },
+   {
+    "id": "agent-secret",
+    "what": "A second operator secret for each workload, NAME-agent, mounted read-only at /secrets/agent: ca.pem, cert.pem and key.pem.",
+    "why": "The agent answers only a client whose certificate the operator's CA issued for Mail's name, and proves its own name to Mail. The key is never in a revision."
+   },
+   {
+    "id": "agent-listener",
+    "what": "The agent listens on TCP port 2610 inside each workload. No Service, no NetworkPolicy and no published port of these definitions opens it.",
+    "why": "Mail sends revisions to the agents on this port. The route from Mail to the agents is the operator's binding and stays an owner question; until it is decided the chart leaves the port closed."
+   }
+  ]
+ },
+ "workloads": {
+  "postfix": {
+   "user": 0,
+   "group": 0,
+   "volume_group": 995,
+   "capabilities_added": [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "SETGID",
+    "SETUID"
+   ],
+   "command": [
+    "/agent/fp-mail-engine-agent",
+    "run",
+    "postfix"
+   ],
+   "program": [
+    "postfix",
+    "-c",
+    "/revision/current/postfix",
+    "start-fg"
+   ],
+   "limits": {
+    "cpu_millis": 500,
+    "memory_mib": 256,
+    "pids": 256
+   },
+   "mounts": [
+    {
+     "kind": "volume",
+     "name": "postfix-queue",
+     "path": "/var/spool/postfix",
+     "read_only": false,
+     "min_free_mib": 225,
+     "holds": "The mail queue (PRD 0093, Mail data and state). Postfix takes no mail while this volume has less free space than one and a half times the maximum message size (measured, pieces 8b and 8d). The renderer accepts a maximum of 150 MiB, so the volume the operator declares must keep at least min_free_mib free."
+    },
+    {
+     "kind": "revision",
+     "name": "postfix-revision",
+     "path": "/revision",
+     "read_only": false,
+     "holds": "The configuration revisions of this program, staged by the agent that runs in this workload (order step 8, piece 8c) from what Mail sends it. Writable for that reason only. Empty until Mail stages a revision."
+    },
+    {
+     "kind": "secret",
+     "name": "postfix-tls",
+     "path": "/secrets/tls",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision (PRD 0093, Security; Mail data and state): the server's TLS private key and certificate, key.pem and cert.pem, readable by this workload only. Test keys only in the first slice."
+    },
+    {
+     "kind": "secret",
+     "name": "postfix-agent",
+     "path": "/secrets/agent",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision: the agent's TLS private key and certificate and the CA that issued Mail's certificate, key.pem, cert.pem and ca.pem, readable by this workload only. Test keys only while the gate is closed."
+    },
+    {
+     "kind": "agent",
+     "name": "agent",
+     "path": "/agent",
+     "read_only": true,
+     "holds": "The agent's one binary, fp-mail-engine-agent, copied here by the install step from the agent image of the lock. The workload cannot write it."
+    },
+    {
+     "kind": "scratch",
+     "path": "/tmp",
+     "size_mib": 16,
+     "mode": "1777",
+     "uid": 0,
+     "gid": 0
+    },
+    {
+     "kind": "scratch",
+     "path": "/var/lib/postfix",
+     "size_mib": 32,
+     "mode": "0700",
+     "uid": 995,
+     "gid": 995
+    }
+   ],
+   "exceptions": [
+    {
+     "id": "postfix-root-parent",
+     "what": "The master process runs as uid 0. Every other Postfix process runs as postfix (995).",
+     "why": "measured.postfix"
+    },
+    {
+     "id": "postfix-capabilities",
+     "what": "CHOWN, DAC_OVERRIDE, FOWNER, SETGID and SETUID are added back after every capability is dropped.",
+     "why": "measured.postfix"
+    }
+   ]
+  },
+  "dovecot": {
+   "user": 1000,
+   "group": 1000,
+   "volume_group": 1000,
+   "capabilities_added": [],
+   "command": [
+    "/agent/fp-mail-engine-agent",
+    "run",
+    "dovecot"
+   ],
+   "program": [
+    "/dovecot/sbin/dovecot",
+    "-F",
+    "-c",
+    "/revision/current/dovecot/dovecot.conf"
+   ],
+   "limits": {
+    "cpu_millis": 1000,
+    "memory_mib": 512,
+    "pids": 512
+   },
+   "mounts": [
+    {
+     "kind": "volume",
+     "name": "dovecot-mail",
+     "path": "/srv/vmail",
+     "read_only": false,
+     "holds": "Messages, folders, flags and indexes (PRD 0093, Mail data and state)"
+    },
+    {
+     "kind": "revision",
+     "name": "dovecot-revision",
+     "path": "/revision",
+     "read_only": false,
+     "holds": "The configuration revisions of this program, staged by the agent that runs in this workload (order step 8, piece 8c) from what Mail sends it. Writable for that reason only. Empty until Mail stages a revision."
+    },
+    {
+     "kind": "secret",
+     "name": "dovecot-tls",
+     "path": "/secrets/tls",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision (PRD 0093, Security; Mail data and state): the server's TLS private key and certificate, key.pem and cert.pem, readable by this workload only. Test keys only in the first slice."
+    },
+    {
+     "kind": "secret",
+     "name": "dovecot-agent",
+     "path": "/secrets/agent",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision: the agent's TLS private key and certificate and the CA that issued Mail's certificate, key.pem, cert.pem and ca.pem, readable by this workload only. Test keys only while the gate is closed."
+    },
+    {
+     "kind": "agent",
+     "name": "agent",
+     "path": "/agent",
+     "read_only": true,
+     "holds": "The agent's one binary, fp-mail-engine-agent, copied here by the install step from the agent image of the lock. The workload cannot write it."
+    },
+    {
+     "kind": "scratch",
+     "path": "/tmp",
+     "size_mib": 16,
+     "mode": "1777",
+     "uid": 0,
+     "gid": 0
+    },
+    {
+     "kind": "scratch",
+     "path": "/run",
+     "size_mib": 16,
+     "mode": "0750",
+     "uid": 1000,
+     "gid": 1000
+    }
+   ],
+   "exceptions": []
+  },
+  "rspamd": {
+   "user": 11333,
+   "group": 11333,
+   "volume_group": 11333,
+   "capabilities_added": [],
+   "command": [
+    "/agent/fp-mail-engine-agent",
+    "run",
+    "rspamd"
+   ],
+   "program": [
+    "/usr/bin/rspamd",
+    "-f",
+    "-c",
+    "/revision/current/rspamd/rspamd.conf"
+   ],
+   "limits": {
+    "cpu_millis": 1000,
+    "memory_mib": 1024,
+    "pids": 256
+   },
+   "mounts": [
+    {
+     "kind": "revision",
+     "name": "rspamd-revision",
+     "path": "/revision",
+     "read_only": false,
+     "holds": "The configuration revisions of this program, staged by the agent that runs in this workload (order step 8, piece 8c) from what Mail sends it. Writable for that reason only. Empty until Mail stages a revision."
+    },
+    {
+     "kind": "secret",
+     "name": "rspamd-dkim",
+     "path": "/secrets/dkim",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision (PRD 0093, Security; Mail data and state): the DKIM private keys, one file NAME.key for each key reference a hosted domain names, readable by this workload only. Test keys only in the first slice."
+    },
+    {
+     "kind": "secret",
+     "name": "rspamd-agent",
+     "path": "/secrets/agent",
+     "read_only": true,
+     "holds": "An operator secret, never part of a configuration revision: the agent's TLS private key and certificate and the CA that issued Mail's certificate, key.pem, cert.pem and ca.pem, readable by this workload only. Test keys only while the gate is closed."
+    },
+    {
+     "kind": "agent",
+     "name": "agent",
+     "path": "/agent",
+     "read_only": true,
+     "holds": "The agent's one binary, fp-mail-engine-agent, copied here by the install step from the agent image of the lock. The workload cannot write it."
+    },
+    {
+     "kind": "scratch",
+     "path": "/tmp",
+     "size_mib": 16,
+     "mode": "1777",
+     "uid": 0,
+     "gid": 0
+    },
+    {
+     "kind": "scratch",
+     "path": "/var/lib/rspamd",
+     "size_mib": 64,
+     "mode": "0750",
+     "uid": 11333,
+     "gid": 11333
+    }
+   ],
+   "exceptions": []
+  }
+ }
+}

@@ -1,0 +1,85 @@
+# TEST ONLY. No part of the Engine A chart, and never shipped.
+#
+# tests/engine-a/helm.sh applies this on its disposable K3s node: a namespace of its own with a synthetic peer and
+# the smoke client, running peer.py and smoke.py of this directory with the pinned Python image of the harness. On
+# Compose the same two are containers on the test network. Nothing outside a cluster reaches a pod unless a port is
+# published, and the harness publishes none, so on K3s they are pods. They read this directory and the leg's own
+# files from paths of the node (a container of the run), which is why this namespace is not held to the baseline
+# pod security level. The @NAME@ words are filled by helm.sh.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mail-engine-a-test
+  labels: {fuzzypeanut.org/test-only: "true", pod-security.kubernetes.io/enforce: privileged}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: peer
+  namespace: mail-engine-a-test
+  labels: {fuzzypeanut.org/test-only: peer}
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  dnsPolicy: None
+  dnsConfig: {nameservers: ["@RESOLVER@"]}
+  securityContext:
+    runAsUser: @UID@
+    runAsGroup: @GID@
+    sysctls: [{name: net.ipv4.ip_unprivileged_port_start, value: "25"}]
+  containers:
+  - name: peer
+    image: "@IMAGE@"
+    imagePullPolicy: Never
+    command: [python, -I, -B, /harness/peer.py, /peer, "@RESOLVER@", "@SMTP@", /tls/cert.pem, /tls/key.pem, /tls/peer-test-2026.key, peer-test-2026]
+    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+    volumeMounts:
+    - {name: harness, mountPath: /harness, readOnly: true}
+    - {name: peer, mountPath: /peer}
+    - {name: tls, mountPath: /tls, readOnly: true}
+    - {name: tmp, mountPath: /tmp}
+  volumes:
+  - {name: harness, hostPath: {path: /engine-test/harness, type: Directory}}
+  - {name: peer, hostPath: {path: /engine-test/run/peer, type: Directory}}
+  - {name: tls, hostPath: {path: /engine-test/run/tls, type: Directory}}
+  - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+  namespace: mail-engine-a-test
+  labels: {fuzzypeanut.org/test-only: client}
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  dnsPolicy: None
+  dnsConfig: {nameservers: ["@RESOLVER@"]}
+  securityContext:
+    runAsUser: @UID@
+    runAsGroup: @GID@
+  containers:
+  - name: client
+    image: "@IMAGE@"
+    imagePullPolicy: Never
+    # It waits; helm.sh runs smoke.py in it, once for each set of cases.
+    command: [python, -I, -c, "import signal; signal.pause()"]
+    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+    volumeMounts:
+    - {name: harness, mountPath: /harness, readOnly: true}
+    - {name: peer, mountPath: /peer}
+    - {name: out, mountPath: /out}
+    - {name: accounts, mountPath: /accounts.txt, readOnly: true}
+    - {name: senders, mountPath: /senders.txt, readOnly: true}
+    - {name: tmp, mountPath: /tmp}
+    - {name: keys, mountPath: /keys, readOnly: true}
+  volumes:
+  - {name: harness, hostPath: {path: /engine-test/harness, type: Directory}}
+  - {name: peer, hostPath: {path: /engine-test/run/peer, type: Directory}}
+  - {name: out, hostPath: {path: /engine-test/run/out, type: Directory}}
+  - {name: keys, hostPath: {path: /engine-test/run/keys, type: Directory}}
+  - {name: accounts, hostPath: {path: /engine-test/run/accounts.txt, type: File}}
+  - {name: senders, hostPath: {path: /engine-test/run/senders.txt, type: File}}
+  - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}

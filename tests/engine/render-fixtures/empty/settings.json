@@ -1,0 +1,22 @@
+{
+ "deployment": {
+  "hostname": "mail.example.test",
+  "transport": "postfix",
+  "store": "dovecot",
+  "filter": "rspamd",
+  "resolver": "192.0.2.53"
+ },
+ "limits": {
+  "messageBytes": 26214400,
+  "connectionsPerMinute": 60,
+  "messagesPerMinute": 120,
+  "recipientsPerMinute": 600,
+  "signInsPerMinute": 12,
+  "recipientsPerMessage": 100,
+  "connectionsPerMailbox": 10,
+  "signInDelaySeconds": 2
+ },
+ "sensitivity": "low",
+ "blocked": [],
+ "organizations": []
+}

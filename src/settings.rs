@@ -238,7 +238,7 @@ pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply
 /// and, for a diagnosis, that the member belongs to the delegated organization, together and for this request only. It is
 /// asked on every request, also for a retry that would only repeat a stored answer, and its answer is never kept. Only an
 /// explicit allow continues: a denial, an error and an unavailable Authorization are all refusals. Nothing is logged.
-async fn permitted(app: &App, headers: &HeaderMap, permission: SettingsPermission, member: Option<Uuid>) -> Result<Actor, Fault> {
+pub(crate) async fn permitted(app: &App, headers: &HeaderMap, permission: SettingsPermission, member: Option<Uuid>) -> Result<Actor, Fault> {
     let token = crate::bearer(headers)?;
     let claims = crate::claimed(token)?;
     let check = SettingsPermissionCheck {

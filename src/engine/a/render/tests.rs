@@ -1,0 +1,721 @@
+//! The renderer against its fixtures (tests/engine/render-fixtures), in any order of its values, with hostile values
+//! and with planted secrets. Only these tests read or write a file; the renderer does not.
+
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+use serde::Deserialize;
+use super::*;
+use crate::engine::Refusal;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawSettings { deployment: RawDeployment, limits: RawLimits, sensitivity: Sensitivity, blocked: Vec<String>, organizations: Vec<RawOrganization> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeployment { hostname: String, transport: String, store: String, filter: String, resolver: String }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawLimits { message_bytes: u64, connections_per_minute: u32, messages_per_minute: u32, recipients_per_minute: u32, sign_ins_per_minute: u32,
+    recipients_per_message: u32, connections_per_mailbox: u32, sign_in_delay_seconds: u32 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOrganization { id: String, domains: Vec<RawDomain>, blocked: Vec<String>, mailboxes: Vec<RawMailbox> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDomain { domain: String, state: String, dkim: Option<String> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMailbox { id: Uuid, address: String, enabled: bool, credential: Option<String>, blocked: Vec<String> }
+
+fn invalid(_: Refusal) -> RenderError { RenderError::Invalid("fixture value") }
+fn listed(entries: &[String]) -> Result<Vec<Entry>, RenderError> { entries.iter().map(|entry| Entry::parse(entry).map_err(invalid)).collect() }
+
+/// What the Engine A adapter will do with rows of Mail's tables: every value through its constructor, or nothing.
+fn typed(raw: RawSettings) -> Result<Settings, RenderError> {
+    let deployment = Deployment { hostname: Domain::parse(&raw.deployment.hostname).map_err(invalid)?, transport: Host::parse(&raw.deployment.transport)?,
+        store: Host::parse(&raw.deployment.store)?, filter: Host::parse(&raw.deployment.filter)?, resolver: raw.deployment.resolver.parse().map_err(|_| RenderError::Invalid("resolver"))? };
+    let limits = Limits::new(LimitValues { message_bytes: raw.limits.message_bytes, connections_per_minute: raw.limits.connections_per_minute, messages_per_minute: raw.limits.messages_per_minute,
+        recipients_per_minute: raw.limits.recipients_per_minute, sign_ins_per_minute: raw.limits.sign_ins_per_minute, recipients_per_message: raw.limits.recipients_per_message,
+        connections_per_mailbox: raw.limits.connections_per_mailbox, sign_in_delay_seconds: raw.limits.sign_in_delay_seconds })?;
+    let mut organizations = Vec::new();
+    for organization in raw.organizations {
+        let (mut domains, mut mailboxes) = (Vec::new(), Vec::new());
+        for domain in organization.domains {
+            let state = match domain.state.as_str() { "unverified" => DomainState::Unverified, "active" => DomainState::Active, "disabled" => DomainState::Disabled, _ => return Err(RenderError::Invalid("state")) };
+            domains.push(HostedDomain { domain: Domain::parse(&domain.domain).map_err(invalid)?, state, dkim: domain.dkim.map(|key| KeyReference::parse(&key).map_err(invalid)).transpose()? });
+        }
+        for mailbox in organization.mailboxes {
+            mailboxes.push(HostedMailbox { id: MailboxId(mailbox.id), address: Address::parse(&mailbox.address).map_err(invalid)?, enabled: mailbox.enabled,
+                credential: mailbox.credential.map(|hash| CredentialHash::parse(&hash)).transpose()?, blocked: listed(&mailbox.blocked)? });
+        }
+        organizations.push(Organization { id: OrganizationId::parse(&organization.id)?, domains, mailboxes, blocked: listed(&organization.blocked)? });
+    }
+    Ok(Settings { deployment, limits, sensitivity: raw.sensitivity, blocked: listed(&raw.blocked)?, organizations })
+}
+
+fn fixtures() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/engine/render-fixtures") }
+fn fixture(name: &str) -> Settings {
+    typed(serde_json::from_slice(&fs::read(fixtures().join(name).join("settings.json")).expect("a settings fixture")).expect("settings.json")).expect("typed settings")
+}
+fn names() -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(fixtures()).expect("the fixtures").map(|entry| entry.expect("a fixture"))
+        .filter(|entry| entry.path().join("settings.json").is_file()).map(|entry| entry.file_name().into_string().expect("a name")).collect();
+    names.sort();
+    names
+}
+fn read_tree(root: &Path, below: &Path, found: &mut BTreeMap<String, Vec<u8>>) {
+    for entry in fs::read_dir(below).expect("a directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() { read_tree(root, &path, found) } else {
+            found.insert(path.strip_prefix(root).expect("below the root").to_str().expect("a path").to_owned(), fs::read(&path).expect("a file"));
+        }
+    }
+}
+fn text<'a>(revision: &'a Revision, path: &str) -> &'a str { std::str::from_utf8(revision.files().get(path).unwrap_or_else(|| panic!("{path} is not rendered"))).expect("text") }
+
+/// A script as its strings and everything else, with each string replaced by one mark.
+fn sieve_tokens(script: &str) -> (String, Vec<String>) {
+    let (mut shape, mut strings, mut chars) = (String::new(), Vec::new(), script.chars());
+    while let Some(c) = chars.next() {
+        if c != '"' { shape.push(c); continue }
+        let mut string = String::new();
+        loop {
+            match chars.next().expect("a string ends") {
+                '"' => break,
+                '\\' => string.push(chars.next().expect("an escaped character")),
+                other => string.push(other),
+            }
+        }
+        strings.push(string);
+        shape.push('S');
+    }
+    (shape, strings)
+}
+
+#[test]
+fn every_fixture_renders_to_its_expected_tree() {
+    let names = names();
+    assert_eq!(names, ["empty", "states", "two-organizations"], "the fixtures");
+    // MAIL_RENDER_FIXTURES=write replaces the expected trees (tools/engine-render-fixtures.sh). Otherwise they are compared.
+    let write = std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write");
+    for name in names {
+        let rendered = render(&fixture(&name)).expect("a fixture renders");
+        let expected = fixtures().join(&name).join("expected");
+        if write {
+            let _ = fs::remove_dir_all(&expected);
+            for (path, bytes) in rendered.files() {
+                let file = expected.join(path);
+                fs::create_dir_all(file.parent().expect("a directory")).expect("a directory is made");
+                fs::write(file, bytes).expect("a file is written");
+            }
+            fs::write(expected.join("revision.sha256"), format!("{}\n", rendered.hash())).expect("the hash is written");
+        }
+        let mut found = BTreeMap::new();
+        read_tree(&expected, &expected, &mut found);
+        assert_eq!(found.remove("revision.sha256").map(|hash| String::from_utf8(hash).expect("text")), Some(format!("{}\n", rendered.hash())), "{name}: the revision hash");
+        assert_eq!(found.keys().collect::<Vec<_>>(), rendered.files().keys().collect::<Vec<_>>(), "{name}: the files");
+        for (path, bytes) in rendered.files() {
+            assert!(found[path] == *bytes, "{name}: {path} differs from the expected file. bash tools/engine-render-fixtures.sh writes the trees again.");
+        }
+        // The paths the deployment definitions start each program from.
+        for path in ["postfix/main.cf", "postfix/master.cf", "dovecot/dovecot.conf", "rspamd/rspamd.conf"] { assert!(rendered.files().contains_key(path), "{name}: {path}") }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+/// `right` and `disposition` are the disposition of a difference against PRD 0067 B-1: which side is right, and why
+/// the difference stands. Every one is provisional until the owner has answered.
+struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String>, right: Option<String>, disposition: Option<String> }
+
+/// The match table of blocked senders (tests/engine/render-fixtures/blocked-matching): for every case of cases.json,
+/// what Mail's own matching (src/blocking.rs) answers, and the script the renderer writes for a mailbox whose own list
+/// holds that entry and nothing else. tests/engine-render.sh gives each message to that script in the pinned store and
+/// compares. A case where Engine A may differ from Mail says so itself, with the reason, and PRD 0093 lists it.
+#[test]
+fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
+    let directory = fixtures().join("blocked-matching");
+    let cases: Vec<MatchCase> = serde_json::from_slice(&fs::read(directory.join("cases.json")).expect("the cases")).expect("cases.json");
+    assert!(cases.len() >= 60, "the table");
+    let (mut files, mut entries, mut table, mut differences) = (BTreeMap::new(), Vec::new(), String::new(), Vec::new());
+    for (number, case) in cases.iter().enumerate() {
+        let stored = crate::blocking::entry(&case.entry).unwrap_or_else(|| panic!("{:?} is no entry", case.entry));
+        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([case.sender.as_str()]).is_empty();
+        let script = entries.iter().position(|known| *known == stored).unwrap_or_else(|| {
+            let mut settings = fixture("two-organizations");
+            settings.blocked.clear();
+            for organization in &mut settings.organizations {
+                organization.blocked.clear();
+                for mailbox in &mut organization.mailboxes { mailbox.blocked.clear() }
+            }
+            settings.organizations[0].mailboxes[0].blocked = vec![Entry::parse(&stored).expect("an entry as Mail stores it")];
+            let rendered = render(&settings).expect("rendered");
+            files.insert(format!("scripts/{:03}.sieve", entries.len()), text(&rendered, "dovecot/sieve/mailbox/olivia@example.test.sieve").as_bytes().to_vec());
+            entries.push(stored.clone());
+            entries.len() - 1
+        });
+        // Engine A files the message exactly when Mail says the entry blocks the sender, unless the case names a difference.
+        let files_it = match (case.engine.as_deref(), blocks) {
+            (None, answer) => answer,
+            (Some("files"), false) => true,
+            (Some("misses"), true) => false,
+            (other, _) => panic!("case {number}: {other:?} is not a difference from Mail's answer ({blocks})"),
+        };
+        assert_eq!(case.engine.is_some(), case.why.as_deref().is_some_and(|why| !why.is_empty()), "case {number}: a difference has a reason, and only a difference");
+        // A difference that stands has a disposition against PRD 0067: which side is right, why, and that the owner has not answered.
+        assert_eq!(case.engine.is_some(), case.right.is_some() && case.disposition.is_some(), "case {number}: a difference has a disposition, and only a difference");
+        if let (Some(right), Some(disposition)) = (&case.right, &case.disposition) {
+            assert!(right == "mail" || right == "engine", "case {number}: {right:?} is neither side");
+            assert!(disposition.starts_with("Provisional, awaiting the owner. ") && disposition.len() > 80, "case {number}: the disposition");
+        }
+        if let Some(difference) = &case.engine { differences.push((number, difference.as_str())) }
+        assert!(!case.sender.chars().any(|c| c.is_control()), "case {number}");
+        table.push_str(&format!("{number:03} {script:03} {} {}\n", if blocks { "blocks" } else { "passes" }, if files_it { "junk" } else { "inbox" }));
+        files.insert(format!("messages/{number:03}.eml"), format!("From: <{}>\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n", case.sender).into_bytes());
+    }
+    files.insert("table.txt".to_owned(), table.into_bytes());
+    // Every difference is one PRD 0093 lists (Order, step 8, "Reviewed"): the store files more than Mail, or misses.
+    assert_eq!(differences.iter().filter(|(_, kind)| *kind == "misses").count(), MATCH_MISSES, "{differences:?}");
+    assert_eq!(differences.iter().filter(|(_, kind)| *kind == "files").count(), MATCH_FILES, "{differences:?}");
+    let expected = directory.join("rendered");
+    if std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write") {
+        let _ = fs::remove_dir_all(&expected);
+        for (path, bytes) in &files {
+            let file = expected.join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("a directory is made");
+            fs::write(file, bytes).expect("a file is written");
+        }
+    }
+    let mut found = BTreeMap::new();
+    read_tree(&expected, &expected, &mut found);
+    assert_eq!(found.keys().collect::<Vec<_>>(), files.keys().collect::<Vec<_>>(), "the files of the match table");
+    for (path, bytes) in &files {
+        assert!(found[path] == *bytes, "blocked-matching/rendered/{path} differs from what Mail and the renderer give. bash tools/engine-render-fixtures.sh writes it again.");
+    }
+}
+/// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
+const MATCH_MISSES: usize = 3;
+const MATCH_FILES: usize = 5;
+
+#[test]
+fn the_same_values_give_the_same_bytes_in_any_order() {
+    for name in names() {
+        let settings = fixture(&name);
+        let first = render(&settings).unwrap();
+        assert_eq!(first, render(&settings).unwrap(), "{name}: rendered twice");
+        // The same values handed over backwards, with every blocked sender named twice.
+        let mut turned = settings.clone();
+        turned.blocked.reverse();
+        turned.blocked.extend(settings.blocked.iter().cloned());
+        turned.organizations.reverse();
+        for organization in &mut turned.organizations {
+            organization.domains.reverse();
+            organization.mailboxes.reverse();
+            organization.blocked.reverse();
+            organization.blocked.extend(organization.blocked.clone());
+            for mailbox in &mut organization.mailboxes { mailbox.blocked.reverse(); mailbox.blocked.extend(mailbox.blocked.clone()) }
+        }
+        let second = render(&turned).unwrap();
+        assert_eq!(first, second, "{name}: another order");
+        assert_eq!(first.hash(), second.hash());
+        assert_eq!(first.hash().len(), 64);
+        for program in Program::ALL {
+            assert_eq!(first.hash_of(program), second.hash_of(program));
+            assert!(first.of(program).count() > 0, "{name}: {program:?} has files");
+        }
+        assert_eq!(Program::ALL.iter().map(|program| first.of(*program).count()).sum::<usize>(), first.files().len(), "{name}: every file belongs to a program");
+    }
+    // One changed value changes the hash, and only the hash of the programs that hold it.
+    let settings = fixture("two-organizations");
+    let (before, mut changed) = (render(&settings).unwrap(), settings.clone());
+    changed.sensitivity = Sensitivity::High;
+    let after = render(&changed).unwrap();
+    assert_ne!(before.hash(), after.hash());
+    assert_ne!(before.hash_of(Program::Rspamd), after.hash_of(Program::Rspamd));
+    assert_eq!(before.hash_of(Program::Postfix), after.hash_of(Program::Postfix));
+    assert_eq!(before.hash_of(Program::Dovecot), after.hash_of(Program::Dovecot));
+}
+
+#[test]
+fn a_value_that_is_not_of_its_type_is_refused_before_rendering() {
+    // Each line is one way to write configuration where a value belongs: a line end, a quote, a brace, a comment, a
+    // separator of a table or a list, a variable of one of the three programs, a path, a letter that only looks right.
+    let hostile = ["example.test\nmydestination = *", "example.test\r\n", "example.test\0", "example.test # comment", "example.test;", "example.test, other.test",
+        "example.test other.test", "example.test\tother.test", "\"example.test\"", "'example.test'", "example.test\\", "{example.test}", "example.test }", "$myhostname",
+        "${config_directory}.test", "$(hostname).test", "%{user}.test", "%d.test", "example.test:25", "[example.test]", "example.test/../../etc", "../example.test", "*.example.test",
+        "example.test|command", "<example.test>", "example.test=x", "ex\u{430}mple.test", "exampl\u{0435}.test", "example\u{3002}test", "example.test\u{202e}", "example.test\u{200b}",
+        "EXAMPLE.TEST", " example.test", "example.test ", ""];
+    for value in hostile {
+        assert_eq!(Domain::parse(value), Err(Refusal::Invalid), "domain {value:?}");
+        assert_eq!(Address::parse(&format!("olivia@{value}")), Err(Refusal::Invalid), "address in {value:?}");
+        assert!(Host::parse(value).is_err(), "host {value:?}");
+        assert!(OrganizationId::parse(value).is_err(), "organization {value:?}");
+        assert_eq!(KeyReference::parse(value), Err(Refusal::Invalid), "key reference {value:?}");
+        assert!(CredentialHash::parse(value).is_err(), "credential hash {value:?}");
+        if !value.is_empty() {
+            assert_eq!(Entry::parse(&format!("pest@{value}")), Err(Refusal::Invalid), "blocked sender at {value:?}");
+            // A blocked sender is whatever PRD 0067 stores, and the name before the @ may hold any sign. A line end or a space never.
+            if value.chars().any(|c| c.is_whitespace() || c.is_control()) { assert_eq!(Entry::parse(&format!("{value}@blocked.test")), Err(Refusal::Invalid), "blocked sender {value:?}") }
+        }
+    }
+    for local in ["olivia\nroot", "olivia root", "\"olivia\"", "olivia\\", "olivia#", "olivia:x", "olivia,liam", "olivia;", "olivia{", "olivia}", "olivia$x", "olivia%example.test", "olivia!x",
+        "olivia|x", "olivia/..", "olivia*", "Olivia", "oliv\u{456}a", "\u{43e}livia", "olivia\u{200d}", ""] {
+        assert_eq!(Address::parse(&format!("{local}@example.test")), Err(Refusal::Invalid), "local part {local:?}");
+    }
+    for value in ["postfix", "mail-engine-a-postfix", "postfix.mail-engine-a.svc.cluster.local"] { assert!(Host::parse(value).is_ok(), "{value}") }
+    for value in ["192.0.2.1", "2001:db8::1", "-postfix", "postfix-", "post_fix", "postfix..engine", &"p".repeat(64)] { assert!(Host::parse(value).is_err(), "{value}") }
+    for value in ["org-first", "0a0b", "7f3c2d1e-0000-4000-8000-000000000001"] { assert!(OrganizationId::parse(value).is_ok(), "{value}") }
+    for value in ["org.first", "org/first", "org_first", "..", ".", "-org", "org-", &"o".repeat(64)] { assert!(OrganizationId::parse(value).is_err(), "{value}") }
+
+    let hash = "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$c3ludGhldGljc2FsdHN5bnRo$c3ludGhldGljIGhhc2ggb2YgYSBzeW50aGV0aWMgY3JlZGVudGlhbA";
+    assert!(CredentialHash::parse(hash).is_ok());
+    for value in [&hash[10..], &hash.replace("{ARGON2ID}", "{PLAIN}"), &hash.replace("{ARGON2ID}", "{CLEARTEXT}"), &hash.replace("{ARGON2ID}", ""), &hash.replace("argon2id", "argon2i"),
+        &hash.replace("v=19", "v=16"), &hash.replace("m=65536", "m=0"), &hash.replace("m=65536", "m=065536"), &hash.replace("t=3", "t=0"), &hash.replace("p=1", "p=99"),
+        &hash.replace("p=1$", "p=1,x=1$"), &format!("{hash}$extra"), &format!("{hash}:0:0::/:/bin/sh"), &format!("{hash}\nroot:{hash}"), &format!("{hash} "), &hash[..hash.len() - 30],
+        &hash.replace("c3ludGhldGljc2FsdHN5bnRo", "short"), &hash.replace("c3ludGhldGljc2FsdHN5bnRo", "c3ludGhldGljc2FsdHN5bnR="), "synthetic-credential", "{ARGON2ID}", ""] {
+        assert!(CredentialHash::parse(value).is_err(), "{value:?}");
+    }
+
+    let sound = LimitValues { message_bytes: 26_214_400, connections_per_minute: 60, messages_per_minute: 120, recipients_per_minute: 600, sign_ins_per_minute: 12,
+        recipients_per_message: 100, connections_per_mailbox: 10, sign_in_delay_seconds: 2 };
+    assert!(Limits::new(sound).is_ok());
+    // Zero would mean "no limit" to the programs, and a number beyond its range is no setting.
+    for values in [LimitValues { message_bytes: 0, ..sound }, LimitValues { message_bytes: 65_535, ..sound }, LimitValues { message_bytes: 157_286_401, ..sound },
+        LimitValues { message_bytes: u64::MAX, ..sound }, LimitValues { connections_per_minute: 0, ..sound }, LimitValues { connections_per_minute: 10_001, ..sound },
+        LimitValues { messages_per_minute: 0, ..sound }, LimitValues { messages_per_minute: u32::MAX, ..sound }, LimitValues { recipients_per_minute: 0, ..sound },
+        LimitValues { recipients_per_minute: 100_001, ..sound }, LimitValues { sign_ins_per_minute: 0, ..sound }, LimitValues { sign_ins_per_minute: 10_001, ..sound },
+        LimitValues { recipients_per_message: 0, ..sound }, LimitValues { recipients_per_message: 1_001, ..sound }, LimitValues { connections_per_mailbox: 0, ..sound },
+        LimitValues { connections_per_mailbox: 1_001, ..sound }, LimitValues { sign_in_delay_seconds: 0, ..sound }, LimitValues { sign_in_delay_seconds: 31, ..sound }] {
+        assert_eq!(Limits::new(values), Err(RenderError::Invalid("limit")), "{values:?}");
+    }
+}
+
+#[test]
+fn a_value_that_passed_no_constructor_is_refused_by_the_renderer() {
+    // The types can be built without their constructors inside this crate. The renderer checks every value again and
+    // each program's module refuses what its files can not hold, so nothing is written.
+    let sound = fixture("two-organizations");
+    let injected = "example.test\nmydestination = *";
+    let changes: [(&str, fn(&mut Settings, &str)); 12] = [
+        ("hostname", |settings, value| settings.deployment.hostname = Domain(value.to_owned())),
+        ("transport", |settings, value| settings.deployment.transport = Host(value.to_owned())),
+        ("store", |settings, value| settings.deployment.store = Host(value.to_owned())),
+        ("filter", |settings, value| settings.deployment.filter = Host(value.to_owned())),
+        ("organization", |settings, value| settings.organizations[0].id = OrganizationId(value.to_owned())),
+        ("domain", |settings, value| settings.organizations[0].domains[0].domain = Domain(value.to_owned())),
+        ("key reference", |settings, value| settings.organizations[0].domains[0].dkim = Some(KeyReference(value.to_owned()))),
+        ("address", |settings, value| settings.organizations[0].mailboxes[0].address = Address(format!("olivia@{value}"))),
+        ("credential hash", |settings, value| settings.organizations[0].mailboxes[0].credential = Some(CredentialHash(value.to_owned()))),
+        ("server blocked sender", |settings, value| settings.blocked.push(Entry(value.to_owned()))),
+        ("organization blocked sender", |settings, value| settings.organizations[1].blocked.push(Entry(value.to_owned()))),
+        ("personal blocked sender", |settings, value| settings.organizations[1].mailboxes[0].blocked.push(Entry(value.to_owned()))),
+    ];
+    for (what, change) in changes {
+        for value in [injected, "x\" ; } worker \"controller\" { password = \"q1\"; } #", "a b", "${config_directory}", "%{user}", "olivia@example.test:{PLAIN}secret", "../../etc/passwd", ""] {
+            let mut settings = sound.clone();
+            change(&mut settings, value);
+            assert!(matches!(render(&settings), Err(RenderError::Invalid(_) | RenderError::Conflict(_))), "{what} as {value:?} was rendered");
+        }
+    }
+    let mut settings = sound.clone();
+    settings.limits = Limits(LimitValues { message_bytes: 0, ..settings.limits.0 });
+    assert_eq!(render(&settings), Err(RenderError::Invalid("limit")));
+    // The encoders themselves, without the checks before them.
+    for value in ["a\nb@x.test", "a\rb@x.test", "a\0b@x.test", "a b@x.test", "a\tb@x.test", "a\u{2028}b@x.test", "a\u{85}b@x.test", "\u{feff}a@x.test", ""] {
+        assert_eq!(dovecot::sieve_string(value), Err(RenderError::Invalid("blocked sender")), "{value:?}");
+    }
+}
+
+#[test]
+fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
+    // PRD 0067 stores these: the name before the @ may hold any sign but a space or a control character.
+    let hostile = ["\"@blocked.test", "\\@blocked.test", "a\"b\\c@blocked.test", "\\\"@blocked.test", "\"];stop;#@blocked.test", "\"]{discard;}#@blocked.test", "a#b@blocked.test",
+        "/*a*/@blocked.test", "a;b@blocked.test", "{a}@blocked.test", "[a]@blocked.test", "a,b@blocked.test", "a:b@blocked.test", "text:@blocked.test", "${hex:22}@blocked.test",
+        "${unicode:0022}@blocked.test", "*@blocked.test", "?@blocked.test", "a*b?c@blocked.test", "$fp_blocked_server@blocked.test", "%{user}@blocked.test", "$config_directory@blocked.test",
+        "\u{430}dmin@blocked.test", "\u{ff02}@blocked.test", "a\u{200b}b@blocked.test", "a\u{202e}b@blocked.test", "\u{1f4e7}@blocked.test", "pest@xn--bcher-kva.test", "'--@blocked.test"];
+    let benign: Vec<String> = (0..hostile.len()).map(|index| format!("pest{index}@blocked.test")).collect();
+    let with = |entries: &[String]| {
+        let mut settings = fixture("two-organizations");
+        let listed = listed(entries).expect("PRD 0067 stores these entries");
+        settings.blocked = listed.clone();
+        settings.organizations[0].blocked = listed.clone();
+        settings.organizations[0].mailboxes[0].blocked = listed;
+        render(&settings).expect("rendered")
+    };
+    let (plain, signs) = (with(&benign), with(&hostile.map(str::to_owned)));
+    assert_eq!(plain.files().keys().collect::<Vec<_>>(), signs.files().keys().collect::<Vec<_>>(), "the same files");
+    let mut scripts = 0;
+    for (path, bytes) in signs.files() {
+        if !path.ends_with(".sieve") {
+            // A blocked sender reaches no other file of any program.
+            assert_eq!(bytes, &plain.files()[path], "{path} changed with the blocked senders");
+            continue;
+        }
+        let (shape, strings) = sieve_tokens(std::str::from_utf8(bytes).unwrap());
+        let (plain_shape, plain_strings) = sieve_tokens(text(&plain, path));
+        // Outside its strings the script is the one the harmless entries give: no entry became a command, a test, a list end or a comment.
+        // An entry may be written in more than one spelling, so a list may be longer; nothing else differs.
+        let lists = |shape: &str| { let mut shape = shape.to_owned(); while shape.contains("  S,\n  S") { shape = shape.replace("  S,\n  S", "  S") } shape };
+        assert_eq!(lists(&shape), lists(&plain_shape), "{path}");
+        assert!(strings.len() >= plain_strings.len(), "{path}");
+        if ["dovecot/sieve/server.sieve", "dovecot/sieve/domain/example.test.sieve", "dovecot/sieve/mailbox/olivia@example.test.sieve"].contains(&path.as_str()) {
+            scripts += 1;
+            for entry in hostile { assert_eq!(strings.iter().filter(|string| *string == entry).count(), 1, "{path}: {entry:?} is one whole string") }
+        } else {
+            assert_eq!(strings, plain_strings, "{path}: another organization's or mailbox's script holds none of them");
+        }
+        for string in &strings { assert!(!string.chars().any(|c| c.is_control()), "{path}") }
+    }
+    assert_eq!(scripts, 3);
+    // An address entry is compared as a whole and never as a pattern; only a domain entry gets the one wildcard the template writes.
+    let server = text(&signs, "dovecot/sieve/server.sieve");
+    assert!(server.contains("address :is :all \"from\" [") && !server.contains(":matches :domain \"from\" ["), "{server}");
+}
+
+#[test]
+fn every_level_marks_a_blocked_sender_and_only_the_members_script_files_it_once() {
+    // PRD 0067 B-8: the reader shows every level that blocks a sender. The server's and the organization's script only
+    // mark, so the scripts after them still run; the member's script, which every mailbox has, files a marked message.
+    let filing = "if hasflag :is [\"$fp_blocked_server\", \"$fp_blocked_organization\", \"$fp_blocked_personal\"] {\n fileinto :create \"Junk\";\n stop;\n}\n";
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let users: Vec<&str> = text(&rendered, "dovecot/users").lines().map(|line| line.split(':').next().unwrap()).collect();
+        for user in &users {
+            // The three scripts the store runs for this mailbox, in the order of dovecot.conf.
+            let domain = user.rsplit_once('@').unwrap().1;
+            let server = text(&rendered, "dovecot/sieve/server.sieve");
+            let organization = text(&rendered, &format!("dovecot/sieve/domain/{domain}.sieve"));
+            let member = text(&rendered, &format!("dovecot/sieve/mailbox/{user}.sieve"));
+            for (script, keyword) in [(server, "$fp_blocked_server"), (organization, "$fp_blocked_organization")] {
+                assert!(!script.contains("fileinto :") && !script.contains("stop;") && !script.contains("hasflag"), "{name}: a level above the member files or ends the run");
+                for other in dovecot::KEYWORDS.iter().filter(|other| **other != keyword).chain([&dovecot::SPAM_KEYWORD]) { assert!(!script.contains(other), "{name}: {other}") }
+                assert_eq!(script.matches("addflag").count(), usize::from(script.contains(keyword)), "{name}");
+            }
+            assert_eq!(member.matches(filing).count(), 1, "{name}: {user}");
+            assert_eq!(member.matches("fileinto :create \"Junk\";").count(), 2, "{name}: {user}: once for a blocked sender, once for spam");
+            // The member's own mark comes before the filing, and the spam verdict after it.
+            let at = member.find(filing).unwrap();
+            assert!(member[..at].matches("addflag").count() <= 1 && !member[..at].contains("fileinto :") && member[at + filing.len()..].contains("\"$fp_spam\""), "{name}: {user}");
+            assert!(!member.contains("$fp_blocked_server\";") && !member.contains("$fp_blocked_organization\";"), "{name}: {user}");
+        }
+        let scripts = rendered.files().keys().filter(|path| path.starts_with("dovecot/sieve/mailbox/")).count();
+        assert_eq!(scripts, users.len(), "{name}: every mailbox has the script that files");
+    }
+    let rendered = render(&fixture("two-organizations")).unwrap();
+    let order: Vec<&str> = text(&rendered, "dovecot/dovecot.conf").lines().filter_map(|line| line.strip_prefix("sieve_script ")).collect();
+    assert_eq!(order, ["level1-server {", "level2-organization {", "level3-mailbox {"]);
+}
+
+#[test]
+fn the_spam_header_is_the_filters_alone() {
+    // The store's script trusts one header. The filter writes it, and the transport takes out every copy a sender wrote
+    // before the filter sees the message, so a sender can neither have mail filed as spam nor keep it from being filed.
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        assert!(text(&rendered, "postfix/main.cf").lines().any(|line| line == "header_checks = regexp:$config_directory/header_checks"), "{name}");
+        // One fixed pattern: the header by its whole name, whatever its case and the space before the colon. No value reaches it.
+        assert_eq!(text(&rendered, "postfix/header_checks"), "/^X-Spam[[:space:]]*:/ IGNORE\n", "{name}");
+        assert!(text(&rendered, "rspamd/rspamd.conf").contains("  spam_header = \"X-Spam\";\n"), "{name}");
+        // Nothing lets a header that the filter adds go through the same table.
+        assert!(!text(&rendered, "postfix/main.cf").contains("milter_header_checks"), "{name}");
+        for (path, bytes) in rendered.files() {
+            let Some(user) = path.strip_prefix("dovecot/sieve/mailbox/") else { continue };
+            let script = std::str::from_utf8(bytes).unwrap();
+            // The one header whose value decides is the filter's. A blocked-senders test may read the From header as text,
+            // for a header the store finds no address in, and no other.
+            assert_eq!(script.matches("header :is \"X-Spam\"").count(), 1, "{name}: {user}: the filter's header is read once");
+            assert_eq!(script.matches("header ").count(), 1 + script.matches("header :matches \"from\" [").count(), "{name}: {user}: no other header is read");
+            assert!(script.ends_with("if header :is \"X-Spam\" \"Yes\" {\n addflag \"$fp_spam\";\n fileinto :create \"Junk\";\n stop;\n}\n"), "{name}: {user}");
+        }
+        // The scripts above the member's read no header but From.
+        for (path, bytes) in rendered.files() {
+            if path.ends_with(".sieve") && !path.starts_with("dovecot/sieve/mailbox/") {
+                let script = std::str::from_utf8(bytes).unwrap();
+                assert!(!script.contains("X-Spam") && script.matches("header ").count() == script.matches("header :matches \"from\" [").count(), "{name}: {path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_rendered_file_holds_a_credential_or_a_key() {
+    // The credentials these hashes were made from, in the pinned Dovecot, and what a key file starts with. Synthetic.
+    let planted = ["synthetic-credential-olivia", "synthetic-credential-noah", "synthetic-credential-amara", "PRIVATE KEY", "BEGIN ", "{PLAIN}", "{CLEARTEXT}"];
+    for name in names() {
+        let settings = fixture(&name);
+        let rendered = render(&settings).unwrap();
+        let hashes: Vec<&str> = settings.organizations.iter().flat_map(|organization| &organization.mailboxes).filter_map(|mailbox| mailbox.credential.as_ref()).map(|hash| hash.0.as_str()).collect();
+        for (path, bytes) in rendered.files() {
+            let file = std::str::from_utf8(bytes).expect("every rendered file is text");
+            for secret in planted { assert!(!file.contains(secret), "{name}: {path} holds {secret:?}") }
+            // A salted hash is in the store's sign-in file and nowhere else, and only for a mailbox that may sign in.
+            for hash in &hashes { assert!(path == "dovecot/passwd" || !file.contains(hash), "{name}: {path} holds a credential hash") }
+            if path != "dovecot/passwd" { assert!(!file.contains("$argon2"), "{name}: {path}") }
+        }
+        // A key is named, never held: the filter is told a path below the operator's secrets and the name of the key.
+        let filter = text(&rendered, "rspamd/rspamd.conf");
+        for line in filter.lines().filter(|line| line.trim_start().starts_with("path = ") && line.contains(".key")) { assert!(line.contains("\"/secrets/dkim/"), "{name}: {line}") }
+        assert!(!format!("{settings:?}").contains("$argon2"), "{name}: the hash is printed with the settings");
+    }
+}
+
+#[test]
+fn only_what_is_hosted_and_open_is_rendered() {
+    let rendered = render(&fixture("two-organizations")).unwrap();
+    assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nsecond.test hosted\n");
+    assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), "emma@example.test hosted\nliam@example.test hosted\nnoah@second.test hosted\nolivia@example.test hosted\n");
+    // A disabled mailbox gets no new mail and no sign-in. A mailbox without a credential gets mail and no sign-in.
+    assert_eq!(text(&rendered, "postfix/held_recipients"), "emma@example.test 450 4.2.1 Mail for this mailbox is deferred\n");
+    assert_eq!(text(&rendered, "postfix/sender_logins"), "noah@second.test noah@second.test\nolivia@example.test olivia@example.test\n");
+    let passwd: Vec<&str> = text(&rendered, "dovecot/passwd").lines().map(|line| line.split(':').next().unwrap()).collect();
+    assert_eq!(passwd, ["noah@second.test", "olivia@example.test"]);
+    // The directory is the organization's and the mailbox's identifier, never the address.
+    assert_eq!(text(&rendered, "dovecot/users").lines().collect::<Vec<_>>(), [
+        "emma@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000003",
+        "liam@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000002",
+        "noah@second.test::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001",
+        "olivia@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001"]);
+    // Each domain's script holds the list of the organization that hosts it and no other; no script includes another.
+    let (first, second) = (text(&rendered, "dovecot/sieve/domain/example.test.sieve"), text(&rendered, "dovecot/sieve/domain/second.test.sieve"));
+    assert!(first.contains("\"blocked-organization.test\"") && !first.contains("blocked-second.test") && first.contains("$fp_blocked_organization"));
+    assert!(second.contains("\"blocked-second.test\"") && !second.contains("blocked-organization.test"));
+    let (olivia, noah) = (text(&rendered, "dovecot/sieve/mailbox/olivia@example.test.sieve"), text(&rendered, "dovecot/sieve/mailbox/noah@second.test.sieve"));
+    for (path, bytes) in rendered.files() {
+        if path.ends_with(".sieve") { assert!(!std::str::from_utf8(bytes).unwrap().contains("include"), "{path}") }
+    }
+    assert!(olivia.contains("\"pest@personal.test\"") && !noah.contains("pest@personal.test"));
+    let filter = text(&rendered, "rspamd/rspamd.conf");
+    assert!(filter.contains("\"example.test\" {") && !filter.contains("second.test"), "only a domain with a key is signed for");
+
+    let rendered = render(&fixture("states")).unwrap();
+    // An unverified domain is not hosted, whatever is below it. A disabled domain is deferred as a whole.
+    assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nhosted.second.test hosted\n");
+    assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), "amara@hosted.second.test hosted\nolivia@example.test hosted\n");
+    assert_eq!(text(&rendered, "postfix/held_recipients"), "example.test 450 4.2.1 Mail for this domain is deferred\nolivia@example.test 450 4.2.1 Mail for this mailbox is deferred\n");
+    assert_eq!(text(&rendered, "postfix/sender_logins"), "amara@hosted.second.test amara@hosted.second.test\n");
+    assert!(text(&rendered, "dovecot/passwd").starts_with("amara@hosted.second.test:{ARGON2ID}$") && text(&rendered, "dovecot/passwd").lines().count() == 1);
+    assert!(!rendered.files().keys().any(|path| path.contains("noah")), "a mailbox of an unverified domain has no file");
+    let filter = text(&rendered, "rspamd/rspamd.conf");
+    assert!(filter.contains("\"hosted.second.test\" {") && !filter.contains("\"example.test\"") && !filter.contains("\"second.test\""), "a disabled or unverified domain is not signed for");
+
+    let rendered = render(&fixture("empty")).unwrap();
+    for path in ["postfix/virtual_domains", "postfix/virtual_mailboxes", "postfix/held_recipients", "postfix/sender_logins", "dovecot/users", "dovecot/passwd"] { assert_eq!(text(&rendered, path), "", "{path}") }
+    assert!(!text(&rendered, "rspamd/rspamd.conf").contains("dkim_signing"));
+}
+
+#[test]
+fn values_that_must_differ_and_lists_beyond_their_limit_are_refused() {
+    let sound = fixture("two-organizations");
+    let refused = |change: fn(&mut Settings)| { let mut settings = sound.clone(); change(&mut settings); render(&settings) };
+    // A domain belongs to one organization, and so does every name above or below it.
+    assert_eq!(refused(|s| s.organizations[1].domains.push(HostedDomain { domain: Domain::parse("example.test").unwrap(), state: DomainState::Active, dkim: None })), Err(RenderError::Conflict("domain")));
+    assert_eq!(refused(|s| s.organizations[1].domains.push(HostedDomain { domain: Domain::parse("mail.example.test").unwrap(), state: DomainState::Unverified, dkim: None })), Err(RenderError::Conflict("domain")));
+    assert_eq!(refused(|s| s.organizations[0].domains.push(HostedDomain { domain: Domain::parse("test.second.test").unwrap(), state: DomainState::Disabled, dkim: None })), Err(RenderError::Conflict("domain")));
+    assert_eq!(refused(|s| { let domain = s.organizations[0].domains[0].clone(); s.organizations[0].domains.push(domain) }), Err(RenderError::Conflict("domain")));
+    assert!(refused(|s| s.organizations[0].domains.push(HostedDomain { domain: Domain::parse("mail.example.test").unwrap(), state: DomainState::Active, dkim: None })).is_ok(), "one organization may host a name below its own");
+    // A mailbox is in a domain of its own organization.
+    assert_eq!(refused(|s| s.organizations[0].mailboxes[0].address = Address::parse("olivia@second.test").unwrap()), Err(RenderError::Conflict("mailbox domain")));
+    assert_eq!(refused(|s| s.organizations[0].mailboxes[0].address = Address::parse("olivia@elsewhere.test").unwrap()), Err(RenderError::Conflict("mailbox domain")));
+    assert_eq!(refused(|s| s.organizations[0].mailboxes[1].address = s.organizations[0].mailboxes[0].address.clone()), Err(RenderError::Conflict("address")));
+    assert_eq!(refused(|s| s.organizations[1].mailboxes[0].id = s.organizations[0].mailboxes[0].id), Err(RenderError::Conflict("mailbox")));
+    assert_eq!(refused(|s| s.organizations[1].id = s.organizations[0].id.clone()), Err(RenderError::Conflict("organization")));
+    // PRD 0067 B-13.
+    let many = |count: usize| (0..count).map(|index| Entry::parse(&format!("pest{index}@blocked.test")).unwrap()).collect::<Vec<_>>();
+    let mut settings = sound.clone();
+    settings.blocked = many(SHARED_ENTRIES + 1);
+    assert_eq!(render(&settings), Err(RenderError::TooLarge("blocked senders")));
+    settings.blocked = Vec::new();
+    settings.organizations[0].blocked = many(SHARED_ENTRIES + 1);
+    assert_eq!(render(&settings), Err(RenderError::TooLarge("blocked senders")));
+    settings.organizations[0].blocked = Vec::new();
+    settings.organizations[0].mailboxes[0].blocked = many(PERSONAL_ENTRIES + 1);
+    assert_eq!(render(&settings), Err(RenderError::TooLarge("blocked senders")));
+    // At the limits, with the longest entries PRD 0067 stores, every script is below the size the store accepts.
+    let longest = |count: usize| (0..count).map(|index| Entry::parse(&format!("{}{index:05}.{}.{}.{}.test", "d".repeat(50), "e".repeat(63), "f".repeat(63), "g".repeat(63))).unwrap()).collect::<Vec<_>>();
+    settings.blocked = longest(SHARED_ENTRIES);
+    settings.organizations[0].blocked = longest(SHARED_ENTRIES);
+    settings.organizations[0].mailboxes[0].blocked = longest(PERSONAL_ENTRIES);
+    let rendered = render(&settings).unwrap();
+    let largest = rendered.files().iter().filter(|(path, _)| path.ends_with(".sieve")).map(|(_, bytes)| bytes.len()).max().unwrap();
+    assert!(largest > 5_000_000 && largest <= SCRIPT_BYTES, "{largest}");
+}
+
+#[test]
+fn every_listener_is_above_1023_and_none_is_for_the_public() {
+    for port in [ports::INBOUND, ports::SUBMISSION, ports::IMAPS, ports::DELIVERY, ports::SIGN_IN, ports::FILTER, ports::SCANNER] { assert!(port > 1023, "{port}") }
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        // Postfix: two network services, by number. Every other service is a socket in its own directory.
+        let listeners: Vec<&str> = text(&rendered, "postfix/master.cf").lines().filter(|line| line.split(' ').nth(1) == Some("inet")).map(|line| line.split(' ').next().unwrap()).collect();
+        assert_eq!(listeners, ["2525", "2587"], "{name}");
+        let main = text(&rendered, "postfix/main.cf");
+        // Nothing is relayed for a network or another domain, the filter is never skipped, and sign-in needs TLS.
+        for line in ["mydestination =", "relay_domains =", "mynetworks = 127.0.0.1/32", "smtpd_relay_restrictions = reject_unauth_destination", "milter_default_action = tempfail",
+            "smtpd_tls_auth_only = yes", "smtpd_sasl_auth_enable = no", "smtpd_reject_unlisted_recipient = yes", "disable_vrfy_command = yes"] {
+            assert!(main.lines().any(|found| found == line), "{name}: {line}");
+        }
+        assert!(!main.contains("permit_mynetworks") && !text(&rendered, "postfix/master.cf").contains("permit_mynetworks"), "{name}");
+        let master = text(&rendered, "postfix/master.cf");
+        for line in ["  -o { smtpd_tls_security_level = encrypt }", "  -o { smtpd_relay_restrictions = permit_sasl_authenticated, reject }"] { assert!(master.lines().any(|found| found == line), "{name}: {line}") }
+        assert!(master.contains("smtpd_recipient_restrictions = reject_sender_login_mismatch, "), "{name}");
+        // Dovecot: IMAP only inside TLS, and the three ports.
+        let store = text(&rendered, "dovecot/dovecot.conf");
+        let ports: Vec<&str> = store.lines().filter_map(|line| line.trim().strip_prefix("port = ")).collect();
+        assert_eq!(ports, ["0", "10993", "2424", "12345"], "{name}");
+        for line in ["ssl = required", "auth_allow_cleartext = no", "auth_mechanisms = plain", "protocols = imap lmtp", "sieve_plugins =", "sieve_extensions = fileinto mailbox imap4flags"] {
+            assert!(store.lines().any(|found| found == line), "{name}: {line}");
+        }
+        // Rspamd: the filter for Postfix, the scanner on the loopback address, and no controller.
+        let filter = text(&rendered, "rspamd/rspamd.conf");
+        let sockets: Vec<&str> = filter.lines().filter_map(|line| line.trim().strip_prefix("bind_socket = ")).collect();
+        assert_eq!(sockets, ["\"127.0.0.1:11333\";", "\"*:11332\";"], "{name}");
+        assert!(!filter.contains("controller") && !filter.contains("password") && !filter.contains("include") && !filter.contains("lua"), "{name}");
+        // Nothing is refused or delayed by score: the one action marks the message.
+        let actions: Vec<&str> = filter.lines().skip_while(|line| *line != "actions {").skip(1).take_while(|line| *line != "}").collect();
+        assert!(actions.len() == 1 && actions[0].starts_with("  add_header = "), "{name}: {actions:?}");
+        assert_eq!(filter.matches("allow_file_and_shm_inputs = false;").count(), 2, "{name}");
+    }
+}
+
+#[test]
+fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
+    let table = rspamd::SCORES;
+    // Sorted, each symbol once, each a result of one of the three checks, each weight a small whole number.
+    assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0), "sorted and without a repeat");
+    for (symbol, weight) in table {
+        assert!(["R_SPF_", "R_DKIM_", "DMARC_"].iter().any(|check| symbol.starts_with(check)) || symbol == rspamd::DMARC_UNDECIDED, "{symbol}");
+        assert!(symbol.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') && weight <= 8, "{symbol} {weight}");
+    }
+    let weight = |symbol: &str| table.iter().find(|(name, _)| *name == symbol).unwrap_or_else(|| panic!("{symbol} is not scored")).1;
+    let (low, medium, high) = (rspamd::threshold(Sensitivity::Low), rspamd::threshold(Sensitivity::Medium), rspamd::threshold(Sensitivity::High));
+    assert!(high < medium && medium < low);
+    // What the table is meant to decide. A pass earns nothing; a hard SPF failure alone is junk at no setting; a failed
+    // DMARC check under a reject or quarantine policy is junk at medium by itself; and with the worst of everything
+    // else a message whose domain only asks for reports (softfail) is junk at the high setting alone.
+    for pass in ["R_SPF_ALLOW", "R_DKIM_ALLOW", "R_DKIM_ALIGNED", "DMARC_POLICY_ALLOW", "DMARC_NA", "R_SPF_NA", "R_DKIM_NA", "R_SPF_NEUTRAL"] { assert_eq!(weight(pass), 0, "{pass}") }
+    assert!(weight("R_SPF_FAIL") < high && weight("R_SPF_FAIL") + weight("R_DKIM_REJECT") <= high);
+    assert!(weight("DMARC_POLICY_REJECT") >= medium && weight("DMARC_POLICY_QUARANTINE") >= medium && weight("DMARC_POLICY_QUARANTINE") <= weight("DMARC_POLICY_REJECT"));
+    assert!(weight("DMARC_POLICY_REJECT") < low && weight("DMARC_POLICY_REJECT") + weight("R_SPF_FAIL") >= low);
+    let softfail = weight("DMARC_POLICY_SOFTFAIL") + weight("R_SPF_FAIL") + weight("R_DKIM_REJECT");
+    assert!(softfail >= high && softfail < medium);
+    // A lookup that fails is never better for the sender than the worst answer it could have brought: no weight of
+    // nothing for it, and the same weight as that answer. A domain whose name servers answer nothing at all is junk
+    // at every setting, as a domain is that publishes "nobody sends for us" and a reject policy.
+    assert_eq!(weight("R_SPF_DNSFAIL"), weight("R_SPF_FAIL"));
+    assert_eq!(weight("R_DKIM_TEMPFAIL"), weight("R_DKIM_REJECT"));
+    assert_eq!(weight(rspamd::DMARC_UNDECIDED), weight("DMARC_POLICY_REJECT"));
+    for failed in ["R_SPF_DNSFAIL", "R_DKIM_TEMPFAIL", rspamd::DMARC_UNDECIDED] { assert!(weight(failed) > 0, "{failed}") }
+    assert!(weight("R_SPF_DNSFAIL") + weight(rspamd::DMARC_UNDECIDED) >= low);
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let filter = text(&rendered, "rspamd/rspamd.conf");
+        // The whole table, once, in one group, and no other weight anywhere in the file.
+        let written: Vec<(&str, u32)> = filter.lines().collect::<Vec<_>>().windows(2).filter_map(|pair| {
+            let symbol = pair[0].strip_prefix("    \"")?.strip_suffix("\" {")?;
+            Some((symbol, pair[1].strip_prefix("      weight = ")?.strip_suffix(';')?.parse().ok()?))
+        }).collect();
+        assert_eq!(written, table, "{name}");
+        assert_eq!(filter.matches("weight = ").count(), table.len(), "{name}");
+        assert_eq!(filter.matches("group \"").count(), 1, "{name}");
+        assert!(filter.contains("group \"policies\" {\n  symbols {\n"), "{name}");
+        // The checks that are on, and nothing that sends a report or loads the program's bundled rules.
+        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        // The DMARC check's undecided result is the one result that is renamed, and no check that owns that name is on.
+        assert_eq!(filter.matches("\"ARC_").count(), 2, "{name}");
+        assert!(!filter.contains("\narc {"), "{name}");
+        for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
+        // A lookup the resolver does not answer defers the message: the filter gives up before the program would take
+        // the lookup as failed (five seconds, its packaged value, which the template leaves alone) and answers with a
+        // temporary error. Neither of the program's two lookup timings is set, here or under their older names.
+        assert_eq!(filter.matches("  soft_reject_on_timeout = true;\n  task_timeout = 4;\n").count(), 1, "{name}");
+        assert!(rspamd::LOOKUP_SECONDS == 4 && rspamd::LOOKUP_SECONDS < 5, "below the five seconds after which a lookup counts as failed");
+        assert_eq!(filter.matches("timeout").count(), 2, "{name}: no other timing is set");
+        assert!(!filter.contains("retransmits") && !filter.contains("soft_reject =") && !filter.contains("force_actions"), "{name}");
+    }
+    // The setting moves the threshold and nothing else.
+    let mut settings = fixture("two-organizations");
+    let mut seen = Vec::new();
+    for sensitivity in [Sensitivity::Low, Sensitivity::Medium, Sensitivity::High] {
+        settings.sensitivity = sensitivity;
+        let rendered = render(&settings).unwrap();
+        let filter = text(&rendered, "rspamd/rspamd.conf");
+        assert!(filter.contains(&format!("actions {{\n  add_header = {};\n}}\n", rspamd::threshold(sensitivity))));
+        seen.push(filter.replace(&format!("  add_header = {};\n", rspamd::threshold(sensitivity)), ""));
+    }
+    assert!(seen[0] == seen[1] && seen[1] == seen[2]);
+}
+
+#[test]
+fn keys_are_read_from_the_operator_secrets_the_definitions_mount_and_never_from_the_revision() {
+    // The mounts themselves are in the hardening profile, which the definitions are generated from. The self-tests
+    // of the definitions (tools/engine/test_definitions.py) hold that profile to the constants below, read from
+    // this module's source: the build of Mail itself names nothing of the engine's deployment files.
+    for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE] { assert_eq!(Path::new(path).parent().unwrap().to_str().unwrap(), "/secrets/tls", "{path}") }
+    assert_eq!(paths::DKIM_KEYS, "/secrets/dkim");
+    for path in [paths::TLS_KEY, paths::TLS_CERTIFICATE, paths::DKIM_KEYS] { assert!(path.starts_with("/secrets/") && !path.starts_with("/revision"), "{path}") }
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        for (path, bytes) in rendered.files() {
+            let file = std::str::from_utf8(bytes).unwrap();
+            assert!(!file.contains("/revision/secrets") && !file.contains("/revision/current/secrets"), "{name}: {path} reads a key from the revision");
+            // Whatever is read from /secrets is one of the three places, and only in the file of a program that mounts it.
+            for (at, _) in file.match_indices("/secrets/") {
+                let rest = &file[at..];
+                let known = if path.starts_with("rspamd/") { rest.starts_with("/secrets/dkim/") } else { rest.starts_with(paths::TLS_KEY) || rest.starts_with(paths::TLS_CERTIFICATE) };
+                assert!(known && (path == "postfix/main.cf" || path == "dovecot/dovecot.conf" || path == "rspamd/rspamd.conf"), "{name}: {path}: {}", &rest[..rest.len().min(40)]);
+            }
+        }
+    }
+    // No setting asks for a larger message than the one the profile's queue volume is declared for (the same self-tests).
+    assert_eq!(MESSAGE_BYTES_MOST, 150 * 1_048_576);
+    assert!(Limits::new(LimitValues { message_bytes: MESSAGE_BYTES_MOST + 1, connections_per_minute: 1, messages_per_minute: 1, recipients_per_minute: 1, sign_ins_per_minute: 1,
+        recipients_per_message: 1, connections_per_mailbox: 1, sign_in_delay_seconds: 1 }).is_err());
+}
+
+#[test]
+fn the_store_runs_without_a_capability_by_starting_three_services_through_the_loader() {
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let store = text(&rendered, "dovecot/dovecot.conf");
+        let lines: Vec<&str> = store.lines().collect();
+        let mut loaded = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let Some(value) = line.trim().strip_prefix("executable = ") else { continue };
+            // The line belongs to the service whose section it is in, and names that service's own program and no other.
+            let service = lines[..index].iter().rev().find_map(|line| line.strip_prefix("service ")?.strip_suffix(" {")).expect("inside a service");
+            assert_eq!(value, format!("/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/{service}"), "{name}");
+            loaded.push(service);
+        }
+        assert_eq!(loaded, dovecot::LOADED, "{name}");
+        assert!(!store.lines().any(|line| line.trim().starts_with("chroot = ") ), "{name}: a chroot is asked for");
+    }
+}
+
+/// Not a check: the entry point tests/engine-a.sh uses to get a revision directory from the renderer. The renderer
+/// itself writes no file; this writes what it returns, with the modes of `staging`.
+///   MAIL_RENDER_OUT=DIRECTORY [MAIL_RENDER_FIXTURE=two-organizations] cargo test -- --ignored write_a_fixture_revision
+#[test]
+#[ignore = "writes a revision directory for the Engine A harness; needs MAIL_RENDER_OUT"]
+fn write_a_fixture_revision() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = PathBuf::from(std::env::var("MAIL_RENDER_OUT").expect("MAIL_RENDER_OUT names the directory to write"));
+    let name = std::env::var("MAIL_RENDER_FIXTURE").unwrap_or_else(|_| "two-organizations".to_owned());
+    assert!(names().contains(&name), "{name} is not a settings fixture");
+    assert!(!out.exists() || fs::read_dir(&out).expect("a directory").next().is_none(), "{} is not empty", out.display());
+    let rendered = render(&fixture(&name)).expect("the fixture renders");
+    let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("a mode is set");
+    for program in Program::ALL {
+        for (path, bytes) in rendered.of(program) {
+            let file = out.join(program.directory()).join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("a directory is made");
+            fs::write(&file, bytes).expect("a file is written");
+            mode(&file, staging::file_mode(program));
+            let mut directory = file.parent();
+            while let Some(found) = directory.filter(|found| found.starts_with(&out) && *found != out) {
+                mode(found, staging::DIRECTORY_MODE);
+                directory = found.parent();
+            }
+        }
+    }
+    fs::write(out.join("revision.sha256"), format!("{}\n", rendered.hash())).expect("the hash is written");
+    println!("WROTE {name} revision {} to {}", rendered.hash(), out.display());
+}

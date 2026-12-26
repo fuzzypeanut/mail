@@ -1,0 +1,608 @@
+//! PRD 0093 E-4, in Mail itself: a rendered revision is not staged if it sets or names an identifier outside the
+//! rendering allow-list (parity/engine-a-allow-list.json, read into the program when it is built).
+//!
+//! The reader knows only the shapes the Engine A template writes, in each program's own syntax; a line, a file or a
+//! value it can not read exactly is an error, never skipped. It also refuses, in the rendered text itself: a listener
+//! at or below port 1023, a Postfix service in a chroot, a script word or an include no generated script uses, a
+//! section for a module the list keeps off, a key or certificate read from anywhere but the operator secrets (never
+//! from the revision), and a Dovecot service started by anything but the image's loader and its own program.
+//!
+//! tools/parity/engine_rendered.py is a second reader, written apart from this one and run in CI over the fixture
+//! trees and over every revision the harness stages. The two are held together by tests/engine/allow-list-cases.json:
+//! both must pass the fixture trees and refuse every planted case there. One known difference: where a Dovecot or
+//! Rspamd setting could be one of two identifiers, the Python reader takes the first that the source inventory holds
+//! and this one the first that the allow-list holds, because Mail does not carry the inventory.
+use super::render::Revision;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+const LIST: &str = include_str!("../../../parity/engine-a-allow-list.json");
+const EXECUTABLE: &str = "/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/";
+
+/// (product, kind, id) and whether the list keeps it off.
+fn list() -> &'static BTreeMap<(String, String, String), bool> {
+    static PARSED: OnceLock<BTreeMap<(String, String, String), bool>> = OnceLock::new();
+    PARSED.get_or_init(|| {
+        let document: serde_json::Value = serde_json::from_str(LIST).expect("the allow-list is JSON");
+        document["identifiers"].as_array().expect("identifiers").iter().map(|entry| {
+            let text = |key: &str| entry[key].as_str().expect("a string").to_owned();
+            ((text("product"), text("kind"), text("id")), text("use") == "disable-module")
+        }).collect()
+    })
+}
+fn listed(product: &str, kind: &str, id: &str) -> Option<bool> { list().get(&(product.to_owned(), kind.to_owned(), id.to_owned())).copied() }
+
+#[derive(Default)]
+struct Found { errors: Vec<String> }
+impl Found {
+    fn error(&mut self, place: &str, message: String) { self.errors.push(format!("{place}: {message}")); }
+    fn uses(&mut self, product: &str, kind: &str, id: &str, place: &str) {
+        match listed(product, kind, id) {
+            Some(false) => {}
+            Some(true) => self.error(place, format!("uses {product}:{kind}:{id}, which the allow-list keeps off")),
+            None => self.error(place, format!("sets or names {product}:{kind}:{id}, which is not on the allow-list")),
+        }
+    }
+    /// The first of the candidates that the list holds.
+    fn first(&mut self, product: &str, candidates: &[(&str, String)], place: &str) -> Option<(String, String)> {
+        for (kind, id) in candidates {
+            if listed(product, kind, id).is_some() { self.uses(product, kind, id, place); return Some(((*kind).to_owned(), id.clone())) }
+        }
+        let names: Vec<String> = candidates.iter().map(|(kind, id)| format!("{product}:{kind}:{id}")).collect();
+        self.error(place, format!("sets {}, which is not on the allow-list", names.join(" or ")));
+        None
+    }
+}
+
+// ---------------------------------------------------------------- shapes
+
+fn all(text: &str, of: impl Fn(char) -> bool) -> bool { text.chars().all(of) }
+fn some(text: &str, of: impl Fn(char) -> bool) -> bool { !text.is_empty() && all(text, of) }
+fn lower(c: char) -> bool { c.is_ascii_lowercase() }
+fn digit(c: char) -> bool { c.is_ascii_digit() }
+fn alnum(c: char) -> bool { c.is_ascii_lowercase() || c.is_ascii_digit() }
+fn name(text: &str) -> bool { some(text, |c| alnum(c) || c == '_') }
+fn label(text: &str) -> bool { some(text, |c| alnum(c) || c == '-') && !text.starts_with('-') && !text.ends_with('-') }
+fn host(text: &str) -> bool { text.split('.').all(label) }
+fn domain(text: &str) -> bool { text.contains('.') && host(text) }
+fn address(text: &str) -> bool { text.split_once('@').is_some_and(|(local, rest)| some(local, |c| alnum(c) || "._+-".contains(c)) && domain(rest)) }
+fn key(text: &str) -> bool { some(text, |c| alnum(c) || "._+@-".contains(c)) }
+fn port(text: &str) -> Option<u32> { if some(text, digit) { text.parse().ok() } else { None } }
+fn word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+/// "NAME =" or "NAME = VALUE", the value starting with something that is not a space.
+fn setting(text: &str) -> Option<(&str, &str)> {
+    let (left, value) = match text.split_once(" = ") { Some((left, value)) => (left, value), None => (text.strip_suffix(" =")?, "") };
+    if text.contains(" = ") && value.chars().next().is_none_or(char::is_whitespace) { return None }
+    name(left).then_some((left, value))
+}
+/// The lines of a file the template wrote: text, a line end after the last line, no carriage return, no NUL.
+fn lines<'a>(bytes: &'a [u8], found: &mut Found, place: &str) -> Vec<&'a str> {
+    let Ok(text) = std::str::from_utf8(bytes) else { found.error(place, "is not UTF-8 text".into()); return Vec::new() };
+    if !text.is_empty() && !text.ends_with('\n') { found.error(place, "does not end with a line end".into()); }
+    if text.contains(['\r', '\0']) { found.error(place, "holds a carriage return or a NUL".into()); }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop();
+    lines
+}
+/// Whether the needle is in the text and what follows it is not a letter, a digit or an underscore.
+fn ends_word(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(at, _)| text[at + needle.len()..].chars().next().is_none_or(|c| !word(c)))
+}
+/// True when the setting is one that names a key. Any other setting that mentions a key path is an error.
+fn secret(found: &mut Found, product: &str, name: &str, value: &str, place: &str) -> bool {
+    let good = match (product, name) {
+        ("postfix", "smtpd_tls_chain_files") => value == "/secrets/tls/key.pem, /secrets/tls/cert.pem",
+        ("dovecot", "ssl_server_key_file") => value == "/secrets/tls/key.pem",
+        ("dovecot", "ssl_server_cert_file") => value == "/secrets/tls/cert.pem",
+        ("rspamd", "dkim_signing.path") => value.strip_prefix("\"/secrets/dkim/").and_then(|rest| rest.strip_suffix(".key\"")).is_some_and(label),
+        _ => {
+            let beside = value.match_indices("/revision/").any(|(at, found)| !value[at + found.len()..].starts_with("current/"));
+            if ends_word(value, "/secrets") || ends_word(value, ".pem") || ends_word(value, ".key") || beside {
+                found.error(place, format!("{name} names a key or a path beside the revision: {value:?}"));
+            }
+            return false
+        }
+    };
+    if !good { found.error(place, format!("{name} reads a key from {value:?}, which is not the operator secret the definitions mount")); }
+    true
+}
+/// The variables of a value: the sign, one character of `first`, and as many of `rest` as follow.
+fn variables(value: &str, sign: char, first: impl Fn(char) -> bool, rest: impl Fn(char) -> bool) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = value[from..].find(sign).map(|at| at + from) {
+        let mut end = at + sign.len_utf8();
+        let mut chars = value[end..].chars();
+        match chars.next() {
+            Some(c) if first(c) => { end += c.len_utf8(); for c in chars { if rest(c) { end += c.len_utf8() } else { break } } out.push(&value[at..end]); }
+            _ => {}
+        }
+        from = end;
+    }
+    out
+}
+
+// ---------------------------------------------------------------- Postfix
+
+/// What a file beside main.cf and master.cf is: a table of keys and values, a table of keys and replies, or the header table.
+#[derive(Clone, Copy, PartialEq)]
+enum Table { Plain, Access, Headers }
+
+/// The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
+const HEADER_CHECK: &str = "/^X-Spam[[:space:]]*:/ IGNORE";
+
+fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables: &mut BTreeMap<String, Table>) {
+    for variable in variables(value, '$', |c| c.is_ascii_alphabetic() || "_{(".contains(c), |c| c.is_ascii_alphanumeric() || "_})".contains(c)) {
+        if variable == "$config_directory" { found.uses("postfix", "parameter", "config_directory", place) } else { found.error(place, format!("{name} uses the variable {variable}")) }
+    }
+    let mut table = |found: &mut Found, spec: &str, access: Table| {
+        match spec.split_once(":$config_directory/") {
+            Some((kind, file)) if some(kind, lower) && some(file, |c| lower(c) || c == '_') => { found.uses("postfix", "lookup-table-type", kind, place); tables.insert(file.to_owned(), access); }
+            _ => found.error(place, format!("{name} names a table the reader does not know: {spec:?}")),
+        }
+    };
+    let inet = |text: &str| text.strip_prefix("inet:").and_then(|rest| rest.rsplit_once(':')).filter(|(at, _)| host(at)).and_then(|(_, number)| port(number));
+    if secret(found, "postfix", name, value, place) {
+    } else if ["virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_sender_login_maps"].contains(&name) {
+        table(found, value, Table::Plain);
+    } else if name == "header_checks" {
+        table(found, value, Table::Headers);
+    } else if name.ends_with("_restrictions") {
+        for element in value.split(',').map(str::trim) {
+            let words: Vec<&str> = element.split(' ').collect();
+            found.uses("postfix", "restriction-name", words[0], place);
+            let access = words[0].strip_prefix("check_").and_then(|rest| rest.strip_suffix("_access")).is_some_and(|middle| some(middle, |c| lower(c) || c == '_'));
+            if access && words.len() == 2 { table(found, words[1], Table::Access) } else if words.len() != 1 { found.error(place, format!("{name} holds a restriction the reader does not know: {element:?}")) }
+        }
+    } else if name == "virtual_transport" {
+        match value.split_once(":inet:").filter(|(program, rest)| some(program, lower) && inet(&format!("inet:{rest}")).is_some()) {
+            Some((program, _)) => found.uses("postfix", "daemon-program", program, place),
+            None => found.error(place, format!("{name} is not a delivery program and a host: {value:?}")),
+        }
+    } else if ["smtpd_milters", "non_smtpd_milters", "smtpd_sasl_path"].contains(&name) {
+        if !inet(value).is_some_and(|port| port > 1023) { found.error(place, format!("{name} is not a host and a port above 1023: {value:?}")); }
+    } else if name == "smtpd_sasl_type" {
+        found.uses("postfix", "sasl-server-type", value, place);
+    } else if !all(value, |c| c.is_ascii_alphanumeric() || " ,./:=>?_-".contains(c)) {
+        found.error(place, format!("{name} has a value the reader does not know: {value:?}"));
+    }
+}
+
+fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
+    if files.keys().any(|name| name.contains('/')) { return found.error("postfix", "holds something that is not a file".into()) }
+    for required in ["main.cf", "master.cf"] { if !files.contains_key(required) { return found.error("postfix", format!("has no {required}")) } }
+    let mut tables = BTreeMap::new();
+    let mut parameters = BTreeSet::new();
+    for (number, line) in lines(files["main.cf"], found, "postfix/main.cf").into_iter().enumerate() {
+        let place = format!("postfix/main.cf:{}", number + 1);
+        let Some((parameter, value)) = setting(line).filter(|_| line == line.trim_end()) else { found.error(&place, format!("is not one parameter and its value: {line:?}")); continue };
+        if !parameters.insert(parameter) { found.error(&place, format!("sets {parameter} a second time")); }
+        found.uses("postfix", "parameter", parameter, &place);
+        postfix_value(found, parameter, value, &place, &mut tables);
+    }
+    let (mut service, mut services, mut overrides): (Option<(String, String)>, BTreeSet<String>, BTreeSet<(Option<(String, String)>, String)>) = (None, BTreeSet::new(), BTreeSet::new());
+    for (number, line) in lines(files["master.cf"], found, "postfix/master.cf").into_iter().enumerate() {
+        let place = format!("postfix/master.cf:{}", number + 1);
+        if let Some((parameter, value)) = line.strip_prefix("  -o { ").and_then(|rest| rest.strip_suffix(" }")).and_then(|inner| inner.split_once(" = "))
+            .filter(|(parameter, value)| name(parameter) && value.chars().next().is_some_and(|c| !c.is_whitespace())) {
+            if service.as_ref().is_none_or(|(_, kind)| kind != "inet") { found.error(&place, "an override that belongs to no network service".into()); }
+            else if overrides.contains(&(service.clone(), parameter.to_owned())) { found.error(&place, format!("sets {parameter} a second time for one service")); }
+            overrides.insert((service.clone(), parameter.to_owned()));
+            found.uses("postfix", "parameter", parameter, &place);
+            postfix_value(found, parameter, value, &place, &mut tables);
+            continue
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [named, kind, private, unprivileged, chroot, wakeup, limit, program] = fields[..] else { found.error(&place, format!("is not a service of eight fields: {line:?}")); continue };
+        if fields.iter().any(|field| field.is_empty()) { found.error(&place, format!("is not a service of eight fields: {line:?}")); continue }
+        service = Some((named.to_owned(), kind.to_owned()));
+        if !services.insert(named.to_owned()) { found.error(&place, format!("service {named} is there a second time")); }
+        found.uses("postfix", "master-service-type", kind, &place);
+        found.uses("postfix", "daemon-program", program, &place);
+        if chroot != "n" { found.error(&place, format!("service {named} runs in a chroot or leaves it to the default")); }
+        let woken = wakeup == "-" || some(wakeup.strip_suffix('?').unwrap_or(wakeup), digit);
+        if !(["n", "-"].contains(&private) && unprivileged == "-" && woken && (limit == "-" || some(limit, digit))) { found.error(&place, format!("service {named} has a field the reader does not know")); }
+        if kind == "inet" {
+            // A network service is named by the port the template chose. A name could carry an address to listen on.
+            if !port(named).is_some_and(|port| port > 1023) { found.error(&place, format!("network service {named:?} is not a port above 1023")); }
+        } else {
+            found.uses("postfix", "master-service", &format!("{named}/{kind}"), &place);
+        }
+    }
+    if !services.contains("lmtp") { found.error("postfix/master.cf", "has no service lmtp, which virtual_transport delivers through".into()); }
+    for (file, bytes) in files.iter().filter(|(file, _)| !["main.cf", "master.cf"].contains(*file)) {
+        let place = format!("postfix/{file}");
+        let Some(table) = tables.get(*file).copied() else { found.error(&place, "is a file no parameter names as a table".into()); continue };
+        if table == Table::Headers {
+            // Patterns, not keys: held to the closed text the template writes, so that no setting can reach them.
+            let written = lines(bytes, found, &place);
+            if written.is_empty() || written.iter().any(|line| *line != HEADER_CHECK) { found.error(&place, "is not the header table the template writes".into()); }
+            continue
+        }
+        let access = table == Table::Access;
+        for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
+            let (left, value) = line.split_once(' ').unwrap_or((line, ""));
+            let reply = || {
+                let parts: Vec<&str> = value.splitn(3, ' ').collect();
+                let [code, status, text] = parts[..] else { return false };
+                let (code, status) = (code.as_bytes(), status.as_bytes());
+                code.len() == 3 && b"45".contains(&code[0]) && code[1..].iter().all(u8::is_ascii_digit)
+                    && status.len() == 5 && b"245".contains(&status[0]) && status[1] == b'.' && status[2].is_ascii_digit() && status[3] == b'.' && status[4].is_ascii_digit()
+                    && some(text, |c| c.is_ascii_alphabetic() || c == ' ')
+            };
+            if !(key(left) && if access { reply() } else { key(value) }) { found.error(&format!("{place}:{}", number + 1), "is not a key and a value of this table".into()); }
+        }
+    }
+    for table in tables.keys() { if !files.contains_key(table.as_str()) { found.error("postfix", format!("names the table {table}, which is not rendered")); } }
+}
+
+// ---------------------------------------------------------------- Dovecot
+
+/// The extension that brings a word of a generated script; None for core Sieve. Words that are not here are refused.
+fn sieve_word(word: &str) -> Option<Option<&'static str>> {
+    match word {
+        "require" | "if" | "anyof" | "allof" | "not" | "stop" | "address" | "header" | "exists" | ":is" | ":matches" | ":contains" | ":all" | ":domain" => Some(None),
+        "fileinto" => Some(Some("fileinto")),
+        ":create" => Some(Some("mailbox")),
+        "addflag" | "hasflag" => Some(Some("imap4flags")),
+        _ => None,
+    }
+}
+
+#[derive(PartialEq)]
+enum Token<'a> { Text(&'a str), Word(&'a str), Sign(char) }
+
+/// A generated script: its extensions, and every word outside a string against the closed set.
+fn sieve(bytes: &[u8], found: &mut Found, place: &str, loaded: &BTreeSet<&str>) {
+    let Ok(text) = std::str::from_utf8(bytes) else { return found.error(place, "is not UTF-8 text".into()) };
+    let (mut tokens, mut at) = (Vec::new(), 0);
+    let stray = |found: &mut Found, at: usize| found.error(place, format!("holds text that is no part of a generated script, at byte {at}"));
+    while let Some(c) = text[at..].chars().next() {
+        if c.is_whitespace() { at += c.len_utf8(); continue }
+        if c == '"' {
+            let (mut end, mut closed) = (at + 1, false);
+            let mut chars = text[end..].chars();
+            while let Some(c) = chars.next() {
+                end += c.len_utf8();
+                match c {
+                    '"' => { closed = true; break }
+                    '\\' => match chars.next() { Some(escaped @ ('"' | '\\')) => end += escaped.len_utf8(), _ => return stray(found, at) },
+                    c if (c as u32) < 0x20 => return stray(found, at),
+                    _ => {}
+                }
+            }
+            if !closed { return stray(found, at) }
+            tokens.push(Token::Text(&text[at + 1..end - 1]));
+            at = end;
+        } else if "[](){},;".contains(c) {
+            tokens.push(Token::Sign(c));
+            at += 1;
+        } else {
+            let start = at + usize::from(c == ':');
+            if !text[start..].chars().next().is_some_and(lower) { return stray(found, at) }
+            let end = start + text[start..].find(|c: char| !(alnum(c) || c == '_')).unwrap_or(text.len() - start);
+            tokens.push(Token::Word(&text[at..end]));
+            at = end;
+        }
+    }
+    let (mut required, mut index) = (BTreeSet::new(), 0);
+    while index < tokens.len() {
+        match &tokens[index] {
+            Token::Word("require") => {
+                index += 1;
+                if tokens.get(index) != Some(&Token::Sign('[')) { return found.error(place, "has a require that is not a list".into()) }
+                index += 1;
+                while index < tokens.len() && tokens[index] != Token::Sign(']') {
+                    match &tokens[index] {
+                        Token::Text(extension) => { required.insert(*extension); found.uses("dovecot", "sieve-extension", extension, place); }
+                        Token::Sign(',') => {}
+                        _ => return found.error(place, "has a require that is not a list of names".into()),
+                    }
+                    index += 1;
+                }
+            }
+            Token::Word(word) => match sieve_word(word) {
+                None => found.error(place, format!("uses {word:?}, which no generated script uses")),
+                Some(Some(extension)) if !required.contains(extension) => found.error(place, format!("uses {word:?} without requiring {extension}")),
+                Some(_) => {}
+            },
+            _ => {}
+        }
+        index += 1;
+    }
+    let beyond: Vec<&&str> = required.iter().filter(|extension| !loaded.contains(**extension)).collect();
+    if !beyond.is_empty() { found.error(place, format!("requires {beyond:?}, which sieve_extensions does not load")); }
+}
+
+/// What the indentation of a line of a sectioned file must be, and the line without it. None: not as the template writes it.
+fn indented(line: &str, depth: usize) -> Option<&str> {
+    let text = line.trim();
+    let lead = &line[..line.len() - line.trim_start().len()];
+    (line == line.trim_end() && !text.is_empty() && lead == "  ".repeat(depth.saturating_sub(usize::from(text == "}")))).then_some(text)
+}
+
+fn dovecot_value_kind(setting: &str) -> Option<&'static str> {
+    Some(match setting {
+        "passdb_driver" => "passdb-driver", "userdb_driver" => "userdb-driver", "mail_driver" => "mail-storage-driver", "auth_mechanisms" => "sasl-mechanism",
+        "protocols" => "program", "sieve_extensions" => "sieve-extension", "sieve_plugins" | "mail_plugins" => "plugin",
+        _ => return None,
+    })
+}
+
+fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
+    let Some(conf) = files.get("dovecot.conf") else { return found.error("dovecot", "has no dovecot.conf".into()) };
+    type Stack = Vec<(String, Option<String>)>;
+    let (mut stack, mut settings, mut referenced, mut placed, mut opened): (Stack, BTreeMap<String, Vec<String>>, BTreeSet<(String, &str)>, BTreeSet<(Stack, String)>, BTreeSet<Stack>) = Default::default();
+    for (number, line) in lines(conf, found, "dovecot/dovecot.conf").into_iter().enumerate() {
+        let place = format!("dovecot/dovecot.conf:{}", number + 1);
+        let Some(text) = indented(line, stack.len()) else { found.error(&place, format!("is not indented as the template writes it: {line:?}")); continue };
+        if text == "}" { if stack.pop().is_none() { found.error(&place, "closes a section that is not open".into()); } continue }
+        let in_list = stack.last().is_some_and(|(word, _)| word == "list");
+        if let Some(inner) = text.strip_suffix(" {") {
+            let (word, label) = match inner.split_once(' ') { Some((word, label)) => (word, Some(label)), None => (inner, None) };
+            if some(word, |c| lower(c) || c == '_') && label.is_none_or(|label| some(label, |c| c.is_ascii_alphanumeric() || c == '-')) {
+                if label.is_none() && listed("dovecot", "setting", word).is_some() && !in_list {
+                    // A setting that is a list of names, written as a block: each line below is one name.
+                    found.uses("dovecot", "setting", word, &place);
+                    stack.push(("list".into(), Some(word.to_owned())));
+                    if !opened.insert(stack.clone()) { found.error(&place, format!("section {word} is there a second time")); }
+                    continue
+                }
+                found.uses("dovecot", "config-filter", word, &place);
+                match label {
+                    None => found.error(&place, format!("section {word} has no name")),
+                    Some(label) => {
+                        if listed("dovecot", "setting", &format!("{word}_name")).is_some() { found.uses("dovecot", "setting", &format!("{word}_name"), &place); }
+                        if ["service", "protocol"].contains(&word) { found.uses("dovecot", "program", label, &place); }
+                    }
+                }
+                stack.push((word.to_owned(), label.map(str::to_owned)));
+                if !opened.insert(stack.clone()) { found.error(&place, format!("section {word} {} is there a second time", label.unwrap_or(""))); }
+                continue
+            }
+        }
+        let Some((key, value)) = setting(text) else { found.error(&place, format!("is not a setting, a section or its end: {line:?}")); continue };
+        if in_list {
+            let list = stack.last().and_then(|(_, word)| word.clone()).unwrap_or_default();
+            if value != "yes" || placed.contains(&(stack.clone(), key.to_owned())) { found.error(&place, format!("{list} holds something else than a name that is on, once")); }
+            placed.insert((stack.clone(), key.to_owned()));
+            found.uses("dovecot", dovecot_value_kind(&list).unwrap_or("setting"), key, &place);
+            continue
+        }
+        let mut candidates = Vec::new();
+        if let Some((filter, _)) = stack.iter().rev().find(|(word, _)| word != "list") { candidates.push(("setting", format!("{filter}_{key}"))); }
+        candidates.push(("setting", key.to_owned()));
+        let Some((_, name)) = found.first("dovecot", &candidates, &place) else { continue };
+        if !placed.insert((stack.clone(), name.clone())) { found.error(&place, format!("sets {name} a second time in one section")); }
+        settings.entry(name.clone()).or_default().push(value.to_owned());
+        let mut used: Vec<&str> = Vec::new();
+        let mut from = 0;
+        while let Some(at) = value[from..].find(['%', '$']).map(|at| at + from) {
+            let rest = &value[at..];
+            let length = if rest.starts_with("%{") { rest.find('}').map(|end| end + 1) }
+                else if rest.starts_with('%') { rest[1..].chars().next().filter(char::is_ascii_alphabetic).map(|_| 2) }
+                else { Some(1 + rest[1..].find(|c: char| !(c.is_ascii_alphabetic() || c == '_' || c == '{')).unwrap_or(rest.len() - 1)).filter(|length| *length > 1) };
+            match length { Some(length) => { used.push(&rest[..length]); from = at + length } None => from = at + 1 }
+        }
+        for variable in used { if !["%{user | lower}", "%{user}", "%{user | domain}"].contains(&variable) { found.error(&place, format!("{name} uses the variable {variable}")); } }
+        if secret(found, "dovecot", &name, value, &place) {
+        } else if name == "service_executable" {
+            let own = stack.last().filter(|(word, _)| word == "service").and_then(|(_, label)| label.as_deref());
+            if !own.is_some_and(|own| value == format!("{EXECUTABLE}{own}") && listed("dovecot", "program", own).is_some()) {
+                found.error(&place, format!("a service started by {value:?}, which is not the image's loader and that service's own program"));
+            }
+        } else if let Some(kind) = dovecot_value_kind(&name) {
+            for word in value.split_whitespace() { found.uses("dovecot", kind, &if name == "auth_mechanisms" { word.to_uppercase() } else { word.to_owned() }, &place); }
+        } else if name == "service_chroot" {
+            if !value.is_empty() { found.error(&place, "a service in a chroot, which needs a capability the workload does not have".into()); }
+        } else if name == "inet_listener_port" {
+            if !port(value).is_some_and(|port| port == 0 || port > 1023) { found.error(&place, format!("a listener on port {value}, which is not above 1023")); }
+        } else if name == "passwd_file_path" || name == "sieve_script_path" {
+            let read = value.strip_prefix("/revision/current/dovecot/").map(|rest| {
+                [("/%{user}.sieve", "mailbox"), ("/%{user | domain}.sieve", "domain"), (".sieve", "script")].into_iter()
+                    .find_map(|(suffix, kind)| rest.strip_suffix(suffix).map(|stem| (stem, kind))).unwrap_or((rest, "file"))
+            }).filter(|(stem, kind)| some(stem, |c| lower(c) || c == '/') && (name == "passwd_file_path") == (*kind == "file"));
+            match read { Some((stem, kind)) => { referenced.insert((stem.to_owned(), kind)); } None => found.error(&place, format!("{name} is outside the revision: {value:?}")) }
+        } else if !(all(value, |c| c.is_ascii_alphanumeric() || " ./:@~\\_-".contains(c)) || value == "%{user | lower}") {
+            found.error(&place, format!("{name} has a value the reader does not know: {value:?}"));
+        }
+    }
+    if !stack.is_empty() { found.error("dovecot/dovecot.conf", "ends inside a section".into()); }
+    let loaded: BTreeSet<&str> = settings.get("sieve_extensions").into_iter().flatten().flat_map(|value| value.split_whitespace()).collect();
+    for (file, bytes) in files.iter().filter(|(file, _)| **file != "dovecot.conf") {
+        let place = format!("dovecot/{file}");
+        if *file == "passwd" || *file == "users" {
+            if !referenced.contains(&((*file).to_owned(), "file")) { found.error(&place, "is a user file no setting names".into()); }
+            for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
+                let (place, fields) = (format!("{place}:{}", number + 1), line.split(':').collect::<Vec<&str>>());
+                if *file == "passwd" {
+                    let scheme = (fields.len() == 2 && address(fields[0])).then(|| fields[1].strip_prefix('{').and_then(|rest| rest.split_once('}'))).flatten()
+                        .filter(|(scheme, hash)| some(scheme, |c| c.is_ascii_uppercase() || digit(c) || c == '-') && hash.len() > 1 && hash.starts_with('$') && all(hash, |c| c.is_ascii_alphanumeric() || "+/=,$".contains(c)));
+                    match scheme { Some((scheme, _)) => found.uses("dovecot", "password-scheme", scheme, &place), None => found.error(&place, "is not an address and one salted hash".into()) }
+                } else {
+                    let home = || fields[5].strip_prefix("/srv/vmail/").and_then(|rest| rest.split_once('/'))
+                        .is_some_and(|(organization, mailbox)| some(organization, |c| alnum(c) || c == '-') && mailbox.len() == 36 && all(mailbox, |c| digit(c) || ('a'..='f').contains(&c) || c == '-'));
+                    if !(fields.len() == 6 && address(fields[0]) && fields[1].is_empty() && some(fields[2], digit) && some(fields[3], digit) && fields[4].is_empty() && home()) {
+                        found.error(&place, "is not an address, a user, a group and a directory below the mail volume".into());
+                    }
+                }
+            }
+            continue
+        }
+        let (directory, script) = file.rsplit_once('/').unwrap_or(("", file));
+        let named = |kind: &'static str| referenced.contains(&(directory.to_owned(), kind));
+        let Some(stem) = script.strip_suffix(".sieve").filter(|_| referenced.contains(&(file[..file.len().saturating_sub(6)].to_owned(), "script")) || named("mailbox") || named("domain")) else {
+            found.error(&place, "is a file no setting names".into());
+            continue
+        };
+        if named("mailbox") && !address(stem) { found.error(&place, "is a script of no mailbox".into()); }
+        if named("domain") && !(some(stem, |c| alnum(c) || ".-".contains(c)) && stem.starts_with(alnum) && stem.ends_with(alnum)) { found.error(&place, "is a script of no domain".into()); }
+        sieve(bytes, found, &place, &loaded);
+    }
+}
+
+// ---------------------------------------------------------------- Rspamd
+
+/// A section of the one file: its name, its label, and whether the name was written in quotes.
+type Section = (String, Option<String>, bool);
+
+fn quoted(text: &str) -> Option<&str> { text.strip_prefix('"')?.strip_suffix('"').filter(|inner| !inner.contains(['"', '\\']) && all(inner, |c| (c as u32) >= 0x20)) }
+fn rspamd_value(text: &str) -> bool {
+    text == "true" || text == "false" || some(text, digit) || quoted(text).is_some()
+        || text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|inner| inner.split(", ").all(|one| quoted(one).is_some()))
+}
+
+fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
+    if files.keys().copied().collect::<Vec<&str>>() != ["rspamd.conf"] { return found.error("rspamd", format!("holds more than its one file: {:?}", files.keys())) }
+    let (mut stack, mut placed, mut opened, mut leaves): (Vec<Section>, BTreeSet<(Vec<Section>, String)>, BTreeSet<Vec<Section>>, Vec<(Vec<Section>, String, String, String)>) = Default::default();
+    for (number, line) in lines(files["rspamd.conf"], found, "rspamd/rspamd.conf").into_iter().enumerate() {
+        let place = format!("rspamd/rspamd.conf:{}", number + 1);
+        let Some(text) = indented(line, stack.len()) else { found.error(&place, format!("is not indented as the template writes it: {line:?}")); continue };
+        if text == "}" { if stack.pop().is_none() { found.error(&place, "closes a section that is not open".into()); } continue }
+        if let Some(inner) = text.strip_suffix(" {") {
+            let (head, label) = match inner.split_once(' ') { Some((head, label)) => (head, Some(label)), None => (inner, None) };
+            let plain = some(head, |c| lower(c) || c == '_');
+            let in_quotes = quoted(head).filter(|inner| some(inner, |c| c.is_ascii_alphanumeric() || "_.-".contains(c)));
+            let label = label.map(|label| quoted(label).filter(|inner| some(inner, |c| lower(c) || c == '_')));
+            if (plain || in_quotes.is_some()) && label != Some(None) {
+                stack.push((in_quotes.unwrap_or(head).to_owned(), label.flatten().map(str::to_owned), in_quotes.is_some()));
+                if !opened.insert(stack.clone()) { found.error(&place, "a section that is there a second time".into()); }
+                continue
+            }
+        }
+        let read = text.strip_suffix(';').and_then(|inner| inner.split_once(" = ")).filter(|(key, value)| some(key, |c| lower(c) || c == '_') && rspamd_value(value));
+        let Some((key, value)) = read else { found.error(&place, format!("is not a setting, a section or its end: {line:?}")); continue };
+        if !placed.insert((stack.clone(), key.to_owned())) { found.error(&place, format!("sets {key} a second time in one section")); }
+        leaves.push((stack.clone(), key.to_owned(), value.to_owned(), place));
+    }
+    if !stack.is_empty() { found.error("rspamd/rspamd.conf", "ends inside a section".into()); }
+    for (sections, key, value, place) in &leaves {
+        for variable in variables(value, '$', |c| c.is_ascii_alphabetic() || "_{".contains(c), |c| c.is_ascii_alphanumeric() || "_}/.".contains(c)) {
+            if variable != "$PLUGINSDIR" { found.error(place, format!("{key} uses the variable {variable}")); }
+        }
+        let top = sections.first().map_or(key.as_str(), |(name, _, _)| name.as_str());
+        let mut path: Vec<&str> = sections.iter().flat_map(|(name, label, _)| std::iter::once(name.as_str()).chain(label.as_deref())).collect();
+        path.push(key);
+        if top == "worker" {
+            let Some(kind) = sections[0].1.as_deref() else { found.error(place, "a worker without a type".into()); continue };
+            found.uses("rspamd", "worker-type", kind, place);
+            let rest: Vec<&str> = sections[1..].iter().flat_map(|(name, label, _)| std::iter::once(name.as_str()).chain(label.as_deref())).chain([key.as_str()]).collect();
+            found.first("rspamd", &[("option", format!("workers.{kind}.{}", rest.join("."))), ("packaged-config-key", format!("worker.{kind}.{}", rest.join(".")))], place);
+            if key == "bind_socket" && !quoted(value).and_then(|inner| inner.rsplit_once(':')).filter(|(at, _)| ["*", "127.0.0.1"].contains(at)).and_then(|(_, number)| port(number)).is_some_and(|port| port > 1023) {
+                found.error(place, format!("a listener that is not on a port above 1023: {value}"));
+            }
+            continue
+        }
+        if top == "group" {
+            // One weight of the score table: group "NAME" { symbols { "SYMBOL" { weight = N; } } }, and nothing else.
+            let symbol = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase()) && all(name, |c| c.is_ascii_uppercase() || digit(c) || c == '_');
+            let shaped = sections.len() == 3 && sections[0].1.is_some() && sections[1] == ("symbols".to_owned(), None, false) && sections[2].1.is_none() && sections[2].2
+                && symbol(&sections[2].0) && key == "weight" && some(value, digit) && value.len() <= 2;
+            if !shaped { found.error(place, "a group that holds something else than the weight of a symbol, a whole number below 100".into()); continue }
+            let (group, symbol) = (sections[0].1.as_deref().unwrap_or_default(), sections[2].0.as_str());
+            found.uses("rspamd", "symbol-group", group, place);
+            found.uses("rspamd", "symbol", symbol, place);
+            found.uses("rspamd", "packaged-config-key", &format!("group.{group}.symbols.{symbol}.weight"), place);
+            continue
+        }
+        if sections.iter().any(|(_, label, _)| label.is_some()) { found.error(place, "a named section outside a worker".into()); continue }
+        if listed("rspamd", "module", top).is_some() && !["options", "actions", "modules", "lua", "logging"].contains(&top) {
+            found.uses("rspamd", "module", top, place);
+            let in_quotes: Vec<usize> = sections.iter().enumerate().filter(|(_, section)| section.2).map(|(index, _)| index).collect();
+            if !in_quotes.is_empty() {
+                // A table keyed by a domain: the key is a value, and each entry holds options of the module itself.
+                if in_quotes != [2] || sections.len() != 3 || !domain(&sections[2].0) { found.error(place, "a quoted section that is not one domain in a table of the module".into()); continue }
+                found.uses("rspamd", "module-option", &path[..2].join("."), place);
+                found.uses("rspamd", "module-option", &format!("{top}.{key}"), place);
+                secret(found, "rspamd", &format!("{top}.{key}"), value, place);
+            } else {
+                found.uses("rspamd", "module-option", &path.join("."), place);
+                secret(found, "rspamd", &path.join("."), value, place);
+            }
+            continue
+        }
+        if sections.iter().any(|section| section.2) { found.error(place, "a quoted section outside a module".into()); continue }
+        secret(found, "rspamd", &path.join("."), value, place);
+        let resolved = found.first("rspamd", &[("option", path.join(".")), ("packaged-config-key", path.join("."))], place);
+        if resolved == Some(("option".to_owned(), "options.filters".to_owned())) {
+            for module in value.trim_matches('"').split(',') { found.uses("rspamd", "module", module, place); }
+        }
+    }
+}
+
+/// Why this revision may not be staged: every line, file and value that could not be read exactly, and everything it
+/// sets or names outside the allow-list. Empty for a revision that may be staged.
+pub fn outside(revision: &Revision) -> Vec<String> {
+    let mut found = Found::default();
+    let mut programs: BTreeMap<&str, BTreeMap<&str, &[u8]>> = ["postfix", "dovecot", "rspamd"].into_iter().map(|program| (program, BTreeMap::new())).collect();
+    for (path, bytes) in revision.files() {
+        match path.split_once('/').and_then(|(program, rest)| programs.get_mut(program).map(|files| (files, rest))) {
+            Some((files, rest)) => { files.insert(rest, bytes.as_slice()); }
+            None => found.error(path, "is not a file of one of the three programs".into()),
+        }
+    }
+    if programs.values().any(BTreeMap::is_empty) { found.error("revision", "is not a revision of the three programs".into()); return found.errors }
+    postfix(&programs["postfix"], &mut found);
+    dovecot(&programs["dovecot"], &mut found);
+    rspamd(&programs["rspamd"], &mut found);
+    found.errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tree(below: &Path, prefix: &str, into: &mut Revision) {
+        for entry in std::fs::read_dir(below).expect("a directory").map(|entry| entry.expect("an entry")) {
+            let name = format!("{prefix}{}", entry.file_name().to_str().expect("a name"));
+            if name == "revision.sha256" { continue } // the tree's own hash, written beside the revision's files
+            if entry.path().is_dir() { tree(&entry.path(), &format!("{name}/"), into) } else { *into = into.clone().with(&name, &std::fs::read(entry.path()).expect("a file")); }
+        }
+    }
+    fn fixture(name: &str) -> Revision {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/engine/render-fixtures").join(name).join("expected");
+        let mut revision = Revision::empty();
+        tree(&root, "", &mut revision);
+        revision
+    }
+
+    /// What the live case of a checker's refusal plants is not refused here, so it reaches the program's checker.
+    #[test]
+    fn the_text_a_checker_refuses_in_the_live_case_passes_the_allow_list() {
+        let (path, from, to) = super::super::CHECKER_REFUSES;
+        for name in ["empty", "states", "two-organizations"] {
+            let good = fixture(name);
+            let text = String::from_utf8(good.files()[path].clone()).expect("text");
+            assert_eq!(text.matches(from).count(), 1, "{name}");
+            assert_eq!(outside(&good.clone().with(path, text.replace(from, to).as_bytes())), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// PRD 0093 E-4. The fixture trees may be staged, and every planted case of tests/engine/allow-list-cases.json is
+    /// refused. tools/parity/test_engine_allow_list.py holds the Python reader to the same file, so the two agree on it.
+    #[test]
+    fn the_fixture_trees_may_be_staged_and_every_planted_case_is_refused() {
+        for name in ["empty", "states", "two-organizations"] { assert_eq!(outside(&fixture(name)), Vec::<String>::new(), "{name}"); }
+        let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/engine/allow-list-cases.json")).expect("the cases")).expect("JSON");
+        let good = fixture(cases["fixture"].as_str().expect("a fixture"));
+        let cases = cases["cases"].as_array().expect("cases");
+        let (mut kinds, mut passed) = (BTreeSet::new(), Vec::new());
+        for case in cases {
+            let text = |key: &str| case[key].as_str();
+            let (what, path) = (text("what").expect("what"), text("path").expect("a path"));
+            let before = good.files().get(path).map(|bytes| String::from_utf8(bytes.clone()).expect("text")).unwrap_or_default();
+            let after = match (text("find"), text("replace"), text("append")) {
+                (Some(find), Some(replace), None) => { if before.matches(find).count() != 1 { passed.push(format!("{what}: {find:?} is not once in {path}")); } before.replacen(find, replace, 1) }
+                (None, None, Some(append)) => format!("{before}{append}"),
+                _ => panic!("{what}: a case replaces one text or appends one"),
+            };
+            let errors = outside(&good.clone().with(path, after.as_bytes()));
+            if errors.is_empty() { passed.push(format!("{what}: {path} was not refused")); }
+            kinds.insert(text("kind").expect("a kind").to_owned());
+        }
+        assert_eq!(passed, Vec::<String>::new());
+        assert!(cases.len() >= 60, "{} cases", cases.len());
+        for kind in ["unlisted identifier", "low port", "include", "chroot", "key from the revision"] { assert!(kinds.contains(kind), "no case plants: {kind}"); }
+    }
+}
