@@ -37,6 +37,8 @@ const SECRET: &str = "/secrets/agent";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/dovecot/bin:/dovecot/sbin";
 /// The staged revision's own directory for this program, in a checker's arguments.
 const STAGED: &str = "{staged}";
+/// How far in the past the staged files of a program that waits for new files are dated (`Program::cools`), in seconds.
+const COOLED: i64 = 3;
 /// A user name, in the arguments of the store's session commands. Always one whole argument, after `wire::is_user`.
 const USER: &str = "{user}";
 
@@ -59,6 +61,16 @@ struct Program {
     reload: Option<&'static [&'static str]>,
     /// A port of the program on this host that takes connections once it is ready for work, if the agent is to wait for that.
     ready: Option<u16>,
+    /// The program's own commands wait before they read a configuration file that was written a moment ago, until it
+    /// is two seconds old (the pinned transport: "pausing to let the file cool down", in steps of 300 ms; its checker
+    /// took 1.5 to 2.4 seconds for that alone on every staged revision). The wait is for a file that someone may
+    /// still be writing. The agent has written and synced each staged file whole before any command reads it, so for
+    /// such a program it gives the staged files a time `COOLED` in the past.
+    cools: bool,
+    /// A command of the program that lists its processes which keep what they read of the files read at each use
+    /// (tab-separated, a header line with a column `pid`). The program starts such a process again when it needs one,
+    /// and a new one reads the files that are in force then. None: there is no such process to end.
+    anew: Option<&'static [&'static str]>,
     /// The files of its part that the running program reads only when it is made to (`reload`). Empty: all of them.
     /// Every other file of the part it opens by its path under `current` each time it uses it, so a revision that
     /// differs from the one in force only in those is put in force by the link (`settled`), and the program is not
@@ -75,7 +87,7 @@ const RELOADED_WITHIN: Duration = Duration::from_secs(30);
 const SWITCHING: &str = "switching";
 
 const PROGRAMS: [Program; 3] = [
-    Program { name: "postfix", start: START_POSTFIX, ready: None, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), told: &[], checks: &[
+    Program { name: "postfix", start: START_POSTFIX, ready: None, cools: true, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), told: &[], anew: None, checks: &[
         Fixed { command: &["postconf", "-c", STAGED, "-n"], silent: true },
         Fixed { command: &["postconf", "-c", STAGED, "-M"], silent: true },
         Fixed { command: &["postfix", "-c", STAGED, "check"], silent: false },
@@ -84,13 +96,16 @@ const PROGRAMS: [Program; 3] = [
     // answers the transport with a temporary error, so the transport delivers the message again (PRD 0093, order
     // step 8, "duplicates"). Its account files and its Sieve scripts are read at each sign-in, lookup and delivery,
     // by their path under `current`; only `dovecot.conf` is read at a start or a reload.
-    Program { name: "dovecot", start: START_DOVECOT, ready: None, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), told: &["dovecot.conf"], checks: &[
+    Program { name: "dovecot", start: START_DOVECOT, ready: None, cools: false, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), told: &["dovecot.conf"], anew: Some(STORE_LOOKUPS), checks: &[
         Fixed { command: &["doveconf", "-c", "{staged}/dovecot.conf", "-n"], silent: true },
     ] },
-    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), reload: None, told: &[], checks: &[
+    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), cools: false, reload: None, told: &[], anew: None, checks: &[
         Fixed { command: &["rspamadm", "configtest", "-c", "{staged}/rspamd.conf"], silent: false },
     ] },
 ];
+// The store's process that answers sign-ins and lookups of accounts. It looks at an account file at most once in a
+// second; one that is ended is started again by the store at the next sign-in or lookup, and reads the files in force.
+const STORE_LOOKUPS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "-f", "tab", "process", "status", "auth"];
 // The store only. The agent reads a count and an exit code, never what a session holds.
 const SESSIONS_END: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "kick", USER];
 const SESSIONS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "-f", "tab", "who", USER];
@@ -110,6 +125,14 @@ static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: libc::c_int) { STOP.store(true, Ordering::SeqCst) }
 
 fn log(text: &str) { eprintln!("{NAME}: {text}") }
+
+/// Sets the time a file was last changed, in whole seconds. Nothing else of the file changes.
+fn dated(path: &Path, seconds: i64) -> bool {
+    let Ok(path) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else { return false };
+    let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }, libc::timespec { tv_sec: seconds as _, tv_nsec: 0 }];
+    unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) == 0 }
+}
+fn clock_seconds() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64) }
 
 /// Runs one fixed command to its end, for at most a minute. Its output never leaves the workload: the error stream
 /// goes to the workload's own log, and only the exit code and, for a count, the number of lines are used.
@@ -161,6 +184,29 @@ fn sessions_in(output: &[u8], user: &str) -> Option<u32> {
         sessions = sessions.checked_add(fields[1].parse().ok()?)?;
     }
     Some(sessions)
+}
+
+/// The process ids in the answer of a command that lists processes (`Program::anew`): a header line with a column
+/// `pid`, then one line for each process. None: the answer is not of that form, and nothing is concluded from it.
+fn processes_in(output: &[u8]) -> Option<Vec<u32>> {
+    let mut lines = std::str::from_utf8(output).ok()?.lines();
+    let header: Vec<&str> = lines.next()?.split('\t').collect();
+    let column = header.iter().position(|name| *name == "pid")?;
+    let mut found = Vec::new();
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != header.len() || fields[column].is_empty() || !fields[column].bytes().all(|b| b.is_ascii_digit()) { return None }
+        found.push(fields[column].parse().ok().filter(|pid| *pid > 1)?);
+    }
+    Some(found)
+}
+
+/// Whether a process is over: it is not there, or only its exit is left to be collected by the one that started it.
+fn gone(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// What the exit code of `doveadm auth lookup USER` says. 0: the store knows the user and would take a sign-in.
@@ -360,6 +406,8 @@ impl Volume {
                 file.write_all(bytes)?;
                 file.set_permissions(fs::Permissions::from_mode(wire::file_mode(self.program.name)))?;
                 file.sync_all()?;
+                drop(file);
+                if self.program.cools && !dated(&target, clock_seconds() - COOLED) { return Err(std::io::Error::other("the file's time could not be set")) }
             }
             fs::write(incoming.join("part.sha256"), format!("{part}\n"))?;
             fs::set_permissions(incoming.join("part.sha256"), fs::Permissions::from_mode(0o644))
@@ -670,24 +718,62 @@ impl Agent {
     /// the program can be relied on to use them. The pinned store decides whether to read an account file again by
     /// its modification time, in whole seconds, and its size, and looks at most once in a second. So every such file
     /// of the new revision is first given a time later than any file of the revision before and not earlier than
-    /// now, and after the link has moved the agent waits until the clock shows a later second than the one in which
-    /// it moved. False: nothing was moved, and the program is made to read the revision instead.
+    /// now, and then the link moves. After that:
+    ///
+    /// - a revision that takes nothing away (every such file of the one before is there with all its lines) only
+    ///   adds, and nothing is urgent: the agent waits until the clock shows a later second than the one in which the
+    ///   link moved, and nothing of the program is disturbed;
+    /// - any other revision may take access away, which must not wait for the clock: the processes of the program
+    ///   that keep what they read (`Program::anew`) are ended, and the agent answers when they are gone. What the
+    ///   program starts in their place reads the files in force. A sign-in or a lookup that was being answered at
+    ///   that moment fails once, as a temporary failure; no delivery process is ended.
+    ///
+    /// False: the program is to be made to read the revision instead (`reload`), whether the link moved or not.
     fn settled(&self, before: &Path, name: &Path) -> bool {
-        let seconds = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64);
+        let seconds = clock_seconds;
         let modified = |path: &Path| fs::metadata(path).and_then(|found| found.modified()).ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|since| since.as_secs() as i64);
         let (Some(old), Some(new)) = (self.part(before), self.part(name)) else { return false };
         let Some(latest) = old.iter().map(|(_, path)| modified(path)).collect::<Option<Vec<i64>>>() else { return false };
         let stamp = seconds().max(latest.into_iter().max().unwrap_or(0) + 1);
         for (file, path) in &new {
             if self.program.told.contains(&file.as_str()) { continue }
-            let Ok(path) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else { return false };
-            let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }, libc::timespec { tv_sec: stamp as _, tv_nsec: 0 }];
-            if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) } != 0 { return false }
+            if !dated(path, stamp) { return false }
         }
+        // Whether the revision only adds: read before the link moves, so that nothing is decided on a file that could not be read.
+        let Some(adds) = self.only_adds(&old, &new) else { return false };
         if !self.point(Some(name)) { return false }
+        if !adds { if let Some(listed) = self.program.anew { return self.anew(listed) } }
         let moved = seconds();
         while seconds() <= moved { std::thread::sleep(Duration::from_millis(10)); }
         std::thread::sleep(Duration::from_millis(20));
+        true
+    }
+
+    /// Whether every file of the part before that the program reads at each use is in the new part with all its
+    /// lines. None: a file could not be read.
+    fn only_adds(&self, old: &[(String, PathBuf)], new: &[(String, PathBuf)]) -> Option<bool> {
+        for (file, path) in old {
+            if self.program.told.contains(&file.as_str()) { continue }
+            let Some((_, next)) = new.iter().find(|(name, _)| name == file) else { return Some(false) };
+            let (was, is) = (fs::read(path).ok()?, fs::read(next).ok()?);
+            let lines: std::collections::BTreeSet<&[u8]> = is.split(|byte| *byte == b'\n').collect();
+            if !was.split(|byte| *byte == b'\n').all(|line| lines.contains(line)) { return Some(false) }
+        }
+        Some(true)
+    }
+
+    /// Ends the processes the program lists and returns when they are gone. False: they could not be listed, or one
+    /// of them was still there after two seconds.
+    fn anew(&self, listed: &[&str]) -> bool {
+        let Some(processes) = ran(listed, ("", "")).filter(|ran| ran.code == Some(0)).and_then(|ran| processes_in(&ran.output)) else { return false };
+        // Never the program's first process, and never this one.
+        let processes: Vec<u32> = processes.into_iter().filter(|pid| Some(*pid) != self.child && *pid != std::process::id()).collect();
+        for pid in &processes { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM); } }
+        let end = Instant::now() + Duration::from_secs(2);
+        while !processes.iter().all(|pid| gone(*pid)) {
+            if Instant::now() >= end { return false }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         true
     }
 
@@ -984,7 +1070,7 @@ mod tests {
     #[test]
     fn every_command_is_fixed_and_takes_at_most_one_checked_value() {
         assert_eq!(PROGRAMS.map(|program| program.name), wire::PROGRAMS);
-        let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain([program.start]))
+        let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain(program.anew).chain([program.start]))
             .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE]);
         // The lease adds no command: a program whose lease is over is ended by signals to its own process group.
         for command in all {
@@ -1006,10 +1092,10 @@ mod tests {
     /// Stand-ins for a program, each with a volume of its own under /tmp. They run until they are ended and have no
     /// checker. STILL can never be made to read its configuration again. FRAGILE reads it only if the revision in
     /// force holds a file named "loadable". JAMMED fails to read it and leaves the agent unable to move the link.
-    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None, told: &[] };
-    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None, told: &[] };
-    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None, told: &[] };
-    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None, told: &[] };
+    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None, told: &[], anew: None, cools: false };
+    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None, told: &[], anew: None, cools: false };
+    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None, told: &[], anew: None, cools: false };
+    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None, told: &[], anew: None, cools: false };
     fn volume_of(program: &'static Program) -> Agent {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
@@ -1082,7 +1168,7 @@ mod tests {
     #[test]
     fn a_change_to_files_the_program_reads_at_each_use_is_in_force_by_the_link_alone() {
         let _one = one();
-        const USES: Program = Program { name: "uses", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-uses/current/uses/main.conf"]), ready: None, told: &["main.conf"] };
+        const USES: Program = Program { name: "uses", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-uses/current/uses/main.conf"]), ready: None, told: &["main.conf"], anew: None, cools: false };
         let mut agent = volume_of(&USES);
         let seconds = |path: PathBuf| fs::metadata(path).and_then(|found| found.modified()).expect("a time").duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs();
         let table = |agent: &Agent, revision: u64, byte: char, file: &str| agent.revisions().join(format!("{revision}-{}", hash(byte))).join("uses").join(file);
@@ -1120,6 +1206,78 @@ mod tests {
         end(&mut agent);
     }
 
+    /// A program whose commands wait for a file that was just written gets its staged files dated in the past, so
+    /// that its checker reads them at once; the files of any other program keep the time they were written.
+    #[test]
+    fn the_staged_files_of_a_program_that_waits_for_new_files_are_dated_in_the_past() {
+        let _one = one();
+        const WAITS: Program = Program { name: "waits", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, told: &[], anew: None, cools: true };
+        const READS_AT_ONCE: Program = Program { name: "atonce", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, told: &[], anew: None, cools: false };
+        let seconds = |path: PathBuf| fs::metadata(path).and_then(|found| found.modified()).expect("a time").duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs() as i64;
+        for (program, cooled) in [(&WAITS, true), (&READS_AT_ONCE, false)] {
+            let agent = volume_of(program);
+            let (first, part) = files(&[("main.conf", "a = 1\n"), ("tables/one", "x\n")]);
+            let began = clock_seconds();
+            agent.stage(1, &hash('1'), &part, &first).expect("staged");
+            for file in ["main.conf", "tables/one"] {
+                let stamp = seconds(agent.revisions().join(format!("1-{}", hash('1'))).join(program.name).join(file));
+                // The pinned transport reads a file at once when it is more than a second older than the moment it began.
+                if cooled { assert!(stamp <= began - 2 && stamp >= began - COOLED - 1, "{file}: {stamp}, staged at {began}") } else { assert!(stamp >= began, "{file}: {stamp}, staged at {began}") }
+            }
+            assert!(agent.intact(&agent.named(&format!("1-{}", hash('1'))).expect("the revision")), "a file's time is no part of what makes a revision whole");
+            let _ = fs::remove_dir_all(&agent.root);
+        }
+    }
+
+    /// A revision that takes a line away is not waited for by the clock: the processes the program lists are ended,
+    /// and the answer comes when they are gone. One that only adds ends nothing. A list that can not be read: the
+    /// program is made to read its configuration again, as before.
+    #[test]
+    fn a_change_that_takes_something_away_ends_the_processes_that_keep_what_they_read() {
+        let _one = one();
+        const KEEPS: Program = Program { name: "keeps", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-keeps/current/keeps/main.conf"]), ready: None,
+            told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-keeps/listed"]), cools: false };
+        let mut agent = volume_of(&KEEPS);
+        let listed = agent.root.join("listed");
+        let keeper = || Command::new("sleep").arg("600").spawn().expect("a process that keeps what it read");
+        let stage = |agent: &Agent, revision: u64, byte: char, accounts: &str| { let (next, part) = files(&[("main.conf", "a = 1\n"), ("accounts", accounts)]); agent.stage(revision, &hash(byte), &part, &next).expect("staged"); };
+        stage(&agent, 1, '1', "olivia\nnoah\n");
+        agent.switch(1, &hash('1')).expect("the program starts with the first revision");
+        // A line is taken away.
+        let mut first = keeper();
+        fs::write(&listed, format!("name\tpid\tavailable_count\nkeeps\t{}\t1\n", first.id())).expect("the list");
+        stage(&agent, 2, '2', "olivia\n");
+        let began = Instant::now();
+        agent.switch(2, &hash('2')).expect("in force by the link");
+        assert!(gone(first.id()), "the process that kept the line was still there when the agent answered");
+        assert!(began.elapsed() < Duration::from_millis(900), "the agent waited for the clock: {:?}", began.elapsed());
+        assert_eq!((agent.reads, numbers(&agent.state()), agent.state().running), (1, (Some(2), Some(2)), true));
+        let _ = first.wait();
+        // Lines are only added: nothing is ended.
+        let mut second = keeper();
+        fs::write(&listed, format!("name\tpid\tavailable_count\nkeeps\t{}\t1\n", second.id())).expect("the list");
+        stage(&agent, 3, '3', "liam\nolivia\n");
+        agent.switch(3, &hash('3')).expect("in force by the link");
+        assert!(!gone(second.id()), "a revision that only adds ended a process");
+        assert_eq!((agent.reads, numbers(&agent.state())), (1, (Some(3), Some(3))));
+        // The list is not one: the program reads its configuration again, and nothing is ended.
+        fs::write(&listed, format!("name\tpid\nkeeps\t{} or so\n", second.id())).expect("the list");
+        stage(&agent, 4, '4', "liam\n");
+        agent.switch(4, &hash('4')).expect("the program reads the staged files");
+        assert!(!gone(second.id()));
+        assert_eq!((agent.reads, numbers(&agent.state())), (2, (Some(4), Some(4))));
+        // No process is listed: there is none to end, and whatever the program starts reads what is in force.
+        fs::write(&listed, "name\tpid\n").expect("the list");
+        stage(&agent, 5, '5', "noah\n");
+        agent.switch(5, &hash('5')).expect("in force by the link");
+        assert_eq!((agent.reads, numbers(&agent.state())), (2, (Some(5), Some(5))));
+        let _ = second.kill();
+        let _ = second.wait();
+        assert_eq!(processes_in(b"name\tpid\tavailable_count\nauth\t16\t999\nauth\t17\t1\n"), Some(vec![16, 17]));
+        for refused in ["", "name\tuser\nauth\t16\n", "name\tpid\nauth\t1\n", "name\tpid\nauth\t-4\n", "name\tpid\nauth\n", "name\tpid\nauth\t16\tmore\n"] { assert_eq!(processes_in(refused.as_bytes()), None, "{refused:?}"); }
+        end(&mut agent);
+    }
+
     /// E-29. A program runs only under a lease, which only a renewal or a switch that names the revision in force
     /// gives, for `wire::LEASE_MS` from the moment the agent took the connection. When it is over the program and
     /// everything it started are ended, by the watcher alone if the agent does nothing, and at once when the agent is gone.
@@ -1128,7 +1286,7 @@ mod tests {
         let _one = one();
         // A program that does not stop when it is told to, with a worker in a session of its own, as Postfix's master
         // is: a signal to the program's group does not reach the worker, only the end of everything it started does.
-        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, told: &[] };
+        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, told: &[], anew: None, cools: false };
         fn gone(pid: u32) -> bool { !alive(pid) || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| after.trim_start().starts_with('Z'))) }
         let worker_of = |main: u32| {
             let waited = Instant::now();
@@ -1216,7 +1374,7 @@ mod tests {
         let _one = one();
         // The reload command fails for the first second after the start, as Postfix's does until its master is up.
         const LATE: Program = Program { name: "late", start: &["sh", "-c", "sleep 1; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, told: &[] };
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = volume_of(&LATE);
@@ -1241,7 +1399,7 @@ mod tests {
     #[test]
     fn a_lease_that_is_over_during_a_switch_restarts_the_program_and_does_not_end_the_workload() {
         let _one = one();
-        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "1.2"]), ready: None, told: &[] };
+        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "1.2"]), ready: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = watched(&SLOW);
@@ -1277,7 +1435,7 @@ mod tests {
             "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
             "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
             "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
-            checks: &[], reload: Some(&["sleep", "0.8"]), ready: None, told: &[] };
+            checks: &[], reload: Some(&["sleep", "0.8"]), ready: None, told: &[], anew: None, cools: false };
         let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
@@ -1360,7 +1518,7 @@ mod tests {
 
         // The agent of a store whose commands can not be run (there is no doveadm here): no count and no verdict, for
         // either verb, although the program runs the revision in force.
-        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None, told: &[] };
+        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
         let mut agent = volume_of(&DOVECOT);
         let (good, part) = files(&[("dovecot.conf", "protocols = imap\n")]);
         agent.stage(1, &hash('1'), &part, &good).expect("staged");
@@ -1407,8 +1565,8 @@ mod tests {
     #[test]
     fn a_signalled_program_has_reloaded_only_when_it_shows_new_workers() {
         let _one = one();
-        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None, told: &[] };
-        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[] };
+        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
+        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
         let (files, part) = files(&[("main.cf", "a = 1\n")]);
         for (program, expected) in [(&WORKERS, true), (&DEAF, false)] {
             let mut agent = volume_of(program);
@@ -1435,7 +1593,7 @@ mod tests {
         // over /proc/uptime); told to stop, the main process ends at once.
         const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
             "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 60 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
-            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, told: &[] };
+            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = watched(&SIGNALLED);
@@ -1461,7 +1619,7 @@ mod tests {
         end(&mut agent);
 
         // A main process that ended by itself under a lease is seen as ended at once, not after the whole wait.
-        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[] };
+        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
         let mut agent = volume_of(&ENDS);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.switch(1, &hash('1')).expect("the program starts");
@@ -1480,7 +1638,7 @@ mod tests {
     fn an_agent_stopped_at_any_step_starts_again_with_one_whole_revision() {
         let _one = one();
         const WHOLE: Program = Program { name: "whole", start: &["sh", "-c", "test -f /tmp/fp-agent-test-whole/current/whole/loadable && exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, told: &[] };
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, told: &[], anew: None, cools: false };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
             let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, clear: 0, watch: None, alone: false };
