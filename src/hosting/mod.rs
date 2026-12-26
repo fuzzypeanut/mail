@@ -988,20 +988,22 @@ impl<'a> Hosting<'a> {
     /// An engine that refuses a change it had acknowledged, when asked for it again, is not passed over: every
     /// organization is still reconciled, and the server's own intents after them, that change stays pending, and the
     /// first such refusal is the result.
-    pub async fn reconcile(&self) -> Result<Reconciled, Refused> {
-        let organizations = self.reconciled(None).await;
-        // The server's own intents, which belong to no organization, after the organizations'.
-        let server = self.reconciled_server().await?;
+    pub async fn reconcile(&self) -> Result<Reconciled, Refused> { self.reconciling(None, true).await }
+    /// For tests, which share one database: the reconciler for the server's own values only, by the reconciler's own
+    /// path with no organization chosen. The server's intents that are still not settled.
+    #[cfg(test)]
+    pub async fn reconcile_server(&self) -> Result<u64, Refused> { self.reconciling(Some(""), true).await.map(|reconciled| reconciled.remaining) }
+    /// The organizations (all, or one), and then, with `server`, the server's own intents, which belong to no
+    /// organization. A refusal among the organizations does not keep the server's intents from being reconciled.
+    async fn reconciling(&self, only: Option<&str>, server: bool) -> Result<Reconciled, Refused> {
+        let organizations = self.reconciled(only).await;
+        let server = if server { self.reconciled_server().await? } else { 0 };
         let organizations = organizations?;
         Ok(Reconciled { remaining: organizations.remaining + server, ..organizations })
     }
-    /// For tests, which share one database: the reconciler for the server's own values only. The server's intents
-    /// that are still not settled.
-    #[cfg(test)]
-    pub async fn reconcile_server(&self) -> Result<u64, Refused> { self.reconciled_server().await }
     /// For tests, which share one database and have an engine each: the reconciler for one organization.
     #[cfg(test)]
-    pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciled(Some(organization)).await }
+    pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciling(Some(organization), false).await }
     async fn reconciled(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
         let engine = self.engine()?;
         let mut denied = None;

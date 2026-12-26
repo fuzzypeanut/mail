@@ -1139,7 +1139,9 @@ async fn the_servers_values_are_replayed_after_a_restart_and_after_a_lost_answer
     let first = server_number(&db).await;
     assert_eq!((server_intent(&db, first).await, server_revision(&db, first).await), (("pending".to_owned(), false, 0), ("target".to_owned(), None, None)));
     let untouched = engine.status(Reach::Server(&proof)).await.expect("status");
-    assert_eq!((untouched.active_revision, &untouched.parts[0].hash, engine.inner.lock().await.model.sensitivity), (before.active_revision, &before.parts[0].hash, held), "the engine was asked");
+    // The revision's hash is over everything rendered, the sensitivity with it. The adapter's own model is not read
+    // here: this adapter was asked for no change yet, so it has not read Mail's tables and holds its defaults.
+    assert_eq!((untouched.active_revision, &untouched.parts[0].hash), (before.active_revision, &before.parts[0].hash), "the engine was asked");
     drop(hosting);
     drop(engine);
     // Mail starts again with a new adapter, which knows nothing but Mail's tables, and the reconciler runs as at the start.
@@ -1227,10 +1229,14 @@ async fn a_change_of_the_server_that_engine_a_refuses_is_taken_back() {
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
     let _ = hosting.reconcile().await;
     assert_eq!(unsettled().await, 0, "an earlier case left an intent of the server that can not be settled");
-    let before = engine.status(Reach::Server(&proof)).await.expect("status before");
-    assert!(in_force(&before, before.active_revision), "{before:?}");
     let (held, held_list) = (hosting.sensitivity(&server).await.expect("the sensitivity"), hosting.blocked_server(&server).await.expect("the server's list"));
     let wanted = if held == Sensitivity::Low { Sensitivity::High } else { Sensitivity::Low };
+    // An adapter reads Mail's tables when it is first asked for a change, and not for its status. So it is asked for
+    // one that changes no value (the server's list as it is): from here on its model is what the tables say, and it
+    // does not read them again. Without this the adapter would read the committed change with the tables below.
+    assert_eq!(hosting.blocked_server_set(&server, &held_list).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    let before = engine.status(Reach::Server(&proof)).await.expect("status before");
+    assert!(in_force(&before, before.active_revision), "{before:?}");
     let engine_before = rendered(engine.clone()).await;
     assert_eq!((&engine_before.0, engine_before.1), (&before.parts[0].hash, held), "the engine does not run what Mail's tables say");
 
@@ -1266,13 +1272,15 @@ async fn a_change_of_the_server_that_engine_a_refuses_is_taken_back() {
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
     let _ = hosting.reconcile().await;
     let restarted = engine.status(Reach::Server(&proof)).await.expect("status after the restart");
-    assert_eq!((restarted.active_revision, &restarted.parts[0].hash, restarted.pending_revision, rendered(engine.clone()).await), (before.active_revision, &before.parts[0].hash, None, engine_before));
+    assert_eq!((restarted.active_revision, &restarted.parts[0].hash, restarted.pending_revision), (before.active_revision, &before.parts[0].hash, None));
     assert_eq!((server_intent(&db, revision).await, hosting.sensitivity(&server).await), (("refused".to_owned(), false, 1), Ok(held)));
 
     // The refused change holds nothing back: the same value, asked for as an ordinary change, is put in force under
-    // the server's next revision, and then the value before again.
+    // the server's next revision. The new adapter reads Mail's tables for it, which hold the value before.
     let set = hosting.sensitivity_set(&server, wanted).await.expect("the change, asked for again");
     assert_eq!((set.state, set.revision as i64 > revision, engine.inner.lock().await.model.sensitivity), (RevisionState::Active, true, wanted));
+    let moved = engine.status(Reach::Server(&proof)).await.expect("status after the change");
+    assert!(in_force(&moved, moved.active_revision) && moved.active_revision > before.active_revision && moved.parts[0].hash != before.parts[0].hash, "{moved:?}");
     let back = hosting.sensitivity_set(&server, held).await.expect("the sensitivity as it was");
     assert_eq!(back.state, RevisionState::Active);
     let end = engine.status(Reach::Server(&proof)).await.expect("status at the end");
