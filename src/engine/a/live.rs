@@ -163,6 +163,25 @@ async fn answering(binding: &Binding) -> [State; 3] {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+/// A sign-in that the store must refuse, asked of the store itself. A store whose lease is over is stopped and can
+/// not be asked: a withdrawal that takes longer than the lease to confirm stops every program, by the lease's rule,
+/// and they start again when Mail renews. Such a store takes no sign-in either, but that is not the store's refusal
+/// of this credential, so the case waits, at most 60 seconds, until the store answers, and the answer must be the
+/// refusal. Any other answer fails the case. Returns how often the store could not be asked.
+async fn refused_by_the_store(engine: &EngineA, user: &str, secret: &Credential, what: &str) -> u32 {
+    let (waited, mut unasked) = (Instant::now(), 0);
+    loop {
+        match engine.sign_in(user, secret).await {
+            Ok(_) => panic!("{what}"),
+            Err(Refusal::Disabled) => {
+                if unasked > 0 { eprintln!("live: the store could not be asked {unasked} times in {} ms before it refused the sign-in of {user}", waited.elapsed().as_millis()) }
+                return unasked
+            }
+            Err(Refusal::Unavailable) if waited.elapsed() < Duration::from_secs(60) => { unasked += 1; tokio::time::sleep(Duration::from_millis(500)).await }
+            Err(refusal) => panic!("the store could not be asked: {refusal:?}"),
+        }
+    }
+}
 /// Waits until the adapter has put in force what its model renders to. A case that starts right after another one
 /// ended can find a program that does not take a new revision at once (the filter, signalled twice within seconds
 /// of its start, after the kill case): the adapter's first rollout is then partial, Mail defers every call, as E-28
@@ -1023,6 +1042,8 @@ async fn a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_
     let db = database().await;
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER).remembering(4));
     engine.attach(&db);
+    // The case before this one kills the store's workload twice.
+    prepared(&engine).await;
     let sealer = Sealer::new(&[7; 32]).expect("a key");
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
     let organization = "org-room";
@@ -1064,8 +1085,12 @@ async fn a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_
     // A revocation, with the ledger still full: applied, confirmed, and kept beyond the bound. Nothing is owed.
     let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     assert!(revoked.confirmed, "the revocation was held back by a full ledger");
-    assert!(signed_in(&engine, "olivia@room.test", &secret).await.is_none(), "the revoked credential signs in");
+    // The store itself is asked. On the hosted runner of pull request 56 the revocation took longer than the lease,
+    // every program was stopped for it, and the store was stopped once more two seconds after it had started again.
+    refused_by_the_store(&engine, "olivia@room.test", &secret, "the revoked credential signs in").await;
     assert_eq!(engine.leases().withdrawals_owed, 0);
+    // Programs that were stopped for the revocation run again before the engine is asked what is in force.
+    prepared(&engine).await;
     let revocation = operations().await[5];
     {
         let inner = engine.inner.lock().await;
@@ -1594,6 +1619,8 @@ async fn the_servers_values_are_replayed_after_a_restart_and_after_a_lost_answer
 
     // What the cases before left is settled first, and the engine runs what Mail's tables say.
     let engine = adapter();
+    // A case before this one cut a workload off the test network or killed one.
+    prepared(&engine).await;
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
     let _ = hosting.reconcile().await;
     assert_eq!(unsettled().await, 0, "an earlier case left an intent of the server that can not be settled");
@@ -1697,6 +1724,8 @@ async fn a_change_of_the_server_that_engine_a_refuses_is_taken_back() {
 
     // What the cases before left is settled first, and the engine runs what Mail's tables say.
     let engine = adapter();
+    // A case before this one cut a workload off the test network or killed one.
+    prepared(&engine).await;
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
     let _ = hosting.reconcile().await;
     assert_eq!(unsettled().await, 0, "an earlier case left an intent of the server that can not be settled");

@@ -241,6 +241,28 @@ The branch `feat/0093-integration` joins the open pieces of order step 8 into on
 
 Before the changes of the last three items above, on the merged tree: the build failed to compile (the agent's two tests lacked `told`), then `bash tests/compat.sh pinned service` ended with exit 1 with three of the 25 hosting tests failing, and `bash tests/parity.sh --no-reproduce` ended with exit 1 with 1,196 unassigned identifiers.
 
+**Second joining (2026-12-26).** `feat/0093-server-intent` was merged again at `99daa16`; that brings the record of piece 8c-6 only. Order step 7 of the PRD now says that the interface is 1.1.0.
+
+**Every place that reads the kind of an engine's refusal, read through** (`src/hosting/mod.rs` and `src/engine/`, tests left out). The rule in all of them: "unavailable" and "deferred" are named, and every other kind, `invalid` and `too_large` among them, falls to the arm for a definite refusal. No arm takes a definite refusal for "unavailable", and none takes "unavailable" for a definite one.
+
+| Place | Named | Every other kind |
+| --- | --- | --- |
+| `Hosting::settle`, an organization's change | unavailable, deferred: the intent stays | taken back (`refuse`) |
+| `Hosting::settle`, a new credential | none: every refusal withdraws the credential, also unavailable and deferred (review provisional: the caller tries again) | the same |
+| `Hosting::revoke` | not found: confirms only a credential never issued; unavailable, deferred: not answered | answered and not confirmed |
+| `Hosting::again`, `again_server` | unavailable, deferred: asked the next time | reported as denied, nothing changes |
+| the server's `settle` | unavailable, deferred: the intent stays | taken back |
+| `EngineA::change` and `credential_revoke`, whether a withdrawal is owed no longer | unavailable, deferred: still owed | owed no longer |
+| `EngineA::changed` | a checker's refusal: invalid only when `definite`; every other failed staging or switch: unavailable; withheld: deferred | |
+| `refused(RenderError)` in `src/engine/a/mod.rs` | a script too large: `too_large`; a conflict: conflict | invalid, also a file other than a script that is too large |
+| `Refusal::message` | all ten, no catch-all | |
+
+Found and not changed: the contract fixtures expect no `too_large` (the unit test of the fixtures lists seven refusals "an engine can be brought to on purpose"; a list of 8 MiB is not among the fixtures), so E-2's fixtures do not cover the tenth refusal. The diagnosis of a delivery answers "unavailable" for every failed sign-in of its own, also a disabled mailbox; it changes nothing.
+
+**Hosted run of pull request 56 on `22477d9`: the engine job failed**, in `a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one`, at the case's own sign-in after the revocation ("the store could not be asked: Unavailable"). Read from the job's log: the case's first sign-in was at 18:13:21; the revocation followed; at 18:13:24 the agents stopped all three programs because their leases were over (Mail renews nothing while a withdrawal is owed, and the lease is 3 seconds); the store started again with the revision without the credential at 18:13:25, and was stopped once more at 18:13:27, still unrenewed, as the case asked it. So the revocation was not confirmed within the lease, and took 4 seconds or more by the log's seconds. Access was withdrawn and the revocation was confirmed; the whole server took no work for those seconds. The case passed three times on the ledger branch alone. What the joining adds on this path is the rule of piece 8c-5: the store's agent answers a switch only in a later second. That this is the whole difference is not measured. It is the same slowness that 8c-5 saw and did not look into (confirmations after 5.38 s and 5.28 s), and E-16 stays not met for it; it belongs to the lease and the duplicates pieces, not to the ledger.
+
+Changed in the case, not in the product: its sign-in after the revocation waits, at most 60 seconds, for a store that can be asked, and the store's answer must still be the refusal (a sign-in that is taken fails the case at once); it prints how often the store could not be asked. The case then waits until the adapter has its revision in force before it asks for the status, and it waits the same way at its start, as the two cases of the server's intent now do, because the cases before them kill or cut off a workload. No assertion was removed. **Not run:** these changes compile (`docker build --target test .`) and have not run against the engine; the next hosted run is their first.
+
 **Not run.** `bash tests/engine-a.sh` (Compose or `--helm`) was not run on this branch by its author: the harness can run once on a machine and another run held it. No live case, smoke case or lease case has therefore run on the merged tree; the hosted run of the pull request is the first. `bash tests/parity.sh` without `--no-reproduce`, the browser, performance and signed suites were not run. The merge commits `fc80888` and `7cb523a` of the ledger branch were never built on that branch; they are built here as part of the whole.
 
 ## Engine A rendering allow-list and inventory (PRD 0093, order step 6)
