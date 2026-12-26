@@ -766,7 +766,7 @@ Regression coverage (browser suite): an accepted send whose response is replaced
 - Resume across page reloads: transfers resume within the page and are cancelled on failure.
 - The Gateway ambiguity above, and optional capability rebinding for consumers installed before their providers ([follow-up requirement](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/optional-capability-rebinding.md)).
 
-**Piece 8c-5: a definite refusal of Engine A (2026-12-26).** What changed is in the PRD, order step 8, "Piece 8c-5". Run on Linux AMD64 on commit 39e3a9c; only this document and the PRD changed afterwards, and then `origin/feat/0093-lease` at 1744786 was merged, after which nothing was run here again.
+**Piece 8c-5: a definite refusal of Engine A (2026-12-26).** What changed is in the PRD, order step 8, "Piece 8c-5". Run on Linux AMD64 on commit 39e3a9c; only this document and the PRD changed afterwards, and then `origin/feat/0093-lease` at 1744786 was merged (7a4d5de). On the merge only `docker build --target test .` was run again: exit 0, Mail's unit tests 88 passed and 42 ignored, the agent's 12 passed.
 
 | Check | Result |
 | --- | --- |
