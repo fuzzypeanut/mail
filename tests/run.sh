@@ -74,7 +74,7 @@ docker run -d --name "$project-authorization" --network "$network" --network-ali
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
     -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
     -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json \
-    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_GATEWAY_ISSUER=fixture-admin-gateway -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key "$authorization" >/dev/null
