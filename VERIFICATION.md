@@ -440,3 +440,16 @@ Regression coverage (browser suite): an accepted send whose response is replaced
 - Restricted K3s for this combination.
 - Resume across page reloads: transfers resume within the page and are cancelled on failure.
 - The Gateway ambiguity above, and optional capability rebinding for consumers installed before their providers ([follow-up requirement](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/optional-capability-rebinding.md)).
+
+## Engine B from Mailhold: the snapshot record and the import gates (PRD 0094)
+
+No Mailhold source is in this repository. On 2026-12-26 the owner's source directory was read (never written): `python3 -I -B tools/mailhold/snapshot.py compare . <directory>` on the host answered that the tree is the audited snapshot, 70 files with the digest PRD 0094 names. The per-file hashes are in `parity/mailhold-snapshot.json`. The audit's digest lists the files in the order of `sort` in the `en_US.UTF-8` locale; `snapshot.py` reproduces that order, and the record also gives the digest in byte order.
+
+| Check | Result (Linux AMD64, 2026-12-26) |
+| --- | --- |
+| `bash tests/mailhold.sh` | exit 0, 3 lines of PASS: 8 self-tests of the checker, 2 of the licence expressions, and the check of this repository (record consistent, source not imported, nothing outside `engine-b/` names it, gates not recorded as met: owner sign-off, licence grant). An earlier run exited 1 because a comment in the CI workflow named the directory; the comment was reworded. |
+| The same with a planted `engine-b/quarantine/src/main.rs` (removed afterwards, `git status` clean of it) | exit 1, 65 lines of FAIL: the two gates, the 61 audited files that are missing, the file that is not the audited one, and no commit. |
+| `bash tools/licenses.sh` | exit 0, 392 packages, `THIRD_PARTY_LICENSES.md` unchanged, with the new reading of expressions. |
+| `bash tests/parity.sh --no-reproduce` | exit 0, 13 lines of PASS. |
+
+Not verified: anything about Mailhold's behaviour (the audit of 2026-12-25 is in the PRD and was not repeated); that a release artifact holds no quarantine (there is none); the hosted run of the new CI step.

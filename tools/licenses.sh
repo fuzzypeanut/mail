@@ -8,6 +8,7 @@ python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/cargo-home"
+docker run --rm --network none -v "$PWD:/src:ro" "$python" python -I -B /src/tools/test_licenses.py
 docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -v "$work/cargo-home:/cargo" -v "$PWD:/src:ro" \
     -w /src "$rust" cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-musl >"$work/cargo.json"
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/src" -v "$work:/work:ro" "$python" \

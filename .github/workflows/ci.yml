@@ -78,6 +78,11 @@ jobs:
         # rendering allow-list (PRD 0093 E-4) fails on an identifier that the inventory does not hold. Then the
         # inventory is regenerated from the pinned reference oracles and compared with the committed files.
         run: bash tests/parity.sh
+      - name: PRD 0094 Mailhold snapshot record and import gates
+        # No Mailhold source is in the repository. The record of the audited snapshot must be consistent, and a
+        # directory for Engine B's source fails until the import gates of PRD 0094 are recorded as met and the import
+        # equals the record. (The check refuses any file outside that directory that names it, this one included.)
+        run: bash tests/mailhold.sh
 
   # The required check. A job may be skipped only on a pull request; in the queue every job must pass. It reads the
   # result of each needed job, whatever the size of its matrix.
