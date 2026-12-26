@@ -371,6 +371,185 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
         "revisions": {"active": revisions.active.map(|r| r.revision), "target": revisions.target.map(|r| r.revision)}}));
 }
 
+/// One organization's hosting as Mail made it for the isolation case: a verified domain, a mailbox of a member, and the
+/// credential Mail issued for it.
+struct Side { organization: &'static str, domain: &'static str, address: &'static str, account: Uuid, mailbox: MailboxId, credential: CredentialId, sealed: Vec<u8>, secret: Credential }
+async fn side<'a>(hosting: &Hosting<'a>, db: &PgPool, sealer: &Sealer, who: &'a Admitted, organization: &'static str, domain: &'static str, address: &'static str) -> Side {
+    let account = member(db, organization).await;
+    let (_, added) = hosting.domain_add(who, domain).await.expect("the domain is added");
+    let verified = hosting.domain_verify(who, &DnsProof::synthetic(domain)).await.expect("the domain is verified");
+    let (mailbox, created) = hosting.mailbox_create(who, address, account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(who, mailbox.0).await.expect("the credential is issued");
+    for (what, change) in [("domain.add", added), ("domain.verify", verified), ("mailbox.create", created), ("credential.issue", issued.change)] {
+        assert_eq!(change.state, RevisionState::Active, "{organization}: {what} was recorded as {change:?}");
+    }
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    Side { organization, domain, address, account, mailbox, credential: issued.credential, sealed: issued.sealed, secret }
+}
+/// Fails unless the answer is the refusal named. An accepted call is shown as such, never with what it returned.
+macro_rules! refused_as {
+    ($what:expr, $got:expr, $refusal:pat) => {{
+        let got = $got;
+        assert!(matches!(got, Err($refusal)), "{}: expected {}, got {:?}", $what, stringify!($refusal), got.map(|_| "accepted"));
+    }};
+}
+
+/// E-15, through Mail and through the running programs: two organizations on the one engine, made by Mail's own
+/// hosting layer and adapter with a real PostgreSQL. The second organization's administrator tries every operation
+/// of the hosting layer on the first's domain, mailbox, credential and delivery, and then every operation of the
+/// engine interface with its own proof of Authorization, as if Mail's tables had not stopped it. Each is refused,
+/// and afterwards the revision each program runs, Mail's revisions of both organizations and the first's domain and
+/// mailbox are what they were. The store takes neither organization's credential for the other's mailbox. One SMTP
+/// session with a recipient in each is filed for each by that recipient's lists only. And what the first
+/// organization takes away from itself (a mailbox disabled) takes nothing from the second.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn two_organizations_on_engine_a_can_not_reach_each_other_through_mail_or_the_programs() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let (first_who, second_who) = (Admitted::synthetic("org-iso-first", Uuid::new_v4()), Admitted::synthetic("org-iso-second", Uuid::new_v4()));
+    let first = side(&hosting, &db, &sealer, &first_who, "org-iso-first", "first-iso.test", "olivia@first-iso.test").await;
+    let second = side(&hosting, &db, &sealer, &second_who, "org-iso-second", "second-iso.test", "noah@second-iso.test").await;
+    let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    // Each has a list of its own: the first organization blocks one sender of the peer, a member of the second another.
+    for (what, change) in [("the first organization's list", hosting.blocked_organization_set(&first_who, &list(&["pest@peer.test"])).await),
+        ("the list of the second's member", hosting.blocked_personal_set(&second_who, second.mailbox.0, &list(&["seller@peer.test"])).await)] {
+        assert_eq!(change.unwrap_or_else(|refused| panic!("{what}: {refused:?}")).state, RevisionState::Active, "{what}");
+    }
+
+    // The running store: a credential opens its own mailbox and no other.
+    for (own, other) in [(&first, &second), (&second, &first)] {
+        assert!(signed_in(&engine, own.address, &own.secret).await.is_some(), "{} can not sign in to its own mailbox", own.address);
+        assert!(signed_in(&engine, other.address, &own.secret).await.is_none(), "the store took the credential of {} for the mailbox of {}", own.address, other.address);
+    }
+    // One SMTP session with a recipient in each organization, twice: each copy is filed by its recipient's lists only.
+    let both = vec![first.address.to_owned(), second.address.to_owned()];
+    let mut filings = Vec::new();
+    let mut deliveries = Vec::new();
+    for (sender, expected) in [("pest@peer.test", [Folder::Junk, Folder::Inbox]), ("seller@peer.test", [Folder::Inbox, Folder::Junk])] {
+        let receipt = engine.receive(&Inbound { sender: Some(sender.into()), recipients: both.clone(), message: message(sender, &format!("For both from {sender}")) }).await.expect("the transport is reached");
+        assert!(receipt.recipients.iter().all(|recipient| recipient.outcome == Accepted::Accepted && recipient.deliveries.len() == 1), "{receipt:?}");
+        for (index, own) in [&first, &second].into_iter().enumerate() {
+            let folder = filed(&engine, own.address, &own.secret, receipt.recipients[index].deliveries[0], Duration::from_secs(60)).await.unwrap_or_else(|| panic!("the copy of {} from {sender} is in neither folder", own.address));
+            assert_eq!(folder, expected[index], "the copy of {} from {sender} was not filed by that recipient's lists alone", own.address);
+            filings.push(json!({"sender": sender, "recipient": own.address, "folder": folder}));
+        }
+        hosting.delivery_record(first.mailbox, receipt.recipients[0].deliveries[0], None).await.expect("the first's delivery is recorded");
+        hosting.delivery_record(second.mailbox, receipt.recipients[1].deliveries[0], None).await.expect("the second's delivery is recorded");
+        deliveries.push((receipt.recipients[0].deliveries[0], receipt.recipients[1].deliveries[0]));
+    }
+
+    // What must not change, however the second organization asks.
+    struct Seen { parts: Vec<(u64, String)>, first: (Option<u64>, Option<u64>, Option<u64>), second: (Option<u64>, Option<u64>, Option<u64>), domains: Vec<(String, bool, bool)>, mailboxes: Vec<(Uuid, String, bool)>, lists: (Vec<String>, Vec<String>) }
+    async fn seen(engine: &EngineA, hosting: &Hosting<'_>, first_who: &Admitted, second_who: &Admitted, first: &Side) -> Seen {
+        let status = engine.status(Reach::Organization(&checked(first.organization))).await.expect("status");
+        let numbers = |revisions: crate::hosting::Revisions| (revisions.target.map(|r| r.revision), revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision));
+        Seen { parts: status.parts.iter().map(|part| (part.revision, part.hash.clone())).collect(),
+            first: numbers(hosting.revisions(first_who).await.expect("the first's revisions")), second: numbers(hosting.revisions(second_who).await.expect("the second's revisions")),
+            domains: hosting.domains(first_who).await.expect("the first's domains").into_iter().map(|domain| (domain.name, domain.verified, domain.disabled)).collect(),
+            mailboxes: hosting.mailboxes(first_who).await.expect("the first's mailboxes").into_iter().map(|mailbox| (mailbox.id.0, mailbox.address, mailbox.disabled)).collect(),
+            lists: (hosting.blocked_organization(first_who).await.expect("the first's list"), hosting.blocked_personal(first_who, first.mailbox.0).await.expect("the first member's list")) }
+    }
+    let before = seen(&engine, &hosting, &first_who, &second_who, &first).await;
+    assert_eq!((before.domains.len(), before.mailboxes.len(), before.first.1, before.second.1), (1, 1, None, None), "the two organizations are not at rest before the attempts");
+
+    // Through Mail: the second organization's administrator sees its own and nothing else.
+    let names = |domains: Vec<crate::hosting::HostedDomain>| domains.into_iter().map(|domain| domain.name).collect::<Vec<_>>();
+    assert_eq!(names(hosting.domains(&second_who).await.expect("domains")), [second.domain.to_owned()]);
+    assert_eq!(hosting.mailboxes(&second_who).await.expect("mailboxes").into_iter().map(|mailbox| mailbox.address).collect::<Vec<_>>(), [second.address.to_owned()]);
+    assert_eq!(hosting.blocked_organization(&second_who).await.expect("the list"), Vec::<String>::new(), "the second organization reads the first's list");
+    assert!(hosting.credentials(&second_who, first.mailbox.0).await.expect("credentials").is_empty(), "the second organization lists the first's credentials");
+    // Through Mail: every operation on what is the first's. 21 attempts.
+    use Refused::Because;
+    let mut attempts = 0usize;
+    macro_rules! through_mail { ($what:expr, $got:expr, $refusal:pat) => {{ attempts += 1; refused_as!(concat!("through Mail, ", $what), $got, Because($refusal)); }}; }
+    through_mail!("claiming the first's domain", hosting.domain_add(&second_who, first.domain).await, Refusal::Conflict);
+    through_mail!("claiming a name below the first's domain", hosting.domain_add(&second_who, "mail.first-iso.test").await, Refusal::Conflict);
+    through_mail!("verifying the first's domain", hosting.domain_verify(&second_who, &DnsProof::synthetic(first.domain)).await, Refusal::NotFound);
+    through_mail!("disabling the first's domain", hosting.domain_disable(&second_who, first.domain).await, Refusal::NotFound);
+    through_mail!("removing the first's domain", hosting.domain_remove(&second_who, first.domain).await, Refusal::NotFound);
+    through_mail!("a mailbox in the first's domain", hosting.mailbox_create(&second_who, "intruder@first-iso.test", second.account).await, Refusal::NotFound);
+    through_mail!("a mailbox of its own for a member of the first", hosting.mailbox_create(&second_who, "guest@second-iso.test", first.account).await, Refusal::NotFound);
+    through_mail!("disabling the first's mailbox", hosting.mailbox_disable(&second_who, first.mailbox.0).await, Refusal::NotFound);
+    through_mail!("restoring the first's mailbox", hosting.mailbox_restore(&second_who, first.mailbox.0).await, Refusal::NotFound);
+    through_mail!("removing the first's mailbox", hosting.mailbox_remove(&second_who, first.mailbox.0).await, Refusal::NotFound);
+    through_mail!("a credential for the first's mailbox", hosting.credential_issue(&second_who, first.mailbox.0).await, Refusal::NotFound);
+    through_mail!("checking the first's credential", hosting.credential_check(&second_who, first.mailbox.0, first.credential.0, &first.sealed).await, Refusal::NotFound);
+    through_mail!("the first's credential on its own mailbox", hosting.credential_check(&second_who, second.mailbox.0, first.credential.0, &first.sealed).await, Refusal::NotFound);
+    through_mail!("the first's sealed secret with its own credential", hosting.credential_check(&second_who, second.mailbox.0, second.credential.0, &first.sealed).await, Refusal::Invalid);
+    through_mail!("revoking the first's credential", hosting.credential_revoke(&second_who, first.mailbox.0, first.credential.0).await, Refusal::NotFound);
+    through_mail!("revoking the first's credential as one of its own mailbox", hosting.credential_revoke(&second_who, second.mailbox.0, first.credential.0).await, Refusal::NotFound);
+    through_mail!("reading the list of the first's member", hosting.blocked_personal(&second_who, first.mailbox.0).await, Refusal::NotFound);
+    through_mail!("setting the list of the first's member", hosting.blocked_personal_set(&second_who, first.mailbox.0, &list(&["olivia@first-iso.test"])).await, Refusal::NotFound);
+    through_mail!("reading the key name of the first's domain", hosting.dkim(&second_who, first.domain).await, Refusal::NotFound);
+    through_mail!("naming a key for the first's domain", hosting.dkim_set(&second_who, first.domain, Some("example-test-2026")).await, Refusal::NotFound);
+    for (own, _) in &deliveries { through_mail!("the diagnosis of the first's delivery", hosting.diagnose(&second_who, own.0).await, Refusal::NotFound); }
+    let through_mail = attempts;
+
+    // Through the engine interface itself, with the second organization's own proof: what the adapter answers when
+    // Mail's tables are not in the way. 19 attempts.
+    let intruder = checked(second.organization);
+    let (first_domain, below) = (Domain::parse(first.domain).expect("a domain"), Domain::parse("mail.first-iso.test").expect("a domain"));
+    let in_the_firsts = Mailbox { id: MailboxId(Uuid::new_v4()), address: Address::parse("intruder@first-iso.test").expect("an address"), account: second.account };
+    let the_firsts_address = Mailbox { id: MailboxId(Uuid::new_v4()), address: Address::parse(first.address).expect("an address"), account: second.account };
+    let the_firsts_identifier = Mailbox { id: first.mailbox, address: Address::parse("double@second-iso.test").expect("an address"), account: second.account };
+    let guess = Credential::from("synthetic-intruder-credential");
+    let entries = [Entry::parse("olivia@first-iso.test").expect("an entry")];
+    let key = KeyReference::parse("example-test-2026").expect("a key name");
+    attempts = 0;
+    macro_rules! through_the_engine { ($what:expr, $got:expr, $refusal:pat) => {{ attempts += 1; refused_as!(concat!("through the engine interface, ", $what), $got, $refusal); }}; }
+    through_the_engine!("claiming the first's domain", engine.domain_add(&intruder, &first_domain).await, Refusal::Conflict);
+    through_the_engine!("claiming a name below the first's domain", engine.domain_add(&intruder, &below).await, Refusal::Conflict);
+    through_the_engine!("verifying the first's domain", engine.domain_verify(&intruder, &first_domain).await, Refusal::NotFound);
+    through_the_engine!("disabling the first's domain", engine.domain_disable(&intruder, &first_domain).await, Refusal::NotFound);
+    through_the_engine!("removing the first's domain", engine.domain_remove(&intruder, &first_domain).await, Refusal::NotFound);
+    through_the_engine!("a mailbox in the first's domain", engine.mailbox_create(&intruder, &in_the_firsts).await, Refusal::NotFound);
+    through_the_engine!("a mailbox with the first's address", engine.mailbox_create(&intruder, &the_firsts_address).await, Refusal::NotFound);
+    through_the_engine!("a mailbox of its own with the identifier of the first's", engine.mailbox_create(&intruder, &the_firsts_identifier).await, Refusal::Conflict);
+    through_the_engine!("disabling the first's mailbox", engine.mailbox_disable(&intruder, first.mailbox).await, Refusal::NotFound);
+    through_the_engine!("restoring the first's mailbox", engine.mailbox_restore(&intruder, first.mailbox).await, Refusal::NotFound);
+    through_the_engine!("removing the first's mailbox", engine.mailbox_remove(&intruder, first.mailbox).await, Refusal::NotFound);
+    through_the_engine!("a credential for the first's mailbox", engine.credential_issue(&intruder, first.mailbox, CredentialId(Uuid::new_v4()), &guess).await, Refusal::NotFound);
+    through_the_engine!("checking a credential on the first's mailbox", engine.credential_check(&intruder, first.mailbox, &first.secret).await, Refusal::NotFound);
+    through_the_engine!("revoking the first's credential", engine.credential_revoke(&intruder, first.mailbox, first.credential).await, Refusal::NotFound);
+    through_the_engine!("where the first's mailbox is served", engine.imap_access(&intruder, first.mailbox).await, Refusal::NotFound);
+    through_the_engine!("setting the list of the first's member", engine.blocked_senders_set(Blocked::Personal(&intruder, first.mailbox), &entries).await, Refusal::NotFound);
+    through_the_engine!("naming a key for the first's domain", engine.dkim_set(&intruder, &first_domain, Some(&key)).await, Refusal::NotFound);
+    for (own, _) in &deliveries { through_the_engine!("the diagnosis of the first's delivery", engine.diagnose(&intruder, *own).await, Refusal::NotFound); }
+    let through_the_engine = attempts;
+
+    // Nothing moved: not the revision any program runs, not Mail's revisions of either, not what the first holds.
+    let after = seen(&engine, &hosting, &first_who, &second_who, &first).await;
+    assert_eq!(after.parts, before.parts, "a refused attempt put another revision in force");
+    assert_eq!((after.first, after.second), (before.first, before.second), "a refused attempt made a revision in Mail's tables");
+    assert_eq!((&after.domains, &after.mailboxes, &after.lists), (&before.domains, &before.mailboxes, &before.lists), "a refused attempt changed what the first organization holds");
+    assert!(signed_in(&engine, first.address, &first.secret).await.is_some(), "the first's member can no longer sign in after the second's attempts");
+    assert!(signed_in(&engine, first.address, &guess).await.is_none(), "the store took the credential the second tried to issue for the first's mailbox");
+    // What an organization is told of the server: its own view of the status holds no queue size (provisional in
+    // 8c). It does hold the engine's revision numbers and hashes, which move when any organization changes
+    // something; that is recorded with the result and in the PRD as a question, and is not asserted either way.
+    let told = hosting.status(&second_who).await.expect("the second's status");
+    assert_eq!(told.queue, 0, "an organization was told how much mail the whole server holds");
+
+    // What the first takes from itself takes nothing from the second.
+    let disabled = hosting.mailbox_disable(&first_who, first.mailbox.0).await.expect("the first disables its mailbox");
+    assert!(signed_in(&engine, first.address, &first.secret).await.is_none(), "a disabled mailbox still takes its sign-in ({disabled:?})");
+    assert!(signed_in(&engine, second.address, &second.secret).await.is_some(), "the second's member can not sign in after the first disabled a mailbox");
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![second.address.to_owned()], message: message("peer@peer.test", "For the second alone") }).await.expect("the transport is reached");
+    assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
+    let folder = filed(&engine, second.address, &second.secret, receipt.recipients[0].deliveries[0], Duration::from_secs(60)).await.expect("the second's mail is in its mailbox");
+    assert_eq!(folder, Folder::Inbox, "the second's mail was not filed in its inbox after the first disabled a mailbox");
+    assert_eq!(hosting.mailboxes(&second_who).await.expect("mailboxes").into_iter().map(|mailbox| (mailbox.address, mailbox.disabled)).collect::<Vec<_>>(), [(second.address.to_owned(), false)]);
+    hosting.mailbox_restore(&first_who, first.mailbox.0).await.expect("the first restores its mailbox");
+
+    result("isolation", &json!({"refusedThroughMail": through_mail, "refusedThroughTheEngineInterface": through_the_engine, "filedByTheRecipientsListsOnly": filings,
+        "revisionEachProgramRuns": after.parts.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
+        "theSecondIsToldOfTheServer": {"queue": told.queue, "activeRevision": told.active_revision, "partHashes": told.parts.len()}}));
+}
+
 fn base(binding: &Binding) -> Revision {
     render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits: generous(), sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("an empty installation renders")
 }
