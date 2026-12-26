@@ -521,7 +521,7 @@ impl Agent {
         // A program that was started a moment ago and has a port to wait for is given until it takes connections
         // there, for at most `SETTLES_MS` since its start: signalled while it still loads, it starts no new workers.
         if let Some(port) = self.program.ready {
-            while monotonic_ms() < self.started + SETTLES_MS && alive(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
+            while monotonic_ms() < self.started + SETTLES_MS && runs(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -531,7 +531,7 @@ impl Agent {
             // program has had `SETTLES_MS` since its start.
             Some(command) => loop {
                 if fixed(command, ("", ""), false).is_some_and(|(done, _)| done) { break true }
-                if monotonic_ms() >= self.started + SETTLES_MS || !alive(child) { break false }
+                if monotonic_ms() >= self.started + SETTLES_MS || !runs(child) { break false }
                 std::thread::sleep(Duration::from_millis(200));
             },
             None => self.reloaded(child, RELOADED_WITHIN),
@@ -542,13 +542,20 @@ impl Agent {
     /// delivered says nothing: a main process that can not read the new configuration keeps its old workers. It is
     /// confirmed when the main process, still alive, has a worker it did not have before, and takes connections at
     /// its port if it has one to wait for.
+    ///
+    /// The wait ends at once when the main process has ended (an entry that only waits to be collected is not a
+    /// process that can start workers: `kill(pid, 0)` still finds it, so the process is read from /proc), and when the
+    /// program's lease is over: the watcher is ending the program then, with the workers it started for the signal,
+    /// and nothing more can be learnt from it. Seen on the hosted runner: the filter was signalled in the moment its
+    /// lease was over, and the agent waited twice `RELOADED_WITHIN` for workers of a process that had ended.
     fn reloaded(&self, main: u32, within: Duration) -> bool {
         let before = children(main);
         if unsafe { libc::kill(main as libc::pid_t, libc::SIGHUP) } != 0 { return false }
         let end = Instant::now() + within;
         loop {
             std::thread::sleep(Duration::from_millis(50));
-            if !alive(main) { return false }
+            if !runs(main) { log(&format!("{} ended while it was to read its configuration again", self.program.name)); return false }
+            if self.watch.is_some() && self.until <= monotonic_ms() { return false }
             let fresh = children(main).iter().any(|worker| !before.contains(worker));
             if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()) { return true }
             if Instant::now() >= end { log(&format!("{} was signalled and did not start new workers", self.program.name)); return false }
@@ -697,7 +704,7 @@ impl Agent {
             self.loaded = Some(named);
             return Ok(())
         }
-        let loaded = if self.child.is_some() { self.reload() } else {
+        let loaded = if self.child.is_some() { self.reload() || self.over(revision) } else {
             // The first revision of this volume, or the program is down: it starts with what is in force now.
             self.until = self.offered;
             self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
@@ -722,6 +729,25 @@ impl Agent {
         log(&format!("{} did not take revision {revision}, and the one before could not be confirmed in force again: what it runs is not known", self.program.name));
         self.loaded = None;
         Err(Why::NotRestored)
+    }
+
+    /// The program did not show that it read the revision, and its lease was over meanwhile: the watcher was ending
+    /// it while it was asked. That says nothing about the revision, and nothing about the program. What is left of
+    /// the program is ended here and collected, and it is started with the revision the link names now, under the
+    /// lease this switch offers: the same as a program that is down when a switch reaches it. False when the lease
+    /// was not over (the program itself did not take the revision), or when the start fails.
+    fn over(&mut self, revision: u64) -> bool {
+        let Some(child) = self.child else { return false };
+        if self.watch.is_none() || self.until > monotonic_ms() { return false }
+        self.clearing(self.until);
+        self.child = None;
+        self.loaded = None;
+        ended(child, 0);
+        unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+        self.lapses += 1;
+        log(&format!("the lease was over while {} was to read revision {revision}: it was stopped and starts again with that revision", self.program.name));
+        self.until = self.offered;
+        self.leased() && self.start() && { std::thread::sleep(Duration::from_millis(500)); !self.reap() }
     }
 
     fn discard(&self, revision: u64, hash: &str) -> Result<(), Why> {
@@ -1395,6 +1421,56 @@ mod tests {
             assert_eq!(agent.reloaded(main, Duration::from_secs(if expected { 20 } else { 2 })), expected, "{}", program.name);
             end(&mut agent);
         }
+    }
+
+    /// E-29, seen on the hosted runner with the filter (measured on the pinned Rspamd: its new workers are there 70 to
+    /// 910 ms after the signal; signalled in the moment the watcher ends it, it logs broken pipes to its workers and
+    /// ends). The lease is over while the signalled program has not shown new workers yet. The agent does not wait
+    /// for workers of a main process that has ended, and does not report the revision as refused: the program is
+    /// started again with it, as it is when a lease is over during any other switch.
+    #[test]
+    fn a_signalled_program_whose_lease_is_over_before_it_shows_new_workers_is_started_again_with_the_revision() {
+        let _one = one();
+        // New workers 600 ms after the signal, and no other new process meanwhile (the wait is the shell's own loop
+        // over /proc/uptime); told to stop, the main process ends at once.
+        const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
+            "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 60 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
+            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, told: &[] };
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&SIGNALLED);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        let began = monotonic_ms();
+        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // 300 ms of the lease are left when the program is signalled.
+        while monotonic_ms() < began + wire::LEASE_MS - 300 { std::thread::sleep(Duration::from_millis(10)); }
+        let asked = monotonic_ms();
+        agent.switch_at(2, &hash('2'), asked).expect("a revision the program would have read is not refused because its lease was over");
+        let took = monotonic_ms() - asked;
+        assert!(took < 2_500, "the agent waited {took} ms for workers of a program that had ended: every other lease is over by then");
+        let state = agent.state();
+        assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
+        assert_ne!(agent.child, Some(main), "the program the watcher ended was reported as running");
+        let again = agent.child.expect("a program");
+        std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
+        agent.collect().expect("the workload goes on");
+        assert_eq!((agent.child, agent.lapses), (Some(again), 1));
+        end(&mut agent);
+
+        // A main process that ended by itself under a lease is seen as ended at once, not after the whole wait.
+        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[] };
+        let mut agent = volume_of(&ENDS);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        let main = agent.child.expect("a program");
+        let waited = Instant::now();
+        while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
+        let waited = Instant::now();
+        assert!(!agent.reloaded(main, Duration::from_secs(20)) && waited.elapsed() < Duration::from_secs(5), "an ended main process was waited for");
+        end(&mut agent);
     }
 
     /// E-7. An agent can be stopped at any moment of a stage or a switch; its workload ends with it. Whatever it left
