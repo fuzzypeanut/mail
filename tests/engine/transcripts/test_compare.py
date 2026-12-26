@@ -37,7 +37,8 @@ check("a list is compared as one value", differences({"a": [1, 2]}, {"a": [2, 1]
 def times(took=0.2, **changed):
     t = {"first_refused_new_sign_in": 2.3, "idle_session_closed": 0.1, "fetching_session_closed": 0.2, "appending_session_closed": 0.2}
     t.update(changed)
-    return {"E-16": {"seconds_from_the_verbs_invocation": t, "seconds_from_the_verbs_return": {k: 0.0 for k in t}, "the_verb_took_seconds": took}}
+    return {"E-16": {"seconds_from_the_verbs_invocation": t, "seconds_from_the_verbs_return": {k: 0.0 for k in t}, "the_verb_took_seconds": took,
+                     "last_proof_of_life_seconds_before_the_invocation": {"idle": 0.05, "fetching": 0.04, "appending": 0.03}}}
 access = "access-after-revoke"
 closed = {"observation": {"new_sign_in_refused": True, "sessions": "closed"}}
 def run(acceptance=None, **kw): return dict(closed, **({"acceptance": acceptance} if acceptance is not None else {}), **kw)
@@ -76,6 +77,21 @@ verdict, lines = judge(access, closed, run(times()), {}, None)
 check("a case for which nothing was decided fails and is not skipped", verdict == "FAIL" and "cannot be decided" in lines[-1])
 verdict, lines = judge(access, closed, run(times()), {}, "the target 'second' is not the oracle")
 check("an error about the binding fails the case with its text", verdict == "FAIL" and "the target 'second' is not the oracle" in lines[-1])
+
+# Evidence that the three sessions were alive when the verb was invoked: required of every target, the oracle included.
+def proofs(**changed):
+    a = times(); a["E-16"]["last_proof_of_life_seconds_before_the_invocation"].update(changed)
+    return a
+unproved = times(); del unproved["E-16"]["last_proof_of_life_seconds_before_the_invocation"]
+for name, acceptance in (("no proofs", unproved), ("a session without a proof", proofs(idle=None)), ("a proof older than half a second", proofs(fetching=0.501)),
+                         ("a proof after the invocation", proofs(appending=-0.01)), ("a proof that is not a number", proofs(idle=float("nan")))):
+    failed, lines = e16(acceptance, True)
+    check(f"times within the bound are no evidence without proof that the sessions were alive at the invocation: {name}", failed and lines[0].startswith("ACCEPTANCE E-16 FAIL") and "not valid" in lines[0])
+    check(f"the oracle's observation is not valid either: {name}", e16(acceptance, False)[0] and e16(acceptance, False)[1][0].startswith("ORACLE OBSERVATION invalid") and judge(access, closed, run(acceptance), {}, False)[0] == "FAIL")
+check("a proof of life exactly half a second before the invocation is accepted", not e16(proofs(idle=0.5, fetching=0.0), True)[0])
+check("a verb time that is no time fails every target", e16(times(took=float("nan")), True)[0] and e16(times(took=-1), False)[0])
+negative_from_return = times(); negative_from_return["E-16"]["seconds_from_the_verbs_return"]["idle_session_closed"] = -0.2
+check("a negative time from the verb's return is a fault of the measurement too", e16(negative_from_return, True)[0] and e16(negative_from_return, False)[0])
 
 # Which targets are bound. The exemption follows from identity: the oracle's name together with the oracle's adapter file.
 def refused(*a, **kw):

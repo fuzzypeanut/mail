@@ -39,6 +39,7 @@ named `mail-transcripts-<random>-*` and removed at the end.
 | [run.py](run.py) | Runs cases inside the client container and writes one result file per case. |
 | [compare.py](compare.py), [test_compare.py](test_compare.py) | The comparison, the E-16 acceptance check, the decision which targets it binds, and their self-test. |
 | [timing.py](timing.py), [test_timing.py](test_timing.py) | The timing of an access change from the invocation of the adapter's verb, and its self-test against made-up targets. |
+| [test_hardening.py](test_hardening.py) | Regression tests of three holes in that measurement and its gate: a session already closed at the invocation, access that comes back after a refusal, and values that are no times. |
 | [expected/](expected) | One file per case: the oracle's observation, and the information of the recording run. |
 | [differences.json](differences.json) | Differences approved for a target, each with its decision. Empty. |
 | [accounts.txt](accounts.txt) | The four synthetic accounts every adapter provisions. |
@@ -72,11 +73,32 @@ Every line a run prints for a case is one of these:
 **0093 E-16 (access ends within 5 seconds).** The cases `access-after-disable` and `access-after-revoke` open three
 sessions before the verb: one waits in IDLE, one fetches every 100 ms and one appends every 100 ms. The adapter's
 verb is then invoked. From that instant, on a monotonic clock and while the verb is still running, a fresh sign-in is
-tried every 100 ms until one is refused, and the three sessions are watched until the target ends them. Watching goes
-on until 8 seconds after the verb's return. A refusal or a closure is seen at most 100 ms late, and at once in IDLE.
+tried every 100 ms, and the three sessions are watched until the target ends them. Both go on until 8 seconds after
+the verb's return. A refusal or a closure is seen at most 100 ms late, and at once in IDLE.
 A sign-in counts as refused when its answer arrives, so a target that delays the answer to a failed sign-in is
 measured with that delay. A session counts as ended when the target says BYE or closes the connection, not when it
 only answers NO.
+
+**The three sessions are alive when the verb is invoked, and show it.** A session that had already ended must not
+count as ended by the verb. The verb is not invoked until each session has given a proof of life within the last
+250 ms: the fetching and the appending session by the answer to a command, the session in IDLE by something the
+target sent by itself (the appends go to the mailbox it has selected, so the target reports them to it). The
+proofs are read once more immediately before the invocation. The case fails, for every target, when a proof is then
+older than 500 ms, when one is missing, or when a session was seen closed before the invocation. The age of each
+proof is recorded with the times, and the comparison refuses times that come without it. A time from the
+invocation is never rounded up to zero. What this cannot show: a session that ends in the milliseconds between its
+last proof and the invocation (0 to 91 ms on the oracle), if it is not in IDLE, is seen only at its next command.
+A target must therefore report new messages to a session in IDLE (RFC 2177); one that does not fails these two
+cases with "no proof of life", not with a time.
+
+**The sign-ins are tried through the whole observation.** The first refusal does not end them. The time that
+counts, and the observation "a new sign-in is refused", is the refusal that still stands at the end: a sign-in
+accepted after a refusal resets it, and when the last answered sign-in was accepted, no sign-in counts as refused.
+The numbers of attempts, of refusals, of sign-ins accepted after a refusal and of attempts without an answer are
+recorded as information. The attempts follow one another, so a target that holds the answer to a failed sign-in
+is asked less often. The oracle holds it for 2 seconds and longer on repetition: in five runs of each case on
+2026-12-26 it answered 1 or 2 refusals per case, and in some a later attempt got no answer within its 6 seconds.
+Whether another sign-in would have been accepted while one was held is not seen.
 
 **The 5 seconds start when the verb is invoked, not when it returns.** The adapter has no way to say at which instant
 the change was durably committed, so the earliest instant it can have been is used. A verb that stalls for 30
@@ -93,6 +115,9 @@ and it would report all three origins. Nothing reads such a line today.
 - The **acceptance check** applies the bound: all four times from the invocation exist and none is above 5 seconds.
   A miss fails the case, even if the observation equals the oracle's. Missing times fail the case too: for a bound
   target there is no skip.
+- A **time** is a finite number that is not negative. NaN, an infinity, a negative number, a yes/no value or a text
+  in the place of a time fails the case for every target, the oracle included. So does a case without the proofs
+  that the sessions were alive, or with one older than 500 ms. These are faults of the measurement, not results.
 
 **Which targets are bound.** Every target except the oracle. The exemption is not something a target can ask for. It
 follows from identity, which [compare.py](compare.py) decides: the target's name is `oracle` (a fixed list in the

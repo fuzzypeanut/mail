@@ -20,8 +20,14 @@ the same bytes as this suite's own adapters/oracle.sh. An adapter that only take
 adapter's declaration (--bound-e16, from TARGET_BOUND_E16) decides nothing; it must agree: "true" for every target
 but the oracle, "false" for the oracle. Any other combination is an error that stops the run. For a bound target,
 missing times fail the case.
+
+A time is a finite number that is not negative. A value in the place of a time that is anything else (NaN, an
+infinity, a negative number, a yes/no value, a text) fails the case for every target, the oracle included: it is a
+fault of the measurement, and it is never read as a time within the bound. "No time" (null) stays what it was: the
+thing did not happen while observed. The same holds for the evidence that the three sessions were alive when the
+verb was invoked (timing.py): without it, or with a proof older than ALIVE_WITHIN, the case fails for every target.
 """
-import hashlib, json, os, sys
+import hashlib, json, math, os, sys
 
 def differences(expected, observed, path=""):
     """[(path, expected value, observed value)] for every place where two observations differ. Lists are one value."""
@@ -42,6 +48,9 @@ def approvals(listing, target):
     return out
 
 E16_BOUND = 5.0   # seconds, 0093 E-16
+ALIVE_WITHIN = 0.5   # seconds: the oldest proof of life before the invocation that is accepted (the same value as timing.ALIVE_WITHIN)
+ALIVE = "last_proof_of_life_seconds_before_the_invocation"
+SESSIONS = (("idle", "session in IDLE"), ("fetching", "fetching session"), ("appending", "appending session"))
 E16_CASES = ("access-after-disable", "access-after-revoke")
 E16_TIMES = (("first_refused_new_sign_in", "first refused new sign-in"), ("idle_session_closed", "session in IDLE closed"),
              ("fetching_session_closed", "fetching session closed"), ("appending_session_closed", "appending session closed"))
@@ -72,24 +81,46 @@ def e16_binding(target, declared, adapter, oracle_adapter=ORACLE_ADAPTER):
                          "Only the oracle is exempt, by its identity; every other adapter must declare true, and none can declare itself exempt")
     return True
 
+def is_time(t):
+    """A finite number that is not negative. NaN, the infinities, negative numbers and yes/no values are no times."""
+    return isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t >= 0
+
 def e16(acceptance, bound):
     """(failed, lines) for the times one access case measured from the INVOCATION of the verb, so that a verb which
     stalls counts its stall. With bound true this is the product acceptance check of 0093 E-16: every time must exist
     and be at most 5 seconds; missing times fail. With bound false (the oracle alone, see e16_binding) the same times
-    are an observation and cannot fail."""
+    are an observation, and a missing time or one above the bound cannot fail. For every target, a value that is no
+    time (is_time) and missing or stale evidence that the sessions were alive at the invocation fail."""
     part = (acceptance or {}).get("E-16")
     measured = part.get("seconds_from_the_verbs_invocation") if isinstance(part, dict) else None
     if not isinstance(measured, dict):
         if bound: return True, ["ACCEPTANCE E-16 FAIL: the case holds no times measured from the verb's invocation; missing evidence is a failure, not a skip"]
         return True, ["ORACLE OBSERVATION missing: the case holds no times measured from the verb's invocation"]
-    shown, missed = [], []
+    shown, missed, invalid = [], [], []
     for key, label in E16_TIMES:
         t = measured.get(key)
-        timed = isinstance(t, (int, float)) and not isinstance(t, bool)
-        shown.append(f"{label} after {t:.3f} s" if timed else f"{label}: not while observed")
-        if not timed or t > E16_BOUND: missed.append(label)
+        if t is None: shown.append(f"{label}: not while observed"); missed.append(label)
+        elif not is_time(t): shown.append(f"{label}: {t!r} is not a time"); invalid.append(f"{label} ({t!r})")
+        else:
+            shown.append(f"{label} after {t:.3f} s")
+            if t > E16_BOUND: missed.append(label)
     verb = part.get("the_verb_took_seconds")
-    took = f". The verb took {verb:.3f} s" if isinstance(verb, (int, float)) and not isinstance(verb, bool) else ""
+    took = f". The verb took {verb:.3f} s" if is_time(verb) else ""
+    if verb is not None and not is_time(verb): invalid.append(f"the time the verb took ({verb!r})")
+    after_return = part.get("seconds_from_the_verbs_return")
+    for key, label in E16_TIMES:
+        t = after_return.get(key) if isinstance(after_return, dict) else None
+        if t is not None and not is_time(t): invalid.append(f"{label}, from the verb's return ({t!r})")
+    proofs = part.get(ALIVE)
+    if not isinstance(proofs, dict): invalid.append("no evidence that the three sessions were alive when the verb was invoked")
+    else:
+        for key, label in SESSIONS:
+            t = proofs.get(key)
+            if not is_time(t): invalid.append(f"the last proof of life of the {label} before the invocation ({t!r})")
+            elif t > ALIVE_WITHIN: invalid.append(f"the {label} last proved to be alive {t:.3f} s before the invocation, more than {ALIVE_WITHIN:g} s")
+    if invalid:
+        head = f"ACCEPTANCE E-16 FAIL (bound {E16_BOUND:g} s from the verb's invocation)" if bound else "ORACLE OBSERVATION invalid"
+        return True, [f"{head}, the measurement is not valid: {'; '.join(invalid)}. Measured from the invocation: {'; '.join(shown)}{took}"]
     if bound:
         if missed: return True, [f"ACCEPTANCE E-16 FAIL (bound {E16_BOUND:g} s from the verb's invocation), not met by: {', '.join(missed)}. Measured from the invocation: {'; '.join(shown)}{took}"]
         return False, [f"ACCEPTANCE E-16 PASS (bound {E16_BOUND:g} s from the verb's invocation). Measured from the invocation: {'; '.join(shown)}{took}"]
