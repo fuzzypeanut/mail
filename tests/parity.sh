@@ -21,6 +21,8 @@ run /mail/tools/parity/test_conformance.py
 echo "PASS conformance self-tests: a listener beyond its profile and a cut reference transcript are refused"
 run /mail/tools/parity/test_engine_licences.py
 echo "PASS licence inventory self-tests: an image that differs from the baseline pins is refused"
+run /mail/tools/parity/test_fetch_metadata.py
+echo "PASS metadata download self-tests: a briefly unavailable server is asked again, a wrong hash or a missing file never"
 run /mail/tools/parity/check.py /mail --completion-gate
 # MAIL-0072-02: synthetic native transcripts against the real profiles. Each refused fixture must be refused with the
 # error named here, so that it cannot be refused for another reason (a changed format, say) and hide a gap.
