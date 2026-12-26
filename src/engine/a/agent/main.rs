@@ -185,6 +185,8 @@ struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads:
     /// What a switch that is under way gives the program if it takes the revision.
     offered: u64,
     lapses: u64,
+    /// When the program was last started, on the clock of the lease.
+    started: u64,
     /// The pipe to the process that stops the program when the lease is over, and that process.
     watch: Option<Watch>,
     /// That process is gone, or can not be told: the program may not run.
@@ -197,6 +199,8 @@ fn monotonic_ms() -> u64 {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now); }
     now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
 }
+/// How long after its start a program may answer its reload command with a failure that says nothing about the revision.
+const SETTLES_MS: u64 = 3_000;
 /// A lease with less than this left is over for the agent: the watcher may be ending the program already.
 const LEASE_MARGIN_MS: u64 = 50;
 
@@ -449,7 +453,7 @@ impl Agent {
     fn start(&mut self) -> bool {
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
-            Ok(child) => { self.child = Some(child.id()); self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
+            Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
             Err(error) => { log(&format!("{} could not be started: {error}", self.program.name)); false }
         }
     }
@@ -494,8 +498,22 @@ impl Agent {
     fn reload(&mut self) -> bool {
         let Some(child) = self.child else { return false };
         self.reads += 1;
+        // A program that was started a moment ago and has a port to wait for is given until it takes connections
+        // there, for at most `SETTLES_MS` since its start: signalled while it still loads, it starts no new workers.
+        if let Some(port) = self.program.ready {
+            while monotonic_ms() < self.started + SETTLES_MS && alive(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         match self.program.reload {
-            Some(command) => fixed(command, ("", ""), false).is_some_and(|(done, _)| done),
+            // A program that was started a moment ago may not take the command yet (Postfix answers "not running"
+            // until its master holds its lock). That is no refusal of the revision: it is asked again until the
+            // program has had `SETTLES_MS` since its start.
+            Some(command) => loop {
+                if fixed(command, ("", ""), false).is_some_and(|(done, _)| done) { break true }
+                if monotonic_ms() >= self.started + SETTLES_MS || !alive(child) { break false }
+                std::thread::sleep(Duration::from_millis(200));
+            },
             None => self.reloaded(child, RELOADED_WITHIN),
         }
     }
@@ -790,7 +808,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, watch: Some(watch), alone: false };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     agent.begin()?;
@@ -891,7 +909,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, watch: None, alone: false }
+        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, watch: None, alone: false }
     }
     /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
     fn watched(program: &'static Program) -> Agent {
@@ -1037,6 +1055,33 @@ mod tests {
         }
         println!("LEASE stopped {stopped_after} ms after the last renewal; with the agent doing nothing {hung_after} ms; lease {} ms, time to stop {} ms, bound {bound} ms", wire::LEASE_MS, wire::STOPS_WITHIN_MS);
         let _ = agent.reap();
+        end(&mut agent);
+    }
+
+    /// A switch that reaches a program a moment after it was started (an agent that came back, started its program for
+    /// a renewal, and is asked to switch at once) is not refused because the program does not take its reload command
+    /// yet: seen on the hosted runner with Postfix, where Mail's one attempt then left the revision pending.
+    #[test]
+    fn a_program_that_was_just_started_is_given_time_before_its_reload_counts_as_a_refusal() {
+        let _one = one();
+        // The reload command fails for the first second after the start, as Postfix's does until its master is up.
+        const LATE: Program = Program { name: "late", start: &["sh", "-c", "sleep 1; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None };
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = volume_of(&LATE);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        assert!(!Path::new("/tmp/fp-agent-test-late/up").exists(), "the stand-in was ready before the switch was asked");
+        agent.switch(2, &hash('2')).expect("the switch waits for a program that was just started");
+        assert_eq!(numbers(&agent.state()), (Some(2), Some(2)));
+        // A reload that fails once the program has had its time is a refusal, as before.
+        fs::remove_file("/tmp/fp-agent-test-late/up").expect("the stand-in's sign");
+        let (third, more) = files(&[("main.cf", "a = 3\n")]);
+        agent.stage(3, &hash('3'), &more, &third).expect("staged");
+        while monotonic_ms() < agent.started + SETTLES_MS { std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(agent.switch(3, &hash('3')), Err(Why::NotRestored), "the reload fails for the revision before as well, so what runs is not known");
         end(&mut agent);
     }
 
@@ -1201,7 +1246,7 @@ mod tests {
             reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
-            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, watch: None, alone: false };
+            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, watch: None, alone: false };
             next.begin().expect("the agent starts");
             // An agent that just started holds no lease, and its program does not run. Mail renews what the link names;
             // if the program does not take that, the link is back on the one before, and Mail renews that.
