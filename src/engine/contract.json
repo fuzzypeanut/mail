@@ -1,6 +1,6 @@
 {
  "interface": "org.fuzzypeanut.mail.engine",
- "version": "1.0.0",
+ "version": "1.1.0",
  "about": "PRD 0093, 'One interface'. Internal to Mail (owner decision 11); not a platform capability. The Rust trait engine::Engine is the same definition in code, and a test holds the two together. A change to this file needs a new version.",
  "rules": [
   "No engine is the default. An engine is operator configuration, never one of the settings levels.",
@@ -27,7 +27,8 @@
   "unknown_recipient",
   "sender_not_owned",
   "deferred",
-  "unavailable"
+  "unavailable",
+  "too_large"
  ],
  "operations": [
   {

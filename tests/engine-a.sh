@@ -168,6 +168,14 @@ bash "$harness" start filter
 smoke receive-in-each-organization >/dev/null
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the filter came back"
 echo "PASS with the filter back, mail is delivered again and nothing is queued"
+# The resolver taken away (review of the renderer, second pass, 2026-12-26; written and NOT yet run when it was added):
+# ordinary mail must be deferred, not filed in Junk, and be delivered to the inbox again when the resolver is back.
+bash "$harness" stop resolver
+smoke without-the-resolver-mail-is-deferred
+bash "$harness" start resolver
+smoke receive-in-each-organization signed-peer-mail-reaches-the-inbox >/dev/null
+left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the resolver came back"
+echo "PASS without the resolver ordinary mail is deferred with a temporary error and filed nowhere; with it back, mail is delivered to the inbox again"
 bash "$harness" kill all
 smoke receive-in-each-organization
 bash "$harness" running >/dev/null

@@ -4,7 +4,11 @@ if anyof (
   "pest@xn--bcher-kva.test",
   "pest@bücher.test"
  ],
- allof (exists "from", not address :matches :domain "from" "*"),
+ allof (exists "from", not address :matches :domain "from" "*", header :matches "from" [
+  "*pest@xn--bcher-kva.test*",
+  "*pest@bücher.test*",
+  "*pest@bÜcher.test*"
+ ]),
  address :contains :domain "from" ["。", "．", "｡"]
 ) {
  addflag "$fp_blocked_personal";

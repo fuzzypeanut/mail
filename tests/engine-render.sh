@@ -8,7 +8,7 @@
 # src/engine/a/render (docker build --target test .) hold those trees byte for byte to what the renderer writes, so a
 # tree that passes here is what Mail renders for those settings.
 #
-# No mail service is started. Each program's own checker reads the tree at the path the deployment definitions mount
+# No program takes mail, and none is started but the filter, alone, for the lookups below. Each program's own checker reads the tree at the path the deployment definitions mount
 # (/revision/current/<program>), in the pinned image, as the user and with the capabilities of the hardening profile
 # (deploy/engine-a/hardening.json), with a read-only root file system and no network at all: nothing is published and
 # nothing is reachable. The TLS key and certificate are test material made for the run and discarded with it; each
@@ -26,8 +26,12 @@
 #   Rspamd    rspamadm configtest accepts the file; configdump -m names as enabled only the modules the template turns
 #             on (the SPF, DKIM and DMARC checks, and DKIM signing where a key is named), and none that the
 #             allow-list keeps off, among them the module that runs the program's bundled rules
+#   Lookups   the filter itself, started alone on a loopback interface with the harness's test resolver beside it: a
+#             zone whose lookups the resolver fails is scored, the loss of the resolver defers every message, and
+#             the filter decides as before when the resolver is back
 #
 # The host needs only Docker and bash. Linux AMD64 only. Containers are named mail-render-* and removed on exit.
+# Nothing here uses a Docker network: the filter and the test resolver share one container's loopback interface.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
@@ -41,7 +45,7 @@ fixtures=tests/engine/render-fixtures
 work=$(mktemp -d)
 run=mail-render-$$
 cleanup() {
-  docker rm -f "$run-postfix" "$run-dovecot" "$run-rspamd" >/dev/null 2>&1 || true
+  docker rm -f "$run-postfix" "$run-dovecot" "$run-rspamd" "$run-resolver" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -238,4 +242,73 @@ docker run "${hardened[@]}" --name "$run-dovecot" --user 1000:1000 -e HOME=/tmp 
   ' >"$work/matching.txt" 2>&1 || { cat "$work/matching.txt" >&2; fail "the pinned store does not match blocked senders as the match table says"; }
 differences=$(grep -c -v -E '^[0-9]+ [0-9]+ (blocks junk|passes inbox)$' "$matching/table.txt" || true)
 echo "PASS blocked senders: the pinned store files what Mail's matching blocks ($(tail -1 "$work/matching.txt"); $differences cases are differences the table names)"
-echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network and without starting mail service"
+# ---- Lookups: the loss of the resolver against one domain's failed lookup (PRD 0093, Order, step 8, second review).
+# The pinned filter runs alone with the rendered configuration of the two-organization fixture, in a container with
+# no network but its own loopback interface. The one change to the rendered file is the resolver's address, which
+# becomes that loopback address; the test fails if anything else differs. The test resolver of the harness
+# (tests/engine-a/dns.py: synthetic zones only, no upstream) is put into the same network namespace and taken out
+# again. The filter is asked about two messages as a sending server at the peer's address would hand them over:
+#   the resolver answers        mail the peer's records allow is passed; mail of a zone whose every query the
+#                               resolver answers with "server failure" is marked, by the weights of the score table
+#   the resolver is gone        both are deferred (the filter's "soft reject", which the transport turns into a
+#                               temporary error to the sender), and neither is marked or passed
+#   the resolver is back        as at first
+lk=$work/lookups
+mkdir -p "$lk/rspamd" "$lk/dns" "$lk/mail" "$lk/dkim"
+sed 's/^    nameserver = \["[0-9a-f.:]*"\];$/    nameserver = ["127.0.0.1"];/' "$fixtures/two-organizations/expected/rspamd/rspamd.conf" >"$lk/rspamd/rspamd.conf"
+[ "$(diff "$fixtures/two-organizations/expected/rspamd/rspamd.conf" "$lk/rspamd/rspamd.conf" | grep -c '^[<>]')" = 2 ] && grep -qx '    nameserver = \["127.0.0.1"\];' "$lk/rspamd/rspamd.conf" \
+  || fail "lookups: the resolver's address is not the one line that differs from the rendered file"
+cat >"$lk/dns/zone.json" <<'ZONE'
+{"zones": ["example.test", "second.test", "peer.test", "unreachable.test"], "failing": ["unreachable.test"], "records": {
+ "peer.test": {"MX": [[10, "mx.peer.test"]], "TXT": ["v=spf1 ip4:192.0.2.25 -all"]},
+ "mx.peer.test": {"A": ["192.0.2.25"], "TXT": ["v=spf1 ip4:192.0.2.25 -all"]},
+ "_dmarc.peer.test": {"TXT": ["v=DMARC1; p=reject"]},
+ "unreachable.test": {"TXT": ["v=spf1 -all"]}}}
+ZONE
+: >"$lk/dns/queries.log"
+for name in peer unreachable; do
+  printf 'From: Sender <billing@%s.test>\r\nTo: <noah@second.test>\r\nSubject: lookups %s\r\nMessage-ID: <lookups-%s@%s.test>\r\nDate: Sat, 26 Dec 2026 10:00:00 +0000\r\n\r\nSynthetic.\r\n' "$name" "$name" "$name" "$name" >"$lk/mail/$name.eml"
+done
+chmod -R a+rwX "$lk"
+docker run -d "${hardened[@]}" --name "$run-rspamd" --user 11333:11333 --tmpfs /var/lib/rspamd:size=64m,mode=0750,uid=11333,gid=11333 \
+  -v "$lk/rspamd:/revision/current/rspamd:ro" -v "$lk/dkim:/secrets/dkim:ro" -v "$lk/mail:/mail:ro" --entrypoint /bin/sh "$rspamd" \
+  -c 'exec rspamd -f -c /revision/current/rspamd/rspamd.conf' >/dev/null
+resolver_up() {
+  docker run -d --rm --platform "$platform" --name "$run-resolver" --network "container:$run-rspamd" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --user "$(id -u):$(id -g)" -v "$PWD/tests/engine-a/dns.py:/dns.py:ro" -v "$lk/dns:/zone" "$python" python -I -B /dns.py /zone/zone.json /zone/queries.log 127.0.0.1 >/dev/null
+}
+# What the filter decides for one message and how long it took: "ACTION SECONDS SYMBOL..." in the program's own words.
+scan() {
+  local started=$SECONDS out
+  out=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test -F "billing@$1.test" -r noah@second.test "/mail/$1.eml" 2>&1) || true
+  echo "$(echo "$out" | sed -n 's/^Action: //p' | tr ' ' '-') $((SECONDS - started)) $(echo "$out" | sed -n 's/^Symbol: \([A-Z_]*\) (\([0-9.]*\)).*\[\(.*\)\]$/\1=\2[\3]/p; s/^Symbol: \([A-Z_]*\) (\([0-9.]*\))$/\1=\2/p' | tr '\n' ' ')"
+}
+verdict() { # verdict PHASE MESSAGE ACTION MOST-SECONDS PATTERN...: the filter's answer, which must be this one
+  local phase=$1 message=$2 action=$3 most=$4 got pattern
+  got=$(scan "$message")
+  echo "$phase $message: $got" >>"$lk/verdicts.txt"
+  [ "${got%% *}" = "$action" ] || { cat "$lk/verdicts.txt" >&2; docker logs "$run-rspamd" 2>&1 | tail -20 >&2; fail "lookups, $phase: the filter answers \"${got%% *}\" for the $message message, not \"$action\""; }
+  set -- "${@:5}"
+  for pattern in "$@"; do case " $got " in *" $pattern"*) ;; *) cat "$lk/verdicts.txt" >&2; fail "lookups, $phase: the $message message has no $pattern" ;; esac; done
+  local took=${got#* }; took=${took%% *}
+  [ "$took" -le "$most" ] || fail "lookups, $phase: the $message message took $took seconds"
+}
+resolver_up
+# The filter and the resolver are up when the peer's message is passed; until then every answer is a deferral or none.
+for _ in 1 2 3 4 5 6 7 8 9 10; do case $(scan peer) in no-action*) break ;; esac; sleep 1; done
+verdict answering peer no-action 2 "R_SPF_ALLOW=0.00" "DMARC_POLICY_ALLOW=0.00"
+verdict answering unreachable add-header 2 "R_SPF_DNSFAIL=3.00" "ARC_DNSFAIL=8.00[unreachable.test : server fail]"
+grep -q '"name": "unreachable.test", "rcode": "SERVFAIL"' "$lk/dns/queries.log" && grep -q '"name": "_dmarc.unreachable.test", "rcode": "SERVFAIL"' "$lk/dns/queries.log" \
+  || fail "lookups: the test resolver did not answer the lookups for unreachable.test with a server failure"
+docker rm -f "$run-resolver" >/dev/null
+asked=$(wc -l <"$lk/dns/queries.log")
+for message in peer peer unreachable; do verdict gone "$message" soft-reject 6; done
+[ "$(wc -l <"$lk/dns/queries.log")" = "$asked" ] || fail "lookups: something answered while the resolver was gone"
+if grep -E '^gone .*: (no-action|add-header|reject|greylist)' "$lk/verdicts.txt" >&2; then fail "lookups: mail was passed or marked while the resolver was gone"; fi
+resolver_up
+for _ in 1 2 3 4 5; do case $(scan peer) in no-action*) break ;; esac; sleep 1; done
+verdict back peer no-action 2 "R_SPF_ALLOW=0.00" "DMARC_POLICY_ALLOW=0.00"
+verdict back unreachable add-header 2 "R_SPF_DNSFAIL=3.00" "ARC_DNSFAIL=8.00[unreachable.test : server fail]"
+docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
+echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
+echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network and without taking mail"

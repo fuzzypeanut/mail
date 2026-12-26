@@ -2,7 +2,8 @@
 
 Test code only. It starts the three Engine A workloads from the generated Compose definition, next to a synthetic
 peer mail server and a test resolver, on one internal Docker network, runs eleven smoke cases and takes everything
-down again. The workloads run the revision that Mail's renderer returns for a settings fixture, and then (piece 8c)
+down again. (A further case, `without-the-resolver-mail-is-deferred`, and the runner's lines that stop and start the
+test resolver for it were written on 2026-12-26 and have not been run.) The workloads run the revision that Mail's renderer returns for a settings fixture, and then (piece 8c)
 the revisions that Mail's own Engine A adapter renders and the agents stage. `bash tests/engine-a.sh` is the runner. Linux AMD64 only.
 
 **What it is not.** It is not the first-slice transcript suite (E-9 to E-23): the smoke cases show that the harness
