@@ -1,0 +1,20 @@
+{
+ "about": "A filter uploaded over ManageSieve files a matching message into a folder and not into the inbox. A filter that asks for an extension which runs a program is refused (0072 D-7).",
+ "case": "sieve-fileinto",
+ "information_at_recording": {},
+ "observation": {
+  "activate": "OK",
+  "copies_in_folder": 1,
+  "copies_in_inbox": 0,
+  "delivery": {
+   "code": 250,
+   "stage": "end-of-data"
+  },
+  "offers_sieve": true,
+  "offers_starttls": true,
+  "sign_in": "OK",
+  "starttls": "OK",
+  "upload": "OK",
+  "upload_with_program_extension": "NO"
+ }
+}

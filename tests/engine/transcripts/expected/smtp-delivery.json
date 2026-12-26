@@ -1,0 +1,16 @@
+{
+ "about": "A message from an outside peer to a hosted address is accepted and is in the mailbox once. A message to an address that does not exist in the hosted domain is refused during the session.",
+ "case": "smtp-delivery",
+ "information_at_recording": {},
+ "observation": {
+  "copies_in_inbox": 1,
+  "hosted_recipient": {
+   "code": 250,
+   "stage": "end-of-data"
+  },
+  "unknown_recipient": {
+   "code": 550,
+   "stage": "rcpt"
+  }
+ }
+}

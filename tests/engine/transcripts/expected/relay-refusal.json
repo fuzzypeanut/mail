@@ -1,0 +1,53 @@
+{
+ "about": "An outside client cannot make the target send to another domain (0093 E-18): plain, percent, bang, quoted local part, source route, null sender, forged local sender, a second @, and after a failed sign-in on the submission port. Nothing for that domain is in the queue afterwards.",
+ "case": "relay-refusal",
+ "information_at_recording": {},
+ "observation": {
+  "after-failed-sign-in": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "bang": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "forged-local-sender": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "null-sender": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "percent": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "plain": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "queued_for_the_other_domain": 0,
+  "quoted-local-part": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "second-at": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  },
+  "source-route": {
+   "accepted": false,
+   "code": 554,
+   "stage": "rcpt"
+  }
+ }
+}
