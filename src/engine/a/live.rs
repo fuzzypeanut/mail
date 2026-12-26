@@ -704,10 +704,14 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     assert_eq!(cache(&db, account.id).await, before, "Mail's cache changed while the engine was stopped");
     let down_for = down.elapsed();
 
-    // 7. Mail looks again (`keeping`), puts its revision in force, and the client goes on by itself: the same
-    // messages under the same identifiers, mail that arrives afterwards, and the message that waited, once.
+    // 7. Mail renews its revision again, and the client goes on by itself: the same messages under the same
+    // identifiers, mail that arrives afterwards, and the message that waited, once. The stop above took the renewed
+    // revision away by hand, where the adapter does it only inside a switch that it then finishes as a pending
+    // revision; with nothing pending the adapter has nothing to finish (`ready`), so the case gives back exactly
+    // what it took, as a switch does that changed nothing (`Binding::switch`). The renewals start the programs.
     let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
     let returning = Instant::now();
+    engine.binding.grant(renewed.0, &renewed.1);
     prepared(&engine).await;
     while programs(&engine.binding).await != [Some(true); 3] {
         assert!(returning.elapsed() < Duration::from_secs(120), "the programs do not run again: {:?}", programs(&engine.binding).await);
