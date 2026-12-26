@@ -932,9 +932,12 @@ async fn stressed(engine: &Arc<EngineA>, address: &'static str, secret: &Credent
 ///   configuration  the store's own configuration file changes (the connections a member may hold), so the store
 ///                  must be made to read it again
 ///   kill           as "configuration", and the store's workload is killed with SIGKILL while a revision is put in force
+///   withdrawals    each revision takes a mailbox away again: a file the store reads at each use loses a line, so the
+///                  agent ends the store's process that answers sign-ins and lookups instead of waiting for the clock
 ///
-/// No acknowledged message may be missing in any of them. In "files" none may be in the mailbox twice, and the store
-/// may not be made to read its configuration again: the agent puts such a revision in force by the link.
+/// No acknowledged message may be missing in any of them. In "files" and "withdrawals" none may be in the mailbox
+/// twice, and the store may not be made to read its configuration again: the agent puts such a revision in force by
+/// the link. ("files" has both kinds: a mailbox that is added only adds lines, a blocked sender that changes takes one away.)
 /// In "configuration" and "kill" the copies are counted and reported and NOT refused, because they are there: the
 /// pinned store, made to read its configuration, ends its delivery processes at once, and one that has stored its
 /// message answers the transport with a temporary error ("Server shutting down (unfinished DATA command)"); a store
@@ -957,11 +960,13 @@ async fn store_revisions_switched_under_load_lose_nothing_and_deliver_nothing_tw
     let files: Vec<Revision> = (1..=changes).map(|step| render(step.div_ceil(2), step / 2, 50)).collect();
     let configuration: Vec<Revision> = (1..=changes).map(|step| render(changes.div_ceil(2), changes / 2, 50 - step % 2)).collect();
     let killed: Vec<Revision> = (1..=4).map(|step| render(changes.div_ceil(2), changes / 2, 40 - step)).collect();
-    for (name, revisions) in [("files", &files), ("configuration", &configuration), ("kill", &killed)] {
-        let mut before = if name == "files" { &first } else if name == "configuration" { files.last().expect("a revision") } else { configuration.last().expect("a revision") };
+    // Each takes a mailbox away again, and nothing else: the agent ends the store's process that answers lookups.
+    let withdrawals: Vec<Revision> = (1..=changes.div_ceil(2)).map(|step| render(changes.div_ceil(2) - step, changes / 2, 36)).collect();
+    for (name, revisions) in [("files", &files), ("configuration", &configuration), ("kill", &killed), ("withdrawals", &withdrawals)] {
+        let mut before = match name { "files" => &first, "configuration" => files.last().expect("a revision"), "kill" => configuration.last().expect("a revision"), _ => killed.last().expect("a revision") };
         for revision in revisions {
             assert_ne!(revision.hash_of(Program::Dovecot), before.hash_of(Program::Dovecot), "{name}: a revision does not change the store's part");
-            if name != "files" { assert!(revision.hash_of(Program::Postfix) == before.hash_of(Program::Postfix) && revision.hash_of(Program::Rspamd) == before.hash_of(Program::Rspamd), "{name}: another part changes") }
+            if name != "files" && name != "withdrawals" { assert!(revision.hash_of(Program::Postfix) == before.hash_of(Program::Postfix) && revision.hash_of(Program::Rspamd) == before.hash_of(Program::Rspamd), "{name}: another part changes") }
             before = revision;
         }
     }
@@ -969,12 +974,15 @@ async fn store_revisions_switched_under_load_lose_nothing_and_deliver_nothing_tw
     found["files"] = stressed(&engine, address, &secret, &mut number, &files, &[]).await;
     found["configuration"] = stressed(&engine, address, &secret, &mut number, &configuration, &[]).await;
     found["kill"] = stressed(&engine, address, &secret, &mut number, &killed, &[1, 3]).await;
+    found["withdrawals"] = stressed(&engine, address, &secret, &mut number, &withdrawals, &[]).await;
     result("store-stress", &found);
-    for burst in ["files", "configuration", "kill"] { assert_eq!(found[burst]["missing"], 0, "{burst}: an acknowledged message is missing: {found}"); }
-    for burst in ["files", "configuration"] { assert_eq!(found[burst]["lapses"], json!([0, 0, 0]), "{burst}: a program was stopped for its lease although Mail renewed: {found}"); }
+    for burst in ["files", "configuration", "kill", "withdrawals"] { assert_eq!(found[burst]["missing"], 0, "{burst}: an acknowledged message is missing: {found}"); }
+    for burst in ["files", "configuration", "withdrawals"] { assert_eq!(found[burst]["lapses"], json!([0, 0, 0]), "{burst}: a program was stopped for its lease although Mail renewed: {found}"); }
     assert_eq!(found["files"]["deliveredTwice"], 0, "files: a message is in the mailbox twice: {found}");
     assert_eq!(found["files"]["reloads"]["store"], 0, "a change to files the store reads at each use made it read its configuration again");
     assert_eq!(found["configuration"]["reloads"]["store"], changes, "the store's own configuration changed: it must be made to read it");
+    assert_eq!(found["withdrawals"]["deliveredTwice"], 0, "withdrawals: a message is in the mailbox twice: {found}");
+    assert_eq!(found["withdrawals"]["reloads"]["store"], 0, "a mailbox that was taken away made the store read its configuration again: {found}");
 }
 
 /// Finding C of the review of PR 46, the rest of it. A revocation that arrives while another change holds the
