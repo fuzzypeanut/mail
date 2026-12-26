@@ -27,6 +27,8 @@ docker run --rm --network none -v "$suite:/suite:ro" "$python" python -I -B /sui
 echo "PASS comparison self-tests"
 docker run --rm --network none -v "$suite:/suite:ro" "$python" python -I -B /suite/test_timing.py
 echo "PASS timing self-tests"
+docker run --rm --network none -v "$suite:/suite:ro" "$python" python -I -B /suite/test_hardening.py
+echo "PASS hardening regression tests"
 adapter_file=$(realpath -e -- "$adapter")
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/mail-transcripts.XXXXXXXX")
