@@ -9,6 +9,9 @@
 #   bash tests/engine-a.sh --measure   also measures Postfix with each of its five capabilities removed (about 3 minutes)
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
 #                                      smoke cases there, with test-only pods and policies (tests/engine-a/helm.sh)
+#   bash tests/engine-a.sh --helm-only  the K3s leg without the cases on Compose: the rendering and the start of the harness, then
+#                                      the chart on the K3s node, then the isolation check. With the first form in
+#                                      another run it covers what --helm covers in one (CI: the jobs engine and engine-k3s)
 #   bash tests/engine-a.sh --keep      leaves the harness running, also after a failure, and says how to stop it
 #   ENGINE_A_FIXTURE=NAME              the settings fixture to render (tests/engine/render-fixtures/NAME, which must
 #                                      have an accounts.txt; default two-organizations)
@@ -27,15 +30,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-measure= helm= keep=
+measure= helm= keep= only=
 for argument in "$@"; do
   case $argument in
     --measure) measure=1 ;;
     --helm) helm=1 ;;
+    --helm-only) helm=1 only=1 ;;
     --keep) keep=1 ;;
-    *) echo "usage: bash tests/engine-a.sh [--measure] [--helm] [--keep]" >&2; exit 2 ;;
+    *) echo "usage: bash tests/engine-a.sh [--measure] [--helm | --helm-only] [--keep]" >&2; exit 2 ;;
   esac
 done
+[ -z "$only" ] || [ -z "$measure" ] || { echo "FAIL --measure measures on Compose, whose cases --helm-only leaves out" >&2; exit 2; }
 harness=tests/engine-a/harness.sh
 fixture=${ENGINE_A_FIXTURE:-two-organizations}
 [[ $fixture =~ ^[a-z0-9-]+$ ]] && [ -f "tests/engine/render-fixtures/$fixture/settings.json" ] || { echo "FAIL no settings fixture named $fixture" >&2; exit 2; }
@@ -72,8 +77,15 @@ smoke() { # the smoke cases, or the ones named, in a client container on the tes
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B /harness/smoke.py "$@"
 }
 
+# With --helm-only the cases on Compose are another run's (in CI the job engine; this run is the job engine-k3s): the
+# self-tests, the refusals before start, the smoke cases, the lease cases and Mail's live cases are left out, and what
+# the K3s leg stands on is kept: the rendering, the start of the harness with its admission and hardening checks, and
+# the isolation check at the end. The lines left out stand between an "if" and its "fi" without indentation, so that
+# the cases which other branches add there join without a conflict.
+if [ -z "$only" ]; then
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tests/engine-a/test_harness.py
 echo "PASS harness self-tests: the test resolver answers only for its zones, the DKIM verifier refuses a changed message and takes what the signer signed, and a revision outside the harness's limits is refused"
+fi
 
 # The revision under test: what Mail's renderer returns for the settings fixture, written by the test entry point
 # with the modes the renderer gives (git keeps no 0640, so the checked-in expected tree is not what is staged; it
@@ -96,6 +108,7 @@ else
 fi
 export ENGINE_A_REVISION
 
+if [ -z "$only" ]; then   # the refusals before start, to the matching "fi" (not indented, see above)
 # Before anything runs: a definition or a revision that is not what the lock, the profile and the mounts allow is
 # refused, and no workload, volume or network of the engine is left behind.
 number=0
@@ -139,11 +152,13 @@ changed; sed -i 's|/secrets/tls/key.pem|/secrets/dkim/key.pem|' "$work/revision/
 refused "which is not in the operator secret this workload mounts" "ENGINE_A_REVISION=$work/revision"
 rm -rf "$work/revision"
 echo "PASS refused before any workload or volume of the engine existed: an image with another digest, an image by tag, an image from another repository, a published port, an added capability, a host path, an operator secret mounted for writing, and a revision that reads a key from inside the revision, that holds key material, or that reads another workload's secret (E-3, E-20, E-23)"
+fi   # the refusals before start
 
 # The harness with the revision under test.
 started=1
 bash "$harness" up
 echo "PASS the three Engine A workloads run from the generated Compose definition, after admission and the hardening check, with the Postfix image built from the pinned inputs, pushed to the registry inside the test network and recorded for this run"
+if [ -z "$only" ]; then   # the cases on Compose, to the matching "fi" (not indented, see above)
 smoke
 # What the filter decided, from its own log: the cause of the filing, and that the signed message was checked and
 # not merely unseen (owner decision 12; the score table is in PRD 0093, order step 8).
@@ -304,14 +319,20 @@ bash "$harness" kill all
 bash "$harness" control
 bash "$harness" profile >/dev/null
 echo "PASS after SIGKILL of all three workloads each agent starts its program again with the revision Mail put in force, and reports it; the hardening profile still holds"
+fi   # the cases on Compose
 if [ -n "$helm" ]; then bash tests/engine-a/helm.sh; fi
 bash "$harness" isolation
 
 if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   mkdir -p "$ENGINE_A_EVIDENCE"
-  cp "$work/state/record.json" "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
+  cp "$work/state/record.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
+  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$ENGINE_A_EVIDENCE/"
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+if [ -n "$only" ]; then
+  echo "PASS the Engine A harness, the K3s leg alone: the 11 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+else
+  echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+fi
