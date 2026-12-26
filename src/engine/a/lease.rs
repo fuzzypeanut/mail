@@ -55,6 +55,9 @@ struct State {
     /// The withdrawals of access that were asked for and are not confirmed.
     owed: BTreeSet<String>,
     seen: [Held; 3],
+    /// When Mail sent the last renewal each agent took: the agent counts the lease from the connection that carried
+    /// it, which is not earlier, so the lease it gave is not over before this plus `wire::LEASE_MS`.
+    renewed: [Option<std::time::Instant>; 3],
     stopped: bool,
 }
 
@@ -69,7 +72,7 @@ fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Prog
 
 impl Lease {
     pub fn new() -> Arc<Lease> {
-        Arc::new(Lease { state: Mutex::new(State { generation: 0, revision: None, owed: BTreeSet::new(), seen: [Held::Unknown; 3], stopped: false }), changed: Arc::new(Notify::new()),
+        Arc::new(Lease { state: Mutex::new(State { generation: 0, revision: None, owed: BTreeSet::new(), seen: [Held::Unknown; 3], renewed: [None; 3], stopped: false }), changed: Arc::new(Notify::new()),
             keeping: AtomicBool::new(false) })
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
@@ -133,8 +136,12 @@ impl Lease {
         Leases { revision: state.revision.as_ref().map(|(revision, _)| *revision), withdrawals_owed: state.owed.len(), transport: state.seen[0], store: state.seen[1], filter: state.seen[2] }
     }
 
+    /// When the last renewal that each agent took was sent (transport, store, filter).
+    pub fn renewed(&self) -> [Option<std::time::Instant>; 3] { self.state().renewed }
+
     /// One renewal of the revision in force at one agent, if Mail renews at all now.
     pub(super) async fn renew(&self, link: &Link, program: Program) -> Held {
+        let sent = std::time::Instant::now();
         let held = match self.renewable() {
             None => Held::Withheld,
             Some((generation, revision, hash)) => {
@@ -148,6 +155,7 @@ impl Lease {
                 }
             }
         };
+        if held == Held::Renewed { self.state().renewed[slot(program)] = Some(sent); }
         self.saw(program, held);
         held
     }
