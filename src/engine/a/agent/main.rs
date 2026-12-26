@@ -498,6 +498,13 @@ impl Agent {
     fn reload(&mut self) -> bool {
         let Some(child) = self.child else { return false };
         self.reads += 1;
+        // A program that was started a moment ago and has a port to wait for is given until it takes connections
+        // there, for at most `SETTLES_MS` since its start: signalled while it still loads, it starts no new workers.
+        if let Some(port) = self.program.ready {
+            while monotonic_ms() < self.started + SETTLES_MS && alive(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         match self.program.reload {
             // A program that was started a moment ago may not take the command yet (Postfix answers "not running"
             // until its master holds its lock). That is no refusal of the revision: it is asked again until the
