@@ -367,6 +367,15 @@ Review of pull request 50, item 3. Provisional and in the harness only. The caus
 - **The regression case** (`store_revisions_switched_under_load_lose_nothing_and_deliver_nothing_twice`, in `tests/engine-a.sh`) requires no loss anywhere, and no copy and no reload for the first kind of change. For the other two it counts and reports the copies and does not fail on them. That is a record of an open defect, not a pass.
 - **Not checked.** K3s. Two revisions of the same size inside one second against the real store (the agent's unit test covers the agent's part on a stand-in). That a compiled Sieve script is never taken for newer than a script the agent has just put in force.
 
+## Engine A: the agent's lease tests under load; listener or greeting (PRD 0093, order step 8, piece 8c-7, 2026-12-26)
+
+Provisional. Tests and measurements only. [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-7", has the reasoning.
+
+- **Three lease tests of the agent failed under load, and no longer do: checked on this host.** The agent's four lease tests, 80 runs each (4 containers of the test image, 20 rounds, one test at a time in each) beside 32 busy processes on 16 CPUs and 4 loops that write and sync 16 MiB. Before (`62eac61`): 7 of 80 (`a_lease_that_is_over_during_a_switch…`), 0 of 80 (`a_program_started_again_after_its_lease_was_over…`), 4 of 80 (`a_signalled_program_whose_lease_is_over…`), 0 of 80 (`a_program_runs_only_under_a_lease…`, unchanged). After, same load: 0 of 80 each. The three tests run with a lease of 9 s in place of 3 s, so that their steps are seconds apart; the agent outside its unit tests has the constant lease as before.
+- **A connection made when the transport's port opens is greeted: measured.** 9 starts of the pinned image: greeting 13 to 86 ms after the first connection was taken (median 27), a whole session to RCPT and QUIT within 111 ms. Mail's hand-over waits up to a minute. In `bash tests/engine-a.sh` the case of the engine that can not hear Mail hands a message over first thing after all three programs were started: accepted in 96 ms (one run).
+- **Commands.** `docker build --target test .`: exit 0 (the agent's 16 unit tests among them). `bash tests/engine-a.sh`: exit 0, 55 lines of PASS, none of FAIL (Compose; the lease bound of 8c-6 held in its four cases, no lapses). `bash tests/engine.sh`: exit 0, 21 PASS. `bash tests/parity.sh --no-reproduce`: exit 0, 6 PASS. `bash tests/dco.sh`: exit 0. All but the last on the tree before these lines of results were written into this file.
+- **Not run or not shown.** The hosted runner; `--helm` (the agent that is built did not change); more than one run of the live hand-over.
+
 ## Engine A: the lease bounds a withdrawal's confirmation; a started program is answered for when it listens (PRD 0093, order step 8, piece 8c-6, 2026-12-26)
 
 Provisional and in the harness only. [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-6", has the reasoning and three owner questions.

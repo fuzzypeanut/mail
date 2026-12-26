@@ -1026,6 +1026,13 @@ async fn an_engine_that_can_not_hear_mail_takes_no_work_and_comes_back_with_the_
     let resuming = wall();
     let revoked = engine.credential_revoke(&who, *mailbox, *credential).await.expect("the engine is reached");
     let resumed = wall();
+    // The transport is the last program of the rollout and was down: it was started a moment ago, and its agent
+    // answered for it when its port took a connection, which is before the transport greets on it (measured on the
+    // pinned image: 13 to 86 ms before). A hand-over begun in that moment waits for the greeting and is taken.
+    let handing = Instant::now();
+    let first = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![other.clone()], message: message("peer@peer.test", "First") }).await;
+    let handed = handing.elapsed();
+    assert!(matches!(&first, Ok(receipt) if receipt.recipients[0].outcome == Accepted::Accepted), "a hand-over begun when the transport had just been started was not taken: {first:?}");
     assert!(revoked.sign_in_refused && revoked.open_sessions == 0, "{revoked:?}");
     let status = engine.status(Reach::Organization(&who)).await.expect("status");
     assert!(status.active_revision > with_credential && in_force(&status, status.active_revision), "{status:?}");
@@ -1063,7 +1070,8 @@ async fn an_engine_that_can_not_hear_mail_takes_no_work_and_comes_back_with_the_
     assert!(taken(&seen, "smtp", resumed, end).0.is_some(), "the transport did not greet again after the engine came back");
     result("partition", &json!({"boundMs": 5000, "cutForMs": ((healed - cut) * 1000.0) as u64, "probe": measured, "lapsesOfEachProgram": 1, "revocationDuringTheCut": "unavailable, owed",
         "programsRunningAfterTheNetworkCameBack": 0, "revisionWithTheCredential": with_credential, "revisionInForceAfterwards": status.active_revision,
-        "signInsWithTheRevokedCredentialRefusedByTheStoreAfterwards": refusals, "signInsWithTheRevokedCredentialTriedAfterwards": asked_afterwards, "putInForceMs": ((resumed - resuming) * 1000.0) as u64}));
+        "signInsWithTheRevokedCredentialRefusedByTheStoreAfterwards": refusals, "signInsWithTheRevokedCredentialTriedAfterwards": asked_afterwards, "putInForceMs": ((resumed - resuming) * 1000.0) as u64,
+        "firstHandOverBegunWhenTheRevisionWasInForceTakenInMs": handed.as_millis() as u64}));
 }
 
 /// E-28 (and the deferral of E-8), the restrictive reading: a rollout that reaches only one or two programs defers
