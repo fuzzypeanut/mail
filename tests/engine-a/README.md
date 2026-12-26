@@ -91,6 +91,11 @@ about three):
   4. The contract fixtures of `src/engine/fixtures.json`, to their end. The scenarios that are allowed to fail are
      listed in [contract-fails.txt](contract-fails.txt); the run fails when the failures are not exactly those.
   5. Revisions are switched during a burst of deliveries; every acknowledged message is in the mailbox once.
+  6. The store's part changes under load, in four bursts: files the store reads at each use (no copy and no reload
+     of the store are required), its own configuration file, the same with the store's workload killed twice, and
+     mailboxes taken away again (no copy and no reload are required: the agent ends the store's process that answers
+     sign-ins and lookups, PRD 0093, piece 8c-5). No acknowledged message may be missing. The copies of the second
+     and third burst are counted and reported, not refused (PRD 0093, piece 8c-4).
   From the first of these on, the revision in force is one that Mail rendered; the fixture's revision is gone.
 - **What the agents staged** (`harness.sh staged`): every revision in the three revision volumes is read by the
   allow-list reader (E-4).
