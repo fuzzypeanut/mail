@@ -19,7 +19,9 @@ that user sends after that COPY are listed in counts[LOGIN]["afterCopy"]. GET /i
 appear to have rebuilt the Inbox: when one of that user's sessions selects INBOX again after another folder, the reply
 carries a different UIDVALIDITY, and the commands after it are listed in counts[LOGIN]["afterRevalidate"].
 /imap/norevalidate/LOGIN ends that. GET /imap/refusejunk/LOGIN makes the relay itself refuse that user's CREATE, MOVE and COPY
-commands that name Junk, as a provider that refuses the folder would, until /imap/acceptjunk/LOGIN; counts[LOGIN]["refused"] counts
+commands that name Junk, as a provider that refuses the folder would, until /imap/acceptjunk/LOGIN; GET /imap/stuck/LOGIN makes
+it refuse that user's SELECT of the folder Stuck except directly after a STATUS of it, until /imap/unstuck/LOGIN, and counts[LOGIN]["stuck"]
+counts those refusals; counts[LOGIN]["refused"] counts
 them. GET /imap/cutcopy/LOGIN passes that user's next UID MOVE or UID COPY to the server and then cuts both connections
 before the client sees the answer; counts[LOGIN]["cut"] counts that. GET /imap/nouidplus/LOGIN hides the UIDPLUS capability
 from that user's later IMAP sessions until /imap/uidplus/LOGIN; counts[LOGIN]["expunges"] counts the EXPUNGE commands that
@@ -41,6 +43,7 @@ refusing = set()
 nomove = set()
 revalidate = set()
 refuse_junk = set()
+stuck = set()
 cut_copy = set()
 no_uidplus = set()
 short_read = set()
@@ -160,6 +163,9 @@ async def handle_imap(client_reader, client_writer):
                 data = data.replace(found[0], b"[UIDVALIDITY %d]" % (int(found[1]) + 1000))
             return data
         downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event(), rewrite))
+        # When the server has ended the connection, for example after LOGOUT, the client's side ends too. Otherwise the
+        # client waits for the end until its own time limit, and every synchronization through the relay lasts that long.
+        downstream.add_done_callback(lambda _: client_writer.close())
         user, partial = None, b""
         while data := await client_reader.read(65536):
             # Only complete lines go on to the server: a client may send a command in several pieces, such as its tag
@@ -173,6 +179,16 @@ async def handle_imap(client_reader, client_writer):
                     client_writer.write(command.split(b" ", 1)[0] + b" NO [CANNOT] Refused by the fixture\r\n")
                     await client_writer.drain()
                     continue
+                # A folder that the provider lists and counts but does not open: SELECT "Stuck" is refused unless it follows
+                # STATUS "Stuck" directly, which is how Mail reads a folder's new headers. Its bodies can never be read.
+                if user in stuck:
+                    named = re.match(rb'(\S+) (SELECT|EXAMINE|STATUS) "?Stuck"?[ \r]', command, re.I)
+                    after_status, session["status_stuck"] = session.get("status_stuck", False), bool(named and named[2].upper() == b"STATUS")
+                    if named and named[2].upper() != b"STATUS" and not after_status:
+                        counts[user]["stuck"] = counts[user].get("stuck", 0) + 1
+                        client_writer.write(named[1] + b" NO [NOPERM] Refused by the fixture\r\n")
+                        await client_writer.drain()
+                        continue
                 if user in short_read and session["selected"] == b"JUNK" and (fetch := re.match(rb"(\S+) UID FETCH (\d+) \(UID BODY\.PEEK\[\]\)\r?$", command, re.I)):
                     counts[user]["short"] = counts[user].get("short", 0) + 1
                     client_writer.write(b"* 1 FETCH (UID %s BODY[] {1}\r\nx)\r\n%s OK Answered by the fixture\r\n" % (fetch[2], fetch[1]))
@@ -256,6 +272,10 @@ async def handle_counts(reader, writer):
         refuse_junk.add(path[17:].decode())
     elif path.startswith(b"/imap/acceptjunk/"):
         refuse_junk.discard(path[17:].decode())
+    elif path.startswith(b"/imap/stuck/"):
+        stuck.add(path[12:].decode())
+    elif path.startswith(b"/imap/unstuck/"):
+        stuck.discard(path[14:].decode())
     elif path.startswith(b"/imap/cutcopy/"):
         cut_copy.add(path[14:].decode())
     elif path.startswith(b"/imap/nouidplus/"):

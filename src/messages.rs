@@ -160,7 +160,7 @@ pub struct Target { id: Uuid }
 
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
-    let (_, raw) = raw(&app, &who, target.id).await?;
+    let (located, raw) = raw(&app, &who, target.id).await?;
     let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {ITEM} FROM message m JOIN folder f ON f.id=m.folder_id"));
     scope(&mut query, &who);
     query.push(" WHERE m.id=").push_bind(target.id);
@@ -173,7 +173,20 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     value["body"] = serde_json::to_value(view).map_err(|_| crate::UNAVAILABLE)?;
     value["messageId"] = json!(summary.message_id);
     value["allAttachments"] = json!(mime::all_attachments(&raw));
+    if row.get::<Option<String>, _>(16).as_deref() == Some("junk") {
+        value["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
+    }
     ok(value)
+}
+
+/// The levels whose blocked senders match a message in Junk now (PRD 0067 B-8), found as for new mail: the lists that
+/// apply to the mailbox (`blocking::levels`: the owner's personal list, and the lists above only in the mail domains)
+/// and every From address. The lists are those of this moment; an entry removed since no longer counts (B-6).
+async fn blocked_by(app: &App, who: &Actor, account: Uuid, raw: &[u8]) -> Result<Value, Fault> {
+    let (owner, address): (Uuid, String) = sqlx::query_as("SELECT actor, email FROM account WHERE id=$1 AND organization=$2")
+        .bind(account).bind(&who.organization).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    let lists = crate::blocking::Lists::from_levels(crate::blocking::levels(&app.db, &who.organization, owner, &address).await?);
+    Ok(crate::blocking::shown(&lists.blocking(mime::senders(raw).iter().map(String::as_str)), owner == who.id))
 }
 
 pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {

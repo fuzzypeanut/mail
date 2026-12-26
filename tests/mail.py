@@ -113,6 +113,8 @@ def prepare():
     write("policy-org-first-revoked", policy("org-first", [other_actor]))
     write("policy-org-second", policy("org-second", [alice_actor]))
     write("policy-org-second-load", policy("org-second", [alice_actor, *LOAD_ACTORS]))
+    # B-13 in the performance suite: Alice sets the server's and org-second's blocked senders.
+    write("policy-org-second-load-settings", settings_policy("org-second", [alice_actor, *LOAD_ACTORS], {alice_actor: list(SETTINGS)}))
     # Scoped group membership (Calendar Increment 2 Authorization contract): mail-team is admitted for Mail.
     for name, groups in (("policy-org-first-groups", ["mail-team"]), ("policy-org-first-groups-withdrawn", [])):
         grouped = policy("org-first", [alice_actor, other_actor])
@@ -196,19 +198,26 @@ def smtp_send(user, message):
         smtp.login(f"{user}@example.test", PASSWORDS[user])
         smtp.send_message(message)
 
+def fetched_messages(connection, uids):
+    """The messages with these UIDs that are still there. One that was expunged or moved between the search and its FETCH
+    has no answer (imaplib gives [None]) and is left out: it is no longer in the folder."""
+    messages = []
+    for uid in uids:
+        _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
+        if not fetched or not isinstance(fetched[0], tuple):
+            continue
+        raw = fetched[0][1]
+        flags = fetched[0][0].decode()
+        messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
+    return messages
+
 def server_messages(user, folder="INBOX", search="ALL"):
     connection = imap_login(user)
     try:
         status, _ = connection.select(f'"{folder}"')
         assert status == "OK", folder
         _, data = connection.uid("SEARCH", None, search)
-        messages = []
-        for uid in data[0].split():
-            _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
-            raw = fetched[0][1]
-            flags = fetched[0][0].decode()
-            messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
-        return messages
+        return fetched_messages(connection, data[0].split())
     finally:
         try:
             connection.logout()
@@ -389,9 +398,9 @@ def setup():
     assert {"inbox", "sent", "drafts", "archive", "trash"} <= roles, roles
     print("PASS initial synchronization identified standard folders and cached the Inbox")
 
-def find(account, subject, role="inbox"):
-    target = folder(account, role=role)
-    for item in all_pages({"folder": target["id"]}):
+def find(account, subject, role="inbox", who=alice_actor, org="org-first"):
+    target = folder(account, role=role, who=who, org=org)
+    for item in all_pages({"folder": target["id"]}, who=who, org=org):
         if item["subject"] == subject:
             return item
     return None
@@ -1975,6 +1984,14 @@ def harness():
             continue
         raise AssertionError(f"a {why} delivery passed")
     print("PASS the replica check refuses a partial answer and a duplicate delivery")
+    # A message that is expunged between UID SEARCH and its FETCH: imaplib answers [None] for it.
+    class Expunging:
+        def uid(self, command, uid, *_):
+            assert command == "FETCH"
+            return ("OK", [None]) if uid == b"2" else ("OK", [(b"%s (UID %s FLAGS (\\Seen) BODY[] {22}" % (uid, uid), b"Subject: Kept %s\r\n\r\n" % uid), b")"])
+    kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
+    assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
+    print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
@@ -2415,6 +2432,51 @@ def blocking():
     assert api("GET", "/settings/effective", **other)["values"][BLOCKED] == []
     print("PASS a member's list holds 10,000 entries, and null clears it")
 
+def sync_stuck():
+    """A folder whose bodies the provider never gives: Mail lists it, counts it and reads its headers, and every later SELECT
+    is refused. More than one pass's worth of bodies stay pending there for good. Mail must not synchronize the account
+    again and again because of them, and they must not keep the bodies of other folders from being downloaded."""
+    login, password = "stuck@example.test", "synthetic"
+    greenmail("POST", "/api/user", dict(email=login, login=login, password=password))
+    connection = imaplib.IMAP4_SSL("mail", 3993, ssl_context=server_tls())
+    connection.login(login, password)
+    for name in ("Stuck", "Zlast"):
+        assert connection.create(name)[0] == "OK"
+    for n in range(450):
+        connection.append("Stuck", None, None, (f"From: Bob Example <bob@example.test>\r\nTo: {login}\r\nSubject: Stuck {n:03d}\r\n"
+                          f"Message-ID: <{uuid4()}@example.test>\r\nDate: {email.utils.formatdate()}\r\n\r\nSynthetic\r\n").encode())
+    connection.logout()
+    relay_control("/imap/stuck/" + login)
+    account = api("POST", "/accounts", dict(displayName="Stuck", email=login, provider="counted", username=login, password=password), expected=201)["id"]
+    wait(lambda: (folder(account, name="Stuck") or {}).get("cached") == 450, "the headers of the folder", 120)
+    seen = lambda: (lambda c: (c.get("stuck", 0), c["logins"]))(relay_control("/counts")[login])
+    wait(lambda: seen()[0] >= 1, "the first refused SELECT", 60)
+    # Mail has learned that the bodies are refused. From here it has nothing new to do for this account.
+    time.sleep(3)
+    before = seen()
+    time.sleep(12)
+    refusals, logins = (now - then for now, then in zip(seen(), before))
+    print("MEASURE " + json.dumps(dict(phase="sync_stuck", pending_bodies=450, window_seconds=12, refused_selects=refusals, logins=logins)))
+    assert refusals <= 2 and logins <= 2, (f"Mail opened the account {logins} times and asked for the refused folder {refusals} times in 12 seconds"
+                                           " although no pass could download anything")
+    status = account_status(account)
+    assert status["status"] == "connected" and not status["syncPending"], status
+    print("PASS with more than 400 bodies that the provider never gives, Mail did not synchronize the account again at once: at most two passes in 12 seconds")
+    # A message that is older than every stuck one, in another folder: its body is behind them in the order of download.
+    old = (f"From: Bob Example <bob@example.test>\r\nTo: {login}\r\nSubject: Behind the stuck folder\r\nMessage-ID: <{uuid4()}@example.test>\r\n"
+           "Date: Wed, 01 Jan 2020 10:00:00 +0000\r\n\r\nThe body behind the stuck ones\r\n")
+    submit_raw(old, login)
+    def downloaded():
+        sync(account)
+        found = find(account, "Behind the stuck folder")
+        return found and "The body behind the stuck ones" in found["preview"]
+    wait(downloaded, "the body of a message that is older than the stuck ones", 60, 2)
+    assert (folder(account, name="Stuck") or {}).get("cached") == 450
+    print("PASS the body of an older message in another folder was downloaded although the 450 newest pending bodies are in a folder that refuses")
+    relay_control("/imap/unstuck/" + login)
+    remove_account(account)
+    greenmail("DELETE", "/api/user/" + login)
+
 def blocking_refused():
     """B-11 and B-12: the provider refuses Junk. Blocked mail stays in the Inbox, hidden, is never passed to Calendar, and moves
     once the provider accepts."""
@@ -2638,45 +2700,116 @@ def blocking_taken_over():
     settled(load_state()["crash"])
     print("PASS a synchronization that lost its claim neither created Junk nor moved blocked mail, and the next one did")
 
-def blocking_load():
-    """B-13, personal part: 1,000 personal entries add less than a second to synchronizing 500 new messages (Dovecot)."""
+def append_load(mailbox, subject, count=500, blocked=()):
+    """New Inbox mail for a Dovecot mailbox of the load fixture; the first messages are from the `blocked` addresses."""
+    connection = dovecot_login(mailbox)
+    for m in range(count):
+        sender = blocked[m] if m < len(blocked) else f"sender{m % 13}@example.test"
+        connection.append("INBOX", None, None, (f"From: Sender {m % 13} <{sender}>\r\nTo: {mailbox}\r\n"
+            f"Subject: {subject} {m:03d}\r\nMessage-ID: <{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
+    connection.logout()
+
+def unsynchronized_load(account, mailbox, subject, who, inbox, blocked=(), junk=None, org="org-second"):  # noqa: PLR0913
+    """Append 500 new messages that no synchronization has seen, for a timed one to take in. The counts of the Inbox and
+    of Junk in Mail before them. Mail synchronizes every account each minute by itself. If that happens while the messages
+    are appended it takes some of them in: the timed synchronization would have less to do than it is timed for, and a
+    count that starts from what Mail has after the append would never be reached. Such a load is synchronized to its end
+    and replaced by a new one."""
+    for attempt in range(5):
+        settled(account, who=who, org=org)
+        before, before_junk = inbox(), junk() if junk else 0
+        append_load(mailbox, f"{subject} load {attempt}" if attempt else subject, blocked=blocked)
+        status = account_status(account, who=who, org=org)
+        if not status["syncPending"] and status["status"] != "syncing" and inbox() == before:
+            return before, before_junk
+        print(f"NOTE Mail synchronized {mailbox} by itself while its load was appended, so the load is replaced (attempt {attempt + 1})", flush=True)
+        settled(account, who=who, org=org)
+        if junk:
+            # Blocked senders of the replaced load reach Junk before the next count of it.
+            wait(lambda: inbox() + junk() == before + before_junk + 500, "the replaced load in the Inbox and in Junk")
+    raise AssertionError(f"Mail synchronized {mailbox} by itself during each of five loads")
+
+def timed_sync(account, done, who, org="org-second"):
+    """Ask for a synchronization and wait until none is pending and `done()` holds. Seconds from the request."""
+    started = time.time()
+    sync(account, who=who, org=org)
+    while True:
+        status = account_status(account, who=who, org=org)
+        if not status["syncPending"] and status["status"] != "syncing" and done():
+            return time.time() - started
+        assert time.time() - started < 300, "the synchronization took more than five minutes"
+        time.sleep(0.05)
+
+def sync_followup():
+    """A synchronization that ends with more to do continues at once. 500 new messages are more than the bodies of one
+    pass (400), so a second pass is needed; the scheduler otherwise looks for work every five seconds. And a request made
+    while a pass runs is served when it ends."""
     import statistics
-    org = "org-second"
-    listed, plain = LOAD_ACTORS[0], LOAD_ACTORS[1]
-    entries = [f"blocked{n}.example" for n in range(999)] + ["nobody@example.test"]
-    api("PUT", "/settings/personal", dict(revision=0, requestId=str(uuid4()), values={BLOCKED: entries}), who=listed, org=org)
-    assert len(api("GET", "/settings/effective", who=listed, org=org)["values"][BLOCKED]) == 1000
-    assert api("GET", "/settings/effective", who=plain, org=org)["values"][BLOCKED] == []
-    accounts = {who: api("GET", "/accounts", who=who, org=org)["items"][0]["id"] for who in (listed, plain)}
-    mailboxes = {listed: "load00@example.test", plain: "load01@example.test"}
-    def cached(who):
-        return folder(accounts[who], role="inbox", who=who, org=org)["cached"]
-    def timed(who, round_):
-        connection = dovecot_login(mailboxes[who])
-        for m in range(500):
-            connection.append("INBOX", None, None, (f"From: Sender {m % 13} <sender{m % 13}@example.test>\r\nTo: {mailboxes[who]}\r\n"
-                f"Subject: Blocking load {round_} {m:03d}\r\nMessage-ID: <block-{round_}-{m}-{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
-        connection.logout()
-        before = cached(who)
-        started = time.time()
-        sync(accounts[who], who=who, org=org)
-        while True:
-            status = account_status(accounts[who], who=who, org=org)
-            if not status["syncPending"] and status["status"] != "syncing" and cached(who) >= before + 500:
-                return time.time() - started
-            assert time.time() - started < 300, "synchronizing 500 messages took more than five minutes"
-            time.sleep(0.05)
-    for who in (listed, plain):
-        settled(accounts[who], who=who, org=org)
-    timings = {listed: [], plain: []}
+    org, who, mailbox = "org-second", LOAD_ACTORS[2], "load02@example.test"
+    account = api("GET", "/accounts", who=who, org=org)["items"][0]["id"]
+    inbox = lambda: folder(account, role="inbox", who=who, org=org)["cached"]
+    seconds = []
     for round_ in range(3):
-        for who in (listed, plain):
-            timings[who].append(timed(who, round_))
-    added = statistics.median(timings[listed]) - statistics.median(timings[plain])
-    print("MEASURE " + json.dumps(dict(personal_entries=1000, new_messages=500, with_list_seconds=[round(t, 2) for t in timings[listed]],
-                                       without_list_seconds=[round(t, 2) for t in timings[plain]], added_median_seconds=round(added, 2))))
-    assert added < 1.0, f"1,000 personal entries added {added:.2f} s to synchronizing 500 messages"
-    print("PASS 1,000 personal blocked senders added less than one second to synchronizing 500 new messages")
+        before, _ = unsynchronized_load(account, mailbox, f"Follow-up {round_}", who, inbox)
+        started = time.time()
+        sync(account, who=who, org=org)
+        # A second request while the first pass runs.
+        time.sleep(0.1)
+        timed_sync(account, lambda: inbox() >= before + 500, who)
+        seconds.append(time.time() - started)
+    print("MEASURE " + json.dumps(dict(phase="sync_followup", new_messages=500, seconds=[round(s, 2) for s in seconds])))
+    # Without the follow-up every round takes more than five seconds. The median leaves room for one round that shares the
+    # four synchronization slots with the other load accounts' periodic passes.
+    assert statistics.median(seconds) < 4.0, (f"synchronizing 500 new messages took {[round(s, 2) for s in seconds]} s: the pass that follows a pass"
+                                              " with more to do waited for the scheduler's five-second tick")
+    print("PASS a synchronization with more to do than one pass, asked for twice, went on at once: 500 new messages were complete within"
+          " the scheduler's five-second tick")
+
+def blocking_load():
+    """B-13: with 10,000 server, 10,000 organization and 1,000 personal entries, checking 500 new messages adds less than a
+    second to a synchronization (Dovecot). The same mailbox synchronizes 500 new messages with all three lists set and
+    with none, in turn. Three of the 500 are from senders on one list each: with the lists they end in Junk, which shows
+    that the timed synchronization really checked every level. (The check itself is timed by a unit test in
+    src/blocking.rs.)"""
+    import statistics
+    org, who, mailbox = "org-second", LOAD_ACTORS[0], "load00@example.test"
+    admin = dict(org=org)
+    account = api("GET", "/accounts", who=who, org=org)["items"][0]["id"]
+    caught = ["caught@serverlist.example", "caught@organizationlist.example", "caught@personallist.example"]
+    entries = lambda level, count, last: [f"{level}{n}.blocked.example" for n in range(count - 1)] + [last]
+    def lists(on):
+        change(SERVER, {BLOCKED: entries("server", 10000, caught[0]) if on else None})
+        change(ORGANIZATION, {BLOCKED: entries("organization", 10000, caught[1]) if on else None, DOMAINS: ["example.test"]}, **admin)
+        change("/settings/personal", {BLOCKED: entries("personal", 1000, caught[2]) if on else None}, who=who, org=org)
+        found = effective(BLOCKED, who=who, org=org)
+        assert [sum(1 for entry in found if entry["source"] == level) for level in ("server", "organization", "personal")] == \
+            ([10000, 10000, 1000] if on else [0, 0, 0]), len(found)
+    cached = lambda role: (folder(account, role=role, who=who, org=org) or {"cached": 0})["cached"]
+    def timed(round_, on):
+        lists(on)
+        inbox, junk = unsynchronized_load(account, mailbox, f"Blocking load {round_} {'with' if on else 'without'}", who,
+                                          lambda: cached("inbox"), blocked=caught, junk=lambda: cached("junk"))
+        moved = len(caught) if on else 0
+        seconds = timed_sync(account, lambda: cached("inbox") >= inbox + 500 - moved, who)
+        assert cached("inbox") == inbox + 500 - moved, (on, cached("inbox"), inbox)
+        if on:
+            wait(lambda: cached("junk") == junk + moved, "the three blocked messages in Junk")
+        else:
+            assert cached("junk") == junk
+        return seconds
+    timings = {True: [], False: []}
+    for round_ in range(5):
+        for on in (False, True):
+            timings[on].append(timed(round_, on))
+    lists(False)
+    change(ORGANIZATION, {DOMAINS: None}, **admin)
+    added = statistics.median(timings[True]) - statistics.median(timings[False])
+    print("MEASURE " + json.dumps(dict(phase="blocking_load", server_entries=10000, organization_entries=10000, personal_entries=1000, new_messages=500,
+                                       with_lists_seconds=[round(t, 2) for t in timings[True]], without_lists_seconds=[round(t, 2) for t in timings[False]],
+                                       added_median_seconds=round(added, 2))))
+    assert added < 1.0, f"10,000 server, 10,000 organization and 1,000 personal entries added {added:.2f} s to synchronizing 500 messages"
+    print("PASS 10,000 server, 10,000 organization and 1,000 personal blocked senders added less than one second to synchronizing 500 new"
+          " messages, and a sender on each list was moved to Junk in the timed synchronization")
 
 # ---- PRD 0067: the server and organization levels, and diagnosis (settings v1) ----
 SERVER, ORGANIZATION = "/settings/server", "/settings/organization"
@@ -2702,6 +2835,9 @@ def levels_refused():
     for who in ({}, olivia, second):
         for path in (SERVER, ORGANIZATION, diagnosis_of(other_actor), diagnosis_of(alice_actor)):
             assert api("GET", path, expected=403, **who)["code"] == "ACCESS_DENIED"
+        for member in (other_actor, alice_actor):
+            asked = dict(mailbox="alice@example.test", sender="a@spam.test")
+            assert api("POST", diagnosis_of(member) + "/sender", asked, expected=403, **who)["code"] == "ACCESS_DENIED"
         for path in (SERVER, ORGANIZATION):
             api("PUT", path, dict(revision=0, requestId=str(uuid4()), values={BLOCKED: ["refused.test"]}), expected=403, **who)
     assert api("GET", "/settings/personal")["values"] == {BLOCKED: ["spam.test"]}
@@ -2841,6 +2977,54 @@ def levels_blocking():
     print("PASS in a mailbox in the mail domain each level alone, all three and a second From moved new mail to Junk; in the member's private"
           " mailbox only the personal list did; another organization's entry moved nothing; mail from before the domain was set stayed (B-2, B-4, B-6)")
 
+def levels_shown():
+    """B-8: a message in Junk names every level that blocks it now, by the rules of live blocking (B-4, B-5), and nothing of
+    the lists above the member's own. Runs on the mailboxes that levels_blocking filled."""
+    state = load_state()
+    account, home = state["account"], state["home"]
+    def shown(mailbox, subject, role="junk", **who):
+        found = wait(lambda: find(mailbox, subject, role, **who), f"{subject} in {role}", 60)
+        return api("GET", "/message", params={"id": found["id"]}, **who).get("blockedBy")
+    by = lambda levels, entries=(): {"levels": list(levels), "entries": list(entries)}
+    # levels_blocking took both.test off the organization's list again: it is the server's alone now, and that is what counts.
+    expected = {"Server level": by(["server"]), "Organization level": by(["organization"]), "Both levels": by(["server"]),
+                "Personal level": by(["personal"], ["spam.test"]), "All levels": by(["server", "organization", "personal"], ["spam.test"]),
+                "Two From": by(["server"])}
+    got = {subject: shown(account, f"{subject} (domain)") for subject in expected}
+    assert got == expected, got
+    print("PASS a message in Junk names each level that blocks it, alone and together, also for a second From field, and of the entries only the member's own")
+    # B-4: in the member's private mailbox the lists above do not apply, so they are not named either.
+    assert shown(home, "All levels (private)") == by(["personal"], ["spam.test"])
+    assert shown(home, "Personal level (private)") == by(["personal"], ["spam.test"])
+    # Outside Junk nothing is said, whoever the sender is.
+    assert shown(account, "No level (domain)", "inbox") is None and shown(home, "Server level (private)", "inbox") is None
+    print("PASS in a mailbox outside the mail domains only the personal level is named, and a message outside Junk says nothing about blocking")
+    # B-5: in a shared mailbox the personal list is the owner's. A delegate is told nothing about it, and the delegate's own list never counts.
+    delegate = dict(who=other_actor)
+    granted = any(grant["actor"] == other_actor for grant in api("GET", "/accounts/access", params={"account": account})["grants"])
+    if not granted:
+        api("POST", "/accounts/grants", dict(granteeId=other_actor, access="full", label="Olivia"), params={"account": account})
+    earlier = api("GET", "/settings/personal", **delegate)["values"].get(BLOCKED)
+    change("/settings/personal", {BLOCKED: ["erin@example.test"]}, **delegate)
+    assert shown(account, "All levels (domain)", **delegate) == by(["server", "organization"])
+    assert shown(account, "Personal level (domain)", **delegate) == by([])
+    submit_raw(raw_message("Delegate list only", ["Erin Example <erin@example.test>"]), "alice@example.test")
+    arrived = wait(lambda: find(account, "Delegate list only") or settled(account) and None, "mail from a sender on the delegate's list", 120)
+    api("POST", "/messages/move", dict(ids=[arrived["id"]], role="junk"))
+    assert shown(account, "Delegate list only", **delegate) == by([]) and shown(account, "Delegate list only") == by([])
+    change("/settings/personal", {BLOCKED: earlier}, **delegate)
+    if not granted:
+        api("DELETE", "/accounts/access", params={"account": account, "actor": other_actor})
+        assert account not in [a["id"] for a in api("GET", "/accounts", **delegate)["items"]]
+    print("PASS a delegate of a shared mailbox sees the server's and the organization's level but nothing of the owner's personal list, and the"
+          " delegate's own list names nothing there")
+    # B-6: the answer is about the lists as they are now.
+    change("/settings/personal", {BLOCKED: []})
+    assert shown(account, "Personal level (domain)") == by([]) and shown(account, "All levels (domain)") == by(["server", "organization"])
+    change("/settings/personal", {BLOCKED: ["spam.test"]})
+    assert shown(account, "Personal level (domain)") == by(["personal"], ["spam.test"])
+    print("PASS after the member removed an entry the message no longer names the personal level, and names it again once the entry is back")
+
 def levels_limit():
     """The most days to keep downloaded content (rule limit), and B-14 for a new organization limit."""
     state = load_state()
@@ -2852,6 +3036,30 @@ def levels_limit():
     submit_raw(old, HOME)
     settled(home)
     target = wait(lambda: find(home, "Old private report") or settled(home) and None, "the old message", 120)
+    # B-14 for a new server limit: a mailbox of Alice's in org-second, which never has a limit of its own in this phase,
+    # holds a message of 27 days. Its content is downloaded before any limit exists.
+    elsewhere = "limit-second@private.test"
+    there = connect(elsewhere, **second)["id"]
+    submit_raw((f"From: Bob Example <bob@example.test>\r\nTo: {elsewhere}\r\nSubject: Old report elsewhere\r\nMessage-ID: <{uuid4()}@example.test>\r\n"
+                f"Date: {email.utils.format_datetime(email.utils.localtime() - __import__('datetime').timedelta(days=27))}\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n\r\nSynthetic quince figures\r\n").encode(), elsewhere)
+    settled(there, **second)
+    far = wait(lambda: find(there, "Old report elsewhere", **second) or settled(there, **second) and None, "the old message in org-second", 120)
+    cached_there = lambda: api("GET", "/messages", params={"view": "all", "q": "quince"}, **second)["items"]
+    assert api("GET", "/message", params={"id": far["id"]}, **second)["body"]["text"].startswith("Synthetic quince figures") and cached_there()
+    def at_server(address, password):
+        """Every message in the mailbox's Inbox on the mail server, with its flags: (UID, flags, size)."""
+        connection = imaplib.IMAP4_SSL("mail", 3993, ssl_context=server_tls())
+        connection.login(address, password)
+        try:
+            assert connection.select("INBOX", readonly=True)[0] == "OK"
+            _, fetched = connection.uid("FETCH", "1:*", "(FLAGS RFC822.SIZE)")
+            # \Recent belongs to an IMAP session, not to the message.
+            return sorted(part.decode().replace("\\Recent", "").replace("( ", "(").replace(" )", ")") for part in fetched if part)
+        finally:
+            connection.logout()
+    server_before = {HOME: at_server(HOME, "home-secret"), elsewhere: at_server(elsewhere, "race-secret")}
+    assert len(server_before[elsewhere]) == 1 and not any("Deleted" in line for lines in server_before.values() for line in lines), server_before
     cached = lambda: api("GET", "/messages", params={"view": "all", "q": "marmalade"})["items"]
     assert api("GET", "/message", params={"id": target["id"]})["body"]["text"].startswith("Synthetic marmalade figures") and cached()
     assert account_status(account)["retentionDays"] == 30 and account_status(home)["retentionDays"] is None
@@ -2866,6 +3074,7 @@ def levels_limit():
     assert change(ORGANIZATION, {RETENTION: {"max": 60}}, **olivia)["values"][RETENTION] == {"max": 60}
     time.sleep(40)
     assert cached(), "content within the limit was removed"
+    assert cached_there(), "content within the server's limit was removed in another organization"
     assert change(ORGANIZATION, {RETENTION: {"max": 20}}, **olivia)["values"][RETENTION] == {"max": 20}
     # A server limit below an organization's stored one needs the server administrator's confirmation (levels_confirm).
     before = api("GET", SERVER)
@@ -2897,6 +3106,19 @@ def levels_limit():
     assert "Old private report" in subjects_at(HOME, "home-secret")
     assert api("GET", "/message", params={"id": target["id"]})["body"]["text"].startswith("Synthetic marmalade figures")
     print("PASS downloaded content older than a new organization limit was removed from Mail only; the message stayed on the mail server")
+    # The server's limit is 25 days now and org-second has none: the content of 27 days goes there too, by the server's
+    # limit alone. Its header stays listed, and the message can be read again from the mail server.
+    wait(lambda: cached_there() == [], "the content older than the new server limit to be removed", 120)
+    assert find(there, "Old report elsewhere", **second)["id"] == far["id"], "the message is no longer listed"
+    # Nothing was removed, marked deleted or otherwise changed on the mail server, in either mailbox.
+    assert {HOME: at_server(HOME, "home-secret"), elsewhere: at_server(elsewhere, "race-secret")} == server_before, server_before
+    assert "Old report elsewhere" in subjects_at(elsewhere, "race-secret")
+    assert api("GET", "/message", params={"id": far["id"]}, **second)["body"]["text"].startswith("Synthetic quince figures")
+    revision = [a for a in api("GET", "/accounts", **second)["items"] if a["id"] == there][0]["revision"]
+    api("DELETE", "/accounts", params={"id": there}, headers={"If-Match": f'"{revision}"'}, **second)
+    assert "Old report elsewhere" in subjects_at(elsewhere, "race-secret"), "removing the account from Mail removed mail from the server"
+    print("PASS downloaded content older than a new server limit was removed from Mail only, in an organization without a limit of its own: the"
+          " message stayed listed and readable, and no message on the mail server was removed or changed in either mailbox")
 
 def levels_inherited():
     """A value set above a member reaches them until they make a choice of their own, and saving the preferences document
@@ -3151,6 +3373,7 @@ def levels_unavailable():
     state = load_state()
     fresh = dict(revision=state["levels_server"]["revision"], requestId=state["levels_unapplied"], values={BLOCKED: ["unavailable.test"]})
     for method, path, body in (("GET", SERVER, None), ("GET", ORGANIZATION, None), ("GET", diagnosis_of(other_actor), None),
+                               ("POST", diagnosis_of(alice_actor) + "/sender", dict(mailbox="alice@example.test", sender="a@spam.test")),
                                ("PUT", SERVER, state["levels_replay"]), ("PUT", SERVER, fresh),
                                ("PUT", ORGANIZATION, dict(fresh, revision=state["levels_organization"]["revision"]))):
         refused = api(method, path, body, expected=503)
@@ -3753,6 +3976,160 @@ def levels_cleared():
     print("PASS null cleared every setting of the server and of both organizations, and only the member's own choices remained")
 
 
+# ---- PRD 0067 B-9 and B-10: the administrator's check of a sender, and the member's view of who looked ----
+
+def lookup_of(member):
+    return diagnosis_of(member) + "/sender"
+
+def levels_lookup():
+    """B-9: an administrator with the diagnosis permission asks where mail from a sender to a member's mailbox goes. B-10: each
+    lookup is audited, and the member sees who looked. Runs after levels_shown: the server blocks serverblock.test and
+    both.test, org-first blocks orgblock.test, and its mail domain is example.test."""
+    started = time.time()
+    inside, outside = "lookup-olivia@example.test", "lookup-olivia@private.test"
+    box, private = connect(inside, **olivia)["id"], connect(outside, **olivia)["id"]
+    for mailbox in (box, private):
+        settled(mailbox, other_actor)
+    earlier = api("GET", "/settings/personal", **olivia)["values"].get(BLOCKED)
+    before = {who: api("GET", "/settings/viewed", **member)["views"] for who, member in (("olivia", olivia), ("alice", {}))}
+    there = api("GET", "/settings/viewed", **second)["views"]
+    change("/settings/personal", {BLOCKED: ["Lookup.Test", "pest@lookup.test", "serverblock.test"]}, **olivia)
+    looked = []
+    def ask(mailbox, sender, name=None, member=other_actor, expected=200, **who):
+        """One lookup, as Alice unless stated otherwise. The raw answer never holds message data, the mailbox or what was entered."""
+        body = dict(mailbox=mailbox, sender=sender)
+        if name is not None:
+            body["senderName"] = name
+        text = api("POST", lookup_of(member), body, expected=expected, raw=True, **who).decode()
+        if expected in (200, 404) and member == other_actor:
+            looked.append(expected)
+        for hidden in ("SYNTHETIC", "invoice", "lookup-olivia", "bob@example.test", "Subject", "messageId", "preview", "recipients", box, private):
+            assert hidden not in text, f"the lookup shows {hidden}: {text}"
+        answer = json.loads(text)
+        if expected == 200:
+            assert set(answer) == {"blocked", "rules"} and set(answer["rules"]) <= {"checked", "moves", "rules", "folder", "rule", "missing"}, text
+        return answer
+    def blocked(mailbox, sender, **who):
+        answer = ask(mailbox, sender, **who)
+        assert set(answer) == {"blocked", "rules"} and all(set(entry) == {"entry", "level", "addedAt"} for entry in answer["blocked"]), answer
+        return answer
+    names = lambda answer: [(entry["level"], entry["entry"]) for entry in answer["blocked"]]
+    import calendar
+    when = lambda entry: calendar.timegm(time.strptime(entry["addedAt"][:19], "%Y-%m-%dT%H:%M:%S"))
+
+    # Mail from these senders is in the mailbox while the administrator asks.
+    target = api("POST", "/folders", dict(account=box, name="Lookup target"), **olivia)
+    other = api("POST", "/folders", dict(account=box, name="Lookup other"), **olivia)
+    path = [f["path"] for f in api("GET", "/folders", params={"account": box}, **olivia)["items"] if f["id"] == target["id"]][0]
+    def rules(*listed):
+        revision = api("GET", "/rules", params={"account": box}, **olivia)["revision"]
+        api("PUT", "/rules", dict(rules=[dict(id=str(uuid4()), name=name, matching=matching, conditions=[dict(field=f, op=o, value=v) for f, o, v in conditions],
+            actions=actions) for name, matching, conditions, actions in listed]), params={"account": box}, headers={"If-Match": f'"{revision}"'}, **olivia)
+    alice_is, bob_is, invoice = ("from", "is", "alice@example.test"), ("from", "is", "bob@example.test"), ("subject", "contains", "invoice")
+    move, elsewhere = dict(folder=target["id"]), dict(folder=other["id"])
+    rules(("Rule A", "any", [alice_is, invoice], move))
+    for subject, sender in (("SYNTHETIC-LOOKUP-SUBJECT invoice", "Alice <alice@example.test>"), ("SYNTHETIC-LOOKUP-SUBJECT pest", "Pest <pest@lookup.test>"),
+                            ("SYNTHETIC-LOOKUP-SUBJECT server", "Server <a@serverblock.test>")):
+        submit_raw(raw_message(subject, [sender], to=inside), inside)
+    def arrived():
+        settled(box, other_actor)
+        junk = folder(box, role="junk", **olivia)
+        return junk and {m["subject"] for m in all_pages({"folder": target["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT invoice"} and \
+            {m["subject"] for m in all_pages({"folder": junk["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT pest", "SYNTHETIC-LOOKUP-SUBJECT server"}
+    wait(arrived, "live mail to follow the rule and the blocked senders", 180)
+
+    # Each matching entry with its level and when it was added.
+    answer = blocked(inside, "Pest@Lookup.Test")
+    assert names(answer) == [("personal", "lookup.test"), ("personal", "pest@lookup.test")] and answer["rules"] == {"checked": False}, answer
+    assert all(started - 5 <= when(entry) <= time.time() + 5 for entry in answer["blocked"]), (answer, started)
+    answer = blocked(inside, "a@mail.serverblock.test")
+    assert names(answer) == [("server", "serverblock.test"), ("personal", "serverblock.test")] and answer["rules"] == {"checked": False}, answer
+    assert when(answer["blocked"][0]) < started <= when(answer["blocked"][1]) + 5, answer
+    assert names(blocked(inside, "b@orgblock.test")) == [("organization", "orgblock.test")]
+    assert names(blocked(inside, "c@both.test")) == [("server", "both.test")]
+    # B-4: in the member's private mailbox the lists above do not apply, and the answer does not name them.
+    assert names(blocked(outside, "a@serverblock.test")) == [("personal", "serverblock.test")]
+    answer = blocked(outside, "b@orgblock.test")
+    assert answer == {"blocked": [], "rules": {"checked": True, "moves": "no"}}, answer
+    # Another organization's entry, and a domain that only ends in the same text (B-1).
+    for sender in ("d@second.test", "x@notlookup.test"):
+        assert blocked(outside, sender) == {"blocked": [], "rules": {"checked": True, "moves": "no"}}
+    print("PASS a lookup named each matching blocked entry with its level and when it was added, for the personal, organization and server"
+          " levels and two at once; in a private mailbox only the personal entry; and for a blocked sender it said that rules do not run")
+
+    # The rule check, with the cases the PRD requires. Live mail followed "Rule A" above, into the folder the lookup names.
+    yes = lambda *named: {"checked": True, "moves": "yes", "rules": list(named), "folder": path}
+    unknown = lambda rule, *missing: {"checked": True, "moves": "unknown", "rule": rule, "missing": list(missing)}
+    no = {"checked": True, "moves": "no"}
+    def check(expected, name="Alice"):
+        answer = ask(inside, "Alice@Example.TEST", name)
+        assert answer == {"blocked": [], "rules": expected}, (answer, expected)
+    check(yes("Rule A"))
+    rules(("Rule A", "all", [alice_is, invoice], move)); check(unknown("Rule A", "subject"))
+    rules(("Rule A", "all", [bob_is, invoice], move)); check(no)
+    rules(("Rule A", "any", [bob_is, invoice], move)); check(unknown("Rule A", "subject"))
+    rules(("Rule A", "all", [("from", "contains", "Alice Smith")], move))
+    check(unknown("Rule A", "sender name"), None); check(unknown("Rule A", "sender name"), "  "); check(no); check(yes("Rule A"), "alice smith")
+    rules(("Rule A", "all", [invoice], dict(star=True, stop=True)), ("Rule B", "all", [alice_is], move)); check(unknown("Rule A", "subject"))
+    rules(("Rule A", "all", [alice_is], move), ("Rule B", "all", [invoice], elsewhere)); check(yes("Rule A"))
+    rules(("Rule A", "all", [("to", "contains", "lookup"), invoice], move)); check(unknown("Rule A", "recipient", "subject"))
+    # A blocked sender: the rules do not run, whatever they say.
+    rules(("Rule A", "any", [("from", "contains", "pest")], move))
+    assert ask(inside, "pest@lookup.test", "Pest")["rules"] == {"checked": False}
+    # The private mailbox has no rules.
+    assert ask(outside, "alice@example.test", "Alice") == {"blocked": [], "rules": no}
+    print("PASS without a blocked entry the lookup said whether the member's rules move the message: yes with the rule and the folder that live"
+          " mail used, no, or can't tell with the rule and what is missing, in each case the PRD requires; the raw answers held no subject,"
+          " recipient, mailbox or other message data while matching messages were in the mailbox")
+
+    # Who may ask, and about whom. Every refusal is the same and comes before the request is looked at.
+    good = dict(mailbox=inside, sender="pest@lookup.test")
+    refusals = [api("POST", lookup_of(other_actor), good, expected=403, **olivia), api("POST", lookup_of(alice_actor), good, expected=403, **olivia),
+                api("POST", lookup_of(LOAD_ACTORS[0]), good, expected=403), api("POST", lookup_of(str(uuid4())), good, expected=403),
+                api("POST", lookup_of(other_actor), good, expected=403, **second), api("POST", lookup_of(other_actor), dict(subject="x"), expected=403, **olivia),
+                api("POST", lookup_of(other_actor), dict(subject="x"), expected=403, **second)]
+    assert all(set(refusal) == {"code", "message", "requestId"} and refusal["code"] == "ACCESS_DENIED" and refusal["message"] == refusals[0]["message"]
+               for refusal in refusals), refusals
+    for malformed in ("not-a-member", other_actor.upper()):
+        api("POST", lookup_of(malformed), good, expected=400)
+    for bad in (dict(mailbox=inside), dict(sender="a@b.test"), dict(good, subject="invoice"), dict(good, recipient="x@example.test"), dict(good, message=str(uuid4())),
+                dict(good, sender="no-address"), dict(good, sender="a b@lookup.test"), dict(good, mailbox="not a mailbox"), dict(good, senderName="x" * 201),
+                dict(good, senderName="Alice\nBcc: x"), dict(good, sender=["pest@lookup.test"]), dict(good, member=alice_actor), dict(good, organization="org-second")):
+        api("POST", lookup_of(other_actor), bad, expected=400)
+    api("GET", lookup_of(other_actor), expected=405)
+    # Only a mailbox the member owns in this organization: not the administrator's own, and not one that does not exist.
+    missing = [ask("alice@example.test", "x@spam.test", expected=404), ask("nobody@example.test", "x@spam.test", expected=404)]
+    assert all(set(answer) == {"code", "message", "requestId"} and answer["code"] == "NOT_FOUND" for answer in missing), missing
+    # The administrator's own mailbox, as its own member: the administrator's own list.
+    assert names(ask("alice@example.test", "x@spam.test", member=alice_actor)) == [("personal", "spam.test")]
+    print("PASS a lookup was refused alike without the diagnosis permission, for a member of no or another organization and from another"
+          " organization, before its body counted; it took no subject, recipient, message, member or organization in the body; and it answered"
+          " only for a mailbox that the member owns")
+
+    # B-10: the member sees who looked and when, and nothing else; refused requests left no record.
+    text = api("GET", "/settings/viewed", raw=True, **olivia).decode()
+    views = json.loads(text)["views"][:len(json.loads(text)["views"]) - len(before["olivia"])]
+    assert set(json.loads(text)) == {"views"} and all(set(view) == {"by", "at", "kind"} for view in views), text
+    assert len(views) == len(looked) and {view["by"] for view in views} == {alice_actor} and {view["kind"] for view in views} == {"sender"}, (len(views), len(looked))
+    assert [view["at"] for view in views] == sorted((view["at"] for view in views), reverse=True)
+    for hidden in ("lookup", "pest", "serverblock", "example.test", "Rule", "SYNTHETIC"):
+        assert hidden not in text, f"the member's view shows {hidden}"
+    api("GET", diagnosis_of(other_actor))
+    latest = api("GET", "/settings/viewed", **olivia)["views"][0]
+    assert latest["kind"] == "settings" and latest["by"] == alice_actor, latest
+    mine = api("GET", "/settings/viewed")["views"]
+    assert len(mine) == len(before["alice"]) + 1 and mine[0]["by"] == alice_actor and mine[0]["kind"] == "sender", mine
+    assert api("GET", "/settings/viewed", **second)["views"] == there, "a view in org-first shows in org-second"
+    assert api("GET", "/settings/viewed", who=third_actor, expected=403)["code"] == "ACCESS_DENIED"
+    api("POST", "/settings/viewed", {}, expected=405, **olivia)
+    print("PASS the member saw each lookup and diagnosis of their settings with the administrator, the time and the kind, newest first, and"
+          " nothing of what was asked; a refused request left no record; the administrator's own records and another organization's stayed apart")
+
+    change("/settings/personal", {BLOCKED: earlier}, **olivia)
+    for mailbox in (box, private):
+        revision = [a for a in api("GET", "/accounts", **olivia)["items"] if a["id"] == mailbox][0]["revision"]
+        api("DELETE", "/accounts", params={"id": mailbox}, headers={"If-Match": f'"{revision}"'}, **olivia)
+
 phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
@@ -3775,12 +4152,12 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               blocking=blocking, blocking_refused=blocking_refused, blocking_cut=blocking_cut, blocking_incomplete=blocking_incomplete,
               blocking_regained=blocking_regained, blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
-              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load,
-              levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_limit=levels_limit, levels_lock=levels_lock,
+              blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load, sync_followup=sync_followup, sync_stuck=sync_stuck,
+              levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_shown=levels_shown, levels_limit=levels_limit, levels_lock=levels_lock,
               levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
-              levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
+              levels_lookup=levels_lookup, levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
               levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

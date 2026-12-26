@@ -1,6 +1,9 @@
 """Turn raw oracle introspection output into the committed PRD 0072 inventory files.
 
-Usage: python -I normalize.py BASELINE RAWDIR OUTDIR
+Usage: python -I normalize.py BASELINE RAWDIR OUTDIR [TRANSCRIPTDIR]
+
+With TRANSCRIPTDIR it also writes reference.json: what each reference listener advertised in each phase of the live
+probes (clear, after STARTTLS, after sign-in), as identifiers only (MAIL-0072-02).
 
 Only identifiers, the value types the introspection itself reports, and a source locator are kept. Descriptive text
 printed by the reference programs or found in public documentation is never written out (licence review is a gate).
@@ -206,6 +209,25 @@ def postfix(baseline, raw):
         if keyword == "AUTH":
             for mechanism in arguments:
                 inv.add("sasl-mechanism", mechanism, src_mech)
+    # PRD 0093 E-4: restriction names beyond those postconf prints. The program decides; nothing is taken from a manual.
+    src = inv.source("smtpd-restriction-probe", "smtpd evaluates the name as the only restriction of a restriction class "
+                     "and does not log it as unknown or as removed; candidates are the words in the smtpd program that "
+                     "begin with check, defer, permit, reject, sleep or warn, so the list is partial")
+    candidates = read(raw, "restriction-candidates.txt").split()
+    replies = [line.split() for line in read(raw, "restriction-replies.txt").splitlines()]
+    expect(len(candidates) == len(set(candidates)) and [r[0] for r in replies] == candidates
+           and all(len(r) == 2 and re.fullmatch(r"[245]\d\d", r[1]) for r in replies),
+           "postfix: the restriction probe did not get a reply for every candidate")
+    refused = set(re.findall(r'^(?:unknown smtpd restriction: |support for restriction )"([a-z0-9_]+)"',
+                             read(raw, "restriction-warnings.txt"), re.M))
+    expect(refused <= set(candidates) and "inventory_no_such_restriction" in refused,
+           "postfix: the restriction probe did not refuse its control name")
+    printed = {ident for kind, ident in inv.items if kind == "restriction-name"}
+    expect(printed and printed <= set(candidates) - refused,
+           "postfix: the restriction probe refused a name that postconf prints as a restriction")
+    for name in candidates:
+        if name not in refused:
+            inv.add_new("restriction-name", name, src)
     return inv
 
 
@@ -411,6 +433,35 @@ def dovecot(baseline, raw):
     for verdict, name in verdicts:
         if verdict == "known":
             inv.add("mail-storage-driver", name, src)
+    # PRD 0093 E-4.
+    src = inv.source("doveadm-pw-l", "doveadm pw -l (password scheme names)")
+    schemes = read(raw, "password-schemes.txt").split()
+    expect(schemes and all(re.fullmatch(r"[A-Z0-9-]+", s) for s in schemes), "dovecot: bad password scheme list")
+    for scheme in schemes:
+        inv.add("password-scheme", scheme, src)
+    src = inv.source("doveconf-section-probe", "doveconf accepts a configuration with one empty section of that name, "
+                     "with or without a section name; candidates are the setting names and their leading parts that "
+                     "end before an underscore, so the list is partial")
+    verdicts = [line.split() for line in read(raw, "section-candidates.txt").splitlines()]
+    expect(verdicts and all(len(v) == 2 and v[0] in ("named", "nameless", "unknown", "crashed") for v in verdicts),
+           "dovecot: bad section probe")
+    accepted = [name for verdict, name in verdicts if verdict in ("named", "nameless")]
+    expect("namespace" in accepted and len(accepted) < len(verdicts), "dovecot: the section probe did not discriminate")
+    for name in accepted:
+        inv.add_new("config-filter", name, src)
+    src = inv.source("auth-mechanism-probe", "the auth service starts with the name as its only auth_mechanisms value, or "
+                     "stops for a reason other than an unknown mechanism; candidates are the upper-case words in the "
+                     "auth program and its modules, so the list is partial")
+    verdicts = [line.split() for line in read(raw, "auth-mechanisms.txt").splitlines()]
+    expect(verdicts and all(len(v) == 2 and v[0] in ("known", "unknown") for v in verdicts), "dovecot: bad mechanism probe")
+    expect(["unknown", "INVENTORY-NO-SUCH-MECHANISM"] in verdicts and ["known", "PLAIN"] in verdicts,
+           "dovecot: the mechanism probe did not refuse its control name or did not accept PLAIN")
+    advertised = {ident for kind, ident in inv.items if kind == "sasl-mechanism"}
+    expect(advertised <= {name for verdict, name in verdicts if verdict == "known"},
+           "dovecot: the mechanism probe refused a mechanism that the running instance advertises")
+    for verdict, name in verdicts:
+        if verdict == "known":
+            inv.add_new("sasl-mechanism", name, src)
     meta = next(m for m in baseline["public_metadata"] if m["id"] == "dovecot-rfc-summary")
     src = inv.source("rfc-summary", f"{meta['url']} (sha256 {meta['sha256']}): RFC numbers and extension headings")
     section = None
@@ -435,6 +486,28 @@ def flatten_options(node, path, inv, src):
         name = f"{path}.{key}" if path else key
         inv.add("option", name, src, type=value.get("type") if isinstance(value.get("type"), str) else None)
         flatten_options(value, name, inv, src)
+
+
+def schema_paths(node, path, found):
+    """Option paths, with the types the help gives, of one module's registered help. A choice (one_of with options named
+    variant_N) and an array (item) describe the same path, so they add no path component; every other object-valued key
+    does. Descriptions, defaults and examples are strings and are never read."""
+    for key, value in node.items():
+        if not isinstance(value, dict):
+            continue
+        if (key == "options" and node.get("type") == "one_of" and value
+                and all(re.fullmatch(r"variant_\d+", name) for name in value)):
+            for variant in value.values():
+                if isinstance(variant, dict):
+                    schema_paths(variant, path, found)
+        elif key == "item" and node.get("type") == "array":
+            schema_paths(value, path, found)
+        else:
+            name = f"{path}.{key}"
+            found.setdefault(name, set())
+            if isinstance(value.get("type"), str):
+                found[name].add(value["type"])
+            schema_paths(value, name, found)
 
 
 def rspamd(baseline, raw):
@@ -481,6 +554,22 @@ def rspamd(baseline, raw):
                 inv.add_new("module-option", f"{module}.{name}", src_dynamic)
         for path in key_paths(state.get("static"), module):
             inv.add("packaged-config-key", path, src_static)
+    # PRD 0093 E-4: option paths of the modules that register their help under their own name (milter_headers among them).
+    src = inv.source("confighelp-modules", "rspamadm confighelp -j MODULE for each module of configdump -m (option paths "
+                     "and value types of the help a module registers; a path reached with more than one type has none)")
+    with_help = 0
+    for module in sorted(ident for kind, ident in inv.items if kind == "module"):
+        text = read(raw, f"confighelp-module-{module}.json").strip()
+        tree = json.loads(text) if text else {}
+        if not tree:
+            continue
+        expect(list(tree) == [module] and isinstance(tree[module], dict), f"rspamd: unexpected help for module {module}")
+        with_help += 1
+        found = {}
+        schema_paths(tree[module], module, found)
+        for path, types in sorted(found.items()):
+            inv.add_new("module-option", path, src, type=types.pop() if len(types) == 1 else None)
+    expect(with_help, "rspamd: no module printed help under its own name")
     src = inv.source("rspamadm-help", "rspamadm help (command names)")
     for line in read(raw, "rspamadm-help.txt").splitlines():
         command = re.match(r"^  ([a-z0-9_]+)\s", line)
@@ -494,13 +583,128 @@ def rspamd(baseline, raw):
     return inv
 
 
-def main(baseline_path, rawdir, outdir):
+def smtp_replies(lines):
+    """The keyword lists of each complete multi-line 250 reply, in order, with the mechanisms of its AUTH line."""
+    replies, current, first = [], None, True
+    for line in lines:
+        match = re.match(r"^250([- ])(.*)$", line.rstrip("\r"))
+        if not match:
+            current, first = None, True
+            continue
+        if first:
+            current = {"advertised": [], "mechanisms": []}
+        else:
+            words = match.group(2).split()
+            current["advertised"].append(words[0])
+            if words[0] == "AUTH":
+                current["mechanisms"] += words[1:]
+        first = match.group(1) == " "
+        if first:
+            replies.append(current)
+    return replies
+
+
+def pop3_listings(text):
+    """The capability listings of each CAPA reply, in order, with the mechanisms of its SASL line."""
+    listings, current = [], None
+    for line in text.replace("\r", "").split("\n"):
+        if line == "CAPA":
+            current = {"advertised": [], "mechanisms": []}
+        elif current is not None and line == ".":
+            listings.append(current)
+            current = None
+        elif current is not None and line and not line.startswith("+OK"):
+            words = line.split()
+            current["advertised"].append(words[0])
+            if words[0] == "SASL":
+                current["mechanisms"] += words[1:]
+    return listings
+
+
+def imap_listings(text):
+    """The capability lists of each untagged CAPABILITY reply, in order, with the mechanisms of its AUTH= items."""
+    return [{"advertised": tokens.split(), "mechanisms": [t[5:] for t in tokens.split() if t.startswith("AUTH=")]}
+            for tokens in re.findall(r"^\* CAPABILITY ([^\r\n]*)", text, re.M)]
+
+
+def managesieve_listing(text):
+    pairs = re.findall(r'^"([A-Z0-9-]+)"(?: "([^"]*)")?$', text.replace("\r", ""), re.M)
+    return {"advertised": [name for name, _ in pairs],
+            "mechanisms": [m for name, value in pairs if name == "SASL" for m in value.split()]}
+
+
+def transcripts(raw):
+    """What each reference listener advertised in each phase of the live probes. Identifiers only: no banner, host
+    name, argument or reply text is kept. Every phase must be present, or the run stops."""
+    found = []
+
+    def phase(ident, product, protocol, kind, tls, authenticated, listing):
+        expect(listing and listing["advertised"], f"transcripts: no capabilities for {ident}")
+        found.append({"id": ident, "product": product, "protocol": protocol, "kind": kind, "tls": tls,
+                      "authenticated": authenticated, "advertised": sorted(set(listing["advertised"])),
+                      "mechanisms": sorted(set(listing["mechanisms"]))})
+
+    default = smtp_replies(read(raw / "postfix", "ehlo.txt").splitlines())
+    expect(len(default) == 1, "transcripts: the default Postfix EHLO reply is incomplete")
+    phase("postfix-smtp-default-clear", "postfix", "smtp", "ehlo-keyword", False, False, default[0])
+    chat = [m.group(1) for m in re.finditer(r"^posttls-finger: < (.*)$", read(raw / "postfix", "ehlo-tls.txt"), re.M)]
+    replies = smtp_replies(chat)
+    expect(len(replies) == 2, "transcripts: Postfix did not reply to EHLO both before and after STARTTLS")
+    phase("postfix-smtp-tls-enabled-clear", "postfix", "smtp", "ehlo-keyword", False, False, replies[0])
+    phase("postfix-smtp-tls-enabled-tls", "postfix", "smtp", "ehlo-keyword", True, False, replies[1])
+
+    dovecot_raw = raw / "dovecot"
+    clear = imap_listings(read(dovecot_raw, "live-imap-clear.txt"))
+    tls_text = read(dovecot_raw, "live-imap-tls.txt")
+    before, logged_in, after = tls_text.partition("\nb OK")
+    expect(clear and logged_in and imap_listings(before) and imap_listings(after), "transcripts: incomplete IMAP phases")
+    phase("dovecot-imap-clear", "dovecot", "imap", "imap-capability", False, False, clear[-1])
+    phase("dovecot-imap-tls", "dovecot", "imap", "imap-capability", True, False, imap_listings(before)[0])
+    phase("dovecot-imap-authenticated", "dovecot", "imap", "imap-capability", True, True, imap_listings(after)[-1])
+    clear = pop3_listings(read(dovecot_raw, "live-pop3-clear.txt"))
+    tls_text = read(dovecot_raw, "live-pop3-tls.txt")
+    before, logged_in, after = tls_text.partition("+OK Logged in.")
+    expect(clear and logged_in and pop3_listings(before) and pop3_listings(after), "transcripts: incomplete POP3 phases")
+    phase("dovecot-pop3-clear", "dovecot", "pop3", "pop3-capability", False, False, clear[-1])
+    phase("dovecot-pop3-tls", "dovecot", "pop3", "pop3-capability", True, False, pop3_listings(before)[-1])
+    phase("dovecot-pop3-authenticated", "dovecot", "pop3", "pop3-capability", True, True, pop3_listings(after)[-1])
+    for name, protocol, kind, tls in (("live-submission-clear.txt", "smtp", "submission-ehlo-keyword", False),
+                                      ("live-submission-tls.txt", "smtp", "submission-ehlo-keyword", True),
+                                      ("live-lmtp-tls.txt", "lmtp", "lmtp-lhlo-keyword", True)):
+        replies = smtp_replies(read(dovecot_raw, name).splitlines())
+        expect(len(replies) == 1, f"transcripts: no complete reply in {name}")
+        service = "submission" if "submission" in name else "lmtp"
+        phase(f"dovecot-{service}-{'tls' if tls else 'clear'}", "dovecot", protocol, kind, tls, False, replies[0])
+    tls_text = read(dovecot_raw, "live-managesieve-tls.txt")
+    expect("TLS negotiation successful" in tls_text, "transcripts: no ManageSieve TLS phase")
+    phase("dovecot-managesieve-clear", "dovecot", "managesieve", "managesieve-capability", False, False,
+          managesieve_listing(read(dovecot_raw, "live-managesieve-clear.txt")))
+    phase("dovecot-managesieve-tls", "dovecot", "managesieve", "managesieve-capability", True, False,
+          managesieve_listing(tls_text))
+    return found
+
+
+def write_transcripts(found, path):
+    lines = ["{", '  "schema": 1,', '  "generated_by": "bash tools/parity-inventory.sh",',
+             '  "meaning": "What each pinned reference listener advertised in each phase of the live probes '
+             '(tools/parity/introspect-*.sh): identifiers only, sorted. tls: the phase ran inside TLS. authenticated: '
+             'after sign-in.",', '  "transcripts": [']
+    lines += ["    " + json.dumps(entry, ensure_ascii=False) + ("," if index < len(found) - 1 else "")
+              for index, entry in enumerate(found)]
+    pathlib.Path(path).write_text("\n".join(lines + ["  ]", "}"]) + "\n")
+
+
+def main(baseline_path, rawdir, outdir, transcriptdir=None):
     baseline = json.loads(pathlib.Path(baseline_path).read_text())
     raw = pathlib.Path(rawdir)
     out = pathlib.Path(outdir)
     for name, build in (("postfix", postfix), ("dovecot", dovecot), ("rspamd", rspamd)):
         count = build(baseline, raw / name).write(out / f"{name}.json")
         print(f"{name}: {count} identifiers")
+    if transcriptdir is not None:
+        found = transcripts(raw)
+        write_transcripts(found, pathlib.Path(transcriptdir) / "reference.json")
+        print(f"transcripts: {len(found)} phases")
 
 
 if __name__ == "__main__":

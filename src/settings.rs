@@ -650,14 +650,129 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
     let (server, organization, target) = levels(&mut tx, &who.organization, member, &groups).await?;
-    audit(&mut *tx, &who, "settings.diagnosis.read", Some(member), "success").await?;
+    audit(&mut *tx, &who, DIAGNOSED, Some(member), "success").await?;
     tx.commit().await?;
     ok(json!({"values": diagnosed(&server, &organization, &target)}))
+}
+
+/// What an administrator enters to check a sender (PRD 0067, B-9).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Lookup { mailbox: String, sender: String, #[serde(default)] sender_name: Option<String> }
+
+/// The sender's address as entered, in lower case. A sender can write anything in From, so only the shape is checked:
+/// one line with a local part and a domain, and no white space.
+fn sender_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    let (local, host) = value.rsplit_once('@')?;
+    (value.len() <= MAX_ENTRY && !local.is_empty() && !host.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then(|| value.to_lowercase())
+}
+
+/// The sender's display name if one was entered: an empty one counts as not entered, so the check can't tell (B-9).
+fn sender_name(value: Option<&str>) -> Option<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else { return Some(None) };
+    crate::mime::header_safe(value, 200).then(|| Some(value.to_owned()))
+}
+
+/// The answer to the check of a sender: each blocked entry that matches, with its level and when it was added, and
+/// whether the member's rules move the message. Rules don't run on a blocked sender (B-2), which `checked` says.
+fn looked_up(blocked: &[(blocking::Level, String, chrono::DateTime<chrono::Utc>)], rules: Option<Value>) -> Value {
+    let blocked: Vec<Value> = blocked.iter().map(|(level, entry, added)| json!({"entry": entry, "level": level.name(), "addedAt": added})).collect();
+    let rules = match rules {
+        Some(Value::Object(mut answer)) => { answer.insert("checked".into(), json!(true)); Value::Object(answer) }
+        _ => json!({"checked": false}),
+    };
+    json!({"blocked": blocked, "rules": rules})
+}
+
+/// "Where did the message from this sender go?" (PRD 0067, B-9), for an administrator with the diagnosis permission. The
+/// administrator names the member, one of the member's own mailboxes, a sender's address and, optionally, the sender's
+/// display name. The answer names each blocked entry that matches, its level and when it was added; if none does, it
+/// says whether the mailbox's rules move a message from that sender: yes, no, or that it can't tell.
+/// - The permission is the diagnosis permission, checked by Authorization for this request through the same `permitted`
+///   as a diagnosis, together with the member's membership of the delegated organization, before anything is read,
+///   including the request body. Every refusal is the same.
+/// - The decision is made with the code of live mail: `blocking::levels_in` and `Lists::blocking` for the lists, so the
+///   server's and the organization's count only for a mailbox in the mail domains, and `rules::moves` for the rules.
+/// - It reads the member's account row, the settings and the account's rules and folders. It never reads a message, a
+///   subject, a recipient or a list of messages, and the answer holds none.
+/// - Only a mailbox the member owns in this organization: there the member's own list and rules apply. A mailbox that
+///   someone shares with the member belongs to its owner, who is the member to check.
+/// - Each authorized lookup is audited with the member it looked at (B-10), without the mailbox or the sender, in the
+///   transaction that reads; one for a mailbox the member does not have is recorded as such and answered `404`.
+pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Path(member): Path<String>, bytes: Bytes) -> Reply {
+    let member = request_id(&member).ok_or(INVALID)?;
+    let who = permitted(&app, &headers, SettingsPermission::Diagnose, Some(member)).await?;
+    let input: Lookup = body(&headers, &bytes)?;
+    // A mailbox address is stored as the accounts route normalizes it.
+    let mailbox = input.mailbox.trim().to_ascii_lowercase();
+    if !crate::mime::valid_address(&mailbox) { return Err(INVALID) }
+    let sender = sender_address(&input.sender).ok_or(INVALID)?;
+    let name = sender_name(input.sender_name.as_deref()).ok_or(INVALID)?;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
+    let account: Option<Uuid> = sqlx::query_scalar("SELECT id FROM account WHERE organization=$1 AND actor=$2 AND email=$3")
+        .bind(&who.organization).bind(member).bind(&mailbox).fetch_optional(&mut *tx).await?;
+    let Some(account) = account else {
+        audit(&mut *tx, &who, LOOKED_UP, Some(member), "no-mailbox").await?;
+        tx.commit().await?;
+        return Err(crate::MISSING);
+    };
+    let lists = blocking::Lists::from_levels(blocking::levels_in(&mut tx, &who.organization, member, &mailbox).await?);
+    let found = lists.blocking([sender.as_str()]);
+    let blocked = blocking::added(&mut tx, &who.organization, member, &found).await?;
+    let rules = if found.is_empty() { Some(crate::rules::check(&mut tx, account, &sender, name.as_deref()).await?) } else { None };
+    audit(&mut *tx, &who, LOOKED_UP, Some(member), "success").await?;
+    tx.commit().await?;
+    // Every entry that blocks has a row with its time, read in the same view. If one had none, the answer would say
+    // "not blocked" for a sender that is: refuse instead.
+    if blocked.len() != found.len() { return Err(UNAVAILABLE) }
+    ok(looked_up(&blocked, rules))
+}
+
+/// The audit actions that record an administrator looking at a member's settings: a diagnosis and a check of a sender.
+const DIAGNOSED: &str = "settings.diagnosis.read";
+const LOOKED_UP: &str = "settings.lookup.read";
+/// The most records a member is shown, the newest first.
+const VIEWS: i64 = 100;
+
+/// Who looked at the member's own Mail settings in this organization, and when (B-10, platform PRD 0066 S-9): the
+/// member's own view of the audit records of diagnoses and sender checks that name them as the target. It needs only
+/// the member's own access to Mail. Each record holds the administrator's ID, the time and the kind of view, never a
+/// value, a mailbox or a sender, which the audit does not hold either. The newest 100.
+pub async fn viewed(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let rows: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT actor, action, occurred_at FROM mail_audit
+        WHERE organization=$1 AND target=$2 AND action IN ('settings.diagnosis.read','settings.lookup.read') ORDER BY occurred_at DESC, id DESC LIMIT $3")
+        .bind(&who.organization).bind(who.id).bind(VIEWS).fetch_all(&app.db).await?;
+    let views: Vec<Value> = rows.iter().map(|(by, action, at)| json!({"by": by, "at": at, "kind": if action == LOOKED_UP { "sender" } else { "settings" }})).collect();
+    ok(json!({"views": views}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-9: what is accepted as a sender and a name, and the shape of the answer.
+    #[test]
+    fn a_lookup_takes_an_address_and_an_optional_name_and_answers_with_entries_or_rules() {
+        assert_eq!(sender_address(" Alice@Example.TEST ").as_deref(), Some("alice@example.test"));
+        assert_eq!(sender_address("a@bücher.example").as_deref(), Some("a@bücher.example"));
+        let long = format!("{}@example.test", "a".repeat(320));
+        for refused in ["", "alice", "@example.test", "alice@", "a b@example.test", "a@example.test\r\nX: y", long.as_str()] {
+            assert_eq!(sender_address(refused), None, "{refused:?}");
+        }
+        assert_eq!(sender_name(None), Some(None));
+        assert_eq!(sender_name(Some("  ")), Some(None));
+        assert_eq!(sender_name(Some(" Alice ")), Some(Some("Alice".to_owned())));
+        assert_eq!(sender_name(Some("Alice\nBcc: x")), None);
+        assert_eq!(sender_name(Some(&"a".repeat(201))), None);
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(looked_up(&[(blocking::Level::Server, "spammer.test".into(), at)], None),
+            json!({"blocked": [{"entry": "spammer.test", "level": "server", "addedAt": "2026-12-24T10:00:00Z"}], "rules": {"checked": false}}));
+        assert_eq!(looked_up(&[], Some(json!({"moves": "no"}))), json!({"blocked": [], "rules": {"checked": true, "moves": "no"}}));
+    }
 
     #[test]
     fn request_ids_must_be_canonical() {

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Rebuild the PRD 0072 source inventory (parity/inventory/*.json) by runtime introspection of the pinned reference
+# Rebuild the PRD 0072 source inventory (parity/inventory/*.json) and the reference protocol transcripts
+# (parity/transcripts/reference.json) by runtime introspection of the pinned reference
 # programs in parity/baseline.json. The reference programs run as disposable oracles with --network none; only the image
 # pulls, the Postfix oracle build (a fixed Debian snapshot with hash-checked packages) and the pinned public-metadata
 # download use the network. Listeners are probed on loopback inside the oracle's own container, with a test certificate
 # and a random password generated at run time and discarded. Nothing here is part of a Mail image.
 #
-#   bash tools/parity-inventory.sh           regenerate parity/inventory/*.json
+#   bash tools/parity-inventory.sh           regenerate parity/inventory/*.json and parity/transcripts/reference.json
 #   bash tools/parity-inventory.sh --check   regenerate into a temporary directory and fail if the committed files differ
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -32,7 +33,7 @@ trap cleanup EXIT
 # $work stays private to this account (mktemp makes it 0700): it holds a live auth socket and the TLS fixture, and
 # --network none does not cover a bind-mounted socket. The oracles write as their own users, so only the directories
 # mounted into them are opened up; nobody else on the host can reach those through the private parent.
-mkdir -p "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/raw/public" "$work/out" "$work/shared"
+mkdir -p "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/raw/public" "$work/out" "$work/transcripts" "$work/shared"
 chmod a+rwx "$work/raw/postfix" "$work/raw/dovecot" "$work/raw/rspamd" "$work/shared"
 private() {
   [ "$(stat -c %a "$work")" = 700 ] || { echo "FAIL the oracle workspace $work is not private to this account" >&2; exit 1; }
@@ -40,6 +41,12 @@ private() {
 private
 
 docker build -q --platform "$platform" -t "$postfix" -f tools/parity/postfix.Dockerfile tools/parity >/dev/null
+# The image's file list, and the candidate words for the sign-in mechanism probe below, from the exported file system.
+container=$(docker create --platform "$platform" "$dovecot")
+docker export "$container" | docker run -i --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$PWD/tools/parity/dovecot_image.py:/dovecot_image.py:ro" -v "$work/raw/dovecot:/out" "$python" \
+  python -I -B /dovecot_image.py /out
+docker rm -v "$container" >/dev/null; container=
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
   -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" "$dovecot" /introspect.sh static
 # A Dovecot instance with TLS and sign-in enabled in a throwaway configuration. It generates a test certificate and key
@@ -60,27 +67,29 @@ docker run --rm --platform "$platform" --network none -v "$PWD/tools/parity/intr
   -v "$work/raw/postfix:/out" -v "$work/shared:/shared:ro" "$postfix" bash /introspect.sh
 docker rm -fv "$server" >/dev/null; server=
 private
-container=$(docker create --platform "$platform" "$dovecot")
-docker export "$container" | docker run -i --rm --network none "$python" python -I -c '
-import sys, tarfile
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
-    for member in archive:
-        if member.isfile(): print(member.name)' >"$work/raw/dovecot/files.txt"
-docker rm -v "$container" >/dev/null; container=
+# PRD 0093 E-4: which candidate words the auth service takes as a sign-in mechanism. One throwaway instance for each.
+docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
+  -v "$PWD/tools/parity/introspect-dovecot.sh:/introspect.sh:ro" -v "$work/raw/dovecot:/out" "$dovecot" /introspect.sh mechanisms
 docker run --rm --platform "$platform" --network none --entrypoint /bin/sh \
   -v "$PWD/tools/parity/introspect-rspamd.sh:/introspect.sh:ro" -v "$work/raw/rspamd:/out" "$rspamd" /introspect.sh
 docker run --rm --network bridge --user "$(id -u):$(id -g)" -v "$PWD:/mail:ro" -v "$work/raw/public:/out" "$python" \
   python -I -B /mail/tools/parity/fetch_metadata.py /mail/parity/baseline.json /out
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/mail:ro" -v "$work:/work" "$python" \
-  python -I -B /mail/tools/parity/normalize.py /mail/parity/baseline.json /work/raw /work/out
+  python -I -B /mail/tools/parity/normalize.py /mail/parity/baseline.json /work/raw /work/out /work/transcripts
 
 if [ "$mode" = --check ]; then
   if ! diff -ru parity/inventory "$work/out"; then
     echo "FAIL parity/inventory differs from the regenerated inventory. Run bash tools/parity-inventory.sh and commit the result." >&2
     exit 1
   fi
-  echo "PASS parity/inventory equals the inventory regenerated from the pinned reference oracles"
+  if ! diff -ru parity/transcripts "$work/transcripts"; then
+    echo "FAIL parity/transcripts differs from the regenerated reference transcripts. Run bash tools/parity-inventory.sh and commit the result." >&2
+    exit 1
+  fi
+  echo "PASS parity/inventory and parity/transcripts equal what the pinned reference oracles give"
 else
   cp "$work"/out/*.json parity/inventory/
-  echo "Wrote parity/inventory/{postfix,dovecot,rspamd}.json"
+  mkdir -p parity/transcripts
+  cp "$work/transcripts/reference.json" parity/transcripts/
+  echo "Wrote parity/inventory/{postfix,dovecot,rspamd}.json and parity/transcripts/reference.json"
 fi

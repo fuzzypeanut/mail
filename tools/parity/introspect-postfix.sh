@@ -52,3 +52,39 @@ postfix start >/dev/null 2>&1
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/25) 2>/dev/null && break; sleep 0.2; done
 posttls-finger -t 10 -T 10 -l may -h native -o inet_protocols=ipv4 '[127.0.0.1]:25' >"$o/ehlo-tls.txt" 2>&1 || true
 postfix stop >/dev/null 2>&1 || true
+# Restriction names (PRD 0093 E-4). Candidates are the words in the smtpd binary itself that begin like a restriction
+# name, plus one control name that must come back unknown; smtpd decides. Each candidate is the whole content of its own
+# restriction class, reached through a recipient access table, in a session of its own, so nothing a candidate does
+# reaches another. smtpd logs "unknown smtpd restriction" for a name it does not have. The list ends with reject, and
+# the listener is loopback-only in a container without a network.
+grep -aoE '\b(check|defer|permit|reject|sleep|warn)[a-z0-9_]*\b' /usr/lib/postfix/sbin/smtpd | LC_ALL=C sort -u >"$o/restriction-candidates.txt"
+echo inventory_no_such_restriction >>"$o/restriction-candidates.txt"
+map=; classes=; n=0
+settings=()
+while IFS= read -r candidate; do
+  n=$((n + 1))
+  classes="$classes inventory_class_$n"
+  map="$map {r$n@example.test = inventory_class_$n}"
+  settings+=("inventory_class_$n=$candidate")
+done <"$o/restriction-candidates.txt"
+postconf -e smtpd_tls_security_level=none smtpd_sasl_auth_enable=no maillog_file=/var/log/postfix-inventory.log \
+  "smtpd_restriction_classes=$classes" "${settings[@]}" \
+  "smtpd_relay_restrictions=check_recipient_access inline:{$map}, reject"
+postfix start >/dev/null 2>&1
+for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/25) 2>/dev/null && break; sleep 0.2; done
+n=0
+while IFS= read -r candidate; do
+  n=$((n + 1))
+  exec 3<>/dev/tcp/127.0.0.1/25
+  IFS= read -r -t 10 _greeting <&3
+  printf 'HELO client.example.test\r\n' >&3; IFS= read -r -t 10 _reply <&3
+  printf 'MAIL FROM:<sender@example.test>\r\n' >&3; IFS= read -r -t 10 _reply <&3
+  printf 'RCPT TO:<r%s@example.test>\r\n' "$n" >&3; IFS= read -r -t 30 line <&3
+  printf '%s %s\n' "$candidate" "${line:0:3}"
+  printf 'QUIT\r\n' >&3
+  exec 3>&-
+done <"$o/restriction-candidates.txt" >"$o/restriction-replies.txt"
+postfix stop >/dev/null 2>&1 || true
+# Only the two fixed warnings that name a restriction are kept, without time stamps or process numbers.
+sed -n -E 's/^.*postfix\/smtpd\[[0-9]+\]: warning: (unknown smtpd restriction: "[a-z0-9_]+"|support for restriction "[a-z0-9_]+" has been removed).*$/\1/p' \
+  /var/log/postfix-inventory.log | LC_ALL=C sort -u >"$o/restriction-warnings.txt"

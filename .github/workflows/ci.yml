@@ -73,8 +73,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: PRD 0072 inventory and traceability
-        # The checker fails on unknown identifiers, duplicate keys or edges and malformed entries, then the
+      - name: PRD 0072 inventory and traceability, PRD 0093 allow-list
+        # The checker fails on unknown identifiers, duplicate keys or edges and malformed entries. The Engine A
+        # rendering allow-list (PRD 0093 E-4) fails on an identifier that the inventory does not hold. Then the
         # inventory is regenerated from the pinned reference oracles and compared with the committed files.
         run: bash tests/parity.sh
 

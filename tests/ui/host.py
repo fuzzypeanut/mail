@@ -329,7 +329,19 @@ class Host(http.server.BaseHTTPRequestHandler):
             # TEST FIXTURE ONLY: Bob sends Alice a new message through the test mail server's real SMTP.
             length = int(self.headers.get("Content-Length") or 0)
             request = json.loads(self.rfile.read(length))
-            mail.smtp_send("bob", mail.message(request["subject"], body=request["body"]))
+            if request.get("from"):
+                # With the given From fields, whatever the envelope says (PRD 0067: a block matches the address shown in From).
+                mail.submit_raw(mail.raw_message(request["subject"], request["from"], body=request["body"]), "alice@example.test")
+            else:
+                mail.smtp_send("bob", mail.message(request["subject"], body=request["body"]))
+            self.reply(204, b"", "text/plain")
+        elif self.path == "/fixture/levels":
+            # TEST FIXTURE ONLY: Alice, as administrator, sets the blocked senders of the server and of the organization and
+            # the organization's mail domains through Mail's settings routes (PRD 0067). null clears a value.
+            length = int(self.headers.get("Content-Length") or 0)
+            request = json.loads(self.rfile.read(length))
+            mail.change(mail.SERVER, {mail.BLOCKED: request["server"]})
+            mail.change(mail.ORGANIZATION, {mail.BLOCKED: request["organization"], mail.DOMAINS: request["domains"]})
             self.reply(204, b"", "text/plain")
         else:
             self.proxy()

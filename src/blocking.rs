@@ -9,6 +9,11 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level { Server, Organization, Personal }
 
+impl Level {
+    /// The level as the settings contract and the database name it.
+    pub fn name(self) -> &'static str { match self { Level::Server => "server", Level::Organization => "organization", Level::Personal => "personal" } }
+}
+
 /// The domain in its ASCII form, lower case. None if it can't be a mail domain.
 pub fn domain(value: &str) -> Option<String> {
     // IDNA maps other full stops, such as the ideographic one, so the root dot can appear only afterwards.
@@ -68,17 +73,48 @@ pub fn in_domains<'a>(domains: impl IntoIterator<Item = &'a String>, address: &s
 /// if the address is in the mail domains of either level; without a domain they have no effect (B-4). Another
 /// organization's rows are never read. The levels are read in one consistent view (`settings::consistent`).
 pub async fn levels(db: &sqlx::PgPool, organization: &str, owner: Uuid, address: &str) -> Result<Layers<Vec<String>>, sqlx::Error> {
-    use crate::settings::{Upper, consistent, stored};
     // All three levels as they were at one moment. Reading them one after the other could pair a server list from before
     // a change with an organization's domains from after it, and move mail that no committed settings ever blocked.
-    let mut tx = consistent(db).await?;
-    let server = stored(&mut tx, Upper::Server, "", "").await?;
-    let own = stored(&mut tx, Upper::Organization, organization, "").await?;
-    let personal = personal(&mut *tx, organization, owner).await?;
+    let mut tx = crate::settings::consistent(db).await?;
+    let levels = levels_in(&mut tx, organization, owner, address).await?;
     // The view ends here, before the caller talks to the mail server.
     tx.commit().await?;
+    Ok(levels)
+}
+
+/// `levels` inside the caller's transaction, which must give one consistent view (`settings::consistent`, or
+/// `REPEATABLE READ`). Live mail and the administrator's check of a sender (B-9) both decide with this.
+pub async fn levels_in(tx: &mut sqlx::PgConnection, organization: &str, owner: Uuid, address: &str) -> Result<Layers<Vec<String>>, sqlx::Error> {
+    use crate::settings::{Upper, stored};
+    let server = stored(&mut *tx, Upper::Server, "", "").await?;
+    let own = stored(&mut *tx, Upper::Organization, organization, "").await?;
+    let personal = personal(&mut *tx, organization, owner).await?;
     let covered = in_domains(server.domains.iter().flatten().chain(own.domains.iter().flatten()), address);
     Ok(Layers { server: server.blocked.filter(|_| covered), organization: own.blocked.filter(|_| covered), personal })
+}
+
+/// When each of the entries that block a sender was added to its list, for the administrator's check (B-9). `found` is
+/// what `Lists::blocking` returned for the lists of `levels_in`, read in the same transaction: only those entries are
+/// reported, so a list that does not apply to the mailbox contributes nothing. In the order server, organization,
+/// personal, and by entry within a level.
+pub async fn added(tx: &mut sqlx::PgConnection, organization: &str, owner: Uuid, found: &[(Level, String)])
+    -> Result<Vec<(Level, String, chrono::DateTime<chrono::Utc>)>, sqlx::Error>
+{
+    if found.is_empty() { return Ok(Vec::new()) }
+    let entries: Vec<&str> = found.iter().map(|(_, entry)| entry.as_str()).collect();
+    let rows: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT 'personal', entry, added_at FROM personal_blocked_sender
+            WHERE organization=$1 AND actor=$2 AND entry = ANY($3)
+        UNION ALL SELECT level, entry, added_at FROM level_entry WHERE list='blocked' AND entry = ANY($3)
+            AND ((level='server' AND organization='') OR (level='organization' AND organization=$1))")
+        .bind(organization).bind(owner).bind(&entries).fetch_all(&mut *tx).await?;
+    let mut result = Vec::new();
+    for level in [Level::Server, Level::Organization, Level::Personal] {
+        let mut at: Vec<_> = found.iter().filter(|(of, _)| *of == level)
+            .filter_map(|(_, entry)| rows.iter().find(|row| row.0 == level.name() && &row.1 == entry).map(|row| (level, entry.clone(), row.2))).collect();
+        at.sort_by(|a, b| a.1.cmp(&b.1));
+        result.extend(at);
+    }
+    Ok(result)
 }
 
 /// The lists that apply to a mailbox, one for each level.
@@ -109,9 +145,54 @@ impl Lists {
     }
 }
 
+/// What the reader of a message in Junk is told (B-8): the levels that block it now, and nothing else about the lists
+/// of the server and the organization. The personal list is the mailbox owner's (B-5): only the owner is told that it
+/// blocks the message, with the owner's own entries that do. Another reader of a shared mailbox learns nothing about it.
+pub fn shown(found: &[(Level, String)], owner: bool) -> serde_json::Value {
+    let has = |level| found.iter().any(|(at, _)| *at == level);
+    let mut levels = Vec::new();
+    if has(Level::Server) { levels.push("server") }
+    if has(Level::Organization) { levels.push("organization") }
+    if owner && has(Level::Personal) { levels.push("personal") }
+    let entries: Vec<&str> = found.iter().filter(|(level, _)| owner && *level == Level::Personal).map(|(_, entry)| entry.as_str()).collect();
+    serde_json::json!({"levels": levels, "entries": entries})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-8: the answer names levels; of the entries it holds only the owner's own.
+    #[test]
+    fn a_reader_is_told_the_levels_and_only_the_owners_own_entries() {
+        let lists = Lists::new(vec!["server.example".into(), "both.example".into()], vec!["organization.example".into(), "both.example".into()],
+            vec!["x@server.example".into(), "mine.example".into()]);
+        let all = lists.blocking(["x@server.example", "y@mail.organization.example", "z@mine.example"]);
+        assert_eq!(shown(&all, true), serde_json::json!({"levels": ["server", "organization", "personal"], "entries": ["mine.example", "x@server.example"]}));
+        // A delegate of a shared mailbox: the owner's personal list is not theirs to see.
+        assert_eq!(shown(&all, false), serde_json::json!({"levels": ["server", "organization"], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["z@mine.example"]), false), serde_json::json!({"levels": [], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["q@both.example"]), true), serde_json::json!({"levels": ["server", "organization"], "entries": []}));
+        assert_eq!(shown(&lists.blocking(["q@other.example"]), true), serde_json::json!({"levels": [], "entries": []}));
+    }
+
+    /// B-13: the check itself, for 500 new messages against 10,000 server, 10,000 organization and 1,000 personal entries.
+    /// A synchronization builds the lists once and then looks every From address up in them.
+    #[test]
+    fn checking_500_messages_against_21000_entries_takes_far_less_than_a_second() {
+        let list = |level: &str, entries: usize| (0..entries).map(|n| format!("{level}{n}.blocked.example")).collect::<Vec<_>>();
+        let levels = Layers { server: Some(list("server", 10_000)), organization: Some(list("organization", 10_000)), personal: Some(list("personal", 1_000)) };
+        // Two From addresses each, with names several labels deep; every 50th message is from a blocked domain.
+        let messages: Vec<[String; 2]> = (0..500).map(|m| [format!("sender{m}@mail.news.sender{}.example", m % 97),
+            if m % 50 == 0 { format!("x@deep.organization{m}.blocked.example") } else { format!("second{m}@other{m}.example") }]).collect();
+        let started = std::time::Instant::now();
+        let lists = Lists::from_levels(levels);
+        let blocked = messages.iter().filter(|from| !lists.blocking(from.iter().map(String::as_str)).is_empty()).count();
+        let elapsed = started.elapsed();
+        assert_eq!(blocked, 10);
+        println!("MEASURE checking 500 messages against 21,000 entries took {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "checking 500 messages against 21,000 entries took {elapsed:?}");
+    }
 
     fn blocks(value: &str, sender: &str) -> bool {
         !Lists::new(vec![], vec![], vec![entry(value).expect(value)]).blocking([sender]).is_empty()
@@ -161,6 +242,24 @@ mod tests {
         }
         assert_eq!(entry("a@Spammer.com\u{3002}").as_deref(), Some("a@spammer.com"));
         assert_eq!(entry(" Bücher.Example. ").as_deref(), Some("xn--bcher-kva.example"));
+    }
+
+    /// The module asks before it blocks a widely used provider's domain (B-7), and asks about the stored form of what
+    /// the member chose. That holds only if every spelling of a domain has one stored form, and if the service stores
+    /// that form as it is when the module sends it.
+    #[test]
+    fn every_spelling_of_a_domain_has_one_stored_form_which_is_stored_as_it_is() {
+        for spelled in ["gmail.com", "GMAIL.COM", " Gmail.Com. ", "\u{ff47}\u{ff4d}\u{ff41}\u{ff49}\u{ff4c}.com", "\u{ff27}\u{ff2d}\u{ff21}\u{ff29}\u{ff2c}\u{3002}\u{ff43}\u{ff4f}\u{ff4d}",
+            "gmail\u{3002}com", "gmail\u{ff0e}com", "gmail\u{ff61}com", "g\u{ad}mail.com"] {
+            assert_eq!(entry(spelled).as_deref(), Some("gmail.com"), "{spelled:?}");
+        }
+        assert_eq!(entry("test@\u{ff47}\u{ff4d}\u{ff41}\u{ff49}\u{ff4c}.com").as_deref(), Some("test@gmail.com"));
+        assert_eq!(entry("Test@gmail\u{3002}com").as_deref(), Some("test@gmail.com"));
+        for stored in ["gmail.com", "mail.gmail.com", "mail.bulkmail.test", "a-b.c-d.example", "163.com", "t-online.de", "xn--bcher-kva.example"] {
+            assert_eq!(entry(stored).as_deref(), Some(stored));
+        }
+        // A Punycode label is not another way to write an ASCII name.
+        assert_eq!(entry("xn--gmail-.com"), None);
     }
 
     #[test]

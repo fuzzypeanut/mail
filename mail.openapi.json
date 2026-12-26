@@ -705,7 +705,41 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "properties": {
+          "blockedBy": {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "levels",
+            "entries"
+           ],
+           "description": "Only for a message in Junk (PRD 0067 B-8): the levels whose blocked senders match one of its From addresses now. The server's and the organization's lists count only for a mailbox in the mail domains. The personal list is the mailbox owner's: only the owner is told that it matches, with the owner's own matching entries. Entries of the server and the organization are never returned.",
+           "properties": {
+            "levels": {
+             "type": "array",
+             "uniqueItems": true,
+             "maxItems": 3,
+             "items": {
+              "enum": [
+               "server",
+               "organization",
+               "personal"
+              ]
+             }
+            },
+            "entries": {
+             "type": "array",
+             "description": "The reader's own personal entries that match. Empty unless levels has personal.",
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
@@ -3833,6 +3867,280 @@
             "org.fuzzypeanut.mail.templates",
             "org.fuzzypeanut.mail.undo-seconds"
            ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/diagnosis/{member}/sender": {
+   "post": {
+    "operationId": "checkSenderForMember",
+    "summary": "PRD 0067 B-9, Mail's own route: where mail from a sender to one of the member's own mailboxes goes. Needs platform.settings.diagnose, checked like a diagnosis on every request and before the body is read; every refusal is the same. Names each matching blocked entry with its level and when it was added; if none matches, says whether the mailbox's rules move the message. It reads no message and returns no subject, recipient or message. 404 if the member owns no mailbox with that address in the delegated organization. Each authorized lookup, also that one, is audited without the mailbox or the sender, and the member can see it (settings/viewed).",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "member",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox",
+         "sender"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "The address of a mailbox that the member owns in the delegated organization"
+         },
+         "sender": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "The address shown in From"
+         },
+         "senderName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "The sender's display name. Without it a rule on the sender's name can't be decided."
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The answer",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "blocked",
+          "rules"
+         ],
+         "properties": {
+          "blocked": {
+           "type": "array",
+           "maxItems": 30000,
+           "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "entry",
+             "level",
+             "addedAt"
+            ],
+            "properties": {
+             "entry": {
+              "type": "string"
+             },
+             "level": {
+              "enum": [
+               "server",
+               "organization",
+               "personal"
+              ]
+             },
+             "addedAt": {
+              "type": "string",
+              "format": "date-time"
+             }
+            }
+           }
+          },
+          "rules": {
+           "oneOf": [
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "checked"
+             ],
+             "description": "A blocked sender: rules do not run on its mail.",
+             "properties": {
+              "checked": {
+               "const": false
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "checked",
+              "moves",
+              "rules",
+              "folder"
+             ],
+             "properties": {
+              "checked": {
+               "const": true
+              },
+              "moves": {
+               "const": "yes"
+              },
+              "rules": {
+               "type": "array",
+               "minItems": 1,
+               "maxItems": 100,
+               "items": {
+                "type": "string"
+               },
+               "description": "The name of the rule that moves the message. With several, one of them does, in this order, and each moves it to the same folder."
+              },
+              "folder": {
+               "type": [
+                "string",
+                "null"
+               ],
+               "description": "The folder's path on the mail server"
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "checked",
+              "moves"
+             ],
+             "properties": {
+              "checked": {
+               "const": true
+              },
+              "moves": {
+               "const": "no"
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "checked",
+              "moves",
+              "rule",
+              "missing"
+             ],
+             "properties": {
+              "checked": {
+               "const": true
+              },
+              "moves": {
+               "const": "unknown"
+              },
+              "rule": {
+               "type": "string",
+               "description": "The name of the first rule the answer depends on"
+              },
+              "missing": {
+               "type": "array",
+               "minItems": 1,
+               "uniqueItems": true,
+               "items": {
+                "enum": [
+                 "sender name",
+                 "sender address",
+                 "subject",
+                 "recipient"
+                ]
+               }
+              }
+             }
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "$ref": "#/components/responses/Error"
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/viewed": {
+   "get": {
+    "operationId": "listSettingsViews",
+    "summary": "PRD 0067 B-10, Mail's own route: who looked at the member's own Mail settings in the delegated organization, from Mail's audit. The newest 100 diagnoses and sender checks that name the member, each with the administrator's ID, the time and the kind, never a value, a mailbox or a sender.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Views",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "views"
+         ],
+         "properties": {
+          "views": {
+           "type": "array",
+           "maxItems": 100,
+           "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "by",
+             "at",
+             "kind"
+            ],
+            "properties": {
+             "by": {
+              "type": "string",
+              "format": "uuid",
+              "description": "The administrator who looked"
+             },
+             "at": {
+              "type": "string",
+              "format": "date-time"
+             },
+             "kind": {
+              "enum": [
+               "settings",
+               "sender"
+              ],
+              "description": "A diagnosis of the settings, or a check of a sender"
+             }
+            }
+           }
           }
          }
         }

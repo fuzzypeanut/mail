@@ -1,0 +1,13 @@
+{
+  "profile": "imap",
+  "tls": true,
+  "authenticated": false,
+  "advertised": [
+    "IMAP4rev1",
+    "SASL-IR",
+    "IDLE"
+  ],
+  "mechanisms": [
+    "PLAIN"
+  ]
+}

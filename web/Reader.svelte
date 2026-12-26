@@ -2,12 +2,18 @@
   import Icon from './Icon.svelte'
   import MessageBody from './MessageBody.svelte'
   import FilesPicker, {type Destination} from './FilesPicker.svelte'
-  import {type Api, base64ToBytes, codeText, explain, longDate, person, size} from './api'
+  import {type Api, base64ToBytes, codeText, explain, failure, longDate, person, size} from './api'
   import {FILES_CHUNK, Files, rechunk, transferError, type Remote} from './files'
   import type {Context, Detail, Mailbox, Summary} from './types'
+  import {asked, BlockedFull, type BlockedSenders, domainEntry, senderEntry} from './blocking'
+  import BlockConfirm from './BlockConfirm.svelte'
 
-  let {api, context, filesBound = false, canSend, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
+  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
     api: Api; context: Context; filesBound?: boolean; canSend: (account: string) => boolean; seed: Summary; markRead: boolean
+    // Whether the member's own blocked senders apply to this mailbox: they own it (PRD 0067 B-5).
+    canBlock: (account: string) => boolean; blocked: BlockedSenders
+    // Show one of the member's own blocked senders in the settings.
+    onentry: (entry: string) => void
     onread: (ids: string[]) => void
     onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
     onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[]) => void
@@ -166,6 +172,56 @@
     finally { responding = '' }
   }
 
+  // PRD 0067 B-7: block the sender or the sender's domain from the reader, with an undo. What the member is told about
+  // each message they acted on: the question before a widely used domain, the result, or the failure with what to try again.
+  type Block = {entry: string} & ({state: 'confirm'; provider: string} | {state: 'working'} | {state: 'blocked'; added: string[]} | {state: 'already'}
+    | {state: 'undone'} | {state: 'failed'; text: string; again: 'block' | 'undo'; added: string[]})
+  let blocks = $state<Record<string, Block>>({})
+  function offer(message: Summary) {
+    return canBlock(message.accountId) && message.folderRole !== 'sent' && message.folderRole !== 'drafts' ? senderEntry(message.from.address) : undefined
+  }
+  // `domain` is in its stored form (`domainEntry`): the question is about the entry that would be written.
+  function blockDomain(message: string, domain: string) {
+    const {entry, provider} = asked(domain) ?? {entry: domain}
+    if (provider) blocks = {...blocks, [message]: {entry, state: 'confirm', provider}}
+    else void block(message, entry)
+  }
+  async function block(message: string, entry: string) {
+    blocks = {...blocks, [message]: {entry, state: 'working'}}
+    try {
+      const {before, after} = await blocked.add(entry)
+      // What this change put on the list, in the form the service stored it: only that is taken off again by Undo.
+      const added = after.filter(stored => !before.includes(stored))
+      blocks = {...blocks, [message]: added.length ? {entry, state: 'blocked', added} : {entry, state: 'already'}}
+    } catch (e) {
+      const text = e instanceof BlockedFull ? 'Your blocked senders list is full, so nothing was added. Remove an entry in Mail settings first.'
+        : explain(e, refused(e) ? `${entry} could not be blocked. Nothing was changed.` : `Mail could not confirm that ${entry} is blocked. Try again to make sure.`)
+      blocks = {...blocks, [message]: {entry, state: 'failed', text, again: 'block', added: []}}
+    }
+  }
+  async function unblock(message: string, entry: string, added: string[]) {
+    blocks = {...blocks, [message]: {entry, state: 'working'}}
+    try {
+      await blocked.remove(added)
+      blocks = {...blocks, [message]: {entry, state: 'undone'}}
+    } catch (e) {
+      const text = explain(e, refused(e) ? `The block of ${entry} could not be undone. It is still on your list.`
+        : `Mail could not confirm that ${entry} is no longer blocked. Try again to make sure.`)
+      blocks = {...blocks, [message]: {entry, state: 'failed', text, again: 'undo', added}}
+    }
+  }
+  // The service answered and refused, so nothing was stored. Without an answer the change may have been stored.
+  function refused(error: unknown) {
+    const {status} = failure(error)
+    return !!status && status >= 400 && status < 500
+  }
+  function dismiss(message: string) {
+    const next = {...blocks}
+    delete next[message]
+    blocks = next
+  }
+  const levelNames = {server: 'Blocked by the server', organization: 'Blocked by your organization', personal: 'Blocked by you'}
+
   function recipients(list: Mailbox[]) { return list.map(person).join(', ') }
   function when(value: string | null) {
     if (!value) return ''
@@ -240,7 +296,51 @@
                 <a class="mail-link-button" href={target} target="_blank" rel="noopener noreferrer">Unsubscribe</a>
               {/if}
             {/if}
+            {#if offer(message)}
+              {@const sender = offer(message)!}
+              {@const domain = domainEntry(sender)}
+              {@const busy = blocks[message.id]?.state === 'working'}
+              <button type="button" class="mail-link-button" disabled={busy} title={`Block ${sender}`} onclick={() => block(message.id, sender)}>Block sender</button>
+              {#if domain}
+                <button type="button" class="mail-link-button" disabled={busy} title={`Block everyone at ${domain}`} onclick={() => blockDomain(message.id, domain)}>Block domain</button>
+              {/if}
+            {/if}
           </div>
+          {#if blocks[message.id]}
+            {@const change = blocks[message.id]}
+            {#if change.state === 'confirm'}
+              <BlockConfirm id={message.id} entry={change.entry} provider={change.provider} onconfirm={() => block(message.id, change.entry)} oncancel={() => dismiss(message.id)} />
+            {:else if change.state === 'failed'}
+              <p class="mail-banner error" role="alert">{change.text}
+                <button type="button" class="fp-button mail-button" onclick={() => change.again === 'undo' ? unblock(message.id, change.entry, change.added) : block(message.id, change.entry)}>Try again</button>
+              </p>
+            {:else}
+              <p class="mail-banner info" role="status">
+                {#if change.state === 'working'}Saving…
+                {:else if change.state === 'blocked'}
+                  {change.entry} is blocked. Mail from {change.entry} that arrives from now on is moved to Junk. Messages that have already arrived stay where they are.
+                  <button type="button" class="fp-button mail-button" onclick={() => unblock(message.id, change.entry, change.added)}>Undo</button>
+                {:else if change.state === 'already'}
+                  {change.entry} is already on your blocked senders list. Mail from {change.entry} that arrives from now on is moved to Junk.
+                  <button type="button" class="mail-link-button" onclick={() => onentry(change.entry)}>Show blocked senders</button>
+                {:else}
+                  {change.entry} is no longer blocked. Messages that were already moved to Junk stay there.
+                {/if}
+              </p>
+            {/if}
+          {/if}
+          {#if info.blockedBy?.levels.length}
+            {@const by = info.blockedBy}
+            <div class="mail-banner info" role="note" aria-label="Blocked sender">
+              <ul class="mail-blocked-by">
+                {#each by.levels as level (level)}
+                  <li>{levelNames[level]}{#if level === 'personal'}{#each by.entries as entry (entry)}{' '}
+                    <button type="button" class="mail-link-button" aria-label={`Show ${entry} in your blocked senders`} onclick={() => onentry(entry)}>{entry}</button>{/each}{/if}</li>
+                {/each}
+              </ul>
+              <span class="mail-hint">Mail from a blocked sender is moved to Junk when it arrives.</span>
+            </div>
+          {/if}
           {#if info.body.invitation}
             {@const invite = info.body.invitation}
             <div class="mail-invite" role="group" aria-label="Meeting invitation">

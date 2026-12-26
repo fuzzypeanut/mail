@@ -273,6 +273,10 @@ pub fn spawn(app: Arc<App>) {
 async fn dispatch(app: Arc<App>) {
     let mut running = tokio::task::JoinSet::new();
     loop {
+        // Listen before looking for work, so that a wake during the look is kept for the wait below (see sync::spawn).
+        let woken = app.wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
         match due(&app, DELIVERIES - running.len()).await {
             Ok(jobs) => for job in jobs {
                 let app = app.clone();
@@ -283,7 +287,7 @@ async fn dispatch(app: Arc<App>) {
         tokio::select! {
             Some(_) = running.join_next() => {}
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = app.wake.notified() => {}
+            _ = &mut woken => {}
         }
     }
 }
