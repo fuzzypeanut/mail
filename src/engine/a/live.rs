@@ -839,9 +839,123 @@ async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
     found["lapses"] = json!(lapsed);
     result("burst-store", &found);
     assert_eq!(lapsed, [0, 0, 0], "a program was stopped for its lease during a burst although Mail renewed: transport, store, filter");
-    assert_eq!(after[1] - before[1], 6, "a new mailbox is in the store's part: the store reads it");
+    // A new mailbox changes only files the store reads at each use: the store is not made to read its configuration
+    // again (review of pull request 50, item 3), so it interrupts no delivery and nothing is delivered twice.
+    assert_eq!(after[1] - before[1], 0, "a new mailbox made the store read its configuration again");
+    assert_eq!(found["deliveredTwice"], 0, "{found}");
     assert_eq!(after[2] - before[2], 0, "a new mailbox reloaded the filter");
     assert_eq!(found["missing"], 0, "{found}");
+}
+
+/// The settings of the stress case below: the burst's mailbox with its credential, `extra` more mailboxes beside it,
+/// one blocked sender of the organization, and the number of connections a member may hold, which is written into
+/// the store's own configuration file and nowhere else.
+fn stress_settings(binding: &Binding, credential: &render::CredentialHash, extra: u32, blocked: u32, connections: u32) -> Settings {
+    let limits = Limits::new(LimitValues { message_bytes: 26_214_400, connections_per_minute: 10_000, messages_per_minute: 10_000, recipients_per_minute: 100_000, sign_ins_per_minute: 10_000,
+        recipients_per_message: 100, connections_per_mailbox: connections, sign_in_delay_seconds: 1 }).expect("limits");
+    let mailbox = |id: u128, local: &str, credential: Option<render::CredentialHash>| render::HostedMailbox { id: MailboxId(Uuid::from_u128(id)), address: Address::parse(&format!("{local}@burst.test")).expect("an address"),
+        enabled: true, credential, blocked: Vec::new() };
+    let mut mailboxes = vec![mailbox(0x5700_0000, "olivia", Some(credential.clone()))];
+    mailboxes.extend((0..extra).map(|added| mailbox(0x5700_0001 + u128::from(added), &format!("stress{added:03}"), None)));
+    Settings { deployment: Deployment { ..binding.deployment.clone() }, limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: vec![render::Organization {
+        id: render::OrganizationId::parse("org-stress").expect("an organization"), blocked: vec![Entry::parse(&format!("stress{blocked:03}@elsewhere.test")).expect("an entry")],
+        domains: vec![render::HostedDomain { domain: Domain::parse("burst.test").expect("a domain"), state: render::DomainState::Active, dkim: None }], mailboxes }] }
+}
+
+/// One burst of the stress case: three senders keep handing mail to the transport while the revisions are put in
+/// force one after the other, 300 ms apart. `kills`: the positions at which the harness is asked to kill the store's
+/// workload (its agent and its program, SIGKILL) as the revision is being put in force; Mail then pushes the revision
+/// again until it is in force. What comes back is the count of the burst, with how often each program was made to
+/// read its configuration and was stopped for its lease.
+async fn stressed(engine: &Arc<EngineA>, address: &'static str, secret: &Credential, number: &mut u64, revisions: &[Revision], kills: &[usize]) -> Value {
+    let binding = &engine.binding;
+    let out = PathBuf::from(variable("FP_ENGINE_A_OUT"));
+    let (before, stopped) = (reads(binding).await, lapses(binding).await);
+    let done = Arc::new(AtomicBool::new(false));
+    let senders = senders(engine, address, &done);
+    let (mut switched, mut pushed_again) = (Vec::new(), 0);
+    for (position, revision) in revisions.iter().enumerate() {
+        *number += 1;
+        let asked = out.join("kill-store");
+        if kills.contains(&position) { std::fs::write(&asked, b"").expect("the kill is asked for"); }
+        let mut applied = binding.apply(*number, revision).await;
+        let waited = Instant::now();
+        while applied != Applied::Active || asked.exists() {
+            assert!(kills.contains(&position), "revision {number} is not in force although nothing was killed: {applied:?}");
+            assert!(waited.elapsed() < Duration::from_secs(300), "revision {number} did not get in force after the kill");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if asked.exists() || binding.ask(Program::Dovecot, &Request::Report {}, Duration::from_secs(5)).await.is_none() { continue }
+            pushed_again += 1;
+            applied = binding.resume(*number, revision).await;
+        }
+        let reports = binding.reports().await.map(|state| state.expect("an agent answers"));
+        assert!(reports.iter().all(|state| revision::runs(state, *number, &revision.hash())), "revision {number}: {reports:?}");
+        switched.push(*number);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    done.store(true, Ordering::SeqCst);
+    let after = reads(binding).await;
+    let mut found = counted(engine, address, secret, senders).await;
+    found["revisions"] = json!(switched.len());
+    found["kills"] = json!(kills.len());
+    found["pushedAgain"] = json!(pushed_again);
+    found["reloads"] = json!({"transport": after[0] - before[0], "store": after[1] - before[1], "filter": after[2] - before[2]});
+    // An agent that was killed counts from nothing again: the counts of a burst with a kill say nothing.
+    if kills.is_empty() { found["lapses"] = json!(lapses(binding).await.iter().zip(stopped).map(|(after, before)| after - before).collect::<Vec<u64>>()); } else { found["reloads"] = Value::Null; }
+    found
+}
+
+/// 4h. Review of pull request 50, item 3: revisions that really change the store's part, switched while mail keeps
+/// arriving, and the store's workload killed while one is put in force. Three bursts, each counted on its own:
+///
+///   files          the store's files that it reads at each use change (a mailbox is added, which also changes the
+///                  transport's tables; then the organization's blocked senders, which changes the store's part alone)
+///   configuration  the store's own configuration file changes (the connections a member may hold), so the store
+///                  must be made to read it again
+///   kill           as "configuration", and the store's workload is killed with SIGKILL while a revision is put in force
+///
+/// No acknowledged message may be missing in any of them. In "files" none may be in the mailbox twice, and the store
+/// may not be made to read its configuration again: the agent puts such a revision in force by the link.
+/// In "configuration" and "kill" the copies are counted and reported and NOT refused, because they are there: the
+/// pinned store, made to read its configuration, ends its delivery processes at once, and one that has stored its
+/// message answers the transport with a temporary error ("Server shutting down (unfinished DATA command)"); a store
+/// that is killed after it wrote a message and before the transport had its answer does the same without a word. The
+/// transport delivers such a message again, and nothing in Engine A removes that copy. PRD 0093, order step 8,
+/// "duplicates", has the measured counts and the owner question. This case holds the numbers; it is not a pass for them.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn store_revisions_switched_under_load_lose_nothing_and_deliver_nothing_twice() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-stress-credential"));
+    let hash = hosting::credential_hash(CredentialId(Uuid::new_v4()), &secret).await.expect("a hash");
+    let credential = render::CredentialHash::parse(&format!("{{{}}}{hash}", render::CredentialHash::SCHEME)).expect("a credential hash");
+    let changes: u32 = std::env::var("FP_ENGINE_A_STRESS_CHANGES").ok().and_then(|value| value.parse().ok()).unwrap_or(12);
+    let render = |extra: u32, blocked: u32, connections: u32| render::render(&stress_settings(&engine.binding, &credential, extra, blocked, connections)).expect("renders");
+    let mut number = next(&engine.binding).await;
+    let first = render(0, 0, 50);
+    assert_eq!(engine.binding.apply(number, &first).await, Applied::Active);
+    // Each revision differs from the one before in the store's part.
+    let files: Vec<Revision> = (1..=changes).map(|step| render(step.div_ceil(2), step / 2, 50)).collect();
+    let configuration: Vec<Revision> = (1..=changes).map(|step| render(changes.div_ceil(2), changes / 2, 50 - step % 2)).collect();
+    let killed: Vec<Revision> = (1..=4).map(|step| render(changes.div_ceil(2), changes / 2, 40 - step)).collect();
+    for (name, revisions) in [("files", &files), ("configuration", &configuration), ("kill", &killed)] {
+        let mut before = if name == "files" { &first } else if name == "configuration" { files.last().expect("a revision") } else { configuration.last().expect("a revision") };
+        for revision in revisions {
+            assert_ne!(revision.hash_of(Program::Dovecot), before.hash_of(Program::Dovecot), "{name}: a revision does not change the store's part");
+            if name != "files" { assert!(revision.hash_of(Program::Postfix) == before.hash_of(Program::Postfix) && revision.hash_of(Program::Rspamd) == before.hash_of(Program::Rspamd), "{name}: another part changes") }
+            before = revision;
+        }
+    }
+    let mut found = json!({});
+    found["files"] = stressed(&engine, address, &secret, &mut number, &files, &[]).await;
+    found["configuration"] = stressed(&engine, address, &secret, &mut number, &configuration, &[]).await;
+    found["kill"] = stressed(&engine, address, &secret, &mut number, &killed, &[1, 3]).await;
+    result("store-stress", &found);
+    for burst in ["files", "configuration", "kill"] { assert_eq!(found[burst]["missing"], 0, "{burst}: an acknowledged message is missing: {found}"); }
+    for burst in ["files", "configuration"] { assert_eq!(found[burst]["lapses"], json!([0, 0, 0]), "{burst}: a program was stopped for its lease although Mail renewed: {found}"); }
+    assert_eq!(found["files"]["deliveredTwice"], 0, "files: a message is in the mailbox twice: {found}");
+    assert_eq!(found["files"]["reloads"]["store"], 0, "a change to files the store reads at each use made it read its configuration again");
+    assert_eq!(found["configuration"]["reloads"]["store"], changes, "the store's own configuration changed: it must be made to read it");
 }
 
 /// Finding C of the review of PR 46, the rest of it. A revocation that arrives while another change holds the

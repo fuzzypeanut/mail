@@ -408,6 +408,18 @@ Harness only, as before. No verb was added to the agent; hardening.json, the Net
 
 **First-slice steps.** As the section above, with the settings of step 1 now kept across a restart. Step 5 does not pass for the test pattern. Steps 4 and 8 are not closed.
 
+## Engine A: duplicates when the store's part changes (PRD 0093, order step 8, piece 8c-5, 2026-12-26)
+
+Review of pull request 50, item 3. Provisional and in the harness only. The cause, the rule that was added, the table of counts and three owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-5" ("8c-4" on its own branch).
+
+- **The cause: found, from the programs' own logs.** A reload makes the pinned Dovecot end its delivery processes at once; one that is inside a delivery stores the message and then answers "421 Server shutting down" to the end of the data, and Postfix delivers again. The copies grow with the size of the mailbox, because a delivery then takes longer.
+- **Changes to files the store reads at each use (mailboxes, credentials, blocked senders): closed, checked.** The agent puts such a revision in force by the link and does not reload the store. Six runs of the new live case before the change: 367 messages in the mailbox twice among 15,968 acknowledged, 72 store reloads. Six runs after: 0 among 16,154, no reload. Unit test of the agent in `docker build --target test .`.
+- **A change to `dovecot.conf` under load: NOT closed.** 477 copies among 18,947 before, 457 among 19,856 after (the code on that path did not change). Nothing Mail's interface does changes that file; an operator's change of the binding or the limits does.
+- **A store killed while it delivers: NOT closed.** 260 copies among 10,569 before, 238 among 9,132 after, with two kills in each run.
+- **No acknowledged message was missing** in any burst of any of the twelve runs.
+- **The regression case** (`store_revisions_switched_under_load_lose_nothing_and_deliver_nothing_twice`, in `tests/engine-a.sh`) requires no loss anywhere, and no copy and no reload for the first kind of change. For the other two it counts and reports the copies and does not fail on them. That is a record of an open defect, not a pass.
+- **Not checked.** K3s. Two revisions of the same size inside one second against the real store (the agent's unit test covers the agent's part on a stand-in). That a compiled Sieve script is never taken for newer than a script the agent has just put in force.
+
 ## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
 
 Provisional and in the harness only. What was built, the defects found on the way, every measured number, the limits and the owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-3". Linux AMD64 only.
