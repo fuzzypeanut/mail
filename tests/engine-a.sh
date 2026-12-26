@@ -261,6 +261,15 @@ echo "PASS mailboxes were added while mail kept arriving, so the store read its 
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
+# The review of pull request 50: the adapter's ledger at its bound (four operations here).
+live a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one
+echo "PASS with the adapter's ledger full of operations that Mail's tables do not hold as settled, a new change was refused as deferred and neither the model nor the revision in force changed; a revocation was applied, confirmed and kept beyond the bound, with nothing owed; and once the reconciler had Mail's tables hold three of the operations as in force again, the deferred change was put in force and no unsettled operation had been forgotten: $(value room)"
+live the_servers_values_are_replayed_after_a_restart_and_after_a_lost_answer
+echo "PASS the server's own values go through a durable intent against Engine A: $(value server-intent) (restart: Mail stopped after it committed a change of the sensitivity and before it asked; a new adapter read Mail's tables and the reconciler settled the intent at the revision the engine then ran. lostAnswer: the engine took a change of the server's list and Mail did not learn the answer; asked again for the same operation the adapter made no second revision. lostAnswerThenRestart: the same with a new adapter in between. Each revision of the server is recorded as active with the engine's number and hash for it)"
+live a_change_of_the_server_that_engine_a_refuses_is_taken_back
+echo "PASS a change of the server that Engine A refuses is taken back: $(value server-refusal) (Mail stopped after it committed a change of the sensitivity; the adapter held the intent's identifier for other content and refused the change as a conflict when the reconciler asked; Mail's tables then held the value before, the revision as refused and the intent as closed; the engine ran the revision it ran before, also after a restart of the adapter; and the same value, asked for again, was put in force)"
+live a_change_that_a_programs_checker_refuses_is_taken_back_and_holds_nothing_back
+echo "PASS a change that a program's own checker refuses is taken back and holds nothing back: $(value checker-refusal) (the adapter replaced one line of each revision it rendered with a value the store's checker refuses; a change of the server's sensitivity and a change of an organization's blocked senders were each refused as invalid, Mail's tables held the values before with the intents closed and the revisions refused, the agents held nothing of a refused revision and ran what they ran; then the same two changes were put in force)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=

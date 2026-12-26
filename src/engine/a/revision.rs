@@ -116,10 +116,13 @@ impl Binding {
         [transport, store, filter]
     }
 
-    pub(super) async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool {
+    pub(super) async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool { self.stage_asked(program, number, hash, revision).await == Some(None) }
+    /// What the agent answered to the staging: `None` if it was not reached, `Some(None)` if it holds the revision,
+    /// `Some(Some(why))` if it refused it.
+    async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
         let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
         let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
-        self.ask(program, &request, Duration::from_secs(120)).await.is_some_and(|answer| answer.refused.is_none())
+        self.ask(program, &request, Duration::from_secs(120)).await.map(|answer| answer.refused)
     }
 
     /// Removes a staged revision wherever it is not in force.
@@ -130,7 +133,10 @@ impl Binding {
     }
 
     /// Stages a revision everywhere. False: an agent refused it, or Mail itself did, and it is discarded everywhere.
-    pub async fn staged(&self, number: u64, revision: &Revision) -> bool {
+    pub async fn staged(&self, number: u64, revision: &Revision) -> bool { self.staging(number, revision).await == Staged::Everywhere }
+    /// The same, and why it is not staged (`Staged`). Staging switches nothing: whatever the answer, every program
+    /// runs what it ran.
+    pub async fn staging(&self, number: u64, revision: &Revision) -> Staged {
         let hash = revision.hash();
         // E-4: nothing that sets or names an identifier outside the rendering allow-list leaves Mail. The agents'
         // checkers and the reader of CI come after this, not instead of it.
@@ -138,12 +144,13 @@ impl Binding {
         if !outside.is_empty() {
             // The count only: a reason quotes the line it could not read, and a line can hold an address.
             eprintln!("engine a: revision {number} is not staged: {} departures from the rendering allow-list", outside.len());
-            return false
+            return Staged::Refused
         }
-        let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
-            self.stage(Program::Rspamd, number, &hash, revision));
-        if !(transport && store && filter) { self.discard(number, &hash).await; }
-        transport && store && filter
+        let answers = tokio::join!(self.stage_asked(Program::Postfix, number, &hash, revision), self.stage_asked(Program::Dovecot, number, &hash, revision),
+            self.stage_asked(Program::Rspamd, number, &hash, revision));
+        let staged = staged_by([answers.0, answers.1, answers.2]);
+        if staged != Staged::Everywhere { self.discard(number, &hash).await; }
+        staged
     }
 
     /// Stages a revision everywhere and, only then, switches to it.
@@ -250,6 +257,28 @@ pub fn runs(state: &State, number: u64, hash: &str) -> bool {
         && state.loaded.as_ref().is_some_and(|loaded| loaded.revision == number && loaded.hash == hash)
 }
 
+/// Whether a revision was staged, and if not, whether that is the engine's definite answer to the revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Staged {
+    /// Every agent holds it.
+    Everywhere,
+    /// The revision itself is refused, for good, and nothing was switched anywhere: Mail's own reader found an
+    /// identifier outside the rendering allow-list before any agent was asked, or every agent answered and each one
+    /// that does not hold it says that its program's own checker refused it. Asked again with the same content the
+    /// answer is the same.
+    Refused,
+    /// Not staged, and that says nothing about the revision: an agent was not reached, or refused for another reason
+    /// (it could not write its volume, the files were not the ones the hash names).
+    Not,
+}
+
+/// What three answers to a staging amount to (`Binding::stage_asked`). In doubt it is `Not`: one agent that was not
+/// reached, or one refusal that is not the checker's, and nothing is said about the revision.
+pub fn staged_by(answers: [Option<Option<wire::Why>>; 3]) -> Staged {
+    if answers.iter().all(|answer| *answer == Some(None)) { return Staged::Everywhere }
+    if answers.iter().all(|answer| matches!(answer, Some(None | Some(wire::Why::CheckRefused)))) { Staged::Refused } else { Staged::Not }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
     /// All three programs run it.
@@ -272,6 +301,29 @@ mod tests {
         State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0 }
     }
     fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, state, sessions: None, sign_in: None, queued: None } }
+
+    /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
+    #[test]
+    fn a_staging_is_a_definite_refusal_only_when_every_agent_answered_and_only_checkers_refused() {
+        let (held, checker) = (Some(None), Some(Some(Why::CheckRefused)));
+        assert_eq!(staged_by([held, held, held]), Staged::Everywhere);
+        for refused in [[checker, held, held], [held, checker, held], [held, held, checker], [checker, checker, checker]] { assert_eq!(staged_by(refused), Staged::Refused, "{refused:?}") }
+        // An agent that was not reached, alone or beside a checker's refusal.
+        for unknown in [[None, held, held], [held, None, held], [None, None, None], [checker, None, held], [None, checker, checker]] { assert_eq!(staged_by(unknown), Staged::Not, "{unknown:?}") }
+        // Every other refusal of an agent, alone or beside a checker's refusal: the volume, the hash, the request.
+        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Failed] {
+            assert_eq!(staged_by([Some(Some(why)), held, held]), Staged::Not, "{why:?}");
+            assert_eq!(staged_by([checker, Some(Some(why)), held]), Staged::Not, "{why:?} beside a checker's refusal");
+        }
+    }
+
+    /// A revision refused for good is a refusal of the change only when the model before it is the revision in force,
+    /// and never for a withdrawal of access.
+    #[test]
+    fn a_refused_staging_is_a_refusal_of_the_change_only_beside_a_revision_in_force_and_never_for_a_withdrawal() {
+        assert!(super::super::definite(true, false));
+        for (alone, withdrawing) in [(false, false), (true, true), (false, true)] { assert!(!super::super::definite(alone, withdrawing), "{alone} {withdrawing}") }
+    }
 
     /// Finding A of the review of PR 46: a first program that refuses a switch means "nothing changed" only when its
     /// agent confirms the revision before, loaded, linked, intact and running.

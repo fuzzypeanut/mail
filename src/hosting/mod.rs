@@ -44,6 +44,12 @@
 //! - A credential's secret is made here, handed to the engine in memory and returned sealed. Mail's tables keep a
 //!   salted Argon2id hash only, in the form Dovecot checks.
 //!
+//! - The server's own values (the spam sensitivity, the server's blocked senders) belong to no organization and change
+//!   the same way, with an intent of the server (`ServerIntent`, migration 0017): rows, the server's revision as a
+//!   target, the intent and an audit record in one transaction, then the engine, then its answer. The intent is asked
+//!   again under the server's proof and no other (`ServerChecked::replayed`), the server's next change waits for it,
+//!   the reconciler replays it, and what the engine refuses is taken back from the value the change kept.
+//!
 //! Nothing calls this yet: the routes, screens and settings declarations are another piece, and they wait for the
 //! platform permission that lets an administrator manage hosting.
 #![allow(dead_code)]
@@ -250,6 +256,48 @@ fn intent_of((organization, id, revision, operation, target, actor, desired): In
     Ok(Intent { organization, id, revision, kind: Kind::named(&operation).ok_or(Refusal::Unavailable)?, target, actor, desired })
 }
 
+/// The two changes of the server's own values. Each has an intent of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerKind { SensitivitySet, BlockedSet }
+impl ServerKind {
+    /// The name in the intent, the server's revision and the audit record.
+    fn action(self) -> &'static str { match self { ServerKind::SensitivitySet => "hosting.sensitivity.set", ServerKind::BlockedSet => "hosting.blocked.server.set" } }
+    fn named(action: &str) -> Option<ServerKind> { [ServerKind::SensitivitySet, ServerKind::BlockedSet].into_iter().find(|kind| kind.action() == action) }
+}
+
+/// A committed intent to tell the engine about one change of the server's own values (migration 0017,
+/// `hosting_server_intent`): the server's revision the change made, the operation, and the administrator whom
+/// Authorization admitted for it, with that administrator's own organization for the audit records. It belongs to no
+/// organization and holds no value: what the engine is told is read from the server's tables when it is told. Only
+/// this module makes one, from a row it wrote under an `AdmittedServer` proof, which is why a replay may ask the
+/// engine under the server's proof in that administrator's name (`ServerChecked::replayed`).
+///
+/// `desired` is the content hash of the server's tables as the change left them, the one its revision records.
+pub struct ServerIntent { id: Uuid, revision: i64, kind: ServerKind, actor: Uuid, administrator: String, desired: Vec<u8> }
+impl ServerIntent {
+    pub fn actor(&self) -> Uuid { self.actor }
+    /// The administrator's own organization, for the audit record only. The intent is not that organization's.
+    pub fn organization(&self) -> &str { &self.administrator }
+    /// The operation as an engine is told of it, like `Intent::intended`: the intent's identifier, and one hash over
+    /// the kind of change, the server's revision and the content Mail wants after it. The hash starts with a name of
+    /// its own, so no organization's operation has it.
+    pub fn intended(&self) -> Intended {
+        let mut hash = Sha256::new().chain_update(b"org.fuzzypeanut.mail.hosting.server.operation\0");
+        let revision = self.revision.to_be_bytes();
+        let parts: [&[u8]; 3] = [self.kind.action().as_bytes(), &revision, &self.desired];
+        for part in parts {
+            hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hash.update(part);
+        }
+        Intended { id: self.id, content: hash.finalize().into() }
+    }
+}
+type ServerIntentRow = (Uuid, i64, String, Uuid, String, Vec<u8>);
+const SERVER_INTENT: &str = "i.id, i.revision, i.operation, i.actor, i.administrator, (SELECT content_hash FROM hosting_server_revision r WHERE r.revision=i.revision)";
+fn server_intent_of((id, revision, operation, actor, administrator, desired): ServerIntentRow) -> Result<ServerIntent, Refused> {
+    Ok(ServerIntent { id, revision, kind: ServerKind::named(&operation).ok_or(Refusal::Unavailable)?, actor, administrator, desired })
+}
+
 /// What became of an intent when the engine was asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settled {
@@ -261,7 +309,8 @@ enum Settled {
     Refused(Refusal),
 }
 
-/// What `reconcile` found and left.
+/// What `reconcile` found and left. `remaining` counts the server's intents that are not settled too, when the
+/// reconciler ran for everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconciled { pub organizations: usize, pub remaining: u64 }
 
@@ -421,22 +470,87 @@ async fn server_hash(db: &mut sqlx::PgConnection) -> Result<Vec<u8>, sqlx::Error
     Ok(Sha256::digest(serde_json::to_vec(&content).map_err(|error| sqlx::Error::Encode(error.into()))?).to_vec())
 }
 
+/// Creates or locks the server's one row, which orders the server's changes.
+async fn lock_server(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO hosting_server (id) VALUES (true) ON CONFLICT (id) DO UPDATE SET id=excluded.id").execute(db).await.map(|_| ())
+}
+
 /// A change of the server in progress: the server's one row is locked, so its changes happen one after another.
-struct OpenServer<'a> { tx: Transaction<'static, Postgres>, engine: &'a dyn Engine, checked: &'a ServerChecked }
+struct OpenServer<'a> { tx: Transaction<'static, Postgres>, checked: &'a ServerChecked }
 impl OpenServer<'_> {
-    /// The end of an accepted change of the server: its revision in the server's own numbering, its one audit record
-    /// (who, what kind of change, the revision and the result; never a value) and the commit.
-    async fn changed(mut self, action: &'static str, change: Change) -> Result<Changed, Refused> {
-        let agreed = change.state == RevisionState::Active && self.engine.status(Reach::Server(self.checked)).await.is_ok_and(|status| in_force(&status, change.revision));
-        let state = if agreed { "active" } else { "pending" };
-        let hash = server_hash(&mut self.tx).await?;
+    /// The end of what a change of the server writes before the engine hears of it: its revision in the server's own
+    /// numbering as a target, its intent and an audit record (who, what kind of change, the revision; never a value).
+    /// Nothing is committed here.
+    async fn intend(&mut self, kind: ServerKind) -> Result<ServerIntent, Refused> {
+        let desired = server_hash(&mut self.tx).await?;
         let revision: i64 = sqlx::query_scalar("UPDATE hosting_server SET revision=revision+1 RETURNING revision").fetch_one(&mut *self.tx).await?;
-        sqlx::query("INSERT INTO hosting_server_revision (revision,state,content_hash,engine_revision,operation,activated_at) VALUES ($1,$2,$3,$4,$5,CASE WHEN $2='active' THEN clock_timestamp() END)")
-            .bind(revision).bind(state).bind(hash).bind(stored(change.revision)?).bind(action).execute(&mut *self.tx).await?;
-        audit_of(&mut *self.tx, self.checked.organization(), self.checked.actor(), action, None, state, Some(revision)).await?;
-        self.tx.commit().await?;
-        Ok(Changed { revision: number(revision), state: if agreed { RevisionState::Active } else { RevisionState::Pending } })
+        sqlx::query("INSERT INTO hosting_server_revision (revision,state,content_hash,operation) VALUES ($1,'target',$2,$3)")
+            .bind(revision).bind(&desired).bind(kind.action()).execute(&mut *self.tx).await?;
+        let intent = ServerIntent { id: Uuid::new_v4(), revision, kind, actor: self.checked.actor(), administrator: self.checked.organization().to_owned(), desired };
+        sqlx::query("INSERT INTO hosting_server_intent (id,revision,operation,actor,administrator) VALUES ($1,$2,$3,$4,$5)")
+            .bind(intent.id).bind(revision).bind(kind.action()).bind(intent.actor).bind(&intent.administrator).execute(&mut *self.tx).await?;
+        audit_of(&mut *self.tx, &intent.administrator, intent.actor, kind.action(), None, "intent", Some(revision)).await?;
+        Ok(intent)
     }
+
+    /// Keeps the value a change of the server replaced, with its intent and until the intent is settled, so that an
+    /// engine's refusal can be taken back (`restore_server`).
+    async fn before(&mut self, intent: &ServerIntent, values: &[String]) -> Result<(), Refused> {
+        sqlx::query("INSERT INTO hosting_server_intent_before (id,position,value) SELECT $1, ordinality - 1, value FROM unnest($2::text[]) WITH ORDINALITY AS t(value, ordinality)")
+            .bind(intent.id).bind(values).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+}
+
+/// Puts back the sensitivity or the server's list that a refused change replaced, from the rows the change kept of
+/// the value before it (`hosting_server_intent_before`), and removes those rows. For an intent that settled any
+/// other way it only removes them.
+async fn restore_server(db: &mut sqlx::PgConnection, intent: &ServerIntent, refused: bool) -> Result<(), Refused> {
+    if refused {
+        match intent.kind {
+            ServerKind::SensitivitySet => {
+                let before: Option<String> = sqlx::query_scalar("SELECT value FROM hosting_server_intent_before WHERE id=$1 AND position=0").bind(intent.id).fetch_optional(&mut *db).await?;
+                // Without the value before, nothing is known to put back, and the change can not be taken back here.
+                let before = before.filter(|name| sensitivity_named(name).is_some()).ok_or(Refusal::Unavailable)?;
+                sqlx::query("UPDATE hosting_server SET sensitivity=$1").bind(before).execute(&mut *db).await?;
+            }
+            ServerKind::BlockedSet => {
+                sqlx::query("DELETE FROM hosting_server_blocked").execute(&mut *db).await?;
+                sqlx::query("INSERT INTO hosting_server_blocked (position,entry) SELECT position,value FROM hosting_server_intent_before WHERE id=$1").bind(intent.id).execute(&mut *db).await?;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM hosting_server_intent_before WHERE id=$1").bind(intent.id).execute(&mut *db).await?;
+    Ok(())
+}
+
+/// `proven` for a revision of the server: the generation in force is the one the engine acknowledged for it, or a
+/// later one that the server's own ordered record holds, number and hash, for a later revision of the server. An
+/// organization's record proves nothing about the server, and a higher number alone proves nothing.
+async fn proven_server(db: &mut sqlx::PgConnection, revision: i64, acknowledged: (u64, Option<[u8; 32]>), generation: &(u64, [u8; 32])) -> Result<Proven, Refused> {
+    let (number, hash) = generation;
+    if *number == acknowledged.0 { return Ok(if acknowledged.1.as_ref() == Some(hash) { Proven::Exact } else { Proven::No }) }
+    if *number < acknowledged.0 { return Ok(Proven::No) }
+    let recorded: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_revision WHERE revision>$1 AND engine_revision=$2 AND engine_hash=$3)")
+        .bind(revision).bind(stored(*number)?).bind(hash.as_slice()).fetch_one(&mut *db).await?;
+    Ok(if recorded { Proven::Superseded } else { Proven::No })
+}
+
+/// `settle_pending` for the server: each pending revision of the server that the generation in force proves is
+/// active, and one recorded as active whose own generation is ahead of the one in force, or has its number with
+/// other content, is pending again. A revision without an acknowledged hash is never proven.
+async fn settle_pending_server(db: &mut sqlx::PgConnection, generation: &(u64, [u8; 32])) -> Result<(), Refused> {
+    let (number, hash) = generation;
+    sqlx::query("UPDATE hosting_server_revision SET state='pending', activated_at=NULL WHERE state='active' AND engine_hash IS NOT NULL
+        AND (engine_revision>$1 OR (engine_revision=$1 AND engine_hash<>$2))").bind(stored(*number)?).bind(hash.as_slice()).execute(&mut *db).await?;
+    let pending: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as("SELECT revision, engine_revision, engine_hash FROM hosting_server_revision
+        WHERE state='pending' AND engine_revision IS NOT NULL AND engine_hash IS NOT NULL ORDER BY revision FOR UPDATE").fetch_all(&mut *db).await?;
+    for (revision, engine_revision, engine_hash) in pending {
+        let acknowledged = (number_of(engine_revision), <[u8; 32]>::try_from(engine_hash).ok());
+        if proven_server(&mut *db, revision, acknowledged, generation).await? == Proven::No { continue }
+        sqlx::query("UPDATE hosting_server_revision SET state='active', activated_at=clock_timestamp() WHERE revision=$1 AND state='pending'").bind(revision).execute(&mut *db).await?;
+    }
+    Ok(())
 }
 
 fn state_name(state: RevisionState) -> &'static str { match state { RevisionState::Active => "active", RevisionState::Pending => "pending" } }
@@ -674,6 +788,10 @@ impl<'a> Hosting<'a> {
         sqlx::query("UPDATE hosting_intent SET outstanding=true, attempts=attempts+1 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id).execute(self.db).await?;
         let answer = if intent.kind == Kind::CredentialIssue { self.issue(engine, &checked, intent, secret).await } else { self.ask(engine, &checked, intent).await };
         self.reached(Step::AfterEngine)?;
+        // `attempts` counts the questions that were put to the engine. It is counted before the question, so that a
+        // question whose answer Mail never recorded is counted, and taken back when the engine answers that it could
+        // not be reached. `outstanding` is not taken back: the engine may have the change.
+        if answer.as_ref().err() == Some(&Refusal::Unavailable) { self.unasked(&intent.organization, intent.id).await?; }
         let change = match answer {
             Ok(change) => change,
             Err(refusal) if intent.kind == Kind::CredentialIssue => return self.withdraw(engine, &checked, intent, refusal).await,
@@ -710,6 +828,12 @@ impl<'a> Hosting<'a> {
         self.reached(Step::AcknowledgementCommit)?;
         tx.commit().await?;
         Ok(if active { Settled::Active } else { Settled::Pending })
+    }
+
+    /// The engine answered that it could not be reached: the question counted for this intent was not put (`settle`).
+    async fn unasked(&self, organization: &str, intent: Uuid) -> Result<(), Refused> {
+        sqlx::query("UPDATE hosting_intent SET attempts=attempts-1 WHERE organization=$1 AND id=$2 AND attempts>0").bind(organization).bind(intent).execute(self.db).await?;
+        Ok(())
     }
 
     /// The engine refused a change that Mail's tables allowed. Mail takes it back: the rows as they were, the revision
@@ -782,6 +906,7 @@ impl<'a> Hosting<'a> {
             .bind(&intent.organization).bind(intent.target).bind(Kind::CredentialIssue.action()).fetch_one(self.db).await?;
         let answer = engine.credential_revoke(checked, MailboxId(mailbox), CredentialId(intent.target)).await;
         self.reached(Step::AfterEngine)?;
+        if answer.as_ref().err() == Some(&Refusal::Unavailable) { self.unasked(&intent.organization, intent.id).await?; }
         let (confirmed, answered) = match answer {
             // The engine's own evidence, and the only kind that confirms a credential someone held: it refuses the
             // sign-in and no session is left. An engine asked again for a revocation it applied answers this again
@@ -834,11 +959,17 @@ impl<'a> Hosting<'a> {
     }
 
     /// Asks the engine once more for a change it acknowledged and that is not proven in force, and records the
-    /// generation it answers with now. Whatever else it answers changes nothing: the change stays acknowledged and
-    /// pending. The caller holds `SETTLING`.
-    async fn again(&self, engine: &dyn Engine, intent: &Intent) -> Result<(), Refused> {
+    /// generation it answers with now. Whatever else it answers changes nothing in Mail's tables: the change stays
+    /// acknowledged and pending. An engine that can not be reached or says "not now" is asked the next time. Any other
+    /// refusal is the answer (`Some`): the engine denies a change it acknowledged, and the reconciler reports it.
+    /// The caller holds `SETTLING`.
+    async fn again(&self, engine: &dyn Engine, intent: &Intent) -> Result<Option<Refusal>, Refused> {
         let checked = Checked::replayed(intent);
-        let Ok(change) = self.ask(engine, &checked, intent).await else { return Ok(()) };
+        let change = match self.ask(engine, &checked, intent).await {
+            Ok(change) => change,
+            Err(Refusal::Unavailable | Refusal::Deferred) => return Ok(None),
+            Err(refusal) => return Ok(Some(refusal)),
+        };
         let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
         let (acknowledged, active) = acknowledgement(change, generation);
         let mut tx = self.db.begin().await?;
@@ -848,18 +979,34 @@ impl<'a> Hosting<'a> {
             .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?.rows_affected();
         if recorded == 1 && active { audit(&mut *tx, &checked, intent.kind.action(), self.audited(intent).await?, "active", Some(intent.revision)).await?; }
         tx.commit().await?;
-        Ok(())
+        Ok(None)
     }
 
     /// The reconciler: replays every intent that is not settled and brings the revisions up to what the engine runs.
     /// It runs when the service starts and whenever it is asked, and running it again changes nothing more. No member
     /// asks for it: each intent was admitted by Authorization when it was committed, and is replayed as that decision.
-    pub async fn reconcile(&self) -> Result<Reconciled, Refused> { self.reconciled(None).await }
+    /// An engine that refuses a change it had acknowledged, when asked for it again, is not passed over: every
+    /// organization is still reconciled, and the server's own intents after them, that change stays pending, and the
+    /// first such refusal is the result.
+    pub async fn reconcile(&self) -> Result<Reconciled, Refused> { self.reconciling(None, true).await }
+    /// For tests, which share one database: the reconciler for the server's own values only, by the reconciler's own
+    /// path with no organization chosen. The server's intents that are still not settled.
+    #[cfg(test)]
+    pub async fn reconcile_server(&self) -> Result<u64, Refused> { self.reconciling(Some(""), true).await.map(|reconciled| reconciled.remaining) }
+    /// The organizations (all, or one), and then, with `server`, the server's own intents, which belong to no
+    /// organization. A refusal among the organizations does not keep the server's intents from being reconciled.
+    async fn reconciling(&self, only: Option<&str>, server: bool) -> Result<Reconciled, Refused> {
+        let organizations = self.reconciled(only).await;
+        let server = if server { self.reconciled_server().await? } else { 0 };
+        let organizations = organizations?;
+        Ok(Reconciled { remaining: organizations.remaining + server, ..organizations })
+    }
     /// For tests, which share one database and have an engine each: the reconciler for one organization.
     #[cfg(test)]
-    pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciled(Some(organization)).await }
+    pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciling(Some(organization), false).await }
     async fn reconciled(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
         let engine = self.engine()?;
+        let mut denied = None;
         let organizations: Vec<String> = sqlx::query_scalar("SELECT organization FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)
             UNION SELECT organization FROM hosting_revision WHERE state='pending' AND ($1::text IS NULL OR organization=$1) ORDER BY 1").bind(only).fetch_all(self.db).await?;
         for organization in &organizations {
@@ -886,34 +1033,214 @@ impl<'a> Hosting<'a> {
                 .fetch_all(&mut *tx).await?;
             tx.commit().await?;
             let _turn = SETTLING.lock().await;
-            for row in passed { self.again(engine, &intent_of(row)?).await?; }
+            for row in passed { if let Some(refusal) = self.again(engine, &intent_of(row)?).await? { denied.get_or_insert(refusal); } }
         }
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)").bind(only).fetch_one(self.db).await?;
+        if let Some(refusal) = denied { return Err(refusal.into()) }
         Ok(Reconciled { organizations: organizations.len(), remaining: number(remaining) })
     }
 
+    /// Begins a change of the server. It waits for the server's earlier change to reach the engine, so the engine
+    /// hears the server's changes in the order of their revisions and the value kept for a refusal is the right one.
     async fn open_server(&self, who: &'a AdmittedServer) -> Result<OpenServer<'a>, Refused> {
-        let engine = self.engine()?;
+        self.engine()?;
         // Only the server's own proof opens a change of the server.
         who.proof.admits(Scope::Server)?;
+        // An earlier change of the server that the engine has not heard of is told first, if the engine can be reached now.
+        let _ = self.replay_server().await;
         let mut tx = self.db.begin().await?;
-        // Creates or locks the server's one row. A refusal rolls a new row back with everything else.
-        sqlx::query("INSERT INTO hosting_server (id) VALUES (true) ON CONFLICT (id) DO UPDATE SET id=excluded.id").execute(&mut *tx).await?;
-        Ok(OpenServer { tx, engine, checked: &who.proof })
+        // A refusal rolls a new row back with everything else.
+        lock_server(&mut tx).await?;
+        let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_intent WHERE state='pending')").fetch_one(&mut *tx).await?;
+        if waiting { return Err(Refusal::Deferred.into()) }
+        Ok(OpenServer { tx, checked: &who.proof })
+    }
+
+    /// Commits what a change of the server wrote, then asks the engine and records its answer.
+    async fn told_server(&self, open: OpenServer<'a>, intent: ServerIntent) -> Result<Changed, Refused> {
+        self.reached(Step::IntentCommit)?;
+        open.tx.commit().await?;
+        self.reached(Step::AfterIntent)?;
+        let settled = { let _turn = SETTLING.lock().await; self.settle_server(&intent, true).await? };
+        let revision = number(intent.revision);
+        match settled {
+            Settled::Active => Ok(Changed { revision, state: RevisionState::Active }),
+            Settled::Pending => Ok(Changed { revision, state: RevisionState::Pending }),
+            Settled::Refused(refusal) => Err(refusal.into()),
+        }
+    }
+
+    /// Asks the engine for the change of a server's intent, under the server's proof. What it is told is read from
+    /// the server's tables, so a replay tells it exactly what the first attempt did.
+    async fn ask_server(&self, engine: &dyn Engine, checked: &ServerChecked, intent: &ServerIntent) -> Result<Change, Refusal> {
+        let unavailable = |_: sqlx::Error| Refusal::Unavailable;
+        match intent.kind {
+            ServerKind::SensitivitySet => {
+                let name: String = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_one(self.db).await.map_err(unavailable)?;
+                engine.spam_sensitivity_set(checked, sensitivity_named(&name).ok_or(Refusal::Unavailable)?).await
+            }
+            ServerKind::BlockedSet => {
+                let kept: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(self.db).await.map_err(unavailable)?;
+                let list = kept.iter().map(|entry| Entry::parse(entry)).collect::<Result<Vec<_>, _>>().map_err(|_| Refusal::Unavailable)?;
+                engine.blocked_senders_set(Blocked::Server(checked), &list).await
+            }
+        }
+    }
+
+    /// `settle` for an intent of the server: asks the engine about it and records what it answered. The caller holds
+    /// `SETTLING`. `direct`: a request asks, not the reconciler.
+    async fn settle_server(&self, intent: &ServerIntent, direct: bool) -> Result<Settled, Refused> {
+        let engine = self.engine()?;
+        let checked = ServerChecked::replayed(intent);
+        // The proof made from a server's intent is for the server and nothing else.
+        checked.admits(Scope::Server)?;
+        let now: Option<(String, i32)> = sqlx::query_as("SELECT state, attempts FROM hosting_server_intent WHERE id=$1").bind(intent.id).fetch_optional(self.db).await?;
+        let (state, attempts) = now.ok_or(Refusal::NotFound)?;
+        if state != "pending" {
+            // Replaying an intent that was settled asks nothing and changes nothing.
+            if state == "refused" { return Ok(Settled::Refused(Refusal::Conflict)) }
+            let in_force: bool = sqlx::query_scalar("SELECT state='active' FROM hosting_server_revision WHERE revision=$1").bind(intent.revision).fetch_one(self.db).await?;
+            return Ok(if in_force { Settled::Active } else { Settled::Pending })
+        }
+        // From here on the engine may have the change, whatever Mail learns of its answer.
+        sqlx::query("UPDATE hosting_server_intent SET outstanding=true, attempts=attempts+1 WHERE id=$1").bind(intent.id).execute(self.db).await?;
+        let answer = self.ask_server(engine, &checked, intent).await;
+        self.reached(Step::AfterEngine)?;
+        // `attempts` as for an organization's intent (`settle`): the questions that were put to the engine.
+        if answer.as_ref().err() == Some(&Refusal::Unavailable) {
+            sqlx::query("UPDATE hosting_server_intent SET attempts=attempts-1 WHERE id=$1 AND attempts>0").bind(intent.id).execute(self.db).await?;
+        }
+        let (who, action) = (intent.administrator.as_str(), intent.kind.action());
+        let change = match answer {
+            Ok(change) => change,
+            Err(Refusal::Unavailable | Refusal::Deferred) => {
+                // Not reached, or not now: the intent stays, and the reconciler asks again.
+                if direct && attempts == 0 { audit_of(self.db, who, intent.actor, action, None, "deferred", Some(intent.revision)).await?; }
+                return Ok(Settled::Pending)
+            }
+            // Every other refusal is one, on the first question and on any later one. Mail takes the change back: the
+            // value as it was, the revision refused and never in force, the intent closed, and an audit record.
+            Err(refusal) => {
+                let mut tx = self.db.begin().await?;
+                lock_server(&mut tx).await?;
+                let closed = sqlx::query("UPDATE hosting_server_intent SET state='refused', outstanding=false, settled_at=clock_timestamp() WHERE id=$1 AND state='pending'")
+                    .bind(intent.id).execute(&mut *tx).await?.rows_affected();
+                if closed == 1 {
+                    restore_server(&mut tx, intent, true).await?;
+                    sqlx::query("UPDATE hosting_server_revision SET state='refused' WHERE revision=$1 AND state='target'").bind(intent.revision).execute(&mut *tx).await?;
+                    audit_of(&mut *tx, who, intent.actor, action, None, "refused", Some(intent.revision)).await?;
+                }
+                self.reached(Step::AcknowledgementCommit)?;
+                tx.commit().await?;
+                return Ok(Settled::Refused(refusal))
+            }
+        };
+        let generation = engine.status(Reach::Server(&checked)).await.ok().as_ref().and_then(generation);
+        let (acknowledged, active) = acknowledgement(change, generation);
+        let mut tx = self.db.begin().await?;
+        lock_server(&mut tx).await?;
+        let recorded = sqlx::query("UPDATE hosting_server_intent SET state='acknowledged', outstanding=false, settled_at=clock_timestamp() WHERE id=$1 AND state='pending'")
+            .bind(intent.id).execute(&mut *tx).await?.rows_affected();
+        if recorded == 1 {
+            sqlx::query("UPDATE hosting_server_revision SET state=$2, engine_revision=$3, engine_hash=$4, activated_at=CASE WHEN $2='active' THEN clock_timestamp() END
+                WHERE revision=$1 AND state IN ('target','pending')").bind(intent.revision)
+                .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?;
+            audit_of(&mut *tx, who, intent.actor, action, None, if active { "active" } else { "pending" }, Some(intent.revision)).await?;
+            restore_server(&mut tx, intent, false).await?;
+        }
+        self.reached(Step::AcknowledgementCommit)?;
+        tx.commit().await?;
+        Ok(if active { Settled::Active } else { Settled::Pending })
+    }
+
+    /// Asks the engine again about each intent of the server that is not settled, in the order of the server's
+    /// revisions. A change that still can not be told stops the changes after it.
+    async fn replay_server(&self) -> Result<(), Refused> {
+        self.engine()?;
+        let _turn = SETTLING.lock().await;
+        let rows: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i WHERE i.state='pending' ORDER BY i.revision")).fetch_all(self.db).await?;
+        for row in rows {
+            let intent = server_intent_of(row)?;
+            if matches!(self.settle_server(&intent, false).await, Ok(Settled::Active | Settled::Refused(_))) { continue }
+            // Told and not in force yet does not hold the next change back; not told does.
+            let told: bool = sqlx::query_scalar("SELECT state<>'pending' FROM hosting_server_intent WHERE id=$1").bind(intent.id).fetch_one(self.db).await?;
+            if !told { break }
+        }
+        Ok(())
+    }
+
+    /// `again` for the server: asks the engine once more for a change of the server it acknowledged and that is not
+    /// proven in force, and records the generation it answers with now. Whatever else it answers changes nothing in
+    /// Mail's tables. An engine that can not be reached or says "not now" is asked the next time. Any other refusal is
+    /// the answer (`Some`), as for an organization's change (`again`). The caller holds `SETTLING`.
+    async fn again_server(&self, engine: &dyn Engine, intent: &ServerIntent) -> Result<Option<Refusal>, Refused> {
+        let checked = ServerChecked::replayed(intent);
+        let change = match self.ask_server(engine, &checked, intent).await {
+            Ok(change) => change,
+            Err(Refusal::Unavailable | Refusal::Deferred) => return Ok(None),
+            Err(refusal) => return Ok(Some(refusal)),
+        };
+        let generation = engine.status(Reach::Server(&checked)).await.ok().as_ref().and_then(generation);
+        let (acknowledged, active) = acknowledgement(change, generation);
+        let mut tx = self.db.begin().await?;
+        lock_server(&mut tx).await?;
+        let recorded = sqlx::query("UPDATE hosting_server_revision SET state=$2, engine_revision=$3, engine_hash=$4, activated_at=CASE WHEN $2='active' THEN clock_timestamp() END
+            WHERE revision=$1 AND state='pending'").bind(intent.revision)
+            .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?.rows_affected();
+        if recorded == 1 && active { audit_of(&mut *tx, &intent.administrator, intent.actor, intent.kind.action(), None, "active", Some(intent.revision)).await?; }
+        tx.commit().await?;
+        Ok(None)
+    }
+
+    /// The reconciler for the server's own values: replays the server's intents that are not settled and brings the
+    /// server's revisions up to what the engine runs. Running it again changes nothing more. The server's intents
+    /// that are still not settled.
+    async fn reconciled_server(&self) -> Result<u64, Refused> {
+        let engine = self.engine()?;
+        let mut denied = None;
+        let unsettled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_intent WHERE state='pending')
+            OR EXISTS (SELECT FROM hosting_server_revision WHERE state='pending' AND engine_hash IS NOT NULL)").fetch_one(self.db).await?;
+        if unsettled {
+            self.replay_server().await?;
+            // The engine is asked for its status in the name of the server's latest admitted change.
+            let latest: Option<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i ORDER BY i.revision DESC LIMIT 1")).fetch_optional(self.db).await?;
+            if let Some(latest) = latest {
+                let checked = ServerChecked::replayed(&server_intent_of(latest)?);
+                if let Some(generation) = engine.status(Reach::Server(&checked)).await.ok().as_ref().and_then(generation) {
+                    let mut tx = self.db.begin().await?;
+                    lock_server(&mut tx).await?;
+                    settle_pending_server(&mut tx, &generation).await?;
+                    // The engine has moved past a change of the server it acknowledged, to a generation the server's
+                    // record does not hold (an organization's change). Its number proves nothing, so the change is
+                    // asked for again: the engine answers the repetition as applied, with the generation it runs.
+                    let passed: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i
+                        JOIN hosting_server_revision s ON s.revision=i.revision WHERE i.state='acknowledged' AND s.state='pending' AND s.engine_revision<$1 ORDER BY i.revision"))
+                        .bind(stored(generation.0)?).fetch_all(&mut *tx).await?;
+                    tx.commit().await?;
+                    let _turn = SETTLING.lock().await;
+                    for row in passed { if let Some(refusal) = self.again_server(engine, &server_intent_of(row)?).await? { denied.get_or_insert(refusal); } }
+                }
+            }
+        }
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_server_intent WHERE state='pending'").fetch_one(self.db).await?;
+        if let Some(refusal) = denied { return Err(refusal.into()) }
+        Ok(number(remaining))
     }
 
     // What an engine is configured from besides domains, mailboxes and credentials. Each value is typed; none is
     // configuration text. An organization's values (its list, a member's list, the name of a domain's DKIM key) are
     // changes like every other of the organization: rows, a revision as a target and an intent, committed before the
-    // engine is asked. The server's two values belong to no organization and have no intent: a change of them asks
-    // the engine before it commits, and a refusal writes nothing (PRD 0093, piece 8c-2, "not done").
+    // engine is asked. The server's two values belong to no organization and change the same way, with an intent of
+    // the server (`ServerIntent`): what the engine refuses is taken back, and what it was not told is replayed.
 
     /// Sets the spam sensitivity of the server: a choice of three.
     pub async fn sensitivity_set(&self, who: &'a AdmittedServer, sensitivity: Sensitivity) -> Result<Changed, Refused> {
         let mut open = self.open_server(who).await?;
+        let before: String = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_one(&mut *open.tx).await?;
         sqlx::query("UPDATE hosting_server SET sensitivity=$1").bind(sensitivity_name(sensitivity)).execute(&mut *open.tx).await?;
-        let change = open.engine.spam_sensitivity_set(open.checked, sensitivity).await?;
-        open.changed("hosting.sensitivity.set", change).await
+        let intent = open.intend(ServerKind::SensitivitySet).await?;
+        open.before(&intent, &[before]).await?;
+        self.told_server(open, intent).await
     }
 
     /// The spam sensitivity Mail's tables hold. No engine is asked.
@@ -928,11 +1255,13 @@ impl<'a> Hosting<'a> {
         self.engine()?;
         let list = entries(list, SHARED_ENTRIES_MOST)?;
         let mut open = self.open_server(who).await?;
+        let before: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(&mut *open.tx).await?;
         sqlx::query("DELETE FROM hosting_server_blocked").execute(&mut *open.tx).await?;
         sqlx::query("INSERT INTO hosting_server_blocked (position,entry) SELECT ordinality - 1, entry FROM unnest($1::text[]) WITH ORDINALITY AS t(entry, ordinality)")
             .bind(texts(&list)).execute(&mut *open.tx).await?;
-        let change = open.engine.blocked_senders_set(Blocked::Server(open.checked), &list).await?;
-        open.changed("hosting.blocked.server.set", change).await
+        let intent = open.intend(ServerKind::BlockedSet).await?;
+        open.before(&intent, &before).await?;
+        self.told_server(open, intent).await
     }
 
     /// The server's blocked senders as Mail's tables hold them. No engine is asked.
@@ -1325,7 +1654,9 @@ pub async fn credential_hash(credential: CredentialId, secret: &Credential) -> R
 }
 
 /// What Mail's tables hold for the server and for every organization, for an engine that is configured from them.
-pub struct HeldAll { pub sensitivity: Sensitivity, pub blocked: Vec<String>, pub organizations: Vec<Held> }
+/// `resumed` are the changes of the server that these values include and whose intent is not settled: Mail will ask
+/// the engine for each, by this name.
+pub struct HeldAll { pub sensitivity: Sensitivity, pub blocked: Vec<String>, pub resumed: Vec<Intended>, pub organizations: Vec<Held> }
 /// `blocked` is the organization's own list, in its order.
 pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox>, pub blocked: Vec<String>, pub resumed: Vec<Resumed> }
 /// A change that these tables include and whose intent is not settled: Mail will ask the engine for it, by this name.
@@ -1357,17 +1688,9 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
     // A revocation is not among them: the mailbox's `revoking` says it, and it is asked for as often as needed.
     let unsettled: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE state='pending' AND operation<>$1 ORDER BY 1,3"))
         .bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
+    let unsettled_server: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i WHERE i.state='pending' ORDER BY i.revision")).fetch_all(&mut *tx).await?;
     let mut ended: Vec<(Uuid, Vec<String>)> = Vec::new();
-    for (_, id, _, operation, target, ..) in &unsettled {
-        let users: Vec<String> = match Kind::named(operation) {
-            Some(Kind::MailboxDisable | Kind::MailboxRemove) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
-                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.id=$1").bind(target).fetch_all(&mut *tx).await?,
-            Some(Kind::DomainDisable) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
-                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE d.id=$1 AND m.removed_at IS NULL ORDER BY 1").bind(target).fetch_all(&mut *tx).await?,
-            _ => Vec::new(),
-        };
-        ended.push((*id, users));
-    }
+    for (_, id, _, operation, target, ..) in &unsettled { ended.push((*id, sessions_ended(&mut tx, operation, *target).await?)); }
     tx.commit().await?;
     let mut held: Vec<Held> = Vec::new();
     let of = |held: &mut Vec<Held>, organization: &str| -> usize {
@@ -1388,7 +1711,61 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
         let users = ended.iter().find(|(id, _)| *id == intent.id).map(|(_, users)| users.clone()).unwrap_or_default();
         held[at].resumed.push(Resumed { intended: intent.intended(), users });
     }
-    Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, organizations: held })
+    let resumed = unsettled_server.into_iter().filter_map(|row| server_intent_of(row).ok()).map(|intent| intent.intended()).collect();
+    Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed, organizations: held })
+}
+
+/// The addresses whose sessions a change that takes access away ends: the mailbox's, or those of the domain's mailboxes.
+async fn sessions_ended(db: &mut sqlx::PgConnection, operation: &str, target: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    match Kind::named(operation) {
+        Some(Kind::MailboxDisable | Kind::MailboxRemove) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+            JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.id=$1").bind(target).fetch_all(&mut *db).await,
+        Some(Kind::DomainDisable) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+            JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE d.id=$1 AND m.removed_at IS NULL ORDER BY 1").bind(target).fetch_all(&mut *db).await,
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Whether the proof's operation is one Mail's own tables hold as applied by the engine and ask for again: an intent
+/// of the proof's organization with the proof's identifier and content, acknowledged, whose revision is pending
+/// (`again`). `Some`: it is, with the addresses whose sessions it ends. An engine that forgot the operation (its
+/// ledger is bounded, and an adapter that starts seeds only unsettled intents) may take it as a repetition on this
+/// answer and on nothing the caller says. Not for a credential: Mail never asks for one again.
+/// No member asks for this: an engine's adapter does, for an operation its ledger does not hold.
+pub async fn replayable(db: &PgPool, who: &Checked) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let Some(intended) = who.intended() else { return Ok(None) };
+    let mut tx = db.begin().await?;
+    let row: Option<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent
+        JOIN hosting_revision r ON r.organization=hosting_intent.organization AND r.revision=hosting_intent.revision
+        WHERE hosting_intent.organization=$1 AND hosting_intent.id=$2 AND hosting_intent.state='acknowledged' AND r.state='pending' AND hosting_intent.operation NOT IN ($3,$4)"))
+        .bind(who.organization()).bind(intended.id).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).fetch_optional(&mut *tx).await?;
+    let Some(Ok(intent)) = row.map(intent_of) else { return Ok(None) };
+    if intent.intended() != intended { return Ok(None) }
+    let users = sessions_ended(&mut tx, intent.kind.action(), intent.target).await?;
+    tx.commit().await?;
+    Ok(Some(users))
+}
+
+/// Of the operations named, those Mail will not ask an engine for again: the intent is settled, and its revision is
+/// in force or was refused. An intent that is acknowledged while its revision is pending is asked for again
+/// (`again`), and an identifier these tables do not hold says nothing: neither is among them.
+/// No member asks for this: an engine's adapter does, for its ledger, when the ledger has no room (`engine::Ledger`).
+/// An operation of the server is resolved by the same rule, read in the server's intents and the server's revisions.
+pub async fn resolved(db: &PgPool, operations: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT i.id FROM hosting_intent i JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND r.state IN ('active','refused')
+        UNION ALL SELECT i.id FROM hosting_server_intent i JOIN hosting_server_revision s ON s.revision=i.revision
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND s.state IN ('active','refused')").bind(operations).fetch_all(db).await
+}
+
+/// `replayable` for the server: whether the server's proof's operation is one Mail's tables hold as applied by the
+/// engine and ask for again (`again_server`): an intent of the server with the proof's identifier and content,
+/// acknowledged, whose revision is pending. No member asks for this: an engine's adapter does.
+pub async fn replayable_server(db: &PgPool, who: &ServerChecked) -> Result<bool, sqlx::Error> {
+    let Some(intended) = who.intended() else { return Ok(false) };
+    let row: Option<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i JOIN hosting_server_revision s ON s.revision=i.revision
+        WHERE i.id=$1 AND i.state='acknowledged' AND s.state='pending'")).bind(intended.id).fetch_optional(db).await?;
+    Ok(row.map(server_intent_of).is_some_and(|intent| intent.is_ok_and(|intent| intent.intended() == intended)))
 }
 
 /// The revisions of an organization as `Revisions` defines them.

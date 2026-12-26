@@ -79,6 +79,42 @@ fn numbers(revisions: Revisions) -> (Option<u64>, Option<u64>, Option<u64>) {
     (revisions.target.map(|r| r.revision), revisions.pending.map(|r| r.revision), revisions.active.map(|r| r.revision))
 }
 
+/// The server's own values are one row for the whole database, and these tests share one database: the tests that
+/// change them run one at a time.
+static SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Takes the server's turn, and starts from a server with no values, revisions or intents of its own: each test has
+/// an engine of its own, and what an earlier test's engine acknowledged (its numbers and hashes) is nothing that this
+/// test's engine runs. The audit records stay; each test's administrator is in an organization of its own.
+async fn server_turn(db: &PgPool) -> tokio::sync::MutexGuard<'static, ()> {
+    let turn = SERVER.lock().await;
+    for table in ["hosting_server_intent_before", "hosting_server_intent", "hosting_server_revision", "hosting_server_blocked", "hosting_server"] {
+        sqlx::query(&format!("DELETE FROM {table}")).execute(db).await.expect("the server's rows of an earlier test removed");
+    }
+    turn
+}
+/// The intents of the server that one administrator's organization made, like `intents`.
+async fn server_intents(db: &PgPool, administrator: &str) -> Vec<IntentState> {
+    sqlx::query_as("SELECT revision, operation, state, outstanding, attempts FROM hosting_server_intent WHERE administrator=$1 ORDER BY revision").bind(administrator).fetch_all(db).await.expect("the server's intents")
+}
+/// One revision of the server: its state and the engine's number acknowledged for it.
+async fn server_recorded(db: &PgPool, revision: u64) -> (String, Option<i64>) {
+    sqlx::query_as("SELECT state, engine_revision FROM hosting_server_revision WHERE revision=$1").bind(number_signed(revision)).fetch_one(db).await.expect("a revision of the server")
+}
+/// Everything Mail holds of the server's own values, with one administrator's audit records, as one digest.
+async fn server_snapshot(db: &PgPool, administrator: &str) -> String {
+    sqlx::query_scalar("SELECT coalesce(md5(string_agg(x, '|' ORDER BY x)), 'nothing') FROM (
+        SELECT 'server' || to_jsonb(t)::text x FROM hosting_server t
+        UNION ALL SELECT 'blocked' || to_jsonb(t)::text FROM hosting_server_blocked t
+        UNION ALL SELECT 'revision' || to_jsonb(t)::text FROM hosting_server_revision t
+        UNION ALL SELECT 'intent' || to_jsonb(t)::text FROM hosting_server_intent t
+        UNION ALL SELECT 'before' || to_jsonb(t)::text FROM hosting_server_intent_before t
+        UNION ALL SELECT 'audit' || to_jsonb(t)::text FROM mail_audit t WHERE organization=$1) s").bind(administrator).fetch_one(db).await.expect("a snapshot of the server")
+}
+/// Two sensitivities that are not this one, and not each other.
+fn others(sensitivity: Sensitivity) -> [Sensitivity; 2] {
+    match sensitivity { Sensitivity::Low => [Sensitivity::Medium, Sensitivity::High], Sensitivity::Medium => [Sensitivity::High, Sensitivity::Low], Sensitivity::High => [Sensitivity::Low, Sensitivity::Medium] }
+}
+
 /// A verified domain with a mailbox for the member and its credential.
 async fn hosted(hosting: &Hosting<'_>, organization: &Organization, local: &str) -> (Uuid, MailboxId, Issued) {
     let (domain, _) = hosting.domain_add(&organization.who, &organization.domain).await.expect("a domain");
@@ -106,13 +142,21 @@ async fn delivered(engine: &dyn Engine, recipients: &[String], subject: &str, bo
 /// user, a change that takes access away is in its configuration and not finished: it answers pending, and a
 /// revocation reports the sessions.
 struct Lagging { inner: Double, sessions: AtomicU32, pending: AtomicBool, held: AtomicU64, deaf: AtomicBool, down: AtomicBool, lose: AtomicBool, asked: AtomicU64,
-    says: std::sync::Mutex<Option<(u64, String)>>, overtaken: std::sync::Mutex<Option<(Checked, Domain)>>, witness: Option<PgPool>, seen: std::sync::Mutex<Vec<(i64, i64, i64)>> }
+    says: std::sync::Mutex<Option<(u64, String)>>, overtaken: std::sync::Mutex<Option<(Checked, Domain)>>, witness: Option<PgPool>, seen: std::sync::Mutex<Vec<(i64, i64, i64)>>,
+    /// The operation each change of the server's own values was asked under, as the server's proof named it.
+    named: std::sync::Mutex<Vec<Option<crate::engine::Intended>>>,
+    /// Mail's tables, for an engine that reads in them, as Engine A's adapter does, whether an operation it does not
+    /// hold is one it applied and is asked for again (`replayable`). Without them the double knows only its ledger.
+    tables: Option<PgPool>,
+    /// The engine answers every change with this refusal and changes nothing, as an engine does that will not have
+    /// the change (`Invalid`) or can not say (`Unavailable`, `Deferred`).
+    refuse: std::sync::Mutex<Option<Refusal>> }
 /// The content hash the test double reports for a revision of its own.
 fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
     fn new() -> Lagging {
         Lagging { inner: Double::new(), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
-            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default() }
+            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default() }
     }
     fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
     fn is(&self, flag: &AtomicBool) -> bool { flag.load(Ordering::SeqCst) }
@@ -124,11 +168,23 @@ impl Lagging {
             (SELECT count(*) FROM hosting_intent WHERE organization=$1 AND state='pending')").bind(who.organization()).fetch_one(db).await.expect("the witness reads");
         self.seen.lock().unwrap().push(seen);
     }
-    fn lag<'a>(&'a self, who: Option<&'a Checked>, ask: impl FnOnce() -> Asked<'a, Change> + Send + 'a) -> Asked<'a, Change> {
+    fn lag<'a>(&'a self, who: Option<&'a Checked>, ask: impl FnOnce() -> Asked<'a, Change> + Send + 'a) -> Asked<'a, Change> { self.lagging(who, None, ask) }
+    /// A change of the server's own values, under the server's proof.
+    fn lag_server<'a>(&'a self, who: &'a crate::engine::ServerChecked, ask: impl FnOnce() -> Asked<'a, Change> + Send + 'a) -> Asked<'a, Change> {
+        self.lagging(None, Some(who), move || { self.named.lock().unwrap().push(who.intended()); ask() })
+    }
+    fn lagging<'a>(&'a self, who: Option<&'a Checked>, server: Option<&'a crate::engine::ServerChecked>, ask: impl FnOnce() -> Asked<'a, Change> + Send + 'a) -> Asked<'a, Change> {
         Box::pin(async move {
             if self.is(&self.down) { return Err(Refusal::Unavailable) }
             if let Some(who) = who { self.look(who).await }
             self.asked.fetch_add(1, Ordering::SeqCst);
+            if let Some(refusal) = *self.refuse.lock().unwrap() { return Err(refusal) }
+            if let (Some(db), Some(who)) = (&self.tables, who) {
+                if replayable(db, who).await.expect("Mail's tables are read").is_some() { self.inner.readmit(who)?; }
+            }
+            if let (Some(db), Some(who)) = (&self.tables, server) {
+                if replayable_server(db, who).await.expect("Mail's tables are read") { self.inner.readmit_server(who)?; }
+            }
             let change = ask().await?;
             let overtaking = self.overtaken.lock().unwrap().take();
             if let Some((who, domain)) = overtaking { self.inner.domain_add(&who, &domain).await.expect("the change that overtakes"); }
@@ -183,8 +239,12 @@ impl Engine for Lagging {
     fn receive<'a>(&'a self, mail: &'a Inbound) -> Asked<'a, Receipt> { self.inner.receive(mail) }
     fn submit<'a>(&'a self, who: &'a Checked, mail: &'a Outbound) -> Asked<'a, Receipt> { self.inner.submit(who, mail) }
     fn imap_access<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, crate::engine::Access> { self.inner.imap_access(who, mailbox) }
-    fn spam_sensitivity_set<'a>(&'a self, who: &'a crate::engine::ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> { self.lag(None, move || self.inner.spam_sensitivity_set(who, sensitivity)) }
-    fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> { self.lag(None, move || self.inner.blocked_senders_set(list, entries)) }
+    fn spam_sensitivity_set<'a>(&'a self, who: &'a crate::engine::ServerChecked, sensitivity: Sensitivity) -> Asked<'a, Change> {
+        self.lag_server(who, move || self.inner.spam_sensitivity_set(who, sensitivity))
+    }
+    fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
+        match list { Blocked::Server(who) => self.lag_server(who, move || self.inner.blocked_senders_set(list, entries)), _ => self.lag(None, move || self.inner.blocked_senders_set(list, entries)) }
+    }
     fn dkim_set<'a>(&'a self, who: &'a Checked, domain: &'a Domain, key: Option<&'a KeyReference>) -> Asked<'a, Change> { self.lag(Some(who), move || self.inner.dkim_set(who, domain, key)) }
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> {
         Box::pin(async move {
@@ -743,6 +803,7 @@ async fn a_pending_revision_is_never_recorded_as_active() {
 async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_render_the_same_after_a_restart() {
     use crate::engine::a::{self, render};
     let (db, sealer, double) = (database().await, sealer(), Double::new());
+    let _turn = server_turn(&db).await;
     let hosting = Hosting::new(&db, Some(&double), &sealer);
     let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
     // The server's administrator, in an organization of its own so that its audit records can be told apart.
@@ -754,8 +815,8 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
         list(&["planted-personal@personal.test", "personal.test"]), list(&["planted-second@blocked-second.test"]));
     let hash = |revisions: Revisions| revisions.target.expect("a revision").hash;
 
-    // A refusal by Mail writes nothing: values that are not of their type, things that do not exist, another organization's,
-    // no engine, and for the server's values an engine that can not.
+    // A refusal by Mail writes nothing: values that are not of their type, things that do not exist, another organization's
+    // and no engine.
     let before = (snapshot(&db, &first.name).await, snapshot(&db, &second.name).await, snapshot(&db, &server.organization()).await);
     for invalid in [list(&["Planted@Example.test"]), list(&["a b@example.test"]), list(&["x@example.test\nrequire \"vnd.dovecot.execute\";"]), list(&["twice@example.test", "twice@example.test"]), list(&[""]),
         (0..=SHARED_ENTRIES_MOST).map(|n| format!("s{n}@many.test")).collect()] {
@@ -774,12 +835,19 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     assert_eq!(hosting.dkim(&second.who, &first.domain).await, Err(because(Refusal::NotFound)));
     let unable = Double::without(&[Operation::Spam, Operation::BlockedSenders, Operation::Dkim]);
     let refusing = Hosting::new(&db, Some(&unable), &sealer);
-    assert_eq!(refusing.sensitivity_set(&server, Sensitivity::High).await, Err(because(Refusal::Unsupported)));
-    assert_eq!(refusing.blocked_server_set(&server, &server_list).await, Err(because(Refusal::Unsupported)));
     assert_eq!(Hosting::new(&db, None, &sealer).sensitivity_set(&server, Sensitivity::High).await, Err(NO_ENGINE));
     assert_eq!(Hosting::new(&db, None, &sealer).blocked_organization(&first.who).await, Err(NO_ENGINE));
     assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await, snapshot(&db, &server.organization()).await), before, "a refused change wrote something");
     assert_eq!(snapshot(&db, &server.organization()).await, "nothing");
+    // For the server's values an engine that can not: Mail had committed each change before it asked, like an
+    // organization's, and takes it back. The values are as before, and each change has its two audit records.
+    let held = (hosting.sensitivity(&server).await, hosting.blocked_server(&server).await);
+    assert_eq!(refusing.sensitivity_set(&server, Sensitivity::High).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(refusing.blocked_server_set(&server, &server_list).await, Err(because(Refusal::Unsupported)));
+    assert_eq!((hosting.sensitivity(&server).await, hosting.blocked_server(&server).await), held, "a change of the server that the engine refused was not taken back");
+    let taken_back = audits(&db, &server.organization()).await;
+    assert_eq!(taken_back.iter().map(|record| (record.1.as_str(), record.3.as_str())).collect::<Vec<_>>(), [("hosting.sensitivity.set", "intent"), ("hosting.sensitivity.set", "refused"),
+        ("hosting.blocked.server.set", "intent"), ("hosting.blocked.server.set", "refused")]);
 
     // Each accepted change: its rows, a new content hash, and one audit record that holds no value.
     let mut hashes = vec![hash(hosting.revisions(&first.who).await.unwrap())];
@@ -821,8 +889,12 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
         record("hosting.dkim.set", Some(first_domain), "intent", 7), record("hosting.dkim.set", Some(first_domain), "active", 7)]);
     assert_eq!(intents(&db, &first.name).await[4..], [(5, "hosting.blocked.organization.set".to_owned(), "acknowledged".to_owned(), false, 1),
         (6, "hosting.blocked.personal.set".to_owned(), "acknowledged".to_owned(), false, 1), (7, "hosting.dkim.set".to_owned(), "acknowledged".to_owned(), false, 1)]);
-    assert_eq!(audits(&db, &server.organization()).await, [(server.actor(), "hosting.sensitivity.set".to_owned(), None, "active".to_owned(), Some(high.revision as i64)),
-        (server.actor(), "hosting.blocked.server.set".to_owned(), None, "active".to_owned(), Some(listed.revision as i64))]);
+    // The server's values the same way since they have an intent of the server: the intent, then the answer.
+    let of_server = |action: &str, outcome: &str, revision: u64| (server.actor(), action.to_owned(), None, outcome.to_owned(), Some(revision as i64));
+    assert_eq!(audits(&db, &server.organization()).await[taken_back.len()..], [of_server("hosting.sensitivity.set", "intent", high.revision), of_server("hosting.sensitivity.set", "active", high.revision),
+        of_server("hosting.blocked.server.set", "intent", listed.revision), of_server("hosting.blocked.server.set", "active", listed.revision)]);
+    assert_eq!(server_intents(&db, server.organization()).await[2..], [(high.revision as i64, "hosting.sensitivity.set".to_owned(), "acknowledged".to_owned(), false, 1),
+        (listed.revision as i64, "hosting.blocked.server.set".to_owned(), "acknowledged".to_owned(), false, 1)]);
     for organization in [first.name.as_str(), second.name.as_str(), server.organization()] {
         for record in rows(&db, organization, true).await {
             for planted in ["planted-", "blocked-server.test", "personal.test", "example-test-2026", "high"] { assert!(!record.contains(planted), "an audit record holds a value: {record}"); }
@@ -912,7 +984,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=14).chain([16]).collect::<Vec<_>>(), "0015 belongs to PRD 0067 and is not in this branch");
+    assert_eq!(versions, (1..=14).chain([16, 17]).collect::<Vec<_>>(), "0015 belongs to PRD 0067 and is not in this branch");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0014");
 
@@ -948,7 +1020,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migration 0016 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 and 0017 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -957,14 +1029,29 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
     assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_intent", "hosting_intent_before", "hosting_organization",
-        "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_revision"]);
+        "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
         + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)
         + (SELECT count(*) FROM hosting_server) + (SELECT count(*) FROM hosting_server_blocked) + (SELECT count(*) FROM hosting_server_revision)
+        + (SELECT count(*) FROM hosting_server_intent) + (SELECT count(*) FROM hosting_server_intent_before)
         + (SELECT count(*) FROM hosting_intent) + (SELECT count(*) FROM hosting_intent_before) + (SELECT count(*) FROM hosted_blocked_organization) + (SELECT count(*) FROM hosted_blocked_personal)").fetch_one(&db).await.unwrap();
     assert_eq!(filled, 0, "the migration creates no hosting state");
     // The one change to an existing table: audit records gain a revision, and the earlier ones have none.
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mail_audit WHERE revision IS NULL").fetch_one(&db).await.unwrap(), 3);
+    // Migration 0017 changed the server's revisions in two ways and nothing else of migration 0016's tables: a refused
+    // state, and the hash of the acknowledged generation.
+    sqlx::query("INSERT INTO hosting_server_revision (revision,state,content_hash,operation,engine_revision,engine_hash) VALUES (1,'refused',$1,'hosting.sensitivity.set',NULL,NULL), (2,'pending',$1,'hosting.sensitivity.set',3,$1)")
+        .bind(vec![7u8; 32]).execute(&db).await.expect("a refused revision of the server, and one with an acknowledged generation");
+    assert!(sqlx::query("UPDATE hosting_server_revision SET engine_hash=$1 WHERE revision=2").bind(vec![7u8; 31]).execute(&db).await.is_err(), "a hash of another length was taken");
+    // An intent of the server names one of the server's two operations and a revision of the server, once.
+    let intent = "INSERT INTO hosting_server_intent (id,revision,operation,actor,administrator) VALUES ($1,$2,$3,$4,'org-first')";
+    assert!(sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.domain.add").bind(actor).execute(&db).await.is_err(), "an organization's operation as the server's intent");
+    assert!(sqlx::query(intent).bind(Uuid::new_v4()).bind(9i64).bind("hosting.sensitivity.set").bind(actor).execute(&db).await.is_err(), "an intent for no revision");
+    sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.sensitivity.set").bind(actor).execute(&db).await.expect("an intent of the server");
+    assert!(sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.blocked.server.set").bind(actor).execute(&db).await.is_err(), "two intents for one revision");
+    assert!(sqlx::query("INSERT INTO hosting_server_intent_before (id,position,value) VALUES ($1,0,'medium')").bind(Uuid::new_v4()).execute(&db).await.is_err(), "a kept value without its intent");
+    sqlx::query("DELETE FROM hosting_server_intent").execute(&db).await.expect("the synthetic intent removed");
+    sqlx::query("DELETE FROM hosting_server_revision").execute(&db).await.expect("the synthetic revisions removed");
     // Running it again changes nothing.
     ALL.run(&db).await.expect("a second run");
     assert_eq!(digests().await, before);
@@ -1139,13 +1226,16 @@ async fn a_crash_or_a_failed_commit_leaves_nothing_or_an_intent_that_is_replayed
     assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(4)));
     assert!(!hosting.domains(&first.who).await.unwrap()[0].disabled, "the change that waited wrote nothing");
+    // Mail tried twice (the next change, the reconciler) and the engine could not be reached: no question was put to
+    // it, and none is counted. The engine may still have the change for all Mail knows (`outstanding`).
+    assert_eq!(last().await, (5, "hosting.mailbox.disable".to_owned(), "pending".to_owned(), true, 0));
     engine.down.store(false, Ordering::SeqCst);
     // The service starts again: the reconciler tells the engine, and Mail and the engine agree.
     let restarted = Hosting::new(&db, Some(&engine), &sealer);
     assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
     assert_eq!((asked(), engine_accepts().await, disabled().await), (before.1 + 1, false, true));
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(5)));
-    assert_eq!(last().await.2, "acknowledged");
+    assert_eq!(last().await, (5, "hosting.mailbox.disable".to_owned(), "acknowledged".to_owned(), false, 1), "one question was put to the engine");
     // The reconciler runs twice, and a third time: nothing more happens and the engine is not asked again.
     let settled = snapshot(&db, &first.name).await;
     for _ in 0..2 { assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 })) }
@@ -1193,7 +1283,7 @@ async fn a_crash_or_a_failed_commit_leaves_nothing_or_an_intent_that_is_replayed
     // An engine that is unavailable when it is first asked: recorded, pending, and told by the reconciler.
     engine.down.store(true, Ordering::SeqCst);
     assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 10, state: RevisionState::Pending }));
-    assert_eq!(last().await, (10, "hosting.mailbox.disable".to_owned(), "pending".to_owned(), true, 1));
+    assert_eq!(last().await, (10, "hosting.mailbox.disable".to_owned(), "pending".to_owned(), true, 0));
     assert!(engine_accepts_while_down(&engine, first.who.proof(), mailbox, &secret).await, "the engine was not reached");
     engine.down.store(false, Ordering::SeqCst);
     assert_eq!(restarted.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
@@ -1428,13 +1518,164 @@ async fn a_replay_after_a_lost_answer_is_acknowledged_and_asked_for_once_hosting
         assert_eq!(recorded(&db, &first.name).await.pop(), Some((number_signed(revision), "target".to_owned(), None)));
         assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
         assert_eq!(recorded(&db, &first.name).await.pop(), Some((number_signed(revision), "active".to_owned(), Some(number_signed(engine_revision)))), "the engine made no second revision for the replay");
-        assert_eq!(intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.4)), Some(("acknowledged".to_owned(), 2)));
+        // One question is counted: the one that was answered. Mail can not tell an answer that was lost on the way
+        // from an engine it did not reach, and counts neither (`outstanding` covers both).
+        assert_eq!(intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.4)), Some(("acknowledged".to_owned(), 1)));
         assert_eq!(engine.inner.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision, engine_revision);
     }
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(7), None, Some(7)));
     assert!(hosting.mailboxes(&first.who).await.unwrap()[0].disabled);
 }
 fn number_signed(value: u64) -> i64 { i64::try_from(value).unwrap() }
+
+/// The identifiers of the organization's intents, in the order of their revisions: what an engine's ledger keeps.
+async fn operations(db: &PgPool, organization: &str) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM hosting_intent WHERE organization=$1 ORDER BY revision").bind(organization).fetch_all(db).await.expect("intents")
+}
+async fn settled_for_good(db: &PgPool, operations: &[Uuid]) -> Vec<Uuid> {
+    let resolved = resolved(db, operations).await.expect("the resolved operations");
+    operations.iter().filter(|id| resolved.contains(id)).copied().collect()
+}
+
+// The review of pull request 50: a ledger that is full never forgets an operation Mail may still ask for. The engine
+// keeps four operations here. Which of them are resolved is read from Mail's tables, as Engine A's adapter reads it.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn an_engine_without_room_defers_a_change_and_forgets_no_operation_that_is_not_settled_hosting() {
+    let (db, sealer) = (database().await, sealer());
+    let engine = Lagging { inner: Double::keeping(4), ..Lagging::new() };
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, _) = hosted(&hosting, &first, "olivia").await;
+    let engine_revision = || async { engine.inner.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision };
+    let four = operations(&db, &first.name).await;
+    assert_eq!((four.len(), engine.inner.unresolved()), (4, four.clone()), "the engine keeps the four operations, and nobody told it that they are settled");
+    assert_eq!(settled_for_good(&db, &[Uuid::new_v4()]).await, Vec::<Uuid>::new(), "an identifier Mail's tables do not hold is not resolved");
+
+    // No room. A change that adds something (a blocked sender of the organization) is committed in Mail, the engine
+    // defers it and changes nothing, and the intent stays. Asked again by the reconciler, the same.
+    let before = engine_revision().await;
+    let list = vec!["pest@blocked.test".to_owned()];
+    assert_eq!(hosting.blocked_organization_set(&first.who, &list).await, Ok(Changed { revision: 5, state: RevisionState::Pending }));
+    assert_eq!(hosting.blocked_organization(&first.who).await, Ok(list.clone()));
+    assert_eq!(audits(&db, &first.name).await.pop().map(|record| record.3), Some("deferred".to_owned()));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!(intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.4)), Some(("pending".to_owned(), 2)));
+    assert_eq!((engine_revision().await, engine.inner.unresolved()), (before, four.clone()), "the engine changed something, or forgot an operation");
+    let blocked = operations(&db, &first.name).await[4];
+    assert_eq!(settled_for_good(&db, &[four.clone(), vec![blocked]].concat()).await, four, "the four are settled and in force; the new change is not");
+
+    // The engine learns that Mail will not ask for the four again. The change is taken, in the place of the oldest.
+    engine.inner.resolve(&four);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(recorded(&db, &first.name).await.pop(), Some((5, "active".to_owned(), Some(number_signed(before + 1)))));
+    assert_eq!((engine.inner.unresolved(), engine.inner.kept()), (vec![blocked], [&four[1..], &[blocked]].concat()));
+
+    // A lost answer: the engine disabled the mailbox and Mail does not know. That operation is not resolved by
+    // Mail's tables, however many others are.
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 6, state: RevisionState::Pending }));
+    engine.lose.store(false, Ordering::SeqCst);
+    let restore = operations(&db, &first.name).await[5];
+    assert_eq!(engine.inner.unresolved(), [blocked, restore]);
+    assert_eq!(settled_for_good(&db, &engine.inner.unresolved()).await, [blocked]);
+
+    // A restart of an adapter that rebuilds its ledger from Mail's tables (Engine A): the unsettled operation is
+    // seeded and answered as applied, it is the only one of this organization, and a ledger it fills admits no other.
+    let all = held(&db).await.expect("what Mail holds");
+    let resumed: Vec<Uuid> = all.organizations.iter().filter(|held| held.organization == first.name).flat_map(|held| &held.resumed).map(|resumed| resumed.intended.id).collect();
+    assert_eq!(resumed, [restore]);
+    let mut ledger = crate::engine::Ledger::keeping(1);
+    for held in all.organizations.iter().filter(|held| held.organization == first.name) { for resumed in &held.resumed { ledger.seed(&held.organization, resumed.intended, resumed.users.clone()) } }
+    let row: IntentRow = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 AND id=$2")).bind(&first.name).bind(restore).fetch_one(&db).await.expect("the intent");
+    let replayed = Checked::replayed(&intent_of(row).expect("an intent"));
+    assert_eq!((ledger.admit(&replayed), ledger.seen(&replayed)), (Ok(()), Ok(Some(&vec![format!("olivia@{}", first.domain)]))), "with the user whose sessions it ends");
+    assert_eq!(ledger.admit(&Checked::operating(&first.name, first.who.actor(), Intended { id: Uuid::new_v4(), content: [1; 32] })), Err(Refusal::Deferred));
+    assert_eq!(settled_for_good(&db, &ledger.unresolved()).await, Vec::<Uuid>::new());
+
+    // The replay: acknowledged, on the one question whose answer Mail got, and no second revision of the engine. Only now is it resolved.
+    let before = engine_revision().await;
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.4)), Some(("acknowledged".to_owned(), 1)));
+    assert_eq!(recorded(&db, &first.name).await.pop(), Some((6, "active".to_owned(), Some(number_signed(before)))));
+    assert_eq!(engine_revision().await, before);
+    assert_eq!(settled_for_good(&db, &[blocked, restore]).await, [blocked, restore]);
+    assert!(hosting.mailboxes(&first.who).await.unwrap()[0].disabled);
+}
+
+/// Up to an operation the engine forgot and Mail asks for again: a mailbox of a new organization is disabled, in
+/// force and resolved; an operation of a second organization lost its answer and stays unresolved; three changes of a
+/// third pass through an engine that keeps four, and the disable is forgotten. Then the engine reports the
+/// generation it ran three changes in, and Mail records the later revisions as pending again.
+async fn forgotten(db: &PgPool, hosting: &Hosting<'_>, engine: &Lagging) -> (Organization, Uuid, Uuid) {
+    let (first, second, third) = (organization(db, "example.test").await, organization(db, "second.test").await, organization(db, "example.test").await);
+    let (_, mailbox, _) = hosted(hosting, &first, "olivia").await;
+    assert_eq!(hosting.mailbox_disable(&first.who, mailbox.0).await, Ok(Changed { revision: 5, state: RevisionState::Active }));
+    let own = operations(db, &first.name).await;
+    assert_eq!(settled_for_good(db, &own).await, own);
+    engine.inner.resolve(&own);
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.domain_add(&second.who, &second.domain).await.map(|(_, change)| change), Ok(Changed { revision: 1, state: RevisionState::Pending }));
+    engine.lose.store(false, Ordering::SeqCst);
+    let lost = operations(db, &second.name).await[0];
+    for part in ["a", "b", "c"] {
+        assert_eq!(hosting.domain_add(&third.who, &format!("{part}.{}", third.domain)).await.map(|(_, change)| change.state), Ok(RevisionState::Active));
+        engine.inner.resolve(&settled_for_good(db, &operations(db, &third.name).await).await);
+    }
+    assert_eq!((engine.inner.kept(), engine.inner.unresolved()), ([vec![lost], operations(db, &third.name).await].concat(), vec![lost]), "the disable was not forgotten, or the lost operation was");
+    engine.say(Some((3, content(3))));
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(5), Some(5), Some(3)));
+    assert_eq!(settled_for_good(db, &own).await, own[..3], "an operation whose revision is pending again is not resolved");
+    (first, own[4], lost)
+}
+
+// The defect the review of pull request 50 left open. The engine went behind a revision that was in force; Mail asks
+// again for the change that took access away; the engine had forgotten it, rightly, because it was resolved.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_the_engine_forgot_is_taken_again_on_the_word_of_mails_tables_only_and_a_refusal_is_reported_hosting() {
+    let (db, sealer) = (database().await, sealer());
+    // An engine that knows only its ledger answers the forgotten disable with a conflict: the mailbox is disabled
+    // already. The reconciler reports that, as often as it runs, and the revision is never in force again.
+    let engine = Lagging { inner: Double::keeping(4), ..Lagging::new() };
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, _, lost) = forgotten(&db, &hosting, &engine).await;
+    for back in [false, true] {
+        if back { engine.say(None) }
+        assert_eq!(hosting.reconcile_of(&first.name).await, Err(because(Refusal::Conflict)), "the engine is back: {back}");
+        assert_eq!(recorded(&db, &first.name).await.pop().map(|revision| (revision.0, revision.1)), Some((5, "pending".to_owned())));
+    }
+    assert_eq!(engine.inner.unresolved(), [lost]);
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), Some(5), Some(3)));
+
+    // An engine that reads Mail's tables, as Engine A's adapter does.
+    let engine = Lagging { inner: Double::keeping(4), tables: Some(db.clone()), ..Lagging::new() };
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, disable, lost) = forgotten(&db, &hosting, &engine).await;
+    let mailbox = hosting.mailboxes(&first.who).await.unwrap()[0].id;
+    // The tables decide, not the caller: the identifier with other content, or under another organization's name,
+    // is a new operation, and is refused as one.
+    let actor = first.who.actor();
+    assert_eq!(engine.mailbox_disable(&Checked::operating(&first.name, actor, Intended { id: disable, content: [9; 32] }), mailbox).await.err(), Some(Refusal::Conflict));
+    assert_eq!(engine.mailbox_disable(&Checked::operating("org-hosting-elsewhere", actor, Intended { id: disable, content: [9; 32] }), mailbox).await.err(), Some(Refusal::NotFound));
+    assert!(!engine.inner.kept().contains(&disable));
+    // Asked by the reconciler while the engine is behind: the engine takes the operation again and answers with the
+    // generation it runs, which is not the one it reports. Recorded, and not in force.
+    let runs = number_signed(engine.inner.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(recorded(&db, &first.name).await.pop(), Some((5, "pending".to_owned(), Some(runs))));
+    assert_eq!(engine.inner.unresolved(), [lost, disable], "kept again, unresolved, and the lost operation with it");
+    // The engine is back. The disable is in force again by the engine's answer to that operation, and the change
+    // before it by the generation Mail now holds for the disable.
+    engine.say(None);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!(recorded(&db, &first.name).await.into_iter().map(|revision| revision.1).collect::<Vec<_>>(), ["active"; 5]);
+    assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(5)));
+    assert_eq!(engine.inner.status(Reach::Organization(first.who.proof())).await.unwrap().active_revision, u64::try_from(runs).unwrap(), "the engine made a revision for the repetition");
+    assert_eq!(audits(&db, &first.name).await.pop().map(|record| (record.1, record.3)), Some(("hosting.mailbox.disable".to_owned(), "active".to_owned())));
+    assert_eq!(engine.inner.unresolved(), [lost, disable]);
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+}
 
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
@@ -1525,4 +1766,410 @@ async fn access_is_taken_away_only_when_the_engine_says_that_sessions_ended_host
     let settled = snapshot(&db, &first.name).await;
     assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
     assert_eq!(snapshot(&db, &first.name).await, settled);
+}
+
+/// The server's own values (the spam sensitivity, the server's blocked senders) change through an intent of the
+/// server: committed before the engine is asked, asked again under the server's proof for the same operation, and
+/// settled once. Each failure below leaves either nothing, or an intent that the reconciler replays.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_replayed_after_a_crash_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let _turn = server_turn(&db).await;
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let administrator = server.organization().to_owned();
+    let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    let (first_list, second_list) = (list(&["planted-first@blocked-server.test", "blocked-server.test"]), list(&["planted-second@blocked-server.test"]));
+    let asked = || engine.asked.load(Ordering::SeqCst);
+    let engine_revision = || async { engine.inner.status(Reach::Server(server.proof())).await.unwrap().active_revision };
+    let mail = || async { (hosting.sensitivity(&server).await.unwrap(), hosting.blocked_server(&server).await.unwrap()) };
+    let last = || async { server_intents(&db, &administrator).await.pop().unwrap() };
+    let intent = |revision: u64, operation: &str, state: &str, outstanding: bool, attempts: i32| (number_signed(revision), operation.to_owned(), state.to_owned(), outstanding, attempts);
+    let unavailable = Err(because(Refusal::Unavailable));
+    let start = mail().await;
+    let [one, two] = others(start.0);
+    let base: i64 = sqlx::query_scalar("SELECT coalesce((SELECT revision FROM hosting_server), 0)").fetch_one(&db).await.unwrap();
+    let base = number(base);
+
+    // 1. The commit of the intent fails. Nothing is written, and the engine was not asked.
+    let before = (server_snapshot(&db, &administrator).await, asked());
+    hosting.breaking(Some(Step::IntentCommit));
+    assert_eq!(hosting.sensitivity_set(&server, one).await, unavailable);
+    assert_eq!(hosting.blocked_server_set(&server, &first_list).await, unavailable);
+    hosting.breaking(None);
+    assert_eq!((server_snapshot(&db, &administrator).await, asked()), before, "a failed commit left something, or the engine was asked");
+    assert_eq!((mail().await, engine.inner.server_values()), (start.clone(), (None, Vec::new())));
+
+    // 2. The service dies between the commit of the intent and the question to the engine. Mail holds what it wants,
+    // as a target that is not in force, and the engine was not asked.
+    hosting.breaking(Some(Step::AfterIntent));
+    assert_eq!(hosting.sensitivity_set(&server, one).await, unavailable);
+    hosting.breaking(None);
+    assert_eq!((asked(), mail().await.0, engine.inner.server_values().0), (before.1, one, None));
+    assert_eq!(last().await, intent(base + 1, "hosting.sensitivity.set", "pending", false, 0));
+    assert_eq!(server_recorded(&db, base + 1).await, ("target".to_owned(), None), "a target is not in force");
+    // While the engine can not be reached the intent stays, and the server's next change waits for it and writes nothing.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.blocked_server_set(&server, &first_list).await, Err(because(Refusal::Deferred)));
+    assert_eq!(hosting.sensitivity_set(&server, two).await, Err(because(Refusal::Deferred)));
+    assert_eq!(hosting.reconcile_server().await, Ok(1));
+    assert_eq!((mail().await, server_recorded(&db, base + 1).await.0), ((one, start.1.clone()), "target".to_owned()));
+    // Mail tried three times (two changes that waited, the reconciler) and the engine could not be reached: no
+    // question was put to it, and none is counted. The engine may still have the change for all Mail knows.
+    assert_eq!(last().await, intent(base + 1, "hosting.sensitivity.set", "pending", true, 0));
+    // An organization's reconciler does not touch the server's intent, and the server's intent holds no organization's change back.
+    let beside = organization(&db, "example.test").await;
+    assert_eq!(hosting.reconcile_of(&beside.name).await, Ok(Reconciled { organizations: 0, remaining: 0 }));
+    engine.down.store(false, Ordering::SeqCst);
+    hosting.domain_add(&beside.who, &beside.domain).await.expect("an organization's change while the server's intent waits");
+    assert_eq!((last().await.2, engine.inner.server_values().0), ("pending".to_owned(), None));
+    // The service starts again: the reconciler tells the engine, under the server's proof for exactly that intent.
+    let restarted = Hosting::new(&db, Some(&engine), &sealer);
+    let told = asked();
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((asked(), engine.inner.server_values().0), (told + 1, Some(one)));
+    // One question was put to the engine: the one it took the change on.
+    assert_eq!(last().await, intent(base + 1, "hosting.sensitivity.set", "acknowledged", false, 1));
+    assert_eq!(server_recorded(&db, base + 1).await, ("active".to_owned(), Some(number_signed(engine_revision().await))));
+    let committed: Uuid = sqlx::query_scalar("SELECT id FROM hosting_server_intent WHERE revision=$1").bind(number_signed(base + 1)).fetch_one(&db).await.unwrap();
+    assert_eq!(engine.named.lock().unwrap().last().copied().flatten().map(|named| named.id), Some(committed), "the engine was not asked under the proof of the committed intent");
+    // The reconciler runs twice more: nothing more happens and the engine is not asked again.
+    let settled = server_snapshot(&db, &administrator).await;
+    for _ in 0..2 { assert_eq!(restarted.reconcile_server().await, Ok(0)) }
+    assert_eq!((server_snapshot(&db, &administrator).await, asked()), (settled, told + 1));
+
+    // 3. The service dies between the engine's answer and its record. The engine has the change; Mail does not know.
+    let told = asked();
+    hosting.breaking(Some(Step::AfterEngine));
+    assert_eq!(hosting.blocked_server_set(&server, &first_list).await, unavailable);
+    hosting.breaking(None);
+    let had = engine_revision().await;
+    assert_eq!((asked(), engine.inner.server_values().1, mail().await.1), (told + 1, first_list.clone(), first_list.clone()));
+    assert_eq!(last().await, intent(base + 2, "hosting.blocked.server.set", "pending", true, 1));
+    assert_eq!(server_recorded(&db, base + 2).await, ("target".to_owned(), None), "not in force until the engine's answer is recorded");
+    // The replay asks again for the same operation. The engine answers that it applied it, with the revision it runs,
+    // and makes no second revision. Mail records that generation, once.
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((asked(), engine_revision().await), (told + 2, had), "the engine made a second revision for the replay");
+    assert_eq!(last().await, intent(base + 2, "hosting.blocked.server.set", "acknowledged", false, 2));
+    assert_eq!(server_recorded(&db, base + 2).await, ("active".to_owned(), Some(number_signed(had))));
+    { let named = engine.named.lock().unwrap(); assert!(named.len() >= 2 && named[named.len() - 1].is_some() && named[named.len() - 1] == named[named.len() - 2], "the replay named another operation than the first question"); }
+    let settled = server_snapshot(&db, &administrator).await;
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((server_snapshot(&db, &administrator).await, asked()), (settled, told + 2), "a duplicate replay did something");
+
+    // 4. The commit of the engine's answer fails. The same: an intent that is replayed, and one engine revision.
+    hosting.breaking(Some(Step::AcknowledgementCommit));
+    assert_eq!(hosting.sensitivity_set(&server, two).await, unavailable);
+    hosting.breaking(None);
+    let had = engine_revision().await;
+    assert_eq!((server_recorded(&db, base + 3).await, last().await), (("target".to_owned(), None), intent(base + 3, "hosting.sensitivity.set", "pending", true, 1)));
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((server_recorded(&db, base + 3).await, engine_revision().await), (("active".to_owned(), Some(number_signed(had))), had));
+
+    // 5. The engine does the change and its answer is lost on the way. Mail says pending, never active.
+    engine.lose.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.blocked_server_set(&server, &[]).await, Ok(Changed { revision: base + 4, state: RevisionState::Pending }));
+    engine.lose.store(false, Ordering::SeqCst);
+    let had = engine_revision().await;
+    assert_eq!((engine.inner.server_values().1, server_recorded(&db, base + 4).await), (Vec::new(), ("target".to_owned(), None)), "the engine did it, and Mail does not count it");
+    // An answer lost on the way reads as an engine that was not reached, and is not counted either.
+    assert_eq!(last().await, intent(base + 4, "hosting.blocked.server.set", "pending", true, 0));
+    // The next change of the server is not accepted while that one waits and the engine can not be reached...
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.sensitivity_set(&server, one).await, Err(because(Refusal::Deferred)));
+    engine.down.store(false, Ordering::SeqCst);
+    // ...and with the engine back, the next change first replays the one that waited, without the reconciler.
+    assert_eq!(hosting.sensitivity_set(&server, one).await, Ok(Changed { revision: base + 5, state: RevisionState::Active }));
+    assert_eq!(server_recorded(&db, base + 4).await, ("active".to_owned(), Some(number_signed(had))), "the lost answer's replay made another engine revision");
+    assert_eq!(server_intents(&db, &administrator).await[3], intent(base + 4, "hosting.blocked.server.set", "acknowledged", false, 1));
+    assert_eq!(engine_revision().await, had + 1);
+
+    // 6. An engine that is unavailable when it is first asked: recorded, pending, and told by the reconciler.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.blocked_server_set(&server, &second_list).await, Ok(Changed { revision: base + 6, state: RevisionState::Pending }));
+    assert_eq!(last().await, intent(base + 6, "hosting.blocked.server.set", "pending", true, 0));
+    assert_eq!(engine.inner.server_values().1, Vec::<String>::new(), "the engine was not reached");
+    engine.down.store(false, Ordering::SeqCst);
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((engine.inner.server_values(), server_recorded(&db, base + 6).await.0), ((Some(one), second_list.clone()), "active".to_owned()));
+
+    // 7. The engine takes a change of the server and does not put it in force; then an organization's change moves the
+    // engine on. The engine's higher number proves nothing about the server's change: it stays pending until the
+    // engine, asked again for the same operation, says which generation it runs. It makes no revision for that.
+    engine.pending.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.sensitivity_set(&server, two).await, Ok(Changed { revision: base + 7, state: RevisionState::Pending }));
+    let acknowledged = engine_revision().await;
+    assert_eq!((last().await, server_recorded(&db, base + 7).await), (intent(base + 7, "hosting.sensitivity.set", "acknowledged", false, 1), ("pending".to_owned(), Some(number_signed(acknowledged)))));
+    hosting.domain_verify(&beside.who, &DnsProof::synthetic(&beside.domain)).await.expect("an organization's change overtakes");
+    engine.pending.store(false, Ordering::SeqCst);
+    let (moved, told) = (engine_revision().await, asked());
+    assert_eq!(moved, acknowledged + 1);
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((server_recorded(&db, base + 7).await, engine_revision().await, asked()), (("active".to_owned(), Some(number_signed(moved))), moved, told + 1));
+    let settled = server_snapshot(&db, &administrator).await;
+    assert_eq!(restarted.reconcile_server().await, Ok(0));
+    assert_eq!((server_snapshot(&db, &administrator).await, asked()), (settled, told + 1));
+
+    // What Mail wants and what the engine has are the same at the end, and every intent of the server is settled.
+    assert_eq!((mail().await, engine.inner.server_values()), ((two, second_list.clone()), (Some(two), second_list.clone())));
+    let all = server_intents(&db, &administrator).await;
+    assert!(all.len() == 7 && all.iter().all(|intent| intent.2 == "acknowledged" && !intent.3), "{all:?}");
+    // Every question to the engine named the operation of a committed intent of the server, and nothing is kept of
+    // the values the changes replaced.
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM hosting_server_intent WHERE administrator=$1").bind(&administrator).fetch_all(&db).await.unwrap();
+    assert!(engine.named.lock().unwrap().iter().all(|named| named.is_some_and(|named| ids.contains(&named.id))), "the engine was asked without the proof of a committed intent");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_server_intent_before b JOIN hosting_server_intent i ON i.id=b.id WHERE i.administrator=$1").bind(&administrator).fetch_one(&db).await.unwrap();
+    assert_eq!(kept, 0);
+    // Neither an intent nor an audit record holds a value: no entry of a list and no sensitivity.
+    let rows: Vec<String> = sqlx::query_scalar("SELECT to_jsonb(t)::text FROM hosting_server_intent t WHERE administrator=$1 UNION ALL SELECT to_jsonb(t)::text FROM mail_audit t WHERE organization=$1")
+        .bind(&administrator).fetch_all(&db).await.unwrap();
+    assert!(rows.len() >= 7 + 14, "{}", rows.len());
+    for row in &rows { for planted in ["planted-", "blocked-server.test", "\"low\"", "\"medium\"", "\"high\"", "test-double"] { assert!(!row.contains(planted), "an intent or an audit record of the server holds {planted}: {row}"); } }
+    let audited = audits(&db, &administrator).await;
+    assert!(audited.iter().all(|record| record.0 == server.actor() && record.2.is_none() && record.4.is_some()), "{audited:?}");
+}
+
+// The joining with the ledger of the review of pull request 50: a change of the server fits the engine's ledger by the
+// rule of an organization's change. Which operations are resolved is read from the server's intents; an engine
+// without room defers a change of the server before it changes anything; what Mail's tables hold unsettled is what
+// a restart seeds; and an operation the engine forgot is taken again only on the word of Mail's tables.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_of_the_server_is_resolved_deferred_and_taken_again_by_the_ledgers_rule_hosting() {
+    let (db, sealer) = (database().await, sealer());
+    let _turn = server_turn(&db).await;
+    let engine = Lagging { inner: Double::keeping(2), tables: Some(db.clone()), ..Lagging::new() };
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let administrator = server.organization().to_owned();
+    let ids = || async { sqlx::query_scalar::<_, Uuid>("SELECT id FROM hosting_server_intent WHERE administrator=$1 ORDER BY revision").bind(&administrator).fetch_all(&db).await.expect("the server's intents") };
+    let replayed = |id: Uuid| { let db = db.clone(); async move {
+        let row: ServerIntentRow = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i WHERE i.id=$1")).bind(id).fetch_one(&db).await.expect("the server's intent");
+        ServerChecked::replayed(&server_intent_of(row).expect("an intent of the server"))
+    } };
+    let engine_revision = || async { engine.inner.status(Reach::Server(server.proof())).await.unwrap().active_revision };
+    let [one, two] = others(hosting.sensitivity(&server).await.unwrap());
+    let (first_list, second_list) = (vec!["planted-first@blocked-server.test".to_owned()], vec!["planted-second@blocked-server.test".to_owned()]);
+
+    // Two changes of the server fill the ledger. Nobody told the engine that they are settled; Mail's tables say so.
+    let set = hosting.sensitivity_set(&server, one).await.expect("the sensitivity");
+    assert_eq!(hosting.blocked_server_set(&server, &first_list).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    let two_first = ids().await;
+    assert_eq!((two_first.len(), engine.inner.unresolved()), (2, two_first.clone()));
+    assert_eq!(settled_for_good(&db, &two_first).await, two_first, "an acknowledged intent of the server whose revision is in force is resolved");
+
+    // No room: the third change is committed in Mail, the engine defers it before it changes anything, and the
+    // intent stays. It is not resolved, and it is what a restart of an adapter that reads Mail's tables seeds.
+    let before = engine_revision().await;
+    assert_eq!(hosting.sensitivity_set(&server, two).await, Ok(Changed { revision: set.revision + 2, state: RevisionState::Pending }));
+    let third = ids().await[2];
+    assert_eq!(server_intents(&db, &administrator).await.pop(), Some((number_signed(set.revision + 2), "hosting.sensitivity.set".to_owned(), "pending".to_owned(), true, 1)), "the engine was asked once and said not now");
+    assert_eq!((engine_revision().await, engine.inner.server_values(), engine.inner.kept()), (before, (Some(one), first_list.clone()), two_first.clone()), "a deferred change of the server changed the engine");
+    assert_eq!(hosting.reconcile_server().await, Ok(1));
+    assert_eq!(settled_for_good(&db, &[third]).await, Vec::<Uuid>::new(), "an intent of the server that is not settled is not resolved");
+    let resumed = held(&db).await.expect("what Mail holds").resumed;
+    assert_eq!(resumed.iter().map(|intended| intended.id).collect::<Vec<_>>(), [third]);
+    let mut ledger = crate::engine::Ledger::keeping(1);
+    ledger.seed_server(resumed[0], ());
+    let again = replayed(third).await;
+    assert_eq!((ledger.admit_server(&again), ledger.seen_server(&again)), (Ok(()), Ok(Some(&()))));
+    assert_eq!(ledger.admit_server(&ServerChecked::operating(server.actor(), Intended { id: Uuid::new_v4(), content: [1; 32] })), Err(Refusal::Deferred));
+    assert_eq!(settled_for_good(&db, &ledger.unresolved()).await, Vec::<Uuid>::new());
+
+    // The engine learns what Mail's tables resolve, as Engine A's adapter reads it: the change is taken in the
+    // place of the oldest, and is resolved in its turn once it is in force.
+    engine.inner.resolve(&settled_for_good(&db, &engine.inner.unresolved()).await);
+    assert_eq!(hosting.reconcile_server().await, Ok(0));
+    assert_eq!((engine.inner.server_values().0, engine.inner.kept(), engine.inner.unresolved()), (Some(two), vec![two_first[1], third], vec![third]));
+    assert_eq!(settled_for_good(&db, &[third]).await, [third]);
+
+    // The engine takes a fourth change and does not put it in force. Mail holds it as acknowledged and pending, so it
+    // is not resolved and Mail will ask for it again.
+    engine.pending.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.blocked_server_set(&server, &second_list).await, Ok(Changed { revision: set.revision + 3, state: RevisionState::Pending }));
+    engine.pending.store(false, Ordering::SeqCst);
+    let fourth = ids().await[3];
+    let asked_again = replayed(fourth).await;
+    assert_eq!((settled_for_good(&db, &[third, fourth]).await, engine.inner.kept()), (vec![third], vec![third, fourth]));
+    assert_eq!(replayable_server(&db, &asked_again).await.ok(), Some(true));
+    // The tables decide, not the caller: other content under that identifier, an intent in force, or an unknown one, is not taken again.
+    assert_eq!(replayable_server(&db, &ServerChecked::operating(server.actor(), Intended { content: [9; 32], ..asked_again.intended().unwrap() })).await.ok(), Some(false));
+    assert_eq!(replayable_server(&db, &replayed(third).await).await.ok(), Some(false));
+    assert_eq!(replayable_server(&db, &ServerChecked::operating(server.actor(), Intended { id: Uuid::new_v4(), content: [9; 32] })).await.ok(), Some(false));
+    assert_eq!(replayable_server(&db, server.proof()).await.ok(), Some(false), "a proof that names no operation");
+
+    // The engine forgets the fourth (as an adapter that starts does: it seeds only unsettled intents), and two changes
+    // of an organization fill its ledger and move it on.
+    engine.inner.resolve(&[third, fourth]);
+    let beside = organization(&db, "example.test").await;
+    hosting.domain_add(&beside.who, &beside.domain).await.expect("an organization's change");
+    hosting.domain_verify(&beside.who, &DnsProof::synthetic(&beside.domain)).await.expect("another");
+    let others_kept = operations(&db, &beside.name).await;
+    assert_eq!((engine.inner.kept(), engine.inner.unresolved()), (others_kept.clone(), others_kept.clone()), "the engine still keeps the server's operation");
+    // By its ledger alone the engine would take the repetition for a new change, and has no room for one.
+    let entries = [Entry::parse(&second_list[0]).unwrap()];
+    assert_eq!(engine.inner.blocked_senders_set(Blocked::Server(&asked_again), &entries).await.err(), Some(Refusal::Deferred));
+    // The reconciler asks again. The engine reads in Mail's tables that it applied this operation: it is kept again,
+    // beyond the bound, answered as applied with the revision the engine runs, and no revision is made for it.
+    let moved = engine_revision().await;
+    assert_eq!(hosting.reconcile_server().await, Ok(0));
+    assert_eq!((server_recorded(&db, set.revision + 3).await, engine_revision().await), (("active".to_owned(), Some(number_signed(moved))), moved));
+    assert_eq!((engine.inner.kept(), engine.inner.server_values()), ([others_kept, vec![fourth]].concat(), (Some(two), second_list.clone())));
+    assert_eq!(settled_for_good(&db, &[fourth]).await, [fourth], "in force, it is resolved");
+    assert_eq!((hosting.sensitivity(&server).await.unwrap(), hosting.blocked_server(&server).await.unwrap()), (two, second_list));
+}
+
+/// What the engine refuses of the server's own values is taken back: the value as it was before the change, the
+/// server's revision refused and never in force, the intent closed and an audit record. On the first question and on
+/// a replay alike.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_of_the_server_that_the_engine_refuses_is_taken_back_hosting() {
+    let (db, sealer, double) = (database().await, sealer(), Double::new());
+    let _turn = server_turn(&db).await;
+    let hosting = Hosting::new(&db, Some(&double), &sealer);
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let administrator = server.organization().to_owned();
+    let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    let (kept_list, other_list) = (list(&["planted-kept@blocked-server.test", "kept.test"]), list(&["planted-other@blocked-server.test"]));
+    let mail = || async { (hosting.sensitivity(&server).await.unwrap(), hosting.blocked_server(&server).await.unwrap()) };
+    let content = || async { sqlx::query_scalar::<_, Vec<u8>>("SELECT content_hash FROM hosting_server_revision ORDER BY revision DESC LIMIT 1").fetch_one(&db).await.unwrap() };
+    let [kept, other] = others(hosting.sensitivity(&server).await.unwrap());
+    // Values that the engine holds and Mail's tables hold.
+    let listed = hosting.blocked_server_set(&server, &kept_list).await.expect("the server's list");
+    let set = hosting.sensitivity_set(&server, kept).await.expect("the sensitivity");
+    assert_eq!((listed.state, set.state, set.revision), (RevisionState::Active, RevisionState::Active, listed.revision + 1));
+    let (held, hash, engine_held) = (mail().await, content().await, double.server_values());
+    assert_eq!((held.clone(), engine_held.clone()), ((kept, kept_list.clone()), (Some(kept), kept_list.clone())));
+
+    // An engine that can not do either: Mail had committed each change before it asked, and takes it back.
+    let unable = Double::without(&[Operation::Spam, Operation::BlockedSenders]);
+    let refusing = Hosting::new(&db, Some(&unable), &sealer);
+    assert_eq!(refusing.sensitivity_set(&server, other).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(refusing.blocked_server_set(&server, &other_list).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(refusing.blocked_server_set(&server, &[]).await, Err(because(Refusal::Unsupported)), "an empty list in place of one that holds entries");
+    assert_eq!(mail().await, held, "a change of the server that the engine refused was not taken back");
+    let r = set.revision;
+    let intent = |revision: u64, operation: &str, state: &str, attempts: i32| (number_signed(revision), operation.to_owned(), state.to_owned(), false, attempts);
+    assert_eq!(server_intents(&db, &administrator).await[2..], [intent(r + 1, "hosting.sensitivity.set", "refused", 1), intent(r + 2, "hosting.blocked.server.set", "refused", 1),
+        intent(r + 3, "hosting.blocked.server.set", "refused", 1)]);
+    for revision in r + 1..=r + 3 { assert_eq!(server_recorded(&db, revision).await, ("refused".to_owned(), None), "revision {revision}"); }
+    let record = |action: &str, outcome: &str, revision: u64| (server.actor(), action.to_owned(), None, outcome.to_owned(), Some(number_signed(revision)));
+    assert_eq!(audits(&db, &administrator).await[4..], [record("hosting.sensitivity.set", "intent", r + 1), record("hosting.sensitivity.set", "refused", r + 1),
+        record("hosting.blocked.server.set", "intent", r + 2), record("hosting.blocked.server.set", "refused", r + 2),
+        record("hosting.blocked.server.set", "intent", r + 3), record("hosting.blocked.server.set", "refused", r + 3)]);
+    let before_rows = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hosting_server_intent_before").fetch_one(&db).await.unwrap() };
+    assert_eq!(before_rows().await, 0, "the value before a refused change is still kept");
+    assert_eq!(double.server_values(), engine_held);
+
+    // The same on a replay: the service dies after it committed the change, and the engine refuses it when the
+    // reconciler asks. Until then Mail holds the new value as a target; then the value before is there again.
+    refusing.breaking(Some(Step::AfterIntent));
+    assert_eq!(refusing.sensitivity_set(&server, other).await, Err(because(Refusal::Unavailable)));
+    refusing.breaking(None);
+    assert_eq!((mail().await.0, server_recorded(&db, r + 4).await.0, before_rows().await), (other, "target".to_owned(), 1));
+    assert_eq!(refusing.reconcile_server().await, Ok(0));
+    assert_eq!((mail().await, server_recorded(&db, r + 4).await, before_rows().await), (held.clone(), ("refused".to_owned(), None), 0));
+    assert_eq!(server_intents(&db, &administrator).await.pop(), Some(intent(r + 4, "hosting.sensitivity.set", "refused", 1)));
+    let settled = server_snapshot(&db, &administrator).await;
+    assert_eq!(refusing.reconcile_server().await, Ok(0));
+    assert_eq!(server_snapshot(&db, &administrator).await, settled, "a second run did something");
+    // And a list, refused on the replay after the answer of the first question was never recorded.
+    refusing.breaking(Some(Step::AfterEngine));
+    assert_eq!(refusing.blocked_server_set(&server, &other_list).await, Err(because(Refusal::Unavailable)));
+    refusing.breaking(None);
+    assert_eq!((mail().await.1, server_intents(&db, &administrator).await.pop()), (other_list.clone(), Some((number_signed(r + 5), "hosting.blocked.server.set".to_owned(), "pending".to_owned(), true, 1))));
+    assert_eq!(refusing.reconcile_server().await, Ok(0));
+    assert_eq!((mail().await, server_recorded(&db, r + 5).await, before_rows().await), (held.clone(), ("refused".to_owned(), None), 0));
+
+    // No refused revision was ever in force, the engine that can was never asked for any of them, and the next
+    // change of the server is the server's next revision, in force, from the values that were put back.
+    let in_force: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_server_revision WHERE revision>$1 AND (activated_at IS NOT NULL OR engine_revision IS NOT NULL)").bind(number_signed(r)).fetch_one(&db).await.unwrap();
+    assert_eq!((in_force, double.server_values()), (0, engine_held));
+    assert_eq!(hosting.blocked_server_set(&server, &kept_list).await, Ok(Changed { revision: r + 6, state: RevisionState::Active }));
+    assert_eq!((mail().await, content().await), (held, hash), "the values put back are not the values before the refused changes");
+    for row in sqlx::query_scalar::<_, String>("SELECT to_jsonb(t)::text FROM mail_audit t WHERE organization=$1").bind(&administrator).fetch_all(&db).await.unwrap() {
+        for planted in ["planted-", "kept.test", "\"low\"", "\"medium\"", "\"high\""] { assert!(!row.contains(planted), "an audit record of the server holds {planted}: {row}"); }
+    }
+}
+
+// An engine's definite refusal and an ambiguous one, for the server and for an organization (PRD 0093, piece 8c-5).
+// Engine A answers "invalid" for a revision that a program's checker refused before anything was switched, and
+// "unavailable" when it can not say. The first is taken back and holds nothing back; the second keeps the intent, and
+// the next change waits, until the engine gives a definite answer.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_definite_refusal_is_taken_back_and_an_ambiguous_one_keeps_the_intent_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let _turn = server_turn(&db).await;
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let answers = |refusal: Option<Refusal>| *engine.refuse.lock().unwrap() = refusal;
+    let outcomes = |name: String, from: usize| { let db = db.clone(); async move { audits(&db, &name).await[from..].iter().map(|record| record.3.clone()).collect::<Vec<_>>() } };
+
+    // The server.
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let administrator = server.organization().to_owned();
+    let mail = || async { (hosting.sensitivity(&server).await.unwrap(), hosting.blocked_server(&server).await.unwrap()) };
+    let last = || async { server_intents(&db, &administrator).await.pop().map(|intent| (intent.2, intent.3, intent.4)).unwrap() };
+    let start = mail().await;
+    let [one, two] = others(start.0);
+    let list = vec!["planted-definite@blocked-server.test".to_owned()];
+    // Definite, on the first question: refused to the administrator, the value before in Mail's tables, the intent
+    // closed with one question counted, the revision refused, two audit records.
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.sensitivity_set(&server, one).await, Err(because(Refusal::Invalid)));
+    let refused: i64 = sqlx::query_scalar("SELECT coalesce((SELECT max(revision) FROM hosting_server_revision), 0)").fetch_one(&db).await.unwrap();
+    assert_eq!((mail().await, last().await, server_recorded(&db, number(refused)).await), (start.clone(), ("refused".to_owned(), false, 1), ("refused".to_owned(), None)));
+    assert_eq!(outcomes(administrator.clone(), 0).await, ["intent", "refused"]);
+    // It holds nothing back: the next change of the server is asked for at once, and is in force.
+    answers(None);
+    assert_eq!(hosting.blocked_server_set(&server, &list).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    // Ambiguous ("unavailable", then "not now"): the administrator is told pending, Mail holds the value as a target
+    // and the intent, the next change waits and writes nothing, and the reconciler leaves it so.
+    answers(Some(Refusal::Unavailable));
+    let pending = hosting.sensitivity_set(&server, two).await.expect("committed, and not told");
+    assert_eq!((pending.state, mail().await, last().await), (RevisionState::Pending, (two, list.clone()), ("pending".to_owned(), true, 0)));
+    assert_eq!(hosting.blocked_server_set(&server, &[]).await, Err(because(Refusal::Deferred)));
+    answers(Some(Refusal::Deferred));
+    assert_eq!(hosting.reconcile_server().await, Ok(1));
+    assert_eq!((mail().await, last().await, server_recorded(&db, pending.revision).await), ((two, list.clone()), ("pending".to_owned(), true, 1), ("target".to_owned(), None)));
+    assert_eq!(outcomes(administrator.clone(), 4).await, ["intent", "deferred"]);
+    // The engine's definite answer comes on a later question: taken back then, and the next change goes through.
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.reconcile_server().await, Ok(0));
+    assert_eq!((mail().await, last().await, server_recorded(&db, pending.revision).await), ((start.0, list.clone()), ("refused".to_owned(), false, 2), ("refused".to_owned(), None)));
+    assert_eq!(outcomes(administrator.clone(), 4).await, ["intent", "deferred", "refused"]);
+    answers(None);
+    assert_eq!(hosting.sensitivity_set(&server, two).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    assert_eq!((mail().await, engine.inner.server_values()), ((two, list.clone()), (Some(two), list.clone())), "the engine holds something of a refused change, or not what Mail holds");
+
+    // An organization.
+    let first = organization(&db, "example.test").await;
+    hosted(&hosting, &first, "olivia").await;
+    let held = || async { hosting.blocked_organization(&first.who).await.unwrap() };
+    let last = || async { intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.3, intent.4)).unwrap() };
+    let state = || async { recorded(&db, &first.name).await.pop().map(|revision| revision.1).unwrap() };
+    let before = audits(&db, &first.name).await.len();
+    let (kept, other) = (vec!["planted-kept@blocked.test".to_owned()], vec!["planted-other@blocked.test".to_owned()]);
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &kept).await, Err(because(Refusal::Invalid)));
+    assert_eq!((held().await, last().await, state().await), (Vec::<String>::new(), ("refused".to_owned(), false, 1), "refused".to_owned()));
+    assert_eq!(outcomes(first.name.clone(), before).await, ["intent", "refused"]);
+    answers(None);
+    assert_eq!(hosting.blocked_organization_set(&first.who, &kept).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    answers(Some(Refusal::Unavailable));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &other).await.map(|changed| changed.state), Ok(RevisionState::Pending));
+    assert_eq!((held().await, last().await, state().await), (other.clone(), ("pending".to_owned(), true, 0), "target".to_owned()));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &[]).await, Err(because(Refusal::Deferred)));
+    answers(Some(Refusal::Deferred));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!((held().await, last().await, state().await), (other.clone(), ("pending".to_owned(), true, 1), "target".to_owned()));
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((held().await, last().await, state().await), (kept.clone(), ("refused".to_owned(), false, 2), "refused".to_owned()));
+    answers(None);
+    assert_eq!(hosting.blocked_organization_set(&first.who, &other).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    assert_eq!(held().await, other);
 }
