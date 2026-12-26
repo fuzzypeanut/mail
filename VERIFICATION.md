@@ -485,6 +485,16 @@ Not run: `bash tests/engine-a.sh` and anything under `tests/engine-a/` (so nothi
 
 **The live case `a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one` (`src/engine/a/live.rs`, run by `tests/engine-a.sh` after the burst cases) has no local result. It compiles and nothing more is known of it.** It is the only test of `EngineA::room` and `EngineA::known`. `bash tests/engine-a.sh` was started once by mistake while this section was written (a quoting error in a shell command), ended by itself within three minutes while another run held the test network, and its output was not kept: it is evidence of nothing. Also not run: the browser and performance suites, `tests/engine-render.sh`, `tools/licenses.sh` (no dependency changed), the Release workflow, anything on ARM64.
 
+**The third push for that review (2026-12-26): what an operator is told, and settled withdrawals leaving the ledger at once.** On commit `3acfb9e`:
+
+| Check | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0. Mail's unit tests: 87 passed, 36 ignored; the agent's: 10 passed. Two attempts before it failed at compile errors of this change. |
+| `bash tests/compat.sh pinned service` | exit 0, 186 lines of PASS, among them the hosting state line, which `tests/run.sh` prints only when all twenty PostgreSQL tests ran and passed. |
+| `bash tests/engine.sh`, `bash tests/parity.sh --no-reproduce`, `bash tests/dco.sh` | each exit 0 (21, 6 and 3 lines of PASS). |
+
+Then `feat/0093-lease` at `b079072` was merged (the agent and its lock only; commit `9c8b63a`), and on the merge: `docker build --target test .` exit 0 (87 passed, 36 ignored; the agent's 11 passed), `bash tests/engine.sh` exit 0 (21 lines of PASS), `bash tests/parity.sh --no-reproduce` exit 0 (6). The service suite was not run again on the merge. Not run, as before: `bash tests/engine-a.sh` and with it the live case, the browser and performance suites, `tests/engine-render.sh`, `tools/licenses.sh`, the Release workflow, anything on ARM64.
+
 While this was written, six planted defects were each caught by one of these tests: a diagnosis and a mailbox looked up without the organization, a revocation counted as confirmed without the engine, a second audit record, an engine's "active" believed without its status, and a change written outside the transaction before the engine was asked (that one made the run hang, and was stopped by hand, instead of failing an assertion).
 
 **Not verified.**
