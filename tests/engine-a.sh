@@ -46,10 +46,11 @@ senders=$work/senders.txt
 cat "$(dirname "$accounts")/senders.txt" >"$senders" 2>/dev/null || : >"$senders"
 export ENGINE_A_ID=$id ENGINE_A_STATE=$work/state ENGINE_A_ACCOUNTS=$accounts ENGINE_A_SENDERS=$senders
 user="$(id -u):$(id -g)"
-started= flusher=
+started= flusher= requests=
 cleanup() {
   code=$?
   [ -z "$flusher" ] || kill "$flusher" 2>/dev/null || true
+  [ -z "$requests" ] || kill "$requests" 2>/dev/null || true
   if [ -n "$started" ] && [ "$code" != 0 ]; then bash "$harness" logs 30 2>&1 | grep -v 'no score registered' | tail -120 >&2 || true; fi
   if [ -n "$keep" ]; then
     echo "KEPT the harness is still up. Stop it with: ENGINE_A_ID=$id ENGINE_A_STATE=$work/state bash $harness down && rm -rf $work"
@@ -175,6 +176,10 @@ if [ -n "$measure" ]; then
   bash tests/engine-a/measure.sh
   smoke receive-in-each-organization reply-reaches-the-peer-signed >/dev/null
 fi
+# E-29 without Mail: every program runs under a lease, which the harness's keeper renews in the place of Mail.
+bash tests/engine-a/lease.sh
+smoke receive-in-each-organization >/dev/null
+left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the lease cases"
 
 # Piece 8c: Mail's own adapter drives the engine through the agents. From here on the revision in force is one Mail
 # rendered and the agents staged; the revision the harness restored at the start (revision 0) is replaced.
@@ -193,36 +198,53 @@ found = json.load(open("/live/" + sys.argv[1] + ".json"))
 for key in sys.argv[2:]: found = found[int(key)] if isinstance(found, list) else found[key]
 print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 }
+# What a live case can not do itself it asks of the harness by leaving a file: kill-PART (SIGKILL of a workload, the
+# agent and its program together, and its start), partition-PART and heal-PART (PART, or mail, leaves the test network
+# and joins it again). This loop does it, writes down when it had done it, and takes the file away.
+mkdir -p "$work/state/out/live"
+(
+  while :; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-*; do
+      [ -e "$request" ] || continue
+      name=$(basename "$request")
+      case $name in
+        kill-*) bash "$harness" kill "${name#kill-}" agents ;;
+        partition-*) bash "$harness" partition "${name#partition-}" ;;
+        heal-*) bash "$harness" heal "${name#heal-}" ;;
+      esac >>"$work/state/out/live-requests.txt" 2>&1 || echo "FAIL $name" >>"$work/state/out/live-requests.txt"
+      date +%s.%N >"$work/state/out/live/done-$name"
+      rm -f "$request"
+    done
+    sleep 0.05
+  done
+) &
+requests=$!
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
 live a_revision_the_checker_refuses_is_not_switched
 echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
 echo "PASS a revision that every program would take, with a setting outside the rendering allow-list, was refused by Mail itself before any agent was asked, and nothing of it was staged (E-4): $(value unlisted)"
 live revocation_ends_an_open_session_within_the_bound
-echo "PASS revoking a credential, and disabling a mailbox, ended two open IMAP sessions (one in IDLE) and refused a new sign-in within 5 seconds, measured from the request: $(value revocation); the confirmation Mail recorded is what the store's agent reported afterwards (E-16, E-8)"
+echo "PASS revoking a credential, and disabling a mailbox, ended two open IMAP sessions (one in IDLE) within 5 seconds of the request, and no sign-in that began later than that was taken (the sessions and a sign-in every 200 ms were watched beside the request, from the moment it was asked; confirmedMs is when Mail had the engine's confirmation, which E-16 does not hold to the 5 seconds): $(value revocation); the confirmation Mail recorded is what the store's agent reported afterwards (E-16, E-8)"
 live a_stalled_receive_and_submit_do_not_delay_a_revocation
-echo "PASS with a receive and a submit of the adapter stalled in sessions with a transport that never answers, a revocation still ended the open session and refused a new sign-in within 5 seconds, confirmed by the engine: $(value stalled) (the adapter holds no lock a revocation needs while it talks to the transport)"
-# E-7: the live case asks for an agent to be killed by leaving a file; this loop kills that workload (SIGKILL, the
-# agent and its program together) and starts it again, then takes the file away.
-mkdir -p "$work/state/out/live"
-(
-  while :; do
-    for part in transport store filter; do
-      if [ -e "$work/state/out/live/kill-$part" ]; then
-        bash "$harness" kill "$part" >>"$work/state/out/live-kills.txt" 2>&1 || echo "FAIL kill $part" >>"$work/state/out/live-kills.txt"
-        rm -f "$work/state/out/live/kill-$part"
-      fi
-    done
-    sleep 0.2
-  done
-) &
-flusher=$!
+echo "PASS with a receive and a submit of the adapter stalled in sessions with a transport that never answers, a revocation still ended the open session within 5 seconds of the request, no sign-in that began later than that was taken, and the engine confirmed it (the sessions and a sign-in every 200 ms were watched beside the request, from the moment it was asked; confirmedMs is when Mail had the engine's confirmation, which E-16 does not hold to the 5 seconds): $(value stalled) (the adapter holds no lock a revocation needs while it talks to the transport)"
+# Finding C, the rest: a revocation takes its turn from a change that holds the adapter.
+live a_revocation_takes_its_turn_from_a_change_that_is_being_staged
+echo "PASS a revocation that arrived while another change held the adapter, 12 seconds from being staged, was not answered as unconfirmed because of it: the change gave way and was deferred, the open session was over within 5 seconds of the request and no sign-in that began later than that was taken, the engine confirmed the revocation, and the change was made when it was asked again (the sessions and a sign-in every 200 ms were watched beside the request, from the moment it was asked; confirmedMs is when Mail had the engine's confirmation, which E-16 does not hold to the 5 seconds): $(value turn) (E-16; review of PR 46, finding C)"
+# E-29, E-16 with Mail cut off the test network, and E-28 with one workload cut off in the middle of a rollout. A
+# probe beside the engine asks for work the whole time (tests/engine-a/probe.py).
+bash "$harness" probe start partition probe-account-partition.json
+live an_engine_that_can_not_hear_mail_takes_no_work_and_comes_back_with_the_revision_in_force
+bash "$harness" probe stop partition
+echo "PASS with Mail's container cut off the test network, so that no agent heard Mail: within 5 seconds of the cut the store took no sign-in, the open session was over and the transport greeted nobody; each program was stopped once; a credential revoked during the cut was owed, and with the network back Mail renewed nothing and no program ran, for longer than a lease, and a renewal of another revision started none; the engine came back only when the revocation was asked again and the revision without the credential was in force, and from 5 seconds after the cut to the end the probe's sign-ins with the revoked credential were never taken: $(value partition) (E-29, E-16)"
+bash "$harness" probe start partial probe-account-partial.json
+live a_rollout_that_reaches_only_some_programs_defers_the_whole_server_until_it_is_complete
+bash "$harness" probe stop partial
+echo "PASS a rollout that reached one program (the filter cut off the test network) and one that reached two (the transport cut off): Mail reported the revision as pending and renewed nothing, deferred the mail it was handed, and within 5 seconds of the first program's switch no program took work; with the workload back Mail put the revision in force everywhere by itself, and every deferred message was delivered: $(value partial) (E-28, E-8: deferral for the whole server, the restrictive reading)"
+# E-7: the live case asks for an agent to be killed by leaving a file (kill-PART, above).
 live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
-kill "$flusher" 2>/dev/null || true
-wait "$flusher" 2>/dev/null || true
-flusher=
-if grep -q '^FAIL' "$work/state/out/live-kills.txt" 2>/dev/null; then fail "a workload could not be killed and started again"; fi
-echo "PASS each of the three agents was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills): every workload came back running one whole revision, the one before or the new one, and said which, and Mail put the new revision in force everywhere by pushing it again: $(value killed)"
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS each of the three agents was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills): every workload came back holding one whole revision, the one before or the new one, said which, and ran no program without a lease; Mail put the new revision in force everywhere by pushing it again: $(value killed)"
 contract_fails=${ENGINE_A_CONTRACT_FAILS-$(cat tests/engine-a/contract-fails.txt | grep -v '^#' | paste -sd'|')}
 live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
 echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); failed: $(value contract failed)"
@@ -233,12 +255,15 @@ echo "PASS a switch makes a program read its configuration again only when its o
 ( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live a_switch_during_a_delivery_burst_loses_no_acknowledged_mail
-echo "PASS revisions that change the filter's part were switched while mail kept arriving: $(value burst) (the store was not made to read its configuration again; no acknowledged message is missing and none is in the mailbox twice)"
+echo "PASS revisions that change the filter's part were switched while mail kept arriving: $(value burst) (the store was not made to read its configuration again; no acknowledged message is missing and none is in the mailbox twice; lapses: no program was stopped for its lease while Mail renewed, E-29)"
 live a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail
 echo "PASS mailboxes were added while mail kept arriving, so the store read its part again each time: $(value burst-store) (no acknowledged message is missing; deliveredTwice counts messages the store kept and then answered with a temporary error while it reloaded, which the transport delivered again: reported, not refused; PRD 0093 records the measured rate)"
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
+kill "$requests" 2>/dev/null || true
+wait "$requests" 2>/dev/null || true
+requests=
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the live cases"
 bash "$harness" staged 3
 bash "$harness" kill all
