@@ -355,6 +355,22 @@ Harness only, as before. No verb was added to the agent; hardening.json, the Net
 
 **First-slice steps.** As the section above, with the settings of step 1 now kept across a restart. Step 5 does not pass for the test pattern. Steps 4 and 8 are not closed.
 
+## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
+
+Provisional and in the harness only. What was built, the defects found on the way, every measured number, the limits and the owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-3". Linux AMD64 only.
+
+Run on 2026-12-26 on the head of this piece:
+
+| Check | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0. Mail's unit tests: 79 passed, 32 ignored (they need PostgreSQL or the harness). The agent's: 9 passed, among them the lease (a program that ignores the request to stop, with a worker in a session of its own), and a lease that is over during a switch. |
+| `bash tests/engine.sh`, `bash tests/engine-render.sh`, `bash tests/parity.sh --no-reproduce` | each exit 0, on the final tree: the agent's two source hashes in `parity/engine-images.json` are the ones of its sources. |
+| `bash tests/engine-a.sh --helm` | exit 0, 74 lines of PASS: the smoke cases, the lease cases without Mail (`tests/engine-a/lease.sh`), the live cases of Mail's adapter with the lease, and the K3s leg. One complete run. Six earlier runs of this piece failed, each at a defect or a test error that the PRD lists. |
+
+Not run for this piece: `tests/compat.sh`, the browser tests, `tools/licenses.sh` (no dependency changed), the Release workflow, anything on ARM64.
+
+What the run does not show is in the PRD under "Requirements now (8c-3)" and "Limits": an agent paused during a settings change or a revocation, Mail's adapter on K3s, sessions that fetch or append, and whether a store that runs between the 5 seconds and Mail's confirmation is acceptable.
+
 ## Engine A renderer: review findings (PRD 0093, order step 8, 2026-12-25)
 
 Renderer, its fixtures, the allow-list, the reader of rendered revisions and harness test code. Nothing is deployed outside the harness. The findings, the known differences and the owner question are in the [PRD](prds/Todo/0093-mail-hosting-engines.md#order), step 8, "Review of the renderer". All of it is provisional.
