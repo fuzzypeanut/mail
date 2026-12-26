@@ -788,6 +788,10 @@ impl<'a> Hosting<'a> {
         sqlx::query("UPDATE hosting_intent SET outstanding=true, attempts=attempts+1 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id).execute(self.db).await?;
         let answer = if intent.kind == Kind::CredentialIssue { self.issue(engine, &checked, intent, secret).await } else { self.ask(engine, &checked, intent).await };
         self.reached(Step::AfterEngine)?;
+        // `attempts` counts the questions that were put to the engine. It is counted before the question, so that a
+        // question whose answer Mail never recorded is counted, and taken back when the engine answers that it could
+        // not be reached. `outstanding` is not taken back: the engine may have the change.
+        if answer.as_ref().err() == Some(&Refusal::Unavailable) { self.unasked(&intent.organization, intent.id).await?; }
         let change = match answer {
             Ok(change) => change,
             Err(refusal) if intent.kind == Kind::CredentialIssue => return self.withdraw(engine, &checked, intent, refusal).await,
@@ -824,6 +828,12 @@ impl<'a> Hosting<'a> {
         self.reached(Step::AcknowledgementCommit)?;
         tx.commit().await?;
         Ok(if active { Settled::Active } else { Settled::Pending })
+    }
+
+    /// The engine answered that it could not be reached: the question counted for this intent was not put (`settle`).
+    async fn unasked(&self, organization: &str, intent: Uuid) -> Result<(), Refused> {
+        sqlx::query("UPDATE hosting_intent SET attempts=attempts-1 WHERE organization=$1 AND id=$2 AND attempts>0").bind(organization).bind(intent).execute(self.db).await?;
+        Ok(())
     }
 
     /// The engine refused a change that Mail's tables allowed. Mail takes it back: the rows as they were, the revision
@@ -896,6 +906,7 @@ impl<'a> Hosting<'a> {
             .bind(&intent.organization).bind(intent.target).bind(Kind::CredentialIssue.action()).fetch_one(self.db).await?;
         let answer = engine.credential_revoke(checked, MailboxId(mailbox), CredentialId(intent.target)).await;
         self.reached(Step::AfterEngine)?;
+        if answer.as_ref().err() == Some(&Refusal::Unavailable) { self.unasked(&intent.organization, intent.id).await?; }
         let (confirmed, answered) = match answer {
             // The engine's own evidence, and the only kind that confirms a credential someone held: it refuses the
             // sign-in and no session is left. An engine asked again for a revocation it applied answers this again
@@ -948,11 +959,17 @@ impl<'a> Hosting<'a> {
     }
 
     /// Asks the engine once more for a change it acknowledged and that is not proven in force, and records the
-    /// generation it answers with now. Whatever else it answers changes nothing: the change stays acknowledged and
-    /// pending. The caller holds `SETTLING`.
-    async fn again(&self, engine: &dyn Engine, intent: &Intent) -> Result<(), Refused> {
+    /// generation it answers with now. Whatever else it answers changes nothing in Mail's tables: the change stays
+    /// acknowledged and pending. An engine that can not be reached or says "not now" is asked the next time. Any other
+    /// refusal is the answer (`Some`): the engine denies a change it acknowledged, and the reconciler reports it.
+    /// The caller holds `SETTLING`.
+    async fn again(&self, engine: &dyn Engine, intent: &Intent) -> Result<Option<Refusal>, Refused> {
         let checked = Checked::replayed(intent);
-        let Ok(change) = self.ask(engine, &checked, intent).await else { return Ok(()) };
+        let change = match self.ask(engine, &checked, intent).await {
+            Ok(change) => change,
+            Err(Refusal::Unavailable | Refusal::Deferred) => return Ok(None),
+            Err(refusal) => return Ok(Some(refusal)),
+        };
         let generation = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation);
         let (acknowledged, active) = acknowledgement(change, generation);
         let mut tx = self.db.begin().await?;
@@ -962,16 +979,21 @@ impl<'a> Hosting<'a> {
             .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?.rows_affected();
         if recorded == 1 && active { audit(&mut *tx, &checked, intent.kind.action(), self.audited(intent).await?, "active", Some(intent.revision)).await?; }
         tx.commit().await?;
-        Ok(())
+        Ok(None)
     }
 
     /// The reconciler: replays every intent that is not settled and brings the revisions up to what the engine runs.
     /// It runs when the service starts and whenever it is asked, and running it again changes nothing more. No member
     /// asks for it: each intent was admitted by Authorization when it was committed, and is replayed as that decision.
+    /// An engine that refuses a change it had acknowledged, when asked for it again, is not passed over: every
+    /// organization is still reconciled, and the server's own intents after them, that change stays pending, and the
+    /// first such refusal is the result.
     pub async fn reconcile(&self) -> Result<Reconciled, Refused> {
-        let organizations = self.reconciled(None).await?;
+        let organizations = self.reconciled(None).await;
         // The server's own intents, which belong to no organization, after the organizations'.
-        Ok(Reconciled { remaining: organizations.remaining + self.reconciled_server().await?, ..organizations })
+        let server = self.reconciled_server().await?;
+        let organizations = organizations?;
+        Ok(Reconciled { remaining: organizations.remaining + server, ..organizations })
     }
     /// For tests, which share one database: the reconciler for the server's own values only. The server's intents
     /// that are still not settled.
@@ -982,6 +1004,7 @@ impl<'a> Hosting<'a> {
     pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciled(Some(organization)).await }
     async fn reconciled(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
         let engine = self.engine()?;
+        let mut denied = None;
         let organizations: Vec<String> = sqlx::query_scalar("SELECT organization FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)
             UNION SELECT organization FROM hosting_revision WHERE state='pending' AND ($1::text IS NULL OR organization=$1) ORDER BY 1").bind(only).fetch_all(self.db).await?;
         for organization in &organizations {
@@ -1008,9 +1031,10 @@ impl<'a> Hosting<'a> {
                 .fetch_all(&mut *tx).await?;
             tx.commit().await?;
             let _turn = SETTLING.lock().await;
-            for row in passed { self.again(engine, &intent_of(row)?).await?; }
+            for row in passed { if let Some(refusal) = self.again(engine, &intent_of(row)?).await? { denied.get_or_insert(refusal); } }
         }
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)").bind(only).fetch_one(self.db).await?;
+        if let Some(refusal) = denied { return Err(refusal.into()) }
         Ok(Reconciled { organizations: organizations.len(), remaining: number(remaining) })
     }
 
@@ -1080,6 +1104,10 @@ impl<'a> Hosting<'a> {
         sqlx::query("UPDATE hosting_server_intent SET outstanding=true, attempts=attempts+1 WHERE id=$1").bind(intent.id).execute(self.db).await?;
         let answer = self.ask_server(engine, &checked, intent).await;
         self.reached(Step::AfterEngine)?;
+        // `attempts` as for an organization's intent (`settle`): the questions that were put to the engine.
+        if answer.as_ref().err() == Some(&Refusal::Unavailable) {
+            sqlx::query("UPDATE hosting_server_intent SET attempts=attempts-1 WHERE id=$1 AND attempts>0").bind(intent.id).execute(self.db).await?;
+        }
         let (who, action) = (intent.administrator.as_str(), intent.kind.action());
         let change = match answer {
             Ok(change) => change,
@@ -1140,11 +1168,16 @@ impl<'a> Hosting<'a> {
     }
 
     /// `again` for the server: asks the engine once more for a change of the server it acknowledged and that is not
-    /// proven in force, and records the generation it answers with now. Whatever else it answers changes nothing.
-    /// The caller holds `SETTLING`.
-    async fn again_server(&self, engine: &dyn Engine, intent: &ServerIntent) -> Result<(), Refused> {
+    /// proven in force, and records the generation it answers with now. Whatever else it answers changes nothing in
+    /// Mail's tables. An engine that can not be reached or says "not now" is asked the next time. Any other refusal is
+    /// the answer (`Some`), as for an organization's change (`again`). The caller holds `SETTLING`.
+    async fn again_server(&self, engine: &dyn Engine, intent: &ServerIntent) -> Result<Option<Refusal>, Refused> {
         let checked = ServerChecked::replayed(intent);
-        let Ok(change) = self.ask_server(engine, &checked, intent).await else { return Ok(()) };
+        let change = match self.ask_server(engine, &checked, intent).await {
+            Ok(change) => change,
+            Err(Refusal::Unavailable | Refusal::Deferred) => return Ok(None),
+            Err(refusal) => return Ok(Some(refusal)),
+        };
         let generation = engine.status(Reach::Server(&checked)).await.ok().as_ref().and_then(generation);
         let (acknowledged, active) = acknowledgement(change, generation);
         let mut tx = self.db.begin().await?;
@@ -1154,7 +1187,7 @@ impl<'a> Hosting<'a> {
             .bind(if active { "active" } else { "pending" }).bind(stored(acknowledged.0)?).bind(acknowledged.1.map(|hash| hash.to_vec())).execute(&mut *tx).await?.rows_affected();
         if recorded == 1 && active { audit_of(&mut *tx, &intent.administrator, intent.actor, intent.kind.action(), None, "active", Some(intent.revision)).await?; }
         tx.commit().await?;
-        Ok(())
+        Ok(None)
     }
 
     /// The reconciler for the server's own values: replays the server's intents that are not settled and brings the
@@ -1162,6 +1195,7 @@ impl<'a> Hosting<'a> {
     /// that are still not settled.
     async fn reconciled_server(&self) -> Result<u64, Refused> {
         let engine = self.engine()?;
+        let mut denied = None;
         let unsettled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_intent WHERE state='pending')
             OR EXISTS (SELECT FROM hosting_server_revision WHERE state='pending' AND engine_hash IS NOT NULL)").fetch_one(self.db).await?;
         if unsettled {
@@ -1182,11 +1216,12 @@ impl<'a> Hosting<'a> {
                         .bind(stored(generation.0)?).fetch_all(&mut *tx).await?;
                     tx.commit().await?;
                     let _turn = SETTLING.lock().await;
-                    for row in passed { self.again_server(engine, &server_intent_of(row)?).await?; }
+                    for row in passed { if let Some(refusal) = self.again_server(engine, &server_intent_of(row)?).await? { denied.get_or_insert(refusal); } }
                 }
             }
         }
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_server_intent WHERE state='pending'").fetch_one(self.db).await?;
+        if let Some(refusal) = denied { return Err(refusal.into()) }
         Ok(number(remaining))
     }
 
@@ -1653,16 +1688,7 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
         .bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
     let unsettled_server: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i WHERE i.state='pending' ORDER BY i.revision")).fetch_all(&mut *tx).await?;
     let mut ended: Vec<(Uuid, Vec<String>)> = Vec::new();
-    for (_, id, _, operation, target, ..) in &unsettled {
-        let users: Vec<String> = match Kind::named(operation) {
-            Some(Kind::MailboxDisable | Kind::MailboxRemove) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
-                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.id=$1").bind(target).fetch_all(&mut *tx).await?,
-            Some(Kind::DomainDisable) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
-                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE d.id=$1 AND m.removed_at IS NULL ORDER BY 1").bind(target).fetch_all(&mut *tx).await?,
-            _ => Vec::new(),
-        };
-        ended.push((*id, users));
-    }
+    for (_, id, _, operation, target, ..) in &unsettled { ended.push((*id, sessions_ended(&mut tx, operation, *target).await?)); }
     tx.commit().await?;
     let mut held: Vec<Held> = Vec::new();
     let of = |held: &mut Vec<Held>, organization: &str| -> usize {
@@ -1685,6 +1711,59 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
     }
     let resumed = unsettled_server.into_iter().filter_map(|row| server_intent_of(row).ok()).map(|intent| intent.intended()).collect();
     Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed, organizations: held })
+}
+
+/// The addresses whose sessions a change that takes access away ends: the mailbox's, or those of the domain's mailboxes.
+async fn sessions_ended(db: &mut sqlx::PgConnection, operation: &str, target: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    match Kind::named(operation) {
+        Some(Kind::MailboxDisable | Kind::MailboxRemove) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+            JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.id=$1").bind(target).fetch_all(&mut *db).await,
+        Some(Kind::DomainDisable) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+            JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE d.id=$1 AND m.removed_at IS NULL ORDER BY 1").bind(target).fetch_all(&mut *db).await,
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Whether the proof's operation is one Mail's own tables hold as applied by the engine and ask for again: an intent
+/// of the proof's organization with the proof's identifier and content, acknowledged, whose revision is pending
+/// (`again`). `Some`: it is, with the addresses whose sessions it ends. An engine that forgot the operation (its
+/// ledger is bounded, and an adapter that starts seeds only unsettled intents) may take it as a repetition on this
+/// answer and on nothing the caller says. Not for a credential: Mail never asks for one again.
+/// No member asks for this: an engine's adapter does, for an operation its ledger does not hold.
+pub async fn replayable(db: &PgPool, who: &Checked) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let Some(intended) = who.intended() else { return Ok(None) };
+    let mut tx = db.begin().await?;
+    let row: Option<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent
+        JOIN hosting_revision r ON r.organization=hosting_intent.organization AND r.revision=hosting_intent.revision
+        WHERE hosting_intent.organization=$1 AND hosting_intent.id=$2 AND hosting_intent.state='acknowledged' AND r.state='pending' AND hosting_intent.operation NOT IN ($3,$4)"))
+        .bind(who.organization()).bind(intended.id).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).fetch_optional(&mut *tx).await?;
+    let Some(Ok(intent)) = row.map(intent_of) else { return Ok(None) };
+    if intent.intended() != intended { return Ok(None) }
+    let users = sessions_ended(&mut tx, intent.kind.action(), intent.target).await?;
+    tx.commit().await?;
+    Ok(Some(users))
+}
+
+/// Of the operations named, those Mail will not ask an engine for again: the intent is settled, and its revision is
+/// in force or was refused. An intent that is acknowledged while its revision is pending is asked for again
+/// (`again`), and an identifier these tables do not hold says nothing: neither is among them.
+/// No member asks for this: an engine's adapter does, for its ledger, when the ledger has no room (`engine::Ledger`).
+/// An operation of the server is resolved by the same rule, read in the server's intents and the server's revisions.
+pub async fn resolved(db: &PgPool, operations: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT i.id FROM hosting_intent i JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND r.state IN ('active','refused')
+        UNION ALL SELECT i.id FROM hosting_server_intent i JOIN hosting_server_revision s ON s.revision=i.revision
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND s.state IN ('active','refused')").bind(operations).fetch_all(db).await
+}
+
+/// `replayable` for the server: whether the server's proof's operation is one Mail's tables hold as applied by the
+/// engine and ask for again (`again_server`): an intent of the server with the proof's identifier and content,
+/// acknowledged, whose revision is pending. No member asks for this: an engine's adapter does.
+pub async fn replayable_server(db: &PgPool, who: &ServerChecked) -> Result<bool, sqlx::Error> {
+    let Some(intended) = who.intended() else { return Ok(false) };
+    let row: Option<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i JOIN hosting_server_revision s ON s.revision=i.revision
+        WHERE i.id=$1 AND i.state='acknowledged' AND s.state='pending'")).bind(intended.id).fetch_optional(db).await?;
+    Ok(row.map(server_intent_of).is_some_and(|intent| intent.is_ok_and(|intent| intent.intended() == intended)))
 }
 
 /// The revisions of an organization as `Revisions` defines them.
