@@ -209,7 +209,7 @@ hosting_ran() {
 }
 mkdir "$root/dovecot-exchange"
 chmod 0777 "$root/dovecot-exchange"
-hosting_ran 22 hosting -- --ignored --skip pinned_dovecot
+hosting_ran 23 hosting -- --ignored --skip pinned_dovecot
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
 engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd

@@ -147,13 +147,16 @@ struct Lagging { inner: Double, sessions: AtomicU32, pending: AtomicBool, held: 
     named: std::sync::Mutex<Vec<Option<crate::engine::Intended>>>,
     /// Mail's tables, for an engine that reads in them, as Engine A's adapter does, whether an operation it does not
     /// hold is one it applied and is asked for again (`replayable`). Without them the double knows only its ledger.
-    tables: Option<PgPool> }
+    tables: Option<PgPool>,
+    /// The engine answers every change with this refusal and changes nothing, as an engine does that will not have
+    /// the change (`Invalid`) or can not say (`Unavailable`, `Deferred`).
+    refuse: std::sync::Mutex<Option<Refusal>> }
 /// The content hash the test double reports for a revision of its own.
 fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
     fn new() -> Lagging {
         Lagging { inner: Double::new(), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
-            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None }
+            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default() }
     }
     fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
     fn is(&self, flag: &AtomicBool) -> bool { flag.load(Ordering::SeqCst) }
@@ -175,6 +178,7 @@ impl Lagging {
             if self.is(&self.down) { return Err(Refusal::Unavailable) }
             if let Some(who) = who { self.look(who).await }
             self.asked.fetch_add(1, Ordering::SeqCst);
+            if let Some(refusal) = *self.refuse.lock().unwrap() { return Err(refusal) }
             if let (Some(db), Some(who)) = (&self.tables, who) {
                 if replayable(db, who).await.expect("Mail's tables are read").is_some() { self.inner.readmit(who)?; }
             }
@@ -2089,4 +2093,83 @@ async fn a_change_of_the_server_that_the_engine_refuses_is_taken_back_hosting() 
     for row in sqlx::query_scalar::<_, String>("SELECT to_jsonb(t)::text FROM mail_audit t WHERE organization=$1").bind(&administrator).fetch_all(&db).await.unwrap() {
         for planted in ["planted-", "kept.test", "\"low\"", "\"medium\"", "\"high\""] { assert!(!row.contains(planted), "an audit record of the server holds {planted}: {row}"); }
     }
+}
+
+// An engine's definite refusal and an ambiguous one, for the server and for an organization (PRD 0093, piece 8c-5).
+// Engine A answers "invalid" for a revision that a program's checker refused before anything was switched, and
+// "unavailable" when it can not say. The first is taken back and holds nothing back; the second keeps the intent, and
+// the next change waits, until the engine gives a definite answer.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_definite_refusal_is_taken_back_and_an_ambiguous_one_keeps_the_intent_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let _turn = server_turn(&db).await;
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let answers = |refusal: Option<Refusal>| *engine.refuse.lock().unwrap() = refusal;
+    let outcomes = |name: String, from: usize| { let db = db.clone(); async move { audits(&db, &name).await[from..].iter().map(|record| record.3.clone()).collect::<Vec<_>>() } };
+
+    // The server.
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let administrator = server.organization().to_owned();
+    let mail = || async { (hosting.sensitivity(&server).await.unwrap(), hosting.blocked_server(&server).await.unwrap()) };
+    let last = || async { server_intents(&db, &administrator).await.pop().map(|intent| (intent.2, intent.3, intent.4)).unwrap() };
+    let start = mail().await;
+    let [one, two] = others(start.0);
+    let list = vec!["planted-definite@blocked-server.test".to_owned()];
+    // Definite, on the first question: refused to the administrator, the value before in Mail's tables, the intent
+    // closed with one question counted, the revision refused, two audit records.
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.sensitivity_set(&server, one).await, Err(because(Refusal::Invalid)));
+    let refused: i64 = sqlx::query_scalar("SELECT coalesce((SELECT max(revision) FROM hosting_server_revision), 0)").fetch_one(&db).await.unwrap();
+    assert_eq!((mail().await, last().await, server_recorded(&db, number(refused)).await), (start.clone(), ("refused".to_owned(), false, 1), ("refused".to_owned(), None)));
+    assert_eq!(outcomes(administrator.clone(), 0).await, ["intent", "refused"]);
+    // It holds nothing back: the next change of the server is asked for at once, and is in force.
+    answers(None);
+    assert_eq!(hosting.blocked_server_set(&server, &list).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    // Ambiguous ("unavailable", then "not now"): the administrator is told pending, Mail holds the value as a target
+    // and the intent, the next change waits and writes nothing, and the reconciler leaves it so.
+    answers(Some(Refusal::Unavailable));
+    let pending = hosting.sensitivity_set(&server, two).await.expect("committed, and not told");
+    assert_eq!((pending.state, mail().await, last().await), (RevisionState::Pending, (two, list.clone()), ("pending".to_owned(), true, 0)));
+    assert_eq!(hosting.blocked_server_set(&server, &[]).await, Err(because(Refusal::Deferred)));
+    answers(Some(Refusal::Deferred));
+    assert_eq!(hosting.reconcile_server().await, Ok(1));
+    assert_eq!((mail().await, last().await, server_recorded(&db, pending.revision).await), ((two, list.clone()), ("pending".to_owned(), true, 1), ("target".to_owned(), None)));
+    assert_eq!(outcomes(administrator.clone(), 4).await, ["intent", "deferred"]);
+    // The engine's definite answer comes on a later question: taken back then, and the next change goes through.
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.reconcile_server().await, Ok(0));
+    assert_eq!((mail().await, last().await, server_recorded(&db, pending.revision).await), ((start.0, list.clone()), ("refused".to_owned(), false, 2), ("refused".to_owned(), None)));
+    assert_eq!(outcomes(administrator.clone(), 4).await, ["intent", "deferred", "refused"]);
+    answers(None);
+    assert_eq!(hosting.sensitivity_set(&server, two).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    assert_eq!((mail().await, engine.inner.server_values()), ((two, list.clone()), (Some(two), list.clone())), "the engine holds something of a refused change, or not what Mail holds");
+
+    // An organization.
+    let first = organization(&db, "example.test").await;
+    hosted(&hosting, &first, "olivia").await;
+    let held = || async { hosting.blocked_organization(&first.who).await.unwrap() };
+    let last = || async { intents(&db, &first.name).await.pop().map(|intent| (intent.2, intent.3, intent.4)).unwrap() };
+    let state = || async { recorded(&db, &first.name).await.pop().map(|revision| revision.1).unwrap() };
+    let before = audits(&db, &first.name).await.len();
+    let (kept, other) = (vec!["planted-kept@blocked.test".to_owned()], vec!["planted-other@blocked.test".to_owned()]);
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &kept).await, Err(because(Refusal::Invalid)));
+    assert_eq!((held().await, last().await, state().await), (Vec::<String>::new(), ("refused".to_owned(), false, 1), "refused".to_owned()));
+    assert_eq!(outcomes(first.name.clone(), before).await, ["intent", "refused"]);
+    answers(None);
+    assert_eq!(hosting.blocked_organization_set(&first.who, &kept).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    answers(Some(Refusal::Unavailable));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &other).await.map(|changed| changed.state), Ok(RevisionState::Pending));
+    assert_eq!((held().await, last().await, state().await), (other.clone(), ("pending".to_owned(), true, 0), "target".to_owned()));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &[]).await, Err(because(Refusal::Deferred)));
+    answers(Some(Refusal::Deferred));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
+    assert_eq!((held().await, last().await, state().await), (other.clone(), ("pending".to_owned(), true, 1), "target".to_owned()));
+    answers(Some(Refusal::Invalid));
+    assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }));
+    assert_eq!((held().await, last().await, state().await), (kept.clone(), ("refused".to_owned(), false, 2), "refused".to_owned()));
+    answers(None);
+    assert_eq!(hosting.blocked_organization_set(&first.who, &other).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    assert_eq!(held().await, other);
 }

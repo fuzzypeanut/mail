@@ -8,6 +8,9 @@
 //!
 //! - A change is answered as active only when all three agents report that their programs run its revision. Otherwise
 //!   it is pending, or it was refused and the revision before is still in force everywhere (`Refusal::Unavailable`).
+//!   One refusal is the engine's definite answer to the change, and is answered as `Refusal::Invalid` so that Mail
+//!   takes the change back: the revision was refused at the staging, by Mail's own reader of the allow-list or by a
+//!   program's checker with every agent answering, before any program was asked to switch (`definite`).
 //! - While a revision is pending, a further change is deferred (`Refusal::Deferred`) until the programs agree.
 //! - Aliases and quotas are not in the first slice and answer unsupported. Submit needs the mailbox's own credential,
 //!   which only Mail's account model holds: without a `Keys` source it is unsupported too, and a diagnosis is unavailable.
@@ -45,7 +48,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use crate::{blocking, hosting, secret::Credential};
 use super::*;
-use self::{render::{CredentialHash, DomainState, LimitValues, Limits, OrganizationId, Program, RenderError, ports}, revision::{Applied, Binding}, wire::{Request, State}};
+use self::{render::{CredentialHash, DomainState, LimitValues, Limits, OrganizationId, Program, RenderError, ports}, revision::{Applied, Binding, Staged}, wire::{Request, State}};
 
 pub const NAME: &str = "engine-a";
 /// The programs of the engine image lock (parity/engine-images.json).
@@ -176,7 +179,9 @@ pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys
     transport: Option<(String, u16)>,
     /// For the live cases only: a change waits this long before it is staged, to see what a withdrawal does meanwhile.
     /// Zero otherwise.
-    stalls: std::sync::Mutex<Duration> }
+    stalls: std::sync::Mutex<Duration>,
+    #[cfg(test)]
+    spoils: std::sync::Mutex<Option<(String, String, String)>> }
 
 /// The identifier of one delivery of a message the adapter handed over: from the message's token and the recipient.
 pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
@@ -197,6 +202,19 @@ pub(crate) async fn rendered_from(db: &PgPool, deployment: &render::Deployment, 
     render::render(&model.settings(deployment, limits).map_err(refused)?).map_err(refused)
 }
 
+/// Whether a revision that was refused for good at the staging (`Staged::Refused`) is answered to the hosting layer
+/// as a refusal of the change, `Refusal::Invalid`, and not as "unavailable". Only when the model before the change is
+/// the revision in force everywhere (`alone`), so that the refused revision differs from a running one by this
+/// change only, and only for a change that takes no access away. Everything else that keeps a revision from being
+/// put in force stays "unavailable" or "deferred": an agent that was not reached, an answer that did not come, a
+/// program that did not load the revision and went back, a rollout that stopped part-way.
+fn definite(alone: bool, withdrawing: bool) -> bool { alone && !withdrawing }
+
+/// For the tests: a text in a rendered file, and what replaces it, that Mail's reader of the allow-list passes and the
+/// pinned Dovecot's checker refuses ("Invalid boolean value").
+#[cfg(test)]
+const CHECKER_REFUSES: (&str, &str, &str) = ("dovecot/dovecot.conf", "auth_allow_cleartext = no\n", "auth_allow_cleartext = perhaps\n");
+
 fn refused(error: RenderError) -> Refusal { match error { RenderError::Conflict(_) => Refusal::Conflict, RenderError::Invalid(_) | RenderError::TooLarge(_) => Refusal::Invalid } }
 
 impl EngineA {
@@ -209,7 +227,20 @@ impl EngineA {
         let seen = [(); 3].map(|_| (0, NOTHING.to_owned()));
         EngineA { binding, limits, keys, keep: keep.max(1), source: OnceLock::new(), inner: Mutex::new(Inner { ready: false,
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
-            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO) }
+            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            spoils: std::sync::Mutex::new(None) }
+    }
+    /// For the live cases: every revision rendered from here on has this text in one of its files replaced, so that
+    /// a program's own checker meets a revision it refuses. No value that Mail admits renders one.
+    #[cfg(test)]
+    fn spoil(&self, spoiling: Option<(&str, &str, &str)>) { *self.spoils.lock().expect("the spoiling") = spoiling.map(|(path, from, to)| (path.to_owned(), from.to_owned(), to.to_owned())) }
+    #[cfg(test)]
+    fn spoiled(&self, rendered: render::Revision) -> render::Revision {
+        let Some((path, from, to)) = self.spoils.lock().expect("the spoiling").clone() else { return rendered };
+        let text = String::from_utf8(rendered.files()[path.as_str()].clone()).expect("text");
+        assert!(text.contains(&from), "the rendered {path} does not hold {from:?}");
+        rendered.with(&path, text.replace(&from, &to).as_bytes())
     }
     /// For the live cases: a ledger that keeps `most` operations.
     #[cfg(test)]
@@ -385,6 +416,8 @@ impl EngineA {
         let mut model = inner.model.clone();
         act(&mut model)?;
         let rendered = render::render(&model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
+        #[cfg(test)]
+        let rendered = self.spoiled(rendered);
         let hash = rendered.hash();
         // What Mail rendered for this change: the hosting layer confirms the change by this hash, not by a number.
         let acknowledged = content(&hash);
@@ -397,16 +430,27 @@ impl EngineA {
         let number = inner.number;
         // A revision that takes the place of one that is in force on some programs was not "untouched" anywhere.
         let untouched = inner.pending.is_none();
-        let staged = if withdrawing { self.binding.staged(number, &rendered).await } else {
+        // The model before this change is the revision in force everywhere: what a checker refuses of the revision
+        // rendered now is then this change, and nothing else.
+        let alone = untouched && inner.active.is_some();
+        let staged = if withdrawing { self.binding.staging(number, &rendered).await } else {
             let least = *self.stalls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let staging = async { tokio::time::sleep(least).await; self.binding.staged(number, &rendered).await };
+            let staging = async { tokio::time::sleep(least).await; self.binding.staging(number, &rendered).await };
             tokio::select! {
                 biased;
                 _ = self.binding.lease.owing() => { inner.abandoned.push((number, hash)); return Err(Refusal::Deferred) }
                 staged = staging => staged,
             }
         };
-        if !staged { return Err(Refusal::Unavailable) }
+        match staged {
+            Staged::Everywhere => {}
+            // The engine's definite answer to this change, with nothing changed anywhere: no program was asked to
+            // switch, and the revision is discarded. It is refused as invalid, so that Mail takes the change back
+            // instead of asking for it for ever (`definite`). A withdrawal of access is never answered so: it stays
+            // owed, and Mail asks again.
+            Staged::Refused if definite(alone, withdrawing) => return Err(Refusal::Invalid),
+            Staged::Refused | Staged::Not => return Err(Refusal::Unavailable),
+        }
         match self.binding.switch_as(number, &hash, untouched, withdrawing).await {
             Applied::Active => { inner.model = model; self.settled(inner, number, hash).await; Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) }
             Applied::Pending => { inner.model = model; inner.pending = Some((number, hash)); Ok(Change { revision: number, state: RevisionState::Pending, hash: acknowledged }) }
