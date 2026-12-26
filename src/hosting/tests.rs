@@ -151,7 +151,10 @@ struct Lagging { inner: Double, sized: AtomicBool, sessions: AtomicU32, pending:
     tables: Option<PgPool>,
     /// The engine answers every change with this refusal and changes nothing, as an engine does that will not have
     /// the change (`Invalid`) or can not say (`Unavailable`, `Deferred`).
-    refuse: std::sync::Mutex<Option<Refusal>> }
+    refuse: std::sync::Mutex<Option<Refusal>>,
+    /// The engine does not read in Mail's tables by itself which operations are settled (`relieve` does nothing): a
+    /// test that tells it at its own moments what the tables resolve sets this.
+    untold: AtomicBool }
 /// Whether Engine A's renderer refuses these blocked senders because the script made from them is larger than the store
 /// takes (`render::SCRIPT_BYTES`): the one case its adapter answers as too large. They are rendered as the server's
 /// list; an organization's list is written by the same code.
@@ -182,7 +185,7 @@ fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
     fn new() -> Lagging {
         Lagging { inner: Double::new(), sized: AtomicBool::new(false), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
-            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default() }
+            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default(), untold: AtomicBool::new(false) }
     }
     fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
     fn is(&self, flag: &AtomicBool) -> bool { flag.load(Ordering::SeqCst) }
@@ -198,6 +201,7 @@ impl Lagging {
     /// the tables hold as settled for good are resolved. The adapter asks when it has no room or is over its bound;
     /// here it is asked before every call.
     async fn relieve(&self) {
+        if self.is(&self.untold) { return }
         if let Some(db) = &self.tables { self.inner.resolve(&resolved(db, &self.inner.unresolved()).await.expect("Mail's tables are read")) }
     }
     fn lag<'a>(&'a self, who: Option<&'a Checked>, ask: impl FnOnce() -> Asked<'a, Change> + Send + 'a) -> Asked<'a, Change> { self.lagging(who, None, ask) }
@@ -1008,13 +1012,15 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
 /// PRD 0067 B-13 allows 10,000 entries in a shared list. Each can be a valid international name, and Engine A's renderer
 /// then refuses the script made from them as too large (`Refusal::TooLarge`, interface 1.1.0). Through the hosting
 /// layer: the caller gets that refusal, whose message names the limit and what to shorten and holds no entry. Of the
-/// server's list nothing is written. Of the organization's list, which is an intent: the list, every other row and the
+/// server's list no entry is written (it is an intent since piece 8c-4: the intent and its refusal are recorded, in two
+/// audit records). Of the organization's list, which is an intent: the list, every other row and the
 /// revisions are as before; the intent and its revision are recorded as refused, with two audit records that hold no
 /// entry; nothing is kept of the value that was replaced; and the next change is taken.
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_list_too_large_for_the_engine_is_refused_with_the_limit_and_everything_stays_as_before_hosting() {
     let (db, sealer, mut engine) = (database().await, sealer(), Lagging::new());
+    let _turn = server_turn(&db).await;
     engine.witness = Some(db.clone());
     engine.sized.store(true, Ordering::SeqCst);
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
@@ -1060,8 +1066,11 @@ async fn a_list_too_large_for_the_engine_is_refused_with_the_limit_and_everythin
     assert!(message.is_ascii() && !message.contains('@') && !message.contains("xn--") && !message.contains(".test") && longest.iter().all(|entry| !message.contains(entry.as_str())), "{message}");
     assert_eq!(engine.asked.load(Ordering::SeqCst), asked + 2, "the engine is asked once for each list");
 
-    // The server's list: nothing was written, not an entry and not an audit record.
-    assert_eq!((stored("hosting_server_blocked").await, snapshot(&db, server.organization()).await.as_str()), (0, "nothing"));
+    // The server's list, which is an intent since piece 8c-4: no entry was written, and what is recorded is the intent
+    // and its refusal, two audit records without an entry.
+    assert_eq!(stored("hosting_server_blocked").await, 0);
+    let of_the_server = audits(&db, server.organization()).await;
+    assert_eq!(of_the_server.iter().map(|record| (record.1.as_str(), record.3.as_str())).collect::<Vec<_>>(), [("hosting.blocked.server.set", "intent"), ("hosting.blocked.server.set", "refused")]);
     // The organization's list: the lists, every other row and the revisions are as before.
     assert_eq!(held().await, before.0, "a refused list changed a row");
     assert_eq!((hosting.blocked_organization(&first.who).await.as_ref(), hosting.blocked_personal(&first.who, mailbox.0).await.as_ref()), (Ok(&working), Ok(&personal)));
@@ -1101,9 +1110,9 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=14).chain([16, 17]).collect::<Vec<_>>(), "0015 belongs to PRD 0067 and is not in this branch");
+    assert_eq!(versions, (1..=17).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
-    earlier.run(&db).await.expect("migrations 0001 to 0014");
+    earlier.run(&db).await.expect("migrations 0001 to 0015");
 
     // Synthetic rows of the existing service.
     let (account, actor) = (Uuid::new_v4(), Uuid::new_v4());
@@ -1133,7 +1142,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     // What the migrator recorded of the earlier migrations.
     let recorded = || async { sqlx::query_as::<_, (i64, Vec<u8>, bool)>("SELECT version, checksum, success FROM _sqlx_migrations WHERE version < 16 ORDER BY version").fetch_all(&db).await.unwrap() };
     let earlier_records = recorded().await;
-    assert_eq!(earlier_records.len(), 14);
+    assert_eq!(earlier_records.len(), 15);
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
@@ -2120,7 +2129,8 @@ async fn a_change_of_the_server_is_committed_before_the_engine_is_asked_and_repl
 async fn a_change_of_the_server_is_resolved_deferred_and_taken_again_by_the_ledgers_rule_hosting() {
     let (db, sealer) = (database().await, sealer());
     let _turn = server_turn(&db).await;
-    let engine = Lagging { inner: Double::keeping(2), tables: Some(db.clone()), ..Lagging::new() };
+    // The engine is told what Mail's tables resolve at the moments this test chooses, not before every call.
+    let engine = Lagging { inner: Double::keeping(2), tables: Some(db.clone()), untold: AtomicBool::new(true), ..Lagging::new() };
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
     let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
     let administrator = server.organization().to_owned();
