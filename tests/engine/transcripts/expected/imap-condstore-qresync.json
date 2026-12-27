@@ -1,0 +1,87 @@
+{
+ "about": "CONDSTORE and QRESYNC on a fresh folder of five messages: modification sequences on flag changes, CHANGEDSINCE, UNCHANGEDSINCE with a conflict, VANISHED, SEARCH MODSEQ, and a client that comes back with an old state.",
+ "case": "imap-condstore-qresync",
+ "information_at_recording": {
+  "first_highestmodseq": 6,
+  "last_highestmodseq": 10
+ },
+ "observation": {
+  "checks": {
+   "changedsince-vanished.earlier-3": true,
+   "changedsince.only-the-changed-message": true,
+   "condstore.fetch-modseq-item": true,
+   "enable.qresync": true,
+   "expunge.reports-vanished-uid": true,
+   "expunge.without-qresync.uses-expunge-not-vanished": true,
+   "highestmodseq.rises-after-flag-change": true,
+   "qresync.select.changed-uids-2-and-4": true,
+   "qresync.select.highestmodseq-current": true,
+   "qresync.select.vanished-earlier-3": true,
+   "qresync.with-known-uids-and-sequence-match.accepted": true,
+   "qresync.wrong-uidvalidity.sends-nothing": true,
+   "search.modseq": true,
+   "select.highestmodseq-present": true,
+   "store.modseq-rises": true,
+   "store.same-flag-again.modseq-unchanged": true,
+   "unchangedsince.changed-message.flags-untouched": true,
+   "unchangedsince.changed-message.refused-with-modified": true,
+   "unchangedsince.unchanged-message.stored": true
+  },
+  "observed": {
+   "changedsince.first-state": [
+    2
+   ],
+   "changedsince.second-state.uids": [],
+   "changedsince.second-state.vanished": [
+    "VANISHED (EARLIER) 3"
+   ],
+   "enabled": [
+    "QRESYNC"
+   ],
+   "expunge.reply": [
+    "VANISHED 3"
+   ],
+   "expunge.without-qresync": [
+    "4 EXPUNGE"
+   ],
+   "fetch.modseq-item": true,
+   "qresync.known-uids-and-sequence-match": [
+    "OK",
+    [
+     "VANISHED (EARLIER) 3"
+    ],
+    [
+     2,
+     4
+    ]
+   ],
+   "qresync.uids": [
+    2,
+    4
+   ],
+   "qresync.vanished": [
+    "VANISHED (EARLIER) 3"
+   ],
+   "qresync.wrong-uidvalidity": [
+    [],
+    []
+   ],
+   "search.modseq": [
+    4
+   ],
+   "store.fetch-carries-modseq": true,
+   "store.same-flag-again.modseq-unchanged": true,
+   "unchangedsince.changed-message": [
+    "OK",
+    [
+     "2"
+    ]
+   ],
+   "unchangedsince.changed-message.flags-untouched": true,
+   "unchangedsince.unchanged-message": [
+    "OK",
+    false
+   ]
+  }
+ }
+}

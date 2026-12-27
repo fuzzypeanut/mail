@@ -1,0 +1,5 @@
+{
+ "schema": 1,
+ "statement": "Differences from the oracle that the owner has approved for a target, each with the decision it follows from (PRD 0093, conformance transcripts). An entry names a target, a case, the path of one value in that case's observation, and the decision. Nothing is approved. The oracle itself can have no entry.",
+ "approved": []
+}

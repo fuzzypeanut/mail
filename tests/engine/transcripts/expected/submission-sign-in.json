@@ -1,0 +1,38 @@
+{
+ "about": "Submission: no sign-in offered or accepted before TLS, no mail without a sign-in, no sign-in method that 0072 D-6 excludes, a wrong password refused, the sender address must belong to the signed-in account, and a submitted message arrives. IMAP without TLS advertises that sign-in is off and refuses one.",
+ "case": "submission-sign-in",
+ "information_at_recording": {},
+ "observation": {
+  "after_tls": {
+   "another_accounts_sender": {
+    "code": 553,
+    "stage": "rcpt"
+   },
+   "copies_in_recipients_inbox": 1,
+   "excluded_methods": {
+    "ANONYMOUS": 535,
+    "CRAM-MD5": 535,
+    "DIGEST-MD5": 535,
+    "GSSAPI": 535,
+    "NTLM": 535
+   },
+   "methods": [
+    "LOGIN",
+    "PLAIN"
+   ],
+   "own_sender_code": 250,
+   "right_password_code": 235,
+   "wrong_password_code": 535
+  },
+  "before_tls": {
+   "mail_code": 530,
+   "sign_in_code": 530,
+   "sign_in_offered": false
+  },
+  "imap_without_tls": {
+   "advertises_sign_in_off": true,
+   "offers_starttls": true,
+   "sign_in": "NO"
+  }
+ }
+}

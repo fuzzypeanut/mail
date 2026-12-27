@@ -28,6 +28,7 @@ bash tests/compat.sh pinned service      # or one suite: service (unit, manifest
 bash tests/compat.sh pinned browser      #   browser (Chromium through the mount-host fixture)
 bash tests/compat.sh pinned performance  #   or performance (10,200-message Dovecot workload and interoperability)
 bash tests/compat.sh latest              # the same against the latest platform
+bash tests/transcripts.sh                # PRD 0094: the Mailhold audit's cases against the pinned Postfix and Dovecot oracles
 bash tools/licenses.sh                   # license policy; regenerates THIRD_PARTY_LICENSES.md
 ```
 

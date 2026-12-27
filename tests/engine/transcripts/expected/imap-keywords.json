@@ -1,0 +1,10 @@
+{
+ "about": "Forty different keywords in one folder, one on each of forty messages: how many STORE commands answer OK and how many keywords are there afterwards.",
+ "case": "imap-keywords",
+ "information_at_recording": {},
+ "observation": {
+  "keywords_kept": 40,
+  "new_keywords_advertised": true,
+  "stores_answered_ok": 40
+ }
+}
