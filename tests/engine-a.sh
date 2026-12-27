@@ -73,7 +73,7 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 client() { # a file of tests/engine-a with its arguments, in a client container on the test network
-  docker run --rm --name "$id-client" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
+  docker run --rm --name "$id-client" --network "${id}_engine" ${CLIENT_IP:+--ip "$CLIENT_IP"} ${CLIENT_LIMIT:+-e "TARGET_AUTH_LIMIT=$CLIENT_LIMIT"} --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
     -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B "/harness/$1" "${@:2}"
@@ -213,6 +213,20 @@ echo "PASS the open-relay transcript on Compose: $(grep -c '^REFUSED' "$work/sta
 # refused, and that ends with one sign-in that is taken. About two minutes. On Compose only: it is the behaviour of
 # the two programs, the same in both legs. Written on 2026-12-26 and NOT run in the harness when it was added.
 client signin.py | tee "$work/state/out/signin.txt"
+# Piece 8c-18, the transport's count of sign-ins by client address (tests/engine-a/budget.py): from the address the
+# revision names for Mail's own client two more sign-ins than the limit are taken within a minute; from the smoke
+# client's address the limit exceeded by one is answered 450. The client that stands for Mail has Mail's address,
+# which no container holds here (the live cases, which use it, come later). About two and a half minutes, most of it
+# waiting for the transport's minute. Written on 2026-12-27 and NOT run in the harness when it was added.
+exempt=$(sed -n 's/^smtpd_client_event_limit_exceptions = //p' "$ENGINE_A_REVISION/postfix/main.cf")
+limit=$(sed -n 's/^smtpd_client_auth_rate_limit = //p' "$ENGINE_A_REVISION/postfix/main.cf")
+[ -n "$limit" ] || fail "the revision renders no limit of sign-ins by client address"
+if [ -n "$exempt" ]; then
+  CLIENT_IP=$exempt CLIENT_LIMIT=$limit client budget.py exempt | tee "$work/state/out/budget-exempt.txt"
+else
+  echo "NOTE the revision names no address for Mail's own client, so no address is outside the transport's limits and that case is not run"
+fi
+CLIENT_LIMIT=$limit client budget.py counted | tee "$work/state/out/budget-counted.txt"
 bash "$harness" kill all
 smoke receive-in-each-organization
 bash "$harness" running >/dev/null
@@ -371,7 +385,7 @@ bash "$harness" isolation
 if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   mkdir -p "$ENGINE_A_EVIDENCE"
   cp "$work/state/record.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
-  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/out/relay.json" "$work/state/out/relay-transcript.txt" "$work/state/out/signin.json" "$ENGINE_A_EVIDENCE/"
+  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/out/relay.json" "$work/state/out/relay-transcript.txt" "$work/state/out/signin.json" "$work/state/out/budget-counted.json" "$ENGINE_A_EVIDENCE/"
   [ ! -f "$work/state/k3s-run/out/relay.json" ] || { cp "$work/state/k3s-run/out/relay.json" "$ENGINE_A_EVIDENCE/relay-k3s.json"; cp "$work/state/k3s-run/out/relay-transcript.txt" "$ENGINE_A_EVIDENCE/relay-transcript-k3s.txt"; }
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"

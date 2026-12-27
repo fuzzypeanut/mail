@@ -813,6 +813,9 @@ let (address, held) = {
             let secret = keys.secret(who.organization(), mail.mailbox).await.ok_or(Refusal::Unavailable)?;
             let recipients: Vec<String> = mail.recipients.iter().map(|recipient| recipient.as_str().to_owned()).collect();
             let leave = self.gate.ask(&user, std::time::Instant::now()).ok_or(Refusal::Deferred)?;
+            // Mail is one address for every member, so the count the transport keeps by address is kept here by account.
+            let limits = self.limits.values();
+            if !self.gate.submission(&user, recipients.len(), std::time::Instant::now(), limits.sign_ins_per_minute, limits.recipients_per_minute) { return Err(Refusal::Deferred) }
             let handed = self.hand_over(Some((&user, &secret)), Some(mail.sender.as_str()), &recipients, &mail.message).await;
             // Only the transport's own answer to the sign-in counts: taken (the session went on), or refused for good.
             match &handed { Ok(_) | Err(Refusal::SenderNotOwned) => leave.answered(true, std::time::Instant::now()), Err(Refusal::Disabled) => leave.answered(false, std::time::Instant::now()), Err(_) => drop(leave) }

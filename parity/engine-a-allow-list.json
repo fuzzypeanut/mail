@@ -135,6 +135,7 @@
     {"product": "postfix", "kind": "parameter", "id": "smtp_tls_security_level", "use": "set", "basis": ["fixed by the template"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_client_auth_rate_limit", "use": "set", "basis": ["setting: sending limits"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_client_connection_rate_limit", "use": "set", "basis": ["setting: sending limits"]},
+    {"product": "postfix", "kind": "parameter", "id": "smtpd_client_event_limit_exceptions", "use": "set", "basis": ["review of failed sign-ins and Mail's one address (2026-12-27, piece 8c-18, provisional): the limits by client address count every client but Mail's own, which is one address for every member and counts each account itself; the value is empty or that one address, never a network (the default would be $mynetworks)"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_client_message_rate_limit", "use": "set", "basis": ["setting: sending limits"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_client_recipient_rate_limit", "use": "set", "basis": ["setting: sending limits"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_forbid_bare_newline", "use": "set", "basis": ["fixed by the template"]},

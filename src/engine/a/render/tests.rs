@@ -11,7 +11,7 @@ use crate::engine::Refusal;
 struct RawSettings { deployment: RawDeployment, limits: RawLimits, sensitivity: Sensitivity, blocked: Vec<String>, organizations: Vec<RawOrganization> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawDeployment { hostname: String, transport: String, store: String, filter: String, resolver: String }
+struct RawDeployment { hostname: String, transport: String, store: String, filter: String, resolver: String, #[serde(default)] mail: Option<String> }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawLimits { message_bytes: u64, connections_per_minute: u32, messages_per_minute: u32, recipients_per_minute: u32, sign_ins_per_minute: u32,
@@ -32,7 +32,8 @@ fn listed(entries: &[String]) -> Result<Vec<Entry>, RenderError> { entries.iter(
 /// What the Engine A adapter will do with rows of Mail's tables: every value through its constructor, or nothing.
 fn typed(raw: RawSettings) -> Result<Settings, RenderError> {
     let deployment = Deployment { hostname: Domain::parse(&raw.deployment.hostname).map_err(invalid)?, transport: Host::parse(&raw.deployment.transport)?,
-        store: Host::parse(&raw.deployment.store)?, filter: Host::parse(&raw.deployment.filter)?, resolver: raw.deployment.resolver.parse().map_err(|_| RenderError::Invalid("resolver"))? };
+        store: Host::parse(&raw.deployment.store)?, filter: Host::parse(&raw.deployment.filter)?, resolver: raw.deployment.resolver.parse().map_err(|_| RenderError::Invalid("resolver"))?,
+        mail: raw.deployment.mail.as_deref().map(str::parse).transpose().map_err(|_| RenderError::Invalid("the address of Mail"))? };
     let limits = Limits::new(LimitValues { message_bytes: raw.limits.message_bytes, connections_per_minute: raw.limits.connections_per_minute, messages_per_minute: raw.limits.messages_per_minute,
         recipients_per_minute: raw.limits.recipients_per_minute, sign_ins_per_minute: raw.limits.sign_ins_per_minute, recipients_per_message: raw.limits.recipients_per_message,
         connections_per_mailbox: raw.limits.connections_per_mailbox, sign_in_delay_seconds: raw.limits.sign_in_delay_seconds })?;
@@ -537,6 +538,27 @@ fn values_that_must_differ_and_lists_beyond_their_limit_are_refused() {
     let rendered = render(&settings).unwrap();
     let largest = rendered.files().iter().filter(|(path, _)| path.ends_with(".sieve")).map(|(_, bytes)| bytes.len()).max().unwrap();
     assert!(largest > 5_000_000 && largest <= SCRIPT_BYTES, "{largest}");
+}
+
+/// PRD 0093 piece 8c-18. The transport's limits by client address count every client but the one address the
+/// operator states for Mail's own client: never a network, and nothing when no address is stated.
+#[test]
+fn only_mails_own_address_is_outside_the_limits_by_client_address() {
+    let exempt = |settings: &Settings| text(&render(settings).unwrap(), "postfix/main.cf").lines().find_map(|line| line.strip_prefix("smtpd_client_event_limit_exceptions =")).expect("the parameter").trim().to_owned();
+    let mut settings = fixture("two-organizations");
+    assert_eq!(exempt(&settings), "192.0.2.40");
+    settings.deployment.mail = None;
+    assert_eq!(exempt(&settings), "");
+    assert_eq!(exempt(&fixture("states")), "");
+    settings.deployment.mail = Some("2001:db8::40".parse().unwrap());
+    assert_eq!(exempt(&settings), "[2001:db8::40]");
+    for address in ["0.0.0.0", "::", "224.0.0.1"] {
+        settings.deployment.mail = Some(address.parse().unwrap());
+        assert!(render(&settings).is_err(), "{address}");
+    }
+    // The limits themselves are rendered whatever the address.
+    let main = text(&render(&fixture("two-organizations")).unwrap(), "postfix/main.cf").to_owned();
+    for limit in ["smtpd_client_auth_rate_limit = 12", "smtpd_client_connection_rate_limit = 60", "smtpd_client_message_rate_limit = 120", "smtpd_client_recipient_rate_limit = 600"] { assert!(main.lines().any(|line| line == limit), "{limit}") }
 }
 
 /// PRD 0093 E-18 (piece 8c-12). Postfix takes an address literal of its own interfaces for a local address and takes

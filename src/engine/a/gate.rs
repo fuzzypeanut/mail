@@ -15,6 +15,13 @@
 //!   refusal from Mail's address, a member's correct sign-in waits 8 seconds at most, and the transport's 10 are
 //!   never reached. One account alone can make it 4 seconds, once in [`QUIET`].
 //!
+//! The transport also counts, by client address: sign-ins, connections, messages and recipients in a minute. Behind
+//! Mail's one address those would be one count for every member, so that one member who submits twelve messages in
+//! a minute leaves no sign-in for anyone else (measured: the 13th AUTH from an address answered 450). The operator
+//! states Mail's address, the transport leaves that one address out of those counts, and Mail counts instead, for
+//! each account: [`Gate::submission`] lets an account submit as often in a minute as the transport lets one address
+//! sign in, to as many recipients as the transport lets one address name. One account's count is never another's.
+//!
 //! Nothing here is kept beyond the process and nothing holds a credential.
 
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Mutex, time::{Duration, Instant}};
@@ -39,7 +46,11 @@ struct State {
     taken: BTreeSet<String>,
     /// Sign-ins under way for accounts that are not in `taken`.
     unproven: usize,
+    /// Each account's submissions within [`MINUTE`]: when, and to how many recipients.
+    sent: BTreeMap<String, VecDeque<(Instant, u32)>>,
 }
+/// The time the transport counts over (`anvil_rate_time_unit`).
+pub const MINUTE: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct Gate { state: Mutex<State> }
 
@@ -60,6 +71,21 @@ impl Gate {
             state.unproven += 1;
         }
         Some(Leave { gate: self, user: user.to_owned(), unproven })
+    }
+}
+impl Gate {
+    /// Whether this account may hand one more message with this many recipients to the transport now. Counted when it
+    /// says yes, whatever the transport then answers, as the transport counts. `false`: not now, and nothing is counted.
+    pub fn submission(&self, user: &str, recipients: usize, now: Instant, submissions_most: u32, recipients_most: u32) -> bool {
+        let mut state = self.state();
+        if state.sent.len() > 4096 { state.sent.retain(|_, sent| sent.back().is_some_and(|(at, _)| now.saturating_duration_since(*at) < MINUTE)) }
+        let sent = state.sent.entry(user.to_owned()).or_default();
+        while sent.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= MINUTE) { sent.pop_front(); }
+        let recipients = u32::try_from(recipients).unwrap_or(u32::MAX);
+        let named: u32 = sent.iter().fold(0u32, |sum, (_, count)| sum.saturating_add(*count));
+        if sent.len() >= submissions_most as usize || named.saturating_add(recipients) > recipients_most { return false }
+        sent.push_back((now, recipients));
+        true
     }
 }
 impl Leave<'_> {
@@ -133,6 +159,27 @@ mod tests {
         // The member's sign-in is taken: the store forgets the address's refusals, and so does the gate.
         taken(&gate, "noah@second.test", after(start, 40));
         assert!(gate.ask("someone-new@example.test", after(start, 40)).is_some());
+    }
+
+    /// E-21 and E-15 behind Mail's one address: each account has its own count of submissions and recipients in a
+    /// minute, at the transport's values for one address, and what one account uses another does not lack.
+    #[test]
+    fn each_account_has_its_own_count_of_submissions_in_a_minute() {
+        let (gate, start) = (Gate::default(), Instant::now());
+        for number in 0..12 { assert!(gate.submission("olivia@example.test", 1, after(start, number), 12, 600), "submission {number}") }
+        assert!(!gate.submission("olivia@example.test", 1, after(start, 12), 12, 600), "the limit exceeded by one");
+        assert!(!gate.submission("olivia@example.test", 1, after(start, 59), 12, 600));
+        // Another account, of the same organization or another, is not counted with it.
+        for user in ["liam@example.test", "noah@second.test"] { for number in 0..12 { assert!(gate.submission(user, 1, after(start, 12), 12, 600), "{user} {number}") } }
+        // A minute after its first submission the account has one again, and no more than one.
+        assert!(gate.submission("olivia@example.test", 1, after(start, 60), 12, 600) && !gate.submission("olivia@example.test", 1, after(start, 60), 12, 600));
+        // Recipients: 600 in a minute, and a message that would pass that is not counted at all.
+        for number in 0..6 { assert!(gate.submission("emma@example.test", 100, after(start, number), 12, 600)) }
+        assert!(!gate.submission("emma@example.test", 1, after(start, 6), 12, 600), "601 recipients");
+        assert!(gate.submission("emma@example.test", 100, after(start, 60), 12, 600) && !gate.submission("emma@example.test", 1, after(start, 60), 12, 600));
+        // A submission that is held back is not counted: the account is not kept out by asking.
+        for second in 61..120 { let _ = gate.submission("olivia@example.test", 1, after(start, second), 1, 600); }
+        assert!(gate.submission("olivia@example.test", 1, after(start, 121), 12, 600));
     }
 
     #[test]

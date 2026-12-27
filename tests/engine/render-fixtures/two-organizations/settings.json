@@ -4,7 +4,8 @@
   "transport": "postfix",
   "store": "dovecot",
   "filter": "rspamd",
-  "resolver": "192.0.2.53"
+  "resolver": "192.0.2.53",
+  "mail": "192.0.2.40"
  },
  "limits": {
   "messageBytes": 26214400,

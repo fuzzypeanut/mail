@@ -212,6 +212,9 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/own_addresses", f"example.test {refused}\n", "names example.test, which is hosted")
         self.assert_refused("postfix/main.cf", lambda t: t.replace(f"local_transport = {refused}", "local_transport = smtp:peer.test"), "local_transport is not the refusal the template writes")
         self.assert_refused("postfix/main.cf", lambda t: t.replace(f"local_transport = {refused}", f"local_transport = {discarded}"), "local_transport is not the refusal the template writes")
+        exempt = "smtpd_client_event_limit_exceptions = 192.0.2.40"
+        for other in ("192.0.2.0/24", "192.0.2.40, 192.0.2.25", "$mynetworks", "peer.test", "[192.0.2.40]", "0.0.0.0/0"):
+            self.assert_refused("postfix/main.cf", lambda t, other=other: t.replace(exempt, f"smtpd_client_event_limit_exceptions = {other}"), "smtpd_client_event_limit_exceptions is not empty or one address")
         self.assert_refused("postfix/master.cf", lambda t: t.replace("discard unix - - n - - discard\n", ""), "delivers through the service discard, which master.cf does not have")
         self.assert_refused("postfix/master.cf", lambda t: t.replace("error unix - - n - - error\n", ""), "has no service error, which local_transport refuses through")
         self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted extra\n", "is not a key and a value of this table")

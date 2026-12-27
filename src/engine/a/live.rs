@@ -235,7 +235,7 @@ fn the_agent_and_the_renderer_stage_with_the_same_modes_and_hash() {
     assert_eq!(wire::PROGRAMS, Program::ALL.map(Program::directory));
     // The agent hashes what it staged the way the renderer hashed what it rendered.
     let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
-        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address") };
+        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address"), mail: None };
     let rendered = render::render(&Settings { deployment, limits: generous(), sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).expect("renders");
     assert_eq!(wire::digest(rendered.files().iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))), rendered.hash());
     for program in Program::ALL {
@@ -279,7 +279,7 @@ fn international(count: usize, letters: Option<usize>) -> Vec<Entry> {
 #[test]
 fn a_full_international_list_beyond_the_script_limit_is_refused_with_what_to_shorten_and_the_revision_before_stays() {
     let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
-        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address") };
+        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address"), mail: None };
     let (who, mailbox) = (checked("org-sized"), MailboxId(Uuid::from_u128(1)));
     let mut model = Model { sensitivity: Sensitivity::Medium, blocked: international(20, Some(8)), organizations: BTreeMap::new() };
     let own = model.organization(&who);

@@ -161,7 +161,7 @@ struct Lagging { inner: Double, sized: AtomicBool, sessions: AtomicU32, pending:
 fn beyond_the_script_limit(entries: &[Entry]) -> bool {
     use crate::engine::a::{self, render};
     let deployment = render::Deployment { hostname: Domain::parse("mail.example.test").unwrap(), transport: render::Host::parse("postfix").unwrap(), store: render::Host::parse("dovecot").unwrap(),
-        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap() };
+        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap(), mail: None };
     let settings = render::Settings { deployment, limits: render::Limits::new(a::LIMITS).unwrap(), sensitivity: Sensitivity::Medium, blocked: entries.to_vec(), organizations: Vec::new() };
     matches!(render::render(&settings), Err(render::RenderError::TooLarge("script")))
 }
@@ -982,7 +982,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
 
     // A restart of Mail: what the adapter of Engine A reads from these tables renders to the revision of the values that were set.
     let deployment = render::Deployment { hostname: Domain::parse("mail.example.test").unwrap(), transport: render::Host::parse("postfix").unwrap(), store: render::Host::parse("dovecot").unwrap(),
-        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap() };
+        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap(), mail: None };
     let limits = render::Limits::new(a::LIMITS).unwrap();
     let entries = |list: &[String]| list.iter().map(|entry| Entry::parse(entry).unwrap()).collect::<Vec<_>>();
     let mut organizations = Vec::new();

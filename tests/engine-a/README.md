@@ -90,6 +90,10 @@ about three):
   correct one of a member of the other organization and is taken, not refused; one sign-in that is taken, or 17
   seconds, ends the delay; through the transport a correct sign-in is never refused for good. Every answer and its
   time is in `out/signin.json`.
+- **The transport's count of sign-ins** ([budget.py](budget.py), piece 8c-18, E-21 and E-15; written on 2026-12-27 and
+  **not yet run in the harness**; Compose leg, about two and a half minutes): from the address the revision names for
+  Mail's own client, two more sign-ins than the limit are taken within a minute; from the smoke client's address the
+  limit exceeded by one is answered 450, for any account.
 - **Reachability from outside** ([reach.sh](reach.sh), [reach.py](reach.py), E-20; written on 2026-12-26 and **not yet
   run in the harness**): before the run, which mail ports already answer at the host's addresses; at the end of the
   cases on Compose, that the default Compose file and the run's definition publish nothing, that no mail

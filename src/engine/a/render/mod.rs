@@ -174,6 +174,7 @@ impl Limits {
             && (1..=1_000).contains(&values.connections_per_mailbox) && (1..=30).contains(&values.sign_in_delay_seconds);
         within.then_some(Limits(values)).ok_or(RenderError::Invalid("limit"))
     }
+    pub fn values(&self) -> LimitValues { self.0 }
 }
 
 /// Operator configuration, never a setting: what the server is called and where the three workloads and the resolver are.
@@ -185,6 +186,10 @@ pub struct Deployment {
     pub store: Host,
     pub filter: Host,
     pub resolver: IpAddr,
+    /// The one address Mail's own client reaches the transport from, when the operator states it. The transport's
+    /// limits by client address do not count that address (PRD 0093, piece 8c-18): Mail is every member behind one
+    /// address and counts each account itself (`gate`). Without it nothing is exempt.
+    pub mail: Option<IpAddr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
