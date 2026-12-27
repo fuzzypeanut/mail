@@ -168,6 +168,24 @@ class Checks(unittest.TestCase):
         self.repository.put("tests/mailhold.sh", b"git log -- engine-b/quarantine\n")
         self.assertEqual(self.repository.errors(commits=None), [])
 
+    def test_the_name_of_a_conformance_target_is_allowed_only_in_the_listed_files_and_never_as_a_path(self):
+        self.assertEqual(sorted(snapshot.NAMES_THE_TARGET), ["tests/engine/transcripts/test_compare.py", "tests/engine/transcripts/test_hardening.py"])
+        self.assertTrue(all(reason.strip() for reason in snapshot.NAMES_THE_TARGET.values()))
+        name, path = b'main(["--target", "engine-b"])\n', b'open("engine-b/quarantine/src/main.rs")\n'
+        for listed in snapshot.NAMES_THE_TARGET:
+            with tempfile.TemporaryDirectory() as directory:
+                self.repository = Repository(directory + "/repository")
+                self.repository.put(listed, name + b"e16_binding('engine-b', 'true', other)\n")
+                self.assertEqual(self.repository.errors(commits=None), [])
+                self.repository.put(listed, name + path)
+                self.refused(f"{listed} refers to engine-b/", commits=None)
+        # The same line in a file that is not listed, also one beside a listed file, is refused.
+        for other in ("tests/engine/transcripts/test_timing.py", "tests/engine/transcripts/run.py", "tests/run.sh", "src/main.rs"):
+            with tempfile.TemporaryDirectory() as directory:
+                self.repository = Repository(directory + "/repository")
+                self.repository.put(other, name)
+                self.refused(f"{other} refers to engine-b/", commits=None)
+
     def test_a_source_tree_beside_a_valid_quarantine_is_refused(self):
         self.repository.imported()
         self.assertEqual(self.repository.errors(), [])

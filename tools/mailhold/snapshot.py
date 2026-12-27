@@ -31,6 +31,13 @@ OUTSIDE = ("shots", "target", "testrun")
 GATES = ("ownerSignOff", "licenceGrant", "platformGate")
 # Files outside engine-b/ that may name it: this check, its tests and its record. Documents (*.md) may always.
 MAY_NAME = {"tools/mailhold/snapshot.py", "tools/mailhold/test_snapshot.py", "tests/mailhold.sh", RECORD}
+# Files in which "engine-b" in quotes is the NAME of a conformance target (compare.py --target), not a path, each with
+# its reason. In them only the quoted name is allowed: the path form, with a slash, stays refused. The list is closed;
+# test_snapshot.py holds it, so a further file is a change that a reviewer sees.
+NAMES_THE_TARGET = {
+    "tests/engine/transcripts/test_compare.py": "made-up targets of the E-16 binding self-tests are called engine-a and engine-b; no file is read, built or packed",
+    "tests/engine/transcripts/test_hardening.py": "the made-up bound target of the E-16 regression tests is called engine-b; no file is read, built or packed",
+}
 SKIPPED = {".git", "target", "node_modules"}
 
 
@@ -183,7 +190,8 @@ def reference_errors(root: Path) -> list[str]:
                     text = path.read_bytes()
                 except OSError:
                     continue
-                if b"engine-b/" in text or b"engine-b\"" in text or b"engine-b'" in text:
+                named = relative not in NAMES_THE_TARGET and (b"engine-b\"" in text or b"engine-b'" in text)
+                if b"engine-b/" in text or named:
                     errors.append(f"{relative} refers to engine-b/, which nothing outside it may build, pack or release")
     return errors
 
