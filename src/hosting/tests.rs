@@ -3009,6 +3009,8 @@ fn delegation(bundle: &std::path::Path, gateway: &str, organization: &str, membe
     let payload = format!("{}.{}", URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(claims.to_string()));
     format!("{payload}.{}", URL_SAFE_NO_PAD.encode(key.sign(payload.as_bytes())))
 }
+/// Every answer `asked` got, head and body.
+static ANSWERED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// One request to the listener, as plain HTTP/1.1: the status and the JSON of the answer.
 async fn asked(at: std::net::SocketAddr, method: &str, path: &str, token: Option<&str>, revision: Option<i64>, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3022,6 +3024,7 @@ async fn asked(at: std::net::SocketAddr, method: &str, path: &str, token: Option
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).await.expect("the answer");
     let answer = String::from_utf8_lossy(&answer).into_owned();
+    ANSWERED.lock().expect("the answers").push(answer.clone());
     let status = answer.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or_else(|| panic!("no status in {answer:?}"));
     let (head, text) = answer.split_once("\r\n\r\n").unwrap_or((answer.as_str(), ""));
     assert!(!head.to_ascii_lowercase().contains("transfer-encoding"), "an answer this test can not read: {head}");
@@ -3087,6 +3090,24 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     for path in ROUTES { assert_eq!(code(&route(path, Some(elsewhere()), mailbox).await), refused(404, "NOT_FOUND"), "{path} from another organization") }
     assert_eq!(snapshot(&db, "org-first").await, before);
 
+    // E-5: a request is one identifier. Configuration text, a file, a script or a command is refused, as another
+    // field or as the identifier's value, on every route and also for the administrator, and nothing is written.
+    let hostile = ["mynetworks = 0.0.0.0/0", "olivia\nrelayhost = [attacker.test]", "olivia\r\nRCPT TO:<x@attacker.test>", "${env:FP_SECRET}", "{{ secret }}", "$(id)", "require \"vnd.dovecot.execute\";",
+        "file:///etc/passwd", "../../secrets/tls/key.pem", "\u{0}", ""];
+    for path in ROUTES {
+        let mut bodies = vec![json!([mailbox]), json!(mailbox), json!({"mailbox": [mailbox]}), json!({"mailbox": null}), json!({"mailbox": 7}), json!({"mailbox": "x".repeat(200_000)})];
+        for text in hostile {
+            bodies.push(json!({"mailbox": text}));
+            bodies.push(json!({"mailbox": format!("{mailbox}{text} ")}));
+            for field in ["configuration", "file", "script", "command", "username", "password", "host", "organization"] { bodies.push(json!({"mailbox": mailbox, field: text})) }
+        }
+        for body in bodies {
+            let answer = asked(at, "POST", path, Some(&as_olivia()), None, Some(body.clone())).await;
+            assert_eq!(code(&answer), refused(400, "INVALID_REQUEST"), "{path} took {}", body.to_string().chars().take(200).collect::<String>());
+        }
+    }
+    assert_eq!(snapshot(&db, "org-first").await, before, "a refused request wrote something");
+
     // Connected: the answer names the account and its member and holds no secret; the member sees the account.
     let connected = route(ROUTES[0], Some(as_olivia()), mailbox).await;
     assert_eq!((connected.0, &connected.1["account"], &connected.1["member"], &connected.1["state"]), (201, &json!(mailbox), &json!(olivia), &json!("active")), "{connected:?}");
@@ -3101,6 +3122,11 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     assert_eq!((&seen["email"], &seen["provider"], &seen["status"], &seen["statusCode"], &seen["hasCredential"]), (&json!(address), &json!("hosted-double"), &json!("connected"), &Value::Null, &json!(true)), "{seen}");
 
     // The member changes the name, and nothing of the connection: not the secret, not the user name.
+    let clear = || async {
+        let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed_credential FROM account WHERE id=$1").bind(mailbox).fetch_one(&db).await.expect("the account's sealed credential");
+        sealer.open(&sealed, "org-first", olivia, mailbox).expect("the credential opens").expose().to_owned()
+    };
+    let first_secret = clear().await;
     let settings = |name: &str, more: Value| { let mut body = json!({"displayName": name, "email": address, "provider": "hosted-double", "username": seen["username"]}); body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); body };
     let revision = seen["revision"].as_i64().expect("a revision");
     let put = |body: Value, revision: i64| async move { asked(at, "PUT", &format!("/accounts?id={mailbox}"), Some(&as_olivia()), Some(revision), Some(body)).await };
@@ -3134,6 +3160,19 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     assert!(records.iter().all(|record| record.0 == olivia), "{records:?}");
     for (action, least) in [("hosting.account.connect", 2), ("hosting.mailbox.disable", 2), ("hosting.mailbox.restore", 2), ("hosting.credential.revoke", 2), ("hosting.credential.issue", 4), ("account.update", 1)] {
         assert!(records.iter().filter(|record| record.1 == action).count() >= least, "{action}: {records:?}");
+    }
+
+    // E-6: neither secret the mailbox had, nor a hash of one, is in an answer of this test or in what the tables hold
+    // of the organization's audit, intents and revisions. The search finds what it looks for: the member's address.
+    let second_secret = clear().await;
+    assert_ne!(first_secret, second_secret, "connected again with the credential that was revoked");
+    let kept: String = sqlx::query_scalar("SELECT coalesce(string_agg(x, E'\\n'), '') FROM (SELECT to_jsonb(t)::text x FROM mail_audit t WHERE organization='org-first'
+        UNION ALL SELECT to_jsonb(t)::text FROM hosting_intent t WHERE organization='org-first' UNION ALL SELECT to_jsonb(t)::text FROM hosting_intent_before t WHERE organization='org-first'
+        UNION ALL SELECT to_jsonb(t)::text FROM hosting_revision t WHERE organization='org-first') s").fetch_one(&db).await.expect("what the tables hold");
+    let answered = ANSWERED.lock().expect("the answers").join("\n");
+    assert!(answered.contains(&address) && kept.contains(&mailbox.to_string()), "the search reads the wrong text");
+    for (what, text) in [("an answer", &answered), ("the audit, an intent or a revision", &kept)] {
+        for secret in [first_secret.as_str(), second_secret.as_str(), "$argon2", "PRIVATE KEY"] { assert!(!text.contains(secret), "{what} holds a credential, its hash or a key") }
     }
 
     // The suite goes on after this test: the member removes the account, and the administrator ends the mailbox.
