@@ -274,7 +274,7 @@ Before the changes of the last three items above, on the merged tree: the build 
 | `refused(RenderError)` in `src/engine/a/mod.rs` | a script too large: `too_large`; a conflict: conflict | invalid, also a file other than a script that is too large |
 | `Refusal::message` | all ten, no catch-all | |
 
-Found and not changed: the contract fixtures expect no `too_large` (the unit test of the fixtures lists seven refusals "an engine can be brought to on purpose"; a list of 8 MiB is not among the fixtures), so E-2's fixtures do not cover the tenth refusal. The diagnosis of a delivery answers "unavailable" for every failed sign-in of its own, also a disabled mailbox; it changes nothing.
+Found and not changed: the contract fixtures expect no `too_large` (the unit test of the fixtures lists seven refusals "an engine can be brought to on purpose"; a list of 8 MiB is not among the fixtures), so E-2's fixtures do not cover the tenth refusal. *(Since piece 8c-14 they do, against the test double; see "Engine interface: what E-2 shows".)* The diagnosis of a delivery answers "unavailable" for every failed sign-in of its own, also a disabled mailbox; it changes nothing.
 
 **Hosted run of pull request 56 on `22477d9`: the engine job failed**, in `a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one`, at the case's own sign-in after the revocation ("the store could not be asked: Unavailable"). Read from the job's log: the case's first sign-in was at 18:13:21; the revocation followed; at 18:13:24 the agents stopped all three programs because their leases were over (Mail renews nothing while a withdrawal is owed, and the lease is 3 seconds); the store started again with the revision without the credential at 18:13:25, and was stopped once more at 18:13:27, still unrenewed, as the case asked it. So the revocation was not confirmed within the lease, and took 4 seconds or more by the log's seconds. Access was withdrawn and the revocation was confirmed; the whole server took no work for those seconds. The case passed three times on the ledger branch alone. What the joining adds on this path is the rule of piece 8c-5: the store's agent answers a switch only in a later second. That this is the whole difference is not measured. It is the same slowness that 8c-5 saw and did not look into (confirmations after 5.38 s and 5.28 s), and E-16 stays not met for it; it belongs to the lease and the duplicates pieces, not to the ledger.
 
@@ -456,7 +456,7 @@ Planning and inventory only. This step added no engine, renderer, template, cont
 **Not verified.**
 
 - **E-1 on Helm.** Mail ships no chart, and the K3s leg of `tests/signed/qualify.sh` expects this repository inside the platform tree (`components/mail`), so it can not run from here.
-- **E-2 against Engine A** and against a native part. Neither exists.
+- **E-2 against Engine A** and against a native part. Neither exists. *(Since piece 8c the fixtures run against Engine A in the harness; since piece 8c-14 they cover every refusal and Mail's answers have declared shapes: see "Engine interface: what E-2 shows".)*
 - **Screens and settings declarations.** There are none for hosting, so "the same for both engines" holds only because nothing depends on an engine.
 
 **Provisional**, the more restrictive reading where the PRD leaves a point open. Each needs the owner's or step 8's confirmation:
@@ -753,6 +753,49 @@ Two tests, and a change of the renderer that the first one asked for. **Neither 
 - **In CI without the harness:** eight self-tests in `tests/engine-a/test_harness.py` (23 in all, passing): the probe tells an open loopback port from a closed one; the judgement fails for an answer at a host address from either vantage point, for a container of the run that answers outside its network, for a binding, for a node that answers on a mail port or a node port or answers the outside container at all, and passes with the limits said; the shipped Compose file is read as closed and five changed copies are refused.
 - **Not shown:** everything in the harness, on Compose and on K3s, including the minutes these add to the hosted job (estimated at 3 to 4: about 20 s for each reachability run, one in each of the two hosted jobs, and 10 s for the baseline; 30 to 45 s for the transcript with its checks, one in each job). A published port in the harness itself (admission refuses it before a start). Mail's own container, another machine, IPv6, pods' and Services' addresses from outside the node.
 - **Checks run on the final tree** (development host, Linux AMD64): `docker build --target test .` (exit 0; Mail's unit tests 98 passed and 48 ignored, the agent's 16 passed), `bash tests/engine.sh` (exit 0), `bash tests/engine-render.sh` (exit 0; each tree: 41 parameters, 18 services, 4 overrides, and the table of the server's own names found again line by line), `bash tests/parity.sh --no-reproduce` (exit 0), `bash tests/compat.sh pinned service` (exit 0, 199 PASS lines), `bash tests/dco.sh`, `bash tools/dco.sh origin/feat/0093-integration HEAD`, `bash -n` on the five shell files, and the 23 self-tests of the harness in the pinned Python image. They ran on the tree of this commit but for this bullet, which was written after them. Not run: `bash tests/engine-a.sh` in any form.
+
+## Engine interface: what E-2 shows (PRD 0093, order step 8, piece 8c-14, 2026-12-26)
+
+Test code, fixtures and checks. `src/engine/contract.json` is unchanged at 1.1.0, and there is still no route, screen, OpenAPI change or setting for hosting. The design, what was found and four owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-14". **Nothing of this piece ran against Engine A's programs.**
+
+- **Fixtures for every operation and every refusal.** `src/engine/fixtures.json`: 15 scenarios, 184 steps. The 12 scenarios that existed are unchanged. Three were added: the largest list Mail admits is refused whole as `too_large` (or held, by an engine that can, and then in force); a change that the engine's own check refuses is `invalid` and changes nothing; an engine that can not be reached answers `unavailable`, accepts nothing and reports itself not healthy. The last two need a condition that the test bench arranges; a bench that can not is reported, and the scenario is not counted as passed. The unit test of the fixtures holds where each of the ten refusals is expected.
+- **One runner, the double and Engine A.** `engine::contract::run_all` is the one runner. The test double passes all 15 scenarios, both as an engine that can not hold the largest lists (182 steps asked, every refusal but `unsupported` given where expected) and as one that can (180 asked, both lists held); nine planted faults are each caught. Engine A's own path for a change, without agents, refuses both largest lists as too large (`the_largest_lists_of_the_contract_fixtures_are_too_large_for_engine_a`). The live case `the_contract_fixtures_run_against_engine_a` runs the same file and now also requires that exactly one scenario is not arranged (the unreachable engine) and that no list is held: **written, not run.**
+- **One version source.** A unit test (`the_interface_has_one_version_and_the_fixtures_name_it`) and `bash tests/engine.sh`: the version is written once in the definition, named once by the interface in code and once by the fixtures, locked once, and written in no other file of the engine, the hosting layer, their tests or the deployment definitions.
+- **Mail's answers do not vary with the engine.** `src/hosting/answers.json` declares the shape of each of the hosting layer's 28 answers; a unit test holds it to the layer's public calls. With PostgreSQL, the walk of `src/hosting/shape.rs` (43 answers, 9 of them refusals that Mail decides) was made with the test double and with the same double under another name and version: every answer in its declared shape, both walks in the outline of `src/hosting/walk.json`, the engine's name and version in the status and nowhere else, and everything else equal. The same walk against Engine A is a live case in `tests/engine-a.sh`: **written, not run.** This is the layer, not a route: Mail has none for hosting.
+- **Settings declarations.** `bash tests/engine.sh` fails if `tests/settings-declared.json`, `package.py` or `src/settings.rs` names an engine, one of its programs, or hosting. A check of text: there is no settings declaration for hosting to compare between engines.
+
+Run on the development host (Linux AMD64, other builds running beside it), on the tree of this piece:
+
+| Command | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0: 101 passed, 0 failed, 50 ignored in the service's unit tests (the live cases and those that need PostgreSQL are the ignored ones), and the agent's 15 |
+| `bash tests/compat.sh pinned service` | exit 0 on the third attempt (the first two ended in the host's Docker build error "unable to find image", before any test). The hosting tests ran 26 of 26, one more than before: the walk |
+| `bash tests/engine.sh` | exit 0, 22 lines of PASS, one of them new |
+| `bash tests/parity.sh --no-reproduce` | exit 0 |
+| `bash tests/dco.sh` | exit 0 |
+
+Not run: `bash tests/engine-a.sh` and the harness, on this machine or hosted (the hosted workflows start on a pull request; none was opened for this branch). So for Engine A nothing here is shown beyond the unit test of its path for a change: not the three new scenarios, not the walk of Mail's answers. Not shown at all: `unavailable` against Engine A by the fixtures; `deferred` as the answer to a call; the spam scenario, which still fails against Engine A and is still listed; anything for a route, a screen or a settings declaration of hosting, or for a native part.
+
+### Since piece 8c-22: `deferred` as a call's answer, and the unreachable engine against Engine A
+
+The fixtures are 17 scenarios and 216 steps: two more scenarios, for a withdrawal of access that is owed and for an engine with no room to remember another operation, each expecting `deferred` of a call; the first 14 are unchanged, and in the unreachable engine's scenario the change was replaced, three steps (it is a list of blocked senders now: Engine A answers the adding of an unverified domain without asking an agent). The test double is brought to both conditions and passes all 17 (214 steps asked when it holds 1 MiB, 212 when it holds anything); eleven planted faults are each caught; a bench that can not arrange one of the four conditions gets that scenario reported and not passed.
+
+Engine A's bench now arranges three of the four: a refused revision, a full ledger, and an engine that can not be reached (Mail's container is cut off the test network by the harness and joined again, and the bench waits until one revision is in force and healthy). It does not arrange an owed withdrawal: once the lease has stopped the programs the adapter's status reports revision 0, which the runner reads as a revision that went back; read in the code, not observed. **None of this ran against Engine A.**
+
+Run on this machine, 2026-12-26, on the tree merged with the integration branch at `67a0229`:
+
+| Check | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0: 101 passed, 0 failed, 53 ignored; the agent's 16 passed |
+| `bash tests/engine.sh` | exit 0, 22 PASS lines |
+| `bash tests/parity.sh --no-reproduce` | exit 0 |
+| `bash tests/dco.sh` | exit 0 |
+| `bash tests/compat.sh pinned service` | before the merge (the tree of this piece on `66f1de9`): exit 0. After the merge: **exit 1**. The hosting tests passed, 26 of 26; one line failed, in the outbox's part, which this branch does not touch: `FAIL a message whose authorization expired during its delivery: expected 'queued 0 none', found 'relayed 1 none'`. The machine was running several agents' suites at once; the run was not repeated (hosted CI runs it), so whether it is the load is not shown |
+| `bash tests/engine-a.sh`, the hosted `engine` job | not run |
+
+After that, the guard over the hosting layer's answers was corrected (it read one `impl` of one file; it reads every `impl` of `Hosting` in every file under `src/hosting` now, with a regression): `docker build --target test .` exit 0 (102 passed, 0 failed, 53 ignored; the agent's 16), `bash tests/engine.sh` exit 0, `bash tests/parity.sh --no-reproduce` exit 0, `bash tests/dco.sh` exit 0. The service suite was not run again: the change is one unit test, which it does not run.
+
+The first hosted run of the contract case (pull request 64, `6aeef0e`, job `engine`) failed: three scenarios failed where one is listed. The unreachable engine's scenario passed, and the full ledger's first steps were answered `deferred`. The two new failures were each mail expected in the Inbox and filed in Junk by the filter's score, `ARC_DNSFAIL(8.00){ledger-full.test : query refused;}, R_SPF_DNSFAIL(3.00)`: the harness's resolver had no zone for the sender domains these scenarios introduced. The domains were added to the harness's list (`tests/engine-a/harness.sh`); fixtures' steps and engine unchanged. **Not run again.**
 
 ## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
 

@@ -10,7 +10,8 @@ use std::{collections::BTreeMap, time::Duration};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use super::{*, double::{Double, Fault, SPAM_PATTERN}};
+use super::{*, double::{CAPACITY, Double, Fault, SPAM_PATTERN}};
+pub use super::double::Condition;
 
 pub const FIXTURES: &str = include_str!("fixtures.json");
 /// Each published version of the definition with the SHA-256 of `contract.json`. An entry is never edited: a change
@@ -26,6 +27,10 @@ pub trait Witness: Send + Sync {
     fn filed<'a>(&'a self, mailbox: MailboxId, delivery: DeliveryId) -> Pin<Box<dyn Future<Output = Option<Folder>> + Send + 'a>>;
     /// The recipient of a delivery that left for another server, and the domain whose DKIM signature it carried.
     fn left<'a>(&'a self, delivery: DeliveryId) -> Pin<Box<dyn Future<Output = Option<(String, Option<String>)>> + Send + 'a>>;
+    /// Brings about, or with `on` false takes away, a condition that no value of the interface can bring about. False:
+    /// this bench can not. A scenario that begins with a condition its bench can not arrange is reported as not
+    /// arranged, and none of its steps is asked; it is never counted as passed.
+    fn arrange<'a>(&'a self, condition: Condition, on: bool) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 }
 
 impl Witness for Double {
@@ -34,6 +39,10 @@ impl Witness for Double {
     }
     fn left<'a>(&'a self, delivery: DeliveryId) -> Pin<Box<dyn Future<Output = Option<(String, Option<String>)>> + Send + 'a>> {
         Box::pin(std::future::ready(self.departed(delivery).map(|(recipient, signed)| (recipient, signed.map(|domain| domain.as_str().to_owned())))))
+    }
+    fn arrange<'a>(&'a self, condition: Condition, on: bool) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Double::arrange(self, condition, on);
+        Box::pin(std::future::ready(true))
     }
 }
 
@@ -45,12 +54,19 @@ pub struct Report {
     pub refused: Vec<String>,
     /// Scenarios in which a step answered otherwise, with the first such step. The steps after it did not run.
     pub failed: Vec<(String, String)>,
+    /// Scenarios that begin with a condition the bench could not arrange. None of their steps was asked.
+    pub unarranged: Vec<String>,
+    /// Steps that expect `too_large` unless the engine can hold the values, and were answered: this engine held them.
+    pub held: Vec<String>,
+    /// Every kind of refusal the engine gave where the fixtures expect it, as the answer to a call or as the reason
+    /// for one recipient.
+    pub refusals: std::collections::BTreeSet<String>,
     pub steps: usize,
 }
 
 struct Actors { organizations: BTreeMap<String, Checked>, server: ServerChecked }
 
-fn definition() -> Value { serde_json::from_str(DEFINITION).expect("contract.json") }
+pub(crate) fn definition() -> Value { serde_json::from_str(DEFINITION).expect("contract.json") }
 fn fixtures() -> Value { serde_json::from_str(FIXTURES).expect("fixtures.json") }
 fn value<T: Serialize>(answer: Result<T, Refusal>) -> Result<Value, Refusal> { answer.map(|answer| serde_json::to_value(answer).expect("an answer")) }
 fn code(refusal: Refusal) -> String { serde_json::to_value(refusal).expect("a refusal").as_str().expect("a code").to_owned() }
@@ -148,7 +164,7 @@ fn matches(expected: &Value, found: &Value) -> bool {
 }
 
 /// Whether a value has exactly the shape the definition gives: every field, no other field, each of its type.
-fn conforms(found: &Value, shape: &Value, at: &str) -> Result<(), String> {
+pub(crate) fn conforms(found: &Value, shape: &Value, at: &str) -> Result<(), String> {
     let wrong = || Err(format!("{at}: {found} is not {shape}"));
     match shape {
         Value::String(name) => {
@@ -181,9 +197,14 @@ fn conforms(found: &Value, shape: &Value, at: &str) -> Result<(), String> {
     }
 }
 
-/// The step's input with every "$name" replaced by the value an earlier step kept.
-fn resolved(with: &Value, kept: &BTreeMap<String, Value>) -> Value {
+/// The step's input with every "$name" replaced by the value an earlier step kept, and every `{"$each": {"count": n,
+/// "text": "..{n}.."}}` by a list of n texts in which "{n}" is the item's number, from 0, in five digits.
+pub fn resolved(with: &Value, kept: &BTreeMap<String, Value>) -> Value {
     match with {
+        Value::Object(fields) if fields.len() == 1 && fields.contains_key("$each") => {
+            let (count, text) = (fields["$each"]["count"].as_u64().expect("$each.count"), fields["$each"]["text"].as_str().expect("$each.text"));
+            (0..count).map(|number| Value::String(text.replace("{n}", &format!("{number:05}")))).collect()
+        }
         Value::String(text) => text.strip_prefix('$').and_then(|name| kept.get(name)).cloned().unwrap_or_else(|| with.clone()),
         Value::Array(items) => items.iter().map(|item| resolved(item, kept)).collect(),
         Value::Object(fields) => Value::Object(fields.iter().map(|(key, field)| (key.clone(), resolved(field, kept))).collect::<Map<_, _>>()),
@@ -225,6 +246,23 @@ fn clean(answer: &Value, secrets: &[String]) -> Result<(), String> {
     match secrets.iter().find(|secret| text.contains(secret.as_str())) { Some(_) => Err("an answer holds a credential".into()), None => Ok(()) }
 }
 
+/// The fixtures' actors, each with the proof of Authorization that a test may make. `operating`: one of them asks under
+/// a proof that names an operation.
+fn cast(fixtures: &Value, operating: Option<(&str, Intended)>) -> Actors {
+    let mut actors = Actors { organizations: BTreeMap::new(), server: ServerChecked::synthetic(Uuid::nil()) };
+    for (name, actor) in fixtures["actors"].as_object().expect("actors") {
+        let id = actor["actor"].as_str().and_then(|id| id.parse().ok()).expect("an actor's identifier");
+        let intended = operating.filter(|(named, _)| named == name).map(|(_, intended)| intended);
+        match (actor["organization"].as_str(), intended) {
+            (Some(organization), None) => { actors.organizations.insert(name.clone(), Checked::synthetic(organization, id)); }
+            (Some(organization), Some(intended)) => { actors.organizations.insert(name.clone(), Checked::operating(organization, id, intended)); }
+            (None, None) => actors.server = ServerChecked::synthetic(id),
+            (None, Some(intended)) => actors.server = ServerChecked::operating(id, intended),
+        }
+    }
+    actors
+}
+
 /// Runs every scenario of `fixtures.json` in order against one fresh engine. The first scenario that fails is the error.
 pub async fn run(engine: &dyn Engine, witness: &dyn Witness) -> Result<Report, String> {
     let report = run_all(engine, witness).await?;
@@ -238,14 +276,7 @@ pub async fn run_all(engine: &dyn Engine, witness: &dyn Witness) -> Result<Repor
     let unsupported = engine.unsupported();
     let required: Vec<Operation> = serde_json::from_value(definition["required"].clone()).expect("required operations");
     if let Some(missing) = required.iter().find(|operation| unsupported.contains(operation)) { return Err(format!("the engine does not support {missing:?}, which every engine must")) }
-    let mut actors = Actors { organizations: BTreeMap::new(), server: ServerChecked::synthetic(Uuid::nil()) };
-    for (name, actor) in fixtures["actors"].as_object().expect("actors") {
-        let id = actor["actor"].as_str().and_then(|id| id.parse().ok()).expect("an actor's identifier");
-        match actor["organization"].as_str() {
-            Some(organization) => { actors.organizations.insert(name.clone(), Checked::synthetic(organization, id)); }
-            None => actors.server = ServerChecked::synthetic(id),
-        }
-    }
+    let actors = cast(&fixtures, None);
     let secrets: Vec<String> = serde_json::from_value(fixtures["secrets"].clone()).expect("secrets");
     clean(&json!(engine.describe()), &secrets)?;
     let mut kept = BTreeMap::from([("spam".to_owned(), json!(SPAM_PATTERN))]);
@@ -258,13 +289,37 @@ pub async fn run_all(engine: &dyn Engine, witness: &dyn Witness) -> Result<Repor
         // A scenario that needs an operation the engine does not have: only the calls of that operation are made, and
         // each must be refused as unsupported. Nothing else of the scenario runs, so nothing is half done.
         let refused = steps.iter().any(lacks);
-        let outcome: Result<(), String> = async {
+        // What the last step with "capacity" came to: whether the engine held the values. The steps with "when" follow it.
+        let mut held: Option<bool> = None;
+        let mut arranged: Vec<Condition> = Vec::new();
+        let outcome: Result<bool, String> = async {
         for (index, step) in steps.iter().enumerate() {
             if refused && !lacks(step) { continue }
+            if let (false, Some(when)) = (refused, step.get("when").and_then(Value::as_str)) {
+                let wanted = match when { "held" => true, "refused" => false, _ => panic!("a step's \"when\" is held or refused: {when}") };
+                if held != Some(wanted) { continue }
+            }
             let call = step["call"].as_str().expect("a step's call");
             let at = format!("{name}, step {} ({call})", index + 1);
+            if call == "bench.arrange" {
+                let condition: Condition = serde_json::from_value(step["with"]["condition"].clone()).expect("a condition");
+                let on = step["with"]["on"].as_bool().expect("on");
+                if !witness.arrange(condition, on).await {
+                    if on && index == 0 { return Ok(false) }
+                    return Err(format!("{at}: the bench could not {} the condition", if on { "arrange" } else { "take away" }));
+                }
+                if on { arranged.push(condition) } else { arranged.retain(|held| *held != condition) }
+                report.steps += 1;
+                continue;
+            }
             let with = resolved(&step["with"], &kept);
-            let answer = ask(engine, witness, &actors, step["as"].as_str(), call, &with).await;
+            // "operation": the call is asked as the hosting layer asks it, under a proof that names the operation, so
+            // that the engine remembers it and takes it once. Its content is the step's own.
+            let operating = step.get("operation").map(|id| {
+                let intended = Intended { id: id.as_str().and_then(|id| id.parse().ok()).expect("an operation's identifier"), content: Sha256::digest(format!("{call} {with}").as_bytes()).into() };
+                cast(&fixtures, Some((step["as"].as_str().expect("an operation's actor"), intended)))
+            });
+            let answer = ask(engine, witness, operating.as_ref().unwrap_or(&actors), step["as"].as_str(), call, &with).await;
             report.steps += 1;
             if let Ok(answer) = &answer {
                 clean(answer, &secrets).map_err(|error| format!("{at}: {error}"))?;
@@ -274,11 +329,19 @@ pub async fn run_all(engine: &dyn Engine, witness: &dyn Witness) -> Result<Repor
                 // A value Mail itself refuses never reaches the engine, whatever the engine supports.
                 let typed = answer == Err(Refusal::Invalid) && step["refuses"] == "invalid";
                 if answer != Err(Refusal::Unsupported) && !typed { return Err(format!("{at}: an engine without this operation answered {answer:?}, not unsupported")) }
+                if let Err(refusal) = &answer { report.refusals.insert(code(*refusal)); }
             } else {
+                // "capacity": the values are each valid and the largest Mail admits. An engine that can not hold them
+                // refuses them whole as too large; one that can answers, and the steps after it say what follows from each.
+                let capacity = step.get("capacity") == Some(&Value::Bool(true));
                 match (&answer, step["refuses"].as_str()) {
-                    (Err(refusal), Some(expected)) if code(*refusal) == expected => {}
+                    (Err(refusal), Some(expected)) if code(*refusal) == expected => { report.refusals.insert(code(*refusal)); if capacity { held = Some(false) } }
+                    (Ok(_), Some("too_large")) if capacity => { held = Some(true); report.held.push(at.clone()) }
                     (Ok(answer), None) => {
                         if let Some(expected) = step.get("gives") { if !matches(expected, answer) { return Err(format!("{at}: expected {expected}, found {answer}")) } }
+                        for recipient in answer.get("recipients").and_then(Value::as_array).into_iter().flatten() {
+                            if let Some(reason) = recipient["reason"].as_str() { report.refusals.insert(reason.to_owned()); }
+                        }
                         for (keep, pointer) in step.get("keep").and_then(Value::as_object).into_iter().flatten() {
                             let found = answer.pointer(pointer.as_str().expect("a pointer")).ok_or_else(|| format!("{at}: nothing at {pointer} in {answer}"))?;
                             kept.insert(keep.clone(), found.clone());
@@ -306,10 +369,13 @@ pub async fn run_all(engine: &dyn Engine, witness: &dyn Witness) -> Result<Repor
             if answer.is_err() && now != active { return Err(format!("{at}: a refusal changed the revision from {active} to {now}")) }
             active = now;
         }
-        Ok(()) }.await;
+        Ok(true) }.await;
+        // A scenario that ended early leaves no condition behind for the scenarios after it.
+        for condition in arranged { witness.arrange(condition, false).await; }
         match outcome {
-            Ok(()) if refused => report.refused.push(name.to_owned()),
-            Ok(()) => report.passed.push(name.to_owned()),
+            Ok(false) => report.unarranged.push(name.to_owned()),
+            Ok(true) if refused => report.refused.push(name.to_owned()),
+            Ok(true) => report.passed.push(name.to_owned()),
             Err(error) => {
                 report.failed.push((name.to_owned(), error));
                 // The scenarios after a failed one start from what the engine reports now.
@@ -355,10 +421,48 @@ fn the_fixtures_cover_every_call_of_every_operation_with_synthetic_names_only() 
             assert!(steps.iter().any(|step| &step["call"] == call && step.get("refuses").is_none()), "{call} is never answered");
         }
     }
-    // Every refusal an engine can be brought to on purpose. Unsupported has its own test; unavailable needs a broken engine.
-    let text = FIXTURES;
-    for refusal in ["invalid", "not_found", "conflict", "disabled", "unknown_recipient", "sender_not_owned", "deferred"] {
-        assert!(text.contains(&format!("\"{refusal}\"")), "{refusal} is never expected");
+    // Every one of the ten refusals is expected somewhere, and this says where. As the answer to a call: by a step's
+    // "refuses". As the reason for one recipient of a receipt: in a step's "gives". `unsupported` is expected by the
+    // runner of every call of an operation the engine says it does not have, and of no other call.
+    let refusals: Vec<String> = serde_json::from_value(definition["refusals"].clone()).unwrap();
+    assert_eq!(refusals.len(), 10);
+    let reasons: Vec<&str> = steps.iter().flat_map(|step| step["gives"]["recipients"].as_array().into_iter().flatten()).filter_map(|recipient| recipient["reason"].as_str()).collect();
+    for refusal in &refusals {
+        let answered = steps.iter().any(|step| step["refuses"] == refusal.as_str());
+        let reason = reasons.contains(&refusal.as_str());
+        match refusal.as_str() {
+            "unsupported" => assert!(!answered && !reason, "unsupported is the runner's to expect"),
+            "unknown_recipient" => assert!(reason, "{refusal} is never expected as the reason for a recipient"),
+            "deferred" => assert!(reason && answered, "deferred is expected both as the reason for a recipient and as the answer to a call"),
+            _ => assert!(answered, "{refusal} is never expected as the answer to a call"),
+        }
+    }
+    // `invalid` is expected both of a value Mail's own types refuse and of a change the engine's own check refuses;
+    // `too_large` and the second `invalid` and `unavailable` each in a scenario of their own.
+    let within = |condition: &str, refusal: &str| scenarios.iter().any(|scenario| {
+        let steps = scenario["steps"].as_array().unwrap();
+        steps[0]["call"] == "bench.arrange" && steps[0]["with"] == json!({"condition": condition, "on": true}) && steps.iter().any(|step| step["refuses"] == refusal)
+    });
+    assert!(within("revision_refused", "invalid") && within("unreachable", "unavailable") && within("withdrawal_owed", "deferred") && within("ledger_full", "deferred"));
+    // A step that names its operation is a change, and under a full ledger one that takes access away is answered.
+    for step in &steps {
+        if step.get("operation").is_some() { assert!(definition["answers"][step["call"].as_str().unwrap()] == "change" && step["operation"].as_str().is_some_and(|id| id.parse::<Uuid>().is_ok()), "{step}") }
+    }
+    assert!(scenarios.iter().any(|scenario| scenario["steps"][0]["with"]["condition"] == "ledger_full"
+        && scenario["steps"].as_array().unwrap().iter().take_while(|step| step["with"]["on"] != false).any(|step| step["call"] == "mailbox.disable" && step.get("refuses").is_none())));
+    // The form of the three kinds of step that are not a plain call.
+    for scenario in scenarios {
+        let (steps, mut capacity, mut arranged) = (scenario["steps"].as_array().unwrap(), false, Vec::new());
+        for (index, step) in steps.iter().enumerate() {
+            if step.get("capacity").is_some() { assert_eq!((&step["capacity"], &step["refuses"]), (&json!(true), &json!("too_large")), "{step}"); capacity = true; }
+            if let Some(when) = step.get("when") { assert!(capacity && (when == "held" || when == "refused"), "a \"when\" follows a step with \"capacity\": {step}") }
+            if step["call"] == "bench.arrange" {
+                let condition: Condition = serde_json::from_value(step["with"]["condition"].clone()).unwrap();
+                if step["with"]["on"] == true { assert!(index == 0 && arranged.is_empty(), "a condition is arranged by a scenario's first step only: {}", scenario["name"]); arranged.push(condition) }
+                else { assert_eq!(arranged.pop(), Some(condition), "{}", scenario["name"]) }
+            }
+        }
+        assert!(arranged.is_empty(), "{} leaves a condition behind", scenario["name"]);
     }
     // PRD 0093 E-27: names under the reserved .test top-level domain only.
     fn names(value: &Value, found: &mut Vec<String>) {
@@ -372,6 +476,8 @@ fn the_fixtures_cover_every_call_of_every_operation_with_synthetic_names_only() 
     let host = |text: &str| text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect::<String>().to_lowercase();
     let mut checked = 0;
     for step in steps {
+        // With every generated list written out.
+        let step = &json!({"with": resolved(&step["with"], &BTreeMap::new())});
         let mut found = Vec::new();
         names(&step["with"], &mut found);
         for text in found.iter().filter(|text| text.contains('@')) {
@@ -383,16 +489,82 @@ fn the_fixtures_cover_every_call_of_every_operation_with_synthetic_names_only() 
             if !text.contains('@') { assert!(host(text).ends_with(".test"), "{text}"); checked += 1; }
         }
     }
-    assert!(checked > 100, "{checked}");
+    assert!(checked > 20_100, "{checked}");
+}
+
+/// PRD 0093 E-2, "one versioned definition": the version is written once in the definition, the interface in code
+/// and the fixtures each name that one, and every published version is locked. `tests/engine.sh` holds the rest: no
+/// other file of the engine, its tests or its deployment definitions writes the version.
+#[test]
+fn the_interface_has_one_version_and_the_fixtures_name_it() {
+    fn keys(value: &Value, key: &str, found: &mut Vec<Value>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| keys(item, key, found)),
+            Value::Object(fields) => fields.iter().for_each(|(name, field)| { if name == key { found.push(field.clone()) } keys(field, key, found) }),
+            _ => {}
+        }
+    }
+    let (definition, fixtures) = (definition(), fixtures());
+    let (mut versions, mut named, mut reported, mut stray) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // (The definition's shape of a status has a field of that name for the engine's own version: a type, not a version.)
+    keys(&definition, "version", &mut versions);
+    assert_eq!((&definition["version"], versions), (&json!(VERSION), vec![json!("string"), json!(VERSION)]), "the definition writes its version once");
+    assert_eq!(DEFINITION.matches(VERSION).count(), 1, "the definition writes its version once");
+    keys(&fixtures, "contract", &mut named);
+    assert_eq!(named, [json!(VERSION)], "the fixtures name the version of the definition, once");
+    keys(&fixtures, "version", &mut stray);
+    assert!(stray.is_empty(), "the fixtures have no version of their own: {stray:?}");
+    // Where the fixtures expect a status to name the interface, it is this version.
+    keys(&fixtures, "interface", &mut reported);
+    assert!(!reported.is_empty() && reported.iter().all(|version| version == VERSION), "{reported:?}");
+    assert_eq!(FIXTURES.matches(VERSION).count(), 1 + reported.len());
+    // Every published version is locked once, in order, and the last one is this one.
+    let number = |version: &str| version.split('.').map(|part| part.parse::<u64>().expect("a number")).collect::<Vec<_>>();
+    assert!(LOCKED.iter().all(|(version, digest)| number(version).len() == 3 && digest.len() == 64));
+    assert!(LOCKED.windows(2).all(|pair| number(pair[0].0) < number(pair[1].0)), "the locked versions rise");
+    assert_eq!(LOCKED.last().map(|(version, _)| *version), Some(VERSION));
 }
 
 #[tokio::test]
 async fn the_test_double_passes_the_contract() {
-    let double = Double::new();
+    // A double that holds less than the largest list, as Engine A does: every step of every scenario is asked but the
+    // four that follow a list that was held.
+    let double = Double::new().holding(CAPACITY);
     let report = run(&double, &double).await.unwrap();
-    assert_eq!((report.passed.len(), report.refused.len()), (12, 0), "{report:?}");
+    assert_eq!((report.passed.len(), report.refused.len(), report.unarranged.len(), report.held.len()), (17, 0, 0, 0), "{report:?}");
     let steps: usize = fixtures()["scenarios"].as_array().unwrap().iter().map(|scenario| scenario["steps"].as_array().unwrap().len()).sum();
-    assert_eq!((report.steps, steps), (148, 148), "{report:?}");
+    assert_eq!((report.steps, steps), (214, 216), "{report:?}");
+    // Every refusal but `unsupported` was given where the fixtures expect it. That one is the next test's.
+    let refusals: Vec<String> = serde_json::from_value(definition()["refusals"].clone()).unwrap();
+    assert_eq!(report.refusals.iter().cloned().collect::<Vec<_>>(), { let mut all: Vec<String> = refusals.into_iter().filter(|refusal| refusal != "unsupported").collect(); all.sort(); all });
+    // A double that holds any list passes the same fixtures the other way: the two largest lists are held, the steps
+    // that follow a held list are asked instead of the four that follow a refused one, and `too_large` is never given.
+    let roomy = Double::new();
+    let report = run(&roomy, &roomy).await.unwrap();
+    assert_eq!((report.passed.len(), report.held.len(), report.steps, report.refusals.contains("too_large")), (17, 2, 212, false), "{report:?}");
+}
+
+struct Without<'a>(&'a Double, Condition);
+impl Witness for Without<'_> {
+    fn filed<'a>(&'a self, mailbox: MailboxId, delivery: DeliveryId) -> Pin<Box<dyn Future<Output = Option<Folder>> + Send + 'a>> { self.0.filed(mailbox, delivery) }
+    fn left<'a>(&'a self, delivery: DeliveryId) -> Pin<Box<dyn Future<Output = Option<(String, Option<String>)>> + Send + 'a>> { self.0.left(delivery) }
+    fn arrange<'a>(&'a self, condition: Condition, on: bool) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        if condition == self.1 { Box::pin(std::future::ready(false)) } else { Witness::arrange(self.0, condition, on) }
+    }
+}
+
+#[tokio::test]
+async fn a_scenario_whose_condition_the_bench_can_not_arrange_is_reported_and_never_passed() {
+    for (condition, scenario, refusal) in [(Condition::RevisionRefused, "A change that the engine's own check refuses is refused as invalid, changes nothing and holds nothing back", None),
+        (Condition::Unreachable, "An engine that can not be reached refuses as unavailable, accepts nothing and reports that it is not healthy", Some("unavailable")),
+        (Condition::WithdrawalOwed, "While a withdrawal of access is owed, every other change and all mail is deferred, and nothing is lost", None),
+        (Condition::LedgerFull, "An engine with no room to remember another operation defers a new change, and never one that takes access away", None)] {
+        let double = Double::new().holding(CAPACITY);
+        let report = run(&double, &Without(&double, condition)).await.unwrap();
+        assert_eq!((report.unarranged.as_slice(), report.passed.len(), report.failed.len()), ([scenario.to_owned()].as_slice(), 16, 0), "{report:?}");
+        assert!(!report.passed.iter().any(|passed| passed == scenario));
+        if let Some(refusal) = refusal { assert!(!report.refusals.contains(refusal), "{report:?}") }
+    }
 }
 
 #[tokio::test]
@@ -401,14 +573,15 @@ async fn an_engine_without_an_operation_refuses_it_and_passes_the_rest() {
     let double = Double::without(&[Operation::Aliases, Operation::Quotas]);
     let report = run(&double, &double).await.unwrap();
     assert_eq!(report.refused, ["An alias delivers to mailboxes of its own organization until it is removed", "A storage limit is set and read with the usage"]);
-    assert_eq!(report.passed.len(), 10, "{report:?}");
+    assert_eq!(report.passed.len(), 15, "{report:?}");
+    assert!(report.refusals.contains("unsupported"));
     // Every operation that is not required can be absent, one at a time.
     let required: Vec<Operation> = serde_json::from_value(definition()["required"].clone()).unwrap();
     for operation in Operation::ALL {
         let double = Double::without(&[operation]);
         let outcome = run(&double, &double).await;
         if required.contains(&operation) { assert!(outcome.unwrap_err().contains("every engine must"), "{operation:?}") }
-        else { let report = outcome.unwrap_or_else(|error| panic!("{operation:?}: {error}")); assert!(!report.refused.is_empty() && report.passed.len() + report.refused.len() == 12, "{operation:?}: {report:?}") }
+        else { let report = outcome.unwrap_or_else(|error| panic!("{operation:?}: {error}")); assert!(!report.refused.is_empty() && report.passed.len() + report.refused.len() == 17, "{operation:?}: {report:?}") }
     }
 }
 
@@ -422,8 +595,12 @@ async fn the_fixtures_catch_an_engine_that_breaks_the_contract() {
         (Fault::ReportsPendingAsActive, vec![], "was answered as active"),
         (Fault::LeaksSecret, vec![], "an answer holds a credential"),
         (Fault::AppliesAnotherOrganizationsList, vec![], "Blocked senders are filed in Junk"),
+        (Fault::KeepsRefusedList, vec![], "A list that is more than the engine can hold is refused whole"),
+        (Fault::HealthyWhileUnreachable, vec![], "An engine that can not be reached refuses as unavailable"),
+        (Fault::ChangesWhileAWithdrawalIsOwed, vec![], "While a withdrawal of access is owed"),
+        (Fault::TakesAnOperationWithoutRoom, vec![], "An engine with no room to remember another operation"),
     ] {
-        let double = Double::with(&without, Some(fault));
+        let double = Double::with(&without, Some(fault)).holding(CAPACITY);
         let error = run(&double, &double).await.expect_err(&format!("{fault:?} passed the contract"));
         assert!(error.contains(caught), "{fault:?}: {error}");
     }

@@ -76,6 +76,8 @@ use crate::engine::{Address, Blocked, Change, Checked, content, CredentialId, De
 pub mod client;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub mod shape;
 
 /// How the salted hash of a credential is made: Argon2id, version 19, kept as the standard PHC string
 /// (`$argon2id$v=19$m=65536,t=3,p=1$salt$hash`) with a 16-byte salt and a 32-byte hash. Dovecot's ARGON2ID scheme

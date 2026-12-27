@@ -31,7 +31,7 @@ pub use proof::{Checked, Intended, Scope, ServerChecked};
 mod ledger;
 pub use ledger::Ledger;
 #[cfg(test)]
-mod contract;
+pub(crate) mod contract;
 #[cfg(test)]
 pub mod double;
 
