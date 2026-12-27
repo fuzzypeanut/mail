@@ -270,6 +270,15 @@ const SETTLES_MS: u64 = 3_000;
 /// A lease with less than this left is over for the agent: the watcher may be ending the program already.
 const LEASE_MARGIN_MS: u64 = 50;
 
+/// How long a renewal or a switch lets the program run: `wire::LEASE_MS`, and nothing else in the agent that is
+/// built. Only the unit tests have another value, and only those about a lease that is over at a certain step of a
+/// switch: with the lease of 3 seconds their steps were a few hundred ms apart, and a machine that was busy for that
+/// long failed them. They set a longer lease, so that their steps are seconds apart, and assert the same.
+#[cfg(not(test))]
+const fn lease_ms() -> u64 { wire::LEASE_MS }
+#[cfg(test)]
+fn lease_ms() -> u64 { tests::LEASE.load(std::sync::atomic::Ordering::SeqCst) }
+
 /// The processes that descend from the ones in `known`, added to it, as /proc names them now. A program is not one
 /// process group: Postfix's master makes a session of its own, so a signal to the group of what the agent started
 /// reaches the script that started the master and not the master.
@@ -478,7 +487,7 @@ impl Agent {
         if !wire::is_hash(hash) { return Err(Why::Malformed) }
         let current = self.current().filter(|current| current.revision == revision && current.hash == hash).ok_or(Why::NotInForce)?;
         if !self.intact(&current) { return Err(Why::HashMismatch) }
-        let until = began + wire::LEASE_MS;
+        let until = began + lease_ms();
         // A renewal that waited here until its own time was over renews nothing.
         if until <= monotonic_ms() + LEASE_MARGIN_MS { return Err(Why::NotInForce) }
         match self.child {
@@ -679,7 +688,7 @@ impl Agent {
     fn switch_at(&mut self, revision: u64, hash: &str, began: u64) -> Result<(), Why> {
         if !wire::is_hash(hash) { return Err(Why::Malformed) }
         self.lapsed();
-        self.offered = began + wire::LEASE_MS;
+        self.offered = began + lease_ms();
         let directory = self.directory((revision, hash));
         let name = PathBuf::from(directory.file_name().ok_or(Why::Malformed)?);
         let named = self.named(name.to_str().ok_or(Why::Malformed)?).filter(|_| revision > 0).ok_or(Why::NotStaged)?;
@@ -1157,6 +1166,19 @@ mod tests {
     /// other's programs: the tests that start one run one at a time.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn one() -> std::sync::MutexGuard<'static, ()> { ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
+    /// The lease of the agents of these tests: `wire::LEASE_MS` unless a test holds a `Long`.
+    pub(super) static LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wire::LEASE_MS);
+    /// A longer lease, for a test in which something must happen before the lease is over and something else after:
+    /// held under `one()`, so no other agent of these tests runs with it, and the usual lease is back when it is dropped.
+    struct Long(u64);
+    fn long(lease: u64) -> Long { LEASE.store(lease, std::sync::atomic::Ordering::SeqCst); Long(lease) }
+    impl Drop for Long { fn drop(&mut self) { LEASE.store(wire::LEASE_MS, std::sync::atomic::Ordering::SeqCst); } }
+    /// The lease those tests run with, and how much of it is left when their switch begins. What the test's own
+    /// thread and the machine may lose without the test meaning something else: 3 seconds before the switch begins
+    /// (it must begin under the lease), and 4 seconds and more after it (the lease the switch gives is 9 seconds from
+    /// its beginning, and the last look at the program comes 5 seconds after it).
+    const LONG: u64 = 9_000;
+    const LEFT: u64 = 3_000;
     fn hash(byte: char) -> String { std::iter::repeat_n(byte, 64).collect() }
     fn numbers(state: &State) -> (Option<u64>, Option<u64>) { (state.loaded.as_ref().map(|named| named.revision), state.current.as_ref().map(|named| named.revision)) }
     /// The program and everything it started end at once, as they do when the agent, the first process of the workload, is killed.
@@ -1489,9 +1511,10 @@ mod tests {
     #[test]
     fn a_lease_that_is_over_during_a_switch_restarts_the_program_and_does_not_end_the_workload() {
         let _one = one();
-        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "1.2"]), ready: None, told: &[], anew: None, cools: false };
+        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "4"]), ready: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let lease = long(LONG);
         let mut agent = watched(&SLOW);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
@@ -1499,11 +1522,13 @@ mod tests {
         let began = monotonic_ms();
         agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
-        // 700 ms of the lease are left when the switch begins, and reading the revision takes 1.2 seconds.
-        while monotonic_ms() < began + wire::LEASE_MS - 700 { std::thread::sleep(Duration::from_millis(10)); }
+        // 3 seconds of the lease are left when the switch begins, and reading the revision takes 4 seconds.
+        while monotonic_ms() < began + lease.0 - LEFT { std::thread::sleep(Duration::from_millis(10)); }
         agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
+        // Started, asked to read the revision while it ran, and started again: the switch did begin under the lease.
+        assert_eq!(agent.reads, 3, "the lease was over before the switch began: this is not what the test is about");
         assert_ne!(agent.child, Some(main), "the program the watcher was ending was reported as running");
         let again = agent.child.expect("a program");
         // The watcher finishes with the program it was ending, and leaves the new one alone.
@@ -1525,10 +1550,11 @@ mod tests {
             "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
             "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
             "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
-            checks: &[], reload: Some(&["sleep", "0.8"]), ready: None, told: &[], anew: None, cools: false };
+            checks: &[], reload: Some(&["sleep", "3.1"]), ready: None, told: &[], anew: None, cools: false };
         let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let lease = long(LONG);
         let mut agent = watched(&MASTER);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
@@ -1536,12 +1562,13 @@ mod tests {
         let began = monotonic_ms();
         agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
-        // 700 ms of the lease are left when the switch begins and reading the revision takes 0.8 seconds: the agent is
+        // 3 seconds of the lease are left when the switch begins and reading the revision takes 3.1 seconds: the agent is
         // back 100 ms after the watcher told the program to stop, while the master is still stopping.
-        while monotonic_ms() < began + wire::LEASE_MS - 700 { std::thread::sleep(Duration::from_millis(10)); }
+        while monotonic_ms() < began + lease.0 - LEFT { std::thread::sleep(Duration::from_millis(10)); }
         agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))), "the program did not start again beside the one that was stopping");
+        assert_eq!(agent.reads, 3, "the lease was over before the switch began: this is not what the test is about");
         assert_ne!(agent.child, Some(main));
         let again = agent.child.expect("a program");
         std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
@@ -1679,13 +1706,14 @@ mod tests {
     #[test]
     fn a_signalled_program_whose_lease_is_over_before_it_shows_new_workers_is_started_again_with_the_revision() {
         let _one = one();
-        // New workers 600 ms after the signal, and no other new process meanwhile (the wait is the shell's own loop
+        // New workers 4 seconds after the signal, and no other new process meanwhile (the wait is the shell's own loop
         // over /proc/uptime); told to stop, the main process ends at once.
         const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
-            "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 60 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
+            "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 400 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
             "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let lease = long(LONG);
         let mut agent = watched(&SIGNALLED);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
@@ -1693,14 +1721,17 @@ mod tests {
         let began = monotonic_ms();
         agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
-        // 300 ms of the lease are left when the program is signalled.
-        while monotonic_ms() < began + wire::LEASE_MS - 300 { std::thread::sleep(Duration::from_millis(10)); }
+        // 3 seconds of the lease are left when the program is signalled.
+        while monotonic_ms() < began + lease.0 - LEFT { std::thread::sleep(Duration::from_millis(10)); }
         let asked = monotonic_ms();
         agent.switch_at(2, &hash('2'), asked).expect("a revision the program would have read is not refused because its lease was over");
         let took = monotonic_ms() - asked;
-        assert!(took < 2_500, "the agent waited {took} ms for workers of a program that had ended: every other lease is over by then");
+        // As before with the lease of 3 seconds (2,500 ms): the agent is back half a second before a lease that was
+        // given when it was asked is over, which is what every other program has at best.
+        assert!(took < lease.0 - 500, "the agent waited {took} ms for workers of a program that had ended: every other lease is over by then");
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
+        assert_eq!(agent.reads, 3, "the lease was over before the program was signalled: this is not what the test is about");
         assert_ne!(agent.child, Some(main), "the program the watcher ended was reported as running");
         let again = agent.child.expect("a program");
         std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
