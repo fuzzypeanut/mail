@@ -2280,10 +2280,22 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         for mail in &deferred {
             let trying = Instant::now();
             let receipt = loop {
-                match engine.receive(mail).await {
+                // Reported as it happens, so that a failure says what each hand-over got and how long it took (the
+                // adapter gives a session a minute, which is also how long this tries). Nothing is held differently.
+                let began = Instant::now();
+                let got = engine.receive(mail).await;
+                eprintln!("{case}: hand-over of deferred mail, attempt {} at {} ms after in force was reported: {} after {} ms", repeated + 1, reported.elapsed().as_millis(),
+                    match &got { Ok(receipt) => format!("{:?}", receipt.recipients.iter().map(|recipient| recipient.outcome).collect::<Vec<_>>()), Err(refusal) => format!("{refusal:?}") }, began.elapsed().as_millis());
+                match got {
                     Ok(receipt) => break receipt,
                     Err(Refusal::Unavailable | Refusal::Deferred) if trying.elapsed() < Duration::from_secs(60) => { repeated += 1; tokio::time::sleep(Duration::from_millis(500)).await }
-                    Err(refusal) => panic!("{case}: the mail Mail had deferred was not taken once the revision was in force: {refusal:?}"),
+                    Err(refusal) => {
+                        let samples = watch.samples.lock().expect("the watch's notes").clone();
+                        eprintln!("{case}: the programs since the workload came back, by the watch (stopped, agent not answering, lapses): {}; its last sample: {:?}; the agents now: {:?}",
+                            stopped_between(&samples, back, wall()).0, samples.last(), engine.binding.reports().await.map(|state| state.map(|state| (state.running, state.leased, state.lapses))));
+                        eprintln!("{case}: the last of the probe's hand-overs: {:?}", probe.seen.lock().expect("the probe's notes").iter().rev().take(8).collect::<Vec<_>>());
+                        panic!("{case}: the mail Mail had deferred was not taken once the revision was in force: {refusal:?}")
+                    }
                 }
             };
             // How long after Mail reported the revision as in force everywhere the transport took mail from Mail.
