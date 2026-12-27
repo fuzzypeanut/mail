@@ -175,9 +175,15 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
     }
 }
 
-/// Background work requires authorization evidence from the last 30 days and no later denial.
+/// Background work requires authorization evidence and no later denial. The evidence is the last request of the member
+/// that the Authorization authority allowed (`actor`); Mail has no other way to learn that a member may still use it
+/// (the platform offers an application neither a question about a member nor a notice of a disabled account). For an
+/// account at a provider of the member the evidence counts for 30 days. For the account of a hosted mailbox it counts
+/// for 15 minutes (PRD 0093 E-16, provisional): Mail's work on a mailbox this deployment hosts stops that long after
+/// the member's last allowed request at the latest, and starts again with the next one.
 pub const BACKGROUND_AUTHORIZED: &str = "EXISTS (SELECT FROM actor_access x WHERE x.organization=account.organization
-    AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - interval '30 days')";
+    AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - CASE WHEN EXISTS (SELECT FROM hosted_mailbox h
+        WHERE h.organization=account.organization AND h.id=account.id AND h.account=account.actor) THEN interval '15 minutes' ELSE interval '30 days' END)";
 
 pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str, target: Option<Uuid>, outcome: &str) -> Result<(), Fault> {
     sqlx::query("INSERT INTO mail_audit (organization,actor,action,target,outcome) VALUES ($1,$2,$3,$4,$5)")

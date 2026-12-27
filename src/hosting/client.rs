@@ -163,15 +163,27 @@ impl<'a> Hosting<'a> {
         let organization = organization.to_owned();
         match self.told(open, intent, Some(&secret)).await {
             Ok(change) => {
-                // A new secret also resumes the searches for Sent copies that the old one's refusal paused.
-                if existing.is_some() { crate::send::restart_reconciliation(self.db, mailbox).await?; }
+                // After the commit, and not part of the answer: a new secret also resumes the searches for Sent copies
+                // that the old one's refusal paused. If that fails here, the account's next synchronization that
+                // succeeds does it (`sync::finish`), and the mailbox is connected all the same.
+                if existing.is_some() && crate::send::restart_reconciliation(self.db, mailbox).await.is_err() {
+                    eprintln!("mail hosting: the Sent-copy searches of a connected mailbox were not restarted");
+                }
                 Ok(Connected { account: mailbox, member, credential, change })
             }
             Err(refused) => {
-                // The engine has no such credential, and Mail has withdrawn it. An account that only this request
-                // made holds a secret for nothing: it goes. One the member had before stays, stopped (`follow`).
-                if existing.is_none() {
-                    sqlx::query("DELETE FROM account WHERE organization=$1 AND actor=$2 AND id=$3").bind(&organization).bind(member).bind(mailbox).execute(self.db).await?;
+                // An error is not always a refusal. Nothing may be committed (then nothing is here to clean up); the
+                // engine may have refused and Mail withdrawn the credential (definite: its row says revoked); or the
+                // intent is committed and its outcome is not known to Mail yet: the engine was not asked, or took the
+                // secret and Mail did not record it. Only the durable row decides. Withdrawn: an account that only
+                // this request made holds a secret for nothing, and goes; one the member had before stays, stopped
+                // (`follow`). Not known: the account stays as committed, with the secret the engine may have. The
+                // reconciler settles the intent, always by withdrawing (an intent holds no secret to offer again), and
+                // `follow` then stops the account; connecting again settles it first and renews the account.
+                let withdrawn: Option<bool> = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM hosted_credential WHERE organization=$1 AND id=$2")
+                    .bind(&organization).bind(credential.0).fetch_optional(self.db).await.unwrap_or(Some(false));
+                if existing.is_none() && withdrawn == Some(true) {
+                    let _ = sqlx::query("DELETE FROM account WHERE organization=$1 AND actor=$2 AND id=$3").bind(&organization).bind(member).bind(mailbox).execute(self.db).await;
                 }
                 Err(refused.into())
             }

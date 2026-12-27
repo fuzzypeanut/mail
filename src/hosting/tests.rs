@@ -2476,11 +2476,33 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
     // A second member's mailbox. A credential the engine does not take leaves no account behind.
     let ada = member(&db, &first.name).await;
     let (second_box, _) = hosting.mailbox_create(&first.who, &format!("ada@{}", first.domain), ada).await.unwrap();
-    hosting.breaking(Some(Step::AfterIntent));
+    engine.down.store(true, Ordering::SeqCst);
     assert_eq!(hosting.account_connect(&first.who, second_box.0, &approved(993)).await, refused(Refusal::Unavailable));
-    hosting.breaking(None);
-    assert_eq!(account_state(&db, second_box.0).await, None);
+    engine.down.store(false, Ordering::SeqCst);
+    assert_eq!(account_state(&db, second_box.0).await, None, "a definite refusal left the account this request made");
     hosting.reconcile_of(&first.name).await.unwrap();
+    // An error that is not a refusal: the intent is committed and Mail does not know the outcome, because the
+    // service died before the engine was asked, after the engine took the secret, or while the acknowledgement was
+    // committed. The account is not deleted on a guess: it stays as committed, with the secret, until the durable
+    // result is there. After a restart the reconciler withdraws the credential (it has no secret to offer again),
+    // at the engine too, and the account stops with the reason; connecting again renews that account.
+    for step in [Step::AfterIntent, Step::AfterEngine, Step::AcknowledgementCommit] {
+        hosting.breaking(Some(step));
+        assert_eq!(hosting.account_connect(&first.who, second_box.0, &approved(993)).await, refused(Refusal::Unavailable), "{step:?}");
+        hosting.breaking(None);
+        assert_eq!(account_state(&db, second_box.0).await, running(), "{step:?}: the account of an intent whose outcome is not known");
+        let kept: Vec<u8> = sqlx::query_scalar("SELECT sealed_credential FROM account WHERE id=$1").bind(second_box.0).fetch_one(&db).await.unwrap();
+        let held = sealer.open(&kept, &first.name, ada, second_box.0).expect("the secret the account keeps");
+        let taken = engine.credential_check(first.who.proof(), second_box, &held).await.is_ok_and(|sign_in| sign_in.accepted);
+        assert_eq!(taken, step != Step::AfterIntent, "{step:?}: whether the engine has the secret");
+        assert_eq!(hosting.credentials(&first.who, second_box.0).await.unwrap().last().map(|credential| credential.revoked), Some(None), "{step:?}: not withdrawn on a guess");
+        // The restart: another instance of the layer over the same tables and the same engine.
+        let restarted = Hosting::new(&db, Some(&engine), &sealer);
+        assert_eq!(restarted.reconcile_of(&first.name).await.map(|reconciled| reconciled.remaining), Ok(0), "{step:?}");
+        assert_eq!(hosting.credentials(&first.who, second_box.0).await.unwrap().last().map(|credential| credential.revoked), Some(Some(true)), "{step:?}: withdrawn, and confirmed");
+        assert!(!engine.credential_check(first.who.proof(), second_box, &held).await.is_ok_and(|sign_in| sign_in.accepted), "{step:?}: the engine still takes a secret Mail withdrew");
+        assert_eq!(account_state(&db, second_box.0).await, stopped(CREDENTIAL_REVOKED), "{step:?}: the account after the durable result");
+    }
     let hers = hosting.account_connect(&first.who, second_box.0, &approved(993)).await.expect("the second member's");
     assert_eq!((hers.member, account_state(&db, second_box.0).await), (ada, running()));
     // Removed, after its credential is revoked: the account says so and never runs again.
@@ -2495,6 +2517,23 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
     // Nothing of this reached an account that is not a hosted mailbox's, or the other organization's.
     untouched().await;
     assert_eq!(account_state(&db, other.0).await, running());
+
+    // E-16, the part that is Mail's: how old the evidence that a member may use Mail can be for Mail's background
+    // work. The workers' own condition is asked (`BACKGROUND_AUTHORIZED`: synchronization, snoozed messages, sending,
+    // Sent copies). For the account of a hosted mailbox it is 15 minutes; for an account at a provider, 30 days. A
+    // denial ends both at once, and a new allowed request starts both again.
+    let may = |account: Uuid| { let db = db.clone(); async move {
+        sqlx::query_scalar::<_, bool>(&format!("SELECT {} FROM account WHERE id=$1", crate::BACKGROUND_AUTHORIZED)).bind(account).fetch_one(&db).await.expect("the workers' condition")
+    } };
+    let evidence = |minutes: i32, denied: bool| { let (db, first, second, here, there) = (db.clone(), first.name.clone(), second.name.clone(), first.member, second.member); async move {
+        sqlx::query("UPDATE actor_access SET authorized_at=clock_timestamp() - make_interval(mins => $1), denied_at=CASE WHEN $2 THEN clock_timestamp() END
+            WHERE (organization,actor) IN (($3,$4),($5,$6))").bind(minutes).bind(denied).bind(first).bind(here).bind(second).bind(there).execute(&db).await.expect("the evidence");
+    } };
+    for (minutes, denied, hosted, at_a_provider) in [(0, false, true, true), (14, false, true, true), (16, false, false, true), (29 * 24 * 60, false, false, true),
+        (31 * 24 * 60, false, false, false), (0, true, false, false), (0, false, true, true)] {
+        evidence(minutes, denied).await;
+        assert_eq!((may(other.0).await, may(external).await), (hosted, at_a_provider), "evidence {minutes} minutes old, denied: {denied} (the hosted mailbox's account, the account at a provider)");
+    }
 }
 
 /// PRD 0093 E-11, piece 8c-19: the hosting routes over HTTP with an engine selected. Mail's own router on a loopback

@@ -297,7 +297,8 @@ async fn dispatch(app: Arc<App>) {
 fn sendable() -> String { access::send_sql("account", "s.organization", "s.actor") }
 fn evidence() -> String {
     format!("({BACKGROUND_AUTHORIZED} AND (s.actor=account.actor OR EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor=s.actor
-        AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - interval '30 days')))")
+        AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - CASE WHEN EXISTS (SELECT FROM hosted_mailbox h
+            WHERE h.organization=account.organization AND h.id=account.id AND h.account=account.actor) THEN interval '15 minutes' ELSE interval '30 days' END)))")
 }
 
 #[derive(sqlx::FromRow)]
