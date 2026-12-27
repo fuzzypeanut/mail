@@ -57,7 +57,7 @@ fn compared(known: &BTreeMap<Uuid, Known>, held: Vec<wire::Waiting>, directories
 }
 
 impl EngineA {
-    async fn known(&self) -> Result<BTreeMap<Uuid, Known>, Refusal> {
+    async fn every_mailbox(&self) -> Result<BTreeMap<Uuid, Known>, Refusal> {
         let db = self.source.get().ok_or(Refusal::Unavailable)?;
         let rows: Vec<(Uuid, String, String, bool)> = sqlx::query_as("SELECT m.id, m.organization, m.local_part || '@' || d.name, m.removed_at IS NOT NULL FROM hosted_mailbox m
             JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id").fetch_all(db).await.map_err(|_| Refusal::Unavailable)?;
@@ -67,7 +67,7 @@ impl EngineA {
     /// What the transport holds back and the mailboxes that only one side has. Changes nothing. It needs a running
     /// transport, so Mail has put a revision in force by then.
     pub async fn restored(&self) -> Result<Restored, Refusal> {
-        let known = self.known().await?;
+        let known = self.every_mailbox().await?;
         let held = self.binding.ask(Program::Postfix, &Request::Held {}, WAIT).await.filter(|answer| answer.refused.is_none()).and_then(|answer| answer.held).ok_or(Refusal::Unavailable)?;
         let directories = self.binding.ask(Program::Dovecot, &Request::Mailboxes {}, WAIT).await.filter(|answer| answer.refused.is_none()).and_then(|answer| answer.mailboxes).ok_or(Refusal::Unavailable)?;
         Ok(compared(&known, held, directories))
@@ -80,7 +80,7 @@ impl EngineA {
     pub async fn release_held(&self) -> Result<Restored, Refusal> {
         let listed = self.restored().await?;
         let db = self.source.get().ok_or(Refusal::Unavailable)?;
-        let known = self.known().await?;
+        let known = self.every_mailbox().await?;
         let sender = |address: &str| known.values().find(|one| !one.removed && one.address == address).map(|one| one.organization.clone());
         let organizations: std::collections::BTreeSet<String> = listed.held.iter().flat_map(|one| one.recipients.iter().filter_map(|to| to.organization.clone()).chain(sender(&one.sender))).collect();
         let audit = |outcome: &'static str| { let organizations = organizations.clone(); async move {
