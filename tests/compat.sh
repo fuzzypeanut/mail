@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Platform compatibility (pinned suite manifest plus a scheduled run against the latest platform).
-#   bash tests/compat.sh [pinned|latest] [all|service|browser|performance]
+#   bash tests/compat.sh [pinned|latest] [all|service|browser|performance|hosted]
 #     pinned   against the platform commit pinned in compat/suite.json (default)
 #     latest   against the newest platform: its latest v* release tag, else main
 #     service  Rust unit tests, the signed manifest against the platform schema, and the service suite with
 #              the scoped group-membership phases
 #     browser  the Mail module in Chromium under the Shell CSP against the real service
+#     hosted   the service suite once more, with hosted mailboxes on Engine A (PRD 0093 E-11: the pinned Postfix, Dovecot
+#              and Rspamd of tests/engine-a/harness.sh) in place of the GreenMail test server. Not part of all. It uses
+#              the harness's network, so it does not run beside tests/engine-a.sh, and needs Docker's containerd image store
 #     performance  the Dovecot workload (10,200 messages, 20 accounts) with Chromium frame timing
 # Everything runs in pinned containers; the host needs only Docker (with Compose), bash, git and tar.
 set -euo pipefail
@@ -28,7 +31,7 @@ cleanup() {
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
-case "$suites" in all|service|browser|performance) ;; *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser|performance]" >&2; exit 2 ;; esac
+case "$suites" in all|service|browser|performance|hosted) ;; *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser|performance|hosted]" >&2; exit 2 ;; esac
 
 case "$mode" in
     pinned)
@@ -47,7 +50,7 @@ case "$mode" in
             commit=$(git ls-remote "$repository" refs/heads/main | cut -f1)
         fi
         echo "Latest platform: $latest at $commit (pinned: $pinned)" ;;
-    *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser|performance]" >&2; exit 2 ;;
+    *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser|performance|hosted]" >&2; exit 2 ;;
 esac
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL could not resolve the platform commit"; exit 1; }
 
@@ -104,6 +107,18 @@ if [[ "$suites" == all || "$suites" == service ]]; then
 
     step "Service suite against Authorization and the PostgreSQL deployment at $commit (with group phases)"
     FP_TEST_GROUPS=1 bash tests/run.sh
+fi
+
+if [[ "$suites" == hosted ]]; then
+    step "Service suite against hosted mailboxes on Engine A (with group phases)"
+    docker build -q --target test -t "$tag-test" "$work/src" >/dev/null
+    built+=("$tag-test")
+    docker build -q --target engine-a-live -t "$tag-live" "$work/src" >/dev/null
+    built+=("$tag-live")
+    cid=$(docker create "$tag-live" none)
+    docker cp -q "$cid:/fp-mail-tests" "$work/fp-mail-tests"
+    docker rm "$cid" >/dev/null
+    FP_TEST_MAIL_UNIT_IMAGE="$tag-test" FP_TEST_PROVIDER=engine-a FP_TEST_RENDERER="$work/fp-mail-tests" FP_TEST_GROUPS=1 bash tests/run.sh
 fi
 
 if [[ "$suites" == all || "$suites" == browser || "$suites" == performance ]]; then

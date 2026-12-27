@@ -10,6 +10,7 @@
 #   ENGINE_A_REVISION  the revision directory the workloads run: what the renderer's writer wrote (tests/engine-a.sh
 #                      renders the two-organization settings fixture; there is no hand-written revision)
 #   ENGINE_A_SENDERS   the blocked senders of the settings fixture (senders.txt), for the smoke case that uses them
+#   ENGINE_A_TLS       a directory with cert.pem and key.pem for the engine, in place of the certificate made here
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
@@ -152,6 +153,9 @@ case ${1:-} in
     [ "$PLAN_RESOLVER" = "$resolver" ] || fail "the revision names the resolver $PLAN_RESOLVER; the test resolver is at $resolver"
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" -v "$state/secrets:/out" "$python" \
       python -I -B /mail/tests/engine-a/tool.py keys /input /out
+    # The service suite with Engine A as the provider (tests/run.sh, E-11) has an authority of its own, which its Mail
+    # trusts for this provider: the store and the transport then show the certificate the suite made for them.
+    [ -z "${ENGINE_A_TLS:-}" ] || cp "$ENGINE_A_TLS/cert.pem" "$ENGINE_A_TLS/key.pem" "$state/secrets/tls/"
 
     # One internal network. It carries the labels Compose gives its own networks, so that Compose joins the workloads
     # to it as the network "engine" of the generated definition; made here only to give it fixed synthetic addresses.

@@ -11,7 +11,8 @@ holds the message body. A message to "sink-x@example.test" is accepted by the re
 messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
-before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
+before the server sees them, and /release/LOGIN ends that. /pass/LOGIN lets that user's later logins
+through while those that already wait go on waiting for /release/LOGIN. /refuse/LOGIN ends it too, but the relay itself refuses the
 SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions
 until /imap/move/LOGIN, and
 /imap/holdcopy/LOGIN holds their next UID COPY before the server sees it until /imap/releasecopy/LOGIN; the commands
@@ -39,6 +40,7 @@ state = {"cut": False}
 counts = {}
 events = []
 held = {}
+parked = {}
 refusing = set()
 nomove = set()
 revalidate = set()
@@ -255,7 +257,10 @@ async def handle_counts(reader, writer):
     elif path.startswith(b"/hold/"):
         held[path[6:].decode()] = asyncio.Event()
     elif path.startswith(b"/release/"):
-        held.pop(path[9:].decode()).set()
+        login = path[9:].decode()
+        (parked.pop(login, None) or held.pop(login)).set()
+    elif path.startswith(b"/pass/"):
+        parked[path[6:].decode()] = held.pop(path[6:].decode())
     elif path.startswith(b"/imap/nomove/"):
         nomove.add(path[13:].decode())
     elif path.startswith(b"/imap/move/"):
