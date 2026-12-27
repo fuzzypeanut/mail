@@ -127,8 +127,16 @@ for tree in "${trees[@]}"; do
       # mail a program that sends or delivers (PRD 0093 E-18, piece 8c-12).
       same local_transport "error:5.1.1 this server has no local mailboxes"; same transport_maps "texthash:$c/own_addresses"
       while read -r key program; do
+        # The mailboxes of a closed domain, whose mail stays in the queue, and nothing else of the table.
+        case "$key $program" in *"@mailbox.invalid retry:4.2.1 "*) [ -e "$c/moved_senders" ] || { echo "$key waits without a closed domain"; exit 1; }; continue ;; esac
         case "$program" in "error:5."*|"discard:"*) ;; *) echo "own_addresses: $key goes to $program"; exit 1 ;; esac
       done <"$c/own_addresses"
+      if [ -e "$c/moved_senders" ]; then
+        same sender_dependent_default_transport_maps "texthash:$c/moved_senders"
+        while read -r key program; do
+          [ "$(postmap -c "$c" -q "$key" "texthash:$c/moved_senders")" = "$program" ] && [ "${program%%:*}" = retry ] || { echo "moved_senders: $key goes to $program"; exit 1; }
+        done <"$c/moved_senders"
+      else same sender_dependent_default_transport_maps ""; fi
       # The postmaster of the server, three cases: a mailbox (it is renamed to its internal address like any other and
       # nothing is discarded); none, and the name of the server is hosted (the transport does not ask its own table
       # for an address of an alias domain, so it is renamed to the one address that is discarded, and refused when a
