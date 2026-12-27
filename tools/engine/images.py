@@ -14,8 +14,13 @@ parity/engine-images.json is the only source of Engine A image references. This 
   agent-inputs  prints the hashes of the agent's build inputs as the files are now, and fails when the lock records
                 others. With --write it records them in the lock instead.
   registry      compares the processor-type manifest in a registry's answer for the baseline digest with the lock.
-  release-gate  fails while any entry is test-built or the licence review is not approved, and fails when a file that
-                goes into a release names an engine image while the gate is closed.
+  release-gate  reports the gate closed while any entry is test-built or the licence review is not recorded and
+                approved, and fails when a file that goes into a release, an installation document or a release
+                artifact names an engine image while the gate is closed. The files of RELEASE_FILES are always read;
+                every PATH given besides is a file or a directory of release artifacts. Exit 0: open. Exit 3: closed,
+                and nothing names an engine image. Exit 1: closed, and something does.
+  sources       fails when any file of the repository but the lock names an image of an engine program otherwise than
+                by a reference the lock gives, apart from the closed list of refusal cases below (E-34).
 
 Besides the three programs the lock holds one more image, agent: FuzzyPeanut's own small program that is installed
 beside each program (PRD 0093, order step 8, 8c). It is not a workload. It is admitted only as the install step of a
@@ -29,10 +34,12 @@ Usage: python -I -B images.py verify ROOT
        python -I -B images.py record ROOT NAME=REPOSITORY@DIGEST ...   (one for each test-built entry: postfix, agent)
        python -I -B images.py agent-inputs ROOT [--write]
        python -I -B images.py registry ROOT PROGRAM < answer of "docker manifest inspect"
-       python -I -B images.py release-gate ROOT [FILE ...]
+       python -I -B images.py release-gate ROOT [PATH ...]
+       python -I -B images.py sources ROOT
 FILE may be - for standard input.
 """
 import hashlib
+import io, lzma, tarfile, zlib, json
 import json
 import pathlib
 import re
@@ -40,6 +47,7 @@ import sys
 
 LOCK = "parity/engine-images.json"
 BASELINE = "parity/baseline.json"
+REVIEW = "prds/0093-engine-a-licence-review.md"
 PROGRAMS = ("postfix", "dovecot", "rspamd")
 # The fourth image of the lock. Not a workload: FuzzyPeanut's own agent, one static binary built from this repository
 # by one stage of one build file, from exactly these sources. Another source, stage or build file needs a change here.
@@ -68,6 +76,26 @@ BUILD_KEYS = {"base_image", "apt_snapshot", "build_file", "build_file_sha256", "
 RECORD_KEYS = {"schema", "prd", "requirement", "statement", "lock_sha256", "platform", "images"}
 RECORD_IMAGE_KEYS = {"repository", "digest", "inputs_sha256"}
 NOT_APPROVED = "Nothing here is approved"
+# E-26: what goes into a release or tells an operator how to install, in this repository. release-gate always reads
+# these; the release itself adds what it produced (tools/release.sh). A file that is missing fails the gate.
+RELEASE_FILES = ("README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "compat/README.md",
+                 "package.py", "Dockerfile", "Web.Dockerfile", "tools/release.sh", "tools/release.py", ".github/workflows/release.yml",
+                 ".claude/skills/release/SKILL.md", "mail.openapi.json", "mail-scheduling.openapi.json",
+                 "contact-suggestions.openapi.json", "files-resources.openapi.json", "office-resources.openapi.json")
+# The one document that names the engine images besides the generated definitions. While the gate is closed it must
+# say this, in these words, so that it cannot be read as an installation instruction.
+ENGINE_DOCUMENT = "deploy/engine-a/README.md"
+NOT_AN_INSTRUCTION = "This directory is not an installation instruction and is part of no release."
+# E-34, the lock as the only source: directories at the top of the repository that hold build output and no source.
+NOT_SOURCE = (".git", "target", "node_modules", "dist")
+REFERENCE_TEXT = re.compile(r"[A-Za-z0-9._/:@-]+")
+# The closed list of places that name an image of an engine program otherwise than the lock does, each on purpose:
+# the references that the checks must refuse, in the tests that show the refusal, and one image that is no engine.
+# Anything else is an error, and so is an entry here that its file no longer holds. A reference that ends in @ or :
+# is completed by the test with a digest or a tag made there. The list is a file of its own, which is not searched.
+LISTED = "tools/engine/refusal-cases.json"
+OTHER_REFERENCES = {path: (entry["reason"], set(entry["references"]))
+                    for path, entry in json.loads(pathlib.Path(__file__).with_name("refusal-cases.json").read_text()).items()}
 GATE = "{{- if eq .Values.engine \"a\" }}"
 GATE_END = "{{- end }}"
 CHART_TEMPLATE = "templates/engine-a.yaml"
@@ -111,7 +139,7 @@ def load(root):
         "inputs": {key: (root / postfix[key]).read_bytes() for key in ("oracle_build", "package_hashes")},
         "agent_sources": {path: (root / path).read_bytes() if (root / path).is_file() else None for path in AGENT_SOURCES},
         "licences": {p: parse_json((root / "parity/engine-licences" / (p + ".json")).read_text()) for p in PROGRAMS},
-        "review": (root / "prds/0093-engine-a-licence-review.md").read_text(),
+        "review": (root / REVIEW).read_text(),
     }
 
 
@@ -188,11 +216,12 @@ def agent_errors(data):
 
 
 def review_approved(data):
-    """The licence gate is open only when the lock says so, names the approval, and the review record no longer
-    says that nothing is approved."""
+    """The licence gate is open only when the lock says so and cites the approval, and the review record holds that
+    approval in the same words and no longer says that nothing is approved. Neither file alone opens it: not the
+    lock without the record, not a record that is empty, replaced or still says that nothing is approved."""
     review = data["lock"].get("licence_review")
-    return (isinstance(review, dict) and review.get("approved") is True and text(review.get("approval"))
-            and NOT_APPROVED not in data["review"])
+    return (isinstance(review, dict) and review.get("record") == REVIEW and review.get("approved") is True
+            and text(review.get("approval")) and review["approval"] in data["review"] and NOT_APPROVED not in data["review"])
 
 
 def verify(data):
@@ -205,13 +234,15 @@ def verify(data):
     if lock["platforms"] != [PLATFORM] or baseline.get("platform") != PLATFORM:
         errors.append("%s: the platforms must be exactly [%s], the platform of the baseline (owner decision 14)" % (LOCK, PLATFORM))
     review = lock["licence_review"]
-    if (not isinstance(review, dict) or set(review) != REVIEW_KEYS or not text(review["record"])
+    if (not isinstance(review, dict) or set(review) != REVIEW_KEYS or review["record"] != REVIEW
             or not isinstance(review["approved"], bool) or not (review["approval"] is None or text(review["approval"]))
             or review["approved"] != (review["approval"] is not None)):
-        errors.append("%s: licence_review must hold the record, approved (true or false) and the approval it cites, "
-                      "which is null while approved is false" % LOCK)
+        errors.append("%s: licence_review must hold the record (%s), approved (true or false) and the approval it cites, "
+                      "which is null while approved is false" % (LOCK, REVIEW))
     elif review["approved"] and NOT_APPROVED in data["review"]:
         errors.append("%s says the licence review is approved, but %s says: %s" % (LOCK, review["record"], NOT_APPROVED))
+    elif review["approved"] and review["approval"] not in data["review"]:
+        errors.append("%s says the licence review is approved, but %s does not hold the approval it cites" % (LOCK, review["record"]))
     images = lock["images"]
     if not isinstance(images, dict) or set(images) != set(IMAGES):
         return errors + ["%s: the images must be exactly %s" % (LOCK, ", ".join(IMAGES))]
@@ -524,6 +555,10 @@ def release_gate(data, artifacts=()):
             for needle in sorted(needles):
                 if needle in content:
                     named.append("%s names %s while the gate is closed" % (name, needle))
+            # Any reference to an image of an engine program, whatever its form: the bare repository, a mirror, a tag.
+            for reference in sorted({reference for _, reference, _, _ in source_references(data, content)}):
+                if not any(needle in reference for needle in needles):
+                    named.append("%s names %s while the gate is closed" % (name, reference))
             # The agent image is built by one stage of the repository's own build file, which is a release file. That
             # file may declare the stage and nothing more: no other stage may take from it, it may not be the last
             # stage (the one a build without a target makes), and the last stage may not hold the agent's binary. Any
@@ -540,8 +575,181 @@ def release_gate(data, artifacts=()):
     return reasons, named
 
 
+def unpacked(name, data):
+    """The files of an archive (tar, also compressed with gzip, bzip2 or xz), as (name, text), and one entry with the
+    names of everything in it. None: the bytes are no such archive, or it could not be read to its end."""
+    found, names = [], []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            for member in archive:
+                names.append(member.name + (" -> " + member.linkname if member.linkname else ""))
+                if member.isfile():
+                    found.append(("%s:%s" % (name, member.name), archive.extractfile(member).read().decode("utf-8", "replace")))
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error, lzma.LZMAError):
+        return None
+    return found + [(name + ": the names in it", "\n".join(names))]
+
+
+def layout_contents(name, layout):
+    """What an OCI image layout holds, as (name, text), and what of it could not be read. Every blob is read: one that
+    is an archive by the files in it (the layers, whatever their compression among gzip, bzip2, xz and none), any
+    other as it is (the index, the manifests, the configurations). A blob that does not have the digest it is named
+    by, and a layer that a manifest names and that is not there or could not be unpacked (zstd, for one, which this
+    cannot read), is reported as not read: the gate then fails, it does not pass what it could not see. Not read: an
+    archive or a compressed file inside a layer."""
+    found, missing, layers, opened = [], [], set(), set()
+    blobs = sorted(p for p in (layout / "blobs").rglob("*") if p.is_file()) if (layout / "blobs").is_dir() else []
+    for extra in ("index.json", "oci-layout"):
+        if (layout / extra).is_file():
+            found.append(("%s/%s" % (name, extra), (layout / extra).read_bytes().decode("utf-8", "replace")))
+    if not blobs:
+        missing.append("%s holds no blob to be read" % name)
+    for blob in blobs:
+        label, data = "%s@%s" % (name, blob.name[:12]), blob.read_bytes()
+        if blob.parent.name not in ("sha256", "sha512") or hashlib.new(blob.parent.name, data).hexdigest() != blob.name:
+            missing.append("%s does not have the digest it is named by" % label)
+            continue
+        inside = unpacked(label, data)
+        if inside is not None:
+            opened.add("%s:%s" % (blob.parent.name, blob.name))
+            found.extend(inside)
+            continue
+        text = data.decode("utf-8", "replace")
+        found.append((label, text))
+        try:
+            document = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(document, dict) and isinstance(document.get("layers"), list):
+            # The layers of an image are archives. What an attestation manifest calls a layer is a document (an SBOM,
+            # a provenance statement), which was read as it is; anything else whose type is not known to be a
+            # document must be an archive that was unpacked.
+            layers.update(layer.get("digest") for layer in document["layers"] if isinstance(layer, dict)
+                          and not str(layer.get("mediaType", "")).endswith(("json", "in-toto")))
+    for layer in sorted(str(layer) for layer in layers - opened):
+        missing.append("%s: the layer %s is not there or could not be unpacked, so what it holds was not read" % (name, layer))
+    return found, missing
+
+
+def artifacts(root, paths=()):
+    """What release-gate reads, as (name, text): the files of RELEASE_FILES under root, then every path given, a
+    directory with every file below it. A file is read as bytes, so that a file that is not text is searched too;
+    a file that is an archive is read by the files in it, and a directory that is an OCI image layout by what the
+    image holds, its layers unpacked (layout_contents).
+    The second value is what could not be read: a release file that is missing fails the gate."""
+    found, missing = [], []
+
+    def add(name, path):
+        if path.is_dir() and (path / "oci-layout").is_file():
+            # An image, as the release assembles it before it is copied anywhere: read by what it holds, not as files.
+            inside, unread = layout_contents(name.rstrip("/"), path)
+            found.extend(inside)
+            missing.extend(unread)
+        elif path.is_dir():
+            for inner in sorted(p for p in path.rglob("*") if p.is_file()):
+                add("%s/%s" % (name.rstrip("/"), inner.relative_to(path)), inner)
+        elif path.is_file():
+            data = path.read_bytes()
+            inside = unpacked(name, data)
+            found.extend(inside if inside is not None else [(name, data.decode("utf-8", "replace"))])
+        else:
+            missing.append("%s is not there to be read" % name)
+    for name in RELEASE_FILES:
+        add(name, pathlib.Path(root, name))
+    for name in paths:
+        add(name, pathlib.Path(root, name))
+    return found, missing
+
+
+def engine_document_errors(root):
+    """While the gate is closed the one document that names the engine images says that it is no installation
+    instruction and part of no release."""
+    path = pathlib.Path(root, ENGINE_DOCUMENT)
+    if not path.is_file() or NOT_AN_INSTRUCTION not in path.read_text():
+        return ["%s does not say \"%s\" while the gate is closed" % (ENGINE_DOCUMENT, NOT_AN_INSTRUCTION)]
+    return []
+
+
+def lock_references(data):
+    """What a file other than the lock may name an image of an engine program by: the reference it is deployed by,
+    the reference the baseline pins for the same entry (verify holds the two together), and the Postfix base image.
+    The second value is the repositories, without the registry, and the third the digests, by which a reference to
+    one of these images is recognised. The fourth is the references a deployment definition may hold."""
+    lock, allowed, names, digests, deployed = data["lock"], set(), set(), set(), set()
+    for program in PROGRAMS:
+        entry = lock["images"][program]
+        if entry["state"] == "published":
+            deployed.add("%s@%s" % (entry["repository"], entry["manifests"][PLATFORM]))
+            names.add(entry["repository"].split("/", 1)[1])
+            digests.update([entry["manifests"][PLATFORM], entry["baseline_index"]])
+        image = data["baseline"]["references"][program].get("image")
+        if image:
+            allowed.add(image)
+            names.add(qualified(split_reference(image)[0]).split("/", 1)[1])
+            digests.add(split_reference(image)[2])
+        if "build" in entry:
+            allowed.add(entry["build"]["base_image"])
+            digests.add(split_reference(entry["build"]["base_image"])[2])
+    return allowed | deployed, names, {d for d in digests if d}, deployed
+
+
+def source_references(data, content):
+    """The image references of engine programs in a text, each as (line, text, whether the lock gives it, whether
+    it is one a deployment definition may hold). A piece
+    of text is one when its repository is, or ends in, a repository of the lock, or when it holds a digest of the
+    lock beside anything else. An address with a scheme is a link, not an image; a digest alone names no image."""
+    allowed, names, digests, deployed = lock_references(data)
+    found = []
+    if not any(name in content for name in names) and not any(d.split(":")[1] in content for d in digests):
+        return found
+    for number, line in enumerate(content.splitlines(), 1):
+        for match in REFERENCE_TEXT.finditer(line):
+            reference = match.group().rstrip(".,;")
+            if "://" in reference or re.fullmatch(r"(sha256:)?[0-9a-f]{64}", reference):
+                continue
+            repository = split_reference(reference)[0]
+            if (any(repository == name or repository.endswith("/" + name) for name in names)
+                    or any(d.split(":")[1] in reference for d in digests)):
+                found.append((number, reference, reference in allowed, reference in deployed))
+    return found
+
+
+def source_errors(root, data):
+    """E-34: every place outside the lock that names an image of an engine program, and the errors among them."""
+    root, errors, counted, used = pathlib.Path(root), [], 0, {path: set() for path in OTHER_REFERENCES}
+
+    def files(directory):
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink() or (directory == root and path.name in NOT_SOURCE):
+                continue
+            if path.is_dir():
+                yield from files(path)
+            elif path.is_file():
+                yield path
+    for path in files(root):
+        name = str(path.relative_to(root))
+        if name in (LOCK, LISTED):
+            continue
+        for number, reference, given, deployed in source_references(data, path.read_bytes().decode("utf-8", "replace")):
+            counted += 1
+            if name.startswith("deploy/") and not deployed:
+                # A definition holds only the reference an image is deployed by, never the tagged one of the baseline.
+                errors.append("%s:%d names %s, which is not a reference %s deploys an image by" % (name, number, reference, LOCK))
+                continue
+            if given:
+                continue
+            if reference in OTHER_REFERENCES.get(name, ("", ()))[1]:
+                used[name].add(reference)
+            else:
+                errors.append("%s:%d names %s, which is not a reference %s gives" % (name, number, reference, LOCK))
+    for name, (_, listed) in sorted(OTHER_REFERENCES.items()):
+        for reference in sorted(listed - used[name]):
+            errors.append("%s no longer holds %s: take it off %s" % (name, reference, LISTED))
+    return errors, counted
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("verify", "admit", "record", "agent-inputs", "registry", "release-gate"):
+    if len(argv) < 3 or argv[1] not in ("verify", "admit", "record", "agent-inputs", "registry", "release-gate", "sources"):
         print("Usage:" + __doc__.split("Usage:")[1].rstrip())
         return 2
     command, root, rest = argv[1], argv[2], argv[3:]
@@ -639,17 +847,37 @@ def main(argv):
             return 1
         print("PASS %s: the %s manifest under the baseline digest is the one in the lock" % (rest[0], PLATFORM))
         return 0
+    if command == "sources" and not rest:
+        errors = ["the lock itself fails: " + e for e in verify(data)]
+        counted = 0
+        if not errors:
+            errors, counted = source_errors(root, data)
+        for error in errors:
+            print("ERROR " + error)
+        if errors:
+            print("FAIL %d image references of engine programs outside %s that it does not give (PRD 0093 E-34)" % (len(errors), LOCK))
+            return 1
+        for name, (reason, listed) in sorted(OTHER_REFERENCES.items()):
+            print("LISTED %s: %d, %s" % (name, len(listed), reason))
+        print("PASS %s is the only source of engine image references: the %d places outside it that name an image of an "
+              "engine program hold a reference it gives, or one of the listed refusal cases (PRD 0093 E-34)" % (LOCK, counted))
+        return 0
     if command == "release-gate":
-        reasons, named = release_gate(data, [(path, pathlib.Path(root, path).read_text()) for path in rest])
+        files, missing = artifacts(root, rest)
+        reasons, named = release_gate(data, files)
+        if reasons:
+            named = missing + engine_document_errors(root) + named
         for reason in reasons:
             print("CLOSED " + reason)
         for name in named:
             print("ERROR " + name)
         if named:
-            print("FAIL %d engine image references in release files while the gate is closed (PRD 0093 E-26)" % len(named))
+            print("FAIL %d engine image references in release files, installation documents or release artifacts while "
+                  "the gate is closed (PRD 0093 E-26)" % len(named))
             return 1
         if reasons:
-            print("GATE closed: no release may carry Engine A (PRD 0093 E-26, E-34). %d release files name no engine image." % len(rest))
+            print("GATE closed: no release may carry Engine A (PRD 0093 E-26, E-34). %d release files, documents and "
+                  "artifacts name no engine image." % len(files))
             return 3
         print("GATE open: every entry is published and the licence review is approved")
         return 0

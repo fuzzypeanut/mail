@@ -24,9 +24,14 @@ Private keys are never in a revision: each workload reads the ones it needs from
 read-only under /secrets (PRD 0093, Security and "Mail data and state"). Nothing here renders configuration or
 starts anything. All of the agent's part is provisional and test-only while the gate is closed.
 
+  unselected parses what the deployment tool prints for a definition with no engine selected ("docker compose config
+             --format json", "helm template") and fails when it holds anything at all: a service or another object,
+             a container, a port, a volume, a network or a secret (PRD 0093 E-1, for these definitions).
+
 Usage: python -I -B definitions.py generate ROOT OUT [--image-record FILE]
        python -I -B definitions.py check ROOT
        python -I -B definitions.py hardening ROOT (--compose-file FILE | --compose-json FILE | --chart DIR | --manifests FILE)
+       python -I -B definitions.py unselected ROOT (--compose-json FILE | --manifests FILE)
 Standard library only.
 """
 import json
@@ -806,6 +811,45 @@ def hardening(root, form, path):
     raise ValueError("unknown form %s" % form)
 
 
+def unselected(form, content):
+    """What a definition holds with no engine selected, as the deployment tool prints it. Anything is too much: the
+    default starts no workload, opens no port and creates no volume, network or secret."""
+    found = []
+
+    def walk(value, where):
+        if isinstance(value, dict):
+            for key, inner in sorted(value.items()):
+                if key in ("containers", "initContainers", "ephemeralContainers", "ports", "volumes", "volumeMounts", "volumeClaimTemplates",
+                           "hostPort", "containerPort", "nodePort", "hostNetwork", "image") and inner not in (None, [], {}, False):
+                    found.append("%s holds %s" % (where, key))
+                walk(inner, where)
+        elif isinstance(value, list):
+            for inner in value:
+                walk(inner, where)
+    if form == "--compose-json":
+        document = images.parse_json(content)
+        if not isinstance(document, dict):
+            raise ValueError("the Compose definition is not an object")
+        for key, inner in sorted(document.items()):
+            if key == "name":
+                continue
+            if not isinstance(inner, dict):
+                found.append("the Compose definition holds %s" % key)
+                continue
+            for name, entry in sorted(inner.items()):
+                found.append("Compose %s %s" % (key, name))
+                walk(entry, "Compose %s %s" % (key, name))
+    elif form == "--manifests":
+        if any(line.strip() and line.strip() != "---" and not line.startswith("#") for line in content.splitlines()):
+            for doc in images.documents(content, "the rendered manifests"):
+                where = "%s %s" % (doc.get("kind"), (doc.get("metadata") or {}).get("name"))
+                found.append(where)
+                walk(doc, where)
+    else:
+        raise ValueError("unknown form %s" % form)
+    return found
+
+
 def report(errors, failure, success):
     for error in errors:
         print("ERROR " + error)
@@ -815,7 +859,7 @@ def report(errors, failure, success):
 
 def main(argv):
     usage = "Usage:" + __doc__.split("Usage:")[1].rstrip()
-    if len(argv) < 3 or argv[1] not in ("generate", "check", "hardening"):
+    if len(argv) < 3 or argv[1] not in ("generate", "check", "hardening", "unselected"):
         print(usage)
         return 2
     command, root, rest = argv[1], argv[2], argv[3:]
@@ -852,6 +896,14 @@ def main(argv):
         return report(errors, "differences: %s is not what %s and %s generate, or departs from the profile" % (DIRECTORY, images.LOCK, PROFILE),
                       "%s equals what %s and %s generate, and keeps to the hardening profile with its listed exceptions "
                       "(PRD 0093 E-34; the hardening part of E-23)" % (DIRECTORY, images.LOCK, PROFILE))
+    if command == "unselected" and len(rest) == 2 and rest[0] in ("--compose-json", "--manifests"):
+        try:
+            found = unselected(rest[0], images.read(rest[1]))
+        except ValueError as failure:
+            found = [str(failure)]
+        return report(found, "things in a definition with no engine selected (PRD 0093 E-1)",
+                      "with no engine selected the definition holds no service or object, no container, no port, no volume, "
+                      "no network and no secret (PRD 0093 E-1)")
     if command == "hardening" and len(rest) == 2:
         try:
             errors = errors or hardening(root, rest[0], rest[1])

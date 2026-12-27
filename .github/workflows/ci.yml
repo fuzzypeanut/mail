@@ -97,7 +97,10 @@ jobs:
         # The lock must agree with the baseline and the licence inventory, and the Compose file and chart must be
         # what the lock generates and keep to the recorded hardening profile. Each substitution of an image and each
         # departure from the profile must be refused, as written and as docker compose config and helm template
-        # read them. Nothing is deployed: no engine image is pulled, built or started, on AMD64 only.
+        # read them. No file of the repository but the lock names an image of an engine program otherwise than the lock
+        # gives it, with no engine selected both definitions hold nothing, and the release gate is closed with no
+        # release file or installation document naming an engine image. Nothing is deployed: no engine image is
+        # pulled, built or started, on AMD64 only.
         run: bash tests/engine.sh
       - name: PRD 0093 rendered configuration against the pinned programs
         # The expected tree of every settings fixture is read by the programs' own checkers (postconf and postfix

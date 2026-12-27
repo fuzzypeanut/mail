@@ -54,18 +54,41 @@ echo "PASS definition self-tests: every departure from the hardening profile, ev
 tool images.py verify /mail | tee "$work/lock.txt"
 # E-34, and the hardening part of E-23: the shipped definitions are what the lock and the recorded profile generate.
 tool definitions.py check /mail
+# E-34: no file of the repository but the lock names an image of an engine program otherwise than the lock gives it,
+# apart from the listed refusal cases (tools/engine/refusal-cases.json).
+tool images.py sources /mail
 
 # E-1: with no engine selected, neither definition holds a workload.
 docker compose -f "$definitions/compose.yaml" config --services | nothing
 helm "$PWD/$definitions/chart" lint /chart >/dev/null
 helm "$PWD/$definitions/chart" template mail-engine-a /chart | nothing
 echo "PASS with no engine selected the Compose file starts no service and the chart renders no object (E-1, for these definitions)"
+# E-1, the whole definition as the deployment tool prints it, not only its list of services: with the default, with
+# the chart's own values file, with an explicit "none" and with a Compose profile that is not the engine's, it holds
+# no service or object, no container, no port, no volume, no network and no secret. The engine's is the only profile.
+[ "$(docker compose -f "$definitions/compose.yaml" config --profiles)" = engine-a ] || { echo "FAIL the Compose file has another profile than engine-a" >&2; exit 1; }
+for selection in "" "--profile none" "--profile engine-b" "--profile engine"; do
+  # shellcheck disable=SC2086
+  COMPOSE_PROFILES='' docker compose -f "$definitions/compose.yaml" $selection config --format json >"$work/none.json"
+  tool definitions.py unselected /mail --compose-json /work/none.json >/dev/null
+done
+for selection in "" "-f /chart/values.yaml" "--set engine=none" "-f /chart/values.yaml --set addresses.dovecot=10.43.24.24 --set addresses.rspamd=10.43.113.32 --set resolver=192.0.2.53"; do
+  # shellcheck disable=SC2086
+  helm "$PWD/$definitions/chart" template mail-engine-a /chart $selection >"$work/none.yaml"
+  tool definitions.py unselected /mail --manifests /work/none.yaml >/dev/null
+done
+echo "PASS with no engine selected the whole Compose definition and the whole rendered chart hold nothing: no service or object, no container, no port, no volume, no network, no secret; so with the chart's own values file, an explicit none, addresses given without a selection, and a Compose profile that is not engine-a (E-1, for these definitions)"
 
 # The definitions as the deployment tools read them.
 compose -f "$definitions/compose.yaml" >"$work/compose.json"
 helm "$PWD/$definitions/chart" template mail-engine-a /chart "${chosen[@]}" >"$work/manifests.yaml"
 tool definitions.py hardening /mail --compose-json /work/compose.json
 tool definitions.py hardening /mail --manifests /work/manifests.yaml
+# E-1: the same listing can fail. With the engine selected it finds the workloads, their volumes and the network.
+refused "Compose services postfix holds volumes" tool definitions.py unselected /mail --compose-json /work/compose.json
+refused "Compose networks engine" tool definitions.py unselected /mail --compose-json /work/compose.json
+refused "StatefulSet mail-engine-a-postfix holds containers" tool definitions.py unselected /mail --manifests /work/manifests.yaml
+refused "Service mail-engine-a-dovecot holds ports" tool definitions.py unselected /mail --manifests /work/manifests.yaml
 # E-3: the shipped definitions cannot be deployed. Postfix and the agent are test-built, and they hold a reference
 # for each that cannot be pulled.
 for form in "--compose-file /mail/$definitions/compose.yaml" "--compose-json /work/compose.json" \
@@ -100,6 +123,44 @@ admit --manifests /work/manifests.yaml
 tool definitions.py hardening /mail --compose-json /work/compose.json
 tool definitions.py hardening /mail --manifests /work/manifests.yaml
 
+# E-3: a Postfix image built from another base image, with a changed package or by a changed build file, an agent
+# built from a changed source file, and an image recorded against another lock. Each is a record of a run that built
+# from other inputs than the lock pins: the definitions are the admitted ones, and the record alone is refused, by
+# admission on what Compose and Helm print and by the generator. Synthetic records; nothing is built.
+docker run --rm -i --network none --user "$user" -v "$PWD:/mail:ro" -v "$work:/work" "$python" python -I -B - <<'PY'
+import copy, json, pathlib, sys
+sys.path.insert(0, "/mail/tools/engine")
+import images
+data = images.load("/mail")
+record = json.loads(pathlib.Path("/work/record.json").read_text())
+build = data["lock"]["images"]["postfix"]["build"]
+agent = dict(data["lock"]["images"]["agent"]["build"]["sources"])
+agent["src/engine/a/agent/main.rs"] = images.sha256(data["agent_sources"]["src/engine/a/agent/main.rs"] + b"// changed\n")
+package = data["inputs"]["package_hashes"].splitlines()
+package[0] = (b"0" if package[0][:1] != b"0" else b"1") + package[0][1:]
+cases = {"base": ("postfix", images.build_inputs("debian@sha256:" + "a" * 64, build["build_file_sha256"], build["package_hashes_sha256"])),
+         "package": ("postfix", images.build_inputs(build["base_image"], build["build_file_sha256"], images.sha256(b"\n".join(package) + b"\n"))),
+         "build-file": ("postfix", images.build_inputs(build["base_image"], images.sha256(data["inputs"]["oracle_build"] + b"RUN true\n"), build["package_hashes_sha256"])),
+         "agent-source": ("agent", images.agent_inputs(agent))}
+for name, (entry, inputs) in cases.items():
+    changed = copy.deepcopy(record)
+    assert changed["images"][entry]["inputs_sha256"] != inputs
+    changed["images"][entry]["inputs_sha256"] = inputs
+    pathlib.Path("/work/record-%s.json" % name).write_text(json.dumps(changed, indent=1))
+pathlib.Path("/work/record-lock.json").write_text(json.dumps(dict(record, lock_sha256=images.sha256(b"another lock")), indent=1))
+PY
+for case in "base postfix: the image was built from other inputs" "package postfix: the image was built from other inputs" \
+            "build-file postfix: the image was built from other inputs" "agent-source agent: the image was built from other inputs" \
+            "lock the image record was made with another lock"; do
+  for form in "--compose-json /work/compose.json" "--manifests /work/manifests.yaml" "--compose-file /work/generated/compose.yaml" "--chart /work/generated/chart"; do
+    # shellcheck disable=SC2086
+    refused "${case#* }" tool images.py admit /mail --image-record "/work/record-${case%% *}.json" $form
+  done
+  refused "${case#* }" tool definitions.py generate /mail /work/none --image-record "/work/record-${case%% *}.json"
+done
+[ ! -e "$work/none" ] || { echo "FAIL a refused record generated definitions" >&2; exit 1; }
+echo "PASS a record of a Postfix image built from another base image, with a changed package or by a changed build file, of an agent built from a changed source file, and of another lock is refused by admission on Compose and Helm, as written and as the tools print them, and generates nothing (E-3)"
+
 # E-3, one substitution each, through the deployment tools themselves. Compose: a second file that changes an image.
 dovecot=$(sed -n 's/^LOCK dovecot published [^ ]* //p' "$work/lock.txt")
 index=$(sed -n 's/^INDEX dovecot //p' "$work/lock.txt")
@@ -108,10 +169,16 @@ substitute() { # service, reference, expected refusal
   printf '{"services": {"%s": {"image": "%s"}}}\n' "$1" "$2" >"$work/override.yaml"
   compose -f "$work/generated/compose.yaml" -f "$work/override.yaml" >"$work/compose.json"
   refused "$3" admit --compose-json /work/compose.json
-  # Helm has no value for an image, so the only way is to change the chart.
+  # Helm has no value for an image, so the only way is to change the chart. The Compose file is changed too, as written.
   rm -rf "$work/chart" && cp -r "$work/generated/chart" "$work/chart"
   docker run --rm -i --network none --user "$user" -v "$work:/work" "$python" python -I -B - "$1" "$2" <<'PY'
 import json, pathlib, sys
+written = pathlib.Path("/work/generated/compose.yaml").read_text().split("\n")
+body = next(i for i, line in enumerate(written) if not line.startswith("#"))
+document = json.loads("\n".join(written[body:]))
+assert document["services"][sys.argv[1]]["image"] != sys.argv[2]
+document["services"][sys.argv[1]]["image"] = sys.argv[2]
+pathlib.Path("/work/compose-written.yaml").write_text("\n".join(written[:body]) + "\n" + json.dumps(document, indent=1) + "\n")
 template = pathlib.Path("/work/chart/templates/engine-a.yaml")
 lines = template.read_text().split("\n")
 at = next(i for i, line in enumerate(lines) if line.strip() == '"name": "%s",' % sys.argv[1])
@@ -122,6 +189,7 @@ PY
   helm "$work/chart" template mail-engine-a /chart "${chosen[@]}" >"$work/manifests.yaml"
   refused "$3" admit --manifests /work/manifests.yaml
   refused "$3" admit --chart /work/chart
+  refused "$3" admit --compose-file /work/compose-written.yaml
 }
 substitute dovecot "docker.io/dovecot/dovecot:2.4.5" "is referenced by tag or without a digest"
 substitute dovecot "docker.io/dovecot/dovecot" "is referenced by tag or without a digest"
@@ -144,7 +212,7 @@ substitute agent "$dovecot" "is the image of dovecot, not the agent image"
 substitute agent "$registry/postfix@$built" "is the image of postfix, not the agent image"
 substitute dovecot "$agent" "the agent image is not a program image"
 substitute postfix "$agent" "the agent image is not a program image"
-echo "PASS substitutions refused on Compose and Helm: a tag, a missing digest, a tag beside the digest, another digest, the index of every processor type, another repository, another Postfix build, another program's image; for the agent a tag, a missing digest, another digest, another repository, the reference that cannot be pulled, a program image as the agent, and the agent image as a program (E-3)"
+echo "PASS substitutions refused on Compose and Helm, as written and as the tools print them: a tag, a missing digest, a tag beside the digest, another digest, the index of every processor type, another repository, another Postfix build, another program's image; for the agent a tag, a missing digest, another digest, another repository, the reference that cannot be pulled, a program image as the agent, and the agent image as a program (E-3)"
 
 # E-3: neither definition has a value that overrides an image, or anything else.
 for value in image=example.test/x image.tag=latest postfix.image.digest="$other" images.dovecot="$dovecot" global.imageRegistry=example.test engine=b \
@@ -294,14 +362,17 @@ if [ "${1:-}" != --no-registry ]; then
   done < <(grep '^INDEX ' "$work/lock.txt")
 fi
 
-# E-26 and E-34: the gate is closed, and no file that goes into a release names an engine image. Exit 3 is "closed".
+# E-26 and E-34: the gate is closed, and no file that goes into a release and no installation document names an
+# engine image. The check holds the list of those files (RELEASE_FILES); tools/release.sh runs the same check before
+# it reads a key, and again on what it produced. Exit 3 is "closed".
 code=0
-tool images.py release-gate /mail README.md package.py Dockerfile Web.Dockerfile tools/release.sh tools/release.py \
-  .github/workflows/release.yml .claude/skills/release/SKILL.md >"$work/gate.txt" || code=$?
+tool images.py release-gate /mail >"$work/gate.txt" || code=$?
 cat "$work/gate.txt"
 [ "$code" = 3 ] || { echo "FAIL the release gate must be closed with no engine image named in a release file; exit $code" >&2; exit 1; }
 grep -q '^CLOSED agent is test-built' "$work/gate.txt" && grep -q '^CLOSED postfix is test-built' "$work/gate.txt" \
   || { echo "FAIL the release gate does not name both test-built images" >&2; exit 1; }
+grep -q '^CLOSED the licence review is not recorded as approved (E-26)' "$work/gate.txt" \
+  || { echo "FAIL the release gate does not say that the licence review is not approved" >&2; exit 1; }
 # The root Dockerfile, a release file, declares the stage that builds the agent image, and that alone trips nothing.
 # A release file that would build or push that stage, or that names the lock, still fails.
 printf 'docker build --target engine-a-agent -t registry.example.test/mail/agent --push .\n' >"$work/release-step.sh"
