@@ -374,7 +374,7 @@ async fn a_domain_moves_and_moves_back_with_mail_arriving_a_member_at_work_and_m
     let mut imap = signed_in(&pair.first, ADDRESS, &olivia.secret).await.expect("the member signs in");
     let same = String::from_utf8(letter(ADDRESS, "The same twice")).expect("text");
     for command in [format!("APPEND INBOX (\\Answered) \"26-Dec-2026 08:00:00 +0000\" {{{}+}}\r\n{same}", same.len()), format!("APPEND INBOX \"26-Dec-2026 08:00:00 +0000\" {{{}+}}\r\n{same}", same.len()),
-        "CREATE \"Work/Letters\"".into(), "SUBSCRIBE \"Work/Letters\"".into()] { assert!(imap.command(&command).await.expect("the store answers").0, "{command}"); }
+        "CREATE \"Work.Letters\"".into(), "SUBSCRIBE \"Work.Letters\"".into()] { assert!(imap.command(&command).await.expect("the store answers").0, "{command}"); }
     drop(imap);
     let before = picture(&pair.first, ADDRESS, &olivia.secret).await;
     let old = pair.first.binding.fence();

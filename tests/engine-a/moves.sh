@@ -25,7 +25,7 @@ requests=
 cleanup() {
   code=$?
   [ -z "$requests" ] || kill "$requests" 2>/dev/null || true
-  if [ "$code" != 0 ]; then echo "--- the second installation" >&2; second logs 40 2>&1 | grep -v 'no score registered' | tail -100 >&2 || true; fi
+  if [ "$code" != 0 ]; then echo "--- the second installation" >&2; second logs 40 2>&1 | grep -v 'no score registered\|level=debug' | tail -100 >&2 || true; fi
   second down || true
   exit "$code"
 }
@@ -125,10 +125,19 @@ mkdir -p "$live"
   done
 ) &
 requests=$!
-moving() { # one live case of src/engine/a/live/moves.rs
-  bash "$harness" move "engine::a::live::moves::$1" >"$state/out/live-$1.txt" 2>&1 || { tail -60 "$state/out/live-$1.txt" >&2; tail -20 "$state/out/move-requests.txt" >&2; fail "the case $1 failed"; }
-  grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$state/out/live-$1.txt" || { tail -20 "$state/out/live-$1.txt" >&2; fail "the case $1 did not run"; }
-  if grep '^FAIL' "$state/out/move-requests.txt" >&2; then cat "$state/out/move-requests.txt" >&2; fail "the harness could not do what the case $1 asked of it"; fi
+failed=
+moving() { # one live case of src/engine/a/live/moves.rs. The cases do not need each other: the next one runs all the same.
+  local wrong=
+  : >"$state/out/move-requests.txt"
+  bash "$harness" move "engine::a::live::moves::$1" >"$state/out/live-$1.txt" 2>&1 || wrong="the case $1 failed"
+  grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$state/out/live-$1.txt" || wrong=${wrong:-"the case $1 did not run"}
+  if grep -q '^FAIL' "$state/out/move-requests.txt"; then wrong=${wrong:-"the harness could not do what the case $1 asked of it"}; fi
+  [ -n "$wrong" ] || return 0
+  grep -v 'the lease of' "$state/out/live-$1.txt" | tail -60 >&2
+  echo "--- what the case asked of the harness" >&2; tail -40 "$state/out/move-requests.txt" >&2
+  for on in "$id" "$ENGINE_A_SECOND_ID"; do for program in postfix dovecot; do echo "--- $on $program" >&2; docker logs --tail 60 "$on-$program-1" 2>&1 | cut -c1-300 >&2; done; done
+  failed="$failed$wrong; "; echo "FAIL $wrong" >&2
+  return 1
 }
 seen() { tr -d '\n' <"$live/$1.json" | tr -s ' '; }
 for case in "$@"; do
@@ -148,17 +157,18 @@ for case in "$@"; do
         || fail "the two targets do not behave the same"
       echo "PASS one transcript file ran against two targets, two installations of Engine A, and each transcript was judged (E-24)" ;;
     move)
-      moving a_domain_moves_and_moves_back_with_mail_arriving_a_member_at_work_and_mail_killed_at_every_step
-      echo "PASS a domain moved to the second installation while Mail was killed at every point of every step, before the switch, in its transaction and after it, and the target's store and transport were killed too; and it moved back undisturbed. A sender with a message every 100 ms and a member with an APPEND, a flag, an expunge, a folder and a submission in turn were at work the whole time: nothing accepted is missing or there twice, nothing expunged returned, each refused change was taken in the end, and no moment had two writers (E-25, E-30, E-32): $(seen move)" ;;
+      moving a_domain_moves_and_moves_back_with_mail_arriving_a_member_at_work_and_mail_killed_at_every_step \
+        && echo "PASS a domain moved to the second installation while Mail was killed at every point of every step, before the switch, in its transaction and after it, and the target's store and transport were killed too; and it moved back undisturbed. A sender with a message every 100 ms and a member with an APPEND, a flag, an expunge, a folder and a submission in turn were at work the whole time: nothing accepted is missing or there twice, nothing expunged returned, each refused change was taken in the end, and no moment had two writers (E-25, E-30, E-32): $(seen move)" || true ;;
     planted)
-      moving a_planted_difference_in_each_item_stops_the_move_before_its_switch
-      echo "PASS each planted difference in the target's store stopped the move before its switch, with the source as the writer, and without one the move went on; identical messages delivered twice and appended twice stayed two (E-31): $(seen move-planted)" ;;
+      moving a_planted_difference_in_each_item_stops_the_move_before_its_switch \
+        && echo "PASS each planted difference in the target's store stopped the move before its switch, with the source as the writer, and without one the move went on; identical messages delivered twice and appended twice stayed two (E-31): $(seen move-planted)" || true ;;
     queue)
-      moving recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_one_only_by_the_operators_word
-      echo "PASS recipients that waited in the source's queue were delivered once, counted at the peers by delivery ID; two whose answer was lost were reported and sent again only by the operator's word; and two deliveries under one queue identifier, with the same recipient and bytes, stayed two (E-33): $(seen move-queue)" ;;
+      moving recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_one_only_by_the_operators_word \
+        && echo "PASS recipients that waited in the source's queue were delivered once, counted at the peers by delivery ID; two whose answer was lost were reported and sent again only by the operator's word; and two deliveries under one queue identifier, with the same recipient and bytes, stayed two (E-33): $(seen move-queue)" || true ;;
     *) fail "no case named $case" ;;
   esac
 done
+[ -z "$failed" ] || fail "${failed%; }"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=
