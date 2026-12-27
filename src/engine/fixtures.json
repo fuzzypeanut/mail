@@ -1,6 +1,6 @@
 {
  "contract": "1.1.0",
- "about": "Contract fixtures of the engine interface (PRD 0093 E-2). They run against the test double now, and unchanged against Engine A and each native part later. Scenarios run in order against one fresh engine. Synthetic names under .test only. '$name' in a step's input is a value kept by an earlier step, and '$spam' is the filter's standard test pattern.",
+ "about": "Contract fixtures of the engine interface (PRD 0093 E-2). They run against the test double now, and unchanged against Engine A and each native part later. Scenarios run in order against one fresh engine. Synthetic names under .test only. '$name' in a step's input is a value kept by an earlier step, and '$spam' is the filter's standard test pattern. A step with 'capacity' gives the largest values Mail admits: an engine that can not hold them refuses them whole as too_large, one that can answers, and the steps with 'when' (refused or held) say what follows from each. '{\"$each\": {\"count\": n, \"text\": t}}' is a list of n texts, with '{n}' the item's number in five digits. 'bench.arrange' asks the test bench for a condition that no value can bring about (revision_refused: the engine's own check refuses every revision; unreachable: the engine can not be reached); a scenario that begins with a condition its bench can not arrange is reported as not arranged and never as passed.",
  "actors": {
   "first": {
    "organization": "org-first",
@@ -2030,6 +2030,506 @@
       "delivery": "0e000000-0000-4000-8000-00000000dead"
      },
      "refuses": "not_found"
+    }
+   ]
+  },
+  {
+   "name": "A list that is more than the engine can hold is refused whole, and the list before stays in force",
+   "operation": "blocked_senders",
+   "steps": [
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": {
+       "$each": {
+        "count": 10000,
+        "text": "xn--{n}-9weaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xn--f1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xn--d1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xn--k1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test"
+       }
+      }
+     },
+     "refuses": "too_large",
+     "capacity": true
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@blocked-organization.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@blocked-organization.test"
+       ],
+       "subject": "After the refused list",
+       "body": "A synthetic message."
+      }
+     },
+     "when": "refused",
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "before": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$before"
+     },
+     "when": "refused",
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@blocked-organization.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@blocked-organization.test"
+       ],
+       "subject": "After the list that was held",
+       "body": "A synthetic message."
+      }
+     },
+     "when": "held",
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "replaced": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$replaced"
+     },
+     "when": "held",
+     "gives": {
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test"
+      ]
+     }
+    },
+    {
+     "as": "server",
+     "call": "blocked.set",
+     "with": {
+      "level": "server",
+      "entries": {
+       "$each": {
+        "count": 10000,
+        "text": "xn--{n}-9weaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xn--f1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xn--d1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xn--k1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test"
+       }
+      }
+     },
+     "refuses": "too_large",
+     "capacity": true
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@mail.blocked-server.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@mail.blocked-server.test"
+       ],
+       "subject": "After the server's refused list",
+       "body": "A synthetic message."
+      }
+     },
+     "when": "refused",
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "serverBefore": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$serverBefore"
+     },
+     "when": "refused",
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "server",
+       "personal"
+      ]
+     }
+    },
+    {
+     "as": "server",
+     "call": "blocked.set",
+     "with": {
+      "level": "server",
+      "entries": [
+       "blocked-server.test"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@blocked-organization.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@blocked-organization.test"
+       ],
+       "subject": "The lists are as before",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "restored": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "witness.filed",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "delivery": "$restored"
+     },
+     "gives": {
+      "folder": "junk"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$restored"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "A change that the engine's own check refuses is refused as invalid, changes nothing and holds nothing back",
+   "operation": "spam",
+   "steps": [
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "revision_refused",
+      "on": true
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "high"
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "checker-refused.test"
+      ]
+     },
+     "refuses": "invalid"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@checker-refused.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@checker-refused.test"
+       ],
+       "subject": "After the refused change",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "untouched": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$untouched"
+     },
+     "gives": {
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    },
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "revision_refused",
+      "on": false
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "high"
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "checker-refused.test"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@checker-refused.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@checker-refused.test"
+       ],
+       "subject": "After the same change, taken",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "taken": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$taken"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "medium"
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "An engine that can not be reached refuses as unavailable, accepts nothing and reports that it is not healthy",
+   "operation": "status",
+   "steps": [
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "unreachable",
+      "on": true
+     }
+    },
+    {
+     "as": "server",
+     "call": "status.read",
+     "with": {},
+     "gives": {
+      "healthy": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.read",
+     "with": {},
+     "gives": {
+      "healthy": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "late.test"
+     },
+     "refuses": "unavailable"
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "refuses": "unavailable"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "While the engine can not be reached",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "unavailable"
+    },
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "unreachable",
+      "on": false
+     }
+    },
+    {
+     "as": "server",
+     "call": "status.read",
+     "with": {},
+     "gives": {
+      "healthy": true,
+      "pendingRevision": null
+     }
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "gives": {
+      "accepted": true
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "late.test"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.remove",
+     "with": {
+      "domain": "late.test"
+     }
     }
    ]
   }

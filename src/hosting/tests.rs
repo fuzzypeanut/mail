@@ -10,11 +10,11 @@ use crate::engine::{Accepted, Address, Asked, Blocked, Change, Description, Entr
 
 const NO_ENGINE: Refused = Refused::NoEngine;
 fn because(refusal: Refusal) -> Refused { Refused::Because(refusal) }
-fn sealer() -> Sealer { Sealer::new(&[7; 32]).expect("a key") }
-fn tag() -> String { Uuid::new_v4().simple().to_string()[..12].to_owned() }
+pub(super) fn sealer() -> Sealer { Sealer::new(&[7; 32]).expect("a key") }
+pub(super) fn tag() -> String { Uuid::new_v4().simple().to_string()[..12].to_owned() }
 
 /// The Mail database of tests/run.sh, as the runtime role.
-async fn database() -> PgPool {
+pub(super) async fn database() -> PgPool {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let bundle = PathBuf::from(std::env::var("FP_MAIL_TEST_BUNDLE").expect("FP_MAIL_TEST_BUNDLE names the workload bundle of tests/run.sh"));
     let config: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("application.json")).expect("application.json")).expect("a configuration");
@@ -25,7 +25,7 @@ async fn database() -> PgPool {
 
 /// A synthetic organization with an administrator, one member Mail knows as authorized, and a domain name of its own.
 struct Organization { who: Admitted, name: String, domain: String, member: Uuid }
-async fn member(db: &PgPool, organization: &str) -> Uuid {
+pub(super) async fn member(db: &PgPool, organization: &str) -> Uuid {
     let member = Uuid::new_v4();
     sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())").bind(organization).bind(member)
         .execute(db).await.expect("a member");
@@ -85,7 +85,7 @@ static SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Takes the server's turn, and starts from a server with no values, revisions or intents of its own: each test has
 /// an engine of its own, and what an earlier test's engine acknowledged (its numbers and hashes) is nothing that this
 /// test's engine runs. The audit records stay; each test's administrator is in an organization of its own.
-async fn server_turn(db: &PgPool) -> tokio::sync::MutexGuard<'static, ()> {
+pub(super) async fn server_turn(db: &PgPool) -> tokio::sync::MutexGuard<'static, ()> {
     let turn = SERVER.lock().await;
     for table in ["hosting_server_intent_before", "hosting_server_intent", "hosting_server_revision", "hosting_server_blocked", "hosting_server"] {
         sqlx::query(&format!("DELETE FROM {table}")).execute(db).await.expect("the server's rows of an earlier test removed");

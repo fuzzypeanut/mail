@@ -11,7 +11,7 @@
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
-use crate::{engine::contract::{self, Witness}, hosting::{Admitted, AdmittedServer, DnsProof, Hosting, Refused, Step}, secret::Sealer};
+use crate::{engine::contract::{self, Condition, Witness}, hosting::{Admitted, AdmittedServer, DnsProof, Hosting, Refused, Step, shape::{self, Stand}}, secret::Sealer};
 use super::{*, render::{Deployment, Revision, Settings}, wire::Why};
 
 /// The synthetic peer, whose name and address the test resolver publishes: mail the cases hand over comes in its name.
@@ -292,6 +292,40 @@ fn a_full_international_list_beyond_the_script_limit_is_refused_with_what_to_sho
     assert_eq!(sized(FITS + 1).err(), Some(Refusal::TooLarge), "one letter more");
     // A list over the count is refused before, as a value out of its range.
     assert_eq!(model.after(|model| { model.blocked = international(render::SHARED_ENTRIES + 1, Some(1)); Ok(()) }, &deployment, generous()).err(), Some(Refusal::Invalid));
+}
+/// The contract fixtures (E-2) expect `too_large` of the largest lists they give, unless the engine holds them. Engine A
+/// does not: its one path for a change refuses each of those lists, as the organization's and as the server's, before
+/// anything is numbered, staged or switched. So the live run of the fixtures has nothing to hold, and says so.
+#[test]
+fn the_largest_lists_of_the_contract_fixtures_are_too_large_for_engine_a() {
+    let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
+        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address") };
+    let who = checked("org-first");
+    let mut model = Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() };
+    // As the fixtures have it by then: a verified domain with a mailbox. An organization's list is written into the
+    // script of each of its mailboxes.
+    let own = model.organization(&who);
+    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, key: None });
+    own.mailboxes.insert(MailboxId(Uuid::from_u128(1)), Held { address: Address::parse("olivia@example.test").expect("an address"), disabled: false, credential: None, revoking: Vec::new(), blocked: Vec::new() });
+    model.after(|_| Ok(()), &deployment, generous()).expect("the revision before");
+    let fixtures: Value = serde_json::from_str(contract::FIXTURES).expect("fixtures.json");
+    let mut lists = 0;
+    for step in fixtures["scenarios"].as_array().expect("scenarios").iter().flat_map(|scenario| scenario["steps"].as_array().expect("steps")) {
+        if step.get("capacity").is_none() { continue }
+        assert_eq!((&step["call"], &step["refuses"]), (&json!("blocked.set"), &json!("too_large")), "{step}");
+        let with = contract::resolved(&step["with"], &BTreeMap::new());
+        let entries: Vec<Entry> = with["entries"].as_array().expect("entries").iter().map(|entry| Entry::parse(entry.as_str().expect("text")).expect("an entry PRD 0067 stores")).collect();
+        // The most entries a shared list may have, each a name of its own.
+        assert_eq!((entries.len(), entries.iter().map(Entry::as_str).collect::<std::collections::BTreeSet<_>>().len()), (render::SHARED_ENTRIES, render::SHARED_ENTRIES));
+        let refusal = match with["level"].as_str() {
+            Some("organization") => model.after(|model| { model.organization(&who).blocked = entries.clone(); Ok(()) }, &deployment, generous()).err(),
+            Some("server") => model.after(|model| { model.blocked = entries.clone(); Ok(()) }, &deployment, generous()).err(),
+            level => panic!("a list of {level:?}"),
+        };
+        assert_eq!(refusal, Some(Refusal::TooLarge), "{}", with["level"]);
+        lists += 1;
+    }
+    assert_eq!(lists, 2);
 }
 /// The most Cyrillic letters, after five digits, in each name of a shared list of 10,000 international domains that
 /// still renders below the script limit. Measured, and held by the test above.
@@ -601,6 +635,15 @@ impl Witness for LiveWitness {
             None
         })
     }
+    /// A program's own checker refuses every revision while the adapter spoils what it renders (`CHECKER_REFUSES`, as
+    /// in the case of 8c-6): the checker, the agent's answer and the adapter's reading of it are the real ones. This
+    /// bench does not make the engine unreachable: the cases of the lease do that, with the harness, outside the fixtures.
+    fn arrange<'a>(&'a self, condition: Condition, on: bool) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(std::future::ready(match condition {
+            Condition::RevisionRefused => { self.engine.spoil(on.then_some(CHECKER_REFUSES)); true }
+            Condition::Unreachable => false,
+        }))
+    }
 }
 
 /// 4a. The contract fixtures (E-2), unchanged, against Engine A: every scenario to its end, with what passed, what
@@ -629,11 +672,61 @@ async fn the_contract_fixtures_run_against_engine_a() {
     let prepared = prepared(&engine).await;
     let report = contract::run_all(&*engine, &witness).await.expect("the fixtures start");
     result("contract", &json!({"engine": engine.describe(), "firstRevisionInForceAfterMs": prepared, "interface": crate::engine::VERSION, "steps": report.steps, "passed": report.passed, "refusedAsUnsupported": report.refused,
+        "notArranged": report.unarranged, "held": report.held, "refusals": report.refusals,
         "failed": report.failed.iter().map(|(name, error)| json!({"scenario": name, "error": error})).collect::<Vec<_>>()}));
-    assert_eq!(report.passed.len() + report.refused.len() + report.failed.len(), 12, "{report:?}");
+    assert_eq!(fixtures["contract"], crate::engine::VERSION);
+    assert_eq!(report.passed.len() + report.refused.len() + report.unarranged.len() + report.failed.len(), fixtures["scenarios"].as_array().expect("scenarios").len(), "{report:?}");
+    // What this bench can not arrange, and nothing else, is not shown here: it is never counted as passed.
+    assert_eq!(report.unarranged, ["An engine that can not be reached refuses as unavailable, accepts nothing and reports that it is not healthy"]);
+    // Engine A can not hold the largest lists: both are refused as too large, and neither is held.
+    assert!(report.held.is_empty() && report.refusals.contains("too_large"), "{report:?}");
     assert_eq!(report.refused, ["An alias delivers to mailboxes of its own organization until it is removed", "A storage limit is set and read with the usage"]);
     let expected: Vec<String> = std::env::var("FP_ENGINE_A_CONTRACT_FAILS").unwrap_or_default().split('|').filter(|name| !name.is_empty()).map(str::to_owned).collect();
     assert_eq!(report.failed.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), expected, "{:#?}", report.failed);
+}
+
+/// What the walk of Mail's answers needs around Engine A: the secret of the credential it issued, to read the mailbox.
+struct LiveStand { engine: Arc<EngineA>, keys: Arc<FixtureKeys> }
+impl Stand for LiveStand {
+    fn issued(&self, mailbox: MailboxId, secret: Credential) { self.keys.secrets.lock().expect("secrets").insert(mailbox, secret.expose().to_owned()); }
+    fn filed<'a>(&'a self, address: &'a str, mailbox: MailboxId, delivery: DeliveryId) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(secret) = self.keys.secrets.lock().expect("secrets").get(&mailbox).cloned() else { return false };
+            filed(&self.engine, address, &Credential::from(secret.as_str()), delivery, Duration::from_secs(60)).await.is_some()
+        })
+    }
+}
+
+/// E-2, the second sentence, for Engine A: the walk through every answer of Mail's hosting layer that the service
+/// suite makes with the test double (`hosting::shape`), unchanged, with the real engine and a real PostgreSQL. Every
+/// answer has the shape `src/hosting/answers.json` declares, the calls are answered and refused as the committed
+/// outline says (`src/hosting/walk.json`, the one the double is held to), and nothing but the status's engine names
+/// Engine A or one of its programs. What does not hold is written into the result and fails the case.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn mails_answers_have_for_engine_a_the_shape_they_have_for_the_test_double() {
+    let db = database().await;
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let keys = Arc::new(FixtureKeys { secrets: Mutex::new(BTreeMap::new()) });
+    let engine = Arc::new(EngineA::new(binding(), generous(), Some(keys.clone()), 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let organization = "org-shape";
+    let (who, server) = (Admitted::synthetic(organization, Uuid::new_v4()), AdmittedServer::synthetic("org-shape-server", Uuid::new_v4()));
+    let account = member(&db, organization).await;
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let _ = hosting.reconcile().await;
+    let prepared = prepared(&engine).await;
+    let stand = LiveStand { engine: engine.clone(), keys };
+    let walked = shape::walk(&hosting, &*engine, &stand, &sealer, &who, &server, account, "shape.test").await;
+    let status = walked.answers.iter().find(|(call, _)| call == "status.read").map(|(_, status)| status.clone()).unwrap_or_default();
+    let rest = walked.without_the_engine().to_lowercase();
+    let named: Vec<&str> = [NAME, "engine", "postfix", "dovecot", "rspamd"].into_iter().filter(|word| rest.contains(word)).collect();
+    result("shape", &json!({"engine": engine.describe(), "firstRevisionInForceAfterMs": prepared, "answers": walked.answers.len(), "outline": walked.outline(), "sameOutlineAsTheDouble": walked.outline() == shape::outline(),
+        "wrong": walked.wrong, "namesTheEngineOutsideTheStatus": named, "status": status}));
+    assert!(walked.wrong.is_empty(), "{:#?}", walked.wrong);
+    assert_eq!(walked.outline(), shape::outline());
+    assert_eq!(status["engine"], json!({"name": NAME, "version": super::VERSION}));
+    assert!(named.is_empty(), "an answer other than the status's engine names {named:?}");
 }
 
 /// How often each agent started its program or made it read its configuration again: transport, store, filter.

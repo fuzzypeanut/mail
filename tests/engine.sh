@@ -319,4 +319,20 @@ PY
 grep -qF "Dockerfile names the stage engine-a-agent outside its one declaration" "$work/gate-dockerfile.txt" \
   && grep -qF "the stage a release builds is, or holds, the agent" "$work/gate-dockerfile.txt" \
   || { cat "$work/gate-dockerfile.txt" >&2; echo "FAIL a Dockerfile whose released stage takes the agent is not refused" >&2; exit 1; }
+# PRD 0093 E-2: the engine interface has one version, written once. Besides the definition, the constant that a test
+# holds to it, the lock of published versions and the fixtures that name it, no file of the engine, of Mail's hosting
+# layer, of their tests or of the deployment definitions writes that version; and the settings Mail declares, and the
+# code that answers for them, know nothing of an engine, so they are the same whichever is selected.
+interface=$(grep -c '^ "version": "[0-9]*\.[0-9]*\.[0-9]*",$' src/engine/contract.json)
+[ "$interface" = 1 ] || { echo "FAIL src/engine/contract.json does not write its version exactly once" >&2; exit 1; }
+interface=$(sed -n 's/^ "version": "\([0-9.]*\)",$/\1/p' src/engine/contract.json)
+grep -rnF -- "\"$interface\"" src/engine src/hosting tests/engine tests/engine-a tests/engine.sh tests/engine-a.sh deploy/engine-a tools/engine parity/engine-a-allow-list.json parity/engine-images.json \
+  | grep -v -e '^src/engine/contract.json:[0-9]*: "version": ' -e '^src/engine/mod.rs:[0-9]*:pub const VERSION: &str = ' -e '^src/engine/contract.rs:[0-9]*:const LOCKED: ' \
+      -e '^src/engine/fixtures.json:[0-9]*: "contract": ' -e '^src/engine/fixtures.json:[0-9]*: *"interface": ' >"$work/versions.txt" || true
+nothing <"$work/versions.txt" || { cat "$work/versions.txt" >&2; echo "FAIL the version of the engine interface is written outside its definition" >&2; exit 1; }
+[ "$(grep -c "^pub const VERSION: &str = \"$interface\";" src/engine/mod.rs)" = 1 ] && [ "$(grep -c "^ \"contract\": \"$interface\",$" src/engine/fixtures.json)" = 1 ] \
+  || { echo "FAIL the interface in code and the fixtures do not each name version $interface once" >&2; exit 1; }
+grep -n -i -e 'engine' -e 'hosting' -e 'postfix' -e 'dovecot' -e 'rspamd' tests/settings-declared.json package.py src/settings.rs >"$work/declared.txt" || true
+nothing <"$work/declared.txt" || { cat "$work/declared.txt" >&2; echo "FAIL a settings declaration, or the code that answers for the settings, names an engine or hosting" >&2; exit 1; }
+echo "PASS the engine interface has one version ($interface), written once in src/engine/contract.json and named once by the interface in code and by the fixtures; no settings declaration and nothing that answers for the settings names an engine or hosting, so they do not vary with the engine (E-2)"
 echo "PASS the release gate is closed: Postfix and the agent are test-built and the licence review is not approved; no release file names an engine image or builds the agent's stage (E-26, E-34)"

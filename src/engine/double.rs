@@ -28,7 +28,25 @@ pub enum Fault {
     LeaksSecret,
     /// Files blocked mail by another organization's list.
     AppliesAnotherOrganizationsList,
+    /// Refuses a list as too large and keeps it all the same.
+    KeepsRefusedList,
+    /// Reports itself healthy while it can not be reached.
+    HealthyWhileUnreachable,
 }
+
+/// What a test bench can bring about in an engine that no value of the interface can (`contract::Witness::arrange`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Condition {
+    /// The engine's own check refuses every revision a change would make. Engine A: a program's checker.
+    RevisionRefused,
+    /// The engine can not be reached.
+    Unreachable,
+}
+
+/// The bytes of one list of blocked senders that a double built with `holding` this much keeps: the contract's
+/// largest list (10,000 names of 248 bytes) is more.
+pub const CAPACITY: usize = 1024 * 1024;
 
 struct Hosted { organization: String, verified: bool, disabled: bool, key: Option<KeyReference> }
 struct Box_ {
@@ -51,9 +69,12 @@ struct State {
     leaked: Option<String>,
     /// The operations of the hosting layer that were applied.
     ledger: Ledger<()>,
+    /// `Condition::RevisionRefused` and `Condition::Unreachable`, while a bench arranged them.
+    refusing: bool,
+    unreachable: bool,
 }
 
-pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault> }
+pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault>, capacity: Option<usize> }
 
 /// The content hash the double reports for a revision. It holds no configuration, so the hash is of the number.
 pub fn hash_of(revision: u64) -> String { Sha256::digest(revision.to_be_bytes()).iter().map(|byte| format!("{byte:02x}")).collect() }
@@ -63,6 +84,8 @@ fn hashed(salt: &[u8; 16], secret: &Credential) -> Vec<u8> {
 }
 
 impl State {
+    /// Whether the double's own check takes a change now. A change that takes access away is never asked.
+    fn takes(&self) -> Result<(), Refusal> { if self.refusing { Err(Refusal::Invalid) } else { Ok(()) } }
     fn changed(&mut self, fault: Option<Fault>) -> Change {
         self.revision += 1;
         // The faulty double answers with a revision that status never reports.
@@ -156,18 +179,28 @@ impl Double {
     /// Mail will not ask for these operations again (`Ledger::resolve`). The double has no way to learn it by itself.
     pub fn resolve(&self, operations: &[uuid::Uuid]) { self.state.lock().expect("double state").ledger.resolve(operations.iter().copied()) }
     pub fn with(without: &[Operation], fault: Option<Fault>) -> Double {
-        Double { state: Mutex::new(State::default()), without: without.to_vec(), fault }
+        Double { state: Mutex::new(State::default()), without: without.to_vec(), fault, capacity: None }
+    }
+    /// A double that keeps at most `bytes` in one list of blocked senders and refuses a longer one as too large, as
+    /// Engine A refuses a list whose filter would pass its limit. Without this a double holds any list.
+    pub fn holding(mut self, bytes: usize) -> Double { self.capacity = Some(bytes); self }
+    /// What a bench arranges (`contract::Witness::arrange`). The double can be brought to both conditions.
+    pub fn arrange(&self, condition: Condition, on: bool) {
+        let mut state = self.state.lock().expect("double state");
+        match condition { Condition::RevisionRefused => state.refusing = on, Condition::Unreachable => state.unreachable = on }
     }
 
     fn ask<'a, T: Send + 'a>(&'a self, operation: Operation, fallback: impl FnOnce(&mut State) -> T, act: impl FnOnce(&mut State) -> Result<T, Refusal>) -> Asked<'a, T> {
         let mut state = self.state.lock().expect("double state");
-        let answer = if !self.without.contains(&operation) { act(&mut state) }
-            else if self.fault == Some(Fault::AcceptsUnsupported) { Ok(fallback(&mut state)) }
-            else { Err(Refusal::Unsupported) };
+        // An operation the double does not have is unsupported whether it can be reached or not. One that can not be
+        // reached does nothing and accepts nothing; only its status still answers, and says that it is not healthy.
+        let answer = if self.without.contains(&operation) { if self.fault == Some(Fault::AcceptsUnsupported) { Ok(fallback(&mut state)) } else { Err(Refusal::Unsupported) } }
+            else if state.unreachable && operation != Operation::Status { Err(Refusal::Unavailable) }
+            else { act(&mut state) };
         Box::pin(std::future::ready(answer))
     }
     fn change<'a>(&'a self, operation: Operation, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
-        self.stepped(operation, move |state| { act(state)?; Ok(true) })
+        self.stepped(operation, move |state| { state.takes()?; act(state)?; Ok(true) })
     }
     /// `act` answers whether it changed anything. If not, the revision in force is the answer.
     fn stepped<'a>(&'a self, operation: Operation, act: impl FnOnce(&mut State) -> Result<bool, Refusal>) -> Asked<'a, Change> {
@@ -185,8 +218,8 @@ impl Double {
     fn applied<'a>(&'a self, operation: Operation, who: &'a Checked, withdraws: bool, act: impl FnOnce(&mut State) -> Result<(), Refusal>) -> Asked<'a, Change> {
         self.stepped(operation, move |state| {
             if state.ledger.seen(who)?.is_some() { return Ok(false) }
-            // No room to remember it: refused before anything changes.
-            if !withdraws { state.ledger.admit(who)?; }
+            // Its own check refuses it, or there is no room to remember it: refused before anything changes.
+            if !withdraws { state.takes()?; state.ledger.admit(who)?; }
             act(state)?;
             state.ledger.record(who, ());
             Ok(true)
@@ -381,7 +414,8 @@ impl Engine for Double {
         // A change of the hosting layer when the server's proof names its operation: applied once, like `once`.
         self.stepped(Operation::Spam, move |state| {
             if state.ledger.seen_server(who)?.is_some() { return Ok(false) }
-            // No room to remember it: refused before anything changes.
+            // Its own check refuses it, or there is no room to remember it: refused before anything changes.
+            state.takes()?;
             state.ledger.admit_server(who)?;
             state.sensitivity = Some(sensitivity);
             state.ledger.record_server(who, ());
@@ -391,17 +425,28 @@ impl Engine for Double {
 
     fn blocked_senders_set<'a>(&'a self, list: Blocked<'a>, entries: &'a [Entry]) -> Asked<'a, Change> {
         // Each list is a change of the hosting layer when its proof names the operation, and is then applied once.
+        let (capacity, fault) = (self.capacity, self.fault);
         self.stepped(Operation::BlockedSenders, move |state| {
             match list {
-                Blocked::Server(who) => { if state.ledger.seen_server(who)?.is_some() { return Ok(false) } state.ledger.admit_server(who)?; }
-                Blocked::Organization(who) | Blocked::Personal(who, _) => { if state.ledger.seen(who)?.is_some() { return Ok(false) } state.ledger.admit(who)?; }
+                Blocked::Server(who) => { if state.ledger.seen_server(who)?.is_some() { return Ok(false) } }
+                Blocked::Organization(who) | Blocked::Personal(who, _) => { if state.ledger.seen(who)?.is_some() { return Ok(false) } }
             }
-            let entries = entries.iter().map(|entry| entry.as_str().to_owned()).collect();
+            state.takes()?;
+            // Entries that are each valid and together more than this double holds: refused whole, and the list before stays.
+            let large = capacity.is_some_and(|most| entries.iter().map(|entry| entry.as_str().len()).sum::<usize>() > most);
+            if large && fault != Some(Fault::KeepsRefusedList) { return Err(Refusal::TooLarge) }
+            match list {
+                Blocked::Server(who) => state.ledger.admit_server(who)?,
+                Blocked::Organization(who) | Blocked::Personal(who, _) => state.ledger.admit(who)?,
+            }
+            let entries: Vec<String> = entries.iter().map(|entry| entry.as_str().to_owned()).collect();
             match list {
                 Blocked::Server(_) => state.server_blocked = entries,
                 Blocked::Organization(who) => { state.organization_blocked.insert(who.organization().to_owned(), entries); }
                 Blocked::Personal(who, mailbox) => state.mailbox(who, mailbox, None)?.blocked = entries,
             }
+            // The faulty double has the list now, and says that it refused it.
+            if large { return Err(Refusal::TooLarge) }
             match list { Blocked::Server(who) => state.ledger.record_server(who, ()), Blocked::Organization(who) | Blocked::Personal(who, _) => state.ledger.record(who, ()) }
             Ok(true)
         })
@@ -412,18 +457,21 @@ impl Engine for Double {
     }
 
     fn status<'a>(&'a self, _reach: Reach<'a>) -> Asked<'a, Status> {
-        let description = self.describe();
+        let (description, fault) = (self.describe(), self.fault);
         self.ask(Operation::Status, |_| unreachable!("every engine reports status"), move |state| {
             let hash = hash_of(state.revision);
-            Ok(Status { interface: VERSION.into(), engine: description, healthy: true, active_revision: state.revision, pending_revision: None,
+            // What can not be reached is not healthy, with the revision it last reported.
+            let healthy = !state.unreachable || fault == Some(Fault::HealthyWhileUnreachable);
+            Ok(Status { interface: VERSION.into(), engine: description, healthy, active_revision: state.revision, pending_revision: None,
                 parts: [Part::Transport, Part::Store, Part::Filter].into_iter()
-                    .map(|part| PartStatus { part, healthy: true, revision: state.revision, hash: hash.clone() }).collect(),
+                    .map(|part| PartStatus { part, healthy, revision: state.revision, hash: hash.clone() }).collect(),
                 queue: 0 })
         })
     }
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         let fault = self.fault;
         self.ask(Operation::Status, |_| unreachable!("every engine reports status"), move |state| {
+            if state.unreachable { return Err(Refusal::Unavailable) }
             let filed = state.filed.get(&delivery).filter(|filed| who.covers(Scope::Organization(&filed.organization)) || fault == Some(Fault::CrossesOrganizations))
                 .ok_or(Refusal::NotFound)?;
             Ok(Diagnosis { delivery, mailbox: filed.mailbox, folder: filed.folder, cause: filed.cause, levels: filed.levels.clone(), revision: filed.revision })
