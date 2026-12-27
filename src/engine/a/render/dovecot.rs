@@ -134,7 +134,7 @@ enum Spelled {
     Each(Vec<String>),
     /// Too many for that. `shape` is the name as a pattern in which each letter that has several spellings of the same
     /// length is any bytes of that length; `pins` gives, for each such letter, a pattern for each spelling that holds
-    /// it at its place and anything before and after. A name matches all of them exactly when it is one of the
+    /// it at its place and any byte at every other place of the name. A name matches all of them exactly when it is one of the
     /// spellings. `both` is the name in lower case and with every such letter as a capital, for a header the store
     /// finds no address in.
     Places { shape: String, pins: Vec<Vec<String>>, both: Vec<String> },
@@ -154,7 +154,8 @@ fn literal(text: &str) -> String {
 /// store's comparison ignores case for ASCII letters only, so every other character Mail lowers to a letter of the
 /// name is written too: all combinations while they are at most `SPELLINGS_MOST`, each kept only if Mail does lower
 /// it to the entry. Beyond that the name is written place by place, which needs spellings of one length: a spelling
-/// of another length (the Kelvin sign for k, the dotted capital I) is then not written.
+/// of another length (the Kelvin sign for k, the dotted capital I) is then not written. A spelling is written at a
+/// place only if Mail lowers it to the entry there (the capital sigma, which has two lower forms).
 fn local_spellings(local: &str) -> Spelled {
     let places = places(local, true);
     if let Some(spellings) = combinations(&places, SPELLINGS_MOST) {
@@ -162,20 +163,73 @@ fn local_spellings(local: &str) -> Spelled {
     }
     let (mut shape, mut pins, mut offset) = (String::new(), Vec::new(), 0);
     let (mut lower, mut capitals) = (String::new(), String::new());
-    for place in &places {
+    for (index, place) in places.iter().enumerate() {
         let own = &place[0];
-        let same: Vec<&String> = place.iter().filter(|spelling| spelling.len() == own.len()).collect();
+        // A spelling is one only where Mail lowers it to the entry at this place. That depends on the place for one
+        // letter: a capital sigma is lowered to the final form at the end of a word and to the other form elsewhere,
+        // so it spells a final sigma only at the end of a word, and the other sigma only elsewhere. Whether a place
+        // is the end of a word is the same in every spelling: the letters around it are letters in each of theirs.
+        let lowered = |spelling: &String| {
+            let name: String = places.iter().enumerate().map(|(other, place)| if other == index { spelling.as_str() } else { place[0].as_str() }).collect();
+            name.to_lowercase() == local
+        };
+        let same: Vec<&String> = place.iter().enumerate().filter(|(number, spelling)| spelling.len() == own.len() && (*number == 0 || lowered(spelling))).map(|(_, spelling)| spelling).collect();
         lower.push_str(own);
         capitals.push_str(same.get(1).copied().unwrap_or(own));
         if same.len() > 1 {
             shape.push_str(&"?".repeat(own.len()));
-            pins.push(same.iter().map(|spelling| format!("{}{}*", "?".repeat(offset), literal(spelling))).collect());
+            // Without a "*": the pinned store does not compare text that stands between a "?" and a "*" ("??b*"
+            // matches "aaaa"; measured, review of pull request 53), so each pattern is the whole name in bytes.
+            pins.push(same.iter().map(|spelling| format!("{}{}{}", "?".repeat(offset), literal(spelling), "?".repeat(local.len() - offset - own.len()))).collect());
         } else {
             shape.push_str(&literal(own));
         }
         offset += own.len();
     }
     Spelled::Places { shape, pins, both: vec![lower, capitals] }
+}
+
+#[cfg(test)]
+mod spelled {
+    use super::*;
+
+    /// A pattern of `Spelled::Places` against a name, byte by byte as the store compares: `?` is one byte, a backslash takes the next byte as itself.
+    fn matches(pattern: &str, name: &str) -> bool {
+        let (mut pattern, mut name) = (pattern.bytes(), name.bytes());
+        loop {
+            match pattern.next() {
+                None => return name.next().is_none(),
+                Some(b'*') => panic!("{pattern:?}: the pinned store does not compare text before a star as written"),
+                Some(b'?') => { if name.next().is_none() { return false } }
+                Some(byte) => { let byte = if byte == b'\\' { pattern.next().expect("an escaped byte") } else { byte }; if name.next() != Some(byte) { return false } }
+            }
+        }
+    }
+
+    /// A name with more spellings than are written out is blocked exactly when Mail lowers it to the entry, in every
+    /// mixture of the spellings of its places: among them the capital sigma, which Mail lowers to the final form at
+    /// the end of a word and to the other form elsewhere (review of pull request 53).
+    #[test]
+    fn a_long_name_is_matched_in_exactly_the_spellings_mail_lowers_to_it() {
+        for local in ["αααασ", "αααας", "σαααα", "ςαααα", "αασαασ", "αασαας", "σσσσσ", "ςςςςς", "αα.σσ-σα", "αααααk", "o'σαααα", "ΐαααασ"] {
+            let places = places(local, true);
+            let Spelled::Places { shape, pins, both } = local_spellings(local) else { panic!("{local} has few spellings") };
+            let every: Vec<Vec<&String>> = places.iter().map(|place| place.iter().filter(|spelling| spelling.len() == place[0].len()).collect()).collect();
+            let count: usize = every.iter().map(Vec::len).product();
+            assert!(count > SPELLINGS_MOST && count < 100_000, "{local}: {count}");
+            let (mut blocked, mut lowered) = (0, 0);
+            for mut index in 0..count {
+                let name: String = every.iter().map(|place| { let chosen = place[index % place.len()]; index /= place.len(); chosen.as_str() }).collect();
+                assert!(shape.len() >= name.len() && pins.iter().flatten().all(|pattern| pattern.len() >= name.len()));
+                let engine = matches(&shape, &name) && pins.iter().all(|pin| pin.iter().any(|pattern| matches(pattern, &name)));
+                let mail = name.to_lowercase() == local;
+                assert_eq!(engine, mail, "{local}: {name} (Mail lowers it to {})", name.to_lowercase());
+                blocked += usize::from(engine); lowered += usize::from(mail);
+            }
+            assert!(blocked == lowered && blocked >= 2, "{local}");
+            for name in &both { assert_eq!(name.to_lowercase(), local, "{local}: {name}") }
+        }
+    }
 }
 
 /// The test of one list: an address entry matches that sender, a domain entry matches the domain and every name below
@@ -209,7 +263,7 @@ fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
                     }
                     Spelled::Places { shape, pins, both } => {
                         let mut tests = vec![format!("address :matches :all \"from\" [{}]", spellings.iter().map(|domain| sieve_string(&format!("{shape}@{domain}"))).collect::<Result<Vec<_>, _>>()?.join(", "))];
-                        for pin in pins { tests.push(format!("address :matches :all \"from\" [{}]", pin.iter().map(|pattern| sieve_string(pattern)).collect::<Result<Vec<_>, _>>()?.join(", "))) }
+                        for pin in pins { tests.push(format!("address :matches :localpart \"from\" [{}]", pin.iter().map(|pattern| sieve_string(pattern)).collect::<Result<Vec<_>, _>>()?.join(", "))) }
                         placed.push(format!(" allof (\n  {}\n )", tests.join(",\n  ")));
                         for domain in spellings.iter().chain(&capitals) {
                             for local in &both { named.push(sieve_string(&format!("*{}@{domain}*", literal(local)))?) }

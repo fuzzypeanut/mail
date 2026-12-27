@@ -99,5 +99,22 @@
  {"entry":"spammer.test","sender":"a@other.test., b@spammer.test."},
  {"entry":"bad@example.test","sender":"bad@example.test."},
  {"entry":"bücher.test","sender":"a@BÜCHER.test."},
- {"entry":"spammer.test","sender":"a@xn--a.SPAMMER.test"}
+ {"entry":"spammer.test","sender":"a@xn--a.SPAMMER.test"},
+ {"entry":"αααασ@example.test","sender":"ΑΑΑΑΣ@example.test"},
+ {"entry":"αααασ@example.test","sender":"ΑΑΑΑσ@example.test"},
+ {"entry":"αααασ@example.test","sender":"αααας@example.test"},
+ {"entry":"αααας@example.test","sender":"ΑΑΑΑΣ@example.test"},
+ {"entry":"αααας@example.test","sender":"αααασ@example.test"},
+ {"entry":"αααας@example.test","sender":"ΑΑΑΑς@example.test"},
+ {"entry":"σαααα@example.test","sender":"ΣΑΑΑΑ@example.test"},
+ {"entry":"ςαααα@example.test","sender":"ΣΑΑΑΑ@example.test"},
+ {"entry":"ςαααα@example.test","sender":"ςΑΑΑΑ@example.test"},
+ {"entry":"αασαασ@example.test","sender":"ΑΑΣΑΑΣ@example.test"},
+ {"entry":"αασαας@example.test","sender":"ΑΑΣΑΑΣ@example.test"},
+ {"entry":"αααασ@example.test","sender":"αβγδσ@example.test"},
+ {"entry":"αααασ@example.test","sender":"αααβσ@example.test"},
+ {"entry":"αααασ@example.test","sender":"αΑαΑσ@example.test"},
+ {"entry":"αααασ@example.test","sender":"βααασ@example.test"},
+ {"entry":"αααασ@example.test","sender":"ααααβ@example.test"},
+ {"entry":"åäöüé@example.test","sender":"åßßßß@example.test"}
 ]
