@@ -17,7 +17,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 use axum::{body::Bytes, extract::{Path, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
-use fuzzypeanut_sdk::{AuthorizationCheck, Decision, SettingsPermission, SettingsPermissionCheck};
+use fuzzypeanut_sdk::{AuthorizationCheck, Decision, DiagnosisGroupAccessCheck, SettingsPermission, SettingsPermissionCheck};
 use fuzzypeanut_sdk::settings::{Bounds, Layers, LimitProposal, OverrideLayer, OverrideResult, affected_organizations, limit_conflict,
     merge_lists, resolve_limit, resolve_override};
 use serde::Deserialize;
@@ -525,8 +525,9 @@ pub struct Member {
 ///   account was removed, the access ended, or the ID never was one) is reported as no choice. The stored document is
 ///   not rewritten by a read.
 /// - `groups` are the member's groups as Authorization matched them for this request. They are known only for the member
-///   who asks: a diagnosis of another member passes none, so a default account that the member reaches only through a
-///   group is not shown there. A diagnosis of oneself passes one's own.
+///   who asks; a diagnosis of oneself passes one's own. A diagnosis of another member passes the groups of the one
+///   account that the member's default account names, and only after Authorization confirmed that the member is in one
+///   of them (`reference_groups`); otherwise none, and a default account reached only through a group is not shown.
 /// - Days to keep content and rules are listed for the accounts the member owns, which are read by owner here, and the
 ///   rules of an account are those stored for that account.
 async fn levels(db: &mut sqlx::PgConnection, organization: &str, member: Uuid, groups: &[String]) -> Result<(Stored, Stored, Member), sqlx::Error> {
@@ -633,6 +634,38 @@ fn diagnosed(server: &Stored, organization: &Stored, member: &Member) -> Map<Str
     values
 }
 
+/// For an authorized diagnosis of another member: the account that the member's stored default account names and the
+/// groups that have a grant on it, if Authorization confirms that the member is in at least one of them (platform PRD
+/// 0066 S-8, `POST /api/v1/authorization/settings/diagnosis/group-access`, with the proof of this request).
+///
+/// Authorization is asked only when the answer can matter: the reference names an account of this organization that
+/// the member does not own, that is not shared with the organization and that the member has no grant of their own
+/// for, and one to 32 groups have a grant on it. Only the groups of that one account are sent, never the
+/// administrator's own. Only an explicit allow counts. A denial, a route that the operator has not admitted for
+/// diagnosis, more than 32 groups, an error and an Authorization that does not answer all leave the reference hidden,
+/// as it was before this check existed; none of them fails the diagnosis. The decision is used for this request only
+/// and gives no access to the account.
+async fn reference_groups(app: &App, who: &Actor, proof: &str, member: Uuid) -> Result<Option<(Uuid, Vec<String>)>, Fault> {
+    let statement = format!("SELECT a.id, NOT {} , ARRAY(SELECT g.group_id FROM account_group_grant g WHERE g.account_id=a.id ORDER BY 1 LIMIT $4)
+        FROM preference p JOIN account a ON a.id::text = p.value->>'defaultAccount'
+        WHERE p.organization=$1 AND p.actor=$2 AND a.organization=$1", crate::access::predicate("a", "$1", "$2", "$3", crate::access::Level::Read));
+    let found: Option<(Uuid, bool, Vec<String>)> = sqlx::query_as(&statement).bind(&who.organization).bind(member).bind(Vec::<String>::new())
+        .bind(crate::groups::MAX_GROUPS + 1).fetch_optional(&app.db).await?;
+    let Some((account, through_a_group_only, groups)) = found else { return Ok(None) };
+    if !through_a_group_only || !asks_for(groups.len()) { return Ok(None) }
+    let check = DiagnosisGroupAccessCheck {
+        check: AuthorizationCheck { organization_id: who.organization.clone(), action: ACTION.into(), resource: crate::route_resource(&who.organization) },
+        member_id: member.to_string(), group_ids: groups.clone(),
+    };
+    Ok(match app.authorization.check_diagnosis_group_access(&check, proof).await {
+        Ok(answer) if answer.decision == Decision::Allow => Some((account, groups)),
+        _ => None,
+    })
+}
+
+/// Whether Authorization is asked about this many groups: it takes one to 32 in a check.
+fn asks_for(groups: usize) -> bool { (1..=crate::groups::MAX_GROUPS as usize).contains(&groups) }
+
 /// The settings of another member of the delegated organization, for an administrator with the diagnosis permission.
 /// Authorization checks the permission and that the member belongs to the organization, on every request; every refusal
 /// is the same, whoever the member is. Each diagnosis is audited with the member it looked at (B-10), before it answers.
@@ -640,15 +673,33 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     // The same canonical form as a request ID.
     let member = request_id(&member).ok_or(INVALID)?;
     let who = permitted(&app, &headers, SettingsPermission::Diagnose, Some(member)).await?;
-    // Whose groups: Authorization matches groups only for the member who makes the request. Someone who diagnoses
-    // themselves gets their own groups for this request, as their effective settings do, so both show the same. For any
-    // other member there are none to ask for: the list is empty, and the asking administrator's own groups are never
-    // used in the member's place. A default account that the other member reaches only through a group reads as unset.
-    let groups = if member == who.id {
-        crate::groups::current(&app, &who, &crate::route_resource(&who.organization), crate::bearer(&headers)?).await?
-    } else { Vec::new() };
+    // Whose groups: Authorization matches a member's groups only for the member who makes the request. Someone who
+    // diagnoses themselves gets their own groups for this request, as their effective settings do, so both show the same.
+    // For another member the asking administrator's own groups are never used in the member's place. Authorization is
+    // asked instead whether the member is in one of the groups that the reference depends on (`reference_groups`).
+    let (groups, reference) = if member == who.id {
+        (crate::groups::current(&app, &who, &crate::route_resource(&who.organization), crate::bearer(&headers)?).await?, None)
+    } else {
+        match reference_groups(&app, &who, crate::bearer(&headers)?, member).await? {
+            Some((account, groups)) => (groups, Some(account)),
+            None => (Vec::new(), None),
+        }
+    };
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
+    // What Authorization allowed is about one account and one set of groups, as they were when it was asked. It counts
+    // only if, in the snapshot that is answered from, the member's reference is still that account and every one of
+    // those groups still has its grant there; otherwise the reference stays hidden.
+    let groups = match reference {
+        None => groups,
+        Some(account) => {
+            let holds: Option<bool> = sqlx::query_scalar("SELECT p.value->>'defaultAccount' = ($3::uuid)::text
+                    AND (SELECT count(*) FROM account_group_grant g WHERE g.account_id=$3::uuid AND g.group_id = ANY($4)) = cardinality($4)
+                FROM preference p WHERE p.organization=$1 AND p.actor=$2")
+                .bind(&who.organization).bind(member).bind(account).bind(&groups).fetch_optional(&mut *tx).await?.flatten();
+            if holds == Some(true) { groups } else { Vec::new() }
+        }
+    };
     let (server, organization, target) = levels(&mut tx, &who.organization, member, &groups).await?;
     audit(&mut *tx, &who, DIAGNOSED, Some(member), "success").await?;
     tx.commit().await?;
@@ -753,6 +804,13 @@ pub async fn viewed(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Authorization takes one to 32 groups in a check of a diagnosis; Mail asks about no other number, and then the
+    /// reference stays hidden.
+    #[test]
+    fn a_diagnosis_asks_about_one_to_32_groups_and_no_other_number() {
+        assert!(!asks_for(0) && asks_for(1) && asks_for(32) && !asks_for(33));
+    }
 
     /// B-9: what is accepted as a sender and a name, and the shape of the answer.
     #[test]
