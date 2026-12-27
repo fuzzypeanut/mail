@@ -368,7 +368,7 @@ wait "$flusher" 2>/dev/null || true
 flusher=
 # The review of pull request 50: the adapter's ledger at its bound (four operations here).
 live a_full_ledger_defers_a_new_change_takes_a_revocation_and_has_room_once_mails_tables_settle_one
-echo "PASS with the adapter's ledger full of operations that Mail's tables do not hold as settled, a new change was refused as deferred and neither the model nor the revision in force changed; a revocation was applied, confirmed and kept beyond the bound, with nothing owed; and once the reconciler had Mail's tables hold three of the operations as in force again, the deferred change was put in force and no unsettled operation had been forgotten: $(value room)"
+echo "PASS with the adapter's ledger full of operations that Mail's tables do not hold as settled, a new change was refused as deferred and neither the model nor the revision in force changed; a revocation was applied, confirmed and kept beyond the bound, with nothing owed; and once the reconciler had Mail's tables hold the operations as in force again, and all but the oldest stayed so, the deferred change was put in force and no unsettled operation had been forgotten: $(value room)"
 # The review of pull requests 47 and 50: an organization's intents against the real engine. Mail stopped at each step
 # of a change and a new adapter over the same database; an agent killed between the engine applying and Mail
 # recording (kill-store, above); a rollout cut off after the first program (partition-filter, heal-filter).
