@@ -306,6 +306,17 @@ Changed in the case, not in the product: its sign-in after the revocation waits,
 
 Run locally on Linux AMD64 on the joined tree (`f3bafe0`; after it only the PRD and this file changed): the unit tests, 101 passed and 54 ignored, the agent's 20 passed; `bash tests/engine.sh` exit 0, 24 PASS lines; `bash tests/engine-render.sh` exit 0, 19 PASS lines; `bash tests/parity.sh --no-reproduce` exit 0, 14 PASS lines; `bash tests/dco.sh` exit 0. Not run locally: `tests/compat.sh`, so the hosting tests against PostgreSQL did not run on this tree (the hosted checks of a pull request do not run them either: the merge queue does), and `tests/engine-a.sh` on Compose or K3s, whose first run is the hosted one of pull request 56.
 
+**That hosted run (pull request 56 at `5b676ca`, 2026-12-27).** `engine-k3s` passed. `engine` failed in a lease case, in the case's own judgement: with the transport's agent hung it looked at what the probe saw 6 seconds after the moment, and the probe asks the transport every 1.25 seconds, so no question had to fall between the 5 seconds of the requirement and the look ("nothing was asked between 5 s after the moment and its end"). The case now waits until the probe has asked after the 5 seconds, and still fails if the transport takes one.
+
+**Fourth joining (2026-12-27).** Each as a signed merge commit, in this order: `feat/0093-e11-client` at `3799a3d` (8c-9), `feat/0093-fix-recovery` at `2323849` (8c-20), `feat/0093-fix-tenancy` at `aa8072a` (8c-21, migration 0018, the only new one), `feat/0093-signin` at `a62fe7e` (8c-18), `feat/0093-e11-account` at `b6a87a6` and `36d0980` (8c-15, 8c-19), `feat/0093-contract` at `dacd148` (8c-14, 8c-22). What the pieces needed together and none had alone:
+
+- The mail for the bare `postmaster` of a hosted server name (8c-12 with 8c-21): see the section of piece 8c-21.
+- The step of the recovery that settles withdrawals (8c-20) now also brings the accounts of Mail's own client in step (8c-15).
+- The live case of Mail's own client names a signing key, which since 8c-21 has to be granted to the domain. The run has one key and one database, so the case takes the key back from the domain of the case before, by the layer's own path, and is granted it.
+- The walk of Mail's answers (8c-14) has the layer's new calls: a key named without a grant is refused, the grant, its withdrawal refused while the key is named and taken when it is not, Mail's own client connected, its access revoked, and revoked again (a conflict). It is 50 answers. The guard over the layer's calls failed until they were declared, as it should.
+
+`tests/run.sh` requires 37 hosting tests, and one more over HTTP with the suite's Authorization service. The `engine` job's limit is 90 minutes instead of 60: the runs of the single branches took 31 to 37 minutes, each with the cases of one piece.
+
 ## Engine A: the acceptance rows shown without the live harness (PRD 0093, order step 8, piece 8c-13, 2026-12-26)
 
 Checks, the release script and documents, on the branch `feat/0093-static` from `feat/0093-integration` at `c6408b1`. Linux AMD64 only. **No workload was started for this, the Engine A harness (`tests/engine-a.sh`) was not run, and no row of [PRD 0093](prds/Todo/0093-mail-hosting-engines.md) is closed.** Mail's code, the agent, the lock, the definitions and the migrations are unchanged. Each row was first read for what was already checked; what follows is only what was added.

@@ -86,9 +86,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The Engine A harness on Compose, with Mail's live cases. The K3s leg is the job engine-k3s, beside this one.
     # Measured on 2026-12-26, when one job ran both: 31 min 20 s to 33 min 47 s for the job, of which the K3s leg took
-    # 2 min 37 s to 2 min 50 s. So this job is expected to take about 29 to 31 minutes, and about 11 more with the
-    # pieces still to be joined. Neither job has run on a hosted runner yet (VERIFICATION.md).
-    timeout-minutes: 60
+    # 2 min 37 s to 2 min 50 s. On 2026-12-27 this job took 31 to 37 minutes on the branches of single pieces, each with
+    # that piece's cases only; all of them together have not been measured yet (VERIFICATION.md).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
