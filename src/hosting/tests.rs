@@ -1273,6 +1273,20 @@ async fn a_change_is_in_force_only_by_the_generation_acknowledged_for_it_hosting
     engine.say(None);
     assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), None, Some(3)));
     assert_eq!(recorded().await, [("active".to_owned(), Some(1), Some(content(1))), ("active".to_owned(), Some(2), Some(content(2))), ("active".to_owned(), Some(3), Some(content(3)))]);
+
+    // An engine that lost its revisions (a restore) numbers from the beginning again: what it acknowledged before has
+    // higher numbers than anything it makes now. The generation in force alone proves none of it.
+    sqlx::query("UPDATE hosting_revision SET engine_revision=engine_revision+40 WHERE organization=$1").bind(&first.name).execute(&db).await.unwrap();
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(3), Some(3), None));
+    // The organization's next change is acknowledged at a low number, which Mail records for the latest revision. In
+    // force, it proves the changes before it; in force with other content, or gone back behind it, it proves nothing.
+    assert_eq!(hosting.blocked_organization_set(&first.who, &["pest@blocked.test".to_owned()]).await, Ok(Changed { revision: 4, state: RevisionState::Active }));
+    for other in [(4, "cd".repeat(32)), (3, content(3))] {
+        engine.say(Some(other));
+        assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(4), Some(4), None));
+    }
+    engine.say(None);
+    assert_eq!(numbers(hosting.revisions_confirm(&first.who).await.unwrap()), (Some(4), None, Some(4)));
 }
 
 #[tokio::test]

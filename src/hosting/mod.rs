@@ -719,12 +719,13 @@ enum Proven {
 }
 
 /// Compares a generation in force with what the engine acknowledged for one revision of the organization and with
-/// Mail's ordered record of the organization's revisions. A higher number is never enough: the number and the hash
-/// must be the change's own, or those Mail recorded for a later revision.
+/// Mail's ordered record of the organization's revisions. A number is never enough: the number and the hash must be
+/// the change's own, or those Mail recorded for a later revision.
 async fn proven(db: &mut sqlx::PgConnection, organization: &str, revision: i64, acknowledged: (u64, Option<[u8; 32]>), generation: Option<&(u64, [u8; 32])>) -> Result<Proven, Refused> {
     let Some((number, hash)) = generation else { return Ok(Proven::No) };
-    if *number == acknowledged.0 { return Ok(if acknowledged.1.as_ref() == Some(hash) { Proven::Exact } else { Proven::No }) }
-    if *number < acknowledged.0 { return Ok(Proven::No) }
+    if *number == acknowledged.0 && acknowledged.1.as_ref() == Some(hash) { return Ok(Proven::Exact) }
+    // The number in force may be under the acknowledged one, or be it with other content: an engine that lost its
+    // revisions (a restore, a new volume) numbers from the beginning again. What proves is the order of Mail's record.
     let recorded: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_revision WHERE organization=$1 AND revision>$2 AND engine_revision=$3 AND engine_hash=$4)")
         .bind(organization).bind(revision).bind(stored(*number)?).bind(hash.as_slice()).fetch_one(&mut *db).await?;
     Ok(if recorded { Proven::Superseded } else { Proven::No })
