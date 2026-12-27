@@ -2074,6 +2074,11 @@ pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool
 /// `blocked` is the list of the mailbox's member, in its order.
 pub struct HeldMailbox { pub id: Uuid, pub address: String, pub account: Uuid, pub disabled: bool, pub credential: Option<(Uuid, String)>, pub revoking: Vec<Uuid>, pub blocked: Vec<String> }
 
+/// The number that every hold, switch and back-out of a move raises (`hosting_fence`).
+pub async fn fence(db: &PgPool) -> Result<u64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>("SELECT fence FROM hosting_fence").fetch_one(db).await.map(|fence| u64::try_from(fence).unwrap_or(0))
+}
+
 /// The reading `HeldAll` describes, as one consistent reading.
 /// `installation`: only the domains it has a place in (`hosting_place`), with their mailboxes. A domain without a place
 /// belongs to `engine::PRIMARY`.

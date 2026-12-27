@@ -24,6 +24,7 @@ struct Agent {
     until: Option<Instant>,
     reads: u64,
     lapses: u64,
+    fence: u64,
     /// The agent is not reached.
     down: bool,
     sessions: BTreeMap<String, u32>,
@@ -47,7 +48,7 @@ impl Agent {
     fn state(&self, program: Program, now: Instant) -> State {
         let staged = self.held.iter().map(|((revision, hash), (part, _))| Named { revision: *revision, hash: hash.clone(), part: part.clone() }).filter(|named| Some(named) != self.current.as_ref()).collect();
         State { protocol: wire::PROTOCOL, program: program.directory().to_owned(), running: self.running, loaded: self.loaded.clone(), current: self.current.clone(), intact: self.intact(), staged,
-            reads: self.reads, leased: self.running && self.until.is_some_and(|until| until > now), lapses: self.lapses }
+            reads: self.reads, leased: self.running && self.until.is_some_and(|until| until > now), lapses: self.lapses, fence: self.fence }
     }
     /// Whether the store would let this user sign in: the revision it runs names the user in its password file.
     fn signs_in(&self, user: &str) -> bool {
@@ -62,17 +63,21 @@ impl Agent {
             Request::Report {} => ("report", 0), Request::Stage { revision, .. } => ("stage", *revision), Request::Switch { revision, .. } => ("switch", *revision),
             Request::Renew { revision, .. } => ("renew", *revision), Request::Discard { revision, .. } => ("discard", *revision), Request::EndSessions { .. } => ("end-sessions", 0),
             Request::Sessions { .. } => ("sessions", 0), Request::Queue {} => ("queue", 0),
-            Request::Held {} => ("held", 0), Request::Release {} => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0),
+            Request::Held {} => ("held", 0), Request::Release {} => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0), Request::Fence { fence } => ("fence", *fence),
+            Request::Draining {} | Request::Queued {} | Request::Message { .. } | Request::Hold { .. } | Request::Remove { .. } | Request::Deliver { .. }
+                | Request::Contents { .. } | Request::Send { .. } | Request::Take { .. } => ("move", 0),
         };
         let store = |agent: &Agent| if program != Program::Dovecot { Err(Why::NotThisProgram) } else if !agent.whole() { Err(Why::Failed) } else { Ok(()) };
         let done = match request {
             Request::Report {} => Ok(()),
-            Request::Stage { revision, hash, part, files } => {
+            Request::Stage { fence, .. } | Request::Switch { fence, .. } if *fence < self.fence => Err(Why::Fenced),
+            Request::Fence { fence } => if *fence < self.fence { Err(Why::Fenced) } else { self.fence = *fence; Ok(()) },
+            Request::Stage { revision, hash, part, files, .. } => {
                 let files = files.iter().map(|file| (file.path.clone(), STANDARD.decode(&file.content).unwrap_or_default())).collect();
                 self.held.entry((*revision, hash.clone())).or_insert((part.clone(), files));
                 Ok(())
             }
-            Request::Switch { revision, hash } => match self.named(*revision, hash) {
+            Request::Switch { revision, hash, .. } => match self.named(*revision, hash) {
                 None => Err(Why::NotStaged),
                 Some(named) => {
                     if !self.running || self.loaded.as_ref().map(|loaded| &loaded.part) != Some(&named.part) { self.reads += 1; }
@@ -97,10 +102,10 @@ impl Agent {
             Request::Sessions { user } => store(self).map(|_| { sessions = Some(self.sessions.get(user).copied().unwrap_or(0)); sign_in = Some(self.signs_in(user)); }),
             Request::Queue {} => if program != Program::Postfix { Err(Why::NotThisProgram) } else if !self.running { Err(Why::Failed) } else { queued = Some(0); Ok(()) },
             // No stand-in has a queue or mailbox directories of its own; the live cases show these (tests/engine-a.sh).
-            Request::Held {} | Request::Release {} | Request::Mailboxes {} => Err(Why::Failed),
+            _ => Err(Why::Failed),
         };
         self.asked.push(Asked { at: began, verb, revision, done: done.is_ok() });
-        Answer { refused: done.err(), state: self.state(program, began), sessions, sign_in, queued, held: None, mailboxes: None }
+        Answer { refused: done.err(), sessions, sign_in, queued, ..Answer::of(self.state(program, began)) }
     }
 }
 

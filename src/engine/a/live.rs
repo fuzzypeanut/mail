@@ -14,6 +14,8 @@ use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
 use crate::{engine::contract::{self, Condition, Witness}, hosting::{Admitted, AdmittedServer, DnsProof, Hosting, Refused, Step, shape::{self, Stand}}, secret::Sealer};
 use super::{*, render::{Deployment, Revision, Settings}, wire::Why};
 
+mod moves;
+
 /// The synthetic peer, whose name and address the test resolver publishes: mail the cases hand over comes in its name.
 const PEER: &str = "mx.peer.test";
 fn variable(name: &str) -> String { std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: tests/engine-a.sh runs these tests")) }
@@ -1139,7 +1141,7 @@ async fn a_revision_the_checker_refuses_is_not_switched() {
         let number = next(&binding).await;
         // The program's agent alone, to see its reason; then the whole protocol.
         let files = bad.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) }).collect();
-        let answer = binding.ask(program, &Request::Stage { revision: number, hash: bad.hash(), part: bad.hash_of(program), files }, Duration::from_secs(120)).await.expect("the agent answers");
+        let answer = binding.ask(program, &Request::Stage { revision: number, hash: bad.hash(), part: bad.hash_of(program), files, fence: 0 }, Duration::from_secs(120)).await.expect("the agent answers");
         assert_eq!(answer.refused, Some(Why::CheckRefused), "{program:?}");
         assert_eq!(binding.apply(number, &bad).await, Applied::Refused, "{program:?}");
         let after = binding.reports().await.map(|state| state.expect("an agent answers"));
@@ -1158,13 +1160,13 @@ async fn a_revision_the_checker_refuses_is_not_switched() {
     // What is not a revision at all is refused before any checker runs.
     let number = next(&binding).await;
     let file = |path: &str, bytes: &[u8]| wire::File { path: path.to_owned(), content: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) };
-    let stage = |files: Vec<wire::File>, part: String| Request::Stage { revision: number, hash: good.hash(), part, files };
+    let stage = |files: Vec<wire::File>, part: String| Request::Stage { revision: number, hash: good.hash(), part, files, fence: 0 };
     let own: Vec<wire::File> = good.of(Program::Dovecot).map(|(path, bytes)| file(path, bytes)).collect();
     for (request, why) in [
         (stage(own.clone(), good.hash_of(Program::Postfix)), Why::HashMismatch),
         (stage(vec![file("../../srv/vmail/x", b"x")], wire::digest([("../../srv/vmail/x", b"x".as_slice())].into_iter())), Why::Unsafe),
         (stage(vec![file("dovecot.conf", b"-----BEGIN PRIVATE KEY-----\n")], wire::digest([("dovecot.conf", b"-----BEGIN PRIVATE KEY-----\n".as_slice())].into_iter())), Why::Unsafe),
-        (Request::Switch { revision: number, hash: good.hash() }, Why::NotStaged),
+        (Request::Switch { revision: number, hash: good.hash(), fence: 0 }, Why::NotStaged),
         (Request::Discard { revision: first, hash: good.hash() }, Why::InForce),
         (Request::Queue {}, Why::NotThisProgram),
         (Request::EndSessions { user: "*".into() }, Why::Malformed),
@@ -1575,7 +1577,7 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
             let hash = new.hash();
             assert!([Program::Postfix, Program::Dovecot, Program::Rspamd].into_iter().all(|program| new.hash_of(program) != before.hash_of(program)), "a part did not change");
             for staged in Program::ALL { assert!(binding.stage(staged, number, &hash, &new).await, "{part} {point}: {staged:?} did not stage"); }
-            if point != "staged" { assert!(binding.ask(Program::Dovecot, &Request::Switch { revision: number, hash: hash.clone() }, Duration::from_secs(90)).await.is_some_and(|answer| answer.refused.is_none())); }
+            if point != "staged" { assert!(binding.ask(Program::Dovecot, &Request::Switch { revision: number, hash: hash.clone(), fence: 0 }, Duration::from_secs(90)).await.is_some_and(|answer| answer.refused.is_none())); }
             if point == "all-switched" { assert_eq!(binding.switch(number, &hash, false).await, Applied::Active); }
             // The kill, and the wait for the agent's return. No bound is stated for a restart; the wait only ends a case that hangs.
             let asked = out.join(format!("kill-{part}"));

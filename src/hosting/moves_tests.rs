@@ -165,8 +165,14 @@ impl Installations for Two {
             Ok(answer)
         })
     }
-    fn taken_out<'a>(&'a self, installation: &'a str, _moving: &'a Moving, waiting: &'a Waiting) -> Answer<'a, ()> {
-        Box::pin(async move { self.asked(installation, "take out")?.sides.get_mut(installation).unwrap().queue.retain(|one| one != waiting); Ok(()) })
+    fn cleared<'a>(&'a self, installation: &'a str, _moving: &'a Moving, settled: &'a crate::hosting::moves::Settled) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let mut world = self.asked(installation, "clear")?;
+            let queue = &mut world.sides.get_mut(installation).unwrap().queue;
+            let of = |one: &Waiting| one.queue == settled.queue && one.arrived == settled.arrived;
+            if queue.iter().filter(|one| of(one)).all(|one| settled.over.contains(&one.hash())) { queue.retain(|one| !of(one)); }
+            Ok(())
+        })
     }
 }
 
@@ -277,7 +283,10 @@ async fn a_move_that_is_killed_at_any_point_ends_as_one_that_is_not() {
         let ids: BTreeSet<Uuid> = world.outside.taken.iter().map(|(_, id)| *id).collect();
         assert_eq!(ids.len(), taken.len());
         assert_eq!(outcome.carried + outcome.unknown.len(), 3, "point {point}");
-        assert_eq!(world.sides[FROM].queue.len(), outcome.unknown.len(), "point {point}: what is unknown stays at the source, and nothing else");
+        // What is unknown stays at the source in its message, and no message stays without one.
+        let unknown: BTreeSet<Vec<u8>> = sqlx::query_scalar("SELECT recipient_hash FROM hosting_move_recipient WHERE organization=$1 AND state='unknown'").bind(&organization.name).fetch_all(&db).await.unwrap().into_iter().collect();
+        for one in &world.sides[FROM].queue { assert!(world.sides[FROM].queue.iter().any(|other| other.queue == one.queue && unknown.contains(&other.hash())), "point {point}: {one:?} stays for nothing"); }
+        assert_eq!(world.sides[FROM].queue.iter().filter(|one| unknown.contains(&one.hash())).count(), outcome.unknown.len(), "point {point}");
         assert!(outcome.unknown.len() <= 2, "point {point}");
         if !killed {
             assert_eq!((outcome.carried, outcome.unknown.len()), (2, 1));

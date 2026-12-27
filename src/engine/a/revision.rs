@@ -42,6 +42,9 @@ pub struct Binding {
     /// For the live cases only: how long a switch waits after it began (the revision before is renewed no more) and
     /// before the first program is asked, to see what a rollout does that then reaches only some programs. Zero otherwise.
     pub(super) pause: std::sync::Mutex<Duration>,
+    /// The number Mail's tables had when what is rendered now was read from them (`hosting_fence`). An agent that was
+    /// given a newer one takes no revision that carries this one.
+    fence: std::sync::atomic::AtomicU64,
 }
 impl Drop for Binding { fn drop(&mut self) { self.lease.stop() } }
 
@@ -84,6 +87,28 @@ impl Link {
     }
 }
 
+impl Link {
+    /// A request whose answer is followed by pieces in both directions (`wire::Piece`): the connection, after an
+    /// answer that is no refusal.
+    async fn converse(&self, program: Program, request: &Request) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+        let begun = async {
+            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
+            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
+            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
+            stream.flush().await.ok()?;
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).await.ok()?;
+            let mut document = vec![0; wire::framed(length)?];
+            stream.read_exact(&mut document).await.ok()?;
+            let answer: Answer = serde_json::from_slice(&document).ok()?;
+            if let Some(why) = answer.refused { eprintln!("engine a: the agent of {} refused a copy: {why:?}", program.directory()) }
+            (answer.state.protocol == wire::PROTOCOL && answer.state.program == program.directory() && answer.refused.is_none()).then_some(stream)
+        };
+        tokio::time::timeout(Duration::from_secs(60), begun).await.ok().flatten()
+    }
+}
+
 fn roots(path: &Path) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_file_iter(path)? { roots.add(certificate?)?; }
@@ -112,7 +137,7 @@ impl Binding {
         let link = Link { transport: deployment.transport.as_str().to_owned(), store: deployment.store.as_str().to_owned(), filter: deployment.filter.as_str().to_owned(), control: Arc::new(control),
             #[cfg(test)]
             stand_in: None };
-        Ok(Binding { deployment, link: Arc::new(link), mail: Arc::new(mail), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO) })
+        Ok(Binding { deployment, link: Arc::new(link), mail: Arc::new(mail), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO), fence: Default::default() })
     }
 
     /// For tests without an engine: a binding whose agents are stand-ins. No certificate is read and nothing is contacted.
@@ -124,7 +149,18 @@ impl Binding {
         let nobody = || Arc::new(ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("the protocol versions")
             .with_root_certificates(RootCertStore::empty()).with_no_client_auth());
         let link = Link { transport: "postfix".into(), store: "dovecot".into(), filter: "rspamd".into(), control: nobody(), stand_in: Some(agents) };
-        Binding { deployment, link: Arc::new(link), mail: nobody(), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO) }
+        Binding { deployment, link: Arc::new(link), mail: nobody(), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO), fence: Default::default() }
+    }
+
+    pub fn fence(&self) -> u64 { self.fence.load(std::sync::atomic::Ordering::SeqCst) }
+    /// From here on every revision carries this number. Every agent is given it: `false`, one has a newer one or did
+    /// not answer, and nothing that carries this one may be relied on.
+    pub async fn fenced(&self, fence: u64) -> bool {
+        self.fence.store(fence, std::sync::atomic::Ordering::SeqCst);
+        let request = &Request::Fence { fence };
+        let ask = |program| async move { let answer = self.ask(program, request, Duration::from_secs(20)).await; answer.is_some_and(|answer| answer.refused.is_none() && answer.state.fence == fence) };
+        let (transport, store, filter) = tokio::join!(ask(Program::Postfix), ask(Program::Dovecot), ask(Program::Rspamd));
+        transport && store && filter
     }
 
     pub fn host(&self, program: Program) -> &str {
@@ -133,6 +169,8 @@ impl Binding {
 
     /// One request to one agent. None: the agent was not reached, or what came back is not an answer of that agent.
     pub async fn ask(&self, program: Program, request: &Request, wait: Duration) -> Option<Answer> { self.link.ask(program, request, wait, None).await }
+
+    pub(super) async fn converse(&self, program: Program, request: &Request) -> Option<tokio_rustls::client::TlsStream<TcpStream>> { self.link.converse(program, request).await }
 
     /// What each agent reports, in the order transport, store, filter.
     pub async fn reports(&self) -> [Option<State>; 3] {
@@ -146,7 +184,7 @@ impl Binding {
     /// `Some(Some(why))` if it refused it.
     async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
         let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
-        let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
+        let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files, fence: self.fence() };
         self.ask(program, &request, Duration::from_secs(120)).await.map(|answer| answer.refused)
     }
 
@@ -203,7 +241,7 @@ impl Binding {
     /// `clears`: the revision carries every withdrawal of access that is owed. Any other is not switched to while one is.
     pub async fn switch_as(&self, number: u64, hash: &str, untouched: bool, clears: bool) -> Applied {
         if self.lease.pass(clears).is_none() { return Applied::Withheld }
-        let request = Request::Switch { revision: number, hash: hash.to_owned() };
+        let request = Request::Switch { revision: number, hash: hash.to_owned(), fence: self.fence() };
         // Nobody is asked to switch unless every agent answers now and holds the revision. A rollout that could only
         // reach some programs is not begun, and one that stopped half-way is not taken up for the programs that can
         // be reached alone: each such attempt would let them run, under the lease a switch gives, beside one that can not.
@@ -325,9 +363,9 @@ mod tests {
 
     fn named(revision: u64) -> Named { Named { revision, hash: format!("{revision:064x}"), part: format!("{:064x}", revision + 100) } }
     fn state(loaded: Option<u64>, current: Option<u64>, running: bool, intact: bool) -> State {
-        State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0 }
+        State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0, fence: 0 }
     }
-    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, state, sessions: None, sign_in: None, queued: None, held: None, mailboxes: None } }
+    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, ..Answer::of(state) } }
 
     /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
     #[test]
@@ -338,7 +376,7 @@ mod tests {
         // An agent that was not reached, alone or beside a checker's refusal.
         for unknown in [[None, held, held], [held, None, held], [None, None, None], [checker, None, held], [None, checker, checker]] { assert_eq!(staged_by(unknown), Staged::Not, "{unknown:?}") }
         // Every other refusal of an agent, alone or beside a checker's refusal: the volume, the hash, the request.
-        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Failed] {
+        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Fenced, Why::Failed] {
             assert_eq!(staged_by([Some(Some(why)), held, held]), Staged::Not, "{why:?}");
             assert_eq!(staged_by([checker, Some(Some(why)), held]), Staged::Not, "{why:?} beside a checker's refusal");
         }

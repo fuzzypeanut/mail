@@ -38,17 +38,17 @@
    {
     "to": "postfix",
     "port": 2610,
-    "what": "The agent in the postfix workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard. Not opened by the chart or the Compose file."
+    "what": "The agent in the postfix workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard, renew, and about the queue: count, list, one message's content, hold, remove, release. Not opened by the chart or the Compose file."
    },
    {
     "to": "dovecot",
     "port": 2610,
-    "what": "The agent in the dovecot workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard. Not opened by the chart or the Compose file."
+    "what": "The agent in the dovecot workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard, renew, sessions of a mailbox, and for a move of a domain (E-25): the contents of one mailbox, its copy to or from the store of another installation, and one delivery. Not opened by the chart or the Compose file."
    },
    {
     "to": "rspamd",
     "port": 2610,
-    "what": "The agent in the rspamd workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard. Not opened by the chart or the Compose file."
+    "what": "The agent in the rspamd workload takes Mail's requests (mutual TLS 1.3): report, stage, switch, discard, renew. Not opened by the chart or the Compose file."
    }
   ]
  },

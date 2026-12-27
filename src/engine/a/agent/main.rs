@@ -4,9 +4,11 @@
 //! process (`run PROGRAM`), which starts the program once a revision is in force and stops with it.
 //!
 //! What it does is the closed set of verbs in `wire.rs`: report, stage (fetch and check), switch, discard, and for
-//! the store the sessions of one user, for the transport the size of the queue. It has no shell and takes no command:
+//! the store the sessions of one user and the copy of one mailbox to another installation (`copy.rs`), for the
+//! transport the size of the queue. It has no shell and takes no command:
 //! every program it runs is one of the constants below, with at most a staged revision's own directory or a checked
-//! user name as an argument. It never opens a mailbox, a message or a queue file. It listens on one port of the
+//! user name as an argument. It never opens a mailbox, a message or a queue file itself: the store's own commands
+//! read and write the mailboxes, also in a copy. It listens on one port of the
 //! engine's private network, inside TLS 1.3, and answers only a client whose certificate the operator's CA issued
 //! for Mail's name.
 //!
@@ -22,6 +24,8 @@
 
 #[path = "../wire.rs"]
 mod wire;
+mod copy;
+mod queue;
 
 use std::{collections::BTreeMap, fs, io::{Read, Write}, net::{TcpListener, TcpStream}, os::{fd::FromRawFd, unix::{fs::{PermissionsExt, symlink}, process::CommandExt}}, path::{Path, PathBuf},
     process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
@@ -114,6 +118,8 @@ const RELOADED_WITHIN: Duration = Duration::from_secs(30);
 /// The file in a volume that says a switch is under way, and from which revision: written before the link moves and
 /// removed when the switch has ended either way. An agent that finds it at its start was stopped in between.
 const SWITCHING: &str = "switching";
+/// The file in a volume with the highest number the agent was given (`Request::Fence`).
+const FENCE: &str = "fence";
 
 const PROGRAMS: [Program; 3] = [
     Program { name: "postfix", start: START_POSTFIX, ready: Some(POSTFIX_SMTP), asks: None, cools: true, first: Some(HOLD), reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), given: None, told: &[], anew: None, checks: &[
@@ -277,6 +283,35 @@ fn processes_in(output: &[u8]) -> Option<Vec<u32>> {
     Some(found)
 }
 
+/// The transport's programs that take mail from a client, and those that queue it, route it and deliver it.
+const TAKES_MAIL: [&str; 1] = ["smtpd"];
+const DELIVERS: [&str; 5] = ["cleanup", "smtp", "lmtp", "qmgr", "trivial-rewrite"];
+/// Ends every session process that was started before `since` (its client got no answer for a message that was not
+/// taken, and sends it again), and counts the processes of the transport from before that still work.
+/// None: it can not be said.
+fn drained(since: u64) -> Option<u32> {
+    if since == 0 { return None }
+    let mut left = 0;
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+        // A process that ended since is none.
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
+        let (name, rest) = stat.split_once('(').and_then(|(_, rest)| rest.rsplit_once(')'))?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let (state, began) = (*fields.first()?, fields.get(19)?.parse::<u64>().ok()?);
+        if state == "Z" || began > since { continue }
+        if TAKES_MAIL.contains(&name) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); } left += 1 } else if DELIVERS.contains(&name) { left += 1 }
+    }
+    Some(left)
+}
+/// Now, on the clock that /proc gives the start of a process in.
+fn ticks() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let each = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if each <= 0 || unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 { return 0 }
+    now.tv_sec as u64 * each as u64 + now.tv_nsec as u64 * each as u64 / 1_000_000_000
+}
+
 /// Whether a process is over: it is not there, or only its exit is left to be collected by the one that started it.
 fn gone(pid: u32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -308,7 +343,9 @@ fn digest_of(directory: &Path) -> Option<String> {
 /// A program's revision volume: what is staged there and what is in force. Nothing here is the agent's own state, so
 /// a connection can check and stage a revision while the agent answers others.
 #[derive(Clone)]
-struct Volume { program: &'static Program, root: PathBuf }
+struct Volume { program: &'static Program, root: PathBuf,
+    /// The copies that write into this store now (`copy.rs`).
+    takes: Arc<copy::Takes> }
 
 struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads: u64,
     /// When the lease is over, on the clock of `monotonic_ms`. 0: there was none yet.
@@ -316,6 +353,8 @@ struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads:
     /// What a switch that is under way gives the program if it takes the revision.
     offered: u64,
     lapses: u64,
+    /// When the program was last made to read its configuration, in the clock ticks of /proc. 0: not known.
+    read_at: u64,
     /// When the program was last started, on the clock of the lease.
     started: u64,
     /// The program took a connection on its port since that start, or was given `SETTLES_MS` to.
@@ -465,6 +504,33 @@ impl Volume {
         let target = fs::read_link(self.root.join("current")).ok()?;
         self.named(target.strip_prefix("revisions").ok()?.to_str()?)
     }
+    /// The highest number this agent was given: 0 before the first. None: it is there and can not be read, and then
+    /// nothing may be taken for new enough.
+    fn fence(&self) -> Option<u64> {
+        match fs::read_to_string(self.root.join(FENCE)) { Ok(text) => text.trim().parse().ok(), Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0), Err(_) => None }
+    }
+    /// The mailboxes that a revision of the store closes (`render`'s file `closed`): those of the one in force, or of
+    /// the one in this directory. None: it could not be read.
+    fn closed_in(&self, directory: &Path) -> Option<std::collections::BTreeSet<String>> {
+        match fs::read_to_string(directory.join(self.program.name).join("closed")) { Ok(text) => Some(text.lines().map(str::to_owned).collect()), Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Default::default()), Err(_) => None }
+    }
+    fn closed(&self) -> Option<std::collections::BTreeSet<String>> { self.closed_in(&self.root.join("current")) }
+    /// Takes a number that is not older than the last. A copy that was begun under an older one is ended first, so
+    /// nothing writes into a store under a number that is over.
+    fn fenced(&self, fence: u64) -> Result<(), Why> {
+        let running = copy::takes(self);
+        let now = self.fence().ok_or(Why::Failed)?;
+        if fence < now { return Err(Why::Fenced) }
+        if fence == now { return Ok(()) }
+        if !copy::end_takes(&running, &Default::default()) { return Err(Why::Failed) }
+        let next = self.root.join(".fence");
+        let written = fs::File::create(&next).and_then(|mut file| { writeln!(file, "{fence}")?; file.sync_all() }).and_then(|_| fs::rename(&next, self.root.join(FENCE)))
+            .and_then(|_| fs::File::open(&self.root)?.sync_all());
+        drop(running);
+        written.map_err(|error| { log(&format!("the number could not be kept: {error}")); Why::Failed })
+    }
+    fn current_fence(&self, fence: u64) -> Result<(), Why> { match self.fence() { Some(now) if fence >= now => Ok(()), Some(_) => Err(Why::Fenced), None => Err(Why::Failed) } }
+
     fn intact(&self, named: &Named) -> bool { digest_of(&self.directory((named.revision, &named.hash)).join(self.program.name)).is_some_and(|found| found == named.part) }
 
     fn stage(&self, revision: u64, hash: &str, part: &str, files: &[wire::File]) -> Result<(), Why> {
@@ -528,7 +594,7 @@ impl Agent {
             .filter_map(|entry| self.named(entry.file_name().to_str()?)).filter(|named| Some(named) != current.as_ref()).collect();
         staged.sort_by(|a, b| (a.revision, &a.hash).cmp(&(b.revision, &b.hash)));
         State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
-            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads, leased: self.child.is_some() && self.leased(), lapses: self.lapses }
+            intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads, leased: self.child.is_some() && self.leased(), lapses: self.lapses, fence: self.fence().unwrap_or(u64::MAX) }
     }
 
     fn transport(&self) -> Result<(), Why> { if self.program.name != "postfix" { Err(Why::NotThisProgram) } else if self.child.is_none() { Err(Why::Failed) } else { Ok(()) } }
@@ -615,6 +681,8 @@ impl Agent {
         // The lease the program was to start under can be over by now (the wait above, or whatever came before): no
         // program is started without one, not even for the moment the watcher would need to end it.
         if self.watch.is_some() && !self.leased() { log(&format!("{} was not started: the lease it was to run under is over", self.program.name)); return false }
+        if !self.interrupted() { log("what the program was delivering when it ended could not be noted"); return false }
+        self.read_at = ticks();
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
             Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.listens = false; self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
@@ -709,6 +777,8 @@ impl Agent {
     fn reload(&mut self) -> bool {
         let Some(child) = self.child else { return false };
         self.reads += 1;
+        // The link names the revision already: whatever starts from now on reads it.
+        self.read_at = ticks();
         // A program that was started a moment ago and has a port to wait for is given until it takes connections
         // there, for at most `SETTLES_MS` since its start: signalled while it still loads, it starts no new workers.
         if let Some(port) = self.program.ready {
@@ -824,7 +894,23 @@ impl Agent {
                 return Err(Why::Failed)
             }
         }
+        // Before the transport reads a revision that closes a domain: what its deliveries so far left uncertain is noted.
+        if self.program.name == "postfix" && self.child.is_some() && directory.join("postfix/moved_senders").exists() && self.queued().is_none() {
+            log("what is uncertain in the queue could not be noted");
+            let _ = fs::remove_file(self.root.join(SWITCHING));
+            return Err(Why::Failed)
+        }
+        // A mailbox that this revision does not close is written by nobody but its own store from here on. No copy is
+        // begun until the link says which mailboxes are closed.
+        let volume = self.volume.clone();
+        let running = copy::takes(&volume);
+        let closed = self.closed_in(&directory);
+        if self.program.name == "dovecot" && !closed.is_some_and(|closed| copy::end_takes(&running, &closed)) {
+            let _ = fs::remove_file(self.root.join(SWITCHING));
+            return Err(Why::Failed)
+        }
         let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same, unread, handed);
+        drop(running);
         // Kept when the outcome is not known, so that the next start still knows which revision was before.
         if outcome != Err(Why::NotRestored) { let _ = fs::remove_file(self.root.join(SWITCHING)); }
         // The lease is for the revision that was asked for: a program that kept the one before keeps the lease it had.
@@ -1070,7 +1156,8 @@ impl Agent {
         // Whatever is answered now about a program that was just started is answered once it takes connections. One
         // that a renewal started and that took none was stopped: the renewal did not put it to work.
         if !self.listening() && renewed == Some(Ok(())) { renewed = Some(Err(Why::NotLoaded)); }
-        let (mut sessions, mut sign_in, mut queued, mut held, mut mailboxes) = (None, None, None, None, None);
+        let (mut sessions, mut sign_in, mut queued, mut held, mut mailboxes, mut draining) = (None, None, None, None, None, None);
+        let (mut queue, mut message) = (None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
         let whole = self.child.is_some() && self.loaded.is_some() && self.loaded == self.current() && self.loaded.as_ref().is_some_and(|loaded| self.intact(loaded));
@@ -1078,9 +1165,10 @@ impl Agent {
         let count = |user: &str| ran(SESSIONS, (USER, user)).filter(|ran| ran.code == Some(0)).and_then(|ran| sessions_in(&ran.output, user)).ok_or(Why::Failed);
         let done = match &request {
             Request::Report {} => Ok(()),
-            Request::Stage { revision, hash, part, files } => match staged { Some(done) => done, None => self.stage(*revision, hash, part, files) },
+            Request::Stage { revision, hash, part, files, fence } => match staged { Some(done) => done, None => self.current_fence(*fence).and_then(|_| self.stage(*revision, hash, part, files)) },
             Request::Renew { .. } => renewed.unwrap_or(Err(Why::Failed)),
-            Request::Switch { revision, hash } => self.switch_at(*revision, hash, began),
+            Request::Switch { revision, hash, fence } => self.current_fence(*fence).and_then(|_| self.switch_at(*revision, hash, began)),
+            Request::Fence { fence } => self.fenced(*fence),
             Request::Discard { revision, hash } => self.discard(*revision, hash),
             Request::EndSessions { user } => store(user).and_then(|_| {
                 // The command answers with a failure when the user has no session, which is what is wanted: the count decides.
@@ -1102,8 +1190,19 @@ impl Agent {
             }),
             Request::Release {} => self.transport().and_then(|_| fixed(RELEASE, ("", ""), false).filter(|(done, _)| *done).map(|_| ()).ok_or(Why::Failed)),
             Request::Mailboxes {} => if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else { mailboxes_in(Path::new(MAILBOXES)).map(|found| mailboxes = Some(found)).ok_or(Why::Failed) },
+            Request::Draining {} => self.transport().and_then(|_| {
+                draining = Some(drained(self.read_at).ok_or(Why::Failed)?);
+                // A delivery from before that lost its answer is noted before another attempt could write over it.
+                self.queued().map(|_| ()).ok_or(Why::Failed)
+            }),
+            Request::Queued {} => self.transport().and_then(|_| { queue = Some(self.queued().ok_or(Why::Failed)?); Ok(()) }),
+            Request::Message { message: id } => self.transport().and_then(|_| if wire::is_message(id) { message = Some(queue::message(id)?); Ok(()) } else { Err(Why::Malformed) }),
+            Request::Hold { message: id, arrived } => self.transport().and_then(|_| if wire::is_message(id) { self.hold(id, *arrived) } else { Err(Why::Malformed) }),
+            Request::Remove { message: id, arrived } => self.transport().and_then(|_| if wire::is_message(id) { self.remove(id, *arrived) } else { Err(Why::Malformed) }),
+            // Answered on the connection itself (`connection`), which the agent does not wait for.
+            Request::Contents { .. } | Request::Send { .. } | Request::Take { .. } | Request::Deliver { .. } => Err(Why::Malformed),
         };
-        Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued, held, mailboxes }
+        Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued, held, mailboxes, draining, contents: None, queue, message, delivered: None }
     }
 }
 
@@ -1176,12 +1275,39 @@ fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &
     let request = wire::request(&document);
     drop(document);
     let staged = match &request {
-        Some(Request::Stage { revision, hash, part, files }) => { let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); Some(volume.stage(*revision, hash, part, files)) }
+        Some(Request::Stage { revision, hash, part, files, fence }) => {
+            let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            Some(volume.current_fence(*fence).and_then(|_| volume.stage(*revision, hash, part, files)))
+        }
         _ => None,
     };
-    let (answer, answered) = std::sync::mpsc::channel();
-    agent.send(Asked { request, staged, answer, began }).map_err(|_| "the agent is stopping")?;
-    let answer = answered.recv_timeout(WORK_WITHIN).map_err(|_| "the agent did not answer in time")?;
+    let ask = |request, staged| -> Result<Answer, String> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        agent.send(Asked { request, staged, answer, began }).map_err(|_| "the agent is stopping")?;
+        Ok(answered.recv_timeout(WORK_WITHIN).map_err(|_| "the agent did not answer in time")?)
+    };
+    // The verbs about one mailbox's mail are long. They are done here, beside the agent, which says first whether the
+    // store runs the revision in force.
+    let answer = match request {
+        Some(request @ (Request::Contents { .. } | Request::Send { .. } | Request::Take { .. } | Request::Deliver { .. })) => {
+            let (Request::Contents { mailbox } | Request::Send { mailbox } | Request::Take { mailbox, .. } | Request::Deliver { mailbox, .. }) = &request else { return Err("not a request about a mailbox".into()) };
+            let mut answer = ask(Some(Request::Report {}), None)?;
+            let state = &answer.state;
+            let refused = if volume.program.name != "dovecot" { Some(Why::NotThisProgram) } else if !wire::is_mailbox(mailbox) { Some(Why::Malformed) }
+                else if !(state.running && state.leased && state.intact && state.loaded.is_some() && state.loaded == state.current) { Some(Why::Failed) } else { None };
+            match (refused, &request) {
+                (Some(why), _) => answer.refused = Some(why),
+                (None, Request::Contents { mailbox }) => match copy::contents(mailbox) { Ok(contents) => answer.contents = Some(contents), Err(why) => answer.refused = Some(why) },
+                (None, Request::Deliver { mailbox, sender, content }) => {
+                    if !volume.closed().is_some_and(|closed| !closed.contains(mailbox)) { answer.refused = Some(Why::InForce) }
+                    else { match queue::deliver(mailbox, sender, content) { Ok(delivered) => answer.delivered = Some(delivered), Err(why) => answer.refused = Some(why) } }
+                }
+                (None, _) => return copy::serve(stream, volume, answer.state, &request),
+            }
+            answer
+        }
+        request => ask(request, staged)?,
+    };
     let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|e| wrong(&e))?).ok_or("an answer beyond the limit")?;
     stream.sock.until = Instant::now() + ANSWER_WITHIN;
     stream.write_all(&bytes).and_then(|_| stream.flush()).map_err(|e| wrong(&e))?;
@@ -1222,7 +1348,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION), takes: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     agent.begin()?;
@@ -1244,7 +1370,7 @@ fn run(program: &'static Program) -> Result<(), String> {
             idle = false;
             let answer = match asked.request {
                 Some(request) => agent.answer_at(request, asked.staged, asked.began),
-                None => Answer { refused: Some(Why::Malformed), state: agent.state(), sessions: None, sign_in: None, queued: None, held: None, mailboxes: None },
+                None => Answer { refused: Some(Why::Malformed), ..Answer::of(agent.state()) },
             };
             let _ = asked.answer.send(answer);
         }
@@ -1280,6 +1406,8 @@ pub fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let done = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["install", directory] => install(directory),
+        // Run by the store's own command, inside a copy (`copy.rs`).
+        ["join", name] => copy::join(name),
         ["run", name] => match PROGRAMS.iter().find(|program| program.name == *name) { Some(program) => run(program), None => Err("run postfix, dovecot or rspamd".into()) },
         _ => Err(format!("usage: {NAME} install DIRECTORY | run postfix|dovecot|rspamd")),
     };
@@ -1292,9 +1420,11 @@ mod tests {
 
     #[test]
     fn every_command_is_fixed_and_takes_at_most_one_checked_value() {
+        // The names a folder's special use is asked by are the store's own answer, after the mark that ends the options.
+        assert_eq!(copy::SPECIAL_USE.last(), Some(&"--"));
         assert_eq!(PROGRAMS.map(|program| program.name), wire::PROGRAMS);
         let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain(program.anew).chain(program.first).chain([program.start]))
-            .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE, RELEASE]);
+            .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE, RELEASE, copy::SEND, copy::TAKE, copy::FOLDERS, copy::SUBSCRIBED, copy::STATUS, copy::SPECIAL_USE, copy::MESSAGES, queue::MESSAGE, queue::HOLD_ONE, queue::REMOVE_ONE]);
         // The lease adds no command: a program whose lease is over is ended by signals to its own process group.
         for command in all {
             assert!(!["sh", "bash", "/bin/sh", "env", "xargs", "sudo"].contains(&command[0]), "{command:?}");
@@ -1323,7 +1453,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
+        Agent { volume: Volume { program, root, takes: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
     }
     /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
     fn watched(program: &'static Program) -> Agent {
@@ -2176,7 +2306,7 @@ mod tests {
             reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
-            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false };
+            let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false };
             next.begin().expect("the agent starts");
             // An agent that just started holds no lease, and its program does not run. Mail renews what the link names;
             // if the program does not take that, the link is back on the one before, and Mail renews that.

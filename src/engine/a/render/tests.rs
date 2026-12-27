@@ -893,3 +893,7 @@ fn write_a_fixture_revision() {
     fs::write(out.join("revision.sha256"), format!("{}\n", rendered.hash())).expect("the hash is written");
     println!("WROTE {name} revision {} to {}", rendered.hash(), out.display());
 }
+
+/// The agents build the name of a mailbox in the store from this domain (`wire`), which is compiled into both.
+#[test]
+fn the_agents_and_the_renderer_name_mailboxes_the_same_way() { assert_eq!(INTERNAL_DOMAIN, crate::engine::a::wire::INTERNAL_DOMAIN); }

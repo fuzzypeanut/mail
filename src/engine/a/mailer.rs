@@ -59,6 +59,8 @@ pub struct Sent { pub sign_in: Option<Reply>, pub sender: Option<Reply>, pub rec
 pub struct Step(std::sync::atomic::AtomicUsize);
 impl Step {
     const NAMES: [&'static str; 8] = ["the connection", "the greeting", "EHLO", "TLS and the sign-in", "MAIL", "RCPT", "DATA", "the end of the message"];
+    /// The message was being sent, or its end was: the server may have taken it.
+    pub fn sending(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Relaxed) >= 7 }
     fn at(&self, step: usize) { self.0.store(step, std::sync::atomic::Ordering::Relaxed) }
     pub fn name(&self) -> &'static str { Self::NAMES[self.0.load(std::sync::atomic::Ordering::Relaxed).min(Self::NAMES.len() - 1)] }
 }

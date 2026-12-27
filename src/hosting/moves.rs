@@ -145,8 +145,12 @@ pub fn compared(mailbox: Uuid, source: &Contents, target: &Contents) -> Vec<Diff
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting { pub queue: String, pub arrived: i64, pub recipient: String, pub certain: bool }
 impl Waiting {
-    fn hash(&self) -> Vec<u8> { Sha256::digest(self.recipient.as_bytes()).to_vec() }
+    pub fn hash(&self) -> Vec<u8> { Sha256::digest(self.recipient.as_bytes()).to_vec() }
 }
+/// A message in the source's queue, and the hashes of the recipients that need nothing any more: the target accepted
+/// them, or the operator dropped them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settled { pub queue: String, pub arrived: i64, pub over: BTreeSet<Vec<u8>> }
 /// What came of handing one recipient to the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Carried {
@@ -183,8 +187,10 @@ pub trait Installations: Send + Sync {
     fn waiting<'a>(&'a self, installation: &'a str, moving: &'a Moving) -> Answer<'a, Vec<Waiting>>;
     /// Hands one recipient that waits at `from` to `to`, with its delivery ID. It stays in the source's queue.
     fn carried<'a>(&'a self, from: &'a str, to: &'a str, moving: &'a Moving, waiting: &'a Waiting, delivery: Uuid) -> Answer<'a, Carried>;
-    /// Takes a recipient that needs nothing any more out of the queue. Done already: nothing happens.
-    fn taken_out<'a>(&'a self, installation: &'a str, moving: &'a Moving, waiting: &'a Waiting) -> Answer<'a, ()>;
+    /// Takes a message out of the queue when none of its outstanding recipients needs anything any more, without a word
+    /// to its sender. Otherwise the message is kept there, without an attempt and without an end. It is refused while
+    /// a recipient of another domain waits in the same message. Not there any more: nothing happens.
+    fn cleared<'a>(&'a self, installation: &'a str, moving: &'a Moving, settled: &'a Settled) -> Answer<'a, ()>;
 }
 
 /// Why a move did not go on. It stays where it is, and `advance` goes on from there.
@@ -258,7 +264,7 @@ pub enum Decision { Send, Drop }
 struct Move { id: Uuid, source: String, target: String, step: Step, fence: i64, moving: Moving }
 
 /// The moves of one database between the installations.
-pub struct Moves<'a> { db: &'a PgPool, installations: &'a dyn Installations, #[cfg(test)] pub(super) kill: std::sync::atomic::AtomicI64 }
+pub struct Moves<'a> { db: &'a PgPool, installations: &'a dyn Installations, #[cfg(test)] pub(crate) kill: std::sync::atomic::AtomicI64 }
 
 async fn raised(db: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("UPDATE hosting_fence SET fence=fence+1 RETURNING fence").fetch_one(db).await
@@ -592,19 +598,18 @@ impl<'a> Moves<'a> {
     }
 
     /// Hands every recipient that is `pending` to the target, once each, and takes out of the source's queue what
-    /// needs nothing any more. One that is found `sending` was handed over by a process that died: it is unknown.
+    /// needs nothing any more; what does stays there on hold. One that is found `sending` was handed over by a process that died: it is unknown.
     async fn carry(&self, moved: &Move) -> Result<(), Stopped> {
         let organization = moved.moving.organization.as_str();
         sqlx::query("UPDATE hosting_move_recipient SET state='unknown', changed_at=clock_timestamp() WHERE organization=$1 AND move_id=$2 AND state='sending'").bind(organization).bind(moved.id).execute(self.db).await?;
-        let rows: Vec<(Uuid, String, i64, Vec<u8>, String)> = sqlx::query_as("SELECT id,queue_id,arrived,recipient_hash,state FROM hosting_move_recipient WHERE organization=$1 AND move_id=$2 AND state<>'unknown' ORDER BY arrived,queue_id,id")
+        let rows: Vec<(Uuid, String, i64, Vec<u8>, String)> = sqlx::query_as("SELECT id,queue_id,arrived,recipient_hash,state FROM hosting_move_recipient WHERE organization=$1 AND move_id=$2 ORDER BY arrived,queue_id,id")
             .bind(organization).bind(moved.id).fetch_all(self.db).await?;
         if rows.is_empty() { return Ok(()) }
         let waiting = self.installations.waiting(&moved.source, &moved.moving).await?;
         let mut left = 0;
         for (id, queue, arrived, hash, state) in rows {
             let there = waiting.iter().find(|one| one.queue == queue && one.arrived == arrived && one.hash() == hash);
-            let mut over = state != "pending";
-            if !over {
+            if state == "pending" {
                 // Not at the source any more although nothing was handed over: somebody else dealt with it.
                 let Some(there) = there else { self.recorded(organization, id, "pending", "unknown").await?; continue };
                 if !self.recorded(organization, id, "pending", "sending").await? { continue }
@@ -612,13 +617,22 @@ impl<'a> Moves<'a> {
                 let answer = self.installations.carried(&moved.source, &moved.target, &moved.moving, there, id).await;
                 self.reached()?;
                 match answer {
-                    Ok(Carried::Accepted) => over = self.recorded(organization, id, "sending", "carried").await?,
+                    Ok(Carried::Accepted) => { self.recorded(organization, id, "sending", "carried").await?; }
                     Ok(Carried::No) => { self.recorded(organization, id, "sending", "pending").await?; left += 1 }
                     Ok(Carried::Unknown) | Err(_) => { self.recorded(organization, id, "sending", "unknown").await?; }
                 }
                 self.reached()?;
             }
-            if let (true, Some(there)) = (over, there) { self.installations.taken_out(&moved.source, &moved.moving, there).await?; self.reached()?; }
+        }
+        // By the record alone, so that it does not matter where an earlier process stopped.
+        let rows: Vec<(String, i64, Vec<u8>, bool)> = sqlx::query_as("SELECT queue_id,arrived,recipient_hash,state IN ('carried','dropped') FROM hosting_move_recipient WHERE organization=$1 AND move_id=$2")
+            .bind(organization).bind(moved.id).fetch_all(self.db).await?;
+        let mut messages: BTreeMap<(String, i64), BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for (queue, arrived, hash, over) in rows { let settled = messages.entry((queue, arrived)).or_default(); if over { settled.insert(hash); } }
+        for ((queue, arrived), over) in messages {
+            if !waiting.iter().any(|one| one.queue == queue && one.arrived == arrived) { continue }
+            self.installations.cleared(&moved.source, &moved.moving, &Settled { queue, arrived, over }).await?;
+            self.reached()?;
         }
         if left == 0 { Ok(()) } else { Err(Stopped::NotCarried(left)) }
     }

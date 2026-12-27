@@ -48,6 +48,7 @@ pub mod allowed;
 pub mod gate;
 pub mod lease;
 pub mod mailer;
+pub mod moving;
 pub mod render;
 pub mod restored;
 pub mod revision;
@@ -415,6 +416,11 @@ impl EngineA {
     /// does not finish a pending revision first, because its own revision takes that one's place.
     async fn ready(&self, inner: &mut Inner, withdrawing: bool) -> Result<(), Refusal> {
         if !withdrawing && !self.binding.lease.owed().is_empty() { return Err(Refusal::Deferred) }
+        // A domain was closed, moved or opened since the model was read, by this process or by another: what is
+        // rendered from it now could open what is closed. The agents refuse it too, by the number it would carry.
+        if let (true, Some(db)) = (inner.ready, self.source.get()) {
+            if hosting::fence(db).await.map_err(|_| Refusal::Unavailable)? != inner.model.fence { self.reread(inner) }
+        }
         // The revision in force is renewed no more and nothing took its place: an agent answered that it does not
         // hold it (`Lease::lose`). It is taken up like a revision that was left pending: staged again where it is
         // not whole and switched where it is not in force, under its own number, and renewed again only when all
@@ -447,6 +453,8 @@ impl EngineA {
         inner.number = states.iter().flat_map(|state| state.loaded.iter().chain(&state.current).chain(&state.staged)).map(|named| named.revision).max().unwrap_or(0).max(inner.number);
         let model = self.load(&mut inner.ledger).await?;
         self.noticed(inner);
+        // Every agent has the number of this reading before anything of it is put in force or renewed.
+        if !self.binding.fenced(model.fence).await { return Err(Refusal::Unavailable) }
         let rendered = started(&model, &self.binding.deployment, self.limits)?;
         let hash = rendered.hash();
         let running = states[0].loaded.clone().filter(|loaded| loaded.hash == hash && states.iter().all(|state| revision::runs(state, loaded.revision, &hash)));
@@ -468,6 +476,13 @@ impl EngineA {
         }
         self.loaded(inner, model, owed);
         Ok(())
+    }
+
+    /// The model is read again before anything else is done with the engine. A revision that was pending is given up:
+    /// what is rendered from the new reading takes its place, under a number of its own.
+    fn reread(&self, inner: &mut Inner) {
+        if let Some(pending) = inner.pending.take() { inner.abandoned.push(pending) }
+        inner.ready = false;
     }
 
     /// The model that was read is the adapter's from here on. It includes every withdrawal that was owed when it was

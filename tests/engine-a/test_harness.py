@@ -256,7 +256,7 @@ class Agents:
     a discard, a switch and a renewal, as far as revise.py reads them. No timing: a lease is there or it is not."""
 
     def __init__(self, parts, name):
-        self.state = {program: {"protocol": 4, "program": program, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
+        self.state = {program: {"protocol": 5, "program": program, "fence": 0, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
                                 "current": {"revision": 0, "hash": name, "part": revise.digest(parts[program])}} for program in revise.PROGRAMS}
         for state in self.state.values():
             state["loaded"] = dict(state["current"])
@@ -477,6 +477,10 @@ class Isolation(unittest.TestCase):
         for name in ("dovecot", "rspamd", "1.0.0.10.in-addr.arpa", "1.1.168.192.in-addr.arpa", "25.2.0.192.in-addr.arpa.example.test",
                      "x.25.2.0.192.in-addr.arpa", "example.test", "leak-probe.invalid", "7.100.51.198.in-addr.arpa"):
             self.assertFalse(tool.REVERSE.match(name), name)
+        # A second installation counts its own network's names apart and no others.
+        self.assertTrue(tool.REVERSE_SECOND.match("7.100.51.198.in-addr.arpa"))
+        for name in ("25.2.0.192.in-addr.arpa", "5.0.42.10.in-addr.arpa", "7.100.51.198.in-addr.arpa.example.test", "x.7.100.51.198.in-addr.arpa"):
+            self.assertFalse(tool.REVERSE_SECOND.match(name), name)
 
 
 class Reach(unittest.TestCase):

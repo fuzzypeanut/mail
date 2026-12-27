@@ -138,7 +138,7 @@ for host in hosts:
     program, _, address = host.partition("=")
     address = address or program
     report = ask(program, address, "mail", b'{"verb":"report"}')
-    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 4:
+    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 5:
         failed.append("%s: Mail's certificate got no report: %r" % (program, report))
         continue
     for who in ("stranger", "outsider", None):
@@ -146,10 +146,16 @@ for host in hosts:
             failed.append("%s: answered %s" % (program, who or "a client without a certificate"))
     for document in (b'{"verb":"run","command":["id"]}', b'{"verb":"report","command":"id"}', b'{"verb":"stage"}', b'["report"]', b"id\n",
                      b'{"verb":"renew"}', b'{"verb":"renew","revision":1,"hash":"' + b"0" * 64 + b'","seconds":86400}', b'{"verb":"lease","seconds":86400}',
-                     b'{"verb":"release","message":"ALL"}', b'{"verb":"held","delete":true}', b'{"verb":"mailboxes","path":"/"}'):
+                     b'{"verb":"release","message":"ALL"}', b'{"verb":"held","delete":true}', b'{"verb":"mailboxes","path":"/"}', b'{"verb":"fence"}',
+                     # What a move asks of the store and of the transport: the other two agents refuse the verb itself.
+                     b'{"verb":"contents","mailbox":"../../etc"}', b'{"verb":"send","mailbox":"*"}', b'{"verb":"take","mailbox":"-A","fence":1}',
+                     b'{"verb":"deliver","mailbox":"x@y.test","sender":"","content":""}',
+                     b'{"verb":"message","message":"-q"}', b'{"verb":"remove","message":"ALL","arrived":1}', b'{"verb":"hold","message":"ALL","arrived":1}'):
         answer = ask(program, address, "mail", document)
-        if not answer or answer.get("refused") != "malformed" or answer["state"] != report["state"]:
-            failed.append("%s: %r was not refused as malformed with nothing changed: %r" % (program, document, answer))
+        verb = document.split(b'"')[3:4]
+        owner = "dovecot" if verb in ([b"contents"], [b"send"], [b"take"], [b"deliver"]) else "postfix" if verb in ([b"message"], [b"remove"], [b"hold"]) else program
+        if not answer or answer.get("refused") != ("malformed" if owner == program else "not-this-program") or answer["state"] != report["state"]:
+            failed.append("%s: %r was not refused with nothing changed: %r" % (program, document, answer))
     # The lease: a renewal names a revision and nothing else, and one that names another revision than the one in
     # force renews nothing and changes nothing.
     other = json.dumps({"verb": "renew", "revision": 4000000000, "hash": "0" * 64}).encode()
