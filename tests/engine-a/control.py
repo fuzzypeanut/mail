@@ -138,14 +138,15 @@ for host in hosts:
     program, _, address = host.partition("=")
     address = address or program
     report = ask(program, address, "mail", b'{"verb":"report"}')
-    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 3:
+    if not report or report.get("refused") is not None or report["state"]["program"] != program or report["state"]["protocol"] != 4:
         failed.append("%s: Mail's certificate got no report: %r" % (program, report))
         continue
     for who in ("stranger", "outsider", None):
         if ask(program, address, who, b'{"verb":"report"}') is not None:
             failed.append("%s: answered %s" % (program, who or "a client without a certificate"))
     for document in (b'{"verb":"run","command":["id"]}', b'{"verb":"report","command":"id"}', b'{"verb":"stage"}', b'["report"]', b"id\n",
-                     b'{"verb":"renew"}', b'{"verb":"renew","revision":1,"hash":"' + b"0" * 64 + b'","seconds":86400}', b'{"verb":"lease","seconds":86400}'):
+                     b'{"verb":"renew"}', b'{"verb":"renew","revision":1,"hash":"' + b"0" * 64 + b'","seconds":86400}', b'{"verb":"lease","seconds":86400}',
+                     b'{"verb":"release","message":"ALL"}', b'{"verb":"held","delete":true}', b'{"verb":"mailboxes","path":"/"}'):
         answer = ask(program, address, "mail", document)
         if not answer or answer.get("refused") != "malformed" or answer["state"] != report["state"]:
             failed.append("%s: %r was not refused as malformed with nothing changed: %r" % (program, document, answer))

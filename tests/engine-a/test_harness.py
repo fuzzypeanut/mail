@@ -256,7 +256,7 @@ class Agents:
     a discard, a switch and a renewal, as far as revise.py reads them. No timing: a lease is there or it is not."""
 
     def __init__(self, parts, name):
-        self.state = {program: {"protocol": 3, "program": program, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
+        self.state = {program: {"protocol": 4, "program": program, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
                                 "current": {"revision": 0, "hash": name, "part": revise.digest(parts[program])}} for program in revise.PROGRAMS}
         for state in self.state.values():
             state["loaded"] = dict(state["current"])
