@@ -34,6 +34,11 @@ workload's revision volume, writing the test resolver's zone, and comparing what
                            reads "docker inspect" of the three workloads and STATUS_DIRECTORY/PROGRAM.status (the
                            program's /proc/1/status) and .processes ("docker top"), and fails unless what the
                            runtime reports is the recorded hardening profile, neither looser nor different
+  profile-k3s ROOT STATUS_DIRECTORY
+                           the same for the Helm leg: reads "kubectl get pods -o json" of the engine's namespace and
+                           STATUS_DIRECTORY/PROGRAM.status, .mountinfo (the pod's /proc/1) and .processes ("UID COMMAND"
+                           of every process of the pod's container, read by the node), and fails unless the pods as
+                           admitted and as they run are the recorded profile, with the listed exceptions and no other
 
 Standard library only. Synthetic .test names only.
 """
@@ -507,9 +512,130 @@ def profile(root, status_directory):
     print("PASS the three workloads run under the recorded hardening profile, as the runtime itself reports it (PRD 0093 E-23, on Compose)")
 
 
+def quantity(text, kind):
+    """A Kubernetes quantity as the API gives it back ("500m", "1", "256Mi", "1Gi"), in millicpu or in MiB."""
+    text = str(text)
+    if kind == "cpu":
+        return int(text[:-1]) if text.endswith("m") else float(text) * 1000
+    for suffix, factor in (("Ki", 1 / 1024), ("Mi", 1), ("Gi", 1024)):
+        if text.endswith(suffix):
+            return int(text[:-2]) * factor
+    return int(text) / 1048576
+
+
+EXCEPTIONS = {"postfix": ["postfix-capabilities", "postfix-root-parent"], "dovecot": [], "rspamd": []}
+
+
+def profile_k3s(root, status_directory):
+    """The Helm leg's counterpart of profile: the pods as the cluster admitted them ("kubectl get pods -o json" of the
+    engine's namespace, on standard input) and as the node runs them (each pod's /proc/1/status and /proc/1/mountinfo,
+    read inside the pod, and the "UID COMMAND" of every process of its container, read by the node), against the
+    recorded profile. The profile's limit on the number of processes has no setting of a pod and is not compared, nor
+    are the size, mode and owner of a memory file system as the runtime mounts it."""
+    recorded = json.loads(pathlib.Path(root, "deploy/engine-a/hardening.json").read_text())["workloads"]
+    pods = {pod["metadata"]["name"]: pod for pod in json.load(sys.stdin)["items"]}
+    errors, measured = [], {}
+    if sorted(pods) != sorted("mail-engine-a-%s-0" % program for program in PROGRAMS):
+        errors.append("the engine's namespace holds the pods %s, not exactly one for each program" % ", ".join(sorted(pods)))
+    listed = {program: sorted(exception["id"] for exception in recorded[program]["exceptions"]) for program in PROGRAMS}
+    if listed != EXCEPTIONS:
+        errors.append("the profile lists the exceptions %r, not the two of Postfix and no others" % listed)
+    for program in PROGRAMS:
+        want, pod = recorded[program], pods.get("mail-engine-a-%s-0" % program)
+        if pod is None:
+            errors.append("%s: no such pod" % program)
+            continue
+        spec = pod["spec"]
+        containers = spec.get("containers") or []
+        if len(containers) != 1 or spec.get("ephemeralContainers"):
+            errors.append("%s: the pod does not hold exactly one container" % program)
+            continue
+        context, container = spec.get("securityContext") or {}, containers[0]
+        security = container.get("securityContext") or {}
+        capabilities = security.get("capabilities") or {}
+        limits = (container.get("resources") or {}).get("limits") or {}
+        volumes = {volume["name"]: volume for volume in spec.get("volumes") or []}
+
+        def kind(volume):
+            if "persistentVolumeClaim" in volume:
+                return "claim"
+            if "secret" in volume:
+                return "secret"
+            if "emptyDir" in volume and (volume["emptyDir"] or {}).get("medium") == "Memory":
+                return "scratch %d MiB" % quantity(volume["emptyDir"].get("sizeLimit", 0), "memory")
+            if "emptyDir" in volume:
+                return "agent"
+            return "another kind: " + ",".join(sorted(set(volume) - {"name"}))
+        status = dict(line.split(":", 1) for line in pathlib.Path(status_directory, program + ".status").read_text().splitlines() if ":" in line)
+        processes = [line.split(None, 1) for line in pathlib.Path(status_directory, program + ".processes").read_text().splitlines() if line.strip()]
+        writable = {}
+        for line in pathlib.Path(status_directory, program + ".mountinfo").read_text().splitlines():
+            fields = line.split()
+            if len(fields) > 5:
+                writable[fields[4]] = "ro" not in fields[5].split(",")   # a later line is the mount on top
+        mask = sum(1 << CAPABILITY_BITS[c] for c in want["capabilities_added"])
+        wanted_mounts = sorted((m["path"], "scratch %d MiB" % m["size_mib"] if m["kind"] == "scratch" else {"secret": "secret", "agent": "agent"}.get(m["kind"], "claim"),
+                                m["kind"] == "scratch" or not m["read_only"]) for m in want["mounts"])
+        found = {
+            "user": "%s:%s" % (context.get("runAsUser"), context.get("runAsGroup")), "volume_group": context.get("fsGroup"),
+            "run_as_non_root": context.get("runAsNonRoot") is True, "seccomp_profile": (context.get("seccompProfile") or {}).get("type"),
+            "host_namespaces": sorted(key for key in ("hostNetwork", "hostPID", "hostIPC") if spec.get(key)),
+            "service_account_token": spec.get("automountServiceAccountToken"),
+            "container_settings": sorted(security), "read_only_root": security.get("readOnlyRootFilesystem") is True,
+            "privileged": bool(security.get("privileged")), "privilege_escalation": security.get("allowPrivilegeEscalation"),
+            "capabilities_dropped": capabilities.get("drop"), "capabilities_added": sorted(capabilities.get("add") or []),
+            "memory_mib": quantity(limits.get("memory", 0), "memory"), "cpu_millis": quantity(limits.get("cpu", 0), "cpu"),
+            "mounts": sorted((m["mountPath"], kind(volumes.get(m["name"], {})), not m.get("readOnly", False)) for m in container.get("volumeMounts") or []),
+            "no_new_privileges": status["NoNewPrivs"].strip() == "1", "process_1_uid": int(status["Uid"].split()[1]),
+            "effective_capabilities": int(status["CapEff"], 16), "bounding_capabilities": int(status["CapBnd"], 16),
+            "seccomp_filter": status["Seccomp"].strip() == "2",
+            "process_users": sorted({int(p[0]) for p in processes}), "root_processes": sorted({p[1] for p in processes if p[0] == "0"}),
+            "root_writable": writable.get("/"), "mounted_writable": sorted((path, writable.get(path)) for path, _, _ in wanted_mounts),
+        }
+        expected = {
+            "user": "%d:%d" % (want["user"], want["group"]), "volume_group": want["volume_group"],
+            "run_as_non_root": want["user"] != 0, "seccomp_profile": "RuntimeDefault", "host_namespaces": [], "service_account_token": False,
+            "container_settings": ["allowPrivilegeEscalation", "capabilities", "privileged", "readOnlyRootFilesystem"], "read_only_root": True,
+            "privileged": False, "privilege_escalation": False, "capabilities_dropped": ["ALL"], "capabilities_added": want["capabilities_added"],
+            "memory_mib": want["limits"]["memory_mib"], "cpu_millis": want["limits"]["cpu_millis"], "mounts": wanted_mounts,
+            "no_new_privileges": True, "process_1_uid": want["user"], "effective_capabilities": mask, "bounding_capabilities": mask, "seccomp_filter": True,
+            # As on Compose: in the transport the agent, the start script and the master process are root and every
+            # other process is postfix (995); the others have one user, the agent included.
+            "process_users": [0, 995] if program == "postfix" else [want["user"]],
+            "root_processes": [AGENT_PROCESS, "master", "postfix-script"] if program == "postfix" else [],
+            "root_writable": False, "mounted_writable": sorted((path, rw) for path, _, rw in wanted_mounts),
+        }
+        for key in expected:
+            if found[key] != expected[key]:
+                errors.append("%s: the pod has %s %r, the profile says %r" % (program, key, found[key], expected[key]))
+        # What departs from the platform profile, read from the pod itself, is what the profile lists as an exception.
+        departs = sorted(name for name, seen in (
+            ("postfix-root-parent", found["process_1_uid"] == 0 or bool(found["root_processes"]) or not found["run_as_non_root"]),
+            ("postfix-capabilities", bool(found["capabilities_added"] or found["bounding_capabilities"] or found["effective_capabilities"]))) if seen)
+        if departs != listed[program]:
+            errors.append("%s: the pod departs from the platform profile by %r, the profile lists %r" % (program, departs, listed[program]))
+        measured[program] = found
+        print("MEASURED %s on K3s: user %s, volume group %s, process users %s, root processes %s, read-only root %s, capabilities in force %s, "
+              "no new privileges %s, seccomp filter %s, limits %d MiB / %d millicpu, %d mounts, exceptions %s" % (
+                  program, found["user"], found["volume_group"], found["process_users"], ",".join(found["root_processes"]) or "none",
+                  found["root_writable"] is False and found["read_only_root"],
+                  ",".join(c for c, bit in sorted(CAPABILITY_BITS.items()) if found["bounding_capabilities"] >> bit & 1) or "none",
+                  found["no_new_privileges"], found["seccomp_filter"], found["memory_mib"], found["cpu_millis"], len(found["mounts"]),
+                  ", ".join(departs) or "none"))
+    pathlib.Path(status_directory, "profile.json").write_text(json.dumps(measured, indent=1, sort_keys=True))
+    for error in errors:
+        print("ERROR " + error)
+    if errors:
+        fail("%d differences between the pods and the recorded hardening profile (PRD 0093 E-23)" % len(errors))
+    print("PASS the three pods are under the recorded hardening profile, as the cluster admitted them and as the node runs them: user, groups, "
+          "seccomp, no host namespace, no service account token, a root file system that is read-only in the pod's own mount table, every "
+          "capability dropped, limits, the mounts with what is writable, the users of every process; and what departs from the platform "
+          "profile is the two listed exceptions of Postfix and nothing else (PRD 0093 E-23, on K3s)")
+
+
 if __name__ == "__main__":
     command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
-    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2)}
+    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2), "profile-k3s": (profile_k3s, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
     commands["zone"] = (zone, 6 if len(arguments) == 6 else 5)
     if command not in commands or len(arguments) != commands[command][1]:
