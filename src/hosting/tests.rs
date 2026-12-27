@@ -2808,3 +2808,333 @@ async fn a_dkim_key_is_named_only_by_the_domain_it_was_granted_to_and_no_answer_
     assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some(&granted)).await, Err(because(Refusal::NotFound)));
     assert_eq!(hosting.dkim_grant_withdraw(&server, &first.name, &first.domain, &granted).await, Err(because(Refusal::NotFound)));
 }
+
+/// PRD 0093 E-11, piece 8c-15: Mail's own client on a hosted mailbox, through the hosting layer.
+fn approved(port: u16) -> crate::net::Policy {
+    crate::net::Policy::load(serde_json::json!({"providers": [{"id": "hosted-double", "name": "Hosted here",
+        "imap": {"host": "engine-double.test", "port": port, "security": "tls"}, "smtp": {"host": "engine-double.test", "port": 587, "security": "starttls"}}]}).to_string().as_bytes()).expect("a policy")
+}
+type AccountState = (String, Option<String>, bool, bool);
+async fn account_state(db: &PgPool, id: Uuid) -> Option<AccountState> {
+    sqlx::query_as("SELECT status, status_code, sync_requested, sync_claim IS NOT NULL FROM account WHERE id=$1").bind(id).fetch_optional(db).await.expect("the account")
+}
+fn stopped(code: &str) -> Option<AccountState> { Some(("disabled".to_owned(), Some(code.to_owned()), false, false)) }
+fn running() -> Option<AccountState> { Some(("connected".to_owned(), None, true, false)) }
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stops_when_its_access_ends_hosting() {
+    use client::{Connected, NotConnected, CHANGE_PENDING, CREDENTIAL_REVOKED, MAILBOX_DISABLED, MAILBOX_REMOVED};
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    let refused = |refusal| Err::<Connected, _>(NotConnected::Refused(because(refusal)));
+    hosting.domain_add(&first.who, &first.domain).await.unwrap();
+    hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.unwrap();
+    let (mailbox, _) = hosting.mailbox_create(&first.who, &format!("olivia@{}", first.domain), first.member).await.unwrap();
+    hosting.domain_add(&second.who, &second.domain).await.unwrap();
+    hosting.domain_verify(&second.who, &DnsProof::synthetic(&second.domain)).await.unwrap();
+    let (other, _) = hosting.mailbox_create(&second.who, &format!("olivia@{}", second.domain), second.member).await.unwrap();
+    // An account the member connected to a provider of their own, and one that is disabled for a reason of its own:
+    // neither is a hosted mailbox's, and nothing below touches them.
+    let (external, paused) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, address, status) in [(external, "olivia@provider.test", "connected"), (paused, "paused@provider.test", "disabled")] {
+        sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,username,status,sync_requested)
+            VALUES ($1,$2,$3,$4,$4,'custom','imap.provider.test',993,'tls','smtp.provider.test',465,'tls',$4,$5,false)").bind(&first.name).bind(first.member).bind(id).bind(address).bind(status)
+            .execute(&db).await.unwrap();
+    }
+    let untouched = || async {
+        assert_eq!(account_state(&db, external).await, Some(("connected".to_owned(), None, false, false)));
+        assert_eq!(account_state(&db, paused).await, Some(("disabled".to_owned(), None, false, false)));
+    };
+    let accounts = |organization: String| { let db = db.clone(); async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account WHERE organization=$1").bind(organization).fetch_one(&db).await.unwrap() } };
+
+    // What is refused writes nothing: no engine, a destination the operator did not approve (none, and the same host
+    // at another port), another organization's mailbox, which is the same as one that does not exist, and the server.
+    let before = (snapshot(&db, &first.name).await, snapshot(&db, &second.name).await);
+    let none = crate::net::Policy::load(br#"{"providers":[]}"#).unwrap();
+    assert_eq!(Hosting::new(&db, None, &sealer).account_connect(&first.who, mailbox.0, &approved(993)).await, Err(NotConnected::Refused(NO_ENGINE)));
+    assert_eq!(hosting.account_connect(&first.who, mailbox.0, &none).await, Err(NotConnected::NotApproved));
+    assert_eq!(hosting.account_connect(&first.who, mailbox.0, &approved(143)).await, Err(NotConnected::NotApproved));
+    assert_eq!(hosting.account_connect(&second.who, mailbox.0, &approved(993)).await, refused(Refusal::NotFound));
+    assert_eq!(hosting.account_connect(&first.who, other.0, &approved(993)).await, refused(Refusal::NotFound));
+    assert_eq!(hosting.account_connect(&first.who, Uuid::new_v4(), &approved(993)).await, refused(Refusal::NotFound));
+    assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await), before);
+    assert_eq!((accounts(first.name.clone()).await, accounts(second.name.clone()).await), (2, 0));
+
+    // Connected: the account is the member's, under the mailbox's identifier, at the operator's provider, and its
+    // sealed secret opens as that account's credential and is the one the engine accepts. Nobody was shown it.
+    let connected = hosting.account_connect(&first.who, mailbox.0, &approved(993)).await.expect("connected");
+    assert_eq!((connected.account, connected.member, connected.change.state), (mailbox.0, first.member, RevisionState::Active));
+    type Row = (String, Uuid, String, String, String, i32, String, String, i32, String, String, String, Vec<u8>, i64);
+    let row = || async { sqlx::query_as::<_, Row>("SELECT organization,actor,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,username,sent_copy,sealed_credential,revision
+        FROM account WHERE id=$1").bind(mailbox.0).fetch_one(&db).await.unwrap() };
+    let made = row().await;
+    assert_eq!((made.0.as_str(), made.1, made.2.clone(), made.3.as_str()), (first.name.as_str(), first.member, format!("olivia@{}", first.domain), "hosted-double"));
+    assert_eq!((made.4.as_str(), made.5, made.6.as_str(), made.7.as_str(), made.8, made.9.as_str()), ("engine-double.test", 993, "tls", "engine-double.test", 587, "starttls"));
+    assert_eq!((made.10.clone(), made.11.as_str()), (mailbox.0.to_string(), "append"));
+    assert_eq!(account_state(&db, mailbox.0).await, running());
+    let secret = sealer.open(&made.12, &first.name, first.member, mailbox.0).expect("the account's sealed credential");
+    assert!(sealer.open(&made.12, &first.name, first.member, external).is_none() && sealer.open(&made.12, &second.name, first.member, mailbox.0).is_none());
+    assert!(engine.credential_check(first.who.proof(), mailbox, &secret).await.unwrap().accepted);
+    assert!(hosting.credential_check(&first.who, mailbox.0, connected.credential.0, &made.12).await.unwrap().accepted);
+    assert!(client::hosted(&db, &first.name, first.member, mailbox.0).await.unwrap() && !client::hosted(&db, &first.name, first.member, external).await.unwrap());
+    let records = audits(&db, &first.name).await;
+    assert_eq!(records.iter().filter(|record| record.1 == "hosting.account.connect").map(|record| (record.0, record.2, record.3.as_str())).collect::<Vec<_>>(),
+        [(first.who.actor(), Some(mailbox.0), "success")]);
+    assert!(rows(&db, &first.name, false).await.iter().all(|row| !row.contains(secret.expose())), "the secret is in an intent or an audit record");
+    // A mailbox with a credential in use is not connected again, and the account stays as it is.
+    assert_eq!(hosting.account_connect(&first.who, mailbox.0, &approved(993)).await, refused(Refusal::Conflict));
+    let kept = row().await;
+    assert_eq!((kept.12, kept.13), (made.12.clone(), made.13));
+    // The other organization connects its own, which nothing below changes.
+    hosting.account_connect(&second.who, other.0, &approved(993)).await.expect("the second organization's own");
+
+    // Disabled: the account stops with the reason, in the change's own commit, and gives up a synchronization it held.
+    sqlx::query("UPDATE account SET status='syncing', sync_requested=false, sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1").bind(mailbox.0).execute(&db).await.unwrap();
+    hosting.mailbox_disable(&first.who, mailbox.0).await.unwrap();
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(MAILBOX_DISABLED));
+    assert_eq!(hosting.account_connect(&first.who, mailbox.0, &approved(993)).await, refused(Refusal::Disabled));
+    // Restored, but the engine has not put the revision in force: the account does not go on. (A client that went on
+    // at Mail's commit met the transport of the revision before, which refused its message for good: hosted run of
+    // 3cdbe74.) It goes on when the revision is in force.
+    engine.pending.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await.unwrap().state, RevisionState::Pending);
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(MAILBOX_DISABLED), "the account of a mailbox whose restoring is not in force");
+    engine.pending.store(false, Ordering::SeqCst);
+    hosting.revisions_confirm(&first.who).await.unwrap();
+    hosting.reconcile_of(&first.name).await.unwrap();
+    assert_eq!(account_state(&db, mailbox.0).await, running());
+
+    // Revoked: stopped from the commit of the revocation, while the engine has not confirmed it, and after.
+    engine.deaf.store(true, Ordering::SeqCst);
+    assert!(!hosting.credential_revoke(&first.who, mailbox.0, connected.credential.0).await.unwrap().confirmed);
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(CREDENTIAL_REVOKED));
+    engine.deaf.store(false, Ordering::SeqCst);
+    assert!(hosting.credential_revoke(&first.who, mailbox.0, connected.credential.0).await.unwrap().confirmed);
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(CREDENTIAL_REVOKED));
+    // Connected again: the same account with another secret. A credential the engine does not take leaves it stopped.
+    engine.down.store(true, Ordering::SeqCst);
+    assert!(hosting.account_connect(&first.who, mailbox.0, &approved(993)).await.is_err());
+    engine.down.store(false, Ordering::SeqCst);
+    hosting.reconcile_of(&first.name).await.unwrap();
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(CREDENTIAL_REVOKED));
+    let again = hosting.account_connect(&first.who, mailbox.0, &approved(993)).await.expect("connected again");
+    let renewed = row().await;
+    assert_eq!(account_state(&db, mailbox.0).await, running());
+    assert!(again.credential != connected.credential && renewed.12 != made.12 && renewed.13 > made.13, "the account was not renewed");
+    let fresh = sealer.open(&renewed.12, &first.name, first.member, mailbox.0).expect("the new sealed credential");
+    assert!(engine.credential_check(first.who.proof(), mailbox, &fresh).await.unwrap().accepted && !engine.credential_check(first.who.proof(), mailbox, &secret).await.unwrap().accepted);
+
+    // A second member's mailbox. A credential the engine does not take leaves no account behind.
+    let ada = member(&db, &first.name).await;
+    let (second_box, _) = hosting.mailbox_create(&first.who, &format!("ada@{}", first.domain), ada).await.unwrap();
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.account_connect(&first.who, second_box.0, &approved(993)).await, refused(Refusal::Unavailable));
+    engine.down.store(false, Ordering::SeqCst);
+    assert_eq!(account_state(&db, second_box.0).await, None, "a definite refusal left the account this request made");
+    hosting.reconcile_of(&first.name).await.unwrap();
+    // An error that is not a refusal: the intent is committed and Mail does not know the outcome, because the
+    // service died before the engine was asked, after the engine took the secret, or while the acknowledgement was
+    // committed. The account is not deleted on a guess: it stays as committed, with the secret, until the durable
+    // result is there. After a restart the reconciler withdraws the credential (it has no secret to offer again),
+    // at the engine too, and the account stops with the reason; connecting again renews that account.
+    for step in [Step::AfterIntent, Step::AfterEngine, Step::AcknowledgementCommit] {
+        hosting.breaking(Some(step));
+        assert_eq!(hosting.account_connect(&first.who, second_box.0, &approved(993)).await, refused(Refusal::Unavailable), "{step:?}");
+        hosting.breaking(None);
+        assert_eq!(account_state(&db, second_box.0).await, stopped(CHANGE_PENDING), "{step:?}: the account of an intent whose outcome is not known waits");
+        let kept: Vec<u8> = sqlx::query_scalar("SELECT sealed_credential FROM account WHERE id=$1").bind(second_box.0).fetch_one(&db).await.unwrap();
+        let held = sealer.open(&kept, &first.name, ada, second_box.0).expect("the secret the account keeps");
+        let taken = engine.credential_check(first.who.proof(), second_box, &held).await.is_ok_and(|sign_in| sign_in.accepted);
+        assert_eq!(taken, step != Step::AfterIntent, "{step:?}: whether the engine has the secret");
+        assert_eq!(hosting.credentials(&first.who, second_box.0).await.unwrap().last().map(|credential| credential.revoked), Some(None), "{step:?}: not withdrawn on a guess");
+        // The restart: another instance of the layer over the same tables and the same engine.
+        let restarted = Hosting::new(&db, Some(&engine), &sealer);
+        assert_eq!(restarted.reconcile_of(&first.name).await.map(|reconciled| reconciled.remaining), Ok(0), "{step:?}");
+        assert_eq!(hosting.credentials(&first.who, second_box.0).await.unwrap().last().map(|credential| credential.revoked), Some(Some(true)), "{step:?}: withdrawn, and confirmed");
+        assert!(!engine.credential_check(first.who.proof(), second_box, &held).await.is_ok_and(|sign_in| sign_in.accepted), "{step:?}: the engine still takes a secret Mail withdrew");
+        assert_eq!(account_state(&db, second_box.0).await, stopped(CREDENTIAL_REVOKED), "{step:?}: the account after the durable result");
+    }
+    let hers = hosting.account_connect(&first.who, second_box.0, &approved(993)).await.expect("the second member's");
+    assert_eq!((hers.member, account_state(&db, second_box.0).await), (ada, running()));
+    // Removed, after its credential is revoked: the account says so and never runs again.
+    assert!(hosting.credential_revoke(&first.who, second_box.0, hers.credential.0).await.unwrap().confirmed);
+    hosting.mailbox_remove(&first.who, second_box.0).await.unwrap();
+    assert_eq!(account_state(&db, second_box.0).await, stopped(MAILBOX_REMOVED));
+    // The domain disabled: every account of its mailboxes stops.
+    hosting.domain_disable(&first.who, &first.domain).await.unwrap();
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(MAILBOX_DISABLED));
+    assert_eq!(account_state(&db, second_box.0).await, stopped(MAILBOX_REMOVED));
+
+    // Nothing of this reached an account that is not a hosted mailbox's, or the other organization's.
+    untouched().await;
+    assert_eq!(account_state(&db, other.0).await, running());
+
+    // E-16, the part that is Mail's: how old the evidence that a member may use Mail can be for Mail's background
+    // work. The workers' own condition is asked (`BACKGROUND_AUTHORIZED`: synchronization, snoozed messages, sending,
+    // Sent copies). For the account of a hosted mailbox it is 15 minutes; for an account at a provider, 30 days. A
+    // denial ends both at once, and a new allowed request starts both again.
+    let may = |account: Uuid| { let db = db.clone(); async move {
+        sqlx::query_scalar::<_, bool>(&format!("SELECT {} FROM account WHERE id=$1", crate::BACKGROUND_AUTHORIZED)).bind(account).fetch_one(&db).await.expect("the workers' condition")
+    } };
+    let evidence = |minutes: i32, denied: bool| { let (db, first, second, here, there) = (db.clone(), first.name.clone(), second.name.clone(), first.member, second.member); async move {
+        sqlx::query("UPDATE actor_access SET authorized_at=clock_timestamp() - make_interval(mins => $1), denied_at=CASE WHEN $2 THEN clock_timestamp() END
+            WHERE (organization,actor) IN (($3,$4),($5,$6))").bind(minutes).bind(denied).bind(first).bind(here).bind(second).bind(there).execute(&db).await.expect("the evidence");
+    } };
+    for (minutes, denied, hosted, at_a_provider) in [(0, false, true, true), (14, false, true, true), (16, false, false, true), (29 * 24 * 60, false, false, true),
+        (31 * 24 * 60, false, false, false), (0, true, false, false), (0, false, true, true)] {
+        evidence(minutes, denied).await;
+        assert_eq!((may(other.0).await, may(external).await), (hosted, at_a_provider), "evidence {minutes} minutes old, denied: {denied} (the hosted mailbox's account, the account at a provider)");
+    }
+}
+
+/// PRD 0093 E-11, piece 8c-19: the hosting routes over HTTP with an engine selected. Mail's own router on a loopback
+/// listener of this test, with the test double as the engine (a deployment can never select it) and everything else
+/// as the service has it in the suite: the suite's PostgreSQL, and its Authorization service, which decides every
+/// request. tests/run.sh runs this after the settings policy of the suite is installed: Olivia administers org-first
+/// and Alice org-second.
+const OLIVIA: &str = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac";
+const ALICE: &str = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e";
+/// A route delegation as the Gateway's, signed by the suite's issuer, for one request (tests/mail.py, `token`).
+fn delegation(bundle: &std::path::Path, organization: &str, member: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+    let key = PrivateKeyDer::from_pem_file(bundle.join("issuer.pem")).expect("the issuer's key of the suite");
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(key.secret_der()).expect("an Ed25519 key");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_secs();
+    let claims = serde_json::json!({"iss": "fixture-issuer", "delegated_by": "fixture-gateway", "aud": "fp.authorization", "sub": member, "scope": "authorization:check",
+        "iat": now, "nbf": now, "exp": now + 5, "jti": Uuid::new_v4().to_string(), "organization_id": organization, "action": "org.fuzzypeanut.mail.mailbox",
+        "resource_owner": "org.fuzzypeanut.mail", "resource_type": "platform.route", "resource_id": "mailbox", "capability_version": "1.0.0"});
+    let payload = format!("{}.{}", URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(claims.to_string()));
+    format!("{payload}.{}", URL_SAFE_NO_PAD.encode(key.sign(payload.as_bytes())))
+}
+/// One request to the listener, as plain HTTP/1.1: the status and the JSON of the answer.
+async fn asked(at: std::net::SocketAddr, method: &str, path: &str, token: Option<&str>, revision: Option<i64>, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = body.map(|body| body.to_string()).unwrap_or_default();
+    let mut request = format!("{method} {}{path} HTTP/1.1\r\nHost: mail.test\r\nConnection: close\r\nContent-Length: {}\r\n", crate::PREFIX, body.len());
+    if !body.is_empty() { request.push_str("Content-Type: application/json\r\n") }
+    if let Some(token) = token { request.push_str(&format!("Authorization: Bearer {token}\r\n")) }
+    if let Some(revision) = revision { request.push_str(&format!("If-Match: \"{revision}\"\r\n")) }
+    let mut stream = tokio::net::TcpStream::connect(at).await.expect("the listener of this test");
+    stream.write_all(format!("{request}\r\n{body}").as_bytes()).await.expect("the request");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("the answer");
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let status = answer.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or_else(|| panic!("no status in {answer:?}"));
+    let (head, text) = answer.split_once("\r\n\r\n").unwrap_or((answer.as_str(), ""));
+    assert!(!head.to_ascii_lowercase().contains("transfer-encoding"), "an answer this test can not read: {head}");
+    (status, serde_json::from_str(text).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL and the Authorization service of tests/run.sh, with the settings policy installed"]
+async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
+    use serde_json::{Value, json};
+    let db = database().await;
+    let bundle = PathBuf::from(std::env::var("FP_MAIL_TEST_BUNDLE").expect("FP_MAIL_TEST_BUNDLE"));
+    let config: Value = serde_json::from_slice(&fs::read(bundle.join("application.json")).expect("application.json")).expect("a configuration");
+    let double = std::sync::Arc::new(Double::new());
+    let app = std::sync::Arc::new(crate::App {
+        db: db.clone(),
+        authorization: fuzzypeanut_sdk::Client::new(config["authorizationOrigin"].as_str().expect("authorizationOrigin"), &fs::read(bundle.join("gateway-ca.crt")).expect("the authority")).expect("the Authorization client"),
+        principal: config["workloadIdentity"].as_str().expect("workloadIdentity").to_owned(),
+        readiness: ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8")).expect("the readiness key")).expect("a key"),
+        policy: approved(993),
+        sealer: sealer(),
+        sync_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        wake: tokio::sync::Notify::new(),
+        sending: crate::send::Limits::from_env(),
+        engine: Some(double.clone() as std::sync::Arc<dyn Engine>),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback listener");
+    let at = listener.local_addr().expect("its address");
+    tokio::spawn(async move { axum::serve(listener, crate::router(app)).await.expect("the router serves") });
+    let (olivia, alice): (Uuid, Uuid) = (OLIVIA.parse().unwrap(), ALICE.parse().unwrap());
+    let as_olivia = || delegation(&bundle, "org-first", OLIVIA);
+    let elsewhere = || delegation(&bundle, "org-second", ALICE);
+    let _ = alice;
+    let sealer = sealer();
+
+    // The mailbox, by the layer: no route creates a domain or a mailbox yet. The administrator is the one the
+    // requests below are admitted for, and the member is herself: Mail knows her from the suite's requests.
+    let who = Admitted::synthetic("org-first", olivia);
+    let hosting = Hosting::new(&db, Some(&*double), &sealer);
+    let domain = format!("h{}.example.test", tag());
+    let address = format!("olivia@{domain}");
+    let route = |path: &'static str, token: Option<String>, mailbox: Uuid| async move { asked(at, "POST", path, token.as_deref(), None, Some(json!({"mailbox": mailbox}))).await };
+    let code = |answer: &(u16, Value)| (answer.0, answer.1["code"].as_str().unwrap_or_default().to_owned());
+    let refused = |status: u16, code: &str| (status, code.to_owned());
+    const ROUTES: [&str; 4] = ["/accounts/hosted", "/accounts/hosted/disable", "/accounts/hosted/restore", "/accounts/hosted/revoke"];
+
+    // Without a delegation nothing is asked of anyone, and a mailbox nobody has is not found.
+    for path in ROUTES {
+        assert_eq!(code(&route(path, None, Uuid::new_v4()).await), refused(401, "AUTHENTICATION_REQUIRED"), "{path} without a delegation");
+        assert_eq!(code(&route(path, Some(as_olivia()), Uuid::new_v4()).await), refused(404, "NOT_FOUND"), "{path} for no mailbox");
+        assert_eq!(code(&asked(at, "POST", path, Some(&as_olivia()), None, Some(json!({"mailbox": "none"}))).await), refused(400, "INVALID_REQUEST"), "{path} with no identifier");
+    }
+    hosting.domain_add(&who, &domain).await.expect("a domain");
+    hosting.domain_verify(&who, &DnsProof::synthetic(&domain)).await.expect("a verified domain");
+    let mailbox = hosting.mailbox_create(&who, &address, olivia).await.expect("a mailbox").0.0;
+
+    // Another organization's administrator: not found, on every route, and nothing changes.
+    let before = snapshot(&db, "org-first").await;
+    for path in ROUTES { assert_eq!(code(&route(path, Some(elsewhere()), mailbox).await), refused(404, "NOT_FOUND"), "{path} from another organization") }
+    assert_eq!(snapshot(&db, "org-first").await, before);
+
+    // Connected: the answer names the account and its member and holds no secret; the member sees the account.
+    let connected = route(ROUTES[0], Some(as_olivia()), mailbox).await;
+    assert_eq!((connected.0, &connected.1["account"], &connected.1["member"], &connected.1["state"]), (201, &json!(mailbox), &json!(olivia), &json!("active")), "{connected:?}");
+    assert_eq!(connected.1.as_object().map(|answer| answer.len()), Some(4), "{connected:?}");
+    assert_eq!(code(&route(ROUTES[0], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "connected twice");
+    let listed = || async {
+        let (status, list) = asked(at, "GET", "/accounts", Some(&as_olivia()), None, None).await;
+        assert_eq!(status, 200, "{list}");
+        list["items"].as_array().and_then(|items| items.iter().find(|item| item["id"] == json!(mailbox)).cloned()).unwrap_or(Value::Null)
+    };
+    let seen = listed().await;
+    assert_eq!((&seen["email"], &seen["provider"], &seen["status"], &seen["statusCode"], &seen["hasCredential"]), (&json!(address), &json!("hosted-double"), &json!("connected"), &Value::Null, &json!(true)), "{seen}");
+
+    // The member changes the name, and nothing of the connection: not the secret, not the user name.
+    let settings = |name: &str, more: Value| { let mut body = json!({"displayName": name, "email": address, "provider": "hosted-double", "username": seen["username"]}); body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); body };
+    let revision = seen["revision"].as_i64().expect("a revision");
+    let put = |body: Value, revision: i64| async move { asked(at, "PUT", &format!("/accounts?id={mailbox}"), Some(&as_olivia()), Some(revision), Some(body)).await };
+    assert_eq!(code(&put(settings("Olivia", json!({"password": "a secret somebody typed"})), revision).await), refused(409, "HOSTED_ACCOUNT"));
+    assert_eq!(code(&put(settings("Olivia", json!({"username": "somebody-else"})), revision).await), refused(409, "HOSTED_ACCOUNT"));
+    assert_eq!(listed().await, seen, "a refused change changed the account");
+    let renamed = put(settings("Olivia at work", json!({})), revision).await;
+    assert_eq!((renamed.0, &renamed.1["displayName"], &renamed.1["status"]), (200, &json!("Olivia at work"), &json!("connected")), "{renamed:?}");
+
+    // Disabled and restored.
+    let state = || async { let seen = listed().await; (seen["status"].as_str().unwrap_or_default().to_owned(), seen["statusCode"].as_str().map(str::to_owned)) };
+    let disabled = route(ROUTES[1], Some(as_olivia()), mailbox).await;
+    assert_eq!((disabled.0, &disabled.1["mailbox"], &disabled.1["state"]), (200, &json!(mailbox), &json!("active")), "{disabled:?}");
+    assert_eq!(state().await, ("disabled".to_owned(), Some(client::MAILBOX_DISABLED.to_owned())));
+    assert_eq!(code(&route(ROUTES[1], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "disabled twice");
+    assert_eq!(code(&route(ROUTES[0], Some(as_olivia()), mailbox).await), refused(409, "HOSTED_MAILBOX_DISABLED"), "connected while disabled");
+    assert_eq!(route(ROUTES[2], Some(as_olivia()), mailbox).await.0, 200);
+    assert_eq!(code(&route(ROUTES[2], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "restored twice");
+    assert_eq!(state().await, ("connected".to_owned(), None));
+
+    // Revoked, and connected again.
+    let revoked = route(ROUTES[3], Some(as_olivia()), mailbox).await;
+    assert_eq!((revoked.0, &revoked.1["confirmed"]), (200, &json!(true)), "{revoked:?}");
+    assert_eq!(state().await, ("disabled".to_owned(), Some(client::CREDENTIAL_REVOKED.to_owned())));
+    assert_eq!(code(&route(ROUTES[3], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "revoked twice");
+    assert_eq!(route(ROUTES[0], Some(as_olivia()), mailbox).await.0, 201, "connected again");
+    assert_eq!(state().await, ("connected".to_owned(), None));
+
+    // Each change is in the audit under the administrator Authorization admitted, with the mailbox and no content.
+    let records: Vec<(Uuid, String)> = sqlx::query_as("SELECT actor, action FROM mail_audit WHERE organization='org-first' AND target=$1 ORDER BY id").bind(mailbox).fetch_all(&db).await.unwrap();
+    assert!(records.iter().all(|record| record.0 == olivia), "{records:?}");
+    for (action, least) in [("hosting.account.connect", 2), ("hosting.mailbox.disable", 2), ("hosting.mailbox.restore", 2), ("hosting.credential.revoke", 2), ("hosting.credential.issue", 4), ("account.update", 1)] {
+        assert!(records.iter().filter(|record| record.1 == action).count() >= least, "{action}: {records:?}");
+    }
+
+    // The suite goes on after this test: the member removes the account, and the administrator ends the mailbox.
+    let last = listed().await["revision"].as_i64().expect("a revision");
+    assert_eq!(asked(at, "DELETE", &format!("/accounts?id={mailbox}"), Some(&as_olivia()), Some(last), None).await.0, 200);
+    assert_eq!(listed().await, Value::Null);
+    assert_eq!(route(ROUTES[3], Some(as_olivia()), mailbox).await.0, 200, "the credential nobody holds is revoked");
+}

@@ -73,6 +73,7 @@ use crate::{App, Fault, secret::{Credential, Sealer}};
 use crate::engine::{Address, Blocked, Change, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Entry, Intended, KeyReference, Mailbox, MailboxId, Reach, Refusal,
     RevisionState, Scope, Sensitivity, ServerChecked, SignIn, Status, Withdrawal};
 
+pub mod client;
 #[cfg(test)]
 mod tests;
 
@@ -745,6 +746,8 @@ async fn settle_pending(db: &mut sqlx::PgConnection, organization: &str, generat
         sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2 AND state='pending'")
             .bind(organization).bind(revision).execute(&mut *db).await?;
     }
+    // An account of Mail's own client that waited for a revision goes on when it is in force (`client::follow`).
+    client::follow(&mut *db, organization).await?;
     Ok(())
 }
 
@@ -758,6 +761,9 @@ impl Open<'_> {
         sqlx::query("INSERT INTO hosting_intent (organization,id,revision,operation,target,actor,outstanding) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(organization).bind(intent.id).bind(revision).bind(kind.action()).bind(target).bind(intent.actor).bind(outstanding).execute(&mut *self.tx).await?;
         audit(&mut *self.tx, self.checked, kind.action(), audited, "intent", Some(revision)).await?;
+        // Mail's own client on a hosted mailbox stops with the commit of the change that takes its access away,
+        // before the engine is asked (`client::follow`).
+        client::follow(&mut *self.tx, organization).await?;
         Ok(intent)
     }
 
@@ -873,7 +879,11 @@ impl<'a> Hosting<'a> {
         self.reached(Step::AfterIntent)?;
         let settled = match &withdrawn {
             Some(access) => self.withdrawing(who, &intent, access).await?,
-            None => { let _turn = SETTLING.lock().await; self.settle(&intent, secret, true).await? }
+            None => {
+                let settled = { let _turn = SETTLING.lock().await; self.settle(&intent, secret, true).await };
+                self.followed(&intent.organization).await;
+                settled?
+            }
         };
         let revision = number(intent.revision);
         match settled {
@@ -892,6 +902,7 @@ impl<'a> Hosting<'a> {
         who.admits(Scope::Organization(&intent.organization))?;
         self.engine()?.withdrawal_owed(who, access.of());
         let settled = { let _turn = SETTLING.first().await; self.settle(intent, None, true).await };
+        self.followed(&intent.organization).await;
         if !matches!(settled, Ok(Settled::Active | Settled::Refused(_))) { RECOVER.notify_one() }
         settled
     }
@@ -908,6 +919,7 @@ impl<'a> Hosting<'a> {
         for row in rows {
             let intent = intent_of(row)?;
             let settled = { let _turn = SETTLING.first().await; self.settle(&intent, None, false).await };
+            self.followed(&intent.organization).await;
             if let Err(refused) = settled { failed.get_or_insert(refused); }
         }
         failed.map_or(Ok(()), Err)
@@ -1149,7 +1161,9 @@ impl<'a> Hosting<'a> {
             .execute(&mut *open.tx).await?;
         self.reached(Step::AcknowledgementCommit)?;
         open.tx.commit().await?;
-        let _ = self.revoke(engine, checked, &revocation, false).await;
+        // Asked as the revocation's own operation. Under the operation of the credential's issue, an engine that took the
+        // credential would answer it as a repetition of that and keep the credential until the next replay.
+        let _ = self.revoke(engine, &Checked::replayed(&revocation), &revocation, false).await;
         Ok(Settled::Refused(refusal))
     }
 
@@ -1215,6 +1229,7 @@ impl<'a> Hosting<'a> {
             if intent.kind != Kind::CredentialRevoke && waiting { continue }
             let settled = self.settle(&intent, None, false).await;
             if let Err(failure) = settled { failed.get_or_insert(failure); }
+            self.followed(organization).await;
             if intent.kind != Kind::CredentialRevoke && !matches!(settled, Ok(Settled::Active | Settled::Refused(_))) {
                 // Told and not in force yet does not hold the next change back; not told does.
                 let told: bool = sqlx::query_scalar("SELECT state<>'pending' FROM hosting_intent WHERE organization=$1 AND id=$2").bind(organization).bind(intent.id)
@@ -1326,6 +1341,8 @@ impl<'a> Hosting<'a> {
             tx.commit().await?;
             let _turn = SETTLING.lock().await;
             for row in passed { if let Some(refusal) = self.again(engine, &intent_of(row)?).await? { denied.get_or_insert(refusal); } }
+            // A change this run found in force lets an account that waited for it go on (`client::follow`).
+            self.followed(organization).await;
         }
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)").bind(only).fetch_one(self.db).await?;
         if let Some(refusal) = denied { return Err(Refused::Denied(refusal)) }

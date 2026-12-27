@@ -2857,6 +2857,12 @@ def levels_refused():
         for path in (SERVER, ORGANIZATION):
             api("PUT", path, dict(revision=0, requestId=str(uuid4()), values={BLOCKED: ["refused.test"]}), expected=403, **who)
     assert api("GET", "/settings/personal")["values"] == {BLOCKED: ["spam.test"]}
+    # PRD 0093 E-11: connecting Mail's client to a hosted mailbox is an administrator's request. A member of Mail is
+    # refused before the body is read, whatever it holds.
+    for who in ({}, olivia, second):
+        for asked in (dict(mailbox=str(uuid4())), dict(mailbox="none"), {}):
+            assert api("POST", "/accounts/hosted", asked, expected=403, **who)["code"] == "ACCESS_DENIED"
+    print("PASS PRD 0093 E-11: without the permission to manage the organization's hosting, a member of Mail connects no hosted mailbox")
     print("PASS without a settings permission a member of Mail reads and writes neither the server's nor the organization's settings"
           " and diagnoses nobody, while their own settings stay available")
 
@@ -2868,6 +2874,17 @@ def levels():
     assert api("GET", ORGANIZATION, **second) == UNSET
     # Olivia manages her organization, not the server, and may not diagnose.
     assert api("GET", ORGANIZATION, **olivia) == UNSET
+    # PRD 0093 E-11: with the permission, and no engine selected (the default): Mail hosts no mail, says the same for
+    # every mailbox, and no account appears. A request it can not read is refused as one.
+    held = [sorted(item["id"] for item in api("GET", "/accounts", **who)["items"]) for who in ({}, olivia, second)]
+    for who in ({}, olivia, second):
+        for _ in range(2):
+            assert api("POST", "/accounts/hosted", dict(mailbox=str(uuid4())), expected=404, **who)["code"] == "HOSTING_NOT_ENABLED"
+        for asked in (dict(mailbox="none"), dict(mailbox=str(uuid4()), member=alice_actor), {}):
+            assert api("POST", "/accounts/hosted", asked, expected=400, **who)["code"] == "INVALID_REQUEST"
+    assert held == [sorted(item["id"] for item in api("GET", "/accounts", **who)["items"]) for who in ({}, olivia, second)]
+    print("PASS PRD 0093 E-11: an administrator who asks to connect a hosted mailbox is told that Mail hosts none, with no engine selected,"
+          " and no account is made")
     api("GET", SERVER, expected=403, **olivia)
     api("PUT", SERVER, dict(revision=0, requestId=str(uuid4()), values={BLOCKED: []}), expected=403, **olivia)
     api("GET", diagnosis_of(alice_actor), expected=403, **olivia)

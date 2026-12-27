@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(layer.matches("ServerIntent { id").count(), 3, "the declaration, the commit and the row");
         let server_replays = layer.matches("ServerChecked::replayed(").count();
         assert_eq!(server_replays, 3, "a replay, the reconciler's status and asking again, for the server");
-        assert_eq!(layer.matches("Checked::replayed(").count() - server_replays, 3, "a replay, the reconciler's status and asking again");
+        assert_eq!(layer.matches("Checked::replayed(").count() - server_replays, 4, "a replay, the reconciler's status, asking again, and the revocation of a credential the engine did not take");
         for asks in ["settings::permitted(app, headers, Checked::PERMISSION, None).await?", "settings::permitted(app, headers, ServerChecked::PERMISSION, None).await?"] {
             assert_eq!(outside_tests.matches(asks).count(), 1, "{asks}");
         }
