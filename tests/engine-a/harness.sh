@@ -295,6 +295,9 @@ EOF
     case ${2:-} in transport) program=postfix ;; store) program=dovecot ;; filter) program=rspamd ;; *) fail "replace-revisions transport|store|filter" ;; esac
     c=$(containers "$2")
     docker kill -s KILL "$c" >/dev/null
+    # The revisions that are lost with the volume, for "staged": each was read whole from the three volumes before.
+    docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume:ro" \
+      "$python" python -I -c 'import pathlib; print("\n".join(sorted(p.name for p in pathlib.Path("/volume/revisions").iterdir() if not p.name.startswith("."))))' >>"$state/lost-$program.txt"
     docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
       --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume" -v "$root:/mail:ro" \
       "$python" python -I -B /mail/tests/engine-a/tool.py empty "$program"
@@ -457,6 +460,8 @@ EOF
   staged)
     # Every revision the agents hold, as they staged it, read by the allow-list reader (E-4): the revision each volume
     # has in force and those Mail's adapter was told to keep. Read from the volumes, not from what Mail says it sent.
+    # Each is whole in all three volumes, but for one that a volume held when replace-revisions emptied it: the runner
+    # calls this once before that, which reads those whole. Nothing else may be missing.
     rm -rf "$state/out/staged"; mkdir -p "$state/out/staged"
     for program in postfix dovecot rspamd; do
       docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
@@ -475,7 +480,13 @@ for found in sorted(pathlib.Path("/volume/revisions").iterdir()):
     rendered=() count=0
     for tree in "$state/out/staged"/*/; do
       name=$(basename "$tree")
-      [ -d "$tree/postfix" ] && [ -d "$tree/dovecot" ] && [ -d "$tree/rspamd" ] || fail "the revision $name is not staged in all three volumes"
+      whole=1
+      for program in postfix dovecot rspamd; do
+        [ -d "$tree/$program" ] && continue
+        grep -qxF -- "$name" "$state/lost-$program.txt" 2>/dev/null || fail "the revision $name is not staged in all three volumes: it is missing for $program"
+        whole=
+      done
+      [ -n "$whole" ] || { echo "NOTE the revision $name was lost with a volume that was replaced; it was read whole before that"; continue; }
       rendered+=(--rendered "/work/out/staged/$name"); count=$((count + 1))
     done
     [ "$count" -ge "${2:-1}" ] || fail "the agents hold $count revisions; at least ${2:-1} were expected"

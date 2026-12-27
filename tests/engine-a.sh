@@ -336,6 +336,8 @@ echo "PASS a change that a program's own checker refuses is taken back and holds
 # (partition-store, heal-store).
 live a_revocation_is_not_held_up_by_a_slow_settings_update_that_has_mails_turn_at_the_engine
 echo "PASS a revocation asked through the hosting layer while a change of the server's sensitivity, 12 seconds from being staged and asked through the hosting layer too, had Mail's turn at the engine: the withdrawal was owed at the engine before it had the turn, the change gave way and was recorded as pending, the two open sessions were over within 5 seconds of the request and no sign-in that began later than that was taken, the engine confirmed the revocation, and the change was made when it was asked again: $(value preempt) (E-16; review of PR 56)"
+# What the agents staged until here is read before one volume is emptied, and what they staged after it at the end (E-4).
+bash "$harness" staged 3
 live a_store_whose_revision_volume_was_replaced_gets_the_revision_in_force_again_with_nothing_asked
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
 echo "PASS the store's workload was started again with an empty revision volume, its mailboxes and the transport's queue kept, and nothing was asked of Mail: Mail found by the renewal the new agent refused that the revision was not in force there, renewed it nowhere, staged and switched the same revision again under its number, and renewed it when all three programs ran it; the mail that was in the mailbox was still there and new mail was delivered: $(value volume) (E-7, E-28; review of PR 56)"
@@ -346,7 +348,7 @@ kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the live cases"
-bash "$harness" staged 3
+bash "$harness" staged 1
 bash "$harness" kill all
 bash "$harness" control
 bash "$harness" profile >/dev/null
