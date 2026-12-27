@@ -855,7 +855,7 @@ impl Witness for LiveWitness {
     /// - unreachable: the harness cuts Mail's container off the test network, as the lease's case does, and joins it
     ///   again; the programs, which the lease stopped meanwhile, are waited for until one revision is in force and
     ///   healthy again, so nothing of it reaches the steps or the cases that follow.
-    /// Not a withdrawal that is owed: that is not arranged here, and the PRD says why (piece 8c-15).
+    /// Not a withdrawal that is owed: that is not arranged here, and the PRD says why (piece 8c-22).
     fn arrange<'a>(&'a self, condition: Condition, on: bool) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             match condition {
