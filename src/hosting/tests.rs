@@ -2497,7 +2497,7 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
     assert_eq!(account_state(&db, other.0).await, running());
 }
 
-/// PRD 0093 E-11, piece 8c-17: the hosting routes over HTTP with an engine selected. Mail's own router on a loopback
+/// PRD 0093 E-11, piece 8c-19: the hosting routes over HTTP with an engine selected. Mail's own router on a loopback
 /// listener of this test, with the test double as the engine (a deployment can never select it) and everything else
 /// as the service has it in the suite: the suite's PostgreSQL, and its Authorization service, which decides every
 /// request. tests/run.sh runs this after the settings policy of the suite is installed: Olivia administers org-first
