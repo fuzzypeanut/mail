@@ -485,7 +485,7 @@ Test code of the K3s leg only: [tests/engine-a/helm.sh](tests/engine-a/helm.sh),
 
 **Not shown, also after a passing run.** On K3s: Mail's adapter, its status operation and its live cases; a revocation; an agent cut off by the network; slow renewals; deferral by the other two programs of what depends on a stopped agent; a kill after all three switched; `--measure`. Anywhere: an agent killed in the middle of a stage; an agent paused during a change or a revocation that Mail makes. The revisions `revise.py` sends are not the renderer's and are no evidence for E-4. ARM64.
 
-CHECKS_PLACEHOLDER
+Checks run on the merged tree (commit `55d5ff4`, the merge of the integration branch at `67a0229`; this commit after it changes this record only): `docker build --target test .` exit 0; `bash tests/engine.sh` exit 0; `bash tests/engine-render.sh` exit 0; `bash tests/parity.sh --no-reproduce` exit 0; `bash tests/dco.sh` exit 0; `bash tools/dco.sh origin/feat/0093-integration HEAD` exit 0; `python -I -B tests/engine-a/test_harness.py` in the pinned Python image, 22 tests, exit 0. `bash tests/compat.sh pinned service` ended with 1 four times, each time while building its image (`unable to find image "sha256:..."`, with other builds running on the machine) and before any of its cases ran: **it is not shown here**; this piece changes nothing it exercises, and the hosted job runs it. **Not run: `bash tests/engine-a.sh` in any form. Every K3s case this piece adds is unrun until the hosted job `engine-k3s`.**
 
 ## Engine A: mail on Kubernetes in the harness (PRD 0093, order step 8, 2026-12-25)
 
