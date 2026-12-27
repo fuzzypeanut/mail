@@ -208,6 +208,11 @@ bash "$harness" relayed open-relay-victim
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the open-relay transcript"
 [ "$(bash "$harness" queued outside.test)" = 0 ] || fail "a message for another domain is queued after the open-relay transcript"
 echo "PASS the open-relay transcript on Compose: $(grep -c '^REFUSED' "$work/state/out/relay.txt") attempts, each refused with a permanent error and its reply recorded, and the queue is empty afterwards (E-18)"
+# Piece 8c-18 (E-21, E-15): what refused sign-ins cost the next sign-in from the same address (tests/engine-a/signin.py):
+# the store slows a guesser, a member of the other organization behind the same address is slowed with it and never
+# refused, and that ends with one sign-in that is taken. About two minutes. On Compose only: it is the behaviour of
+# the two programs, the same in both legs. Written on 2026-12-26 and NOT run in the harness when it was added.
+client signin.py | tee "$work/state/out/signin.txt"
 bash "$harness" kill all
 smoke receive-in-each-organization
 bash "$harness" running >/dev/null
@@ -366,7 +371,7 @@ bash "$harness" isolation
 if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   mkdir -p "$ENGINE_A_EVIDENCE"
   cp "$work/state/record.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
-  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/out/relay.json" "$work/state/out/relay-transcript.txt" "$ENGINE_A_EVIDENCE/"
+  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/out/relay.json" "$work/state/out/relay-transcript.txt" "$work/state/out/signin.json" "$ENGINE_A_EVIDENCE/"
   [ ! -f "$work/state/k3s-run/out/relay.json" ] || { cp "$work/state/k3s-run/out/relay.json" "$ENGINE_A_EVIDENCE/relay-k3s.json"; cp "$work/state/k3s-run/out/relay-transcript.txt" "$ENGINE_A_EVIDENCE/relay-transcript-k3s.txt"; }
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"

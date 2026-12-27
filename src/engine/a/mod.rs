@@ -33,6 +33,7 @@
 #![allow(dead_code)]
 
 pub mod allowed;
+pub mod gate;
 pub mod lease;
 pub mod mailer;
 pub mod render;
@@ -187,6 +188,8 @@ pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys
     /// For the live cases only: a change waits this long before it is staged, to see what a withdrawal does meanwhile.
     /// Zero otherwise.
     stalls: std::sync::Mutex<Duration>,
+    /// Which accounts Mail presents to the engine for a sign-in now (`gate`): Mail is one address to the store.
+    gate: gate::Gate,
     #[cfg(test)]
     spoils: std::sync::Mutex<Option<(String, String, String)>> }
 
@@ -238,7 +241,7 @@ impl EngineA {
         let seen = [(); 3].map(|_| (0, NOTHING.to_owned()));
         EngineA { binding, limits, keys, keep: keep.max(1), source: OnceLock::new(), inner: Mutex::new(Inner { ready: false,
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
-            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO),
+            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO), gate: gate::Gate::default(),
             #[cfg(test)]
             spoils: std::sync::Mutex::new(None) }
     }
@@ -626,7 +629,9 @@ impl EngineA {
             Ok(Ok(sent)) => sent,
             _ => return Err(Refusal::Unavailable),
         };
-        if sent.sign_in.is_some() { return Err(Refusal::Disabled) }
+        // A sign-in the transport could not decide (the store did not answer it in time, or the address signed in too
+        // often) is not a refusal of the credential: the member tries again.
+        if let Some(answer) = &sent.sign_in { return Err(if answer.temporary() { Refusal::Deferred } else { Refusal::Disabled }) }
         let from = sent.sender.as_ref().ok_or(Refusal::Unavailable)?;
         if !from.positive() { return Err(if from.temporary() { Refusal::Deferred } else { Refusal::Invalid }) }
         // A member may send only from the mailbox's own address: the transport refuses every recipient for that reason.
@@ -747,13 +752,24 @@ impl Engine for EngineA {
     }
     fn credential_check<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, secret: &'a Credential) -> Asked<'a, SignIn> {
         Box::pin(async move {
-            let address = {
+let (address, held) = {
                 let mut inner = self.inner.lock().await;
                 self.ready(&mut inner, false).await?;
-                inner.model.held(who, mailbox)?.address.clone()
+                let held = inner.model.held(who, mailbox)?;
+                (held.address.clone(), if held.disabled { None } else { held.credential.as_ref().map(|(_, hash)| hash.clone()) })
             };
+            // Mail presents to the store only a secret that its own model says the store holds for this mailbox. A
+            // guess is refused here, and the store, which counts refusals by the address they come from and would
+            // slow every member behind Mail's, never sees it (piece 8c-18).
+            let Some(hash) = held else { return Ok(SignIn { accepted: false }) };
+            if !hosting::credential_verified(secret, hash.stored()).await { return Ok(SignIn { accepted: false }) }
             // The store itself is asked: a sign-in over IMAP inside TLS, as Mail's client makes it.
-            match self.sign_in(address.as_str(), secret).await { Ok(_) => Ok(SignIn { accepted: true }), Err(Refusal::Disabled) => Ok(SignIn { accepted: false }), Err(refusal) => Err(refusal) }
+            let leave = self.gate.ask(address.as_str(), std::time::Instant::now()).ok_or(Refusal::Deferred)?;
+            match self.sign_in(address.as_str(), secret).await {
+                Ok(_) => { leave.answered(true, std::time::Instant::now()); Ok(SignIn { accepted: true }) }
+                Err(Refusal::Disabled) => { leave.answered(false, std::time::Instant::now()); Ok(SignIn { accepted: false }) }
+                Err(refusal) => Err(refusal),
+            }
         })
     }
     fn credential_revoke<'a>(&'a self, who: &'a Checked, mailbox: MailboxId, credential: CredentialId) -> Asked<'a, Revocation> {
@@ -796,7 +812,11 @@ impl Engine for EngineA {
             };
             let secret = keys.secret(who.organization(), mail.mailbox).await.ok_or(Refusal::Unavailable)?;
             let recipients: Vec<String> = mail.recipients.iter().map(|recipient| recipient.as_str().to_owned()).collect();
-            let (token, receipt) = self.hand_over(Some((&user, &secret)), Some(mail.sender.as_str()), &recipients, &mail.message).await?;
+            let leave = self.gate.ask(&user, std::time::Instant::now()).ok_or(Refusal::Deferred)?;
+            let handed = self.hand_over(Some((&user, &secret)), Some(mail.sender.as_str()), &recipients, &mail.message).await;
+            // Only the transport's own answer to the sign-in counts: taken (the session went on), or refused for good.
+            match &handed { Ok(_) | Err(Refusal::SenderNotOwned) => leave.answered(true, std::time::Instant::now()), Err(Refusal::Disabled) => leave.answered(false, std::time::Instant::now()), Err(_) => drop(leave) }
+            let (token, receipt) = handed?;
             Self::recorded(&mut *self.inner.lock().await, token, revision, &receipt);
             Ok(receipt)
         })
@@ -847,7 +867,10 @@ impl Engine for EngineA {
             // The mailbox itself is read, as the member's client reads it, with the credential Mail holds for it.
             let keys = self.keys.as_ref().ok_or(Refusal::Unavailable)?;
             let secret = keys.secret(who.organization(), mailbox).await.ok_or(Refusal::Unavailable)?;
-            let mut imap = self.sign_in(&address, &secret).await.map_err(|_| Refusal::Unavailable)?;
+            let leave = self.gate.ask(&address, std::time::Instant::now()).ok_or(Refusal::Unavailable)?;
+            let signed = self.sign_in(&address, &secret).await;
+            match &signed { Ok(_) => leave.answered(true, std::time::Instant::now()), Err(Refusal::Disabled) => leave.answered(false, std::time::Instant::now()), Err(_) => drop(leave) }
+            let mut imap = signed.map_err(|_| Refusal::Unavailable)?;
             // The transport took the message a moment ago; the store may not have filed it yet.
             let mut found = None;
             for _ in 0..150 {

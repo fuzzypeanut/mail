@@ -141,6 +141,10 @@ impl CredentialHash {
         sound.then(|| CredentialHash(value.to_owned())).ok_or(invalid)
     }
 }
+impl CredentialHash {
+    /// The hash as the store's own table holds it, without the scheme's name: for Mail to check a secret against it.
+    pub(in crate::engine::a) fn stored(&self) -> &str { self.0.strip_prefix("{ARGON2ID}").unwrap_or(&self.0) }
+}
 impl std::fmt::Debug for CredentialHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("CredentialHash(..)") }
 }

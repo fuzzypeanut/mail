@@ -84,6 +84,12 @@ about three):
   of the queue, no program that sends, delivers or writes a notice. On the revision as it was rendered before this
   test it failed (mail for the server itself was taken, mail for `postmaster` left for the server's own name); the
   renderer was changed, and PRD 0093, piece 8c-12, says what was run outside the harness before and after.
+- **Sign-ins that fail** ([signin.py](signin.py), piece 8c-18, E-21 and E-15; written on 2026-12-26 and **not yet run in
+  the harness**; Compose leg, about two minutes): from the client's one address, a guesser is slowed by the store,
+  more with each guess; the next sign-in from the address waits (the store's protection is in force); it is the
+  correct one of a member of the other organization and is taken, not refused; one sign-in that is taken, or 17
+  seconds, ends the delay; through the transport a correct sign-in is never refused for good. Every answer and its
+  time is in `out/signin.json`.
 - **Reachability from outside** ([reach.sh](reach.sh), [reach.py](reach.py), E-20; written on 2026-12-26 and **not yet
   run in the harness**): before the run, which mail ports already answer at the host's addresses; at the end of the
   cases on Compose, that the default Compose file and the run's definition publish nothing, that no mail
