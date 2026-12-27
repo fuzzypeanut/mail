@@ -5,11 +5,15 @@ snapshot that was audited on 2026-12-25, so that an import can be compared with 
 
   snapshot.py manifest DIRECTORY     print the path and SHA-256 of every file of a Mailhold tree, and their digest
   snapshot.py compare DIRECTORY      compare a Mailhold tree outside this repository with the record
-  snapshot.py check REPOSITORY [--commits FILE]
-        the record is consistent and is the one PRD 0094 names; and, once engine-b/quarantine/ exists, it holds the
-        audited files and nothing else apart from the differences the record lists, the import gates of PRD 0094
-        ("Before any source import") are recorded as met, every commit that touches it carries the sign-off of a
-        person, and nothing outside engine-b/ refers to it.
+  snapshot.py check REPOSITORY [--commits FILE [--history DIRECTORY]]
+        the record is consistent and is the one PRD 0094 names; nothing outside engine-b/ refers to it; and, once
+        engine-b/ exists, it holds engine-b/quarantine/ and nothing beside it, the quarantine holds the audited files
+        and nothing else apart from the differences the record lists, and the import gates of PRD 0094 ("Before any
+        source import") are recorded as met. FILE lists every commit of the history that touches engine-b/, whether
+        or not it exists now: each needs an author who is not an agent and the sign-off of a person. DIRECTORY holds,
+        under the name of each of those commits, engine-b/ as that commit had it and its record (record.json): each
+        must pass the same checks against its own record, so an import that was removed again is still judged.
+        tests/mailhold.sh writes both from git.
 
 It reads files and writes nothing. It approves nothing: a recorded gate is a statement that a reviewer checks.
 """
@@ -20,6 +24,7 @@ import sys
 
 RECORD = "parity/mailhold-snapshot.json"
 PRD = "prds/Todo/0094-mail-engine-b-from-mailhold.md"
+RESERVED = "engine-b"
 QUARANTINE = "engine-b/quarantine"
 # Not part of the audited snapshot: screenshots, build output and the data of trial runs.
 OUTSIDE = ("shots", "target", "testrun")
@@ -115,9 +120,51 @@ def commit_errors(lines: list[str], agents: list[str]) -> list[str]:
         fields = line.rstrip("\n").split("\t")
         commit, author, signers = fields[0], fields[1] if len(fields) > 1 else "", [s for s in fields[2:] if s.strip()]
         if agent(author):
-            errors.append(f"commit {commit[:12]} touches {QUARANTINE} and was made by an agent ({author})")
+            errors.append(f"commit {commit[:12]} touches {RESERVED}/ and was made by an agent ({author})")
         if not any(not agent(signer) for signer in signers):
-            errors.append(f"commit {commit[:12]} touches {QUARANTINE} without a person's sign-off")
+            errors.append(f"commit {commit[:12]} touches {RESERVED}/ without a person's sign-off")
+    return errors
+
+
+def present(path: Path) -> bool:
+    return path.is_symlink() or path.exists()
+
+
+def reserved_errors(record: dict, root: Path) -> list[str]:
+    """engine-b/ under root, which exists: the quarantine, as the record describes it, and nothing beside it."""
+    reserved, quarantine = root / RESERVED, root / QUARANTINE
+    if reserved.is_symlink() or not reserved.is_dir():
+        return [f"{RESERVED} is not a directory"]
+    errors = [f"{RESERVED}/{path.name} is outside {QUARANTINE}/: code enters only through the quarantine (H-9)"
+              for path in sorted(reserved.iterdir()) if path.name != "quarantine"]
+    if quarantine.is_symlink() or not quarantine.is_dir():
+        return errors + [f"engine-b/ exists without {QUARANTINE}/: code enters only through the quarantine (H-9)"]
+    try:
+        return errors + quarantine_errors(record, files_of(quarantine))
+    except SystemExit as refused:
+        return errors + [str(refused).removeprefix("FAIL ")]
+
+
+def history_errors(prd: str, lines: list[str], history: Path | None) -> list[str]:
+    """Each commit that touches engine-b/ and holds it passes the checks against the record of that commit."""
+    errors = []
+    for line in lines:
+        if not line.strip():
+            continue
+        commit = line.split("\t")[0].strip()
+        name = f"commit {commit[:12]}"
+        if not commit.isalnum() or history is None or not (history / commit).is_dir():
+            errors.append(f"{name} touches {RESERVED}/ and its tree was not given (--history)")
+            continue
+        if not present(history / commit / RESERVED):
+            continue
+        try:
+            record = json.loads((history / commit / "record.json").read_text())
+            found = record_errors(record, prd) if isinstance(record, dict) else ["the record is not an object"]
+        except (OSError, ValueError):
+            found = [f"holds {RESERVED}/ without a record that can be read"]
+        for error in found or reserved_errors(record, history / commit):
+            errors.append(f"{name}: {error}")
     return errors
 
 
@@ -127,7 +174,7 @@ def reference_errors(root: Path) -> list[str]:
     while stack:
         for path in sorted(stack.pop().iterdir()):
             relative = path.relative_to(root).as_posix()
-            if path.is_symlink() or path.name in SKIPPED or relative == "engine-b":
+            if path.is_symlink() or path.name in SKIPPED or relative == RESERVED:
                 continue
             if path.is_dir():
                 stack.append(path)
@@ -141,7 +188,7 @@ def reference_errors(root: Path) -> list[str]:
     return errors
 
 
-def check(root: Path, commits: list[str] | None) -> list[str]:
+def check(root: Path, commits: list[str] | None, history: Path | None = None) -> list[str]:
     try:
         record = json.loads((root / RECORD).read_text())
         prd = (root / PRD).read_text()
@@ -153,18 +200,17 @@ def check(root: Path, commits: list[str] | None) -> list[str]:
     agents = record.get("agents")
     if not isinstance(agents, list) or not agents or not all(isinstance(agent, str) and agent.strip() for agent in agents):
         return ["the record does not say which identities are agents"]
-    quarantine = root / QUARANTINE
-    if (root / "engine-b").exists():
-        if not quarantine.is_dir():
-            errors.append(f"engine-b/ exists without {QUARANTINE}/: code enters only through the quarantine (H-9)")
-        else:
-            errors += quarantine_errors(record, files_of(quarantine))
-            if commits is None:
-                errors.append(f"{QUARANTINE} exists and the commits that touch it were not given (--commits)")
-            else:
-                errors += commit_errors(commits, agents)
-                if not any(line.strip() for line in commits):
-                    errors.append(f"{QUARANTINE} exists and no commit touches it: it is not committed")
+    exists = present(root / RESERVED)
+    if exists:
+        errors += reserved_errors(record, root)
+    if commits is None:
+        if exists:
+            errors.append(f"{RESERVED}/ exists and the commits that touch it were not given (--commits)")
+    else:
+        # The history is judged whether or not the directory exists now: an import that was removed is still in it.
+        errors += commit_errors(commits, agents) + history_errors(prd, commits, history)
+        if exists and not any(line.strip() for line in commits):
+            errors.append(f"{RESERVED}/ exists and no commit touches it: it is not committed")
     return errors + reference_errors(root)
 
 
@@ -182,18 +228,21 @@ def main(arguments: list[str]) -> int:
         if not different:
             print(f"PASS the tree is the audited snapshot: {len(files)} files, digest {digest(files)}")
         return 1 if different else 0
-    if len(arguments) in (2, 4) and arguments[0] == "check" and (len(arguments) == 2 or arguments[2] == "--commits"):
+    if (len(arguments) in (2, 4, 6) and arguments[0] == "check" and (len(arguments) == 2 or arguments[2] == "--commits")
+            and (len(arguments) < 6 or arguments[4] == "--history")):
         root = Path(arguments[1])
-        commits = Path(arguments[3]).read_text().splitlines() if len(arguments) == 4 else None
-        errors = check(root, commits)
+        commits = Path(arguments[3]).read_text().splitlines() if len(arguments) >= 4 else None
+        errors = check(root, commits, Path(arguments[5]) if len(arguments) == 6 else None)
         for error in errors:
             print(f"FAIL {error}")
         if errors:
             return 1
         record = json.loads((root / RECORD).read_text())
         state = "imported and equal to the record" if (root / QUARANTINE).is_dir() else "not imported"
+        touched = "not inspected" if commits is None else f"{sum(1 for line in commits if line.strip())} commits touch engine-b/"
         open_gates = [gate for gate in GATES if record["import"][gate] is None]
         print(f"PASS the Mailhold snapshot record is consistent ({len(record['files'])} files, digest {record['digest']}); the source is {state};"
+              f" history: {touched};"
               f" nothing outside engine-b/ refers to it; import gates not recorded as met: {', '.join(open_gates) or 'none'}")
         return 0
     print(__doc__, file=sys.stderr)
