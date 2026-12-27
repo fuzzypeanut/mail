@@ -756,8 +756,11 @@ impl EngineA {
     /// transport can take up to a minute, and nothing else (a revocation above all) waits for it. The token that marks
     /// the message is returned with the receipt; `recorded` notes the deliveries afterwards.
     async fn hand_over(&self, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
+        self.hand_over_as(Uuid::new_v4(), member, sender, recipients, message).await
+    }
+    /// The same with a token the caller chose, who then knows the message also when no answer came.
+    async fn hand_over_as(&self, token: Uuid, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
         if recipients.is_empty() || !sender.is_none_or(mailer::path) { return Err(Refusal::Invalid) }
-        let token = Uuid::new_v4();
         let mut marked = format!("{}: {token}\r\n", mailer::TOKEN).into_bytes();
         marked.extend_from_slice(message);
         let offered: Vec<&str> = recipients.iter().map(String::as_str).filter(|recipient| mailer::path(recipient)).collect();

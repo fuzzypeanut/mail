@@ -225,8 +225,10 @@ impl Imap {
 
     /// The tokens of the messages in one folder that carry one.
     pub async fn tokens(&mut self, folder: &str) -> io::Result<Vec<String>> {
-        if !self.command(&format!("EXAMINE {folder}")).await?.0 { return Ok(Vec::new()) }
-        let (_, pieces) = self.command(&format!("UID FETCH 1:* (BODY.PEEK[HEADER.FIELDS ({TOKEN})])")).await?;
+        // A folder that was not opened or not read is not an empty folder.
+        if !self.command(&format!("EXAMINE {folder}")).await?.0 { return Err(other("the folder was not opened")) }
+        let (read, pieces) = self.command(&format!("UID FETCH 1:* (BODY.PEEK[HEADER.FIELDS ({TOKEN})])")).await?;
+        if !read { return Err(other("the folder was not read")) }
         Ok(pieces.iter().filter_map(|piece| match piece { Piece::Literal(bytes) => header(bytes, TOKEN), Piece::Line(_) => None }).collect())
     }
 

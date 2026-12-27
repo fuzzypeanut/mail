@@ -91,6 +91,18 @@ struct Program {
     given: Option<Given>,
 }
 
+impl Program {
+    /// Whether the program answers what the agent asks on a connection its port took, within the time given. A
+    /// program with nothing to be asked has answered by taking the connection.
+    fn answers(&self, stream: &mut TcpStream, within: Duration) -> bool {
+        self.asks.is_none_or(|asks| {
+            let _ = stream.set_read_timeout(Some(within));
+            let _ = stream.set_write_timeout(Some(within));
+            stream.write_all(asks).is_ok() && stream.read(&mut [0u8; 64]).is_ok_and(|read| read > 0)
+        })
+    }
+}
+
 /// `settings`: names of settings whose value is a number, each set on a line of its own that begins with the name
 /// (so outside every section), and which only processes that start for one session use. `holder`: a command of the
 /// program that lists the process which read the file (as `Program::anew` lists). A revision whose told files
@@ -635,13 +647,8 @@ impl Agent {
             if let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)) {
                 // A bound socket takes the connection before anybody serves it: where the program has something to
                 // be asked, only its answer counts, waited for until the settle time is over at the longest.
-                let answered = self.program.asks.is_none_or(|asks| {
-                    let left = (self.started + SETTLES_MS).saturating_sub(monotonic_ms()).max(10);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(left)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(left)));
-                    stream.write_all(asks).is_ok() && stream.read(&mut [0u8; 64]).is_ok_and(|read| read > 0)
-                });
-                if answered {
+                let left = (self.started + SETTLES_MS).saturating_sub(monotonic_ms()).max(10);
+                if self.program.answers(&mut stream, Duration::from_millis(left)) {
                     log(&format!("{} {} on port {port} {} ms after its start", self.program.name, if self.program.asks.is_some() { "answered" } else { "took a connection" }, monotonic_ms().saturating_sub(self.started)));
                     break
                 }
@@ -732,7 +739,7 @@ impl Agent {
     /// Signals the program's main process and waits to see that it read its configuration again. That the signal was
     /// delivered says nothing: a main process that can not read the new configuration keeps its old workers. It is
     /// confirmed when the main process, still alive, has a worker it did not have before, and takes connections at
-    /// its port if it has one to wait for.
+    /// its port if it has one to wait for, and answers there if it has something to be asked.
     ///
     /// The wait ends at once when the main process has ended (an entry that only waits to be collected is not a
     /// process that can start workers: `kill(pid, 0)` still finds it, so the process is read from /proc), and when the
@@ -748,7 +755,10 @@ impl Agent {
             if !runs(main) { log(&format!("{} ended while it was to read its configuration again", self.program.name)); return false }
             if self.watch.is_some() && self.until <= monotonic_ms() { return false }
             let fresh = children(main).iter().any(|worker| !before.contains(worker));
-            if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()) { return true }
+            // As after a start (`listening`): the main process holds the socket all along, so a connection that is
+            // taken says nothing about the new workers. Where the program has something to be asked, it must answer.
+            if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
+                .is_ok_and(|mut stream| self.program.answers(&mut stream, Duration::from_secs(1)))) { return true }
             if Instant::now() >= end { log(&format!("{} was signalled and did not start new workers", self.program.name)); return false }
         }
     }
@@ -2110,6 +2120,42 @@ mod tests {
             assert_eq!(agent.reloaded(main, Duration::from_secs(if expected { 20 } else { 2 })), expected, "{}", program.name);
             end(&mut agent);
         }
+    }
+
+    /// New workers and a bound port are not enough where the program has something to be asked: a reload is
+    /// confirmed only when the port answers.
+    #[test]
+    fn a_signalled_program_whose_port_does_not_answer_has_not_reloaded() {
+        let _one = one();
+        const PORT: u16 = 39_419;
+        const SILENT: Program = Program { name: "silent", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
+        let mut agent = volume_of(&SILENT);
+        let (files, part) = files(&[("main.cf", "a = 1\n")]);
+        agent.stage(1, &hash('1'), &part, &files).expect("staged");
+        let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port");
+        let serving = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (served, stop) = (serving.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            listener.set_nonblocking(true).expect("non-blocking");
+            // The connections of the time without service are kept open: refused would be another case.
+            let mut held = Vec::new();
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else { std::thread::sleep(Duration::from_millis(5)); continue };
+                if served.load(std::sync::atomic::Ordering::SeqCst) { let _ = stream.write_all(&[0, 0, 0, 1, b'O']); }
+                held.push(stream);
+            }
+        });
+        agent.switch(1, &hash('1')).expect("the program starts and answers");
+        let main = agent.child.expect("a program");
+        let waited = Instant::now();
+        while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
+        assert!(agent.reloaded(main, Duration::from_secs(20)), "new workers and an answer are a reload");
+        serving.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!agent.reloaded(main, Duration::from_secs(3)), "a port that is bound and does not answer was taken for a reload");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        thread.join().expect("the port's thread");
+        end(&mut agent);
     }
 
     /// E-29, seen on the hosted runner with the filter (measured on the pinned Rspamd: its new workers are there 70 to

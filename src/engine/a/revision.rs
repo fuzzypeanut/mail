@@ -144,7 +144,7 @@ impl Binding {
     pub(super) async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool { self.stage_asked(program, number, hash, revision).await == Some(None) }
     /// What the agent answered to the staging: `None` if it was not reached, `Some(None)` if it holds the revision,
     /// `Some(Some(why))` if it refused it.
-    async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
+    pub(super) async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
         let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
         let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
         self.ask(program, &request, Duration::from_secs(120)).await.map(|answer| answer.refused)
