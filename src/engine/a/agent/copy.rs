@@ -78,8 +78,8 @@ impl Running {
 /// The other side of `JOIN`: this process hands its input and its output to the agent, and ends when the agent says so.
 pub fn join(name: &str) -> Result<(), String> {
     let wrong = |error: std::io::Error| error.to_string();
-    // The files themselves: the library's own standard output keeps what comes after the last line end, and the two
-    // stores would wait for each other.
+    // Read and written here and not with `std::io::copy`: that one splices, and a splice that waits for the socket keeps
+    // the store's pipe locked, so that the store can not read what is in it already and the two stores wait for ever.
     let (input, output) = (std::io::stdin().as_fd().try_clone_to_owned().map_err(wrong)?, std::io::stdout().as_fd().try_clone_to_owned().map_err(wrong)?);
     let socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name).map_err(wrong)?).map_err(wrong)?;
     let back = socket.try_clone().map_err(wrong)?;
