@@ -441,6 +441,19 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
         "revisions": {"active": revisions.active.map(|r| r.revision), "target": revisions.target.map(|r| r.revision)}}));
 }
 
+/// The run has one signing key and one database for every case, and a key is granted to one domain only: takes it back
+/// from the domain of an earlier case, by the layer's own path: the organization stops naming it, then the server's
+/// administrator withdraws the grant.
+async fn key_given_back(db: &PgPool, hosting: &Hosting<'_>, server: &AdmittedServer, key: &str) {
+    let earlier: Vec<(String, String, bool)> = sqlx::query_as("SELECT d.organization, d.name, d.removed_at IS NULL AND d.dkim_key IS NOT DISTINCT FROM g.key FROM hosting_dkim_grant g
+        JOIN hosted_domain d ON d.organization=g.organization AND d.id=g.domain_id WHERE g.key=$1").bind(key).fetch_all(db).await.expect("the key's grants");
+    for (of, name, named) in earlier {
+        let who = Admitted::synthetic(&of, Uuid::new_v4());
+        if named { hosting.dkim_set(&who, &name, None).await.expect("the earlier case's domain stops signing"); }
+        hosting.dkim_grant_withdraw(server, &of, &name, key).await.expect("the earlier case's grant is taken back");
+    }
+}
+
 /// The provider under which the operator of this run approves the engine's own store and submission as mail
 /// destinations of Mail's client (the egress document of `net::Policy`). Only this case uses it.
 const CLIENT_PROVIDER: &str = "engine-a-live";
@@ -603,6 +616,9 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     // A domain whose signing key the test resolver publishes: the peer verifies the signature against it.
     let (_, added) = hosting.domain_add(&who, DOMAIN).await.expect("the domain is added");
     let verified = hosting.domain_verify(&who, &DnsProof::synthetic(DOMAIN)).await.expect("the domain is verified");
+    let server = AdmittedServer::synthetic(organization, Uuid::new_v4());
+    key_given_back(&db, &hosting, &server, "example-test-2026").await;
+    hosting.dkim_grant(&server, organization, DOMAIN, "example-test-2026").await.expect("the server's administrator grants the key to the domain");
     let key = hosting.dkim_set(&who, DOMAIN, Some("example-test-2026")).await.expect("the key is named");
     let (mailbox, created) = hosting.mailbox_create(&who, ADDRESS, owner).await.expect("the mailbox is created");
     for (what, change) in [("domain.add", added), ("domain.verify", verified), ("dkim.set", key), ("mailbox.create", created)] {
