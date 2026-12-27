@@ -160,7 +160,12 @@ fn dated(path: &Path, seconds: i64) -> bool {
     let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }, libc::timespec { tv_sec: seconds as _, tv_nsec: 0 }];
     unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) == 0 }
 }
-fn clock_seconds() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64) }
+fn clock_seconds() -> i64 {
+    // The unit tests can hold the clock still, as a clock that is set back does for a while.
+    #[cfg(test)]
+    { let held = tests::CLOCK.load(std::sync::atomic::Ordering::SeqCst); if held != 0 { return held } }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
+}
 
 /// Runs one fixed command to its end, for at most a minute. Its output never leaves the workload: the error stream
 /// goes to the workload's own log, and only the exit code and, for a count, the number of lines are used.
@@ -291,6 +296,8 @@ fn monotonic_ms() -> u64 {
 const SETTLES_MS: u64 = 3_000;
 /// A lease with less than this left is over for the agent: the watcher may be ending the program already.
 const LEASE_MARGIN_MS: u64 = 50;
+/// How long the agent waits for the clock of the day to show the next second (`Agent::settled`).
+const CLOCK_WITHIN_MS: u64 = 1_200;
 
 /// How long a renewal or a switch lets the program run: `wire::LEASE_MS`, and nothing else in the agent that is
 /// built. Only the unit tests have another value, and only those about a lease that is over at a certain step of a
@@ -556,6 +563,9 @@ impl Agent {
     fn start(&mut self) -> bool {
         // A program is not started beside what is left of the one before: Postfix refuses to ("already running").
         while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
+        // The lease the program was to start under can be over by now (the wait above, or whatever came before): no
+        // program is started without one, not even for the moment the watcher would need to end it.
+        if self.watch.is_some() && !self.leased() { log(&format!("{} was not started: the lease it was to run under is over", self.program.name)); return false }
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
             Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.listens = false; self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
@@ -567,26 +577,35 @@ impl Agent {
     /// answered for before that, it is "running" and its revision "in force" while whoever acts on the answer is
     /// refused the connection. So before the agent answers anything about a program it started, it waits until the
     /// program takes a connection on its port, for at most `SETTLES_MS` since the start. After that time the agent
-    /// answers as it finds the program, and says in its log that the port was not seen open. The wait is made on the
+    /// stops the program, which is alive and not at work, and answers that it does not run (false). The wait is made on the
     /// agent's one thread of work, as the wait of a reload is: requests that arrive meanwhile hold their places.
-    fn listening(&mut self) {
-        let (Some(child), Some(port), false) = (self.child, self.program.ready, self.listens) else { return };
+    fn listening(&mut self) -> bool {
+        let (Some(child), Some(port), false) = (self.child, self.program.ready, self.listens) else { return true };
         loop {
-            if !runs(child) { return }
+            if !runs(child) { return true }
             if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
                 log(&format!("{} took a connection on port {port} {} ms after its start", self.program.name, monotonic_ms().saturating_sub(self.started)));
                 break
             }
-            if monotonic_ms() >= self.started + SETTLES_MS { log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start", self.program.name)); break }
+            if monotonic_ms() >= self.started + SETTLES_MS {
+                // Alive and not at work: it is not answered for as running, and it is not left running unanswered for.
+                log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start: it was stopped, and starts again when its lease is renewed", self.program.name));
+                (self.child, self.loaded) = (None, None);
+                ended(child, 0);
+                unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+                self.tell();
+                return false
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         self.listens = true;
+        true
     }
 
     /// Whether the program that was just started is still there once it had its time to show otherwise: until it
     /// takes a connection on its port, or, for a program without one, half a second.
     fn took(&mut self) -> bool {
-        if self.program.ready.is_some() { self.listening() } else { std::thread::sleep(Duration::from_millis(500)) }
+        if self.program.ready.is_some() { if !self.listening() { return false } } else { std::thread::sleep(Duration::from_millis(500)) }
         !self.reap()
     }
 
@@ -711,6 +730,8 @@ impl Agent {
         if !wire::is_hash(hash) { return Err(Why::Malformed) }
         self.lapsed();
         self.offered = began + lease_ms();
+        // A switch that waited until the lease it brings was over gives none: nothing is moved and nothing started.
+        if self.offered <= monotonic_ms() + LEASE_MARGIN_MS { return Err(Why::NotInForce) }
         let directory = self.directory((revision, hash));
         let name = PathBuf::from(directory.file_name().ok_or(Why::Malformed)?);
         let named = self.named(name.to_str().ok_or(Why::Malformed)?).filter(|_| revision > 0).ok_or(Why::NotStaged)?;
@@ -852,8 +873,19 @@ impl Agent {
         let Some(adds) = self.only_adds(&old, &new) else { return false };
         if !self.point(Some(name)) { return false }
         if !adds { if let Some(listed) = self.program.anew { return self.anew(listed) } }
-        let moved = seconds();
-        while seconds() <= moved { std::thread::sleep(Duration::from_millis(10)); }
+        // The next second is at most a second away, by the clock that can not be set (the one the lease runs on). A
+        // clock of the day that does not get there in that time was set back, and is not waited for: the agent would
+        // hold its work, and the renewals with it, until the lease is over. The link has moved; the processes that
+        // keep what they read are ended instead, as for a revision that takes something away, and where there are
+        // none the program is made to read the revision.
+        let (moved, began) = (seconds(), monotonic_ms());
+        while seconds() <= moved {
+            if monotonic_ms() >= began + CLOCK_WITHIN_MS {
+                log(&format!("the clock did not reach the next second within {CLOCK_WITHIN_MS} ms: {} is not left to see the files by their time", self.program.name));
+                return self.program.anew.is_some_and(|listed| self.anew(listed))
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_millis(20));
         true
     }
@@ -967,8 +999,9 @@ impl Agent {
         self.lapsed();
         let mut renewed = None;
         if let Request::Renew { revision, hash } = &request { renewed = Some(self.renew(*revision, hash, began)); }
-        // Whatever is answered now about a program that was just started is answered once it takes connections.
-        self.listening();
+        // Whatever is answered now about a program that was just started is answered once it takes connections. One
+        // that a renewal started and that took none was stopped: the renewal did not put it to work.
+        if !self.listening() && renewed == Some(Ok(())) { renewed = Some(Err(Why::NotLoaded)); }
         let (mut sessions, mut sign_in, mut queued) = (None, None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
@@ -1239,6 +1272,11 @@ mod tests {
     fn one() -> std::sync::MutexGuard<'static, ()> { ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
     /// The lease of the agents of these tests: `wire::LEASE_MS` unless a test holds a `Long`.
     pub(super) static LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wire::LEASE_MS);
+    /// The second the clock of the day shows to the agents of these tests while one holds it still; 0: the real one.
+    pub(super) static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    struct Held;
+    fn held() -> Held { CLOCK.store(clock_seconds(), std::sync::atomic::Ordering::SeqCst); Held }
+    impl Drop for Held { fn drop(&mut self) { CLOCK.store(0, std::sync::atomic::Ordering::SeqCst); } }
     /// A longer lease, for a test in which something must happen before the lease is over and something else after:
     /// held under `one()`, so no other agent of these tests runs with it, and the usual lease is back when it is dropped.
     struct Long(u64);
@@ -1336,8 +1374,8 @@ mod tests {
     }
 
     /// A program with a port is answered for only once it takes a connection there: the switch that starts it, and
-    /// a report that follows a start by a renewal. One that never opens its port is answered for after the settle
-    /// time, as it is found. One that ends before it listens is not reported as started.
+    /// a report that follows a start by a renewal. One that never opens its port is stopped after the settle time
+    /// and not answered for. One that ends before it listens is not reported as started.
     #[test]
     fn a_started_program_is_answered_for_when_it_takes_connections() {
         let _one = one();
@@ -1371,13 +1409,21 @@ mod tests {
         assert!(answer.refused.is_none() && answer.state.running && answer.state.leased, "{answer:?}");
         assert!(took >= Duration::from_millis(550) && took < Duration::from_millis(SETTLES_MS - 500), "the renewal that started the program was answered after {took:?}; the port opened after 600 ms");
         port.join().expect("the port's thread");
-        // The port never opens: answered after the settle time, as the program is found.
+        // The port never opens (review of pull request 55): the program is alive and not at work. After the settle
+        // time it is stopped, the renewal that started it is refused, and nothing is reported as running or loaded.
         stopped(&mut agent);
         agent.loaded = None;
         let began = Instant::now();
         let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
         let took = began.elapsed();
-        assert!(answer.state.running && took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert!(took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert_eq!((answer.refused, answer.state.running, numbers(&answer.state)), (Some(Why::NotLoaded), false, (None, Some(1))), "a program that never opened its port was answered for: {answer:?}");
+        assert!(agent.child.is_none() && !agent.listens);
+        // The same for the switch that starts it: not loaded, and the link is back where it was.
+        let (second, other) = files(&[("main.conf", "a = 2\n")]);
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        assert_eq!(agent.switch(2, &hash('2')), Err(Why::NotLoaded), "a switch that started a program which never opened its port succeeded");
+        assert_eq!((agent.child, agent.state().running, numbers(&agent.state())), (None, false, (None, Some(1))));
         end(&mut agent);
         // A program that ends before it listens is not answered for as started.
         let mut agent = volume_of(&ENDS_FIRST);
@@ -1409,6 +1455,83 @@ mod tests {
             }
             assert!(agent.intact(&agent.named(&format!("1-{}", hash('1'))).expect("the revision")), "a file's time is no part of what makes a revision whole");
             let _ = fs::remove_dir_all(&agent.root);
+        }
+    }
+
+    /// Review of pull request 51. A switch gives a lease from the moment the agent took its connection. One that
+    /// waited until that lease was over moves nothing and starts nothing, whether a program runs or not and whether
+    /// the link would move or not; and a program is not started when the lease ran out while the agent waited for
+    /// what was left of the program before.
+    #[test]
+    fn a_switch_whose_lease_is_over_starts_nothing() {
+        let _one = one();
+        const LATE: Program = Program { name: "late", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, given: None, told: &[], anew: None, cools: false };
+        let lease = long(LONG);
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&LATE);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        // No program and no link yet: a switch that is a lease old starts none.
+        assert_eq!(agent.switch_at(1, &hash('1'), monotonic_ms() - lease.0), Err(Why::NotInForce));
+        assert_eq!((agent.child, agent.reads, numbers(&agent.state())), (None, 0, (None, None)));
+        agent.switch_at(1, &hash('1'), monotonic_ms()).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // The program runs: a switch that is a lease old does not move the link, and gives the program no lease.
+        let until = agent.until;
+        assert_eq!(agent.switch_at(2, &hash('2'), monotonic_ms() - lease.0), Err(Why::NotInForce));
+        assert_eq!((agent.child, agent.until, agent.reads, numbers(&agent.state())), (Some(main), until, 1, (Some(1), Some(1))));
+        // The program is down (its lease was over): neither the revision in force, where no link would move, nor another one starts it.
+        stopped(&mut agent);
+        agent.loaded = None;
+        for (revision, byte) in [(1, '1'), (2, '2')] {
+            assert_eq!(agent.switch_at(revision, &hash(byte), monotonic_ms() - lease.0), Err(Why::NotInForce));
+            assert_eq!((agent.child, agent.reads, numbers(&agent.state())), (None, 1, (None, Some(1))));
+        }
+        // The lease runs out while the agent waits for what is left of the program before: 2 seconds of it are left
+        // when the switch begins, and the wait is 4 seconds. The link goes back and nothing was started.
+        let began = monotonic_ms();
+        agent.clear = began + 4_000;
+        assert_eq!(agent.switch_at(2, &hash('2'), began + 2_000 - lease.0), Err(Why::NotLoaded));
+        assert!(monotonic_ms() >= began + 4_000, "the agent did not wait for the program before to be gone");
+        assert_eq!((agent.child, agent.reads, agent.state().running, numbers(&agent.state())), (None, 1, false, (None, Some(1))));
+        // A switch in time starts it.
+        agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        assert_eq!((agent.child.is_some(), agent.reads, numbers(&agent.state())), (true, 2, (Some(2), Some(2))));
+        end(&mut agent);
+    }
+
+    /// Review of pull request 55. A revision that only adds to files read at each use is answered in the second after
+    /// the link moved. With a clock of the day that does not get there (it was set back) the agent does not wait on:
+    /// after 1.2 seconds it ends the processes that keep what they read and answers, or, for a program that has
+    /// none, makes it read the revision. Either way the revision is in force and the program was not stopped.
+    #[test]
+    fn a_clock_that_was_set_back_does_not_hold_a_revision_that_only_adds() {
+        let _one = one();
+        const KEPT: Program = Program { name: "kept", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-kept/current/kept/main.conf"]), ready: None, given: None,
+            told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-kept/listed"]), cools: false };
+        const BARE: Program = Program { name: "bare", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-bare/current/bare/main.conf"]), ready: None, given: None,
+            told: &["main.conf"], anew: None, cools: false };
+        let stage = |agent: &Agent, revision: u64, byte: char, accounts: &str| { let (next, part) = files(&[("main.conf", "a = 1\n"), ("accounts", accounts)]); agent.stage(revision, &hash(byte), &part, &next).expect("staged"); };
+        for (program, reads) in [(&KEPT, 1), (&BARE, 2)] {
+            let mut agent = volume_of(program);
+            stage(&agent, 1, '1', "olivia\n");
+            agent.switch(1, &hash('1')).expect("the program starts with the first revision");
+            let main = agent.child.expect("a program");
+            let mut keeper = Command::new("sleep").arg("600").spawn().expect("a process that keeps what it read");
+            fs::write(agent.root.join("listed"), format!("name\tpid\nkept\t{}\n", keeper.id())).expect("the list");
+            stage(&agent, 2, '2', "olivia\nnoah\n");
+            let (clock, began) = (held(), Instant::now());
+            agent.switch(2, &hash('2')).expect("in force although the clock stands still");
+            let took = began.elapsed();
+            drop(clock);
+            assert!(took >= Duration::from_millis(CLOCK_WITHIN_MS) && took < Duration::from_millis(CLOCK_WITHIN_MS + 1_500), "{}: answered after {took:?}", program.name);
+            assert_eq!((agent.child, agent.reads, numbers(&agent.state()), agent.state().running), (Some(main), reads, (Some(2), Some(2)), true), "{}", program.name);
+            assert_eq!(gone(keeper.id()), program.anew.is_some(), "{}", program.name);
+            let _ = keeper.kill();
+            let _ = keeper.wait();
+            end(&mut agent);
         }
     }
 

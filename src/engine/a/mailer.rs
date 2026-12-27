@@ -52,14 +52,35 @@ pub struct SignedIn<'a> { pub tls: &'a Arc<ClientConfig>, pub server: &'a str, p
 #[derive(Debug, Default)]
 pub struct Sent { pub sign_in: Option<Reply>, pub sender: Option<Reply>, pub recipients: Vec<Reply>, pub data: Option<Reply> }
 
+/// Which step of a session is being waited for. Whoever gives up on a session, or is told that it failed, can say
+/// where it stood: a transport that takes the connection and never greets, one that does not answer the end of the
+/// message (its filter does not answer it), and one that is not there are three different faults.
+#[derive(Default)]
+pub struct Step(std::sync::atomic::AtomicUsize);
+impl Step {
+    const NAMES: [&'static str; 8] = ["the connection", "the greeting", "EHLO", "TLS and the sign-in", "MAIL", "RCPT", "DATA", "the end of the message"];
+    fn at(&self, step: usize) { self.0.store(step, std::sync::atomic::Ordering::Relaxed) }
+    pub fn name(&self) -> &'static str { Self::NAMES[self.0.load(std::sync::atomic::Ordering::Relaxed).min(Self::NAMES.len() - 1)] }
+}
+
 /// One SMTP session with one message. With `member` the session is the submission of a signed-in member: STARTTLS and
 /// sign-in first. The sender and the recipients must be `path`s; the caller checks.
 pub async fn send(host: &str, port: u16, member: Option<SignedIn<'_>>, greeting: &str, sender: Option<&str>, recipients: &[&str], message: &[u8]) -> io::Result<Sent> {
+    send_noting(host, port, member, greeting, sender, recipients, message, &Step::default()).await
+}
+
+/// `send`, noting in `step` what the session waits for.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_noting(host: &str, port: u16, member: Option<SignedIn<'_>>, greeting: &str, sender: Option<&str>, recipients: &[&str], message: &[u8], step: &Step) -> io::Result<Sent> {
     if !sender.is_none_or(path) || !recipients.iter().all(|recipient| path(recipient)) || !path(greeting) { return Err(other("not a path")) }
     let mut stream: Buffered = BufStream::new(Box::new(TcpStream::connect((host, port)).await?));
     let mut sent = Sent::default();
-    if reply(&mut stream).await?.code != 220 || !command(&mut stream, &format!("EHLO {greeting}")).await?.positive() { return Err(other("the transport did not greet")) }
+    step.at(1);
+    if reply(&mut stream).await?.code != 220 { return Err(other("the transport did not greet")) }
+    step.at(2);
+    if !command(&mut stream, &format!("EHLO {greeting}")).await?.positive() { return Err(other("the transport did not greet")) }
     if let Some(member) = member {
+        step.at(3);
         if command(&mut stream, "STARTTLS").await?.code != 220 { return Err(other("the transport offers no TLS")) }
         let secured = TlsConnector::from(member.tls.clone()).connect(name(member.server)?, stream.into_inner()).await?;
         stream = BufStream::new(Box::new(secured));
@@ -68,12 +89,15 @@ pub async fn send(host: &str, port: u16, member: Option<SignedIn<'_>>, greeting:
         let answer = command(&mut stream, &format!("AUTH PLAIN {plain}")).await?;
         if answer.code != 235 { sent.sign_in = Some(answer); let _ = command(&mut stream, "QUIT").await; return Ok(sent) }
     }
+    step.at(4);
     let from = command(&mut stream, &format!("MAIL FROM:<{}>", sender.unwrap_or_default())).await?;
     let accepted = from.positive();
     sent.sender = Some(from);
     if accepted {
+        step.at(5);
         for recipient in recipients { sent.recipients.push(command(&mut stream, &format!("RCPT TO:<{recipient}>")).await?); }
         if sent.recipients.iter().any(Reply::positive) {
+            step.at(6);
             let ready = command(&mut stream, "DATA").await?;
             if ready.code == 354 {
                 let mut body = Vec::with_capacity(message.len() + 16);
@@ -83,6 +107,7 @@ pub async fn send(host: &str, port: u16, member: Option<SignedIn<'_>>, greeting:
                 }
                 if !body.ends_with(b"\r\n") { body.extend_from_slice(b"\r\n") }
                 body.extend_from_slice(b".\r\n");
+                step.at(7);
                 stream.write_all(&body).await?;
                 stream.flush().await?;
                 sent.data = Some(reply(&mut stream).await?);
@@ -198,4 +223,45 @@ fn header(block: &[u8], wanted: &str) -> Option<String> {
         let (field, value) = line.split_once(':')?;
         field.eq_ignore_ascii_case(wanted).then(|| value.trim().to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A transport that answers the first `answers` lines of a session and then says nothing more, keeping the
+    /// connection open. With none it does not even greet.
+    fn silent_after(answers: usize) -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a session");
+            let mut lines = BufReader::new(stream.try_clone().expect("the session, to read"));
+            let script = ["220 test ESMTP", "250 test", "250 2.1.0 Ok", "250 2.1.5 Ok", "354 End data with <CR><LF>.<CR><LF>"];
+            for (number, answer) in script.iter().take(answers).enumerate() {
+                if number > 0 { let mut line = String::new(); let _ = lines.read_line(&mut line); }
+                let _ = stream.write_all(format!("{answer}\r\n").as_bytes());
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        port
+    }
+
+    /// The hosted failure of the integration branch at 67a0229: one hand-over ended as unavailable after a minute and
+    /// nothing said what the session had waited for. A session that is given up on names the step it stood at.
+    #[tokio::test]
+    async fn a_session_that_is_given_up_on_says_what_it_waited_for() {
+        for (answers, waited_for) in [(0, "the greeting"), (1, "EHLO"), (2, "MAIL"), (3, "RCPT"), (4, "DATA"), (5, "the end of the message")] {
+            let (port, step) = (silent_after(answers), Step::default());
+            let session = send_noting("127.0.0.1", port, None, "mail.test", Some("peer@peer.test"), &["olivia@first.test"], b"Subject: a\r\n\r\nb\r\n", &step);
+            assert!(tokio::time::timeout(Duration::from_millis(700), session).await.is_err(), "a transport that stopped answering after {answers} lines was not waited for");
+            assert_eq!(step.name(), waited_for, "after {answers} answers");
+        }
+        // Nobody listens: the connection is what failed.
+        let port = { let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port"); listener.local_addr().expect("its address").port() };
+        let step = Step::default();
+        assert!(send_noting("127.0.0.1", port, None, "mail.test", Some("peer@peer.test"), &["olivia@first.test"], b"a\r\n", &step).await.is_err());
+        assert_eq!(step.name(), "the connection");
+    }
 }
