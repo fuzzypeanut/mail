@@ -345,7 +345,7 @@ class Rendered(unittest.TestCase):
         self.assert_refused(conf, 'lua = "$RULESDIR/rspamd.lua";\n', "uses the variable $RULESDIR/rspamd.lua")
         self.assert_refused(conf, 'lua = "/usr/share/rspamd/rules/rspamd.lua";\n', "rspamd:option:lua, " + outside)
         # The module that runs content rules is on for the test pattern's rule alone, which is taken word for word.
-        rule = "\n".join(engine_allow_list.engine_rendered.TEST_RULE) + "\n"
+        rule = "\n".join(allow_list.engine_rendered.TEST_RULE) + "\n"
         self.assertIn(rule, (FIXTURES / "two-organizations/expected" / conf).read_text())
         together, other = "the module regexp and the test pattern's rule are there only together", "rspamd:module-option:regexp."
         self.assert_refused(conf, lambda t: t.replace(rule, ""), together)
