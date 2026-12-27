@@ -107,7 +107,8 @@ Otherwise, for example a refusal followed only by attempts without an answer, th
 line says `INCONCLUSIVE` and why, a bound target fails E-16 on the sign-in, and for the oracle it is named in the
 observation and does not fail. The comparison decides this from the recorded numbers (sign-ins without an answer
 after the refusal, the time of the last answer, the end of the observation); a case without them fails for every
-target. The oracle is inconclusive whenever a held attempt outlasts its 6 seconds, as after `revoke` on 2026-12-26.
+target. The oracle is inconclusive whenever a held attempt outlasts its 6 seconds: on 2026-12-26 after `revoke` in one
+run and after `disable` in another.
 
 **The 5 seconds start when the verb is invoked, not when it returns.** The adapter has no way to say at which instant
 the change was durably committed, so the earliest instant it can have been is used. A verb that stalls for 30
