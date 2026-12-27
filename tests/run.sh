@@ -722,10 +722,17 @@ sleep 6
 expect 'the refusal once it can be audited' "$(submission_row 'Authority scheduled' "status || ' ' || error_code")" 'failed SEND_NOT_PERMITTED'
 echo 'PASS a refusal and its audit entry are recorded together or not at all'
 run_phase authority_revoked
+# The delivery is held at the relay, before its body, until the gate is opened: so the authorization is expired while
+# the delivery is under way whatever the time this takes, and not within the seconds of a fixed delay (which a slow
+# machine outlasts: the message then goes out before the expiry, rightly, and this check fails without a fault).
 run_phase authority_expiring
-as_owner <<'SQL'
+expect 'the delivery that is held while its authorization expires' "$(as_owner <<'SQL'
 UPDATE actor_access x SET authorized_at=clock_timestamp() - interval '31 days' FROM submission s WHERE s.subject='Authority expiring' AND x.actor=s.actor;
+SELECT status || ' ' || phase || ' ' || (SELECT count(*) FROM actor_access x WHERE x.actor=s.actor AND x.authorized_at < clock_timestamp() - interval '30 days')
+    FROM submission s WHERE s.subject='Authority expiring';
 SQL
+)" 'sending connecting 1'
+run_phase authority_passed
 sleep 12
 expect 'a message whose authorization expired during its delivery' "$(submission_row 'Authority expiring' "status || ' ' || attempts || ' ' || phase")" 'queued 0 none'
 run_phase authority_resumed
