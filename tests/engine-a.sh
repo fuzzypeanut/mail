@@ -8,7 +8,9 @@
 #                                      profile as the runtime reports it
 #   bash tests/engine-a.sh --measure   also measures Postfix with each of its five capabilities removed (about 3 minutes)
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
-#                                      smoke cases there, with test-only pods and policies (tests/engine-a/helm.sh)
+#                                      smoke cases there, with test-only pods and policies, the hardening profile
+#                                      against the pods, and revisions over the control link with each agent
+#                                      stopped and killed in turn (tests/engine-a/helm.sh)
 #   bash tests/engine-a.sh --helm-only  the K3s leg without the cases on Compose: the rendering and the start of the harness, then
 #                                      the chart on the K3s node, then the isolation check. With the first form in
 #                                      another run it covers what --helm covers in one (CI: the jobs engine and engine-k3s)
@@ -329,10 +331,11 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$ENGINE_A_EVIDENCE/"
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
+  [ ! -f "$work/state/out/profile-k3s/profile.json" ] || cp "$work/state/out/profile-k3s/profile.json" "$ENGINE_A_EVIDENCE/profile-k3s.json"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
 if [ -n "$only" ]; then
-  echo "PASS the Engine A harness, the K3s leg alone: the 11 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+  echo "PASS the Engine A harness, the K3s leg alone: the 12 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
 else
-  echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+  echo "PASS the Engine A harness: 12 smoke cases on Compose${helm:+ and the same 12 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
 fi

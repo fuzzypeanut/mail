@@ -5,7 +5,8 @@ usage: python -I -B test_harness.py
 import base64, contextlib, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import dkim, dns, tool
+sys.path.insert(0, str(HERE.parents[1] / "tools/engine"))
+import definitions, dkim, dns, revise, tool
 
 ZONE = {"zones": ["example.test", "peer.test", "unreachable.test"], "failing": ["unreachable.test"], "records": {
     "unreachable.test": {"TXT": ["v=spf1 -all"]},
@@ -201,6 +202,249 @@ class Revision(unittest.TestCase):
             with self.assertRaises(SystemExit) as refused:
                 self.links(profile=profile)
             self.assertTrue(str(refused.exception).startswith("FAIL "))
+
+
+FIXTURE = HERE.parent / "engine/render-fixtures/two-organizations/expected"
+
+
+class Revise(unittest.TestCase):
+    def test_the_hash_of_the_fixture_is_the_one_the_renderer_recorded(self):
+        self.assertEqual(revise.whole(revise.read(FIXTURE)), (FIXTURE / "revision.sha256").read_text().strip())
+
+    def test_each_change_makes_another_revision_and_only_the_parts_it_names(self):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work)
+        base = revise.read(FIXTURE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            revise.make(FIXTURE, work + "/other", "comment")
+            revise.make(FIXTURE, work + "/refused", "refused")
+        other, refused = revise.read(work + "/other"), revise.read(work + "/refused")
+        self.assertEqual([p for p in revise.PROGRAMS if revise.digest(other[p]) != revise.digest(base[p])], list(revise.PROGRAMS))
+        self.assertEqual([p for p in revise.PROGRAMS if revise.digest(refused[p]) != revise.digest(base[p])], ["dovecot"])
+        self.assertIn(b"auth_allow_cleartext = perhaps\n", dict(refused["dovecot"])["dovecot.conf"])
+        self.assertEqual(pathlib.Path(work, "other/revision.sha256").read_text().strip(), revise.whole(other))
+        self.assertEqual(len({revise.whole(base), revise.whole(other), revise.whole(refused)}), 3)
+        with self.assertRaises(SystemExit):
+            revise.make(work + "/refused", work + "/twice", "refused")   # the line is no longer there
+
+
+class Agents:
+    """What revise.py is answered, without a network: the answers of src/engine/a/agent/main.rs to a report, a stage,
+    a discard, a switch and a renewal, as far as revise.py reads them. No timing: a lease is there or it is not."""
+
+    def __init__(self, parts, name):
+        self.state = {program: {"protocol": 3, "program": program, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
+                                "current": {"revision": 0, "hash": name, "part": revise.digest(parts[program])}} for program in revise.PROGRAMS}
+        for state in self.state.values():
+            state["loaded"] = dict(state["current"])
+        self.silent, self.refuses, self.asked = set(), {}, []
+
+    def stop(self, program):
+        self.state[program].update(running=False, leased=False, loaded=None)
+
+    def ask(self, program, request):
+        self.asked.append((program, request["verb"]))
+        if program in self.silent:
+            return None
+        state, refused = self.state[program], None
+        named = {key: request.get(key) for key in ("revision", "hash")}
+        held = [found for found in state["staged"] if {key: found[key] for key in named} == named]
+        if request["verb"] == "stage":
+            part = revise.digest((file["path"], base64.b64decode(file["content"])) for file in request["files"])
+            if part != request["part"]:
+                refused = "hash-mismatch"
+            elif program in self.refuses:
+                refused = self.refuses[program]
+            elif not held and {key: state["current"][key] for key in named} != named:
+                state["staged"].append(dict(named, part=part))
+        elif request["verb"] == "discard":
+            if not held:
+                refused = "not-staged"
+            else:
+                state["staged"].remove(held[0])
+        elif request["verb"] == "switch":
+            if not held:
+                refused = "not-staged"
+            else:
+                state["staged"].remove(held[0])
+                state["staged"].append(state["current"])
+                state.update(current=held[0], loaded=dict(held[0]), running=True, leased=True)
+        elif request["verb"] == "renew":
+            if {key: state["current"][key] for key in named} != named:
+                refused = "not-in-force"
+            else:
+                state.update(loaded=dict(state["current"]), running=True, leased=True)
+        return json.loads(json.dumps({"refused": refused, "state": state}))
+
+
+class ReviseLink(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work)
+        with contextlib.redirect_stdout(io.StringIO()):
+            revise.make(FIXTURE, self.work + "/other", "comment")
+            revise.make(FIXTURE, self.work + "/refused", "refused")
+        self.agents = Agents(revise.read(FIXTURE), revise.whole(revise.read(FIXTURE)))
+        init, ask, within = revise.Link.__init__, revise.Link.ask, revise.RUNS_WITHIN
+        self.addCleanup(lambda: (setattr(revise.Link, "__init__", init), setattr(revise.Link, "ask", ask), setattr(revise, "RUNS_WITHIN", within)))
+        revise.RUNS_WITHIN = 0   # the stand-in has no clock: what it reports is judged at once
+        revise.Link.__init__ = lambda link, keys, hosts: setattr(link, "hosts", [(host, host) for host in hosts])
+        revise.Link.ask = lambda link, program, request: self.agents.ask(program, request)
+
+    def run_it(self, *arguments):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                revise.main(["revise.py", "/keys"] + [str(argument) for argument in arguments])
+            except SystemExit as refused:
+                return out.getvalue() + str(refused)
+        return out.getvalue()
+
+    def test_a_revision_is_staged_switched_and_held(self):
+        other = self.work + "/other"
+        self.assertNotIn("FAIL", self.run_it("holds", 0, FIXTURE, "running", *revise.PROGRAMS))
+        self.assertIn("FAIL", self.run_it("holds", 2, other, "any", *revise.PROGRAMS))
+        self.assertNotIn("FAIL", self.run_it("stage", 2, other, *revise.PROGRAMS))
+        self.assertNotIn("FAIL", self.run_it("holds", 0, FIXTURE, "running", *revise.PROGRAMS))   # staging puts nothing in force
+        # The store's agent is stopped where it stands: the other two switch, it gives no answer and is asked last.
+        self.agents.silent.add("dovecot")
+        self.assertNotIn("FAIL", self.run_it("switch", 2, other, "--unanswered", "dovecot", *revise.PROGRAMS))
+        self.assertEqual(self.agents.asked[-1], ("dovecot", "switch"))
+        self.assertIn("FAIL", self.run_it("switch", 2, other, "--unanswered", "postfix", "postfix", "rspamd"))   # it answers
+        self.agents.silent.clear()
+        self.agents.stop("dovecot")
+        self.assertNotIn("FAIL", self.run_it("holds", 0, FIXTURE, "idle", "dovecot"))
+        self.assertIn("FAIL", self.run_it("holds", 0, FIXTURE, "running", "dovecot"))
+        self.assertIn("FAIL", self.run_it("holds", 0, FIXTURE, "idle", "postfix"))
+        self.assertNotIn("FAIL", self.run_it("holds", 2, other, "any", "postfix", "rspamd"))
+        # Mail renews the one revision it puts in force: refused where the one before is in force, and nothing runs there.
+        self.agents.stop("postfix")
+        self.assertNotIn("FAIL", self.run_it("renew", 2, other, "--refused", "dovecot=not-in-force", *revise.PROGRAMS))
+        self.assertTrue(self.agents.state["postfix"]["running"] and not self.agents.state["dovecot"]["running"])
+        self.assertIn("FAIL", self.run_it("renew", 2, other, "--refused", "rspamd=not-in-force", *revise.PROGRAMS))
+        # Pushed again: staged where it is not, switched where another is in force, renewed where it is.
+        self.agents.asked.clear()
+        self.assertNotIn("FAIL", self.run_it("stage", 2, other, *revise.PROGRAMS))
+        self.assertNotIn("FAIL", self.run_it("switch", 2, other, *revise.PROGRAMS))
+        self.assertEqual([asked for asked in self.agents.asked if asked[1] in ("switch", "renew")], [("postfix", "renew"), ("dovecot", "switch"), ("rspamd", "renew")])
+        self.assertNotIn("FAIL", self.run_it("holds", 2, other, "running", *revise.PROGRAMS))
+
+    def test_a_refused_revision_must_leave_every_report_as_it_was(self):
+        refused = self.work + "/refused"
+        self.agents.refuses["dovecot"] = "check-refused"
+        before = json.dumps(self.agents.state, sort_keys=True)
+        out = self.run_it("stage", 1, refused, "--refused", "dovecot=check-refused", *revise.PROGRAMS)
+        self.assertNotIn("FAIL", out)
+        self.assertEqual(out.count(": not-staged"), 3)
+        self.assertEqual(json.dumps(self.agents.state, sort_keys=True), before)
+        # Refused for another reason, by another program, or not at all: each is a failure.
+        self.assertIn("FAIL", self.run_it("stage", 1, refused, "--refused", "dovecot=unsafe", *revise.PROGRAMS))
+        self.assertIn("FAIL", self.run_it("stage", 1, refused, "--refused", "postfix=check-refused", *revise.PROGRAMS))
+        self.agents.refuses.clear()
+        self.assertIn("FAIL", self.run_it("stage", 1, refused, "--refused", "dovecot=check-refused", *revise.PROGRAMS))
+        # And a stage that is to be taken fails when an agent refuses it.
+        self.agents.refuses["rspamd"] = "check-refused"
+        self.assertIn("rspamd did not stage revision 3: check-refused", self.run_it("stage", 3, self.work + "/other", *revise.PROGRAMS))
+
+
+class PodProfile(unittest.TestCase):
+    """tool.py profile-k3s against the pods the generated chart describes, as an API server gives them back."""
+    STATUS = {"postfix": "Uid:\t0\t0\t0\t0\nCapEff:\t00000000000000cb\nCapBnd:\t00000000000000cb\nNoNewPrivs:\t1\nSeccomp:\t2\n",
+              "dovecot": "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n",
+              "rspamd": "Uid:\t11333\t11333\t11333\t11333\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n"}
+    PROCESSES = {"postfix": "0 fp-mail-engine-\n0 fp-mail-engine-\n0 postfix-script\n0 master\n995 qmgr\n995 pickup\n",
+                 "dovecot": "1000 fp-mail-engine-\n1000 dovecot\n1000 anvil\n", "rspamd": "11333 fp-mail-engine-\n11333 rspamd\n"}
+
+    def read(self, change=None, profile=None):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work)
+        root = pathlib.Path(work, "root")
+        (root / "deploy/engine-a").mkdir(parents=True)
+        recorded = json.loads((HERE.parents[1] / "deploy/engine-a/hardening.json").read_text())
+        references = {name: "registry.test/%s@sha256:%s" % (name, "0" * 64) for name in list(tool.PROGRAMS) + [definitions.AGENT]}
+        pods, files = [], {}
+        for document in definitions.manifests(recorded, references):
+            if document["kind"] != "StatefulSet":
+                continue
+            program = document["spec"]["template"]["spec"]["containers"][0]["name"]
+            pod = json.loads(json.dumps({"metadata": {"name": document["metadata"]["name"] + "-0"}, "spec": document["spec"]["template"]["spec"]}))
+            # As the API gives quantities back.
+            limits = pod["spec"]["containers"][0]["resources"]["limits"]
+            limits.update(cpu={"1000m": "1"}.get(limits["cpu"], limits["cpu"]), memory={"1024Mi": "1Gi"}.get(limits["memory"], limits["memory"]))
+            pods.append(pod)
+            lines = ["1 0 0:1 / / ro,relatime - overlay overlay rw"]
+            for mount in pod["spec"]["containers"][0]["volumeMounts"]:
+                lines.append("2 1 0:2 / %s %s,relatime - tmpfs tmpfs rw" % (mount["mountPath"], "ro" if mount["readOnly"] else "rw"))
+            files[program] = {"status": self.STATUS[program], "processes": self.PROCESSES[program], "mountinfo": "\n".join(lines) + "\n"}
+        if profile:
+            profile(recorded["workloads"])
+        (root / "deploy/engine-a/hardening.json").write_text(json.dumps(recorded))
+        if change:
+            change({pod["spec"]["containers"][0]["name"]: pod for pod in pods}, files)
+        for program, kinds in files.items():
+            for kind, content in kinds.items():
+                pathlib.Path(work, "%s.%s" % (program, kind)).write_text(content)
+        stdin = sys.stdin
+        sys.stdin = io.StringIO(json.dumps({"items": pods}))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                try:
+                    tool.profile_k3s(str(root), work)
+                except SystemExit as refused:
+                    return out.getvalue() + str(refused)
+        finally:
+            sys.stdin = stdin
+        return out.getvalue()
+
+    def test_the_pods_of_the_generated_chart_are_the_profile(self):
+        out = self.read()
+        self.assertNotIn("ERROR", out)
+        self.assertIn("PASS the three pods are under the recorded hardening profile", out)
+        self.assertIn("MEASURED postfix on K3s: user 0:0, volume group 995, process users [0, 995], root processes fp-mail-engine-,master,postfix-script, read-only root True, "
+                      "capabilities in force CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID", out)
+        self.assertIn("exceptions postfix-capabilities, postfix-root-parent", out)
+        self.assertIn("MEASURED dovecot on K3s: user 1000:1000, volume group 1000, process users [1000], root processes none, read-only root True, capabilities in force none", out)
+
+    def test_a_pod_that_is_looser_than_the_profile_is_refused(self):
+        def container(pods, program):
+            return pods[program]["spec"]["containers"][0]
+        for name, change in {
+            "capabilities_added": lambda pods, files: container(pods, "dovecot")["securityContext"]["capabilities"].update(add=["SYS_CHROOT"]),
+            "capabilities_dropped": lambda pods, files: container(pods, "rspamd")["securityContext"]["capabilities"].update(drop=[]),
+            "read_only_root": lambda pods, files: container(pods, "postfix")["securityContext"].update(readOnlyRootFilesystem=False),
+            "privileged": lambda pods, files: container(pods, "postfix")["securityContext"].update(privileged=True),
+            "privilege_escalation": lambda pods, files: container(pods, "rspamd")["securityContext"].update(allowPrivilegeEscalation=True),
+            "container_settings": lambda pods, files: container(pods, "dovecot")["securityContext"].update(runAsUser=0),
+            "user": lambda pods, files: pods["dovecot"]["spec"]["securityContext"].update(runAsUser=0),
+            "run_as_non_root": lambda pods, files: pods["rspamd"]["spec"]["securityContext"].update(runAsNonRoot=False),
+            "seccomp_profile": lambda pods, files: pods["rspamd"]["spec"]["securityContext"].update(seccompProfile={"type": "Unconfined"}),
+            "host_namespaces": lambda pods, files: pods["postfix"]["spec"].update(hostNetwork=True),
+            "service_account_token": lambda pods, files: pods["postfix"]["spec"].update(automountServiceAccountToken=True),
+            "memory_mib": lambda pods, files: container(pods, "postfix")["resources"]["limits"].update(memory="2Gi"),
+            "mounts": lambda pods, files: (pods["dovecot"]["spec"]["volumes"].append({"name": "host", "hostPath": {"path": "/"}}),
+                                           container(pods, "dovecot")["volumeMounts"].append({"name": "host", "mountPath": "/host"})),
+            "root_writable": lambda pods, files: files["rspamd"].update(mountinfo=files["rspamd"]["mountinfo"].replace("/ / ro,", "/ / rw,")),
+            "mounted_writable": lambda pods, files: files["dovecot"].update(mountinfo=files["dovecot"]["mountinfo"].replace("/secrets/tls ro,", "/secrets/tls rw,")),
+            "effective_capabilities": lambda pods, files: files["dovecot"].update(status=self.STATUS["dovecot"].replace("CapEff:\t0000000000000000", "CapEff:\t0000000000040000")),
+            "no_new_privileges": lambda pods, files: files["postfix"].update(status=self.STATUS["postfix"].replace("NoNewPrivs:\t1", "NoNewPrivs:\t0")),
+            "seccomp_filter": lambda pods, files: files["postfix"].update(status=self.STATUS["postfix"].replace("Seccomp:\t2", "Seccomp:\t0")),
+            "process_users": lambda pods, files: files["rspamd"].update(processes=self.PROCESSES["rspamd"] + "0 sh\n"),
+            "root_processes": lambda pods, files: files["postfix"].update(processes=self.PROCESSES["postfix"] + "0 sh\n"),
+        }.items():
+            out = self.read(change)
+            self.assertIn("FAIL ", out, name)
+            self.assertRegex(out, r"ERROR \w+: the pod has %s " % name, name)
+        self.assertIn("not exactly one for each program", self.read(lambda pods, files: pods["rspamd"]["metadata"].update(name="another")))
+        self.assertIn("does not hold exactly one container", self.read(lambda pods, files: pods["rspamd"]["spec"]["containers"].append({"name": "beside"})))
+
+    def test_a_departure_is_an_exception_the_profile_lists_or_a_failure(self):
+        # A profile that lists a third exception, or drops one of the two, is not the one this leg knows.
+        out = self.read(profile=lambda workloads: workloads["dovecot"]["exceptions"].append({"id": "dovecot-chroot", "what": "x", "why": "x"}))
+        self.assertIn("not the two of Postfix and no others", out)
+        out = self.read(profile=lambda workloads: workloads["postfix"]["exceptions"].pop())
+        self.assertIn("not the two of Postfix and no others", out)
+        # A pod of the store that runs as root departs where the profile lists nothing.
+        out = self.read(lambda pods, files: files["dovecot"].update(status=self.STATUS["dovecot"].replace("Uid:\t1000\t1000", "Uid:\t0\t0")))
+        self.assertIn("dovecot: the pod departs from the platform profile by ['postfix-root-parent'], the profile lists []", out)
 
 
 class Isolation(unittest.TestCase):

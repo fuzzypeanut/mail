@@ -14,8 +14,12 @@
 #      port (k3s-test-control-policy.yaml) is added for the keeper of the leases, in the client's pod, and stays.
 #   4. The test-only openings of k3s-test-policy.yaml are added: for the synthetic peer, the test resolver and the
 #      smoke client, each by its one pod or address and its one port. They are test code and no part of the chart.
-#   5. The smoke cases of smoke.py, the same file that runs on Compose, with the filter's verdicts and the filter
-#      taken away.
+#   5. The smoke cases of smoke.py, the same file that runs on Compose, with the filter's verdicts, the filter
+#      taken away, the resolver taken away, and all three pods killed at once (E-23). The recorded hardening profile
+#      against the pods as the cluster admitted them and as the node runs them (tool.py profile-k3s).
+#   6. The agents' control link and the lease (control.py, the keeper). Then revisions over that link without Mail's
+#      code (revise.py): one that the store's checker refuses, and six changes of revision with each agent in turn
+#      stopped where it stands and killed (E-7, E-29, at the level of the control link; piece 8c-17).
 #
 # How the workloads find each other is the chart's: a fixed cluster address for the store and for the filter, and a
 # host alias for each in the transport's pod. No name of the engine is looked up anywhere, and the chart opens no
@@ -246,14 +250,18 @@ docker run --rm --network "container:$node" -v "$state/k3s:/k3s:ro" -v "$state/g
 note "PASS the chart is installed on K3s after admission and the hardening check on what Helm renders"
 
 # The digests of the running pods, read from the runtime, against the lock and the run's image record.
-for program in postfix dovecot rspamd; do
+digests() {
+  local program pod reference running
+  for program in postfix dovecot rspamd; do
   pod=mail-engine-a-$program-0
   [ "$(kube -n "$namespace" get pod "$pod" -o jsonpath='{.status.containerStatuses[0].ready}')" = true ] || fail "$pod is not ready"
   reference=$(kube -n "$namespace" get pod "$pod" -o jsonpath='{.spec.containers[0].image}')
   running=$(kube -n "$namespace" get pod "$pod" -o jsonpath='{.status.containerStatuses[0].imageID}')
   echo "$program $reference sha256:${running##*sha256:}"
-done | docker run --rm -i --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" \
-  python -I -B /mail/tests/engine-a/tool.py running /mail /work/record.json | tee -a "$log"
+  done | docker run --rm -i --network none --user "$user" -v "$root:/mail:ro" -v "$state:/work:ro" "$python" \
+    python -I -B /mail/tests/engine-a/tool.py running /mail /work/record.json
+}
+digests | tee -a "$log"
 
 # Each program under the chart's security settings, as the runtime reports it, and its listeners inside the pod.
 status() { kube -n "$namespace" exec "mail-engine-a-$1-0" -- /bin/sh -c 'while read -r line; do case $line in Uid:*|CapEff:*|CapBnd:*|NoNewPrivs:*|Seccomp:*) echo "$line";; esac; done </proc/1/status' | tr -s '\t\n' '  '; }
@@ -331,7 +339,10 @@ kube apply -f - <"$state/k3s/test-pods.yaml" >/dev/null
 kube -n "$tests" wait --for=condition=Ready pod/peer pod/client --timeout=120s >/dev/null || fail "the test-only pods did not start"
 grep -v '^#' "$here/k3s-test-control-policy.yaml" >"$state/k3s/test-control-policy.yaml"
 kube -n "$namespace" apply -f - <"$state/k3s/test-control-policy.yaml" >/dev/null
-keeper_hosts() { printf 'postfix=%s\ndovecot=%s\nrspamd=%s\n' "$transport" "$store" "$filter" >"$state/k3s-run/out/keeper-hosts"; }
+keeper_hosts() { # where the agents are, for the keeper and for whatever else asks them (agents)
+  printf 'postfix=%s\ndovecot=%s\nrspamd=%s\n' "$transport" "$store" "$filter" >"$state/k3s-run/out/keeper-hosts"
+  agents=("postfix=$transport" "dovecot=$store" "rspamd=$filter")
+}
 keeper_start() {
   rm -f "$state/k3s-run/out/keeper-stop"
   docker exec -d "$node" kubectl -n "$tests" exec client -- /bin/sh -c 'KEEPER_STOP=/out/keeper-stop exec python -I -B /harness/keeper.py /keys @/out/keeper-hosts >>/out/keeper.log 2>&1'
@@ -443,6 +454,7 @@ no "the store reached the transport's agent with the test-only policy applied" w
 note "PASS the test-only openings (tests/engine-a/k3s-test-policy.yaml, no part of the chart) let the peer's pod in on $PLAN_SMTP_PORT, the client's pod in on $PLAN_SMTP_PORT, $PLAN_SUBMISSION_PORT and $PLAN_IMAPS_PORT, the transport out to the peer's pod on 25, and the transport and the filter out to the test resolver on 53; $((shut - opened)) further connections stay refused"
 
 # ---- The smoke cases, from the same file as on Compose.
+aim() { # what the client is told of the engine, at the addresses the pods have now
 cat >"$state/target-k3s.env" <<EOF
 TARGET_NAME=engine-a-k3s
 TARGET_NETWORK=$tests
@@ -456,6 +468,8 @@ TARGET_RESOLVER=$PLAN_RESOLVER
 TARGET_DOMAINS=$PLAN_DOMAINS
 EOF
 mapfile -t target <"$state/target-k3s.env"
+}
+aim
 smoke() { kube -n "$tests" exec client -- env "${target[@]}" python -I -B /harness/smoke.py "$@"; }
 greets() { # the transport greets on both ports and the store inside TLS, as the client sees them
   timeout 30 docker exec "$node" kubectl -n "$tests" exec client -- env "${target[@]}" python -I -c '
@@ -491,6 +505,56 @@ verdict "$(cat "$state/k3s-run/out/subject-unreachable.txt")" R_SPF_DNSFAIL ARC_
 tee -a "$log" <"$state/out/verdicts-k3s.txt"
 settle
 [ "$(queued | grep -c -F '@outside.test"' || true)" = 0 ] || fail "a message for another domain is queued on K3s"
+
+# ---- What the rest of this leg reads from the node, and does there (piece 8c-17). The node is a container of the
+# run, and every process of a pod is a process of the node: the node's runtime names the first process of a pod's
+# container, which is the agent, and the node reads /proc for the others and can signal each. Nothing here goes
+# through a pod's own tools, so a pod whose agent is stopped where it stands can still be read.
+h() { ENGINE_A_ID=$id ENGINE_A_STATE=$state bash "$here/harness.sh" "$@"; }
+now() { date +%s.%N; }
+since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }'; }
+until_after() { while awk -v took="$(since "$1")" -v wanted="$2" 'BEGIN { exit !(took < wanted) }'; do sleep 0.2; done; }   # MOMENT SECONDS
+task() { # program: the number the node has for the first process of the pod's one container, the agent
+  local container pid
+  container=$(kube -n "$namespace" get pod "mail-engine-a-$1-0" -o jsonpath='{.status.containerStatuses[0].containerID}')
+  pid=$(docker exec "$node" ctr -n k8s.io tasks ls | awk -v c="${container#containerd://}" '$1 == c && $3 == "RUNNING" {print $2}')
+  [[ $pid =~ ^[0-9]+$ ]] || fail "the node's runtime names no running task for the container of $1 on K3s"
+  echo "$pid"
+}
+processes() { # that number: "UID COMMAND" of every process in the same process namespace, which is the container's
+  docker exec "$node" sh -c '
+ns=$(readlink "/proc/$0/ns/pid") || exit 1
+for p in /proc/[0-9]*; do
+  [ "$(readlink "$p/ns/pid" 2>/dev/null)" = "$ns" ] || continue
+  uid=
+  while read -r key value _; do if [ "$key" = Uid: ]; then uid=$value; fi; done 2>/dev/null <"$p/status"
+  comm=$(cat "$p/comm" 2>/dev/null) || continue
+  if [ -n "$uid" ]; then echo "$uid $comm"; fi
+done
+exit 0' "$1"
+}
+programs() { # that number: the processes of the container that are not the agent's, as "harness.sh programs" gives them on Compose. None: it takes no work.
+  processes "$1" | awk '$2 != "fp-mail-engine-" {print $2}' | sort | uniq -c | awk '{printf "%s%s x%s", sep, $2, $1; sep=", "} END {print ""}'
+}
+signal() { docker exec "$node" sh -c "kill -$1 $2"; }   # STOP, CONT or KILL, and the number
+profile() { # the recorded hardening profile against the pods as the cluster admitted them and as the node runs them (E-23)
+  local program file pid
+  mkdir -p "$state/out/profile-k3s"
+  [ "$(kube get namespace "$namespace" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = baseline ] \
+    || fail "the engine's namespace on K3s is not held to the baseline pod security level"
+  for program in postfix dovecot rspamd; do
+    for file in status mountinfo; do
+      kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c 'while read -r line; do printf "%s\n" "$line"; done <"/proc/1/$0"' "$file" >"$state/out/profile-k3s/$program.$file"
+    done
+    pid=$(task "$program")
+    processes "$pid" >"$state/out/profile-k3s/$program.processes"
+    # And the root file system refuses a write by the workload's own user: in the transport that is root, with DAC_OVERRIDE.
+    ! kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c ': >/written-by-the-harness' >/dev/null 2>&1 \
+      || fail "$program on K3s let its root file system be written"
+  done
+  kube -n "$namespace" get pods -o json | helper profile-k3s /mail /work/out/profile-k3s
+}
+profile | tee -a "$log"
 # The filter taken away: its StatefulSet has no pod. The transport must fail closed, and work again afterwards.
 kube -n "$namespace" scale statefulset mail-engine-a-rspamd --replicas=0 >/dev/null
 kube -n "$namespace" wait --for=delete pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
@@ -508,6 +572,66 @@ open_to "the transport does not reach the filter again" within postfix rspamd 11
 open_to "the engine on K3s does not greet the client again" greets
 smoke receive-in-each-organization >/dev/null
 settle
+
+# ---- The resolver taken away, as on Compose (E-23: the same cases). It is the run's one resolver, a container of
+# the test network, which the transport's and the filter's pod reach through the node. Ordinary mail must be deferred,
+# not filed in Junk, and be delivered to the inbox again when the resolver is back. Starting it again publishes the
+# records of the Compose transport, so the records of this leg are published after it.
+h stop resolver
+smoke without-the-resolver-mail-is-deferred | tee -a "$log"
+h start resolver >/dev/null
+h publish "$transport" "$peer" >/dev/null
+smoke receive-in-each-organization signed-peer-mail-reaches-the-inbox >/dev/null
+settle
+note "PASS without the resolver ordinary mail is deferred on K3s with a temporary error and filed nowhere; with it back, mail is delivered to the inbox again (E-23: the case of the Compose leg)"
+
+# ---- Every pod of the engine killed at once, as "harness.sh kill all" does on Compose: deleted without a grace
+# period, so that each StatefulSet makes a new pod, which the cluster admits anew. Before that the same admission and
+# hardening check on what Helm renders, as before every start. The new pods have new addresses and agents without a
+# lease: the keeper, the client and the resolver are told where they are.
+replaced() { # program, the identifier of the pod it had: until another pod of that name is ready
+  local i found
+  for i in $(seq 180); do
+    found=$(kube -n "$namespace" get pod "mail-engine-a-$1-0" -o jsonpath='{.metadata.uid} {.status.containerStatuses[0].ready}' 2>/dev/null || true)
+    [ -n "$found" ] && [ "${found% *}" != "$2" ] && [ "${found#* }" = true ] && return 0
+    sleep 1
+  done
+  fail "no new pod of $1 was ready on K3s within 180 seconds of the old one being deleted"
+}
+located() { # where the three pods are now
+  transport=$(kube -n "$namespace" get pod mail-engine-a-postfix-0 -o jsonpath='{.status.podIP}')
+  store=$(kube -n "$namespace" get pod mail-engine-a-dovecot-0 -o jsonpath='{.status.podIP}')
+  filter=$(kube -n "$namespace" get pod mail-engine-a-rspamd-0 -o jsonpath='{.status.podIP}')
+  [[ $transport =~ ^[0-9.]+$ && $store =~ ^[0-9.]+$ && $filter =~ ^[0-9.]+$ ]] || fail "the cluster did not report the new pods' addresses"
+  keeper_hosts
+  aim
+  h publish "$transport" "$peer" >/dev/null
+}
+declare -A had
+for program in postfix dovecot rspamd; do had[$program]=$(kube -n "$namespace" get pod "mail-engine-a-$program-0" -o jsonpath='{.metadata.uid}'); done
+tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml >/dev/null
+tool definitions.py hardening /mail --manifests /work/manifests.yaml >/dev/null
+kube -n "$namespace" delete pod mail-engine-a-postfix-0 mail-engine-a-dovecot-0 mail-engine-a-rspamd-0 --force --grace-period=0 >/dev/null 2>&1
+for program in postfix dovecot rspamd; do replaced "$program" "${had[$program]}"; done
+located
+for port in "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT"; do open_to "postfix does not listen on $port again on K3s after its pod was killed" within postfix 127.0.0.1 "$port"; done
+for port in "$PLAN_IMAPS_PORT" 2424 12345; do open_to "dovecot does not listen on $port again on K3s after its pod was killed" within dovecot 127.0.0.1 "$port"; done
+open_to "rspamd does not listen again on K3s after its pod was killed" within rspamd 127.0.0.1 11332
+open_to "the engine on K3s does not greet the client after its pods were killed" greets
+# The policies name the pods by their labels; the node applies them to the new addresses a moment after the pods start.
+open_to "the transport cannot reach the store again after the pods were killed" within postfix dovecot 2424
+open_to "the transport cannot reach the store's sign-in port again after the pods were killed" within postfix dovecot 12345
+open_to "the transport cannot reach the filter again after the pods were killed" within postfix rspamd 11332
+open_to "the synthetic peer cannot reach the transport again after the pods were killed" beside peer "$transport" "$PLAN_SMTP_PORT"
+open_to "the transport cannot reach the synthetic peer again after the pods were killed" within postfix "$peer" 25
+open_to "the transport cannot look up the peer's name again after the pods were killed" looks_up postfix mx.peer.test
+digests >/dev/null
+expect_status postfix "Uid: 0 0 0 0 CapEff: 00000000000000cb CapBnd: 00000000000000cb NoNewPrivs: 1 Seccomp: 2 "
+expect_status dovecot "Uid: 1000 1000 1000 1000 CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2 "
+expect_status rspamd "Uid: 11333 11333 11333 11333 CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2 "
+smoke receive-in-each-organization | tee -a "$log"
+settle
+note "PASS after all three pods of the engine were deleted without a grace period, new pods start through the same checks with the images of the lock and the run's record, under the same users and capabilities, and with their leases renewed mail is delivered (E-23: the case of the Compose leg)"
 # The agents' control link on K3s, asked from the client's pod without Mail's code: each agent reports the revision
 # it started its program with, to Mail's certificate only, and refuses what is not one of its verbs. Mail's adapter
 # itself is not run on K3s: the chart opens no route from Mail to the agents.
@@ -556,14 +680,152 @@ keeper_start
 open_to "the engine on K3s does not greet the client again after its leases were renewed" greets
 [ "$(report | grep -c 'running=True leased=True')" = 3 ] || { report >&2; fail "a program on K3s did not start again when its lease was renewed"; }
 note "PASS the lease on K3s, at the level of the control link: with nobody renewing, $lapse; each agent then reported no program and one lapse more; with renewals back all three programs run again. Mail's own adapter is not run on K3s (the chart opens no route from Mail to the agents), so the cases with Mail (a revocation during a cut, a partial rollout) are shown on Compose only (E-29)"
+
+# ---- Revisions over the control link on K3s (E-7, E-29; piece 8c-17). Mail's adapter does not run here, so revise.py
+# says to the agents what the adapter says (wire.rs), from the client's pod with Mail's test certificate. The
+# revisions are the run's rendered one and two copies of it with one change each, made by revise.py: a comment line in
+# each program's configuration ("other": every part is another, so every program must read it), and the one line of
+# the store's configuration that Mail's own live case replaces so that the store's checker refuses it ("refused").
+# They are no revisions of Mail's renderer. Where Mail would stop renewing, the keeper is stopped: from the moment a
+# switch begins Mail renews the revision before nowhere, and a program runs only under the lease its own switch gave
+# it until all three run the new one (src/engine/a/lease.rs). The keeper by itself renews whatever each agent has in
+# force, which Mail never does, so it is stopped before every switch and started when one revision is in force everywhere.
+revise() { # revise.py in the client's pod. Its lines go to the leg's record, and to the run's output when it fails.
+  local out
+  if out=$(kube -n "$tests" exec client -- python -I -B /harness/revise.py "$@" 2>&1); then echo "$out" >>"$log"; else echo "$out" >&2; return 1; fi
+}
+lapses_of() { report | awk -v p="$1" '$1 == p { for (i = 2; i <= NF; i++) if ($i ~ /^lapses=/) { sub("lapses=", "", $i); print $i } }'; }
+keeper_stop() { # the keeper ends, and is gone before anything else is done
+  local i left
+  : >"$state/k3s-run/out/keeper-stop"
+  for i in $(seq 100); do
+    left=$(kube -n "$tests" exec client -- python -I -c '
+import os
+found = 0
+for name in os.listdir("/proc"):
+    if name.isdigit():
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as file: found += b"/harness/keeper.py\0/keys\0@" in file.read()
+        except OSError: pass
+print(found)')
+    [ "$left" = 0 ] && return 0
+    sleep 0.2
+  done
+  fail "the keeper in the client's pod on K3s did not end"
+}
+gone_within() { # the agent's number at the node, a moment: until its container holds no process of its program. The seconds that took; more than 5 fail.
+  local left took
+  while :; do
+    left=$(programs "$1")
+    took=$(since "$2")
+    if awk -v took="$took" 'BEGIN { exit !(took > 5) }'; then
+      if [ -n "$left" ]; then echo "FAIL the program still runs ($left) $took s after the moment" >&2; else echo "FAIL the program was seen gone only $took s after the moment" >&2; fi
+      return 1
+    fi
+    [ -z "$left" ] && { echo "$took"; return 0; }
+    sleep 0.1
+  done
+}
+restarts() { kube -n "$namespace" get pod "mail-engine-a-$1-0" -o jsonpath='{.status.containerStatuses[0].restartCount}'; }
+restarted() { # program, how often its container had been started again: until it has been once more, and runs
+  local i found
+  for i in $(seq 180); do
+    found=$(kube -n "$namespace" get pod "mail-engine-a-$1-0" -o jsonpath='{.status.containerStatuses[0].restartCount} {.status.containerStatuses[0].ready}' 2>/dev/null || true)
+    [[ $found =~ ^([0-9]+)\ true$ ]] && [ "${BASH_REMATCH[1]}" -gt "$2" ] && return 0
+    sleep 1
+  done
+  fail "the container of $1 on K3s did not run again within 180 seconds of its agent being killed"
+}
+converge() { # number, directory: staged where it is not whole, put in force wherever it is not, and then renewed by the keeper
+  revise /keys stage "$1" "$2" "${agents[@]}"
+  revise /keys switch "$1" "$2" "${agents[@]}"
+  keeper_start
+  open_to "the engine on K3s does not greet the client with revision $1 in force everywhere" greets
+  revise /keys holds "$1" "$2" running "${agents[@]}"
+}
+mkdir -p "$state/k3s-run/out/revisions"
+cp -a "$revision" "$state/k3s-run/out/revisions/base"
+revise make /out/revisions/base /out/revisions/other comment
+revise make /out/revisions/base /out/revisions/refused refused
+
+# A rejected revision is applied nowhere (E-7). The store's checker refuses its part; the transport and the filter
+# stage theirs and are told to discard it, as Mail does; a switch to it, which Mail would never ask for, is refused
+# by every agent as not staged; and every agent reports exactly what it reported before, lease and counters included.
+revise /keys holds 0 /out/revisions/base running "${agents[@]}"
+revise /keys stage 1 /out/revisions/refused --refused dovecot=check-refused "${agents[@]}"
+revise /keys holds 0 /out/revisions/base running "${agents[@]}"
+open_to "the engine on K3s does not greet the client after a refused revision" greets
+note "PASS a revision that the store's own checker refuses is applied nowhere on K3s: the store's agent answered check-refused, the transport and the filter staged their parts and discarded them, a switch to it was refused by all three as not staged, and each agent reported exactly what it reported before: the restored revision, whole, run by its program under a lease (E-7, at the level of the control link)"
+
+# Each agent in turn stopped where it stands, and then killed, during a change of revision (E-29, E-7). Six
+# revisions, numbered 2 to 7, alternately the changed copy and the rendered one.
+was=0 held=/out/revisions/base number=1 content=base
+for program in dovecot postfix rspamd; do
+  one=() rest=()
+  for agent in "${agents[@]}"; do if [ "${agent%%=*}" = "$program" ]; then one=("$agent"); else rest+=("$agent"); fi; done
+
+  # Stopped where it stands (SIGSTOP from the node; its program and the watcher of its lease go on). The revision is
+  # staged everywhere first. Then the change begins: the other two switch, and the stopped agent gives no answer.
+  # Within 5 seconds of the moment the change began the program of the stopped agent is gone, and stays gone.
+  number=$((number + 1)); if [ "$content" = base ]; then content=other; else content=base; fi
+  directory=/out/revisions/$content
+  before=$(lapses_of "$program")
+  revise /keys stage "$number" "$directory" "${agents[@]}"
+  pid=$(task "$program")
+  signal STOP "$pid"
+  keeper_stop
+  moment=$(now)
+  gone_within "$pid" "$moment" >"$state/out/gone-k3s.txt" &
+  watcher=$!
+  revise /keys switch "$number" "$directory" --unanswered "$program" "${agents[@]}"
+  wait "$watcher" || fail "the program of $program on K3s was not gone within 5 seconds of a change that its stopped agent did not apply"
+  took=$(cat "$state/out/gone-k3s.txt")
+  until_after "$moment" 6
+  [ -z "$(programs "$pid")" ] || fail "$program on K3s runs again although its agent is stopped where it stands"
+  signal CONT "$pid"
+  after=
+  for _ in $(seq 100); do after=$(lapses_of "$program"); [ "$after" = $((before + 1)) ] && break; sleep 0.2; done
+  [ "$after" = $((before + 1)) ] || fail "the agent of $program on K3s, continued, counts $after lapses; it counted $before before it was stopped, and its program was to be stopped once"
+  revise /keys holds "$was" "$held" idle "${one[@]}"
+  revise /keys holds "$number" "$directory" any "${rest[@]}"
+  converge "$number" "$directory"
+  note "PASS with the agent of $program stopped where it stands (SIGSTOP from the node) while revision $number was put in force on K3s: the other two programs switched, the stopped agent gave no answer, and its program and everything it started were gone $took s after the change began, ended by the watcher of the lease without the agent, and stayed gone; continued, the agent counted one lapse and reported revision $was, whole, with no program and no lease; pushed again, revision $number was in force everywhere and all three programs ran it under a lease (E-29: an agent paused during a change; E-7: one revision in the end)"
+  was=$number held=$directory
+
+  # Killed (SIGKILL from the node to the first process of the container, which ends every process of it; the kubelet
+  # starts the container again in the same pod). The revision is staged everywhere, the other two have switched, and
+  # this one has not been asked yet. It comes back with the revision before, whole, and runs nothing. A renewal as
+  # Mail sends it, naming the one revision that is being put in force, is refused there, so the program does not run
+  # beside the other two on another revision; then the revision is pushed again.
+  number=$((number + 1)); if [ "$content" = base ]; then content=other; else content=base; fi
+  directory=/out/revisions/$content
+  revise /keys stage "$number" "$directory" "${agents[@]}"
+  keeper_stop
+  revise /keys switch "$number" "$directory" "${rest[@]}"
+  count=$(restarts "$program")
+  pid=$(task "$program")
+  signal KILL "$pid"
+  restarted "$program" "$count"
+  revise /keys holds "$was" "$held" idle "${one[@]}"
+  revise /keys renew "$number" "$directory" --refused "$program=not-in-force" "${agents[@]}"
+  pid=$(task "$program")
+  [ -z "$(programs "$pid")" ] || fail "$program on K3s runs a program on revision $was beside two programs on revision $number"
+  converge "$number" "$directory"
+  note "PASS with the agent of $program killed (SIGKILL from the node) after revision $number was staged everywhere and the other two programs had switched to it on K3s: its container started again holding revision $was, whole, with no program and no lease; a renewal that names revision $number was taken by the other two and refused there as not in force, and no program ran there; pushed again, revision $number was in force everywhere and all three programs ran it under a lease (E-7: an agent killed during a switch; E-29: an agent killed during a change)"
+  was=$number held=$directory
+done
+smoke receive-in-each-organization reply-reaches-the-peer-signed >/dev/null
+settle
+profile | tee -a "$log"
+note "PASS after 6 changes of revision on K3s, with each agent stopped and killed in turn, mail is received and a signed reply reaches the peer under revision $was, nothing is queued, and the pods are still under the recorded hardening profile"
 cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/out:ro" "$python" python -I -c '
 import json, sys
 results = json.load(open("/out/smoke.json"))
 failed = sorted(name for name, result in results.items() if result["result"] != "pass")
-if failed or len(results) != 11: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
+if failed or len(results) != 12: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
 print(len(results))')
 cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 # Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.
 [ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
 [ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
-note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone mail is deferred, and delivered again when it is back; nothing is queued (E-23, protocol level)"
+note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone, and with the resolver gone, mail is deferred, and delivered again when each is back; nothing is queued (E-23, protocol level)"
