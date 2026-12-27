@@ -126,7 +126,11 @@ fn variables(value: &str, sign: char, first: impl Fn(char) -> bool, rest: impl F
 
 /// What a file beside main.cf and master.cf is: a table of keys and values, a table of keys and replies, or the header table.
 #[derive(Clone, Copy, PartialEq)]
-enum Table { Plain, Access, Headers }
+enum Table { Plain, Access, Headers, Own }
+
+/// The two ends the template gives mail for the server itself, with the program of each (src/engine/a/render/postfix.rs).
+const NO_LOCAL: (&str, &str) = ("error:5.1.1 this server has no local mailboxes", "error");
+const DISCARDED: (&str, &str) = ("discard:mail for the postmaster of this server has no mailbox yet and is discarded", "discard");
 
 /// The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
 const HEADER_CHECK: &str = "/^X-Spam[[:space:]]*:/ IGNORE";
@@ -147,6 +151,11 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
         table(found, value, Table::Plain);
     } else if name == "header_checks" {
         table(found, value, Table::Headers);
+    } else if name == "transport_maps" {
+        table(found, value, Table::Own);
+    } else if name == "local_transport" {
+        // One fixed refusal: a setting can not turn the local class into a way out.
+        if value == NO_LOCAL.0 { found.uses("postfix", "daemon-program", NO_LOCAL.1, place) } else { found.error(place, format!("{name} is not the refusal the template writes: {value:?}")) }
     } else if name.ends_with("_restrictions") {
         for element in value.split(',').map(str::trim) {
             let words: Vec<&str> = element.split(' ').collect();
@@ -210,6 +219,10 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
         }
     }
     if !services.contains("lmtp") { found.error("postfix/master.cf", "has no service lmtp, which virtual_transport delivers through".into()); }
+    if parameters.contains("local_transport") && !services.contains(NO_LOCAL.1) { found.error("postfix/master.cf", "has no service error, which local_transport refuses through".into()); }
+    // What Mail hosts: no line of the table of the server's own names may take such mail away from the store.
+    let hosted: BTreeSet<&str> = files.iter().filter(|(file, _)| tables.get(**file).copied() == Some(Table::Plain))
+        .flat_map(|(_, bytes)| std::str::from_utf8(bytes).unwrap_or("").lines().map(|line| line.split(' ').next().unwrap_or(""))).collect();
     for (file, bytes) in files.iter().filter(|(file, _)| !["main.cf", "master.cf"].contains(*file)) {
         let place = format!("postfix/{file}");
         let Some(table) = tables.get(*file).copied() else { found.error(&place, "is a file no parameter names as a table".into()); continue };
@@ -222,6 +235,20 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
         let access = table == Table::Access;
         for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
             let (left, value) = line.split_once(' ').unwrap_or((line, ""));
+            if table == Table::Own {
+                // A name of the server is refused and the postmaster of one is discarded: two fixed texts and no other end.
+                let place = format!("{place}:{}", number + 1);
+                let end = if value == NO_LOCAL.0 && host(left) { Some(NO_LOCAL.1) } else if value == DISCARDED.0 && left.strip_prefix("postmaster@").is_some_and(host) { Some(DISCARDED.1) } else { None };
+                match end {
+                    None => found.error(&place, "is not a line of the table of the server's own names".into()),
+                    Some(program) => {
+                        found.uses("postfix", "daemon-program", program, &place);
+                        if !services.contains(program) { found.error(&place, format!("delivers through the service {program}, which master.cf does not have")); }
+                        if hosted.contains(left) { found.error(&place, format!("names {left}, which is hosted: its mail would not reach the store")); }
+                    }
+                }
+                continue
+            }
             let reply = || {
                 let parts: Vec<&str> = value.splitn(3, ' ').collect();
                 let [code, status, text] = parts[..] else { return false };

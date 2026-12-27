@@ -146,7 +146,7 @@ class Rendered(unittest.TestCase):
 
     def test_committed_fixtures_set_only_what_is_listed(self):
         names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
-        self.assertEqual(names, ["empty", "states", "two-organizations"])
+        self.assertEqual(names, ["empty", "postmaster-mailbox", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
             self.assertEqual(errors, [], name)
@@ -201,6 +201,19 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { smtpd_sasl_auth_enable = yes }", "  -o smtpd_sasl_auth_enable=yes"), "is not a service of eight fields")
         self.assert_refused("postfix/transport", "example.test smtp:peer.test\n", "is a file no parameter names as a table")
         self.assert_refused("postfix/held_recipients", "liam@example.test REJECT\n", "is not a key and a value of this table")
+        # Mail for the server itself has two ends, both fixed texts: refused, or (its postmaster) discarded. No line
+        # gives a way out, and none names what Mail hosts (PRD 0093 E-18, piece 8c-12).
+        refused, discarded = "error:5.1.1 this server has no local mailboxes", "discard:mail for the postmaster of this server has no mailbox yet and is discarded"
+        own = "is not a line of the table of the server's own names"
+        self.assert_refused("postfix/own_addresses", "outside.test smtp:peer.test\n", own)
+        self.assert_refused("postfix/own_addresses", f"outside.test {discarded}\n", own)
+        self.assert_refused("postfix/own_addresses", f"olivia@example.test {discarded}\n", own)
+        self.assert_refused("postfix/own_addresses", f"postmaster@mail.example.test {refused}\n", own)
+        self.assert_refused("postfix/own_addresses", f"example.test {refused}\n", "names example.test, which is hosted")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace(f"local_transport = {refused}", "local_transport = smtp:peer.test"), "local_transport is not the refusal the template writes")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace(f"local_transport = {refused}", f"local_transport = {discarded}"), "local_transport is not the refusal the template writes")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("discard unix - - n - - discard\n", ""), "delivers through the service discard, which master.cf does not have")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("error unix - - n - - error\n", ""), "has no service error, which local_transport refuses through")
         self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted extra\n", "is not a key and a value of this table")
         # The header table is one fixed pattern: nothing else is taken out of a message, and nothing is put into one.
         self.assert_refused("postfix/header_checks", "/^Subject:/ IGNORE\n", "is not the header table the template writes")

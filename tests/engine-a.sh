@@ -4,8 +4,9 @@
 #   bash tests/engine-a.sh             the harness's self-tests, the refusals before start, then the three Engine A
 #                                      workloads on Compose with the revision that Mail's renderer gives for the
 #                                      two-organization settings fixture: the smoke cases, the filter's verdicts,
-#                                      the filter taken away, the isolation of the test network and the hardening
-#                                      profile as the runtime reports it
+#                                      the filter taken away, the open-relay transcript (E-18), the reachability
+#                                      test from outside the test network (E-20), the isolation of the test network
+#                                      and the hardening profile as the runtime reports it
 #   bash tests/engine-a.sh --measure   also measures Postfix with each of its five capabilities removed (about 3 minutes)
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
 #                                      smoke cases there, with test-only pods and policies (tests/engine-a/helm.sh)
@@ -71,12 +72,13 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
-smoke() { # the smoke cases, or the ones named, in a client container on the test network
+client() { # a file of tests/engine-a with its arguments, in a client container on the test network
   docker run --rm --name "$id-client" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
     -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
-    -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B /harness/smoke.py "$@"
+    -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B "/harness/$1" "${@:2}"
 }
+smoke() { client smoke.py "$@"; } # the smoke cases, or the ones named
 
 # With --helm-only the cases on Compose are another run's (in CI the job engine; this run is the job engine-k3s): the
 # self-tests, the refusals before start, the smoke cases, the lease cases and Mail's live cases are left out, and what
@@ -155,6 +157,10 @@ rm -rf "$work/revision"
 echo "PASS refused before any workload or volume of the engine existed: an image with another digest, an image by tag, an image from another repository, a published port, an added capability, a host path, an operator secret mounted for writing, and a revision that reads a key from inside the revision, that holds key material, or that reads another workload's secret (E-3, E-20, E-23)"
 fi   # the refusals before start
 
+# E-20, before anything of the run exists: which mail ports another program of this machine already answers on at
+# the host's own addresses. Nothing can be shown for those, and the reachability test says so (tests/engine-a/reach.sh).
+bash tests/engine-a/reach.sh baseline
+
 # The harness with the revision under test.
 started=1
 bash "$harness" up
@@ -192,6 +198,16 @@ bash "$harness" start resolver
 smoke receive-in-each-organization signed-peer-mail-reaches-the-inbox >/dev/null
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the resolver came back"
 echo "PASS without the resolver ordinary mail is deferred with a temporary error and filed nowhere; with it back, mail is delivered to the inbox again"
+# E-18: the open-relay transcript (tests/engine-a/relay.py). Every attempt must be refused by the engine with a
+# permanent error; then the transport itself is asked that it never handed a message for one of the transcript's
+# recipients to a delivery agent and that nothing is queued. It runs here, after the cases that sign in and before
+# the workloads are killed, because the store answers sign-ins from an address later after a failed one (relay.py).
+# Written on 2026-12-26 and NOT run in the harness when it was added.
+client relay.py | tee "$work/state/out/relay.txt"
+bash "$harness" relayed open-relay-victim
+left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the open-relay transcript"
+[ "$(bash "$harness" queued outside.test)" = 0 ] || fail "a message for another domain is queued after the open-relay transcript"
+echo "PASS the open-relay transcript on Compose: $(grep -c '^REFUSED' "$work/state/out/relay.txt") attempts, each refused with a permanent error and its reply recorded, and the queue is empty afterwards (E-18)"
 bash "$harness" kill all
 smoke receive-in-each-organization
 bash "$harness" running >/dev/null
@@ -339,12 +355,19 @@ bash "$harness" profile >/dev/null
 echo "PASS after SIGKILL of all three workloads each agent starts its program again with the revision Mail put in force, and reports it; the hardening profile still holds"
 fi   # the cases on Compose
 if [ -n "$helm" ]; then bash tests/engine-a/helm.sh; fi
+# E-20: with the engine taking mail inside the test network, no mail port of the run answers a container outside
+# that network, and none answers at an address of the host. Written on 2026-12-26 and NOT run in the harness when
+# it was added (tests/engine-a/README.md says what was run instead).
+# It runs once, here at the end of the cases on Compose, with everything the run started: the PostgreSQL of the live
+# cases, the probes, the keeper. With --helm-only the node is asked instead (tests/engine-a/helm.sh).
+[ -n "$only" ] || bash tests/engine-a/reach.sh compose
 bash "$harness" isolation
 
 if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   mkdir -p "$ENGINE_A_EVIDENCE"
   cp "$work/state/record.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
-  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$ENGINE_A_EVIDENCE/"
+  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/out/relay.json" "$work/state/out/relay-transcript.txt" "$ENGINE_A_EVIDENCE/"
+  [ ! -f "$work/state/k3s-run/out/relay.json" ] || { cp "$work/state/k3s-run/out/relay.json" "$ENGINE_A_EVIDENCE/relay-k3s.json"; cp "$work/state/k3s-run/out/relay-transcript.txt" "$ENGINE_A_EVIDENCE/relay-transcript-k3s.txt"; }
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi

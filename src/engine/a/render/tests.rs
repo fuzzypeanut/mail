@@ -94,7 +94,7 @@ fn sieve_tokens(script: &str) -> (String, Vec<String>) {
 #[test]
 fn every_fixture_renders_to_its_expected_tree() {
     let names = names();
-    assert_eq!(names, ["empty", "states", "two-organizations"], "the fixtures");
+    assert_eq!(names, ["empty", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
     // MAIL_RENDER_FIXTURES=write replaces the expected trees (tools/engine-render-fixtures.sh). Otherwise they are compared.
     let write = std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write");
     for name in names {
@@ -539,6 +539,51 @@ fn values_that_must_differ_and_lists_beyond_their_limit_are_refused() {
     assert!(largest > 5_000_000 && largest <= SCRIPT_BYTES, "{largest}");
 }
 
+/// PRD 0093 E-18 (piece 8c-12). Postfix takes an address literal of its own interfaces for a local address and takes
+/// `postmaster` without a domain before any rule: the first is refused through the local class's transport, the
+/// server's names through the table, and the postmaster of its name is discarded. Nothing Mail hosts is in the table.
+#[test]
+fn nothing_is_addressed_to_the_server_itself() {
+    let (refused, discarded) = (postfix::NO_LOCAL, postfix::DISCARDED);
+    assert!(refused.starts_with("error:5.") && discarded.starts_with("discard:"));
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let master = text(&rendered, "postfix/master.cf");
+        for service in ["error unix - - n - - error", "discard unix - - n - - discard"] { assert!(master.lines().any(|line| line == service), "{name}: {service}") }
+        assert!(!master.lines().any(|line| line.ends_with(" local") || line.ends_with(" pipe") || line.ends_with(" virtual")), "{name}: a program that delivers on the host");
+        let hosted: Vec<&str> = [text(&rendered, "postfix/virtual_domains"), text(&rendered, "postfix/virtual_mailboxes")].iter().flat_map(|table| table.lines()).map(|line| line.split(' ').next().unwrap()).collect();
+        for line in text(&rendered, "postfix/own_addresses").lines() {
+            let (key, to) = line.split_once(' ').unwrap();
+            assert!(to == refused && !key.contains('@') || to == discarded && key.starts_with("postmaster@"), "{name}: {line}");
+            assert!(!hosted.contains(&key), "{name}: {key} is hosted");
+        }
+    }
+    let sound = fixture("two-organizations");
+    let own = |settings: &Settings| text(&render(settings).unwrap(), "postfix/own_addresses").to_owned();
+    assert_eq!(own(&sound), format!("localhost {refused}\nmail.example.test {refused}\npostmaster@mail.example.test {discarded}\n"));
+    // The server's name is a domain Mail hosts: its mail follows the rules for hosted mail, and only the postmaster
+    // that is no mailbox is discarded, so that mail for it is never handed to the store to be returned.
+    let mut settings = sound.clone();
+    settings.deployment.hostname = Domain::parse("example.test").unwrap();
+    assert_eq!(own(&settings), format!("localhost {refused}\npostmaster@example.test {discarded}\n"));
+    // That postmaster is a mailbox: it is delivered like any other.
+    settings.organizations[0].mailboxes[0].address = Address::parse("postmaster@example.test").unwrap();
+    assert!(text(&render(&settings).unwrap(), "postfix/virtual_mailboxes").contains("postmaster@example.test hosted\n"));
+    assert_eq!(own(&settings), format!("localhost {refused}\n"));
+    // Both cases as fixtures the pinned programs are given (tests/engine-render.sh) and the transcript runs against
+    // (tests/engine-a/relay.py): no mailbox for the postmaster, and one. With one, nothing names it but the tables
+    // of hosted mail, the store knows it, and no line of the revision discards anything.
+    let hosted = render(&fixture("postmaster-mailbox")).unwrap();
+    assert_eq!(text(&hosted, "postfix/own_addresses"), format!("localhost {refused}\n"));
+    assert!(text(&hosted, "postfix/virtual_mailboxes").lines().any(|line| line == "postmaster@example.test hosted"));
+    assert!(text(&hosted, "dovecot/users").lines().any(|line| line.starts_with("postmaster@example.test:")));
+    assert!(!hosted.files().iter().any(|(_, bytes)| String::from_utf8_lossy(bytes).contains("discard:")), "a revision whose postmaster is a mailbox discards something");
+    assert!(text(&render(&sound).unwrap(), "postfix/virtual_mailboxes").lines().all(|line| !line.starts_with("postmaster@")));
+    // An unverified domain is not hosted yet, so the server's name under it is still refused.
+    let states = fixture("states");
+    assert!(own(&states).contains(&format!("{} {refused}\n", states.deployment.hostname.as_str())));
+}
+
 #[test]
 fn every_listener_is_above_1023_and_none_is_for_the_public() {
     for port in [ports::INBOUND, ports::SUBMISSION, ports::IMAPS, ports::DELIVERY, ports::SIGN_IN, ports::FILTER, ports::SCANNER] { assert!(port > 1023, "{port}") }
@@ -550,7 +595,8 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         let main = text(&rendered, "postfix/main.cf");
         // Nothing is relayed for a network or another domain, the filter is never skipped, and sign-in needs TLS.
         for line in ["mydestination =", "relay_domains =", "mynetworks = 127.0.0.1/32", "smtpd_relay_restrictions = reject_unauth_destination", "milter_default_action = tempfail",
-            "smtpd_tls_auth_only = yes", "smtpd_sasl_auth_enable = no", "smtpd_reject_unlisted_recipient = yes", "disable_vrfy_command = yes"] {
+            "smtpd_tls_auth_only = yes", "smtpd_sasl_auth_enable = no", "smtpd_reject_unlisted_recipient = yes", "disable_vrfy_command = yes",
+            "local_transport = error:5.1.1 this server has no local mailboxes", "transport_maps = texthash:$config_directory/own_addresses"] {
             assert!(main.lines().any(|found| found == line), "{name}: {line}");
         }
         assert!(!main.contains("permit_mynetworks") && !text(&rendered, "postfix/master.cf").contains("permit_mynetworks"), "{name}");

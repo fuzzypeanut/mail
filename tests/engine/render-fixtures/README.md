@@ -5,6 +5,7 @@ Each directory is one set of settings and the revision the Engine A renderer (`s
 | Fixture | What it holds |
 |---|---|
 | `two-organizations` | `example.test` and `second.test`, each its own organization, with blocked senders at the three levels, a disabled mailbox, a mailbox without a credential and one DKIM key |
+| `postmaster-mailbox` | `two-organizations` with the server's own name a hosted domain (`example.test`) and a mailbox `postmaster@example.test`: the postmaster of the server is a mailbox, so its mail is delivered there and nothing is discarded (PRD 0093 piece 8c-12) |
 | `states` | Domains and mailboxes in each state the renderer knows, and a hosted subdomain |
 | `empty` | An installation that hosts nothing |
 

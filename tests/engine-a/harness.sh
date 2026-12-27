@@ -16,7 +16,7 @@
 #              control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
 #              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
 #              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
-#              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
+#              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
 set -euo pipefail
@@ -275,6 +275,7 @@ EOF
     docker image rm "$built_agent:build" >/dev/null 2>&1 || true
     docker volume ls -q --filter "name=^${id}_" | while read -r v; do docker volume rm "$v" >/dev/null 2>&1 || true; done
     docker network rm "$net" >/dev/null 2>&1 || true
+    docker network rm "${id}_outside" >/dev/null 2>&1 || true   # the outside vantage point of reach.sh, if a run was cut off there
     docker image rm "$built:build" >/dev/null 2>&1 || true
     ;;
   kill)
@@ -387,6 +388,28 @@ EOF
   queued)
     queue | grep -c -F "@${2:?domain}\"" || true
     ;;
+  relayed)
+    # After the open-relay transcript (relay.py, E-18), asked of the transport itself and of the peer: every recipient
+    # address of the transcript holds NAME. The transport's log must hold its refusals (or the log shows nothing), no
+    # line of a delivery agent for such an address (one would mean a message was queued for it, whatever became of
+    # it), its queue no such address, and the synthetic peer no message for one.
+    name=${2:?the name in the recipient addresses of the transcript}
+    sleep 5   # a message the transport took is handed to a delivery agent at once; its line is in the log by now
+    docker logs "$(workload postfix)" >"$state/out/relay-transport.log" 2>&1
+    refusals=$(grep -c -E "reject: .* to=<[^>]*$name" "$state/out/relay-transport.log" || true)
+    [ "$refusals" -gt 0 ] || fail "the transport's log holds no refusal for an address with $name, so it shows nothing"
+    if grep -E "to=<[^>]*$name[^>]*>,.* status=" "$state/out/relay-transport.log" >&2; then fail "the transport handed a message for an address with $name to a delivery agent"; fi
+    [ "$(queue | grep -c -F "$name" || true)" = 0 ] || { queue >&2; fail "the transport's queue holds an address with $name"; }
+    # Mail for "postmaster" without a domain, which no server may refuse (RFC 5321, 4.5.1): what became of it is asked
+    # of the log apart from the SMTP reply, by what the revision says the postmaster is (postmaster.sh): discarded
+    # with a line the operator can read when no mailbox is named for it (provisional, PRD 0093 piece 8c-12), or
+    # handed to the store once when it is a mailbox. Then the queue holds nothing of the message.
+    became=$(bash "$here/postmaster.sh" "$state/out/relay-transport.log" "$state/out/relay.txt" "$revision") || exit 1
+    taken=$(sed -n 's/^POSTMASTER \([0-9A-Za-z][0-9A-Za-z]*\) .*/\1/p' "$state/out/relay.txt" 2>/dev/null | head -1)
+    [ -z "$taken" ] || [ "$(queue | grep -c -F "$taken" || true)" = 0 ] || fail "the transport's queue holds the transcript's message for postmaster ($taken)"
+    if grep -rlF "$name" "$state/peer/received" >&2; then fail "the synthetic peer received a message for an address with $name"; fi
+    echo "PASS after the open-relay transcript the transport's own log holds $refusals refusals for the transcript's recipient addresses and not one line of a delivery agent for any of them; its queue holds none, and the synthetic peer received nothing for one${taken:+; the message for postmaster without a domain ($taken) was $became by the transport as the revision says, with one line in its log, left the queue, and was handed to no other program} (E-18)"
+    ;;
   disable | revoke)
     # Ending a mailbox's access is a revision without it and then the agent's direct step, and both are Mail's: the
     # adapter does them (src/engine/a, shown by the live cases of "mail"). The harness may not write a revision, and
@@ -473,5 +496,5 @@ for found in sorted(pathlib.Path("/volume/revisions").iterdir()):
       echo "--- $c"; docker logs --tail "${2:-60}" "$c" 2>&1 || true
     done
     ;;
-  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
+  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|relayed NAME|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
 esac

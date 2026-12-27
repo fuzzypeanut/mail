@@ -1,4 +1,4 @@
-//! Postfix: main.cf, master.cf and four lookup tables, read from `/revision/current/postfix/`.
+//! Postfix: main.cf, master.cf, the header table and five lookup tables, read from `/revision/current/postfix/`.
 //!
 //! - Two listeners, both above 1023. `INBOUND` takes mail from other servers for hosted addresses that exist and
 //!   relays nothing. `SUBMISSION` takes mail only after STARTTLS and sign-in, and only from an address that the
@@ -7,6 +7,13 @@
 //! - The header the filter marks spam with is taken out of every message as it arrives (`header_checks`), so the only
 //!   copy the store's script can see is one the filter added. Postfix applies these checks to the headers a client
 //!   sent and never to a header the filter adds (seen with the pinned programs, PRD 0093). The pattern is fixed text.
+//! - Nothing is addressed to the server itself (PRD 0093 E-18, piece 8c-12). Postfix takes an address literal of one
+//!   of its own interfaces for a local address whatever `mydestination` says, so the local class is given a transport
+//!   that refuses (`local_transport`), and the recipient is refused at RCPT, signed in or not. The server's own name
+//!   and `localhost` are refused the same way through `own_addresses` (`transport_maps`), unless Mail hosts that name.
+//!   Postfix takes `postmaster` without a domain before any rule is asked (RFC 5321, 4.5.1) and rewrites it to the
+//!   postmaster of its own name: that one address is discarded with a line in the log, so that it never leaves by
+//!   SMTP and never comes back as a bounce. Where it should go instead is an owner question.
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
@@ -18,9 +25,14 @@ fn bare(value: &str) -> Result<&str, RenderError> {
     plain.then_some(value).ok_or(RenderError::Invalid("postfix value"))
 }
 
+/// The refusal of a recipient at the server itself: no mailbox is local to it.
+pub(super) const NO_LOCAL: &str = "error:5.1.1 this server has no local mailboxes";
+/// Where mail for the postmaster of the server's own name goes until the owner names a mailbox: nowhere, with this in the log.
+pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this server has no mailbox yet and is discarded";
+
 /// The services of master.cf besides the two listeners: name, type, private, wake-up time, process limit and program.
 /// Nothing runs in a chroot.
-const SERVICES: [(&str, &str, &str, &str, &str, &str); 15] = [
+const SERVICES: [(&str, &str, &str, &str, &str, &str); 16] = [
     ("cleanup", "unix", "n", "-", "0", "cleanup"),
     ("qmgr", "unix", "n", "300", "1", "qmgr"),
     ("tlsmgr", "unix", "-", "1000?", "1", "tlsmgr"),
@@ -32,6 +44,7 @@ const SERVICES: [(&str, &str, &str, &str, &str, &str); 15] = [
     ("showq", "unix", "n", "-", "-", "showq"),
     ("error", "unix", "-", "-", "-", "error"),
     ("retry", "unix", "-", "-", "-", "error"),
+    ("discard", "unix", "-", "-", "-", "discard"),
     ("lmtp", "unix", "-", "-", "-", "lmtp"),
     ("anvil", "unix", "-", "-", "1", "anvil"),
     ("scache", "unix", "-", "-", "1", "scache"),
@@ -52,6 +65,10 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("mydestination", String::new()),
         ("relay_domains", String::new()),
         ("local_recipient_maps", String::new()),
+        // The local class is never empty for Postfix: an address literal of one of its own interfaces is in it. This
+        // refuses such a recipient at RCPT, before anything is queued.
+        ("local_transport", NO_LOCAL.to_owned()),
+        ("transport_maps", "texthash:$config_directory/own_addresses".to_owned()),
         // No rule below asks for it, so this gives no host a right to relay.
         ("mynetworks", "127.0.0.1/32".to_owned()),
         ("virtual_mailbox_domains", "texthash:$config_directory/virtual_domains".to_owned()),
@@ -117,6 +134,14 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         // A mailbox sends from its own address only, and only while it may sign in.
         if slot.credential.is_some() { logins.push_str(&format!("{address} {address}\n")) }
     }
+    // The server's own names. A name or an address that Mail hosts is left to the rules for hosted mail: a line here
+    // would take its mail away from the store.
+    let mut own = std::collections::BTreeMap::new();
+    for name in [hostname, "localhost"] { if !plan.domains.contains(&name) { own.insert(name.to_owned(), NO_LOCAL); } }
+    let postmaster = format!("postmaster@{hostname}");
+    if !plan.slots.iter().any(|slot| slot.address == postmaster) { own.insert(postmaster, DISCARDED); }
+    let own: String = own.iter().map(|(key, to)| format!("{key} {to}\n")).collect();
+    tree.put(Program::Postfix, "own_addresses", own)?;
     tree.put(Program::Postfix, "virtual_domains", domains)?;
     tree.put(Program::Postfix, "virtual_mailboxes", mailboxes)?;
     tree.put(Program::Postfix, "sender_logins", logins)?;

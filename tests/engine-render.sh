@@ -16,7 +16,8 @@
 #
 #   Postfix   postconf -n, -M and -P accept every parameter, service and override without a warning; postfix check
 #             finds nothing; every line of every table is found again by postmap -q; the header table takes out the
-#             filter's spam header as a sender could write it and no other header
+#             filter's spam header as a sender could write it and no other header; the local class is refused and the
+#             table of the server's own names only refuses or discards
 #   Dovecot   doveconf accepts the file without a warning and reports the settings sign-in depends on as rendered;
 #             sievec compiles every generated script; doveadm pw verifies a rendered hash against its synthetic credential
 #   Levels    sieve-test runs the server's, the organization's and the member's script in order for each sender and
@@ -97,7 +98,7 @@ for tree in "${trees[@]}"; do
       [ "$(grep -c "^  -o " "$c/master.cf")" = "$(wc -l </tmp/p)" ] || { echo "postconf -P does not report the overrides of master.cf"; exit 1; }
       # Every table is read by the program: each key gives back its value.
       lines=0
-      for table in virtual_domains virtual_mailboxes sender_logins held_recipients; do
+      for table in virtual_domains virtual_mailboxes sender_logins held_recipients own_addresses; do
         while read -r key value; do
           [ "$(postmap -c "$c" -q "$key" "texthash:$c/$table")" = "$value" ] || { echo "table $table: $key"; exit 1; }
           lines=$((lines + 1))
@@ -112,7 +113,23 @@ for tree in "${trees[@]}"; do
       same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
       same mydestination ""; same relay_domains ""; same smtpd_relay_restrictions reject_unauth_destination
       same smtpd_tls_auth_only yes; same milter_default_action tempfail; same smtpd_sasl_auth_enable no
-      echo "$(wc -l </tmp/n) parameters, $(wc -l </tmp/m) services, $(wc -l </tmp/p) overrides, $lines table lines"
+      # Nothing for the server itself: the local class is refused, and no line of the table of its own names gives
+      # mail a program that sends or delivers (PRD 0093 E-18, piece 8c-12).
+      same local_transport "error:5.1.1 this server has no local mailboxes"; same transport_maps "texthash:$c/own_addresses"
+      while read -r key program; do
+        case "$program" in "error:5."*|"discard:"*) ;; *) echo "own_addresses: $key goes to $program"; exit 1 ;; esac
+      done <"$c/own_addresses"
+      # The postmaster of the server, both cases: a mailbox (then the tables of hosted mail answer for it and this
+      # table does not), or none (then it is discarded here). Never both, never neither.
+      postmaster="postmaster@$(postconf -c "$c" -hx myhostname)"
+      if [ "$(postmap -c "$c" -q "$postmaster" "texthash:$c/virtual_mailboxes")" = hosted ]; then
+        [ -z "$(postmap -c "$c" -q "$postmaster" "texthash:$c/own_addresses")" ] || { echo "the postmaster of the server is a mailbox and is discarded"; exit 1; }
+        echo "the postmaster of the server is a mailbox" >/tmp/postmaster
+      else
+        [ "$(postmap -c "$c" -q "$postmaster" "texthash:$c/own_addresses" | cut -d: -f1)" = discard ] || { echo "the postmaster of the server is no mailbox and is not discarded"; exit 1; }
+        echo "the postmaster of the server has no mailbox and is discarded" >/tmp/postmaster
+      fi
+      echo "$(wc -l </tmp/n) parameters, $(wc -l </tmp/m) services, $(wc -l </tmp/p) overrides, $lines table lines; $(cat /tmp/postmaster)"
     ' >"$out/postfix.txt" 2>&1 || { cat "$out/postfix.txt" >&2; fail "$name: Postfix does not accept the rendered configuration"; }
   echo "PASS $name: postconf and postfix check accept the rendered Postfix configuration ($(tail -1 "$out/postfix.txt"))"
 
