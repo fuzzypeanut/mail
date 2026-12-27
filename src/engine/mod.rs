@@ -53,6 +53,13 @@ pub struct Selected { pub engine: Option<Arc<dyn Engine>>, engine_a: Option<Arc<
 impl Selected {
     /// Mail's database is the authority for what an engine hosts. Engine A is configured from it.
     pub fn attach(&self, db: &sqlx::PgPool) { if let Some(engine) = &self.engine_a { engine.attach(db) } }
+    /// The operator's two commands after a restore (PRD 0093, E-22; `a::restored`), once `attach` was called: what the
+    /// transport holds back and the mailboxes that only one side has, and with `release` the release of what is held.
+    pub async fn restored(&self, release: bool) -> anyhow::Result<serde_json::Value> {
+        let Some(engine) = &self.engine_a else { anyhow::bail!("Engine A is not the selected mail engine") };
+        let found = if release { engine.release_held().await } else { engine.restored().await };
+        Ok(serde_json::to_value(found.map_err(|_| anyhow::anyhow!("the mail engine or Mail's database did not answer; ask again"))?)?)
+    }
     /// With Engine A selected, and only then: Mail keeps looking whether the engine runs what its tables say, and puts
     /// that in force when it does not. The programs of Engine A run under leases that only Mail renews (E-29), so
     /// without this an engine would stay stopped after a restart of Mail until the first change. Call once, in the

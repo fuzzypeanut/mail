@@ -49,6 +49,7 @@ pub mod gate;
 pub mod lease;
 pub mod mailer;
 pub mod render;
+pub mod restored;
 pub mod revision;
 pub mod wire;
 #[cfg(test)]

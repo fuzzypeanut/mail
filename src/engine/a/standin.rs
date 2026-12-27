@@ -62,6 +62,7 @@ impl Agent {
             Request::Report {} => ("report", 0), Request::Stage { revision, .. } => ("stage", *revision), Request::Switch { revision, .. } => ("switch", *revision),
             Request::Renew { revision, .. } => ("renew", *revision), Request::Discard { revision, .. } => ("discard", *revision), Request::EndSessions { .. } => ("end-sessions", 0),
             Request::Sessions { .. } => ("sessions", 0), Request::Queue {} => ("queue", 0),
+            Request::Held {} => ("held", 0), Request::Release {} => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0),
         };
         let store = |agent: &Agent| if program != Program::Dovecot { Err(Why::NotThisProgram) } else if !agent.whole() { Err(Why::Failed) } else { Ok(()) };
         let done = match request {
@@ -95,9 +96,11 @@ impl Agent {
             Request::EndSessions { user } => store(self).map(|_| { self.sessions.remove(user); sessions = Some(0); }),
             Request::Sessions { user } => store(self).map(|_| { sessions = Some(self.sessions.get(user).copied().unwrap_or(0)); sign_in = Some(self.signs_in(user)); }),
             Request::Queue {} => if program != Program::Postfix { Err(Why::NotThisProgram) } else if !self.running { Err(Why::Failed) } else { queued = Some(0); Ok(()) },
+            // No stand-in has a queue or mailbox directories of its own; the live cases show these (tests/engine-a.sh).
+            Request::Held {} | Request::Release {} | Request::Mailboxes {} => Err(Why::Failed),
         };
         self.asked.push(Asked { at: began, verb, revision, done: done.is_ok() });
-        Answer { refused: done.err(), state: self.state(program, began), sessions, sign_in, queued }
+        Answer { refused: done.err(), state: self.state(program, began), sessions, sign_in, queued, held: None, mailboxes: None }
     }
 }
 

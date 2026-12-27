@@ -73,6 +73,9 @@ struct Program {
     /// still be writing. The agent has written and synced each staged file whole before any command reads it, so for
     /// such a program it gives the staged files a time `COOLED` in the past.
     cools: bool,
+    /// Run once before the program starts with the first revision of its volume, with that revision, for a program
+    /// whose other volume can hold work from before the revisions did. It fails: the revision is not put in force.
+    first: Option<&'static [&'static str]>,
     /// A command of the program that lists its processes which keep what they read of the files read at each use
     /// (tab-separated, a header line with a column `pid`). The program starts such a process again when it needs one,
     /// and a new one reads the files that are in force then. None: there is no such process to end.
@@ -113,7 +116,7 @@ const RELOADED_WITHIN: Duration = Duration::from_secs(30);
 const SWITCHING: &str = "switching";
 
 const PROGRAMS: [Program; 3] = [
-    Program { name: "postfix", start: START_POSTFIX, ready: Some(POSTFIX_SMTP), asks: None, cools: true, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), given: None, told: &[], anew: None, checks: &[
+    Program { name: "postfix", start: START_POSTFIX, ready: Some(POSTFIX_SMTP), asks: None, cools: true, first: Some(HOLD), reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), given: None, told: &[], anew: None, checks: &[
         Fixed { command: &["postconf", "-c", STAGED, "-n"], silent: true },
         Fixed { command: &["postconf", "-c", STAGED, "-M"], silent: true },
         Fixed { command: &["postfix", "-c", STAGED, "check"], silent: false },
@@ -122,11 +125,11 @@ const PROGRAMS: [Program; 3] = [
     // answers the transport with a temporary error, so the transport delivers the message again (PRD 0093, order
     // step 8, "duplicates"). Its account files and its Sieve scripts are read at each sign-in, lookup and delivery,
     // by their path under `current`; only `dovecot.conf` is read at a start or a reload.
-    Program { name: "dovecot", start: START_DOVECOT, ready: Some(DOVECOT_LMTP), asks: None, cools: false, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]),
+    Program { name: "dovecot", start: START_DOVECOT, ready: Some(DOVECOT_LMTP), asks: None, cools: false, first: None, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]),
         given: Some(Given { settings: &["mail_max_userip_connections"], holder: STORE_SETTINGS }), told: &["dovecot.conf"], anew: Some(STORE_LOOKUPS), checks: &[
         Fixed { command: &["doveconf", "-c", "{staged}/dovecot.conf", "-n"], silent: true },
     ] },
-    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), asks: Some(MILTER_OPTIONS), cools: false, reload: None, given: None, told: &[], anew: None, checks: &[
+    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), asks: Some(MILTER_OPTIONS), cools: false, first: None, reload: None, given: None, told: &[], anew: None, checks: &[
         Fixed { command: &["rspamadm", "configtest", "-c", "{staged}/rspamd.conf"], silent: false },
     ] },
 ];
@@ -144,6 +147,14 @@ const SESSIONS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.
 const SIGN_IN: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "auth", "lookup", USER];
 // The transport only. One line for each queued message; the agent counts the lines.
 const QUEUE: &[&str] = &["postqueue", "-c", "/revision/current/postfix", "-j"];
+// The transport only (E-22). A volume without a revision beside a queue with mail is a restored installation (or a
+// replaced volume), and nobody can say from here what was delivered after that queue was copied. So everything in the
+// queue is put on hold before the transport starts for the first time, and stays there until Mail asks for the
+// release. The queue itself keeps the state: a restart of the agent, the transport or Mail releases nothing.
+const HOLD: &[&str] = &["postsuper", "-c", STAGED, "-h", "ALL"];
+const RELEASE: &[&str] = &["postsuper", "-c", "/revision/current/postfix", "-H", "ALL"];
+/// Where the store keeps the mailboxes: a directory for each organization, in it one for each mailbox.
+const MAILBOXES: &str = "/srv/vmail";
 
 /// The commands of the agent's own that are running now. The agent is the first process of its workload and collects
 /// every process that ends there, but not these: whoever started one collects it. The lock is held while one is
@@ -221,6 +232,34 @@ fn sessions_in(output: &[u8], user: &str) -> Option<u32> {
         sessions = sessions.checked_add(fields[1].parse().ok()?)?;
     }
     Some(sessions)
+}
+
+/// The messages on hold in what `postqueue -j` printed: one JSON object for each queued message, which lists the
+/// recipients it still has to be delivered to and no other. None: a line can not be read; nothing is left out silently.
+fn held_in(output: &[u8]) -> Option<Vec<wire::Waiting>> {
+    let mut held = Vec::new();
+    for line in std::str::from_utf8(output).ok()?.lines() {
+        let message: serde_json::Value = serde_json::from_str(line).ok()?;
+        if message["queue_name"].as_str()? != "hold" { continue }
+        let recipients = message["recipients"].as_array()?.iter().map(|one| one["address"].as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+        held.push(wire::Waiting { message: message["queue_id"].as_str()?.to_owned(), arrived: message["arrival_time"].as_i64()?, sender: message["sender"].as_str()?.to_owned(), recipients });
+    }
+    Some(held)
+}
+
+/// The mailbox directories, as `ORGANIZATION/MAILBOX`, in order. None: the volume could not be read.
+fn mailboxes_in(root: &Path) -> Option<Vec<String>> {
+    let directories = |of: &Path| -> Option<Vec<String>> {
+        fs::read_dir(of).ok()?.map(|entry| { let entry = entry.ok()?; Some(entry.file_type().ok()?.is_dir().then(|| entry.file_name().to_string_lossy().into_owned())) }).collect::<Option<Vec<_>>>().map(|found| found.into_iter().flatten().collect())
+    };
+    let mut found = Vec::new();
+    for organization in directories(root)? {
+        // A new volume's own directory, which is no organization's.
+        if organization == "lost+found" { continue }
+        for mailbox in directories(&root.join(&organization))? { found.push(format!("{organization}/{mailbox}")); }
+    }
+    found.sort();
+    Some(found)
 }
 
 /// The process ids in the answer of a command that lists processes (`Program::anew`): a header line with a column
@@ -491,6 +530,8 @@ impl Agent {
         State { protocol: wire::PROTOCOL, program: self.program.name.to_owned(), running: self.child.is_some(), loaded: self.loaded.clone(),
             intact: current.as_ref().is_some_and(|named| self.intact(named)), current, staged, reads: self.reads, leased: self.child.is_some() && self.leased(), lapses: self.lapses }
     }
+
+    fn transport(&self) -> Result<(), Why> { if self.program.name != "postfix" { Err(Why::NotThisProgram) } else if self.child.is_none() { Err(Why::Failed) } else { Ok(()) } }
 
     fn leased(&self) -> bool { self.until > monotonic_ms() + LEASE_MARGIN_MS }
 
@@ -774,6 +815,15 @@ impl Agent {
         let marked = fs::write(self.root.join(SWITCHING), format!("{}\n", before.as_deref().and_then(Path::to_str).unwrap_or_default()))
             .and_then(|_| fs::File::open(self.root.join(SWITCHING))?.sync_all());
         if marked.is_err() { return Err(Why::Failed) }
+        // The first revision of this volume. What the program's other volume holds is from before it.
+        if let Some(first) = self.program.first.filter(|_| before.is_none() && self.child.is_none()) {
+            let staged = directory.join(self.program.name);
+            if !staged.to_str().and_then(|staged| fixed(first, (STAGED, staged), false)).is_some_and(|(done, _)| done) {
+                log(&format!("{} was not started: what it held before revision {revision} could not be put on hold", self.program.name));
+                let _ = fs::remove_file(self.root.join(SWITCHING));
+                return Err(Why::Failed)
+            }
+        }
         let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same, unread, handed);
         // Kept when the outcome is not known, so that the next start still knows which revision was before.
         if outcome != Err(Why::NotRestored) { let _ = fs::remove_file(self.root.join(SWITCHING)); }
@@ -1020,7 +1070,7 @@ impl Agent {
         // Whatever is answered now about a program that was just started is answered once it takes connections. One
         // that a renewal started and that took none was stopped: the renewal did not put it to work.
         if !self.listening() && renewed == Some(Ok(())) { renewed = Some(Err(Why::NotLoaded)); }
-        let (mut sessions, mut sign_in, mut queued) = (None, None, None);
+        let (mut sessions, mut sign_in, mut queued, mut held, mut mailboxes) = (None, None, None, None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
         let whole = self.child.is_some() && self.loaded.is_some() && self.loaded == self.current() && self.loaded.as_ref().is_some_and(|loaded| self.intact(loaded));
@@ -1046,8 +1096,14 @@ impl Agent {
             Request::Queue {} => if self.program.name != "postfix" { Err(Why::NotThisProgram) } else if self.child.is_none() { Err(Why::Failed) } else {
                 fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| queued = Some(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed)
             },
+            Request::Held {} => self.transport().and_then(|_| {
+                held = Some(fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).and_then(|(_, output)| held_in(&output)).ok_or(Why::Failed)?);
+                Ok(())
+            }),
+            Request::Release {} => self.transport().and_then(|_| fixed(RELEASE, ("", ""), false).filter(|(done, _)| *done).map(|_| ()).ok_or(Why::Failed)),
+            Request::Mailboxes {} => if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else { mailboxes_in(Path::new(MAILBOXES)).map(|found| mailboxes = Some(found)).ok_or(Why::Failed) },
         };
-        Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued }
+        Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued, held, mailboxes }
     }
 }
 
@@ -1188,7 +1244,7 @@ fn run(program: &'static Program) -> Result<(), String> {
             idle = false;
             let answer = match asked.request {
                 Some(request) => agent.answer_at(request, asked.staged, asked.began),
-                None => Answer { refused: Some(Why::Malformed), state: agent.state(), sessions: None, sign_in: None, queued: None },
+                None => Answer { refused: Some(Why::Malformed), state: agent.state(), sessions: None, sign_in: None, queued: None, held: None, mailboxes: None },
             };
             let _ = asked.answer.send(answer);
         }
@@ -1237,8 +1293,8 @@ mod tests {
     #[test]
     fn every_command_is_fixed_and_takes_at_most_one_checked_value() {
         assert_eq!(PROGRAMS.map(|program| program.name), wire::PROGRAMS);
-        let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain(program.anew).chain([program.start]))
-            .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE]);
+        let all = PROGRAMS.iter().flat_map(|program| program.checks.iter().map(|check| check.command).chain(program.reload).chain(program.anew).chain(program.first).chain([program.start]))
+            .chain([SESSIONS_END, SESSIONS, SIGN_IN, QUEUE, RELEASE]);
         // The lease adds no command: a program whose lease is over is ended by signals to its own process group.
         for command in all {
             assert!(!["sh", "bash", "/bin/sh", "env", "xargs", "sudo"].contains(&command[0]), "{command:?}");
@@ -1246,8 +1302,8 @@ mod tests {
             assert!(command.iter().all(|argument| !argument.contains('{') || argument.starts_with(STAGED) || *argument == USER), "{command:?}");
         }
         // A request is one of the verbs with exactly its own fields, and nothing else.
-        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#, r#"{"verb":"renew","revision":1,"hash":"00"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
-        for request in [r#"{"verb":"report","command":"id"}"#, r#"{"verb":"queue","flush":true}"#, r#"{"verb":"run","command":["id"]}"#, r#"{"verb":"exec"}"#, r#"{"verb":"stage"}"#,
+        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"held"}"#, r#"{"verb":"release"}"#, r#"{"verb":"mailboxes"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#, r#"{"verb":"renew","revision":1,"hash":"00"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
+        for request in [r#"{"verb":"report","command":"id"}"#, r#"{"verb":"queue","flush":true}"#, r#"{"verb":"release","message":"-r"}"#, r#"{"verb":"mailboxes","path":"/"}"#, r#"{"verb":"run","command":["id"]}"#, r#"{"verb":"exec"}"#, r#"{"verb":"stage"}"#,
             r#"{"verb":"switch","revision":1,"hash":"00","force":true}"#, r#"{"verb":"renew"}"#, r#"{"verb":"renew","revision":1,"hash":"00","seconds":600}"#, r#"{"verb":"renew","revision":1,"hash":"00","until":0}"#, r#"{"verb":"Report"}"#, r#"["report"]"#, r#""report""#] { assert!(wire::request(request.as_bytes()).is_none(), "{request}") }
         for user in ["olivia@example.test", "first.last+tag@mail.example.test"] { assert!(wire::is_user(user), "{user}") }
         for user in ["", "olivia", "*@example.test", "-A", "-f@example.test", "olivia@example.test other@example.test", "olivia@example.test\n", "o?ivia@example.test",
@@ -1259,10 +1315,10 @@ mod tests {
     /// Stand-ins for a program, each with a volume of its own under /tmp. They run until they are ended and have no
     /// checker. STILL can never be made to read its configuration again. FRAGILE reads it only if the revision in
     /// force holds a file named "loadable". JAMMED fails to read it and leaves the agent unable to move the link.
-    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
-    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
-    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
-    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
     fn volume_of(program: &'static Program) -> Agent {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
@@ -1353,7 +1409,7 @@ mod tests {
     #[test]
     fn a_change_to_files_the_program_reads_at_each_use_is_in_force_by_the_link_alone() {
         let _one = one();
-        const USES: Program = Program { name: "uses", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-uses/current/uses/main.conf"]), ready: None, asks: None, given: None, told: &["main.conf"], anew: None, cools: false };
+        const USES: Program = Program { name: "uses", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-uses/current/uses/main.conf"]), ready: None, asks: None, given: None, told: &["main.conf"], anew: None, cools: false, first: None };
         let mut agent = volume_of(&USES);
         let seconds = |path: PathBuf| fs::metadata(path).and_then(|found| found.modified()).expect("a time").duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs();
         let table = |agent: &Agent, revision: u64, byte: char, file: &str| agent.revisions().join(format!("{revision}-{}", hash(byte))).join("uses").join(file);
@@ -1398,8 +1454,8 @@ mod tests {
     fn a_started_program_is_answered_for_when_it_takes_connections() {
         let _one = one();
         const PORT: u16 = 39_417;
-        const LISTENS: Program = Program { name: "listens", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false };
-        const ENDS_FIRST: Program = Program { name: "endsfirst", start: &["sleep", "0.3"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false };
+        const LISTENS: Program = Program { name: "listens", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        const ENDS_FIRST: Program = Program { name: "endsfirst", start: &["sleep", "0.3"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         // The stand-in's port, opened by the test a while after the program was started.
         let opens_after = |delay: u64| std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(delay)); let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port"); std::thread::sleep(Duration::from_millis(1500)); drop(listener); });
         let mut agent = volume_of(&LISTENS);
@@ -1453,13 +1509,54 @@ mod tests {
         end(&mut agent);
     }
 
+    /// What the program's other volume held before its first revision is put on hold before the program starts (E-22):
+    /// once, with the staged revision, and never for a later one. If that fails nothing is in force and nothing starts.
+    #[test]
+    fn what_was_there_before_the_first_revision_is_held_before_the_program_starts() {
+        let _one = one();
+        const HOLDS: Program = Program { name: "holds", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: Some(&["mkdir", "{staged}/held"]) };
+        const CANNOT: Program = Program { name: "cannot", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: Some(&["false"]) };
+        assert_eq!(HOLDS.first.expect("a command")[1], format!("{STAGED}/held"));
+        let (first, part) = files(&[("main.conf", "a = 1\n")]);
+        let mut agent = volume_of(&HOLDS);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.switch(1, &hash('1')).expect("in force");
+        assert!(agent.root.join("current/holds/held").is_dir() && agent.state().running);
+        let (second, other) = files(&[("main.conf", "a = 2\n")]);
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.switch(2, &hash('2')).expect("in force");
+        assert!(!agent.root.join("current/holds/held").exists(), "a later revision held the program's work again");
+        end(&mut agent);
+        let mut agent = volume_of(&CANNOT);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        assert_eq!(agent.switch(1, &hash('1')), Err(Why::Failed));
+        assert!(agent.child.is_none() && agent.current().is_none() && !agent.root.join(SWITCHING).exists());
+        end(&mut agent);
+    }
+
+    #[test]
+    fn the_held_queue_and_the_mailboxes_are_read_whole_or_not_at_all() {
+        let line = |queue: &str, id: &str| format!(r#"{{"queue_name": "{queue}", "queue_id": "{id}", "arrival_time": 1766800000, "message_size": 400, "forced_expire": false, "sender": "", "recipients": [{{"address": "a@peer.test", "delay_reason": "later"}}, {{"address": "b@peer.test"}}]}}"#);
+        let held = held_in(format!("{}\n{}\n", line("deferred", "A1"), line("hold", "B2")).as_bytes()).expect("read");
+        assert_eq!(held, [wire::Waiting { message: "B2".into(), arrived: 1_766_800_000, sender: String::new(), recipients: vec!["a@peer.test".into(), "b@peer.test".into()] }]);
+        assert_eq!(held_in(b""), Some(Vec::new()));
+        for wrong in ["Mail queue is empty\n", "{}\n", r#"{"queue_name":"hold","queue_id":"C3","arrival_time":1,"sender":"x","recipients":[{}]}"#] { assert_eq!(held_in(wrong.as_bytes()), None, "{wrong}") }
+        let root = Path::new("/tmp/fp-agent-test-mailboxes");
+        let _ = fs::remove_dir_all(root);
+        for directory in ["org-b/2", "org-a/1", "lost+found/x"] { fs::create_dir_all(root.join(directory)).expect("a directory"); }
+        fs::write(root.join("org-a/file"), "").expect("a file");
+        assert_eq!(mailboxes_in(root), Some(vec!["org-a/1".to_owned(), "org-b/2".to_owned()]));
+        assert_eq!(mailboxes_in(&root.join("nowhere")), None);
+        fs::remove_dir_all(root).expect("removed");
+    }
+
     /// A program whose commands wait for a file that was just written gets its staged files dated in the past, so
     /// that its checker reads them at once; the files of any other program keep the time they were written.
     #[test]
     fn the_staged_files_of_a_program_that_waits_for_new_files_are_dated_in_the_past() {
         let _one = one();
-        const WAITS: Program = Program { name: "waits", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: true };
-        const READS_AT_ONCE: Program = Program { name: "atonce", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const WAITS: Program = Program { name: "waits", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: true, first: None };
+        const READS_AT_ONCE: Program = Program { name: "atonce", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let seconds = |path: PathBuf| fs::metadata(path).and_then(|found| found.modified()).expect("a time").duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs() as i64;
         for (program, cooled) in [(&WAITS, true), (&READS_AT_ONCE, false)] {
             let agent = volume_of(program);
@@ -1483,7 +1580,7 @@ mod tests {
     fn a_program_whose_port_is_bound_and_not_served_is_not_ready() {
         let _one = one();
         const PORT: u16 = 39_418;
-        const ASKED: Program = Program { name: "asked", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false };
+        const ASKED: Program = Program { name: "asked", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
         let mut agent = volume_of(&ASKED);
         let (first, part) = files(&[("main.conf", "a = 1\n")]);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
@@ -1531,7 +1628,7 @@ mod tests {
     #[test]
     fn a_switch_whose_lease_is_over_starts_nothing() {
         let _one = one();
-        const LATE: Program = Program { name: "late", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const LATE: Program = Program { name: "late", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let lease = long(LONG);
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
@@ -1576,9 +1673,9 @@ mod tests {
     fn a_clock_that_was_set_back_does_not_hold_a_revision_that_only_adds() {
         let _one = one();
         const KEPT: Program = Program { name: "kept", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-kept/current/kept/main.conf"]), ready: None, asks: None, given: None,
-            told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-kept/listed"]), cools: false };
+            told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-kept/listed"]), cools: false, first: None };
         const BARE: Program = Program { name: "bare", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-bare/current/bare/main.conf"]), ready: None, asks: None, given: None,
-            told: &["main.conf"], anew: None, cools: false };
+            told: &["main.conf"], anew: None, cools: false, first: None };
         let stage = |agent: &Agent, revision: u64, byte: char, accounts: &str| { let (next, part) = files(&[("main.conf", "a = 1\n"), ("accounts", accounts)]); agent.stage(revision, &hash(byte), &part, &next).expect("staged"); };
         for (program, reads) in [(&KEPT, 1), (&BARE, 2)] {
             let mut agent = volume_of(program);
@@ -1608,7 +1705,7 @@ mod tests {
     fn a_setting_handed_to_each_process_at_its_start_is_in_force_without_the_program_reading_again() {
         let _one = one();
         const HANDS: Program = Program { name: "hands", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "/tmp/fp-agent-test-hands/read-again"]), ready: None, asks: None,
-            given: Some(Given { settings: &["limit"], holder: &["cat", "/tmp/fp-agent-test-hands/listed"] }), told: &["main.conf"], anew: None, cools: false };
+            given: Some(Given { settings: &["limit"], holder: &["cat", "/tmp/fp-agent-test-hands/listed"] }), told: &["main.conf"], anew: None, cools: false, first: None };
         let mut agent = volume_of(&HANDS);
         let (listed, read_again) = (agent.root.join("listed"), agent.root.join("read-again"));
         let holder = || Command::new("sleep").arg("600").spawn().expect("a process that holds the settings");
@@ -1665,7 +1762,7 @@ mod tests {
     fn a_change_that_takes_something_away_ends_the_processes_that_keep_what_they_read() {
         let _one = one();
         const KEEPS: Program = Program { name: "keeps", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-keeps/current/keeps/main.conf"]), ready: None, asks: None,
-            given: None, told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-keeps/listed"]), cools: false };
+            given: None, told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-keeps/listed"]), cools: false, first: None };
         let mut agent = volume_of(&KEEPS);
         let listed = agent.root.join("listed");
         let keeper = || Command::new("sleep").arg("600").spawn().expect("a process that keeps what it read");
@@ -1715,7 +1812,7 @@ mod tests {
         let _one = one();
         // A program that does not stop when it is told to, with a worker in a session of its own, as Postfix's master
         // is: a signal to the program's group does not reach the worker, only the end of everything it started does.
-        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         fn gone(pid: u32) -> bool { !alive(pid) || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| after.trim_start().starts_with('Z'))) }
         let worker_of = |main: u32| {
             let waited = Instant::now();
@@ -1803,7 +1900,7 @@ mod tests {
         let _one = one();
         // The reload command fails for the first second after the start, as Postfix's does until its master is up.
         const LATE: Program = Program { name: "late", start: &["sh", "-c", "sleep 1; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = volume_of(&LATE);
@@ -1828,7 +1925,7 @@ mod tests {
     #[test]
     fn a_lease_that_is_over_during_a_switch_restarts_the_program_and_does_not_end_the_workload() {
         let _one = one();
-        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "4"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "4"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let lease = long(LONG);
@@ -1867,7 +1964,7 @@ mod tests {
             "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
             "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
             "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
-            checks: &[], reload: Some(&["sleep", "3.1"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+            checks: &[], reload: Some(&["sleep", "3.1"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
@@ -1952,7 +2049,7 @@ mod tests {
 
         // The agent of a store whose commands can not be run (there is no doveadm here): no count and no verdict, for
         // either verb, although the program runs the revision in force.
-        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let mut agent = volume_of(&DOVECOT);
         let (good, part) = files(&[("dovecot.conf", "protocols = imap\n")]);
         agent.stage(1, &hash('1'), &part, &good).expect("staged");
@@ -1999,8 +2096,8 @@ mod tests {
     #[test]
     fn a_signalled_program_has_reloaded_only_when_it_shows_new_workers() {
         let _one = one();
-        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
-        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (files, part) = files(&[("main.cf", "a = 1\n")]);
         for (program, expected) in [(&WORKERS, true), (&DEAF, false)] {
             let mut agent = volume_of(program);
@@ -2027,7 +2124,7 @@ mod tests {
         // over /proc/uptime); told to stop, the main process ends at once.
         const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
             "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 400 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
-            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let lease = long(LONG);
@@ -2057,7 +2154,7 @@ mod tests {
         end(&mut agent);
 
         // A main process that ended by itself under a lease is seen as ended at once, not after the whole wait.
-        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let mut agent = volume_of(&ENDS);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.switch(1, &hash('1')).expect("the program starts");
@@ -2076,7 +2173,7 @@ mod tests {
     fn an_agent_stopped_at_any_step_starts_again_with_one_whole_revision() {
         let _one = one();
         const WHOLE: Program = Program { name: "whole", start: &["sh", "-c", "test -f /tmp/fp-agent-test-whole/current/whole/loadable && exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
             let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false };

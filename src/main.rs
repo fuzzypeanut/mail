@@ -315,6 +315,15 @@ async fn main() -> Result<()> {
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
     let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
     selected.attach(&db);
+    // PRD 0093, E-22: after a restore the operator lists what the engine holds back, and releases it. Both commands run
+    // beside the service, with its configuration; neither starts a server, renews a lease or changes a revision.
+    match std::env::args().nth(1).as_deref() {
+        Some(command @ ("engine-restored" | "engine-release")) => {
+            println!("{}", serde_json::to_string_pretty(&selected.restored(command == "engine-release").await?)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     selected.keep();
     let engine = selected.engine.clone();
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)

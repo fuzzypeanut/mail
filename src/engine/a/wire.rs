@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 pub const PORT: u16 = 2610;
 /// 2: a report also says how often the program was made to read its configuration (`State::reads`).
 /// 3: the lease (`Request::Renew`, `State::leased`, `State::lapses`).
-pub const PROTOCOL: u32 = 3;
+/// 4: the held queue and the store's mailbox directories (`Request::Held`, `Release`, `Mailboxes`).
+pub const PROTOCOL: u32 = 4;
 /// How long a lease lasts, in milliseconds, counted by the agent from the moment it took the connection that carried
 /// the renewal or the switch: before Mail sent that request, whatever happened to it afterwards. Provisional (PRD
 /// 0093, E-29): with the time the program is given to stop (`STOPS_WITHIN_MS`) it stays below the 5 seconds of E-16.
@@ -59,7 +60,19 @@ pub enum Request {
     Sessions { user: String },
     /// The transport only: the number of messages in the queue.
     Queue {},
+    /// The transport only: the messages on hold, each with the recipients it was not delivered to (E-22).
+    Held {},
+    /// The transport only: everything on hold may be delivered. Only an operator's command asks for this.
+    Release {},
+    /// The store only: the mailbox directories that are there. Changes nothing.
+    Mailboxes {},
 }
+
+/// A message on hold in the transport's queue: its queue identifier, when the transport took it (seconds), its
+/// envelope sender and the recipients still outstanding, as the transport names them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Waiting { pub message: String, pub arrived: i64, pub sender: String, pub recipients: Vec<String> }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -125,6 +138,9 @@ pub struct Answer {
     pub sessions: Option<u32>,
     pub sign_in: Option<bool>,
     pub queued: Option<u64>,
+    pub held: Option<Vec<Waiting>>,
+    /// `ORGANIZATION/MAILBOX` for each directory.
+    pub mailboxes: Option<Vec<String>>,
 }
 
 /// SHA-256 over every path and its bytes, each with its length, in path order: `Revision::hash_of`.

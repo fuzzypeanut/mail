@@ -327,7 +327,7 @@ mod tests {
     fn state(loaded: Option<u64>, current: Option<u64>, running: bool, intact: bool) -> State {
         State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0 }
     }
-    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, state, sessions: None, sign_in: None, queued: None } }
+    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, state, sessions: None, sign_in: None, queued: None, held: None, mailboxes: None } }
 
     /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
     #[test]

@@ -77,6 +77,9 @@ class Session(socketserver.StreamRequestHandler):
                 recipient = text.split(":", 1)[1].split()[0].strip("<>").lower() if ":" in text else ""
                 if sender is None:
                     self.say("503 MAIL first")
+                elif recipient.startswith("later-") and not os.path.exists(os.path.join(directory, "accepts-later")):
+                    # Put off until the runner lets it in (the request peer-accepts-later, E-22).
+                    self.say("451 4.3.0 the synthetic peer takes this recipient later")
                 elif recipient.endswith("@" + DOMAIN):
                     recipients.append(recipient)
                     self.say("250 ok")
