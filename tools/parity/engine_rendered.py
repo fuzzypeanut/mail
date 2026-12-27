@@ -154,6 +154,10 @@ def postfix_value(found, name, value, where, tables):
         match = re.fullmatch(r"inet:(" + HOST + r"):(\d+)", value)
         if not match or int(match.group(match.lastindex)) <= 1023:
             found.error(where, f"{name} is not a host and a port above 1023: {value!r}")
+    elif name in ("milter_connect_timeout", "milter_command_timeout", "milter_content_timeout"):
+        # Longer, and a filter that does not answer keeps a session past the time Mail waits for the transport.
+        if not re.fullmatch(r"[0-9]{1,2}s", value) or not 1 <= int(value[:-1]) <= 30:
+            found.error(where, f"{name} is not a time of 1 to 30 seconds: {value!r}")
     elif name == "smtpd_sasl_type":
         found.use("postfix", "sasl-server-type", value, where)
     elif not re.fullmatch(r"[A-Za-z0-9 ,./:=>?_-]*", value):

@@ -788,6 +788,20 @@
    "replace": "    \"ARC_DNSFAIL\" {\n      weight = 8;\n    }\n    \"ARC_UNLISTED\" {\n      weight = 8;\n    }\n"
   },
   {
+   "kind": "other",
+   "what": "Postfix: a filter that is waited for longer than Mail waits for the transport",
+   "path": "postfix/main.cf",
+   "find": "milter_content_timeout = 15s\n",
+   "replace": "milter_content_timeout = 300s\n"
+  },
+  {
+   "kind": "other",
+   "what": "Postfix: a filter that is waited for without a unit of time",
+   "path": "postfix/main.cf",
+   "find": "milter_connect_timeout = 5s\n",
+   "replace": "milter_connect_timeout = 5\n"
+  },
+  {
    "kind": "unlisted identifier",
    "what": "Rspamd: another option of the dmarc module",
    "path": "rspamd/rspamd.conf",

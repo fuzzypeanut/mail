@@ -161,6 +161,11 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
         }
     } else if ["smtpd_milters", "non_smtpd_milters", "smtpd_sasl_path"].contains(&name) {
         if !inet(value).is_some_and(|port| port > 1023) { found.error(place, format!("{name} is not a host and a port above 1023: {value:?}")); }
+    } else if ["milter_connect_timeout", "milter_command_timeout", "milter_content_timeout"].contains(&name) {
+        // Longer, and a filter that does not answer keeps a session past the time Mail waits for the transport.
+        if !value.strip_suffix('s').and_then(|seconds| seconds.parse::<u32>().ok().filter(|_| seconds.len() <= 2)).is_some_and(|seconds| (1..=30).contains(&seconds)) {
+            found.error(place, format!("{name} is not a time of 1 to 30 seconds: {value:?}"));
+        }
     } else if name == "smtpd_sasl_type" {
         found.uses("postfix", "sasl-server-type", value, place);
     } else if !all(value, |c| c.is_ascii_alphanumeric() || " ,./:=>?_-".contains(c)) {
