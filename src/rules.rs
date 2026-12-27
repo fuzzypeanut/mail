@@ -143,13 +143,19 @@ pub fn moves<'a>(rules: &'a [Rule], facts: &Facts, exists: impl Fn(Uuid) -> bool
 /// - `{"moves": "yes", "rules", "folder"}`: the rule, or the rules of which one decides, and the folder's path.
 /// - `{"moves": "no"}`.
 /// - `{"moves": "unknown", "rule", "missing"}`: the first rule the answer depends on and the kinds of information missing.
+/// - `{"moves": "unreadable"}`: the stored rules are not rules that this version knows. It is an answer and no error: rules
+///   are read only for a sender that is not blocked, so a refusal here would tell which senders are.
 pub async fn check(db: &mut sqlx::PgConnection, account: Uuid, address: &str, name: Option<&str>) -> Result<Value, sqlx::Error> {
-    let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
-        .bind(account).fetch_optional(&mut *db).await?.map(|j| j.0).unwrap_or_default();
+    let stored: Option<Value> = sqlx::query_scalar("SELECT rules FROM rule_set WHERE account_id=$1").bind(account).fetch_optional(&mut *db).await?;
     // The folders as live mail reads them (`apply`): a rule whose folder is gone moves nothing.
     let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
         .bind(account).fetch_all(&mut *db).await?.into_iter().collect();
-    Ok(answer(&moves(&rules, &entered(address, name), |folder| folders.contains_key(&folder)), &folders))
+    Ok(decide(stored.unwrap_or_else(|| json!([])), &entered(address, name), &folders))
+}
+
+fn decide(stored: Value, facts: &Facts, folders: &BTreeMap<Uuid, String>) -> Value {
+    let Ok(rules) = serde_json::from_value::<Vec<Rule>>(stored) else { return json!({"moves": "unreadable"}) };
+    answer(&moves(&rules, facts, |folder| folders.contains_key(&folder)), folders)
 }
 
 /// What an administrator entered about a sender, in lower case as live mail compares it. Nothing else is known.
@@ -435,6 +441,15 @@ fn removes_copied(uidplus: bool) -> bool { uidplus }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_rules_that_can_not_be_read_are_an_answer_and_no_error() {
+        let facts = entered(None);
+        for stored in [json!(null), json!({}), json!([{"name": "A"}]), json!([{"id": Uuid::nil(), "name": "A", "conditions": [], "actions": {}, "later": true}])] {
+            assert_eq!(decide(stored, &facts, &BTreeMap::new()), json!({"moves": "unreadable"}));
+        }
+        assert_eq!(decide(json!([]), &facts, &BTreeMap::new()), json!({"moves": "no"}));
+    }
 
     #[test]
     fn a_confirmed_copy_is_only_removed_exactly() {

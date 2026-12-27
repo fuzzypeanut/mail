@@ -4251,7 +4251,14 @@ def levels_lookup():
         revision = [a for a in api("GET", "/accounts", **olivia)["items"] if a["id"] == mailbox][0]["revision"]
         api("DELETE", "/accounts", params={"id": mailbox}, headers={"If-Match": f'"{revision}"'}, **olivia)
 
-phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+def levels_lookup_unreadable():
+    """The rules stored for Alice's mailbox can't be read (tests/run.sh): the check of a sender still answers for every sender."""
+    ask = lambda sender: api("POST", lookup_of(alice_actor), dict(inputs=dict(mailbox="alice@example.test", sender=sender)))
+    assert ask("x@spam.test")["details"][0]["text"] == "Blocked entry: spam.test"
+    assert ask("someone@fine.test") == {"result": "No blocked sender matches. The member's rules were not checked.", "details": []}
+    print("PASS with stored rules that can't be read, the check of a sender answered for a blocked and an unblocked sender alike and refused neither")
+
+phases = dict(harness=harness, levels_lookup_unreadable=levels_lookup_unreadable, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,

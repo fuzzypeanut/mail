@@ -280,6 +280,16 @@ run_phase levels
 run_phase levels_blocking
 run_phase levels_shown
 run_phase levels_lookup
+# Settings v1: a refused test is not recorded in the platform's Audit, so no refusal may depend on what is stored about the
+# member. Rules are read only for a sender that is not blocked: with rules that Mail can't read, both senders get an answer.
+as_owner <<'SQL'
+INSERT INTO rule_set (account_id,rules) SELECT id, '[{"later":true}]' FROM account WHERE organization='org-first' AND email='alice@example.test'
+    ON CONFLICT (account_id) DO UPDATE SET rules=rule_set.rules || '[{"later":true}]';
+SQL
+run_phase levels_lookup_unreadable
+as_owner <<'SQL'
+UPDATE rule_set SET rules=rules - (-1) WHERE account_id=(SELECT id FROM account WHERE organization='org-first' AND email='alice@example.test');
+SQL
 run_phase levels_limit
 run_phase levels_inherited
 run_phase levels_personal

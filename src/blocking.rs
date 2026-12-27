@@ -96,9 +96,9 @@ pub async fn levels_in(tx: &mut sqlx::PgConnection, organization: &str, owner: U
 /// When each of the entries that block a sender was added to its list, for the administrator's check (B-9). `found` is
 /// what `Lists::blocking` returned for the lists of `levels_in`, read in the same transaction: only those entries are
 /// reported, so a list that does not apply to the mailbox contributes nothing. In the order server, organization,
-/// personal, and by entry within a level.
+/// personal, and by entry within a level. Every entry of `found` is in the result: one without a stored time has None.
 pub async fn added(tx: &mut sqlx::PgConnection, organization: &str, owner: Uuid, found: &[(Level, String)])
-    -> Result<Vec<(Level, String, chrono::DateTime<chrono::Utc>)>, sqlx::Error>
+    -> Result<Vec<(Level, String, Option<chrono::DateTime<chrono::Utc>>)>, sqlx::Error>
 {
     if found.is_empty() { return Ok(Vec::new()) }
     let entries: Vec<&str> = found.iter().map(|(_, entry)| entry.as_str()).collect();
@@ -107,14 +107,19 @@ pub async fn added(tx: &mut sqlx::PgConnection, organization: &str, owner: Uuid,
         UNION ALL SELECT level, entry, added_at FROM level_entry WHERE list='blocked' AND entry = ANY($3)
             AND ((level='server' AND organization='') OR (level='organization' AND organization=$1))")
         .bind(organization).bind(owner).bind(&entries).fetch_all(&mut *tx).await?;
+    Ok(dated(found, &rows))
+}
+
+/// Each found entry with the time its row (level, entry, time) has.
+fn dated(found: &[(Level, String)], rows: &[(String, String, chrono::DateTime<chrono::Utc>)]) -> Vec<(Level, String, Option<chrono::DateTime<chrono::Utc>>)> {
     let mut result = Vec::new();
     for level in [Level::Server, Level::Organization, Level::Personal] {
         let mut at: Vec<_> = found.iter().filter(|(of, _)| *of == level)
-            .filter_map(|(_, entry)| rows.iter().find(|row| row.0 == level.name() && &row.1 == entry).map(|row| (level, entry.clone(), row.2))).collect();
+            .map(|(_, entry)| (level, entry.clone(), rows.iter().find(|row| row.0 == level.name() && &row.1 == entry).map(|row| row.2))).collect();
         at.sort_by(|a, b| a.1.cmp(&b.1));
         result.extend(at);
     }
-    Ok(result)
+    result
 }
 
 /// The lists that apply to a mailbox, one for each level.
@@ -163,6 +168,14 @@ mod tests {
     use super::*;
 
     /// B-8: the answer names levels; of the entries it holds only the owner's own.
+    #[test]
+    fn an_entry_without_a_stored_time_is_still_reported() {
+        let at = chrono::DateTime::UNIX_EPOCH;
+        let found = [(Level::Personal, "b.test".to_owned()), (Level::Personal, "a.test".to_owned()), (Level::Server, "a.test".to_owned())];
+        assert_eq!(dated(&found, &[("personal".into(), "a.test".into(), at)]),
+            [(Level::Server, "a.test".into(), None), (Level::Personal, "a.test".into(), Some(at)), (Level::Personal, "b.test".into(), None)]);
+    }
+
     #[test]
     fn a_reader_is_told_the_levels_and_only_the_owners_own_entries() {
         let lists = Lists::new(vec!["server.example".into(), "both.example".into()], vec!["organization.example".into(), "both.example".into()],

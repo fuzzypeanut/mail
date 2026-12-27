@@ -758,12 +758,16 @@ fn plain(value: &str) -> String {
 /// The answer to the check of a sender, in the shape of settings v1: one sentence, and details. If the sender is blocked,
 /// each entry that matches, with its level and when it was added; rules don't run on such mail (B-2). Otherwise whether
 /// the member's rules move the message, which `rules::check` decided.
-fn test_answer(blocked: &[(blocking::Level, String, chrono::DateTime<chrono::Utc>)], rules: Option<&Value>) -> Value {
+fn test_answer(blocked: &[(blocking::Level, String, Option<chrono::DateTime<chrono::Utc>>)], rules: Option<&Value>) -> Value {
     if !blocked.is_empty() {
         // The last two places are for the note about the rules and the number of entries that did not fit.
         let shown = if blocked.len() < DETAILS { blocked.len() } else { DETAILS - 2 };
         let mut details: Vec<Value> = blocked[..shown].iter()
-            .map(|(level, entry, added)| json!({"text": format!("Blocked entry: {}", plain(entry)), "source": level.name(), "since": added})).collect();
+            .map(|(level, entry, added)| {
+                let mut detail = json!({"text": format!("Blocked entry: {}", plain(entry)), "source": level.name()});
+                if let Some(added) = added { detail["since"] = json!(added) }
+                detail
+            }).collect();
         if shown < blocked.len() { details.push(json!({"text": format!("{} more entries match.", blocked.len() - shown)})) }
         details.push(json!({"text": "The member's rules do not run on mail from a blocked sender."}));
         return json!({"result": "This sender is blocked: new mail is moved to Junk when it arrives. It is not refused.", "details": details});
@@ -796,6 +800,9 @@ fn test_answer(blocked: &[(blocking::Level, String, chrono::DateTime<chrono::Utc
 /// - The decision is made with the code of live mail: `blocking::levels_in` and `Lists::blocking` for the lists, so the
 ///   server's and the organization's count only for a mailbox in the mail domains, and `rules::moves` for the rules.
 /// - The answer is plain text in the shape of the platform's settings v1 (`test_answer`). It does not repeat what was asked.
+/// - Once the input is accepted, nothing that is stored about the member decides on a refusal: a refusal reaches the
+///   administrator without a record in the platform's Audit (settings v1). An unknown mailbox, an entry without a time and
+///   rules that can't be read are ordinary answers. What remains is a database that does not answer.
 /// - It reads the member's account row, the settings and the account's rules and folders. It never reads a message, a
 ///   subject, a recipient or a list of messages, and the answer holds none.
 /// - Only a mailbox the member owns in this organization: there the member's own list and rules apply. A mailbox that
@@ -829,9 +836,6 @@ pub async fn test(State(app): State<Arc<App>>, headers: HeaderMap, Path((member,
     let rules = if found.is_empty() { Some(crate::rules::check(&mut tx, account, &sender, name.as_deref()).await?) } else { None };
     audit(&mut *tx, &who, LOOKED_UP, Some(member), "success").await?;
     tx.commit().await?;
-    // Every entry that blocks has a row with its time, read in the same view. If one had none, the answer would say
-    // "not blocked" for a sender that is: refuse instead.
-    if blocked.len() != found.len() { return Err(UNAVAILABLE) }
     ok(test_answer(&blocked, rules.as_ref()))
 }
 
@@ -887,13 +891,16 @@ mod tests {
     #[test]
     fn a_check_of_a_sender_answers_in_bounded_lines_of_plain_text() {
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00.123Z").unwrap().with_timezone(&chrono::Utc);
-        let entry = |level, name: &str| (level, name.to_owned(), at);
+        let entry = |level, name: &str| (level, name.to_owned(), Some(at));
         let not_run = json!({"text": "The member's rules do not run on mail from a blocked sender."});
         let blocked = test_answer(&[entry(blocking::Level::Server, "spammer.test"), entry(blocking::Level::Personal, "a@spammer.test")], None);
         assert_eq!(blocked, json!({"result": "This sender is blocked: new mail is moved to Junk when it arrives. It is not refused.", "details": [
             {"text": "Blocked entry: spammer.test", "source": "server", "since": "2026-12-24T10:00:00.123Z"},
             {"text": "Blocked entry: a@spammer.test", "source": "personal", "since": "2026-12-24T10:00:00.123Z"}, not_run]}));
+        // Neither an entry without a time nor rules that can't be read is a refusal.
+        assert_eq!(test_answer(&[(blocking::Level::Personal, "a.test".into(), None)], None)["details"][0], json!({"text": "Blocked entry: a.test", "source": "personal"}));
         let of = |rules: Value| test_answer(&[], Some(&rules));
+        assert_eq!(of(json!({"moves": "unreadable"})), json!({"result": "No blocked sender matches. The member's rules were not checked.", "details": []}));
         assert_eq!(of(json!({"moves": "no"})), json!({"result": "No blocked sender matches, and the member's rules do not move the message.", "details": []}));
         assert_eq!(of(json!({"moves": "yes", "rules": ["A"], "folder": "Work"}))["details"], json!([{"text": "The rule “A” moves it to the folder “Work”."}]));
         assert_eq!(of(json!({"moves": "yes", "rules": ["A", "B"], "folder": null}))["details"], json!([
