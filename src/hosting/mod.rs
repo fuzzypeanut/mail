@@ -912,7 +912,9 @@ impl<'a> Hosting<'a> {
             .execute(&mut *open.tx).await?;
         self.reached(Step::AcknowledgementCommit)?;
         open.tx.commit().await?;
-        let _ = self.revoke(engine, checked, &revocation, false).await;
+        // Asked as the revocation's own operation. Under the operation of the credential's issue, an engine that took the
+        // credential would answer it as a repetition of that and keep the credential until the next replay.
+        let _ = self.revoke(engine, &Checked::replayed(&revocation), &revocation, false).await;
         Ok(Settled::Refused(refusal))
     }
 

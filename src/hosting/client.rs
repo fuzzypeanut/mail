@@ -159,7 +159,7 @@ impl<'a> Hosting<'a> {
         } else {
             // The member may hold the address as an account of another kind already: that one is not replaced.
             sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,
-                username,sealed_credential,sent_copy,status,status_code) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'disabled','HOSTED_CHANGE_PENDING') ON CONFLICT (organization,actor,email) DO NOTHING")
+                username,sealed_credential,sent_copy,status,status_code,sync_requested) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'disabled','HOSTED_CHANGE_PENDING',false) ON CONFLICT (organization,actor,email) DO NOTHING")
                 .bind(organization).bind(member).bind(mailbox).bind(&address).bind(&provider.id)
                 .bind(&provider.imap.host).bind(i32::from(provider.imap.port)).bind(provider.imap.security.as_str())
                 .bind(&provider.smtp.host).bind(i32::from(provider.smtp.port)).bind(provider.smtp.security.as_str())
