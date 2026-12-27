@@ -217,11 +217,10 @@ impl Kind {
             Kind::DomainVerify => Some("UPDATE hosted_domain SET verification='unverified', verified_at=NULL WHERE organization=$1 AND id=$2"),
             Kind::DomainDisable => Some("UPDATE hosted_domain SET disabled=false WHERE organization=$1 AND id=$2"),
             Kind::DomainRemove => Some("UPDATE hosted_domain SET removed_at=NULL WHERE organization=$1 AND id=$2"),
-            // A mailbox the engine never had took no mail: its address is held by nothing (`released`).
-            Kind::MailboxCreate => Some("UPDATE hosted_mailbox SET removed_at=clock_timestamp(), drained_at=clock_timestamp() WHERE organization=$1 AND id=$2"),
+            Kind::MailboxCreate => Some("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2"),
             Kind::MailboxDisable => Some("UPDATE hosted_mailbox SET disabled=false WHERE organization=$1 AND id=$2"),
             Kind::MailboxRestore => Some("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2"),
-            Kind::MailboxRemove => Some("UPDATE hosted_mailbox SET removed_at=NULL, drained_at=NULL WHERE organization=$1 AND id=$2"),
+            Kind::MailboxRemove => Some("UPDATE hosted_mailbox SET removed_at=NULL WHERE organization=$1 AND id=$2"),
             Kind::CredentialIssue | Kind::CredentialRevoke | Kind::BlockedOrganizationSet | Kind::BlockedPersonalSet | Kind::DkimSet => None,
         }
     }
@@ -1492,47 +1491,21 @@ impl<'a> Hosting<'a> {
     pub async fn mailbox_create(&self, who: &'a Admitted, address: &str, account: Uuid) -> Result<(MailboxId, Changed), Refused> {
         self.engine()?;
         let address = Address::parse(address)?;
+        // The address of a removed mailbox is free at once, also for another organization that now has the domain: the
+        // engine keeps what it accepted for a mailbox under the mailbox's identifier, never under its address, and
+        // returns it when the mailbox is gone (PRD 0093, piece 8c-21; Engine A: `engine::a::render`).
+        let mut open = self.open(who, true).await?;
+        let (domain, _, disabled) = open.domain(&address.domain()).await?;
+        if disabled { return Err(Refusal::Disabled.into()) }
+        let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM actor_access WHERE organization=$1 AND actor=$2 AND denied_at IS NULL)")
+            .bind(open.checked.organization()).bind(account).fetch_one(&mut *open.tx).await?;
+        if !member { return Err(Refusal::NotFound.into()) }
         let local = address.as_str().split_once('@').map(|(local, _)| local).unwrap_or_default();
-        let mut asked = false;
-        let (mut open, domain) = loop {
-            let mut open = self.open(who, true).await?;
-            let (domain, _, disabled) = open.domain(&address.domain()).await?;
-            if disabled { return Err(Refusal::Disabled.into()) }
-            let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM actor_access WHERE organization=$1 AND actor=$2 AND denied_at IS NULL)")
-                .bind(open.checked.organization()).bind(account).fetch_one(&mut *open.tx).await?;
-            if !member { return Err(Refusal::NotFound.into()) }
-            // The address may still be held by a mailbox that was removed: of this organization, or of the one that
-            // had the domain before (the name is compared, not the domain's row). Mail the engine accepted for that
-            // mailbox and has not delivered is kept under the address, and would be filed for whoever holds the
-            // address when it is delivered. So the address is taken until the engine has confirmed that it holds
-            // nothing for it (`released`), and "taken" is all the caller learns.
-            let held: Vec<Uuid> = sqlx::query_scalar("SELECT m.id FROM hosted_mailbox m JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id
-                WHERE d.name=$1 AND m.local_part=$2 AND m.removed_at IS NOT NULL AND m.drained_at IS NULL").bind(address.domain().as_str()).bind(local).fetch_all(&mut *open.tx).await?;
-            if held.is_empty() { break (open, domain) }
-            // Nothing was written. The engine is asked outside the transaction, once.
-            drop(open);
-            if asked || !self.released(&who.proof, &address, &held).await? { return Err(Refusal::Conflict.into()) }
-            asked = true;
-        };
         let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: address.clone(), account };
         sqlx::query("INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ($1,$2,$3,$4,$5)")
             .bind(open.checked.organization()).bind(mailbox.id.0).bind(domain).bind(local).bind(account).execute(&mut *open.tx).await.map_err(taken_error)?;
         let intent = open.intend(Kind::MailboxCreate, mailbox.id.0, Some(mailbox.id.0), false).await?;
         Ok((mailbox.id, self.told(open, intent, None).await?))
-    }
-
-    /// Whether the address of removed mailboxes is free again: the engine confirmed that it accepts nothing for the
-    /// address and holds nothing it accepted for it (`Engine::drained`). Only that answer frees it, and it is recorded
-    /// on each removed mailbox whose removal is settled, so it is asked for once. An engine that can not be reached,
-    /// can not say, or still holds mail leaves the address taken. The rows may be another organization's (a domain
-    /// that changed hands): nothing of them is read here but that they hold the address, and the caller learns nothing.
-    async fn released(&self, checked: &Checked, address: &Address, held: &[Uuid]) -> Result<bool, Refused> {
-        let engine = self.engine()?;
-        if !matches!(engine.drained(checked, address).await, Ok(true)) { return Ok(false) }
-        sqlx::query("UPDATE hosted_mailbox SET drained_at=clock_timestamp() WHERE id=ANY($1) AND removed_at IS NOT NULL AND drained_at IS NULL
-            AND NOT EXISTS (SELECT FROM hosting_intent i WHERE i.organization=hosted_mailbox.organization AND i.target=hosted_mailbox.id AND i.operation=$2 AND i.state='pending')")
-            .bind(held).bind(Kind::MailboxRemove.action()).execute(self.db).await?;
-        Ok(true)
     }
 
     /// Disables a mailbox: the engine takes no sign-in for it and defers its mail.

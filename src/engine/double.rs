@@ -51,10 +51,11 @@ struct State {
     leaked: Option<String>,
     /// The operations of the hosting layer that were applied.
     ledger: Ledger<()>,
-    /// The store can not be reached: mail is accepted and waits, each message under the address it was accepted for.
+    /// The store can not be reached: mail is accepted and waits, each message for the mailbox it was accepted for.
     stalled: bool,
-    /// What waits: the address, the message, the delivery it was accepted as, and which of the address's mailboxes it is for.
-    queued: Vec<(String, Vec<u8>, DeliveryId, usize)>,
+    /// What waits: the mailbox it was accepted for, by its identifier and never by its address, the message, and the
+    /// delivery it was accepted as.
+    queued: Vec<(MailboxId, Vec<u8>, DeliveryId)>,
 }
 
 pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault> }
@@ -120,10 +121,10 @@ impl State {
     }
     fn deliver(&mut self, recipient: &str, message: &[u8], fault: Option<Fault>) -> Recipient {
         match self.route(recipient) {
-            // Accepted while the store is away: it waits under its address, as a transport's queue keeps it.
+            // Accepted while the store is away: it waits for the mailbox it was accepted for, by the mailbox's identifier.
             Ok(targets) if self.stalled => Recipient { recipient: recipient.to_owned(), outcome: Accepted::Accepted, reason: None, deliveries: (0..targets.len()).map(|nth| {
                 let delivery = DeliveryId(Uuid::new_v4());
-                self.queued.push((recipient.to_owned(), message.to_vec(), delivery, nth));
+                self.queued.push((targets[nth], message.to_vec(), delivery));
                 delivery
             }).collect() },
             Ok(targets) => Recipient { recipient: recipient.to_owned(), outcome: Accepted::Accepted, reason: None,
@@ -204,15 +205,14 @@ impl Double {
     }
 
     /// The store goes away, or comes back. While it is away, mail is accepted and waits. When it is back, each waiting
-    /// message is filed for whoever holds its address then, as a transport that routes by the address does, and one
-    /// whose address nobody holds is returned to its sender. Nothing here keeps mail from a new holder of the
-    /// address: that is Mail's part (`hosting::mailbox_create` and `Engine::drained`).
+    /// message is filed for the mailbox it was accepted for and for no other: one whose mailbox is gone is returned
+    /// to its sender, whoever holds its address by then (PRD 0093, piece 8c-21).
     pub fn stall(&self, away: bool) {
         let mut state = self.state.lock().expect("double state");
         state.stalled = away;
         if away { return }
-        for (recipient, message, delivery, nth) in std::mem::take(&mut state.queued) {
-            if let Some(mailbox) = state.route(&recipient).ok().and_then(|targets| targets.get(nth).copied()) { state.file_as(mailbox, &message, self.fault, delivery); }
+        for (mailbox, message, delivery) in std::mem::take(&mut state.queued) {
+            if state.mailboxes.contains_key(&mailbox) { state.file_as(mailbox, &message, self.fault, delivery); }
         }
     }
     /// Every delivery a mailbox holds.
@@ -446,11 +446,6 @@ impl Engine for Double {
                     .map(|part| PartStatus { part, healthy: true, revision: state.revision, hash: hash.clone() }).collect(),
                 queue: 0 })
         })
-    }
-    fn drained<'a>(&'a self, _who: &'a Checked, address: &'a Address) -> Asked<'a, bool> {
-        let state = self.state.lock().expect("double state");
-        let free = !state.mailboxes.values().any(|found| &found.address == address) && !state.queued.iter().any(|(recipient, ..)| recipient == address.as_str());
-        Box::pin(std::future::ready(Ok(free)))
     }
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         let fault = self.fault;

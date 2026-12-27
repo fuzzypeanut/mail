@@ -1,18 +1,9 @@
 -- PRD 0093, piece 8c-21 (review of pull request 56, three findings on what keeps organizations apart). Forward only:
 -- nothing of migrations 0016 and 0017 is rewritten, and no row is changed.
 
--- An address is routed by its text: the transport keeps a queued message under the address it was accepted for, and the
--- store files it for whoever holds that address when the message is delivered. A mailbox that is removed leaves its
--- address free in the index hosted_mailbox_address (migration 0016), so a message accepted for the mailbox before and
--- still queued could be filed for a mailbox created afterwards under the same address, of another member or, after
--- the domain changed hands, of another organization. From here a removed mailbox holds its address until the engine
--- has confirmed that nothing it accepted for that address is still queued: drained_at is that confirmation, and the
--- hosting layer creates no mailbox under the address of a removed one without it (hosting::mailbox_create). A row
--- removed before this migration has none and is asked for like any other.
-ALTER TABLE hosted_mailbox ADD COLUMN drained_at timestamptz;
-ALTER TABLE hosted_mailbox ADD CONSTRAINT hosted_mailbox_drained CHECK (drained_at IS NULL OR removed_at IS NOT NULL);
--- The removed mailboxes whose address is still held, by the name before the @.
-CREATE INDEX hosted_mailbox_held ON hosted_mailbox (local_part) WHERE removed_at IS NOT NULL AND drained_at IS NULL;
+-- Nothing here is for the first finding (mail queued for a removed mailbox reaching a new holder of its address): that
+-- is closed in the rendered configuration, which binds a message to its mailbox's identifier when it is accepted
+-- (engine::a::render), and needs no column.
 
 -- The name of a DKIM key (hosted_domain.dkim_key) names an operator secret, and every organization's names are read
 -- from one directory of the filter. A name alone therefore let any organization sign with any key of the server.

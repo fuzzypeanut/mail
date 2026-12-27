@@ -2104,12 +2104,12 @@ async fn a_change_that_a_programs_checker_refuses_is_taken_back_and_holds_nothin
 // and a case passes only if mail of the blocked sender was seen filed in Junk by a store that ran.
 
 /// Review of pull request 56, first finding (piece 8c-21), against the real programs. The transport takes a message
-/// for a mailbox while the store is off the test network, and keeps it, under the address. The store comes back; before
-/// the transport tries again the mailbox is retired (its credential revoked, the mailbox and its domain removed), and
-/// another organization adds the domain. That organization is refused the address for as long as the transport holds
-/// anything, as it would be for an address in use. Once the transport's queue is empty (it found nobody at the address
-/// and returned the message) the address is free; the new mailbox holds nothing of the old message, the new
-/// organization can not ask about the old delivery, and mail from then on is the new holder's.
+/// for a mailbox while the store is off the test network, and keeps it, for the mailbox's identifier (`render`). The
+/// store comes back; before the transport tries again the mailbox is retired (its credential revoked, the mailbox and
+/// its domain removed), another organization adds the domain and gets the address for a new mailbox at once, while
+/// the transport still holds the message. The transport tries again: the store knows no such mailbox and the message
+/// is returned (the harness reads that in the transport's log). The new mailbox holds nothing of the old message, the
+/// new organization can not ask about the old delivery, and mail from then on is the new holder's.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_its_address() {
@@ -2169,33 +2169,30 @@ async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_i
     let _ = hosting.domain_add(&second_who, "reuse.test").await.expect("the domain, for the second organization");
     let _ = hosting.domain_verify(&second_who, &DnsProof::synthetic("reuse.test")).await.expect("verified");
     settled("org-reuse-second").await;
-    // The address is taken while the transport holds anything.
+    // The address is free at once, while the transport still holds the message for the first mailbox.
     let held = queued().await.expect("the transport's queue is counted");
-    assert!(held >= 1, "the transport delivered or returned the message by itself before the address was asked for, so this case shows nothing");
-    refused_as!("the address of the removed mailbox, for the second organization", hosting.mailbox_create(&second_who, ADDRESS, account).await, Refused::Because(Refusal::Conflict));
-    assert_eq!(hosting.mailboxes(&second_who).await.expect("the mailboxes").len(), 0);
-
-    // The transport tries again: nobody holds the address, and the message goes back to its sender. Then the address is free.
+    assert!(held >= 1, "the transport delivered or returned the message by itself before the address was given away, so this case shows nothing");
     let waited = Instant::now();
-    let (mut refusals, mut tries) = (0, 0);
     let (new, created) = loop {
-        asked("flush-transport").await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        tries += 1;
         match hosting.mailbox_create(&second_who, ADDRESS, account).await {
             Ok(made) => break made,
-            Err(Refused::Because(Refusal::Conflict)) => refusals += 1,
-            // The engine is busy with something else for a moment.
+            // The engine is busy with something else for a moment. A conflict would be the address held back, and fails.
             Err(Refused::Because(Refusal::Deferred | Refusal::Unavailable)) => {}
             Err(other) => panic!("the address of the removed mailbox: {other:?}"),
         }
-        assert!(waited.elapsed() < Duration::from_secs(240), "the address was not free again although the transport was asked to try {tries} times: {:?} queued", queued().await);
+        assert!(waited.elapsed() < Duration::from_secs(120), "the address of the removed mailbox could not be asked for");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     };
     assert_ne!(new, first.mailbox);
     settled("org-reuse-second").await;
     let issued = hosting.credential_issue(&second_who, new.0).await.expect("a credential for the new mailbox");
     settled("org-reuse-second").await;
     let secret = sealer.open(&issued.sealed, "org-reuse-second", account, new.0).expect("the sealed credential opens");
+    assert_eq!(filed(&engine, ADDRESS, &secret, old, Duration::ZERO).await, None, "mail accepted for the first holder was delivered to the new holder of the address");
+    // The transport tries again, with the new mailbox in force: the store refuses the first mailbox's identifier and the
+    // message goes back to its sender. The harness reads that in the transport's log, and fails the run if it is not there.
+    let returned = Instant::now();
+    asked(&format!("returned-{ADDRESS}")).await;
     // The new holder has nothing of the old message, now or a little later, and can not ask about it.
     assert_eq!(filed(&engine, ADDRESS, &secret, old, Duration::from_secs(10)).await, None, "mail accepted for the first holder was delivered to the new holder of the address");
     let mut imap = signed_in(&engine, ADDRESS, &secret).await.expect("the new holder signs in");
@@ -2210,8 +2207,8 @@ async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_i
     assert_eq!(folder, Some(Folder::Inbox), "mail for the new holder was not delivered");
     assert_eq!(tokens(&mut imap).await.len(), 1);
     keeping.abort();
-    result("address-reuse", &json!({"queuedWhenTheStoreCameBack": waiting, "queuedWhenTheAddressWasRefused": held, "refusedAfterwards": refusals, "askedUntilFree": tries,
-        "freeAfterMs": waited.elapsed().as_millis() as u64, "newMailboxCreated": format!("{:?}", created.state), "oldMessageInTheNewMailbox": false}));
+    result("address-reuse", &json!({"queuedWhenTheStoreCameBack": waiting, "queuedWhenTheAddressWasGivenAway": held,
+        "askedToReturnForMs": returned.elapsed().as_millis() as u64, "newMailboxCreated": format!("{:?}", created.state), "oldMessageInTheNewMailbox": false}));
 }
 
 /// What came of one probe: the transport took the message (with the token that marks it), refused it, answered

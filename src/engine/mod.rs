@@ -380,14 +380,6 @@ pub trait Engine: Send + Sync {
     // Status and diagnosis: health, the configuration revision in force, queue size and why a message was filed.
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status>;
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis>;
-
-    /// Beside the twelve operations, and changing nothing: whether an address that no mailbox holds is free of mail.
-    /// True only when the engine takes no mail for the address any more and holds nothing that it accepted for it and
-    /// has not delivered or returned. Mail gives the address of a removed mailbox to no new mailbox before this is
-    /// true (`hosting::mailbox_create`): an engine routes what it queued by the address, so mail accepted for the
-    /// mailbox before would be filed for the new one. An engine that can not tell answers false, or that it can not
-    /// be reached; it may answer for more than the address (Engine A answers for its whole queue).
-    fn drained<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, bool>;
 }
 
 #[cfg(test)]

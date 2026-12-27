@@ -73,6 +73,13 @@ pub mod staging {
 /// space than one and a half times its limit, so the definitions declare that much (hardening.json, min_free_mib).
 pub const MESSAGE_BYTES_MOST: u64 = 157_286_400;
 
+/// The domain of the one address a mailbox is delivered under: its identifier before the @, this after it. The
+/// transport rewrites a recipient to it when it takes a message, so what it holds and hands to the store names the
+/// mailbox and never the address, and mail taken for a mailbox reaches that mailbox or nobody (PRD 0093, piece
+/// 8c-21). The name is reserved (RFC 2606) and resolves nowhere; no listener takes it as a sender or a recipient, no
+/// sign-in knows it, and Mail hosts nothing at or below it.
+pub const INTERNAL_DOMAIN: &str = "mailbox.invalid";
+
 /// The user and group the Dovecot image runs as and stores mail as (deploy/engine-a/hardening.json).
 pub const STORE_USER: u32 = 1000;
 /// Blocked-senders limits of PRD 0067 B-13.
@@ -274,6 +281,12 @@ struct Slot<'a> {
     credential: Option<&'a str>,
     blocked: Vec<&'a str>,
 }
+impl Slot<'_> {
+    /// The address the mailbox is delivered under (`INTERNAL_DOMAIN`).
+    fn internal(&self) -> String { format!("{}@{INTERNAL_DOMAIN}", self.id.as_hyphenated()) }
+}
+/// At or below the domain of the internal addresses.
+fn internal(name: &str) -> bool { name == INTERNAL_DOMAIN || name.strip_suffix(INTERNAL_DOMAIN).is_some_and(|above| above.ends_with('.')) }
 
 /// The checked values in the one order they are written in.
 struct Plan<'a> {
@@ -316,7 +329,7 @@ fn entries<'a>(list: &'a [Entry], most: usize) -> Result<Vec<&'a str>, RenderErr
 
 fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
     let deployment = &settings.deployment;
-    if Domain::parse(deployment.hostname.as_str()).is_err() { return Err(RenderError::Invalid("host")) }
+    if Domain::parse(deployment.hostname.as_str()).is_err() || internal(deployment.hostname.as_str()) { return Err(RenderError::Invalid("host")) }
     for host in [&deployment.transport, &deployment.store, &deployment.filter] { Host::parse(host.as_str())?; }
     Limits::new(settings.limits.0)?;
     let mut plan = Plan { settings, domains: Vec::new(), held: Vec::new(), signing: Vec::new(), slots: Vec::new(), blocked: entries(&settings.blocked, SHARED_ENTRIES)?, organizations: Vec::new() };
@@ -328,7 +341,8 @@ fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
         if index > 0 && organizations[index - 1].id == organization.id { return Err(RenderError::Conflict("organization")) }
         for hosted in &organization.domains {
             let domain = &hosted.domain;
-            if Domain::parse(domain.as_str()).is_err() { return Err(RenderError::Invalid("domain")) }
+            // Nothing is hosted where the internal addresses are: such a domain would open them to senders.
+            if Domain::parse(domain.as_str()).is_err() || internal(domain.as_str()) { return Err(RenderError::Invalid("domain")) }
             // A domain belongs to one organization, and no other organization has a domain above or below it.
             if claimed.iter().any(|(owner, other)| *other == domain || (*owner != index && other.overlaps(domain))) { return Err(RenderError::Conflict("domain")) }
             claimed.push((index, domain));

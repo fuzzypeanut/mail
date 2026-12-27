@@ -146,7 +146,7 @@ class Rendered(unittest.TestCase):
 
     def test_committed_fixtures_set_only_what_is_listed(self):
         names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
-        self.assertEqual(names, ["empty", "states", "two-organizations"])
+        self.assertEqual(names, ["address-reused", "empty", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
             self.assertEqual(errors, [], name)
@@ -202,6 +202,47 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/transport", "example.test smtp:peer.test\n", "is a file no parameter names as a table")
         self.assert_refused("postfix/held_recipients", "liam@example.test REJECT\n", "is not a key and a value of this table")
         self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted extra\n", "is not a key and a value of this table")
+        # A message is bound to the mailbox it was taken for (PRD 0093, piece 8c-21). An address is renamed to the
+        # internal address of one mailbox and to nothing else; only that form is delivered; the form is closed to
+        # everyone outside, first of all rules, on both listeners.
+        line, mailbox = "is not a key and a value of this table", "0a000000-0000-4000-8000-000000000001@mailbox.invalid"
+        closed = "check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, "
+        self.assert_refused("postfix/virtual_aliases", "postmaster@example.test collector@peer.test\n", line)
+        self.assert_refused("postfix/virtual_aliases", "postmaster@example.test noah@second.test\n", line)
+        self.assert_refused("postfix/virtual_aliases", f"postmaster@example.test {mailbox}\n", line)
+        self.assert_refused("postfix/virtual_aliases", f"@example.test {mailbox}\n", line)
+        self.assert_refused("postfix/virtual_aliases", "someone@peer.test 0c000000-0000-4000-8000-000000000001@mailbox.invalid\n", line)
+        self.assert_refused("postfix/virtual_aliases", "postmaster@example.test 0c000000-0000-4000-8000-000000000001@mailbox.invalid\n",
+                            "does not deliver exactly the mailboxes that its addresses are renamed to")
+        self.assert_refused("postfix/virtual_mailboxes", "olivia@example.test hosted\n", line)
+        self.assert_refused("postfix/virtual_mailboxes", "0c000000-0000-4000-8000-000000000001@mailbox.invalid hosted\n",
+                            "does not deliver exactly the mailboxes that its addresses are renamed to")
+        self.assert_refused("postfix/virtual_domains", "mailbox.invalid hosted\n", line)
+        self.assert_refused("postfix/sender_logins", f"{mailbox} olivia@example.test\n", line)
+        self.assert_refused("postfix/held_recipients", "mailbox.invalid 450 4.2.1 Mail for this domain is deferred\n", line)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("virtual_mailbox_domains = mailbox.invalid", "virtual_mailbox_domains = texthash:$config_directory/virtual_domains"),
+                            "virtual_mailbox_domains is not the internal domain the template writes")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("virtual_alias_domains = texthash:$config_directory/virtual_domains\n", ""), "does not set virtual_alias_domains")
+        for path in ("postfix/main.cf", "postfix/master.cf"):
+            self.assert_refused(path, lambda t: t.replace("smtpd_recipient_restrictions = " + closed, "smtpd_recipient_restrictions = "), "does not begin by refusing the internal form of an address")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("smtpd_recipient_restrictions = " + closed, "smtpd_recipient_restrictions = permit_sasl_authenticated, " + closed),
+                            "does not begin by refusing the internal form of an address")
+        self.assert_refused("postfix/closed_addresses", lambda t: "", "is not the table that closes the internal form of an address")
+        self.assert_refused("postfix/closed_addresses", lambda t: t.replace("550 5.1.1 No such address", "450 4.2.1 Try again"), "is not the table that closes the internal form of an address")
+        self.assert_refused("postfix/closed_addresses", "example.test 550 5.1.1 No such address\n", "is not the table that closes the internal form of an address")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { smtpd_sasl_auth_enable = yes }", "  -o { smtpd_sasl_auth_enable = yes }\n  -o { virtual_alias_maps = texthash:$config_directory/sender_logins }"),
+                            "virtual_alias_maps is set for one service")
+        # The store knows each mailbox by the same internal address, with its own directory, and runs a delivery under the address.
+        users, own = "dovecot/users", "does not name every mailbox once by its address and once by its internal address, with one directory"
+        shaped = "is not an address, a user, a group and a directory below the mail volume"
+        self.assert_refused(users, lambda t: t.replace(f"{mailbox}::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::", f"{mailbox}::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001::"), shaped)
+        self.assert_refused(users, lambda t: t.replace("000000000001::userdb_user=olivia@example.test", "000000000001::userdb_user=noah@second.test"), own)
+        self.assert_refused(users, lambda t: t.replace("0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test", "0a000000-0000-4000-8000-000000000001"), shaped)
+        self.assert_refused(users, lambda t: t.replace(f"{mailbox}::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test\n", ""), own)
+        self.assert_refused("dovecot/passwd", lambda t: t.replace("olivia@example.test:", f"{mailbox}:"), "is not an address and one salted hash")
+        for other in ("final", "original"):
+            self.assert_refused("dovecot/dovecot.conf", lambda t: t.replace("lmtp_hdr_delivery_address = none", "lmtp_hdr_delivery_address = " + other), "writes a delivery address into the message")
+        self.assert_refused("dovecot/dovecot.conf", lambda t: t.replace("lmtp_hdr_delivery_address = none\n", ""), "does not keep the delivery address out of a stored message")
         # The header table is one fixed pattern: nothing else is taken out of a message, and nothing is put into one.
         self.assert_refused("postfix/header_checks", "/^Subject:/ IGNORE\n", "is not the header table the template writes")
         self.assert_refused("postfix/header_checks", lambda t: t.replace("IGNORE", "PREPEND X-Spam: Yes"), "is not the header table the template writes")

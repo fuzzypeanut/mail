@@ -155,9 +155,7 @@ struct Lagging { inner: Double, sized: AtomicBool, sessions: AtomicU32, pending:
     refuse: std::sync::Mutex<Option<Refusal>>,
     /// The engine does not read in Mail's tables by itself which operations are settled (`relieve` does nothing): a
     /// test that tells it at its own moments what the tables resolve sets this.
-    untold: AtomicBool,
-    /// How often the engine was asked whether an address is free of mail (`Engine::drained`).
-    drains: AtomicU64 }
+    untold: AtomicBool }
 /// Whether Engine A's renderer refuses these blocked senders because the script made from them is larger than the store
 /// takes (`render::SCRIPT_BYTES`): the one case its adapter answers as too large. They are rendered as the server's
 /// list; an organization's list is written by the same code.
@@ -188,7 +186,7 @@ fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
     fn new() -> Lagging {
         Lagging { inner: Double::new(), sized: AtomicBool::new(false), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
-            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default(), untold: AtomicBool::new(false), drains: AtomicU64::new(0) }
+            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default(), untold: AtomicBool::new(false) }
     }
     fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
     fn is(&self, flag: &AtomicBool) -> bool { flag.load(Ordering::SeqCst) }
@@ -307,11 +305,6 @@ impl Engine for Lagging {
         })
     }
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> { self.inner.diagnose(who, delivery) }
-    fn drained<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, bool> {
-        if self.is(&self.down) { return Box::pin(std::future::ready(Err(Refusal::Unavailable))) }
-        self.drains.fetch_add(1, Ordering::SeqCst);
-        self.inner.drained(who, address)
-    }
 }
 
 #[test]
@@ -1189,15 +1182,11 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.sensitivity.set").bind(actor).execute(&db).await.expect("an intent of the server");
     assert!(sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.blocked.server.set").bind(actor).execute(&db).await.is_err(), "two intents for one revision");
     assert!(sqlx::query("INSERT INTO hosting_server_intent_before (id,position,value) VALUES ($1,0,'medium')").bind(Uuid::new_v4()).execute(&db).await.is_err(), "a kept value without its intent");
-    // Migration 0018: a mailbox is drained only once it is removed, and a key is granted to one domain, of the
-    // organization that has the domain.
+    // Migration 0018: a key is granted to one domain, of the organization that has the domain.
     let (domain, other, mailbox) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     sqlx::query("INSERT INTO hosting_organization (organization) VALUES ('org-first'), ('org-second')").execute(&db).await.expect("organizations");
     sqlx::query("INSERT INTO hosted_domain (organization,id,name) VALUES ('org-first',$1,'example.test'), ('org-second',$2,'second.test')").bind(domain).bind(other).execute(&db).await.expect("domains");
     sqlx::query("INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ('org-first',$1,$2,'olivia',$3)").bind(mailbox).bind(domain).bind(actor).execute(&db).await.expect("a mailbox");
-    assert!(sqlx::query("UPDATE hosted_mailbox SET drained_at=clock_timestamp() WHERE id=$1").bind(mailbox).execute(&db).await.is_err(), "a mailbox that is not removed was recorded as drained");
-    sqlx::query("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE id=$1").bind(mailbox).execute(&db).await.expect("removed");
-    assert_eq!(sqlx::query_scalar::<_, bool>("SELECT drained_at IS NULL FROM hosted_mailbox WHERE id=$1").bind(mailbox).fetch_one(&db).await.unwrap(), true, "a removed mailbox is drained without the engine's word");
     let grant = "INSERT INTO hosting_dkim_grant (organization,domain_id,key,granted_by) VALUES ($1,$2,$3,$4)";
     sqlx::query(grant).bind("org-first").bind(domain).bind("example-test-2026").bind(actor).execute(&db).await.expect("a grant");
     assert!(sqlx::query(grant).bind("org-second").bind(other).bind("example-test-2026").bind(actor).execute(&db).await.is_err(), "one key was granted to two domains");
@@ -2392,11 +2381,12 @@ async fn a_definite_refusal_is_taken_back_and_an_ambiguous_one_keeps_the_intent_
     assert_eq!(held().await, other);
 }
 
-/// Review of pull request 56, first finding (piece 8c-21). An engine keeps a message it accepted and could not deliver
-/// under the address, and files it for whoever holds the address when the store is back. So the address of a removed
-/// mailbox is given to no new mailbox, of the same organization or of the one that has the domain afterwards, until
-/// the engine has confirmed that it holds nothing for it. The old message reaches nobody, the new holder can not ask
-/// about it, and "taken" is all either learns.
+/// Review of pull request 56, first finding (piece 8c-21). A message an engine accepted and could not deliver yet
+/// belongs to the mailbox that held the address then, by the mailbox's identifier. The mailbox is removed and its
+/// address is given to a new mailbox at once, of the same organization or of the one that has the domain afterwards:
+/// Mail does not wait for the engine's queue, because nothing in it is kept under an address. The old message reaches
+/// nobody, and the new holder can not ask about it. (Engine A does this in its rendered configuration, shown with the
+/// pinned programs by `tests/engine-render.sh`; here the engine is the double, which keeps what waits the same way.)
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn mail_queued_for_a_removed_mailbox_never_reaches_a_new_holder_of_its_address_hosting() {
@@ -2406,7 +2396,7 @@ async fn mail_queued_for_a_removed_mailbox_never_reaches_a_new_holder_of_its_add
     let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
     let address = format!("olivia@{}", first.domain);
 
-    // Accepted while the store is away: the message waits in the engine, under the address.
+    // Accepted while the store is away: the message waits in the engine, for the mailbox.
     engine.inner.stall(true);
     let old = delivered(&engine, &[address.clone()], "for the first holder", "what only the first holder may read").await;
     assert_eq!(engine.inner.stored(mailbox, old[0]), None, "the message did not wait");
@@ -2414,64 +2404,45 @@ async fn mail_queued_for_a_removed_mailbox_never_reaches_a_new_holder_of_its_add
     // The mailbox is retired: its credential revoked with the engine's confirmation, then removed, with the engine's word.
     assert!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.expect("revoked").confirmed);
     assert_eq!(hosting.mailbox_remove(&first.who, mailbox.0).await.map(|change| change.state), Ok(RevisionState::Active));
-    let held = || async { sqlx::query_scalar::<_, bool>("SELECT drained_at IS NULL FROM hosted_mailbox WHERE id=$1").bind(mailbox.0).fetch_one(&db).await.unwrap() };
-    assert!(held().await, "a removed mailbox is free of mail without the engine's word");
 
-    // The same organization, for another member: the address is taken, nothing is written, and the engine was asked.
+    // The same organization, for another member, while the old message still waits: the address is free.
     let another = member(&db, &first.name).await;
-    let before = snapshot(&db, &first.name).await;
-    assert_eq!(hosting.mailbox_create(&first.who, &address, another).await.map(|_| ()), Err(because(Refusal::Conflict)));
-    assert_eq!(engine.drains.load(Ordering::SeqCst), 1);
-    assert_eq!(snapshot(&db, &first.name).await, before, "a refused mailbox wrote something");
-    // The domain changes hands. The organization that has it now is refused the address the same way, as it would be
-    // for an address that is in use, and nothing of the first organization changes.
+    let (same, change) = hosting.mailbox_create(&first.who, &address, another).await.expect("the address of a removed mailbox");
+    assert_eq!(change.state, RevisionState::Active);
+    assert_ne!(same, mailbox);
+    // A second message waits, accepted for this second holder; then that mailbox goes too and the domain changes hands.
+    let middle = delivered(&engine, &[address.clone()], "for the second holder", "what only the second holder may read").await;
+    hosting.delivery_record(same, middle[0], None).await.expect("recorded");
+    assert_eq!(hosting.mailbox_remove(&first.who, same.0).await.map(|change| change.state), Ok(RevisionState::Active));
     hosting.domain_remove(&first.who, &first.domain).await.expect("the domain is removed");
     let mut second = organization(&db, "second.test").await;
     second.domain = first.domain.clone();
     hosting.domain_add(&second.who, &second.domain).await.expect("the domain, for the second organization");
     hosting.domain_verify(&second.who, &DnsProof::synthetic(&second.domain)).await.expect("verified");
-    let before = (snapshot(&db, &first.name).await, snapshot(&db, &second.name).await);
-    assert_eq!(hosting.mailbox_create(&second.who, &address, second.member).await.map(|_| ()), Err(because(Refusal::Conflict)));
-    // An engine that can not be reached frees nothing.
-    engine.down.store(true, Ordering::SeqCst);
-    assert_eq!(hosting.mailbox_create(&second.who, &address, second.member).await.map(|_| ()), Err(because(Refusal::Conflict)));
-    engine.down.store(false, Ordering::SeqCst);
-    assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await), before, "a refused mailbox wrote something");
-    assert!(held().await);
-    // Another address of the domain was never held and is free.
-    let (other, _) = hosting.mailbox_create(&second.who, &format!("sam@{}", second.domain), member(&db, &second.name).await).await.expect("an address nobody held");
+    // The organization that has the domain now takes the address, with both messages still waiting.
+    let (new, change) = hosting.mailbox_create(&second.who, &address, second.member).await.expect("the address, for the organization that has the domain now");
+    assert_eq!(change.state, RevisionState::Active);
+    assert!(new != mailbox && new != same);
 
-    // The store is back. The old message finds nobody at its address and is returned; nothing is filed anywhere.
+    // The store is back. Each old message finds its mailbox gone and is returned; nothing is filed anywhere.
     engine.inner.stall(false);
-    assert!(engine.inner.holds(other).is_empty());
-    // Now the engine holds nothing for the address, says so, and the address is free: that is recorded, once.
-    let asked = engine.drains.load(Ordering::SeqCst);
-    let (new, change) = hosting.mailbox_create(&second.who, &address, second.member).await.expect("the address is free");
-    assert_eq!((change.state, engine.drains.load(Ordering::SeqCst)), (RevisionState::Active, asked + 1));
-    assert!(!held().await, "the engine's word was not recorded");
-    assert_ne!(new, mailbox);
-    // The new holder has none of the old mail, and can not ask about the old delivery; neither can the first organization
-    // learn anything of the new mailbox through it.
-    assert!(engine.inner.holds(new).is_empty(), "mail accepted for the first holder is in the new holder's mailbox");
-    assert_eq!(engine.inner.stored(new, old[0]), None);
-    assert_eq!(hosting.diagnose(&second.who, old[0].0).await.map(|_| ()), Err(because(Refusal::NotFound)));
-    assert_eq!(hosting.diagnose(&first.who, old[0].0).await.map(|_| ()), Err(because(Refusal::NotFound)));
+    assert!(engine.inner.holds(new).is_empty(), "mail accepted for an earlier holder is in the new holder's mailbox");
+    for delivery in [old[0], middle[0]] {
+        for holder in [mailbox, same, new] { assert_eq!(engine.inner.stored(holder, delivery), None) }
+        // The new holder can not ask about it, and the first organization learns nothing of the new mailbox through it.
+        assert_eq!(hosting.diagnose(&second.who, delivery.0).await.map(|_| ()), Err(because(Refusal::NotFound)));
+        assert_eq!(hosting.diagnose(&first.who, delivery.0).await.map(|_| ()), Err(because(Refusal::NotFound)));
+    }
     assert_eq!(sqlx::query_as::<_, (String, Uuid)>("SELECT organization, mailbox_id FROM hosted_delivery WHERE id=$1").bind(old[0].0).fetch_all(&db).await.unwrap(), [(first.name.clone(), mailbox.0)],
         "the delivery is no longer recorded for the mailbox that held the address when it was accepted");
-    // Mail that is accepted from here on is the new holder's.
+    // Mail that is accepted from here on is the new holder's, and waits for the new holder when the store is away.
     let fresh = delivered(&engine, &[address.clone()], "for the new holder", "new content").await;
     assert_eq!(engine.inner.stored(new, fresh[0]), Some(crate::engine::Folder::Inbox));
-    assert_eq!(engine.inner.holds(new), fresh);
-
-    // A mailbox the engine refused to create held nothing: its address is free without a question.
-    *engine.refuse.lock().unwrap() = Some(Refusal::Invalid);
-    let refused_address = format!("riley@{}", second.domain);
-    let riley = member(&db, &second.name).await;
-    assert_eq!(hosting.mailbox_create(&second.who, &refused_address, riley).await.map(|_| ()), Err(because(Refusal::Invalid)));
-    *engine.refuse.lock().unwrap() = None;
-    let asked = engine.drains.load(Ordering::SeqCst);
-    hosting.mailbox_create(&second.who, &refused_address, riley).await.expect("the address of a mailbox the engine never had");
-    assert_eq!(engine.drains.load(Ordering::SeqCst), asked);
+    engine.inner.stall(true);
+    let waiting = delivered(&engine, &[address.clone()], "for the new holder, later", "more new content").await;
+    engine.inner.stall(false);
+    assert_eq!(engine.inner.holds(new).len(), 2);
+    assert_eq!(engine.inner.stored(new, waiting[0]), Some(crate::engine::Folder::Inbox));
 }
 
 /// Review of pull request 56, second finding (piece 8c-21). Mail commits what is wanted before the engine is asked, so

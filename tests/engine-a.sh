@@ -224,11 +224,13 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 }
 # What a live case can not do itself it asks of the harness by leaving a file: kill-PART (SIGKILL of a workload, the
 # agent and its program together, and its start), partition-PART and heal-PART (PART, or mail, leaves the test network
-# and joins it again), flush-transport (the transport tries again at once what it holds). This loop does it, writes down when it had done it, and takes the file away.
+# and joins it again), flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
+# again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
+# identifier; a failure after two minutes). This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/flush-*; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-*; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
@@ -236,7 +238,16 @@ mkdir -p "$work/state/out/live"
         partition-*) bash "$harness" partition "${name#partition-}" ;;
         heal-*) bash "$harness" heal "${name#heal-}" ;;
         # The transport tries again at once what it holds (flush-transport).
-        flush-*) docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f ;;
+        # The rendered transport has no pickup service, which postqueue -f also wakes, so the queue manager is woken itself.
+        flush-*) docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA ;;
+        returned-*)
+          returned=1
+          for _ in $(seq 40); do
+            docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA || true
+            sleep 3
+            if docker logs "$id-postfix-1" 2>&1 | grep -F "orig_to=<${name#returned-}>" | grep -F '@mailbox.invalid>' | grep -q 'status=bounced (host .* said: 550 5\.1\.1 '; then returned=0; break; fi
+          done
+          [ "$returned" = 0 ] ;;
       esac >>"$work/state/out/live-requests.txt" 2>&1 || echo "FAIL $name" >>"$work/state/out/live-requests.txt"
       date +%s.%N >"$work/state/out/live/done-$name"
       rm -f "$request"
@@ -330,12 +341,10 @@ live a_change_of_the_server_that_engine_a_refuses_is_taken_back
 echo "PASS a change of the server that Engine A refuses is taken back: $(value server-refusal) (Mail stopped after it committed a change of the sensitivity; the adapter held the intent's identifier for other content and refused the change as a conflict when the reconciler asked; Mail's tables then held the value before, the revision as refused and the intent as closed; the engine ran the revision it ran before, also after a restart of the adapter; and the same value, asked for again, was put in force)"
 live a_change_that_a_programs_checker_refuses_is_taken_back_and_holds_nothing_back
 echo "PASS a change that a program's own checker refuses is taken back and holds nothing back: $(value checker-refusal) (the adapter replaced one line of each revision it rendered with a value the store's checker refuses; a change of the server's sensitivity and a change of an organization's blocked senders were each refused as invalid, Mail's tables held the values before with the intents closed and the revisions refused, the agents held nothing of a refused revision and ran what they ran; then the same two changes were put in force)"
-# Review of pull request 56, first finding (piece 8c-21; written 2026-12-27 and NOT run when it was added). The
-# transport is empty before it, so that what it holds in the case is the case's own message.
-left=$(bash "$harness" settle) || fail "the transport still holds $left messages before the address-reuse case"
+# Review of pull request 56, first finding (piece 8c-21; written 2026-12-27 and NOT run when it was added).
 live mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_its_address
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
-echo "PASS mail the transport took for a mailbox while the store was off the test network was not delivered to a new holder of the address: the mailbox was retired and its domain added by another organization while the transport still held the message; that organization was refused the address as taken while the transport held anything; once its queue was empty the address was free, the new mailbox held nothing of the old message, the new organization could not ask about the old delivery, the first holder's credential opened nothing, and new mail was the new holder's: $(value address-reuse) (E-15; review of pull request 56)"
+echo "PASS mail the transport took for a mailbox while the store was off the test network was not delivered to a new holder of the address: $(value address-reuse) (the mailbox was retired and its domain added by another organization, which got the address at once, while the transport still held the message; the transport's log shows the message returned on the store's refusal of the first mailbox's identifier; the new mailbox was empty, the new organization was refused the old delivery's diagnosis, the first holder's credential opened nothing, and mail sent afterwards was delivered to the new holder)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=

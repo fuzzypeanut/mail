@@ -7,9 +7,10 @@
 //! adapter starts from what `hosting::held` reads there, which leaves out a change no engine answered for
 //! (`Model::start`), and no error of that first rendering is answered as a refusal of anybody's change (`started`).
 //!
-//! - An address is told to be free again (`drained`) only when no revision is pending, no mailbox of the model has
-//!   it, the transport runs the revision in force and holds no message at all: the agent counts the queue, not its
-//!   recipients. A delivery is noted for the mailbox that held the address when the message was handed over.
+//! - A message belongs to the mailbox that held its address when the transport took it, and to no other: the rendered
+//!   transport renames the recipient to the mailbox's identifier at once and the store knows the mailbox by it
+//!   (`render`, PRD 0093 piece 8c-21), so what waits for a mailbox that is removed is returned, whoever holds the
+//!   address then. A delivery is noted here for the mailbox that held the address when the message was handed over.
 //!
 //! - A change is answered as active only when all three agents report that their programs run its revision. Otherwise
 //!   it is pending, or it was refused and the revision before is still in force everywhere (`Refusal::Unavailable`).
@@ -879,21 +880,6 @@ impl Engine for EngineA {
     }
 
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> { Box::pin(self.status_now(reach)) }
-
-    /// The transport keeps a queued message under the address it accepted it for, and its agent counts the queue as a
-    /// whole. So the address is free only when no mailbox holds it in the revision that is in force everywhere, the
-    /// transport itself runs that revision (it refuses the address), and its queue is empty: then nothing it accepted
-    /// for the address is left. Provisional: any queued message, for whomever, keeps every such address taken.
-    fn drained<'a>(&'a self, _who: &'a Checked, address: &'a Address) -> Asked<'a, bool> {
-        Box::pin(async move {
-            let mut inner = self.inner.lock().await;
-            self.ready(&mut inner, false).await?;
-            let Some((number, hash)) = inner.active.clone().filter(|_| inner.pending.is_none()) else { return Ok(false) };
-            if inner.model.addressed(address.as_str()).is_some() { return Ok(false) }
-            let answer = self.binding.ask(Program::Postfix, &Request::Queue {}, Duration::from_secs(20)).await.filter(|answer| answer.refused.is_none()).ok_or(Refusal::Unavailable)?;
-            Ok(revision::runs(&answer.state, number, &hash) && answer.queued == Some(0))
-        })
-    }
 
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         Box::pin(async move {
