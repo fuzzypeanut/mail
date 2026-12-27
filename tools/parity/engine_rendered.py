@@ -25,6 +25,19 @@ DOMAIN = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
 HOST = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*"
 ADDRESS = r"[a-z0-9._+-]+@" + DOMAIN
 KEY = r"[a-z0-9._+@-]+"
+# The address a mailbox is delivered under (PRD 0093, piece 8c-21): its identifier at the domain that is nobody's.
+INTERNAL_DOMAIN = "mailbox.invalid"
+# What the postmaster of the server's name is renamed to when that name is hosted and has no such mailbox: discarded.
+NOBODY = "discarded@mailbox.invalid"
+INTERNAL = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@mailbox\.invalid"
+# The first rules of every list a recipient is judged by: the internal form is nobody's sender and nobody's recipient.
+CLOSED_FIRST = ("check_sender_access texthash:$config_directory/closed_addresses, "
+                "check_recipient_access texthash:$config_directory/closed_addresses, ")
+
+
+def internal(name):
+    """At or below the internal domain, or an address there."""
+    return name == INTERNAL_DOMAIN or name.endswith("." + INTERNAL_DOMAIN) or name.endswith("@" + INTERNAL_DOMAIN)
 
 # Words the inventory has no kind for, each held to exactly what the template writes.
 CLOSED = {
@@ -37,6 +50,8 @@ CLOSED = {
     # refused, and the postmaster of one is discarded with this in the log (PRD 0093, piece 8c-12).
     "postfix own address": {"error:5.1.1 this server has no local mailboxes": "error",
                             "discard:mail for the postmaster of this server has no mailbox yet and is discarded": "discard"},
+    # The one line of the table that closes the internal form of an address to senders and recipients.
+    "postfix closed address": {"mailbox.invalid 550 5.1.1 No such address"},
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
     "sieve word": {"require": None, "if": None, "anyof": None, "allof": None, "not": None, "stop": None, "address": None, "header": None, "exists": None,
                    ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox",
@@ -67,7 +82,7 @@ def secret_value(found, product, name, value, where):
 
 
 # Postfix parameters whose value is a lookup table, a list of restrictions, or another identifier of the inventory.
-POSTFIX_TABLES = {"virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_sender_login_maps"}
+POSTFIX_TABLES = {"virtual_alias_domains": "domains", "virtual_alias_maps": "aliases", "virtual_mailbox_maps": "mailboxes", "smtpd_sender_login_maps": "plain"}
 POSTFIX_FILTERS = {"smtpd_milters", "non_smtpd_milters"}
 # Dovecot settings whose value names identifiers of the inventory, with their kind.
 DOVECOT_VALUES = {"passdb_driver": "passdb-driver", "userdb_driver": "userdb-driver", "mail_driver": "mail-storage-driver",
@@ -137,7 +152,13 @@ def postfix_value(found, name, value, where, tables):
     if secret_value(found, "postfix", name, value, where):
         pass
     elif name in POSTFIX_TABLES:
-        tables[table(value)] = "plain"
+        if where.startswith("postfix/master.cf"):
+            found.error(where, f"{name} is set for one service: what an address is renamed to is the same for all")
+        tables[table(value)] = POSTFIX_TABLES[name]
+    elif name == "virtual_mailbox_domains":
+        # Fixed text: the one domain that is delivered to the store is the internal one, which Mail never hosts.
+        if value != INTERNAL_DOMAIN:
+            found.error(where, f"{name} is not the internal domain the template writes: {value!r}")
     elif name == "header_checks":
         tables[table(value)] = "headers"
     elif name == "transport_maps":
@@ -149,11 +170,18 @@ def postfix_value(found, name, value, where, tables):
         else:
             found.error(where, f"{name} is not the refusal the template writes: {value!r}")
     elif name.endswith("_restrictions"):
+        if name == "smtpd_recipient_restrictions" and not value.startswith(CLOSED_FIRST):
+            found.error(where, f"{name} does not begin by refusing the internal form of an address")
         for element in [part.strip() for part in value.split(",")]:
             words = element.split(" ")
             found.use("postfix", "restriction-name", words[0], where)
             if re.fullmatch(r"check_[a-z_]+_access", words[0]) and len(words) == 2:
-                tables[table(words[1])] = "access"
+                named = table(words[1])
+                # One table is two things at most once: the closed table is never also a table of deferrals.
+                kind = "closed" if named == "closed_addresses" else "access"
+                if tables.get(named, kind) != kind:
+                    found.error(where, f"{name} reads the table {named} as two kinds of table")
+                tables[named] = kind
             elif len(words) != 1:
                 found.error(where, f"{name} holds a restriction the reader does not know: {element!r}")
     elif name == "virtual_transport":
@@ -237,10 +265,15 @@ def postfix(root, found):
             found.error("postfix/master.cf", f"has no service {value}, which {parameter} delivers through")
     if "local_transport" in parameters and "error" not in services:
         found.error("postfix/master.cf", "has no service error, which local_transport refuses through")
-    # What Mail hosts: no line of the table of the server's own names may take such mail away from the store.
-    hosted = set()
+    # A message is bound to its mailbox (piece 8c-21): every part of the renaming is there, or nothing may be staged.
+    for required in ("virtual_alias_domains", "virtual_alias_maps", "virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_recipient_restrictions"):
+        if required not in parameters:
+            found.error("postfix/main.cf", f"does not set {required}")
+    hosted, renamed, delivered = set(), {}, set()
+    # The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
+    unowned, discarded, refused = None, False, set()
     for name in names:
-        if tables.get(name) == "plain":
+        if tables.get(name) == "domains":
             hosted |= {line.partition(" ")[0] for line in (root / name).read_text(errors="replace").split("\n") if line}
     for name in names:
         if name in ("main.cf", "master.cf"):
@@ -255,27 +288,66 @@ def postfix(root, found):
             if not lines or any(line not in CLOSED["postfix header check"] for line in lines):
                 found.error(where, "is not the header table the template writes")
             continue
+        if tables[name] == "closed":
+            lines = lines_of(root / name, found, where)
+            if sorted(lines) != sorted(CLOSED["postfix closed address"]):
+                found.error(where, "is not the table that closes the internal form of an address")
+            continue
         for number, line in enumerate(lines_of(root / name, found, where), 1):
             key, _, value = line.partition(" ")
             if tables[name] == "own":
                 # A name of the server is refused and the postmaster of one is discarded: two fixed texts and no other end.
                 program = CLOSED["postfix own address"].get(value)
-                if not re.fullmatch(HOST if program == "error" else "postmaster@" + HOST if program == "discard" else "(?!)", key):
+                discarded = discarded or key == NOBODY
+                named = key
+                if program == "discard" and key != NOBODY and key.startswith("postmaster@") and not internal(key):
+                    named = key.partition("@")[2]
+                if not (re.fullmatch(HOST, key) if program == "error" else program == "discard" and (key == NOBODY or named != key and re.fullmatch(HOST, named))):
                     found.error(f"{where}:{number}", "is not a line of the table of the server's own names")
                     continue
                 found.use("postfix", "daemon-program", program, f"{where}:{number}")
                 if program not in services:
                     found.error(f"{where}:{number}", f"delivers through the service {program}, which master.cf does not have")
-                if key in hosted:
+                if named in hosted:
                     found.error(f"{where}:{number}", f"names {key}, which is hosted: its mail would not reach the store")
                 continue
-            good = re.fullmatch(KEY, key) and (re.fullmatch(r"[45]\d\d [245]\.\d\.\d [A-Za-z ]+", value) if tables[name] == "access"
-                                               else re.fullmatch(KEY, value))
+            kind = tables[name]
+            if kind == "access":
+                if f"mailbox.invalid {value}" in CLOSED["postfix closed address"]:
+                    refused.add(key)
+                good = re.fullmatch(KEY, key) and re.fullmatch(r"[45]\d\d [245]\.\d\.\d [A-Za-z ]+", value) and not internal(key)
+            elif kind == "domains":
+                good = re.fullmatch(DOMAIN, key) and value == "hosted" and not internal(key)
+            elif kind == "aliases" and value == NOBODY:
+                # The postmaster of the server's name, when it is hosted and has no such mailbox: one line at most.
+                good = key.startswith("postmaster@") and key.partition("@")[2] in hosted and unowned is None
+                if good:
+                    unowned = key
+            elif kind == "aliases":
+                # An address of a hosted domain, renamed to one mailbox's internal address. No other renaming exists:
+                # none to an address outside, none to a second address, none of a whole domain.
+                good = (re.fullmatch(ADDRESS, key) and key.partition("@")[2] in hosted and re.fullmatch(INTERNAL, value)
+                        and value not in renamed.values())
+                if good:
+                    renamed[key] = value
+            elif kind == "mailboxes":
+                good = re.fullmatch(INTERNAL, key) and value == "hosted" and key not in delivered
+                if good:
+                    delivered.add(key)
+            else:
+                good = re.fullmatch(KEY, key) and re.fullmatch(KEY, value) and not internal(key) and not internal(value)
             if not good:
                 found.error(f"{where}:{number}", "is not a key and a value of this table")
+    if set(renamed.values()) != delivered:
+        found.error("postfix", "does not deliver exactly the mailboxes that its addresses are renamed to")
+    # Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
+    # and not refused at RCPT, mail that a sender addressed to it would be lost without a word.
+    if (unowned is not None) != discarded or unowned is not None and (unowned not in refused or unowned in renamed):
+        found.error("postfix", "does not refuse and discard exactly the one postmaster that is no mailbox")
     for name in tables:
         if name is not None and name not in names:
             found.error("postfix", f"names the table {name}, which is not rendered")
+    return renamed
 
 
 # ---------------------------------------------------------------- Dovecot
@@ -411,6 +483,10 @@ def dovecot(root, found):
         elif name == "inet_listener_port":
             if not re.fullmatch(r"\d+", value) or 0 < int(value) <= 1023:
                 found.error(where, f"a listener on port {value}, which is not above 1023")
+        elif name == "lmtp_hdr_delivery_address":
+            # Neither the internal address nor a recipient a sender could name is written into a stored message.
+            if value != "none":
+                found.error(where, f"{name} writes a delivery address into the message: {value!r}")
         elif name in ("passwd_file_path", "sieve_script_path"):
             match = re.fullmatch(r"/revision/current/dovecot/([a-z/]+?)(/%\{user\}\.sieve|/%\{user \| domain\}\.sieve|\.sieve)?", value)
             if not match or (name == "passwd_file_path") != (match.group(2) is None):
@@ -422,7 +498,10 @@ def dovecot(root, found):
             found.error(where, f"{name} has a value the reader does not know: {value!r}")
     if stack:
         found.error("dovecot/dovecot.conf", "ends inside a section")
+    if settings.get("lmtp_hdr_delivery_address") != ["none"]:
+        found.error("dovecot/dovecot.conf", "does not keep the delivery address out of a stored message (lmtp_hdr_delivery_address)")
     extensions = set(" ".join(settings.get("sieve_extensions", [])).split())
+    homes, delivered = {}, {}
     files = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
     for name in files:
         where = f"dovecot/{name}"
@@ -434,14 +513,26 @@ def dovecot(root, found):
             for number, line in enumerate(lines_of(root / name, found, where), 1):
                 fields = line.split(":")
                 if name == "passwd":
-                    match = len(fields) == 2 and re.fullmatch(ADDRESS, fields[0]) and re.fullmatch(r"\{([A-Z0-9-]+)\}(\$[A-Za-z0-9+/=,$]+)", fields[1])
+                    match = len(fields) == 2 and re.fullmatch(ADDRESS, fields[0]) and not internal(fields[0]) and re.fullmatch(r"\{([A-Z0-9-]+)\}(\$[A-Za-z0-9+/=,$]+)", fields[1])
                     if not match:
                         found.error(f"{where}:{number}", "is not an address and one salted hash")
                     else:
                         found.use("dovecot", "password-scheme", match.group(1), f"{where}:{number}")
-                elif not (len(fields) == 6 and re.fullmatch(ADDRESS, fields[0]) and fields[1] == "" and fields[2].isdigit() and fields[3].isdigit()
+                elif not (len(fields) in (6, 8) and fields[1] == "" and fields[2].isdigit() and fields[3].isdigit()
                           and fields[4] == "" and re.fullmatch(r"/srv/vmail/[a-z0-9-]+/[0-9a-f-]{36}", fields[5])):
                     found.error(f"{where}:{number}", "is not an address, a user, a group and a directory below the mail volume")
+                elif len(fields) == 6 and re.fullmatch(ADDRESS, fields[0]) and not internal(fields[0]) and fields[0] not in homes:
+                    homes[fields[0]] = fields[5]
+                elif (len(fields) == 8 and re.fullmatch(INTERNAL, fields[0]) and fields[5].endswith("/" + fields[0].partition("@")[0]) and fields[6] == ""
+                      and fields[7].startswith("userdb_user=") and re.fullmatch(ADDRESS, fields[7][len("userdb_user="):]) and fields[0] not in delivered):
+                    # The line a delivery is found by: the mailbox's identifier, its own directory, and the address
+                    # the delivery then runs under.
+                    delivered[fields[0]] = (fields[7][len("userdb_user="):], fields[5])
+                else:
+                    found.error(f"{where}:{number}", "is not an address, a user, a group and a directory below the mail volume")
+            if name == "users" and (sorted(address for address, _ in delivered.values()) != sorted(homes)
+                                    or any(homes.get(address) != home for address, home in delivered.values())):
+                found.error(where, "does not name every mailbox once by its address and once by its internal address, with one directory")
             continue
         directory, _, script = name.rpartition("/")
         stem = script[:-len(".sieve")]
@@ -454,6 +545,7 @@ def dovecot(root, found):
         if (directory, "domain") in referenced and not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", stem):
             found.error(where, "is a script of no domain")
         sieve(root / name, found, where, extensions)
+    return {address: key for key, (address, _) in delivered.items()}
 
 
 # ---------------------------------------------------------------- Rspamd
@@ -578,7 +670,10 @@ def read(rendered, inventory, off=()):
         return found
     if (root / "revision.sha256").exists() and not re.fullmatch(r"[0-9a-f]{64}\n", (root / "revision.sha256").read_text()):
         found.error("revision.sha256", "is not one SHA-256")
-    postfix(root / "postfix", found)
-    dovecot(root / "dovecot", found)
+    renamed = postfix(root / "postfix", found)
+    delivered = dovecot(root / "dovecot", found)
+    # The transport and the store agree on every mailbox: what an address is renamed to is what the store finds it by.
+    if renamed is not None and delivered is not None and renamed != delivered:
+        found.error("postfix/virtual_aliases", "does not rename each address to the internal address the store knows its mailbox by")
     rspamd(root / "rspamd", found, set(off))
     return found

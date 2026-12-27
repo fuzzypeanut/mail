@@ -12,8 +12,10 @@
 # from the SMTP reply, and by what the revision says the postmaster is:
 #   - no mailbox (the provisional answer; the owner decides before production): the transport discards the message
 #     with a line the operator can read. Every line of a delivery agent for the postmaster must be that line.
+#     Where the server's name is a hosted domain without that mailbox, it is discarded under the one fixed address the
+#     revision renames it to (`discarded@mailbox.invalid`).
 #   - a mailbox (the server's name is a hosted domain and "postmaster" is a mailbox of it): the message is handed to
-#     the store for that mailbox, once, and the transcript itself found it there, once. Nothing is discarded.
+#     the store under that mailbox's internal address (piece 8c-21), once, and the transcript itself found it there, once. Nothing is discarded.
 # Either way the transcript's own message is followed by the name the transport gave it: one such line, out of the
 # queue, never handed to a program that sends, and no notice written for it. Prints "discarded" or "delivered".
 set -euo pipefail
@@ -22,15 +24,18 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 host=$(sed -n 's/^myhostname = //p' "$revision/postfix/main.cf")
 [ -n "$host" ] || fail "the revision names no myhostname"
 pattern=$(sed 's/[.[\*^$]/\\&/g' <<<"$host")
-if grep -q -x -F "postmaster@$host hosted" "$revision/postfix/virtual_mailboxes"; then
-  ! grep -q "^postmaster@" "$revision/postfix/own_addresses" || fail "the revision has a mailbox for postmaster@$host and a line of own_addresses for it"
+renamed=$(sed -n "s/^postmaster@$pattern //p" "$revision/postfix/virtual_aliases")
+if [ -n "$renamed" ] && grep -q -x -F "$renamed hosted" "$revision/postfix/virtual_mailboxes"; then
+  ! grep -q -E "^(postmaster|discarded)@" "$revision/postfix/own_addresses" || fail "the revision has a mailbox for postmaster@$host and a line of own_addresses for it"
   became=delivered
-  line="postfix/lmtp\\[[0-9]+\\]: [0-9A-Za-z]+: to=<postmaster@$pattern>,( orig_to=<postmaster(@$pattern)?>,)? relay=[^ ]+, .* status=sent "
+  line="postfix/lmtp\\[[0-9]+\\]: [0-9A-Za-z]+: to=<$renamed>, orig_to=<postmaster(@$pattern)?>, relay=[^ ]+, .* status=sent "
   others='postfix/(smtp|bounce|error|local|virtual|pipe|discard)\['
 else
-  grep -q "^postmaster@$pattern discard:" "$revision/postfix/own_addresses" || fail "the revision has neither a mailbox for postmaster@$host nor a line that discards its mail"
+  to=${renamed:-postmaster@$pattern}
+  [ "$to" = "postmaster@$pattern" ] || [ "$to" = discarded@mailbox.invalid ] || fail "the revision renames postmaster@$host to $to, which is no mailbox it delivers"
+  grep -q "^$to discard:" "$revision/postfix/own_addresses" || fail "the revision has neither a mailbox for postmaster@$host nor a line that discards its mail"
   became=discarded
-  line="postfix/discard\\[[0-9]+\\]: [0-9A-Za-z]+: to=<postmaster@$pattern>,( orig_to=<postmaster>,)? relay=none, .* status=sent \\(mail for the postmaster of this server has no mailbox yet and is discarded\\)\$"
+  line="postfix/discard\\[[0-9]+\\]: [0-9A-Za-z]+: to=<$to>,( orig_to=<postmaster>,)? relay=none, .* status=sent \\(mail for the postmaster of this server has no mailbox yet and is discarded\\)\$"
   others='postfix/(smtp|lmtp|bounce|error|local|virtual|pipe)\['
 fi
 postmaster=$(grep -E "orig_to=<postmaster>|to=<postmaster[@>]" "$log" | grep " status=" || true)

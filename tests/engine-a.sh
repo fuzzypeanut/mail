@@ -242,12 +242,14 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 }
 # What a live case can not do itself it asks of the harness by leaving a file: kill-PART (SIGKILL of a workload, the
 # agent and its program together, and its start), partition-PART and heal-PART (PART, or mail, leaves the test network
-# and joins it again), replace-revisions-PART (the workload is ended and started again with an empty revision volume).
-# This loop does it, writes down when it had done it, and takes the file away.
+# and joins it again), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
+# flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
+# again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
+# identifier; a failure after two minutes). This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/replace-revisions-*; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-*; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
@@ -255,6 +257,17 @@ mkdir -p "$work/state/out/live"
         partition-*) bash "$harness" partition "${name#partition-}" ;;
         heal-*) bash "$harness" heal "${name#heal-}" ;;
         replace-revisions-*) bash "$harness" replace-revisions "${name#replace-revisions-}" ;;
+        # The transport tries again at once what it holds (flush-transport).
+        # The rendered transport has no pickup service, which postqueue -f also wakes, so the queue manager is woken itself.
+        flush-*) docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA ;;
+        returned-*)
+          returned=1
+          for _ in $(seq 40); do
+            docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA || true
+            sleep 3
+            if docker logs "$id-postfix-1" 2>&1 | grep -F "orig_to=<${name#returned-}>" | grep -F '@mailbox.invalid>' | grep -q 'status=bounced (host .* said: 550 5\.1\.1 '; then returned=0; break; fi
+          done
+          [ "$returned" = 0 ] ;;
       esac >>"$work/state/out/live-requests.txt" 2>&1 || echo "FAIL $name" >>"$work/state/out/live-requests.txt"
       date +%s.%N >"$work/state/out/live/done-$name"
       rm -f "$request"
@@ -358,6 +371,10 @@ echo "PASS Mail's own client code (the approved destinations, the connections, t
 # (partition-store, heal-store).
 live a_revocation_is_not_held_up_by_a_slow_settings_update_that_has_mails_turn_at_the_engine
 echo "PASS a revocation asked through the hosting layer while a change of the server's sensitivity, 12 seconds from being staged and asked through the hosting layer too, had Mail's turn at the engine: the withdrawal was owed at the engine before it had the turn, the change gave way and was recorded as pending, the two open sessions were over within 5 seconds of the request and no sign-in that began later than that was taken, the engine confirmed the revocation, and the change was made when it was asked again: $(value preempt) (E-16; review of PR 56)"
+# Review of pull request 56, first finding (piece 8c-21; written 2026-12-27 and NOT run when it was added).
+live mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_its_address
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS mail the transport took for a mailbox while the store was off the test network was not delivered to a new holder of the address: $(value address-reuse) (the mailbox was retired and its domain added by another organization, which got the address at once, while the transport still held the message; the transport's log shows the message returned on the store's refusal of the first mailbox's identifier; the new mailbox was empty, the new organization was refused the old delivery's diagnosis, the first holder's credential opened nothing, and mail sent afterwards was delivered to the new holder)"
 # What the agents staged until here is read before one volume is emptied, and what they staged after it at the end (E-4).
 bash "$harness" staged 3
 live a_store_whose_revision_volume_was_replaced_gets_the_revision_in_force_again_with_nothing_asked

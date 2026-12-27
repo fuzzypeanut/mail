@@ -1,4 +1,4 @@
-//! Postfix: main.cf, master.cf, the header table and five lookup tables, read from `/revision/current/postfix/`.
+//! Postfix: main.cf, master.cf, the header table and seven lookup tables, read from `/revision/current/postfix/`.
 //!
 //! - Two listeners, both above 1023. `INBOUND` takes mail from other servers for hosted addresses that exist and
 //!   relays nothing. `SUBMISSION` takes mail only after STARTTLS and sign-in, and only from an address that the
@@ -13,11 +13,27 @@
 //!   and `localhost` are refused the same way through `own_addresses` (`transport_maps`), unless Mail hosts that name.
 //!   Postfix takes `postmaster` without a domain before any rule is asked (RFC 5321, 4.5.1) and rewrites it to the
 //!   postmaster of its own name: that one address is discarded with a line in the log, so that it never leaves by
-//!   SMTP and never comes back as a bounce. Where it should go instead is an owner question.
+//!   SMTP and never comes back as a bounce. Where it should go instead is an owner question. When the server's name
+//!   is a domain Mail hosts and `postmaster` is no mailbox of it, that address is in an alias domain, for which
+//!   Postfix does not ask `transport_maps`, and the message would be returned to whoever its sender claims to be. So
+//!   it is renamed to one fixed address at `INTERNAL_DOMAIN` that is no mailbox, and that address is discarded. The
+//!   postmaster written with the domain stays an address that names no mailbox and is refused at RCPT.
+//! - A message is bound to the mailbox it was taken for, not to the address (PRD 0093, piece 8c-21). Every hosted
+//!   domain is an alias domain: `virtual_aliases` rewrites each address, as the message is taken, to the mailbox's
+//!   identifier at `INTERNAL_DOMAIN`, and only that form is delivered to the store. So the queue names mailboxes. A
+//!   message that waits while its mailbox is removed is refused by the store, which no longer knows the identifier,
+//!   and goes back to its sender, whoever holds the address by then. A recipient of a hosted domain that was not
+//!   rewritten has no delivery at all: Postfix returns it ("User unknown in virtual alias table"). Seen with the
+//!   pinned programs; tests/engine-render.sh repeats it.
+//! - The internal form is closed to everyone outside: `closed_addresses` refuses it as a sender and as a recipient,
+//!   first of all rules, on both listeners, and no sign-in is made of it.
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
-use super::{Plan, Program, RenderError, Tree, paths, ports, rspamd::SPAM_HEADER};
+use super::{INTERNAL_DOMAIN, Plan, Program, RenderError, Tree, paths, ports, rspamd::SPAM_HEADER};
+
+/// The refusal of the internal form of an address, as a sender and as a recipient.
+pub(super) const CLOSED: &str = "550 5.1.1 No such address";
 
 /// A value written bare into main.cf or a table: host names, domains and addresses in the form Mail stores.
 fn bare(value: &str) -> Result<&str, RenderError> {
@@ -29,6 +45,10 @@ fn bare(value: &str) -> Result<&str, RenderError> {
 pub(super) const NO_LOCAL: &str = "error:5.1.1 this server has no local mailboxes";
 /// Where mail for the postmaster of the server's own name goes until the owner names a mailbox: nowhere, with this in the log.
 pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this server has no mailbox yet and is discarded";
+
+/// What the postmaster of the server's own name is renamed to when that name is a hosted domain and has no such mailbox.
+/// It has no form of an identifier, so no mailbox can have it, and `closed_addresses` refuses it like every other.
+pub(super) const NOBODY: &str = "discarded";
 
 /// The services of master.cf besides the two listeners: name, type, private, wake-up time, process limit and program.
 /// Nothing runs in a chroot.
@@ -56,6 +76,8 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     let limits = &plan.settings.limits.0;
     let (hostname, store, filter) = (bare(deployment.hostname.as_str())?, bare(deployment.store.as_str())?, bare(deployment.filter.as_str())?);
     let held = "check_recipient_access texthash:$config_directory/held_recipients";
+    // First of all rules, signed in or not: nobody sends from or to the internal form of an address.
+    let closed = "check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses";
     let mut main = String::new();
     for (name, value) in [
         ("compatibility_level", "3.11".to_owned()),
@@ -71,7 +93,12 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("transport_maps", "texthash:$config_directory/own_addresses".to_owned()),
         // No rule below asks for it, so this gives no host a right to relay.
         ("mynetworks", "127.0.0.1/32".to_owned()),
-        ("virtual_mailbox_domains", "texthash:$config_directory/virtual_domains".to_owned()),
+        // A hosted domain only renames: each of its addresses becomes the internal address of its mailbox when a
+        // message is taken, and an address that names no mailbox is refused, at RCPT and at delivery alike.
+        ("virtual_alias_domains", "texthash:$config_directory/virtual_domains".to_owned()),
+        ("virtual_alias_maps", "texthash:$config_directory/virtual_aliases".to_owned()),
+        // What is delivered: the mailboxes by their identifiers, in the one domain that is nobody's.
+        ("virtual_mailbox_domains", INTERNAL_DOMAIN.to_owned()),
         ("virtual_mailbox_maps", "texthash:$config_directory/virtual_mailboxes".to_owned()),
         ("virtual_transport", format!("lmtp:inet:{store}:{}", ports::DELIVERY)),
         // The store is found the way the filter and the sign-in service are: by the host's own name table, where the
@@ -100,7 +127,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("smtpd_client_auth_rate_limit", limits.sign_ins_per_minute.to_string()),
         ("smtpd_recipient_limit", limits.recipients_per_message.to_string()),
         ("smtpd_relay_restrictions", "reject_unauth_destination".to_owned()),
-        ("smtpd_recipient_restrictions", format!("reject_unauth_destination, {held}, reject_unlisted_recipient")),
+        ("smtpd_recipient_restrictions", format!("{closed}, reject_unauth_destination, {held}, reject_unlisted_recipient")),
         ("smtpd_sender_login_maps", "texthash:$config_directory/sender_logins".to_owned()),
         ("smtpd_tls_security_level", "may".to_owned()),
         ("smtpd_tls_auth_only", "yes".to_owned()),
@@ -124,19 +151,21 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
 
     let mut master = format!("{} inet n - n - - smtpd\n{} inet n - n - - smtpd\n", ports::INBOUND, ports::SUBMISSION);
     for option in ["smtpd_sasl_auth_enable = yes", "smtpd_tls_security_level = encrypt", "smtpd_relay_restrictions = permit_sasl_authenticated, reject",
-        &format!("smtpd_recipient_restrictions = reject_sender_login_mismatch, {held}, permit_sasl_authenticated, reject")] {
+        &format!("smtpd_recipient_restrictions = {closed}, reject_sender_login_mismatch, {held}, permit_sasl_authenticated, reject")] {
         master.push_str(&format!("  -o {{ {option} }}\n"));
     }
     for (name, kind, private, wake, limit, program) in SERVICES { master.push_str(&format!("{name} {kind} {private} - n {wake} {limit} {program}\n")) }
     tree.put(Program::Postfix, "master.cf", master)?;
     tree.put(Program::Postfix, "header_checks", format!("/^{SPAM_HEADER}[[:space:]]*:/ IGNORE\n"))?;
 
-    let (mut domains, mut mailboxes, mut logins, mut deferred) = (String::new(), String::new(), String::new(), String::new());
+    let (mut domains, mut aliases, mut mailboxes, mut logins, mut deferred) = (String::new(), String::new(), Vec::new(), String::new(), String::new());
     for domain in &plan.domains { domains.push_str(&format!("{} hosted\n", bare(domain)?)) }
     for domain in &plan.held { deferred.push_str(&format!("{} 450 4.2.1 Mail for this domain is deferred\n", bare(domain)?)) }
     for slot in &plan.slots {
         let address = bare(slot.address)?;
-        mailboxes.push_str(&format!("{address} hosted\n"));
+        let internal = slot.internal();
+        aliases.push_str(&format!("{address} {}\n", bare(&internal)?));
+        mailboxes.push(format!("{internal} hosted\n"));
         if slot.held { deferred.push_str(&format!("{address} 450 4.2.1 Mail for this mailbox is deferred\n")) }
         // A mailbox sends from its own address only, and only while it may sign in.
         if slot.credential.is_some() { logins.push_str(&format!("{address} {address}\n")) }
@@ -146,11 +175,22 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     let mut own = std::collections::BTreeMap::new();
     for name in [hostname, "localhost"] { if !plan.domains.contains(&name) { own.insert(name.to_owned(), NO_LOCAL); } }
     let postmaster = format!("postmaster@{hostname}");
-    if !plan.slots.iter().any(|slot| slot.address == postmaster) { own.insert(postmaster, DISCARDED); }
+    if !plan.slots.iter().any(|slot| slot.address == postmaster) {
+        if plan.domains.contains(&hostname) {
+            let nobody = format!("{NOBODY}@{INTERNAL_DOMAIN}");
+            aliases.push_str(&format!("{postmaster} {nobody}\n"));
+            // Only `postmaster` without a domain, which no rule is asked for, is renamed: this address is refused.
+            deferred.push_str(&format!("{postmaster} {CLOSED}\n"));
+            own.insert(nobody, DISCARDED);
+        } else { own.insert(postmaster, DISCARDED); }
+    }
     let own: String = own.iter().map(|(key, to)| format!("{key} {to}\n")).collect();
     tree.put(Program::Postfix, "own_addresses", own)?;
     tree.put(Program::Postfix, "virtual_domains", domains)?;
-    tree.put(Program::Postfix, "virtual_mailboxes", mailboxes)?;
+    mailboxes.sort_unstable();
+    tree.put(Program::Postfix, "virtual_aliases", aliases)?;
+    tree.put(Program::Postfix, "virtual_mailboxes", mailboxes.concat())?;
+    tree.put(Program::Postfix, "closed_addresses", format!("{INTERNAL_DOMAIN} {CLOSED}\n"))?;
     tree.put(Program::Postfix, "sender_logins", logins)?;
     tree.put(Program::Postfix, "held_recipients", deferred)
 }

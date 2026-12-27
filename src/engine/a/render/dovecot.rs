@@ -5,6 +5,12 @@
 //! - `users` names every hosted mailbox with its directory, which is made of the organization's and the mailbox's
 //!   identifiers and never of the address. `passwd` holds a salted hash for each mailbox that may sign in, and no
 //!   line at all for one that may not.
+//! - `users` names each mailbox twice: by its address, for the session of a member who signed in, and by its
+//!   internal address (`INTERNAL_DOMAIN`), which is the only form the transport delivers under (PRD 0093, piece
+//!   8c-21). The second line gives the address back as the user's name (`userdb_user`), so the scripts, which are
+//!   named by address and domain, run for a delivery as before; without it the pinned store finds no script and files
+//!   a blocked sender's mail in the inbox (seen on 2026-12-27). Neither form is written into a stored message
+//!   (`lmtp_hdr_delivery_address = none`): the transport's own Received line names the address a message came for.
 //! - Blocked senders are three scripts that run in order for each recipient: the server's list, the list of the
 //!   organization that hosts the recipient's domain (one file for each domain), and the member's own list. Each
 //!   marks a message whose sender is on its list with the keyword of its level and files nothing, so the next one
@@ -329,6 +335,7 @@ default_login_user = vmail
 hostname = {hostname}
 postmaster_address = postmaster@{hostname}
 protocols = imap lmtp
+lmtp_hdr_delivery_address = none
 ssl = required
 ssl_min_protocol = TLSv1.2
 ssl_server_cert_file = {certificate}
@@ -421,12 +428,17 @@ sieve_script level3-mailbox {{
 ", loader = LOADER, programs = SERVICE_PROGRAMS, certificate = paths::TLS_CERTIFICATE, key = paths::TLS_KEY, delay = limits.sign_in_delay_seconds, user = STORE_USER, connections = limits.connections_per_mailbox,
         imaps = ports::IMAPS, delivery = ports::DELIVERY, sign_in = ports::SIGN_IN, script = SCRIPT_BYTES))?;
 
-    let (mut users, mut passwd) = (String::new(), String::new());
+    let (mut users, mut delivered, mut passwd) = (String::new(), Vec::new(), String::new());
     for slot in &plan.slots {
         let (address, organization) = (field(slot.address)?, field(slot.organization)?);
-        users.push_str(&format!("{address}::{STORE_USER}:{STORE_USER}::{}/{organization}/{}\n", paths::MAIL, slot.id.as_hyphenated()));
+        let home = format!("{}/{organization}/{}", paths::MAIL, slot.id.as_hyphenated());
+        users.push_str(&format!("{address}::{STORE_USER}:{STORE_USER}::{home}\n"));
+        delivered.push(format!("{}::{STORE_USER}:{STORE_USER}::{home}::userdb_user={address}\n", slot.internal()));
         if let Some(hash) = slot.credential { passwd.push_str(&format!("{address}:{}\n", field(hash)?)) }
     }
+    // The lines a member's session is found by, then the lines a delivery is found by, each in its own order.
+    delivered.sort_unstable();
+    users.push_str(&delivered.concat());
     tree.put(Program::Dovecot, "users", users)?;
     tree.put(Program::Dovecot, "passwd", passwd)?;
 

@@ -94,7 +94,7 @@ fn sieve_tokens(script: &str) -> (String, Vec<String>) {
 #[test]
 fn every_fixture_renders_to_its_expected_tree() {
     let names = names();
-    assert_eq!(names, ["empty", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
+    assert_eq!(names, ["address-reused", "empty", "hosted-name", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
     // MAIL_RENDER_FIXTURES=write replaces the expected trees (tools/engine-render-fixtures.sh). Otherwise they are compared.
     let write = std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write");
     for name in names {
@@ -378,7 +378,8 @@ fn every_level_marks_a_blocked_sender_and_only_the_members_script_files_it_once(
     let filing = "if hasflag :is [\"$fp_blocked_server\", \"$fp_blocked_organization\", \"$fp_blocked_personal\"] {\n fileinto :create \"Junk\";\n stop;\n}\n";
     for name in names() {
         let rendered = render(&fixture(&name)).unwrap();
-        let users: Vec<&str> = text(&rendered, "dovecot/users").lines().map(|line| line.split(':').next().unwrap()).collect();
+        // By address: the name a delivery runs under, whichever line of the file found the mailbox.
+        let users: Vec<&str> = text(&rendered, "dovecot/users").lines().map(|line| line.split(':').next().unwrap()).filter(|user| !user.ends_with(INTERNAL_DOMAIN)).collect();
         for user in &users {
             // The three scripts the store runs for this mailbox, in the order of dovecot.conf.
             let domain = user.rsplit_once('@').unwrap().1;
@@ -462,7 +463,10 @@ fn no_rendered_file_holds_a_credential_or_a_key() {
 fn only_what_is_hosted_and_open_is_rendered() {
     let rendered = render(&fixture("two-organizations")).unwrap();
     assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nsecond.test hosted\n");
-    assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), "emma@example.test hosted\nliam@example.test hosted\nnoah@second.test hosted\nolivia@example.test hosted\n");
+    assert_eq!(text(&rendered, "postfix/virtual_aliases"), "emma@example.test 0a000000-0000-4000-8000-000000000003@mailbox.invalid\nliam@example.test 0a000000-0000-4000-8000-000000000002@mailbox.invalid\n\
+noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@example.test 0a000000-0000-4000-8000-000000000001@mailbox.invalid\n");
+    assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), "0a000000-0000-4000-8000-000000000001@mailbox.invalid hosted\n0a000000-0000-4000-8000-000000000002@mailbox.invalid hosted\n\
+0a000000-0000-4000-8000-000000000003@mailbox.invalid hosted\n0b000000-0000-4000-8000-000000000001@mailbox.invalid hosted\n");
     // A disabled mailbox gets no new mail and no sign-in. A mailbox without a credential gets mail and no sign-in.
     assert_eq!(text(&rendered, "postfix/held_recipients"), "emma@example.test 450 4.2.1 Mail for this mailbox is deferred\n");
     assert_eq!(text(&rendered, "postfix/sender_logins"), "noah@second.test noah@second.test\nolivia@example.test olivia@example.test\n");
@@ -473,7 +477,11 @@ fn only_what_is_hosted_and_open_is_rendered() {
         "emma@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000003",
         "liam@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000002",
         "noah@second.test::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001",
-        "olivia@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001"]);
+        "olivia@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001",
+        "0a000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test",
+        "0a000000-0000-4000-8000-000000000002@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000002::userdb_user=liam@example.test",
+        "0a000000-0000-4000-8000-000000000003@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000003::userdb_user=emma@example.test",
+        "0b000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001::userdb_user=noah@second.test"]);
     // Each domain's script holds the list of the organization that hosts it and no other; no script includes another.
     let (first, second) = (text(&rendered, "dovecot/sieve/domain/example.test.sieve"), text(&rendered, "dovecot/sieve/domain/second.test.sieve"));
     assert!(first.contains("\"blocked-organization.test\"") && !first.contains("blocked-second.test") && first.contains("$fp_blocked_organization"));
@@ -489,7 +497,8 @@ fn only_what_is_hosted_and_open_is_rendered() {
     let rendered = render(&fixture("states")).unwrap();
     // An unverified domain is not hosted, whatever is below it. A disabled domain is deferred as a whole.
     assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nhosted.second.test hosted\n");
-    assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), "amara@hosted.second.test hosted\nolivia@example.test hosted\n");
+    let aliases: Vec<&str> = text(&rendered, "postfix/virtual_aliases").lines().map(|line| line.split(' ').next().unwrap()).collect();
+    assert_eq!(aliases, ["amara@hosted.second.test", "olivia@example.test"]);
     assert_eq!(text(&rendered, "postfix/held_recipients"), "example.test 450 4.2.1 Mail for this domain is deferred\nolivia@example.test 450 4.2.1 Mail for this mailbox is deferred\n");
     assert_eq!(text(&rendered, "postfix/sender_logins"), "amara@hosted.second.test amara@hosted.second.test\n");
     assert!(text(&rendered, "dovecot/passwd").starts_with("amara@hosted.second.test:{ARGON2ID}$") && text(&rendered, "dovecot/passwd").lines().count() == 1);
@@ -498,8 +507,69 @@ fn only_what_is_hosted_and_open_is_rendered() {
     assert!(filter.contains("\"hosted.second.test\" {") && !filter.contains("\"example.test\"") && !filter.contains("\"second.test\""), "a disabled or unverified domain is not signed for");
 
     let rendered = render(&fixture("empty")).unwrap();
-    for path in ["postfix/virtual_domains", "postfix/virtual_mailboxes", "postfix/held_recipients", "postfix/sender_logins", "dovecot/users", "dovecot/passwd"] { assert_eq!(text(&rendered, path), "", "{path}") }
+    for path in ["postfix/virtual_domains", "postfix/virtual_aliases", "postfix/virtual_mailboxes", "postfix/held_recipients", "postfix/sender_logins", "dovecot/users", "dovecot/passwd"] { assert_eq!(text(&rendered, path), "", "{path}") }
     assert!(!text(&rendered, "rspamd/rspamd.conf").contains("dkim_signing"));
+}
+
+/// PRD 0093, piece 8c-21 (review of pull request 56): what the transport holds and what the store is handed names the
+/// mailbox, never the address. The pinned programs are shown the same in tests/engine-render.sh.
+#[test]
+fn a_message_is_bound_to_the_mailbox_it_was_taken_for_and_the_internal_form_is_closed() {
+    let closed = "check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, ";
+    for name in names() {
+        let rendered = render(&fixture(&name)).unwrap();
+        let main = text(&rendered, "postfix/main.cf");
+        // A hosted domain only renames; the one domain that is delivered is the internal one, written as fixed text.
+        for line in ["virtual_alias_domains = texthash:$config_directory/virtual_domains", "virtual_alias_maps = texthash:$config_directory/virtual_aliases",
+            "virtual_mailbox_domains = mailbox.invalid", "virtual_mailbox_maps = texthash:$config_directory/virtual_mailboxes"] { assert!(main.lines().any(|found| found == line), "{name}: {line}") }
+        // On both listeners the refusal of the internal form is the first rule, before anything permits.
+        let rules: Vec<&str> = main.lines().chain(text(&rendered, "postfix/master.cf").lines()).filter_map(|line| line.split_once("smtpd_recipient_restrictions = ").map(|(_, rules)| rules)).collect();
+        assert_eq!(rules.len(), 2, "{name}");
+        for rules in rules { assert!(rules.starts_with(closed), "{name}: {rules}") }
+        assert_eq!(text(&rendered, "postfix/closed_addresses"), "mailbox.invalid 550 5.1.1 No such address\n", "{name}");
+        let aliases: Vec<(&str, &str)> = text(&rendered, "postfix/virtual_aliases").lines().map(|line| line.split_once(' ').unwrap()).filter(|(_, to)| *to != "discarded@mailbox.invalid").collect();
+        let mut delivered: Vec<String> = aliases.iter().map(|(_, internal)| format!("{internal} hosted\n")).collect();
+        delivered.sort();
+        assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), delivered.concat(), "{name}: what is delivered is what an address is renamed to");
+        let users = text(&rendered, "dovecot/users");
+        for (address, internal) in &aliases {
+            // The mailbox's identifier and nothing of the address.
+            let id = internal.strip_suffix("@mailbox.invalid").unwrap_or_else(|| panic!("{name}: {internal}"));
+            assert!(Uuid::parse_str(id).is_ok_and(|parsed| parsed.as_hyphenated().to_string() == id), "{name}: {internal}");
+            assert_eq!(aliases.iter().filter(|(_, other)| other == internal).count(), 1, "{name}: {internal} is two addresses");
+            // The store finds the same directory by either name, and a delivery runs under the address.
+            let home = |user: &str| users.lines().find(|line| line.split(':').next() == Some(user)).map(|line| line.split(':').nth(5).unwrap().to_owned());
+            let found = home(address).unwrap_or_else(|| panic!("{name}: {address}"));
+            assert!(found.ends_with(&format!("/{id}")) && home(internal).as_deref() == Some(found.as_str()), "{name}: {address}");
+            assert!(users.lines().any(|line| line.starts_with(&format!("{internal}:")) && line.ends_with(&format!("::userdb_user={address}"))), "{name}: {internal}");
+        }
+        assert_eq!(users.lines().count(), 2 * aliases.len(), "{name}");
+        // The internal form opens nothing and names no file: no sign-in, no sender, no script, no held line.
+        for path in ["postfix/sender_logins", "postfix/held_recipients", "postfix/virtual_domains", "dovecot/passwd"] { assert!(!text(&rendered, path).contains(INTERNAL_DOMAIN), "{name}: {path}") }
+        assert!(!rendered.files().keys().any(|path| path.contains(INTERNAL_DOMAIN)), "{name}");
+        assert!(text(&rendered, "dovecot/dovecot.conf").lines().any(|line| line == "lmtp_hdr_delivery_address = none"), "{name}");
+    }
+    // The same address, held by a mailbox of another organization afterwards: another internal address, and the one
+    // before is in no file. A message the transport took for the first mailbox names an identifier nothing knows.
+    let (before, after) = (render(&fixture("two-organizations")).unwrap(), render(&fixture("address-reused")).unwrap());
+    let renamed = |revision: &Revision| text(revision, "postfix/virtual_aliases").lines().find_map(|line| line.strip_prefix("olivia@example.test ")).expect("the address is hosted").to_owned();
+    let (first, second) = (renamed(&before), renamed(&after));
+    assert_ne!(first, second);
+    assert!(text(&after, "dovecot/users").contains("/srv/vmail/org-second/") && !text(&after, "dovecot/users").contains("org-first"));
+    for (path, bytes) in after.files() { assert!(!String::from_utf8_lossy(bytes).contains(first.strip_suffix("@mailbox.invalid").unwrap()), "{path} still names the mailbox that was removed") }
+
+    // Nothing is hosted at or below the internal domain, and the server is not named there.
+    for taken in ["mailbox.invalid", "sub.mailbox.invalid"] {
+        let mut settings = fixture("two-organizations");
+        settings.organizations[0].domains.push(HostedDomain { domain: Domain::parse(taken).expect("a domain"), state: DomainState::Active, dkim: None });
+        assert_eq!(render(&settings).err(), Some(RenderError::Invalid("domain")), "{taken}");
+        let mut settings = fixture("two-organizations");
+        settings.deployment.hostname = Domain::parse(taken).expect("a domain");
+        assert_eq!(render(&settings).err(), Some(RenderError::Invalid("host")), "{taken}");
+    }
+    let mut settings = fixture("two-organizations");
+    settings.organizations[0].domains.push(HostedDomain { domain: Domain::parse("notmailbox.invalid").expect("a domain"), state: DomainState::Active, dkim: None });
+    assert!(render(&settings).is_ok(), "a name that only ends like the internal domain is not it");
 }
 
 #[test]
@@ -551,34 +621,43 @@ fn nothing_is_addressed_to_the_server_itself() {
         let master = text(&rendered, "postfix/master.cf");
         for service in ["error unix - - n - - error", "discard unix - - n - - discard"] { assert!(master.lines().any(|line| line == service), "{name}: {service}") }
         assert!(!master.lines().any(|line| line.ends_with(" local") || line.ends_with(" pipe") || line.ends_with(" virtual")), "{name}: a program that delivers on the host");
-        let hosted: Vec<&str> = [text(&rendered, "postfix/virtual_domains"), text(&rendered, "postfix/virtual_mailboxes")].iter().flat_map(|table| table.lines()).map(|line| line.split(' ').next().unwrap()).collect();
+        let hosted: Vec<&str> = [text(&rendered, "postfix/virtual_domains"), text(&rendered, "postfix/virtual_mailboxes"), text(&rendered, "postfix/virtual_aliases")].iter().flat_map(|table| table.lines()).map(|line| line.split(' ').next().unwrap()).collect();
         for line in text(&rendered, "postfix/own_addresses").lines() {
             let (key, to) = line.split_once(' ').unwrap();
-            assert!(to == refused && !key.contains('@') || to == discarded && key.starts_with("postmaster@"), "{name}: {line}");
-            assert!(!hosted.contains(&key), "{name}: {key} is hosted");
+            assert!(to == refused && !key.contains('@') || to == discarded && (key.starts_with("postmaster@") || key == "discarded@mailbox.invalid"), "{name}: {line}");
+            // Postfix does not ask this table for an address of a hosted domain, so a line for one would be dead.
+            assert!(!hosted.contains(&key) && !hosted.contains(&key.rsplit('@').next().unwrap()), "{name}: {key} is hosted");
         }
     }
     let sound = fixture("two-organizations");
     let own = |settings: &Settings| text(&render(settings).unwrap(), "postfix/own_addresses").to_owned();
     assert_eq!(own(&sound), format!("localhost {refused}\nmail.example.test {refused}\npostmaster@mail.example.test {discarded}\n"));
     // The server's name is a domain Mail hosts: its mail follows the rules for hosted mail, and only the postmaster
-    // that is no mailbox is discarded, so that mail for it is never handed to the store to be returned.
+    // that is no mailbox is renamed to nobody, which is discarded, so that mail for it is never returned. Written
+    // with the domain it is refused at RCPT.
     let mut settings = sound.clone();
     settings.deployment.hostname = Domain::parse("example.test").unwrap();
-    assert_eq!(own(&settings), format!("localhost {refused}\npostmaster@example.test {discarded}\n"));
+    let nobody = |settings: &Settings| { let rendered = render(settings).unwrap(); let has = |table: &str, line: &str| text(&rendered, table).lines().filter(|found| *found == line).count();
+        (has("postfix/virtual_aliases", "postmaster@example.test discarded@mailbox.invalid"), has("postfix/held_recipients", "postmaster@example.test 550 5.1.1 No such address"), text(&rendered, "postfix/virtual_mailboxes").contains("discarded")) };
+    assert_eq!(own(&settings), format!("discarded@mailbox.invalid {discarded}\nlocalhost {refused}\n"));
+    assert_eq!((nobody(&settings), nobody(&sound)), ((1, 1, false), (0, 0, false)));
+    assert_eq!(own(&fixture("hosted-name")), own(&settings));
     // That postmaster is a mailbox: it is delivered like any other.
     settings.organizations[0].mailboxes[0].address = Address::parse("postmaster@example.test").unwrap();
-    assert!(text(&render(&settings).unwrap(), "postfix/virtual_mailboxes").contains("postmaster@example.test hosted\n"));
+    let mailbox = |settings: &Settings| { let rendered = render(settings).unwrap(); let to = text(&rendered, "postfix/virtual_aliases").lines().find_map(|line| line.strip_prefix("postmaster@example.test ")).map(str::to_owned);
+        to.is_some_and(|to| text(&rendered, "postfix/virtual_mailboxes").lines().any(|line| line == format!("{to} hosted"))) };
+    assert!(mailbox(&settings));
+    assert_eq!(nobody(&settings), (0, 0, false));
     assert_eq!(own(&settings), format!("localhost {refused}\n"));
     // Both cases as fixtures the pinned programs are given (tests/engine-render.sh) and the transcript runs against
     // (tests/engine-a/relay.py): no mailbox for the postmaster, and one. With one, nothing names it but the tables
     // of hosted mail, the store knows it, and no line of the revision discards anything.
     let hosted = render(&fixture("postmaster-mailbox")).unwrap();
     assert_eq!(text(&hosted, "postfix/own_addresses"), format!("localhost {refused}\n"));
-    assert!(text(&hosted, "postfix/virtual_mailboxes").lines().any(|line| line == "postmaster@example.test hosted"));
+    assert!(mailbox(&fixture("postmaster-mailbox")));
     assert!(text(&hosted, "dovecot/users").lines().any(|line| line.starts_with("postmaster@example.test:")));
     assert!(!hosted.files().iter().any(|(_, bytes)| String::from_utf8_lossy(bytes).contains("discard:")), "a revision whose postmaster is a mailbox discards something");
-    assert!(text(&render(&sound).unwrap(), "postfix/virtual_mailboxes").lines().all(|line| !line.starts_with("postmaster@")));
+    assert!(text(&render(&sound).unwrap(), "postfix/virtual_aliases").lines().all(|line| !line.starts_with("postmaster@")));
     // An unverified domain is not hosted yet, so the server's name under it is still refused.
     let states = fixture("states");
     assert!(own(&states).contains(&format!("{} {refused}\n", states.deployment.hostname.as_str())));
@@ -603,7 +682,8 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         assert!(!main.contains("permit_mynetworks") && !text(&rendered, "postfix/master.cf").contains("permit_mynetworks"), "{name}");
         let master = text(&rendered, "postfix/master.cf");
         for line in ["  -o { smtpd_tls_security_level = encrypt }", "  -o { smtpd_relay_restrictions = permit_sasl_authenticated, reject }"] { assert!(master.lines().any(|found| found == line), "{name}: {line}") }
-        assert!(master.contains("smtpd_recipient_restrictions = reject_sender_login_mismatch, "), "{name}");
+        // Signed in, the first rules are still the refusal of the internal form (piece 8c-21); then the sender must be the member's own.
+        assert!(master.contains("smtpd_recipient_restrictions = check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, reject_sender_login_mismatch, "), "{name}");
         // Dovecot: IMAP only inside TLS, and the three ports.
         let store = text(&rendered, "dovecot/dovecot.conf");
         let ports: Vec<&str> = store.lines().filter_map(|line| line.trim().strip_prefix("port = ")).collect();

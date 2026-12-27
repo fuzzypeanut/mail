@@ -852,6 +852,215 @@
    "path": "rspamd/rspamd.conf",
    "find": "dmarc {\n",
    "replace": "dmarc {\n  send_reports = true;\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a postmaster of a hosted domain discarded by its address",
+   "path": "postfix/own_addresses",
+   "append": "postmaster@example.test discard:mail for the postmaster of this server has no mailbox yet and is discarded\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the address that is nobody discarded with nothing renamed to it",
+   "path": "postfix/own_addresses",
+   "append": "discarded@mailbox.invalid discard:mail for the postmaster of this server has no mailbox yet and is discarded\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a hosted postmaster renamed to nobody and not discarded",
+   "path": "postfix/virtual_aliases",
+   "append": "postmaster@example.test discarded@mailbox.invalid\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a member renamed to nobody",
+   "path": "postfix/virtual_aliases",
+   "append": "olivia@example.test discarded@mailbox.invalid\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an address renamed to an address outside",
+   "path": "postfix/virtual_aliases",
+   "append": "postmaster@example.test collector@peer.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an address renamed to another hosted address",
+   "path": "postfix/virtual_aliases",
+   "append": "postmaster@example.test noah@second.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a second address renamed to another mailbox's internal address",
+   "path": "postfix/virtual_aliases",
+   "append": "postmaster@example.test 0a000000-0000-4000-8000-000000000001@mailbox.invalid\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a whole domain renamed",
+   "path": "postfix/virtual_aliases",
+   "append": "@example.test 0a000000-0000-4000-8000-000000000001@mailbox.invalid\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an address of a domain that is not hosted renamed to a mailbox",
+   "path": "postfix/virtual_aliases",
+   "append": "someone@peer.test 0c000000-0000-4000-8000-000000000001@mailbox.invalid\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an address renamed to a mailbox that is not delivered",
+   "path": "postfix/virtual_aliases",
+   "append": "postmaster@example.test 0c000000-0000-4000-8000-000000000001@mailbox.invalid\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a mailbox delivered by its address",
+   "path": "postfix/virtual_mailboxes",
+   "append": "olivia@example.test hosted\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a mailbox delivered that no address is renamed to",
+   "path": "postfix/virtual_mailboxes",
+   "append": "0c000000-0000-4000-8000-000000000001@mailbox.invalid hosted\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a hosted domain delivered without renaming",
+   "path": "postfix/main.cf",
+   "find": "virtual_mailbox_domains = mailbox.invalid",
+   "replace": "virtual_mailbox_domains = texthash:$config_directory/virtual_domains"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: another domain delivered beside the internal one",
+   "path": "postfix/main.cf",
+   "find": "virtual_mailbox_domains = mailbox.invalid",
+   "replace": "virtual_mailbox_domains = mailbox.invalid, example.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the hosted domains no longer only rename",
+   "path": "postfix/main.cf",
+   "find": "virtual_alias_domains = texthash:$config_directory/virtual_domains\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the internal domain hosted",
+   "path": "postfix/virtual_domains",
+   "append": "mailbox.invalid hosted\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the internal form open to outside senders and recipients",
+   "path": "postfix/main.cf",
+   "find": "smtpd_recipient_restrictions = check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, ",
+   "replace": "smtpd_recipient_restrictions = "
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the internal form open to signed-in members",
+   "path": "postfix/master.cf",
+   "find": "smtpd_recipient_restrictions = check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, ",
+   "replace": "smtpd_recipient_restrictions = "
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the internal form refused only after a rule that permits",
+   "path": "postfix/master.cf",
+   "find": "smtpd_recipient_restrictions = check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, ",
+   "replace": "smtpd_recipient_restrictions = permit_sasl_authenticated, check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, "
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the closed table emptied of its refusal",
+   "path": "postfix/closed_addresses",
+   "find": "mailbox.invalid 550 5.1.1 No such address\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the closed table defers instead of refusing",
+   "path": "postfix/closed_addresses",
+   "find": "mailbox.invalid 550 5.1.1 No such address",
+   "replace": "mailbox.invalid 450 4.2.1 Try again"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a mailbox may send from an internal address",
+   "path": "postfix/sender_logins",
+   "append": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: what an address is renamed to differs for one listener",
+   "path": "postfix/master.cf",
+   "find": "  -o { smtpd_sasl_auth_enable = yes }",
+   "replace": "  -o { smtpd_sasl_auth_enable = yes }\n  -o { virtual_alias_maps = texthash:$config_directory/sender_logins }"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a mailbox's internal address opens another mailbox's directory",
+   "path": "dovecot/users",
+   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::",
+   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001::"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a delivery that runs under another address",
+   "path": "dovecot/users",
+   "find": "0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test",
+   "replace": "0a000000-0000-4000-8000-000000000001::userdb_user=noah@second.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a delivery that keeps its internal name, so no script is found for it",
+   "path": "dovecot/users",
+   "find": "0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test",
+   "replace": "0a000000-0000-4000-8000-000000000001"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: an internal address for a mailbox the transport does not deliver",
+   "path": "dovecot/users",
+   "append": "0c000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-first/0c000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a mailbox the transport delivers under an identifier the store does not know",
+   "path": "dovecot/users",
+   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a sign-in for an internal address",
+   "path": "dovecot/passwd",
+   "find": "olivia@example.test:",
+   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid:"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: the internal address written into stored mail",
+   "path": "dovecot/dovecot.conf",
+   "find": "lmtp_hdr_delivery_address = none",
+   "replace": "lmtp_hdr_delivery_address = final"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a recipient the sender named written into stored mail",
+   "path": "dovecot/dovecot.conf",
+   "find": "lmtp_hdr_delivery_address = none",
+   "replace": "lmtp_hdr_delivery_address = original"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: the delivery address left to the default",
+   "path": "dovecot/dovecot.conf",
+   "find": "lmtp_hdr_delivery_address = none\n",
+   "replace": ""
   }
  ]
 }

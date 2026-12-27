@@ -51,6 +51,11 @@ struct State {
     leaked: Option<String>,
     /// The operations of the hosting layer that were applied.
     ledger: Ledger<()>,
+    /// The store can not be reached: mail is accepted and waits, each message for the mailbox it was accepted for.
+    stalled: bool,
+    /// What waits: the mailbox it was accepted for, by its identifier and never by its address, the message, and the
+    /// delivery it was accepted as.
+    queued: Vec<(MailboxId, Vec<u8>, DeliveryId)>,
 }
 
 pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault> }
@@ -91,7 +96,8 @@ impl State {
         }
         Ok(targets)
     }
-    fn file(&mut self, mailbox: MailboxId, message: &[u8], fault: Option<Fault>) -> DeliveryId {
+    fn file(&mut self, mailbox: MailboxId, message: &[u8], fault: Option<Fault>) -> DeliveryId { self.file_as(mailbox, message, fault, DeliveryId(Uuid::new_v4())) }
+    fn file_as(&mut self, mailbox: MailboxId, message: &[u8], fault: Option<Fault>, delivery: DeliveryId) -> DeliveryId {
         let found = &self.mailboxes[&mailbox];
         let organization = match fault {
             Some(Fault::AppliesAnotherOrganizationsList) => self.organization_blocked.values().flatten().cloned().collect(),
@@ -107,7 +113,6 @@ impl State {
         levels.sort_by_key(|level| *level as u8);
         let spam = String::from_utf8_lossy(message).contains(SPAM_PATTERN);
         let (folder, cause) = if !levels.is_empty() { (Folder::Junk, Cause::Blocked) } else if spam { (Folder::Junk, Cause::Spam) } else { (Folder::Inbox, Cause::None) };
-        let delivery = DeliveryId(Uuid::new_v4());
         self.filed.insert(delivery, Filed { organization: found.organization.clone(), mailbox, folder, cause, levels, revision: self.revision });
         let found = self.mailboxes.get_mut(&mailbox).expect("routed");
         found.used += message.len() as u64;
@@ -116,6 +121,12 @@ impl State {
     }
     fn deliver(&mut self, recipient: &str, message: &[u8], fault: Option<Fault>) -> Recipient {
         match self.route(recipient) {
+            // Accepted while the store is away: it waits for the mailbox it was accepted for, by the mailbox's identifier.
+            Ok(targets) if self.stalled => Recipient { recipient: recipient.to_owned(), outcome: Accepted::Accepted, reason: None, deliveries: (0..targets.len()).map(|nth| {
+                let delivery = DeliveryId(Uuid::new_v4());
+                self.queued.push((targets[nth], message.to_vec(), delivery));
+                delivery
+            }).collect() },
             Ok(targets) => Recipient { recipient: recipient.to_owned(), outcome: Accepted::Accepted, reason: None,
                 deliveries: targets.into_iter().map(|mailbox| self.file(mailbox, message, fault)).collect() },
             // The faulty double says it accepted, and the message is gone.
@@ -193,6 +204,21 @@ impl Double {
         })
     }
 
+    /// The store goes away, or comes back. While it is away, mail is accepted and waits. When it is back, each waiting
+    /// message is filed for the mailbox it was accepted for and for no other: one whose mailbox is gone is returned
+    /// to its sender, whoever holds its address by then (PRD 0093, piece 8c-21).
+    pub fn stall(&self, away: bool) {
+        let mut state = self.state.lock().expect("double state");
+        state.stalled = away;
+        if away { return }
+        for (mailbox, message, delivery) in std::mem::take(&mut state.queued) {
+            if state.mailboxes.contains_key(&mailbox) { state.file_as(mailbox, &message, self.fault, delivery); }
+        }
+    }
+    /// Every delivery a mailbox holds.
+    pub fn holds(&self, mailbox: MailboxId) -> Vec<DeliveryId> {
+        self.state.lock().expect("double state").mailboxes.get(&mailbox).map(|found| found.stored.keys().copied().collect()).unwrap_or_default()
+    }
     /// What the contract's witness sees: the folder a delivery is in, read from the mailbox itself.
     pub fn stored(&self, mailbox: MailboxId, delivery: DeliveryId) -> Option<Folder> {
         self.state.lock().expect("double state").mailboxes.get(&mailbox).and_then(|found| found.stored.get(&delivery).copied())

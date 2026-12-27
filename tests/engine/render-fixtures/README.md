@@ -8,6 +8,7 @@ Each directory is one set of settings and the revision the Engine A renderer (`s
 | `postmaster-mailbox` | `two-organizations` with the server's own name a hosted domain (`example.test`) and a mailbox `postmaster@example.test`: the postmaster of the server is a mailbox, so its mail is delivered there and nothing is discarded (PRD 0093 piece 8c-12) |
 | `states` | Domains and mailboxes in each state the renderer knows, and a hosted subdomain |
 | `empty` | An installation that hosts nothing |
+| `address-reused` | `two-organizations` afterwards: the first organization's mailboxes and its domain are gone, and the second organization hosts `example.test` with a new mailbox for `olivia@example.test`. `bash tests/engine-render.sh` hands the pinned transport and store one revision after the other and shows that mail taken for the first mailbox is never filed for the second (PRD 0093, piece 8c-21) |
 
 `blocked-matching` is no revision. It is the match table of blocked senders: `cases.json` gives an entry, a From address and, where the two are known to differ, what the engine does and why, with its disposition against PRD 0067 B-1 (`right`: which side is right; `disposition`: why the difference stands, provisional until the owner answers). A unit test computes what Mail's `src/blocking.rs` answers for each case and writes `rendered/` (the table, a member's script for each entry and a message for each case); `bash tests/engine-render.sh` runs each message through its script in the pinned store and compares.
 
