@@ -953,16 +953,19 @@ impl<'a> Hosting<'a> {
 
     /// Asks the engine again about each intent of an organization that is not settled, in the order of their
     /// revisions. A change that still can not be told stops the changes after it; a revocation is always asked.
+    /// A failure (Mail could not record an answer, or could not ask) is not passed over: every intent is still gone
+    /// through as above, and the first failure is the result.
     async fn replay(&self, organization: &str) -> Result<(), Refused> {
         self.engine()?;
         let _turn = SETTLING.lock().await;
         let rows: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 AND state='pending' ORDER BY revision"))
             .bind(organization).fetch_all(self.db).await?;
-        let mut waiting = false;
+        let (mut waiting, mut failed) = (false, None);
         for row in rows {
             let intent = intent_of(row)?;
             if intent.kind != Kind::CredentialRevoke && waiting { continue }
             let settled = self.settle(&intent, None, false).await;
+            if let Err(failure) = settled { failed.get_or_insert(failure); }
             if intent.kind != Kind::CredentialRevoke && !matches!(settled, Ok(Settled::Active | Settled::Refused(_))) {
                 // Told and not in force yet does not hold the next change back; not told does.
                 let told: bool = sqlx::query_scalar("SELECT state<>'pending' FROM hosting_intent WHERE organization=$1 AND id=$2").bind(organization).bind(intent.id)
@@ -970,7 +973,7 @@ impl<'a> Hosting<'a> {
                 waiting = !told;
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Asks the engine once more for a change it acknowledged and that is not proven in force, and records the
@@ -1016,22 +1019,42 @@ impl<'a> Hosting<'a> {
         let organizations = organizations?;
         Ok(Reconciled { remaining: organizations.remaining + server, ..organizations })
     }
+    /// The engine's status for the reconciler, asked in the name of the latest admitted change of the organization,
+    /// or of any organization when none is named. None: no change was ever admitted, or the engine did not answer.
+    async fn status_under(&self, engine: &dyn Engine, organization: Option<&str>) -> Result<Option<Status>, Refused> {
+        let latest: Option<IntentRow> = match organization {
+            Some(organization) => sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 ORDER BY revision DESC LIMIT 1")).bind(organization).fetch_optional(self.db).await?,
+            None => sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent ORDER BY created_at DESC, revision DESC LIMIT 1")).fetch_optional(self.db).await?,
+        };
+        let Some(latest) = latest else { return Ok(None) };
+        let checked = Checked::replayed(&intent_of(latest)?);
+        Ok(engine.status(Reach::Organization(&checked)).await.ok())
+    }
     /// For tests, which share one database and have an engine each: the reconciler for one organization.
     #[cfg(test)]
     pub async fn reconcile_of(&self, organization: &str) -> Result<Reconciled, Refused> { self.reconciling(Some(organization), false).await }
     async fn reconciled(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
         let engine = self.engine()?;
         let mut denied = None;
-        let organizations: Vec<String> = sqlx::query_scalar("SELECT organization FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)
+        let mut organizations: Vec<String> = sqlx::query_scalar("SELECT organization FROM hosting_intent WHERE state='pending' AND ($1::text IS NULL OR organization=$1)
             UNION SELECT organization FROM hosting_revision WHERE state='pending' AND ($1::text IS NULL OR organization=$1) ORDER BY 1").bind(only).fetch_all(self.db).await?;
+        // An organization with nothing waiting is looked at too when the engine does not run what Mail recorded as in
+        // force for it: the engine went back to an older generation, or runs a recorded number with other content.
+        // One status, asked in the name of the latest admitted change, says which organizations those are.
+        if let Some((number, hash)) = self.status_under(engine, only).await?.as_ref().and_then(generation) {
+            let behind: Vec<String> = sqlx::query_scalar("SELECT DISTINCT organization FROM hosting_revision WHERE state='active' AND engine_hash IS NOT NULL
+                AND ($1::text IS NULL OR organization=$1) AND (engine_revision>$2 OR (engine_revision=$2 AND engine_hash<>$3))")
+                .bind(only).bind(stored(number)?).bind(hash.as_slice()).fetch_all(self.db).await?;
+            organizations.extend(behind);
+            organizations.sort();
+            organizations.dedup();
+        }
         for organization in &organizations {
             self.replay(organization).await?;
-            // The engine is asked for its status in the name of the organization's latest admitted change.
-            let latest: Option<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 ORDER BY revision DESC LIMIT 1"))
-                .bind(organization).fetch_optional(self.db).await?;
-            let Some(latest) = latest else { continue };
-            let checked = Checked::replayed(&intent_of(latest)?);
-            let Some(generation) = engine.status(Reach::Organization(&checked)).await.ok().as_ref().and_then(generation) else { continue };
+            let Some(status) = self.status_under(engine, Some(organization)).await? else { continue };
+            let Some(generation) = generation(&status) else { continue };
+            // The highest number the engine says it has: the one in force, or the one it has taken and not put in force.
+            let has = status.pending_revision.map_or(generation.0, |pending| pending.max(generation.0));
             let mut tx = self.db.begin().await?;
             lock(&mut tx, organization).await?;
             settle_pending(&mut tx, organization, Some(&generation)).await?;
@@ -1040,11 +1063,16 @@ impl<'a> Hosting<'a> {
             // The engine has moved past a change it acknowledged, to a generation this organization's record does not
             // hold (another organization's change). Its number proves nothing, so the change is asked for again: the
             // engine answers the repetition as applied, with the generation it runs. A credential is not asked again.
+            // And the engine is behind a change it acknowledged (`settle_pending` made its revision pending again): its
+            // recorded number is above every number the engine has, or is the number in force with other content.
+            // That change is asked for again too. One the engine has taken and not put in force yet is not.
             let passed: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent
                 JOIN hosting_revision r ON r.organization=hosting_intent.organization AND r.revision=hosting_intent.revision
                 WHERE hosting_intent.organization=$1 AND hosting_intent.state='acknowledged' AND r.state='pending'
-                AND (r.engine_revision<$2 OR hosting_intent.operation=ANY($5)) AND hosting_intent.operation NOT IN ($3,$4) ORDER BY hosting_intent.revision"))
+                AND (r.engine_revision<$2 OR r.engine_revision>$6 OR (r.engine_revision=$2 AND r.engine_hash IS NOT NULL AND r.engine_hash<>$7) OR hosting_intent.operation=ANY($5))
+                AND hosting_intent.operation NOT IN ($3,$4) ORDER BY hosting_intent.revision"))
                 .bind(organization).bind(stored(generation.0)?).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action()).bind(Kind::withdrawals())
+                .bind(stored(has)?).bind(generation.1.as_slice())
                 .fetch_all(&mut *tx).await?;
             tx.commit().await?;
             let _turn = SETTLING.lock().await;
@@ -1176,7 +1204,9 @@ impl<'a> Hosting<'a> {
         let rows: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i WHERE i.state='pending' ORDER BY i.revision")).fetch_all(self.db).await?;
         for row in rows {
             let intent = server_intent_of(row)?;
-            if matches!(self.settle_server(&intent, false).await, Ok(Settled::Active | Settled::Refused(_))) { continue }
+            // A failure is not an answer that is still awaited: Mail could not record what the engine said, or could
+            // not ask. It is the result, and the intent stays for the next run.
+            if matches!(self.settle_server(&intent, false).await?, Settled::Active | Settled::Refused(_)) { continue }
             // Told and not in force yet does not hold the next change back; not told does.
             let told: bool = sqlx::query_scalar("SELECT state<>'pending' FROM hosting_server_intent WHERE id=$1").bind(intent.id).fetch_one(self.db).await?;
             if !told { break }
@@ -1215,22 +1245,28 @@ impl<'a> Hosting<'a> {
         let mut denied = None;
         let unsettled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_intent WHERE state='pending')
             OR EXISTS (SELECT FROM hosting_server_revision WHERE state='pending' AND engine_hash IS NOT NULL)").fetch_one(self.db).await?;
-        if unsettled {
-            self.replay_server().await?;
-            // The engine is asked for its status in the name of the server's latest admitted change.
-            let latest: Option<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i ORDER BY i.revision DESC LIMIT 1")).fetch_optional(self.db).await?;
-            if let Some(latest) = latest {
-                let checked = ServerChecked::replayed(&server_intent_of(latest)?);
-                if let Some(generation) = engine.status(Reach::Server(&checked)).await.ok().as_ref().and_then(generation) {
+        if unsettled { self.replay_server().await?; }
+        // The engine is asked for its status in the name of the server's latest admitted change, also when nothing of
+        // the server waits: it may have gone back behind what Mail recorded as in force, to an older generation or
+        // to a recorded number with other content.
+        let latest: Option<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i ORDER BY i.revision DESC LIMIT 1")).fetch_optional(self.db).await?;
+        if let Some(latest) = latest {
+            let checked = ServerChecked::replayed(&server_intent_of(latest)?);
+            if let Ok(status) = engine.status(Reach::Server(&checked)).await {
+                if let Some(generation) = generation(&status) {
+                    // The highest number the engine says it has, as for an organization (`reconciled`).
+                    let has = status.pending_revision.map_or(generation.0, |pending| pending.max(generation.0));
                     let mut tx = self.db.begin().await?;
                     lock_server(&mut tx).await?;
                     settle_pending_server(&mut tx, &generation).await?;
                     // The engine has moved past a change of the server it acknowledged, to a generation the server's
                     // record does not hold (an organization's change). Its number proves nothing, so the change is
                     // asked for again: the engine answers the repetition as applied, with the generation it runs.
+                    // And a change the engine is behind is asked for again, as for an organization (`reconciled`).
                     let passed: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i
-                        JOIN hosting_server_revision s ON s.revision=i.revision WHERE i.state='acknowledged' AND s.state='pending' AND s.engine_revision<$1 ORDER BY i.revision"))
-                        .bind(stored(generation.0)?).fetch_all(&mut *tx).await?;
+                        JOIN hosting_server_revision s ON s.revision=i.revision WHERE i.state='acknowledged' AND s.state='pending'
+                        AND (s.engine_revision<$1 OR s.engine_revision>$2 OR (s.engine_revision=$1 AND s.engine_hash IS NOT NULL AND s.engine_hash<>$3)) ORDER BY i.revision"))
+                        .bind(stored(generation.0)?).bind(stored(has)?).bind(generation.1.as_slice()).fetch_all(&mut *tx).await?;
                     tx.commit().await?;
                     let _turn = SETTLING.lock().await;
                     for row in passed { if let Some(refusal) = self.again_server(engine, &server_intent_of(row)?).await? { denied.get_or_insert(refusal); } }
@@ -1763,14 +1799,18 @@ pub async fn replayable(db: &PgPool, who: &Checked) -> Result<Option<Vec<String>
 
 /// Of the operations named, those Mail will not ask an engine for again: the intent is settled, and its revision is
 /// in force or was refused. An intent that is acknowledged while its revision is pending is asked for again
-/// (`again`), and an identifier these tables do not hold says nothing: neither is among them.
+/// (`again`), and an identifier these tables do not hold says nothing: neither is among them. A credential's
+/// operation is among them as soon as its intent is settled, whatever its revision: Mail never asks for a credential
+/// again (`again`, `replayable`), so nothing the engine keeps of that operation is used. Its revision stays as it is
+/// recorded, pending until a generation proves it.
 /// No member asks for this: an engine's adapter does, for its ledger, when the ledger has no room (`engine::Ledger`).
 /// An operation of the server is resolved by the same rule, read in the server's intents and the server's revisions.
 pub async fn resolved(db: &PgPool, operations: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT i.id FROM hosting_intent i JOIN hosting_revision r ON r.organization=i.organization AND r.revision=i.revision
-        WHERE i.id=ANY($1) AND i.state<>'pending' AND r.state IN ('active','refused')
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND (r.state IN ('active','refused') OR i.operation IN ($2,$3))
         UNION ALL SELECT i.id FROM hosting_server_intent i JOIN hosting_server_revision s ON s.revision=i.revision
-        WHERE i.id=ANY($1) AND i.state<>'pending' AND s.state IN ('active','refused')").bind(operations).fetch_all(db).await
+        WHERE i.id=ANY($1) AND i.state<>'pending' AND s.state IN ('active','refused')").bind(operations).bind(Kind::CredentialIssue.action()).bind(Kind::CredentialRevoke.action())
+        .fetch_all(db).await
 }
 
 /// `replayable` for the server: whether the server's proof's operation is one Mail's tables hold as applied by the
