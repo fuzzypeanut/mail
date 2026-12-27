@@ -84,6 +84,13 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("non_smtpd_milters", format!("inet:{filter}:{}", ports::FILTER)),
         ("milter_protocol", "6".to_owned()),
         ("milter_default_action", "tempfail".to_owned()),
+        // A filter that takes the connection and does not answer is given up on in seconds, with the temporary
+        // reply above: the program's own waits (30 s for the connection and for each command, 300 s for the
+        // content) are longer than the minute Mail waits for the transport, so a session would end there with no
+        // reply at all. The filter itself answers the content within its own limit (`LOOKUP_SECONDS`).
+        ("milter_connect_timeout", "5s".to_owned()),
+        ("milter_command_timeout", "10s".to_owned()),
+        ("milter_content_timeout", "15s".to_owned()),
         // A sender's own copy of the filter's header never reaches the store.
         ("header_checks", "regexp:$config_directory/header_checks".to_owned()),
         ("anvil_rate_time_unit", "60s".to_owned()),

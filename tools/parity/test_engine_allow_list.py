@@ -190,6 +190,8 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/main.cf", lambda t: t.replace("myhostname = mail.example.test", "myhostname = mail.example.test\n  extra"), "is not one parameter and its value")
         self.assert_refused("postfix/main.cf", "# mydestination = example.test\n", "is not one parameter and its value")
         self.assert_refused("postfix/main.cf", lambda t: t.replace("smtpd_milters = inet:rspamd:11332", "smtpd_milters = inet:rspamd:25"), "is not a host and a port above 1023")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("milter_content_timeout = 15s", "milter_content_timeout = 300s"), "milter_content_timeout is not a time of 1 to 30 seconds")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("milter_command_timeout = 10s", "milter_command_timeout = 1h"), "milter_command_timeout is not a time of 1 to 30 seconds")
         self.assert_refused("postfix/master.cf", "25 inet n - n - - smtpd\n", "is not a port above 1023")
         self.assert_refused("postfix/master.cf", "smtp inet n - n - - smtpd\n", "is not a port above 1023")
         self.assert_refused("postfix/master.cf", "0.0.0.0:2526 inet n - n - - smtpd\n", "is not a port above 1023")

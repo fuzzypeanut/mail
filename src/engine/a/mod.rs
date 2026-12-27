@@ -622,9 +622,16 @@ impl EngineA {
         let signed = member.map(|(user, secret)| mailer::SignedIn { tls: &self.binding.mail, server: hostname, user, secret });
         let (host, port) = match &self.transport { Some((host, port)) => (host.as_str(), *port), None => (self.binding.host(Program::Postfix), if member.is_some() { ports::SUBMISSION } else { ports::INBOUND }) };
         let greeting = self.introduces.as_deref().filter(|_| member.is_none()).unwrap_or(hostname);
-        let sent = match tokio::time::timeout(HAND_OVER, mailer::send(host, port, signed, greeting, sender, &offered, &marked)).await {
+        // A session that gives no answer says in Mail's log what it waited for and for how long: the step and the
+        // kind of failure, and nothing of the message, its sender or its recipients.
+        let (step, began) = (mailer::Step::default(), std::time::Instant::now());
+        let sent = match tokio::time::timeout(HAND_OVER, mailer::send_noting(host, port, signed, greeting, sender, &offered, &marked, &step)).await {
             Ok(Ok(sent)) => sent,
-            _ => return Err(Refusal::Unavailable),
+            failed => {
+                let how = match failed { Ok(Err(error)) => format!("failed ({:?})", error.kind()), _ => "was given up on".to_owned() };
+                eprintln!("engine a: a session with the transport on port {port} {how} after {} ms, waiting for {}", began.elapsed().as_millis(), step.name());
+                return Err(Refusal::Unavailable)
+            }
         };
         if sent.sign_in.is_some() { return Err(Refusal::Disabled) }
         let from = sent.sender.as_ref().ok_or(Refusal::Unavailable)?;

@@ -63,6 +63,10 @@ struct Program {
     /// for that. A program that was started is answered for (as running, and its revision as in force) only once it
     /// takes a connection there, or `SETTLES_MS` after its start (`Agent::listening`).
     ready: Option<u16>,
+    /// What the agent says on that port, for a program whose port takes connections before anything serves them (a
+    /// main process binds the socket, and the workers that answer come later): the program is ready once it answers
+    /// with at least one byte. None: taking the connection is enough.
+    asks: Option<&'static [u8]>,
     /// The program's own commands wait before they read a configuration file that was written a moment ago, until it
     /// is two seconds old (the pinned transport: "pausing to let the file cool down", in steps of 300 ms; its checker
     /// took 1.5 to 2.4 seconds for that alone on every staged revision). The wait is for a file that someone may
@@ -78,7 +82,23 @@ struct Program {
     /// differs from the one in force only in those is put in force by the link (`settled`), and the program is not
     /// made to read anything again. Only a program for which that was shown on the pinned version has an entry.
     told: &'static [&'static str],
+    /// Settings in the told files that the running program does not read itself: one of its processes reads the
+    /// file and hands the settings to every other process when that one starts (`Given`). None: there is none, and
+    /// every change to a told file makes the program read its configuration again.
+    given: Option<Given>,
 }
+
+/// `settings`: names of settings whose value is a number, each set on a line of its own that begins with the name
+/// (so outside every section), and which only processes that start for one session use. `holder`: a command of the
+/// program that lists the process which read the file (as `Program::anew` lists). A revision whose told files
+/// differ from those in force only in the numbers of such settings is put in force by the link and by ending that
+/// process: the program starts it again when the next process asks, it reads the file in force, and every process
+/// started from then on has the new numbers. No running process is told to stop, so no delivery is cut (the pinned
+/// store, made to read its configuration again, ends its delivery processes at once, and one that has just stored a
+/// message answers the transport with a temporary error: the copies of PRD 0093, order step 8, "duplicates"). A
+/// session that was open before keeps the number it started with, as it does when the program reads its
+/// configuration again. Only a setting for which all of that was shown on the pinned version is listed.
+struct Given { settings: &'static [&'static str], holder: &'static [&'static str] }
 
 /// Where the filter's proxy worker listens (the renderer's ports::FILTER): the port the transport hands mail to.
 const RSPAMD_PROXY: u16 = 11332;
@@ -93,7 +113,7 @@ const RELOADED_WITHIN: Duration = Duration::from_secs(30);
 const SWITCHING: &str = "switching";
 
 const PROGRAMS: [Program; 3] = [
-    Program { name: "postfix", start: START_POSTFIX, ready: Some(POSTFIX_SMTP), cools: true, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), told: &[], anew: None, checks: &[
+    Program { name: "postfix", start: START_POSTFIX, ready: Some(POSTFIX_SMTP), asks: None, cools: true, reload: Some(&["postfix", "-c", "/revision/current/postfix", "reload"]), given: None, told: &[], anew: None, checks: &[
         Fixed { command: &["postconf", "-c", STAGED, "-n"], silent: true },
         Fixed { command: &["postconf", "-c", STAGED, "-M"], silent: true },
         Fixed { command: &["postfix", "-c", STAGED, "check"], silent: false },
@@ -102,16 +122,22 @@ const PROGRAMS: [Program; 3] = [
     // answers the transport with a temporary error, so the transport delivers the message again (PRD 0093, order
     // step 8, "duplicates"). Its account files and its Sieve scripts are read at each sign-in, lookup and delivery,
     // by their path under `current`; only `dovecot.conf` is read at a start or a reload.
-    Program { name: "dovecot", start: START_DOVECOT, ready: Some(DOVECOT_LMTP), cools: false, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]), told: &["dovecot.conf"], anew: Some(STORE_LOOKUPS), checks: &[
+    Program { name: "dovecot", start: START_DOVECOT, ready: Some(DOVECOT_LMTP), asks: None, cools: false, reload: Some(&["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "reload"]),
+        given: Some(Given { settings: &["mail_max_userip_connections"], holder: STORE_SETTINGS }), told: &["dovecot.conf"], anew: Some(STORE_LOOKUPS), checks: &[
         Fixed { command: &["doveconf", "-c", "{staged}/dovecot.conf", "-n"], silent: true },
     ] },
-    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), cools: false, reload: None, told: &[], anew: None, checks: &[
+    Program { name: "rspamd", start: START_RSPAMD, ready: Some(RSPAMD_PROXY), asks: Some(MILTER_OPTIONS), cools: false, reload: None, given: None, told: &[], anew: None, checks: &[
         Fixed { command: &["rspamadm", "configtest", "-c", "{staged}/rspamd.conf"], silent: false },
     ] },
 ];
 // The store's process that answers sign-ins and lookups of accounts. It looks at an account file at most once in a
 // second; one that is ended is started again by the store at the next sign-in or lookup, and reads the files in force.
 const STORE_LOOKUPS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "-f", "tab", "process", "status", "auth"];
+// The store's process that read `dovecot.conf` and hands its settings to each process that starts (shown on the
+// pinned store: with the file changed and nothing else done, new sessions had the old limit and the old name; with
+// this process ended, the next sign-ins were held to the new limit). The limit on a member's sessions is used by
+// the processes that start for a sign-in and by nothing that keeps running.
+const STORE_SETTINGS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "-f", "tab", "process", "status", "config"];
 // The store only. The agent reads a count and an exit code, never what a session holds.
 const SESSIONS_END: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "kick", USER];
 const SESSIONS: &[&str] = &["doveadm", "-c", "/revision/current/dovecot/dovecot.conf", "-f", "tab", "who", USER];
@@ -138,7 +164,12 @@ fn dated(path: &Path, seconds: i64) -> bool {
     let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }, libc::timespec { tv_sec: seconds as _, tv_nsec: 0 }];
     unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) == 0 }
 }
-fn clock_seconds() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64) }
+fn clock_seconds() -> i64 {
+    // The unit tests can hold the clock still, as a clock that is set back does for a while.
+    #[cfg(test)]
+    { let held = tests::CLOCK.load(std::sync::atomic::Ordering::SeqCst); if held != 0 { return held } }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
+}
 
 /// Runs one fixed command to its end, for at most a minute. Its output never leaves the workload: the error stream
 /// goes to the workload's own log, and only the exit code and, for a count, the number of lines are used.
@@ -268,7 +299,13 @@ fn monotonic_ms() -> u64 {
 /// How long after its start a program may answer its reload command with a failure that says nothing about the revision.
 const SETTLES_MS: u64 = 3_000;
 /// A lease with less than this left is over for the agent: the watcher may be ending the program already.
+/// The first packet of a milter session (SMFIC_OPTNEG: version 6, every action, no step left out), which a worker of
+/// the filter's proxy answers with its own options at once (the pinned image: 17 bytes, within a millisecond). The
+/// transport begins every session with the filter this way. The agent closes the connection after the answer.
+const MILTER_OPTIONS: &[u8] = &[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0, 0, 0];
 const LEASE_MARGIN_MS: u64 = 50;
+/// How long the agent waits for the clock of the day to show the next second (`Agent::settled`).
+const CLOCK_WITHIN_MS: u64 = 1_200;
 
 /// How long a renewal or a switch lets the program run: `wire::LEASE_MS`, and nothing else in the agent that is
 /// built. Only the unit tests have another value, and only those about a lease that is over at a certain step of a
@@ -534,6 +571,9 @@ impl Agent {
     fn start(&mut self) -> bool {
         // A program is not started beside what is left of the one before: Postfix refuses to ("already running").
         while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
+        // The lease the program was to start under can be over by now (the wait above, or whatever came before): no
+        // program is started without one, not even for the moment the watcher would need to end it.
+        if self.watch.is_some() && !self.leased() { log(&format!("{} was not started: the lease it was to run under is over", self.program.name)); return false }
         let spawned = { let _starting = ours(); Command::new(self.program.start[0]).args(&self.program.start[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).process_group(0).spawn() };
         match spawned {
             Ok(child) => { self.child = Some(child.id()); self.started = monotonic_ms(); self.listens = false; self.reads += 1; log(&format!("started {}", self.program.name)); self.tell(); true }
@@ -545,26 +585,45 @@ impl Agent {
     /// answered for before that, it is "running" and its revision "in force" while whoever acts on the answer is
     /// refused the connection. So before the agent answers anything about a program it started, it waits until the
     /// program takes a connection on its port, for at most `SETTLES_MS` since the start. After that time the agent
-    /// answers as it finds the program, and says in its log that the port was not seen open. The wait is made on the
+    /// stops the program, which is alive and not at work, and answers that it does not run (false). The wait is made on the
     /// agent's one thread of work, as the wait of a reload is: requests that arrive meanwhile hold their places.
-    fn listening(&mut self) {
-        let (Some(child), Some(port), false) = (self.child, self.program.ready, self.listens) else { return };
+    fn listening(&mut self) -> bool {
+        let (Some(child), Some(port), false) = (self.child, self.program.ready, self.listens) else { return true };
         loop {
-            if !runs(child) { return }
-            if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
-                log(&format!("{} took a connection on port {port} {} ms after its start", self.program.name, monotonic_ms().saturating_sub(self.started)));
-                break
+            if !runs(child) { return true }
+            if let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)) {
+                // A bound socket takes the connection before anybody serves it: where the program has something to
+                // be asked, only its answer counts, waited for until the settle time is over at the longest.
+                let answered = self.program.asks.is_none_or(|asks| {
+                    let left = (self.started + SETTLES_MS).saturating_sub(monotonic_ms()).max(10);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(left)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(left)));
+                    stream.write_all(asks).is_ok() && stream.read(&mut [0u8; 64]).is_ok_and(|read| read > 0)
+                });
+                if answered {
+                    log(&format!("{} {} on port {port} {} ms after its start", self.program.name, if self.program.asks.is_some() { "answered" } else { "took a connection" }, monotonic_ms().saturating_sub(self.started)));
+                    break
+                }
             }
-            if monotonic_ms() >= self.started + SETTLES_MS { log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start", self.program.name)); break }
+            if monotonic_ms() >= self.started + SETTLES_MS {
+                // Alive and not at work: it is not answered for as running, and it is not left running unanswered for.
+                log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start: it was stopped, and starts again when its lease is renewed", self.program.name));
+                (self.child, self.loaded) = (None, None);
+                ended(child, 0);
+                unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+                self.tell();
+                return false
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         self.listens = true;
+        true
     }
 
     /// Whether the program that was just started is still there once it had its time to show otherwise: until it
     /// takes a connection on its port, or, for a program without one, half a second.
     fn took(&mut self) -> bool {
-        if self.program.ready.is_some() { self.listening() } else { std::thread::sleep(Duration::from_millis(500)) }
+        if self.program.ready.is_some() { if !self.listening() { return false } } else { std::thread::sleep(Duration::from_millis(500)) }
         !self.reap()
     }
 
@@ -689,6 +748,8 @@ impl Agent {
         if !wire::is_hash(hash) { return Err(Why::Malformed) }
         self.lapsed();
         self.offered = began + lease_ms();
+        // A switch that waited until the lease it brings was over gives none: nothing is moved and nothing started.
+        if self.offered <= monotonic_ms() + LEASE_MARGIN_MS { return Err(Why::NotInForce) }
         let directory = self.directory((revision, hash));
         let name = PathBuf::from(directory.file_name().ok_or(Why::Malformed)?);
         let named = self.named(name.to_str().ok_or(Why::Malformed)?).filter(|_| revision > 0).ok_or(Why::NotStaged)?;
@@ -707,11 +768,13 @@ impl Agent {
         // The files that differ are ones the program reads at each use: also in force by the link, once the program
         // can be relied on to see them (`settled`).
         let unread = whole && !same && before.as_deref().is_some_and(|before| self.told_alike(before, &name));
+        // The told files differ only in numbers the program hands to each process at its start (`Given`).
+        let handed = whole && !same && !unread && before.as_deref().is_some_and(|before| self.given_alike(before, &name));
         // From here to the end of the switch the volume says that one is under way, and from which revision.
         let marked = fs::write(self.root.join(SWITCHING), format!("{}\n", before.as_deref().and_then(Path::to_str).unwrap_or_default()))
             .and_then(|_| fs::File::open(self.root.join(SWITCHING))?.sync_all());
         if marked.is_err() { return Err(Why::Failed) }
-        let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same, unread);
+        let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same, unread, handed);
         // Kept when the outcome is not known, so that the next start still knows which revision was before.
         if outcome != Err(Why::NotRestored) { let _ = fs::remove_file(self.root.join(SWITCHING)); }
         // The lease is for the revision that was asked for: a program that kept the one before keeps the lease it had.
@@ -757,6 +820,48 @@ impl Agent {
         !told.is_empty() && told.iter().all(|file| read(before, file).is_some_and(|bytes| Some(bytes) == read(name, file)))
     }
 
+    /// Whether the told files of two revisions differ, and only in the numbers of settings the program hands to each
+    /// of its processes at that process's start: the same lines, but for lines that set such a setting, the same
+    /// one, to digits and nothing else. Anything else that differs, or a file that can not be read: false.
+    fn given_alike(&self, before: &Path, name: &Path) -> bool {
+        let Some(given) = &self.program.given else { return false };
+        let read = |revision: &Path, file: &str| fs::read(self.revisions().join(revision).join(self.program.name).join(file)).ok();
+        let set = |line: &[u8]| given.settings.iter().copied().find(|setting| {
+            line.strip_prefix(setting.as_bytes()).and_then(|rest| rest.strip_prefix(b" = ")).is_some_and(|value| !value.is_empty() && value.len() <= 9 && value.iter().all(u8::is_ascii_digit))
+        });
+        let mut differs = false;
+        for file in self.program.told {
+            let (Some(was), Some(is)) = (read(before, file), read(name, file)) else { return false };
+            let (was, is): (Vec<&[u8]>, Vec<&[u8]>) = (was.split(|byte| *byte == b'\n').collect(), is.split(|byte| *byte == b'\n').collect());
+            if was.len() != is.len() { return false }
+            for (old, new) in was.iter().zip(&is) {
+                if old == new { continue }
+                match (set(old), set(new)) { (Some(one), Some(other)) if one == other => differs = true, _ => return false }
+            }
+        }
+        differs
+    }
+
+    /// Whether the files the program reads at each use are the same in two revisions, byte for byte.
+    fn rest_alike(&self, before: &Path, name: &Path) -> bool {
+        let rest = |revision: &Path| -> Option<BTreeMap<String, Vec<u8>>> {
+            self.part(revision)?.into_iter().filter(|(file, _)| !self.program.told.contains(&file.as_str())).map(|(file, path)| Some((file, fs::read(path).ok()?))).collect()
+        };
+        matches!((rest(before), rest(name)), (Some(was), Some(is)) if was == is)
+    }
+
+    /// Puts in force a revision that differs in settings the program hands to its processes (`Given`), and in
+    /// nothing else that it must be made to read: the link moves (as in `settled`, with its waits, if files read at
+    /// each use changed as well), then the process that holds the settings is ended, and the agent answers when it
+    /// is gone. False: the program is to be made to read the revision instead (`reload`), whether the link moved or not.
+    fn handed(&mut self, before: &Path, name: &Path) -> bool {
+        let Some(holder) = self.program.given.as_ref().map(|given| given.holder) else { return false };
+        let moved = if self.rest_alike(before, name) { self.point(Some(name)) } else { self.settled(before, name) };
+        if !moved || !self.anew(holder) { return false }
+        self.reads += 1;
+        true
+    }
+
     /// Puts a revision in force by the link for a program that reads the changed files at each use, and returns when
     /// the program can be relied on to use them. The pinned store decides whether to read an account file again by
     /// its modification time, in whole seconds, and its size, and looks at most once in a second. So every such file
@@ -786,8 +891,19 @@ impl Agent {
         let Some(adds) = self.only_adds(&old, &new) else { return false };
         if !self.point(Some(name)) { return false }
         if !adds { if let Some(listed) = self.program.anew { return self.anew(listed) } }
-        let moved = seconds();
-        while seconds() <= moved { std::thread::sleep(Duration::from_millis(10)); }
+        // The next second is at most a second away, by the clock that can not be set (the one the lease runs on). A
+        // clock of the day that does not get there in that time was set back, and is not waited for: the agent would
+        // hold its work, and the renewals with it, until the lease is over. The link has moved; the processes that
+        // keep what they read are ended instead, as for a revision that takes something away, and where there are
+        // none the program is made to read the revision.
+        let (moved, began) = (seconds(), monotonic_ms());
+        while seconds() <= moved {
+            if monotonic_ms() >= began + CLOCK_WITHIN_MS {
+                log(&format!("the clock did not reach the next second within {CLOCK_WITHIN_MS} ms: {} is not left to see the files by their time", self.program.name));
+                return self.program.anew.is_some_and(|listed| self.anew(listed))
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_millis(20));
         true
     }
@@ -821,7 +937,12 @@ impl Agent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn switched(&mut self, revision: u64, hash: &str, name: &Path, named: Named, before: Option<&Path>, same: bool, unread: bool) -> Result<(), Why> {
+    fn switched(&mut self, revision: u64, hash: &str, name: &Path, named: Named, before: Option<&Path>, same: bool, unread: bool, handed: bool) -> Result<(), Why> {
+        if handed && before.is_some_and(|before| self.handed(before, name)) {
+            log(&format!("revision {revision} {hash} is in force; {} hands the settings that changed to each process at its start: the process that held them was ended, and no other was made to read its configuration again", self.program.name));
+            self.loaded = Some(named);
+            return Ok(())
+        }
         if unread && before.is_some_and(|before| self.settled(before, name)) {
             log(&format!("revision {revision} {hash} is in force; {} reads the files that changed at each use and was not made to read its configuration again", self.program.name));
             self.loaded = Some(named);
@@ -896,8 +1017,9 @@ impl Agent {
         self.lapsed();
         let mut renewed = None;
         if let Request::Renew { revision, hash } = &request { renewed = Some(self.renew(*revision, hash, began)); }
-        // Whatever is answered now about a program that was just started is answered once it takes connections.
-        self.listening();
+        // Whatever is answered now about a program that was just started is answered once it takes connections. One
+        // that a renewal started and that took none was stopped: the renewal did not put it to work.
+        if !self.listening() && renewed == Some(Ok(())) { renewed = Some(Err(Why::NotLoaded)); }
         let (mut sessions, mut sign_in, mut queued) = (None, None, None);
         // The store is asked only while it runs the revision in force with its files intact: an answer from a store
         // in any other state says nothing about that revision.
@@ -1137,10 +1259,10 @@ mod tests {
     /// Stand-ins for a program, each with a volume of its own under /tmp. They run until they are ended and have no
     /// checker. STILL can never be made to read its configuration again. FRAGILE reads it only if the revision in
     /// force holds a file named "loadable". JAMMED fails to read it and leaves the agent unable to move the link.
-    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None, told: &[], anew: None, cools: false };
-    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None, told: &[], anew: None, cools: false };
-    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None, told: &[], anew: None, cools: false };
-    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None, told: &[], anew: None, cools: false };
+    const STILL: Program = Program { name: "still", start: &["sleep", "600"], checks: &[], reload: Some(&["false"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+    const FRAGILE: Program = Program { name: "fragile", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-fragile/current/fragile/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+    const READS: Program = Program { name: "reads", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-reads/current/reads/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+    const JAMMED: Program = Program { name: "jammed", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "-p", "/tmp/fp-agent-test-jammed/current.next/x", "/proc/fp-agent-none/x"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
     fn volume_of(program: &'static Program) -> Agent {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
@@ -1168,6 +1290,11 @@ mod tests {
     fn one() -> std::sync::MutexGuard<'static, ()> { ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
     /// The lease of the agents of these tests: `wire::LEASE_MS` unless a test holds a `Long`.
     pub(super) static LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wire::LEASE_MS);
+    /// The second the clock of the day shows to the agents of these tests while one holds it still; 0: the real one.
+    pub(super) static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    struct Held;
+    fn held() -> Held { CLOCK.store(clock_seconds(), std::sync::atomic::Ordering::SeqCst); Held }
+    impl Drop for Held { fn drop(&mut self) { CLOCK.store(0, std::sync::atomic::Ordering::SeqCst); } }
     /// A longer lease, for a test in which something must happen before the lease is over and something else after:
     /// held under `one()`, so no other agent of these tests runs with it, and the usual lease is back when it is dropped.
     struct Long(u64);
@@ -1226,7 +1353,7 @@ mod tests {
     #[test]
     fn a_change_to_files_the_program_reads_at_each_use_is_in_force_by_the_link_alone() {
         let _one = one();
-        const USES: Program = Program { name: "uses", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-uses/current/uses/main.conf"]), ready: None, told: &["main.conf"], anew: None, cools: false };
+        const USES: Program = Program { name: "uses", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-uses/current/uses/main.conf"]), ready: None, asks: None, given: None, told: &["main.conf"], anew: None, cools: false };
         let mut agent = volume_of(&USES);
         let seconds = |path: PathBuf| fs::metadata(path).and_then(|found| found.modified()).expect("a time").duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs();
         let table = |agent: &Agent, revision: u64, byte: char, file: &str| agent.revisions().join(format!("{revision}-{}", hash(byte))).join("uses").join(file);
@@ -1265,14 +1392,14 @@ mod tests {
     }
 
     /// A program with a port is answered for only once it takes a connection there: the switch that starts it, and
-    /// a report that follows a start by a renewal. One that never opens its port is answered for after the settle
-    /// time, as it is found. One that ends before it listens is not reported as started.
+    /// a report that follows a start by a renewal. One that never opens its port is stopped after the settle time
+    /// and not answered for. One that ends before it listens is not reported as started.
     #[test]
     fn a_started_program_is_answered_for_when_it_takes_connections() {
         let _one = one();
         const PORT: u16 = 39_417;
-        const LISTENS: Program = Program { name: "listens", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), told: &[], anew: None, cools: false };
-        const ENDS_FIRST: Program = Program { name: "endsfirst", start: &["sleep", "0.3"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), told: &[], anew: None, cools: false };
+        const LISTENS: Program = Program { name: "listens", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false };
+        const ENDS_FIRST: Program = Program { name: "endsfirst", start: &["sleep", "0.3"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false };
         // The stand-in's port, opened by the test a while after the program was started.
         let opens_after = |delay: u64| std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(delay)); let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port"); std::thread::sleep(Duration::from_millis(1500)); drop(listener); });
         let mut agent = volume_of(&LISTENS);
@@ -1300,13 +1427,21 @@ mod tests {
         assert!(answer.refused.is_none() && answer.state.running && answer.state.leased, "{answer:?}");
         assert!(took >= Duration::from_millis(550) && took < Duration::from_millis(SETTLES_MS - 500), "the renewal that started the program was answered after {took:?}; the port opened after 600 ms");
         port.join().expect("the port's thread");
-        // The port never opens: answered after the settle time, as the program is found.
+        // The port never opens (review of pull request 55): the program is alive and not at work. After the settle
+        // time it is stopped, the renewal that started it is refused, and nothing is reported as running or loaded.
         stopped(&mut agent);
         agent.loaded = None;
         let began = Instant::now();
         let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
         let took = began.elapsed();
-        assert!(answer.state.running && took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert!(took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert_eq!((answer.refused, answer.state.running, numbers(&answer.state)), (Some(Why::NotLoaded), false, (None, Some(1))), "a program that never opened its port was answered for: {answer:?}");
+        assert!(agent.child.is_none() && !agent.listens);
+        // The same for the switch that starts it: not loaded, and the link is back where it was.
+        let (second, other) = files(&[("main.conf", "a = 2\n")]);
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        assert_eq!(agent.switch(2, &hash('2')), Err(Why::NotLoaded), "a switch that started a program which never opened its port succeeded");
+        assert_eq!((agent.child, agent.state().running, numbers(&agent.state())), (None, false, (None, Some(1))));
         end(&mut agent);
         // A program that ends before it listens is not answered for as started.
         let mut agent = volume_of(&ENDS_FIRST);
@@ -1323,8 +1458,8 @@ mod tests {
     #[test]
     fn the_staged_files_of_a_program_that_waits_for_new_files_are_dated_in_the_past() {
         let _one = one();
-        const WAITS: Program = Program { name: "waits", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, told: &[], anew: None, cools: true };
-        const READS_AT_ONCE: Program = Program { name: "atonce", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, told: &[], anew: None, cools: false };
+        const WAITS: Program = Program { name: "waits", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: true };
+        const READS_AT_ONCE: Program = Program { name: "atonce", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let seconds = |path: PathBuf| fs::metadata(path).and_then(|found| found.modified()).expect("a time").duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs() as i64;
         for (program, cooled) in [(&WAITS, true), (&READS_AT_ONCE, false)] {
             let agent = volume_of(program);
@@ -1341,14 +1476,196 @@ mod tests {
         }
     }
 
+    /// A port that takes connections while nobody serves them (the filter: its main process binds the socket, and
+    /// the workers that answer come later; the hosted failure of the integration branch at 67a0229) does not make
+    /// the program ready. A program with something to be asked is ready when it answers.
+    #[test]
+    fn a_program_whose_port_is_bound_and_not_served_is_not_ready() {
+        let _one = one();
+        const PORT: u16 = 39_418;
+        const ASKED: Program = Program { name: "asked", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false };
+        let mut agent = volume_of(&ASKED);
+        let (first, part) = files(&[("main.conf", "a = 1\n")]);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        // Bound, and served only after 900 ms: connections made before that wait unanswered, as with a main
+        // process whose workers are not there yet.
+        let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port");
+        let serving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            let until = Instant::now() + Duration::from_millis(2500);
+            listener.set_nonblocking(true).expect("non-blocking");
+            let mut asked = Vec::new();
+            while Instant::now() < until {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut packet = [0u8; 17];
+                    if stream.read_exact(&mut packet).is_ok() { asked.push(packet.to_vec()); let _ = stream.write_all(&[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0x0f, 0xf0, 0x80]); }
+                } else { std::thread::sleep(Duration::from_millis(5)); }
+            }
+            (listener, asked)
+        });
+        let began = Instant::now();
+        agent.switch(1, &hash('1')).expect("the program starts and answers");
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(850) && took < Duration::from_millis(SETTLES_MS - 500), "answered for after {took:?}; the port was bound all along and served after 900 ms");
+        assert!(agent.listens && agent.state().running);
+        let (listener, asked) = serving.join().expect("the port's thread");
+        assert!(asked.iter().any(|packet| packet == MILTER_OPTIONS), "the program was not asked what the agent asks: {asked:?}");
+        // Bound and never served: not ready, stopped after the settle time, and not answered for.
+        stopped(&mut agent);
+        agent.loaded = None;
+        let began = Instant::now();
+        let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert_eq!((answer.refused, answer.state.running, agent.child), (Some(Why::NotLoaded), false, None), "a program whose port nobody served was answered for: {answer:?}");
+        drop(listener);
+        end(&mut agent);
+    }
+
+    /// Review of pull request 51. A switch gives a lease from the moment the agent took its connection. One that
+    /// waited until that lease was over moves nothing and starts nothing, whether a program runs or not and whether
+    /// the link would move or not; and a program is not started when the lease ran out while the agent waited for
+    /// what was left of the program before.
+    #[test]
+    fn a_switch_whose_lease_is_over_starts_nothing() {
+        let _one = one();
+        const LATE: Program = Program { name: "late", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        let lease = long(LONG);
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let mut agent = watched(&LATE);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.stage(2, &hash('2'), &other, &second).expect("staged");
+        agent.begin().expect("the agent starts");
+        // No program and no link yet: a switch that is a lease old starts none.
+        assert_eq!(agent.switch_at(1, &hash('1'), monotonic_ms() - lease.0), Err(Why::NotInForce));
+        assert_eq!((agent.child, agent.reads, numbers(&agent.state())), (None, 0, (None, None)));
+        agent.switch_at(1, &hash('1'), monotonic_ms()).expect("the switch is the first lease");
+        let main = agent.child.expect("a program");
+        // The program runs: a switch that is a lease old does not move the link, and gives the program no lease.
+        let until = agent.until;
+        assert_eq!(agent.switch_at(2, &hash('2'), monotonic_ms() - lease.0), Err(Why::NotInForce));
+        assert_eq!((agent.child, agent.until, agent.reads, numbers(&agent.state())), (Some(main), until, 1, (Some(1), Some(1))));
+        // The program is down (its lease was over): neither the revision in force, where no link would move, nor another one starts it.
+        stopped(&mut agent);
+        agent.loaded = None;
+        for (revision, byte) in [(1, '1'), (2, '2')] {
+            assert_eq!(agent.switch_at(revision, &hash(byte), monotonic_ms() - lease.0), Err(Why::NotInForce));
+            assert_eq!((agent.child, agent.reads, numbers(&agent.state())), (None, 1, (None, Some(1))));
+        }
+        // The lease runs out while the agent waits for what is left of the program before: 2 seconds of it are left
+        // when the switch begins, and the wait is 4 seconds. The link goes back and nothing was started.
+        let began = monotonic_ms();
+        agent.clear = began + 4_000;
+        assert_eq!(agent.switch_at(2, &hash('2'), began + 2_000 - lease.0), Err(Why::NotLoaded));
+        assert!(monotonic_ms() >= began + 4_000, "the agent did not wait for the program before to be gone");
+        assert_eq!((agent.child, agent.reads, agent.state().running, numbers(&agent.state())), (None, 1, false, (None, Some(1))));
+        // A switch in time starts it.
+        agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        assert_eq!((agent.child.is_some(), agent.reads, numbers(&agent.state())), (true, 2, (Some(2), Some(2))));
+        end(&mut agent);
+    }
+
+    /// Review of pull request 55. A revision that only adds to files read at each use is answered in the second after
+    /// the link moved. With a clock of the day that does not get there (it was set back) the agent does not wait on:
+    /// after 1.2 seconds it ends the processes that keep what they read and answers, or, for a program that has
+    /// none, makes it read the revision. Either way the revision is in force and the program was not stopped.
+    #[test]
+    fn a_clock_that_was_set_back_does_not_hold_a_revision_that_only_adds() {
+        let _one = one();
+        const KEPT: Program = Program { name: "kept", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-kept/current/kept/main.conf"]), ready: None, asks: None, given: None,
+            told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-kept/listed"]), cools: false };
+        const BARE: Program = Program { name: "bare", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-bare/current/bare/main.conf"]), ready: None, asks: None, given: None,
+            told: &["main.conf"], anew: None, cools: false };
+        let stage = |agent: &Agent, revision: u64, byte: char, accounts: &str| { let (next, part) = files(&[("main.conf", "a = 1\n"), ("accounts", accounts)]); agent.stage(revision, &hash(byte), &part, &next).expect("staged"); };
+        for (program, reads) in [(&KEPT, 1), (&BARE, 2)] {
+            let mut agent = volume_of(program);
+            stage(&agent, 1, '1', "olivia\n");
+            agent.switch(1, &hash('1')).expect("the program starts with the first revision");
+            let main = agent.child.expect("a program");
+            let mut keeper = Command::new("sleep").arg("600").spawn().expect("a process that keeps what it read");
+            fs::write(agent.root.join("listed"), format!("name\tpid\nkept\t{}\n", keeper.id())).expect("the list");
+            stage(&agent, 2, '2', "olivia\nnoah\n");
+            let (clock, began) = (held(), Instant::now());
+            agent.switch(2, &hash('2')).expect("in force although the clock stands still");
+            let took = began.elapsed();
+            drop(clock);
+            assert!(took >= Duration::from_millis(CLOCK_WITHIN_MS) && took < Duration::from_millis(CLOCK_WITHIN_MS + 1_500), "{}: answered after {took:?}", program.name);
+            assert_eq!((agent.child, agent.reads, numbers(&agent.state()), agent.state().running), (Some(main), reads, (Some(2), Some(2)), true), "{}", program.name);
+            assert_eq!(gone(keeper.id()), program.anew.is_some(), "{}", program.name);
+            let _ = keeper.kill();
+            let _ = keeper.wait();
+            end(&mut agent);
+        }
+    }
+
+    /// A revision that changes only a number the program hands to each of its processes at its start is put in
+    /// force by the link and by ending the process that holds the settings; the program is not made to read its
+    /// configuration again. Any other change to the same file makes it read it, and ends nothing.
+    #[test]
+    fn a_setting_handed_to_each_process_at_its_start_is_in_force_without_the_program_reading_again() {
+        let _one = one();
+        const HANDS: Program = Program { name: "hands", start: &["sleep", "600"], checks: &[], reload: Some(&["mkdir", "/tmp/fp-agent-test-hands/read-again"]), ready: None, asks: None,
+            given: Some(Given { settings: &["limit"], holder: &["cat", "/tmp/fp-agent-test-hands/listed"] }), told: &["main.conf"], anew: None, cools: false };
+        let mut agent = volume_of(&HANDS);
+        let (listed, read_again) = (agent.root.join("listed"), agent.root.join("read-again"));
+        let holder = || Command::new("sleep").arg("600").spawn().expect("a process that holds the settings");
+        let stage = |agent: &Agent, revision: u64, byte: char, configuration: &str, accounts: &str| { let (next, part) = files(&[("main.conf", configuration), ("accounts", accounts)]); agent.stage(revision, &hash(byte), &part, &next).expect("staged"); };
+        let list = |process: &std::process::Child| fs::write(&listed, format!("name\tpid\tavailable_count\nconfig\t{}\t1\n", process.id())).expect("the list");
+        stage(&agent, 1, '1', "name = a\nlimit = 10\nsection {\n  limit = 3\n}\n", "olivia\n");
+        agent.switch(1, &hash('1')).expect("the program starts with the first revision");
+        // Only the number: the holder is ended, the program is not made to read anything, and the agent does not wait for the clock.
+        let mut first = holder();
+        list(&first);
+        stage(&agent, 2, '2', "name = a\nlimit = 9\nsection {\n  limit = 3\n}\n", "olivia\n");
+        let began = Instant::now();
+        agent.switch(2, &hash('2')).expect("in force by the link");
+        assert!(gone(first.id()), "the process that held the old number was still there when the agent answered");
+        assert!(!read_again.exists() && began.elapsed() < Duration::from_millis(900), "the program was made to read its configuration, or the agent waited: {:?}", began.elapsed());
+        assert_eq!((agent.reads, numbers(&agent.state()), agent.state().running), (2, (Some(2), Some(2)), true));
+        let _ = first.wait();
+        // The number, and a file read at each use: that file as ever (here it only adds, so the clock is waited for), and the holder is ended.
+        let mut second = holder();
+        list(&second);
+        stage(&agent, 3, '3', "name = a\nlimit = 8\nsection {\n  limit = 3\n}\n", "olivia\nnoah\n");
+        agent.switch(3, &hash('3')).expect("in force by the link");
+        assert!(gone(second.id()) && !read_again.exists());
+        assert_eq!((agent.reads, numbers(&agent.state())), (3, (Some(3), Some(3))));
+        let _ = second.wait();
+        // Anything else: the program reads its configuration again, and the holder is left alone. A number inside a
+        // section, a value that is not a number, another setting, a line more.
+        let mut third = holder();
+        list(&third);
+        let mut revision = 3;
+        for configuration in ["name = a\nlimit = 8\nsection {\n  limit = 4\n}\n", "name = a\nlimit = 8 \\\nsection {\n  limit = 4\n}\n", "name = b\nlimit = 7\nsection {\n  limit = 4\n}\n", "name = b\nlimit = 7\nlimit = 6\nsection {\n  limit = 4\n}\n"] {
+            revision += 1;
+            let byte = char::from_digit(revision as u32, 10).expect("a digit");
+            stage(&agent, revision, byte, configuration, "olivia\nnoah\n");
+            agent.switch(revision, &hash(byte)).expect("the program reads the staged files");
+            assert!(read_again.exists() && !gone(third.id()), "revision {revision} was not read by the program itself");
+            fs::remove_dir(&read_again).expect("the mark");
+            assert_eq!((agent.reads, numbers(&agent.state())), (revision, (Some(revision), Some(revision))));
+        }
+        // The holder can not be listed: the program reads its configuration again.
+        fs::write(&listed, "nothing of the kind\n").expect("the list");
+        stage(&agent, 8, '8', "name = b\nlimit = 5\nlimit = 6\nsection {\n  limit = 4\n}\n", "olivia\nnoah\n");
+        agent.switch(8, &hash('8')).expect("the program reads the staged files");
+        assert!(read_again.exists() && !gone(third.id()));
+        let _ = third.kill();
+        let _ = third.wait();
+        end(&mut agent);
+    }
+
     /// A revision that takes a line away is not waited for by the clock: the processes the program lists are ended,
     /// and the answer comes when they are gone. One that only adds ends nothing. A list that can not be read: the
     /// program is made to read its configuration again, as before.
     #[test]
     fn a_change_that_takes_something_away_ends_the_processes_that_keep_what_they_read() {
         let _one = one();
-        const KEEPS: Program = Program { name: "keeps", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-keeps/current/keeps/main.conf"]), ready: None,
-            told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-keeps/listed"]), cools: false };
+        const KEEPS: Program = Program { name: "keeps", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-keeps/current/keeps/main.conf"]), ready: None, asks: None,
+            given: None, told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-keeps/listed"]), cools: false };
         let mut agent = volume_of(&KEEPS);
         let listed = agent.root.join("listed");
         let keeper = || Command::new("sleep").arg("600").spawn().expect("a process that keeps what it read");
@@ -1398,7 +1715,7 @@ mod tests {
         let _one = one();
         // A program that does not stop when it is told to, with a worker in a session of its own, as Postfix's master
         // is: a signal to the program's group does not reach the worker, only the end of everything it started does.
-        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, told: &[], anew: None, cools: false };
+        const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         fn gone(pid: u32) -> bool { !alive(pid) || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| after.trim_start().starts_with('Z'))) }
         let worker_of = |main: u32| {
             let waited = Instant::now();
@@ -1486,7 +1803,7 @@ mod tests {
         let _one = one();
         // The reload command fails for the first second after the start, as Postfix's does until its master is up.
         const LATE: Program = Program { name: "late", start: &["sh", "-c", "sleep 1; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, told: &[], anew: None, cools: false };
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = volume_of(&LATE);
@@ -1511,7 +1828,7 @@ mod tests {
     #[test]
     fn a_lease_that_is_over_during_a_switch_restarts_the_program_and_does_not_end_the_workload() {
         let _one = one();
-        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "4"]), ready: None, told: &[], anew: None, cools: false };
+        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "4"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let lease = long(LONG);
@@ -1550,7 +1867,7 @@ mod tests {
             "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
             "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
             "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
-            checks: &[], reload: Some(&["sleep", "3.1"]), ready: None, told: &[], anew: None, cools: false };
+            checks: &[], reload: Some(&["sleep", "3.1"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
@@ -1635,7 +1952,7 @@ mod tests {
 
         // The agent of a store whose commands can not be run (there is no doveadm here): no count and no verdict, for
         // either verb, although the program runs the revision in force.
-        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
+        static DOVECOT: Program = Program { name: "dovecot", start: &["sleep", "600"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let mut agent = volume_of(&DOVECOT);
         let (good, part) = files(&[("dovecot.conf", "protocols = imap\n")]);
         agent.stage(1, &hash('1'), &part, &good).expect("staged");
@@ -1682,8 +1999,8 @@ mod tests {
     #[test]
     fn a_signalled_program_has_reloaded_only_when_it_shows_new_workers() {
         let _one = one();
-        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
-        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
+        const WORKERS: Program = Program { name: "workers", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
+        const DEAF: Program = Program { name: "deaf", start: &["sh", "-c", "trap '' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let (files, part) = files(&[("main.cf", "a = 1\n")]);
         for (program, expected) in [(&WORKERS, true), (&DEAF, false)] {
             let mut agent = volume_of(program);
@@ -1710,7 +2027,7 @@ mod tests {
         // over /proc/uptime); told to stop, the main process ends at once.
         const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
             "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 400 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
-            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
+            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let lease = long(LONG);
@@ -1740,7 +2057,7 @@ mod tests {
         end(&mut agent);
 
         // A main process that ended by itself under a lease is seen as ended at once, not after the whole wait.
-        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, told: &[], anew: None, cools: false };
+        const ENDS: Program = Program { name: "ends", start: &["sh", "-c", "trap 'exit 0' HUP; sleep 600 & wait"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         let mut agent = volume_of(&ENDS);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.switch(1, &hash('1')).expect("the program starts");
@@ -1759,7 +2076,7 @@ mod tests {
     fn an_agent_stopped_at_any_step_starts_again_with_one_whole_revision() {
         let _one = one();
         const WHOLE: Program = Program { name: "whole", start: &["sh", "-c", "test -f /tmp/fp-agent-test-whole/current/whole/loadable && exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, told: &[], anew: None, cools: false };
+            reload: Some(&["test", "-f", "/tmp/fp-agent-test-whole/current/whole/loadable"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false };
         fn again(mut agent: Agent) -> Agent {
             stopped(&mut agent);
             let mut next = Agent { volume: agent.volume.clone(), child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false };

@@ -595,6 +595,7 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         let main = text(&rendered, "postfix/main.cf");
         // Nothing is relayed for a network or another domain, the filter is never skipped, and sign-in needs TLS.
         for line in ["mydestination =", "relay_domains =", "mynetworks = 127.0.0.1/32", "smtpd_relay_restrictions = reject_unauth_destination", "milter_default_action = tempfail",
+            "milter_connect_timeout = 5s", "milter_command_timeout = 10s", "milter_content_timeout = 15s",
             "smtpd_tls_auth_only = yes", "smtpd_sasl_auth_enable = no", "smtpd_reject_unlisted_recipient = yes", "disable_vrfy_command = yes",
             "local_transport = error:5.1.1 this server has no local mailboxes", "transport_maps = texthash:$config_directory/own_addresses"] {
             assert!(main.lines().any(|found| found == line), "{name}: {line}");
