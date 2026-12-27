@@ -9,6 +9,9 @@
 #   bash tests/engine-a.sh --measure   also measures Postfix with each of its five capabilities removed (about 3 minutes)
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
 #                                      smoke cases there, with test-only pods and policies (tests/engine-a/helm.sh)
+#   bash tests/engine-a.sh --helm-only  the K3s leg without the cases on Compose: the rendering and the start of the harness, then
+#                                      the chart on the K3s node, then the isolation check. With the first form in
+#                                      another run it covers what --helm covers in one (CI: the jobs engine and engine-k3s)
 #   bash tests/engine-a.sh --keep      leaves the harness running, also after a failure, and says how to stop it
 #   ENGINE_A_FIXTURE=NAME              the settings fixture to render (tests/engine/render-fixtures/NAME, which must
 #                                      have an accounts.txt; default two-organizations)
@@ -27,15 +30,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-measure= helm= keep=
+measure= helm= keep= only=
 for argument in "$@"; do
   case $argument in
     --measure) measure=1 ;;
     --helm) helm=1 ;;
+    --helm-only) helm=1 only=1 ;;
     --keep) keep=1 ;;
-    *) echo "usage: bash tests/engine-a.sh [--measure] [--helm] [--keep]" >&2; exit 2 ;;
+    *) echo "usage: bash tests/engine-a.sh [--measure] [--helm | --helm-only] [--keep]" >&2; exit 2 ;;
   esac
 done
+[ -z "$only" ] || [ -z "$measure" ] || { echo "FAIL --measure measures on Compose, whose cases --helm-only leaves out" >&2; exit 2; }
 harness=tests/engine-a/harness.sh
 fixture=${ENGINE_A_FIXTURE:-two-organizations}
 [[ $fixture =~ ^[a-z0-9-]+$ ]] && [ -f "tests/engine/render-fixtures/$fixture/settings.json" ] || { echo "FAIL no settings fixture named $fixture" >&2; exit 2; }
@@ -69,11 +74,19 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 smoke() { # the smoke cases, or the ones named, in a client container on the test network
   docker run --rm --name "$id-client" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
+    -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B /harness/smoke.py "$@"
 }
 
+# With --helm-only the cases on Compose are another run's (in CI the job engine; this run is the job engine-k3s): the
+# self-tests, the refusals before start, the smoke cases, the lease cases and Mail's live cases are left out, and what
+# the K3s leg stands on is kept: the rendering, the start of the harness with its admission and hardening checks, and
+# the isolation check at the end. The lines left out stand between an "if" and its "fi" without indentation, so that
+# the cases which other branches add there join without a conflict.
+if [ -z "$only" ]; then
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tests/engine-a/test_harness.py
 echo "PASS harness self-tests: the test resolver answers only for its zones, the DKIM verifier refuses a changed message and takes what the signer signed, and a revision outside the harness's limits is refused"
+fi
 
 # The revision under test: what Mail's renderer returns for the settings fixture, written by the test entry point
 # with the modes the renderer gives (git keeps no 0640, so the checked-in expected tree is not what is staged; it
@@ -96,6 +109,7 @@ else
 fi
 export ENGINE_A_REVISION
 
+if [ -z "$only" ]; then   # the refusals before start, to the matching "fi" (not indented, see above)
 # Before anything runs: a definition or a revision that is not what the lock, the profile and the mounts allow is
 # refused, and no workload, volume or network of the engine is left behind.
 number=0
@@ -139,11 +153,13 @@ changed; sed -i 's|/secrets/tls/key.pem|/secrets/dkim/key.pem|' "$work/revision/
 refused "which is not in the operator secret this workload mounts" "ENGINE_A_REVISION=$work/revision"
 rm -rf "$work/revision"
 echo "PASS refused before any workload or volume of the engine existed: an image with another digest, an image by tag, an image from another repository, a published port, an added capability, a host path, an operator secret mounted for writing, and a revision that reads a key from inside the revision, that holds key material, or that reads another workload's secret (E-3, E-20, E-23)"
+fi   # the refusals before start
 
 # The harness with the revision under test.
 started=1
 bash "$harness" up
 echo "PASS the three Engine A workloads run from the generated Compose definition, after admission and the hardening check, with the Postfix image built from the pinned inputs, pushed to the registry inside the test network and recorded for this run"
+if [ -z "$only" ]; then   # the cases on Compose, to the matching "fi" (not indented, see above)
 smoke
 # What the filter decided, from its own log: the cause of the filing, and that the signed message was checked and
 # not merely unseen (owner decision 12; the score table is in PRD 0093, order step 8).
@@ -229,6 +245,9 @@ mkdir -p "$work/state/out/live"
 requests=$!
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
+# E-15 through Mail's own code and the running programs (written 2026-12-26 and NOT yet run when it was added).
+live two_organizations_on_engine_a_can_not_reach_each_other_through_mail_or_the_programs
+echo "PASS two organizations that Mail made on the one engine can not reach each other (E-15): the second's administrator was refused $(value isolation refusedThroughMail) operations of the hosting layer on the first's domain, mailbox, credential and deliveries, and $(value isolation refusedThroughTheEngineInterface) of the engine interface with its own proof; afterwards every program ran the revision of before and Mail held no new revision for either; the store took neither credential for the other's mailbox; two sessions with a recipient in each were filed by each recipient's lists only ($(value isolation filedByTheRecipientsListsOnly)); a mailbox the first disabled took nothing from the second"
 live a_revision_the_checker_refuses_is_not_switched
 echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
 echo "PASS a revision that every program would take, with a setting outside the rendering allow-list, was refused by Mail itself before any agent was asked, and nothing of it was staged (E-4): $(value unlisted)"
@@ -249,6 +268,20 @@ bash "$harness" probe start partial probe-account-partial.json
 live a_rollout_that_reaches_only_some_programs_defers_the_whole_server_until_it_is_complete
 bash "$harness" probe stop partial
 echo "PASS a rollout that reached one program (the filter cut off the test network) and one that reached two (the transport cut off): Mail reported the revision as pending and renewed nothing, deferred the mail it was handed, and within 5 seconds of the first program's switch no program took work; with the workload back Mail put the revision in force everywhere by itself, and every deferred message was delivered: $(value partial) (E-28, E-8: deferral for the whole server, the restrictive reading)"
+# E-8 and E-28, a setting probed every 200 ms: the blocked senders of each level, in an undisturbed rollout (48 seconds
+# in the hosted run of 72d052c) and with the rollout stopped after the first program for two levels and after the
+# second for the third (three rollouts, about 100 seconds each in that run, in which the third failed). The second case stops every program by the lease while
+# the transport may hold mail it took a moment before, so the queue is flushed while it runs.
+live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
+echo "PASS a sender newly blocked at the server's, an organization's and a member's level, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
+( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+flusher=$!
+live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+kill "$flusher" 2>/dev/null || true
+wait "$flusher" 2>/dev/null || true
+flusher=
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS the same probe with the rollout stopped after the first program (the filter cut off the test network) and after the second (the transport cut off), for each level: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, Mail deferred what it was handed and as many messages were delivered afterwards, and once the revision was in force everywhere the sender's mail was filed in Junk (E-8, E-28, Compose). For how long each program was stopped by its lease and what the probe got meanwhile is in the result; that outage is the deferral and is not counted as the setting at work: $(value e8-partial)"
 # E-7: the live case asks for an agent to be killed by leaving a file (kill-PART, above).
 live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
@@ -307,14 +340,20 @@ bash "$harness" kill all
 bash "$harness" control
 bash "$harness" profile >/dev/null
 echo "PASS after SIGKILL of all three workloads each agent starts its program again with the revision Mail put in force, and reports it; the hardening profile still holds"
+fi   # the cases on Compose
 if [ -n "$helm" ]; then bash tests/engine-a/helm.sh; fi
 bash "$harness" isolation
 
 if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   mkdir -p "$ENGINE_A_EVIDENCE"
-  cp "$work/state/record.json" "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
+  cp "$work/state/record.json" "$work/state/dns/queries.log" "$ENGINE_A_EVIDENCE/"
+  [ -n "$only" ] || cp "$work/state/out/smoke.json" "$work/state/out/verdicts.txt" "$work/state/out/profile/profile.json" "$ENGINE_A_EVIDENCE/"
   [ -z "$measure" ] || cp "$work/state/out/measure/postfix.txt" "$ENGINE_A_EVIDENCE/postfix-capabilities.txt"
   [ ! -f "$work/state/out/helm.txt" ] || cp "$work/state/out/helm.txt" "$work/state/out/smoke-k3s.json" "$work/state/out/verdicts-k3s.txt" "$ENGINE_A_EVIDENCE/"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-echo "PASS the Engine A harness: 11 smoke cases on Compose${helm:+ and the same 11 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+if [ -n "$only" ]; then
+  echo "PASS the Engine A harness, the K3s leg alone: the 12 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+else
+  echo "PASS the Engine A harness: 12 smoke cases on Compose${helm:+ and the same 12 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+fi
