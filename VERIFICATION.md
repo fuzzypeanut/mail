@@ -600,7 +600,16 @@ The fixtures are 17 scenarios and 216 steps: two more scenarios, for a withdrawa
 
 Engine A's bench now arranges three of the four: a refused revision, a full ledger, and an engine that can not be reached (Mail's container is cut off the test network by the harness and joined again, and the bench waits until one revision is in force and healthy). It does not arrange an owed withdrawal: once the lease has stopped the programs the adapter's status reports revision 0, which the runner reads as a revision that went back; read in the code, not observed. **None of this ran against Engine A.**
 
-@@RUNS2@@
+Run on this machine, 2026-12-26, on the tree merged with the integration branch at `67a0229`:
+
+| Check | Result |
+| --- | --- |
+| `docker build --target test .` | exit 0: 101 passed, 0 failed, 53 ignored; the agent's 16 passed |
+| `bash tests/engine.sh` | exit 0, 22 PASS lines |
+| `bash tests/parity.sh --no-reproduce` | exit 0 |
+| `bash tests/dco.sh` | exit 0 |
+| `bash tests/compat.sh pinned service` | before the merge (the tree of this piece on `66f1de9`): exit 0. After the merge: the hosting tests passed, 26 of 26; the rest of the run had not ended when this was written |
+| `bash tests/engine-a.sh`, the hosted `engine` job | not run |
 
 ## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
 
