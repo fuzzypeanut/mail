@@ -36,7 +36,7 @@ use super::{INTERNAL_DOMAIN, Plan, Program, RenderError, Tree, paths, ports, rsp
 pub(super) const CLOSED: &str = "550 5.1.1 No such address";
 
 /// A value written bare into main.cf or a table: host names, domains and addresses in the form Mail stores.
-fn bare(value: &str) -> Result<&str, RenderError> {
+pub(super) fn bare(value: &str) -> Result<&str, RenderError> {
     let plain = !value.is_empty() && value.len() <= 320 && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'@'));
     plain.then_some(value).ok_or(RenderError::Invalid("postfix value"))
 }

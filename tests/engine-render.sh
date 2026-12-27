@@ -205,7 +205,9 @@ for tree in "${trees[@]}"; do
       cat /tmp/modules
     ' >"$out/rspamd.txt" 2>&1 || { cat "$out/rspamd.txt" >&2; fail "$name: Rspamd does not accept the rendered configuration"; }
   enabled=$(sed -n 's/^Modules enabled: *//p' "$out/rspamd.txt" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
-  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc regexp spf "; else expected="dkim dmarc regexp spf "; fi
+  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc regexp "; else expected="dkim dmarc regexp "; fi
+  if grep -q '^settings {' "$tree/rspamd/rspamd.conf"; then expected+="settings "; fi
+  expected+="spf "
   [ "$enabled" = "$expected" ] || fail "$name: Rspamd enables \"$enabled\", the template turns on \"$expected\""
   for off in rbl fuzzy_check gpt url_redirector external_services history_redis; do
     case " $enabled" in *" $off "*) fail "$name: Rspamd enables $off, which the first slice keeps off" ;; esac
@@ -580,7 +582,57 @@ for message in pattern html base64 short second subject; do
     *) { grep -qx 'Action: no action' <<<"$got" && grep -q '^Score: 0.00 / ' <<<"$got"; } || { echo "$got" >&2; fail "pattern: the filter marks or refuses a message that does not hold the contract's pattern ($message)"; } ;;
   esac
 done
+# The From field of a member's own message (render::rspamd::from_rule): the pinned filter refuses, with the text the
+# transport passes on, every message submitted under a sign-in whose From field is not that mailbox's address alone,
+# and no other. Each case is asked for the member; the ones an outsider may send are asked without a sign-in too.
+me=olivia@example.test other=noah@example.test cases=0
+written() { # written NAME pass|refuse FIELD...: the lines of a message's From fields as they are sent
+  local name=$1 expected=$2 got user; shift 2
+  { printf '%b\r\n' "$@"; printf 'To: <sender@peer.test>\r\nSubject: From field\r\nMessage-ID: <%s@example.test>\r\nDate: Sun, 27 Dec 2026 10:00:00 +0000\r\n\r\nSynthetic.\r\n' "$name"; } >"$lk/mail/from-$name.eml"
+  chmod a+r "$lk/mail/from-$name.eml"
+  for user in "$me" ""; do
+    got=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test ${user:+-u "$user"} -F "$me" -r sender@peer.test "/mail/from-$name.eml" 2>&1) || true
+    if [ "$expected" = refuse ] && [ -n "$user" ]; then
+      { grep -qx 'Action: reject' <<<"$got" && grep -qF 'The From address is not the address of the signed-in mailbox' <<<"$got"; } || { echo "$got" >&2; fail "from: the filter does not refuse the member's message ($name)"; }
+    else
+      { grep -q '^Action: ' <<<"$got" && ! grep -qx 'Action: reject' <<<"$got" && ! grep -qF 'signed-in mailbox' <<<"$got"; } || { echo "$got" >&2; fail "from: the filter refuses a message it should not (${user:-no sign-in}, $name)"; }
+    fi
+  done
+  cases=$((cases + 1))
+}
+written bare pass "From: $me"
+written angle pass "From: <$me>"
+written name pass "From: Olivia P. O'Neil-Z <$me>"
+written quoted pass "From: \"P, Olivia\" <$me>"
+written escaped pass "From: \"Ol\\\\\"ivia\" <$me>"
+written encoded pass "From: =?utf-8?B?xZLDsw==?= <$me>"
+written utf8 pass "From: \xc5\x92livia <$me>"
+written folded pass "From: \"Olivia\"\r\n <$me>"
+written case pass "FROM: Olivia <OLIVIA@Example.TEST>"
+written absent pass "X-Synthetic: no From field"
+written coworker refuse "From: $other"
+written coworker-angle refuse "From: Olivia <$other>"
+written stranger refuse "From: <ceo@outside.test>"
+written lower-case-name refuse "from: $other"
+written folded-coworker refuse "From:\r\n $other"
+written two-addresses refuse "From: $me, $other"
+written two-addresses-reversed refuse "From: $other, $me"
+written two-fields refuse "From: $me" "From: $other"
+written two-fields-reversed refuse "From: $other" "From: $me"
+written space-before-colon refuse "From : $other"
+written both-with-space refuse "From: $me" "From : $other"
+written group refuse "From: staff: $other, $me;"
+written comment refuse "From: $other ($me)"
+written name-is-an-address refuse "From: $other <$me>"
+written two-angles refuse "From: <$other> <$me>"
+written two-angles-reversed refuse "From: <$me> <$other>"
+written encoded-address refuse "From: =?utf-8?Q?noah=40example.test=2C?= <$me>"
+written route refuse "From: <@peer.test:$me>"
+written longer-local-part refuse "From: x$me"
+written longer-domain refuse "From: $me.evil.test"
+written dot-is-a-dot refuse "From: olivia@exampleXtest"
 docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
+echo "PASS from: the pinned filter with the rendered configuration refused, for a signed-in member, each form of a From field that is not the mailbox's own address alone, and took the own address in every ordinary form ($cases cases); without a sign-in it refused none of them"
 echo "PASS pattern: the pinned filter with the rendered configuration marks the contract's spam pattern, plain, in HTML and in base64, at 10 (low sensitivity's threshold) by Mail's one rule, and refuses nothing; a pattern a letter short, the program's second pattern and the pattern in a subject are ordinary mail (E-2, E-12)"
 echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
 echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network; mail was taken in the bound and limits checks only"

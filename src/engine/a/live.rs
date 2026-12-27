@@ -1733,7 +1733,9 @@ async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
     // again (review of pull request 50, item 3), so it interrupts no delivery and nothing is delivered twice.
     assert_eq!(after[1] - before[1], 0, "a new mailbox made the store read its configuration again");
     assert_eq!(found["deliveredTwice"], 0, "{found}");
-    assert_eq!(after[2] - before[2], 0, "a new mailbox reloaded the filter");
+    // The rule on the From field names each mailbox, so the filter reads its configuration again for each new one
+    // (PRD 0093, 8d-1). That it loses and repeats nothing is what this case shows.
+    assert_eq!(after[2] - before[2], 6, "the filter did not read its configuration once for each new mailbox");
     assert_eq!(found["missing"], 0, "{found}");
 }
 

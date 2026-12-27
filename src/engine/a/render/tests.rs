@@ -721,6 +721,9 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         // Nothing is refused or delayed by score: the one action marks the message.
         let actions: Vec<&str> = filter.lines().skip_while(|line| *line != "actions {").skip(1).take_while(|line| *line != "}").collect();
         assert!(actions.len() == 1 && actions[0].starts_with("  add_header = "), "{name}: {actions:?}");
+        // The one refusal is of a member's own message with another address in its From field, once for each mailbox.
+        let mailboxes = text(&rendered, "postfix/virtual_mailboxes").lines().count();
+        assert_eq!((filter.matches("reject = 0;").count(), filter.matches("reject =").count(), filter.matches("  \"fp-from-").count()), (mailboxes, mailboxes, mailboxes), "{name}");
         assert_eq!(filter.matches("allow_file_and_shm_inputs = false;").count(), 2, "{name}");
     }
 }
@@ -732,6 +735,22 @@ fn the_test_patterns_rule_is_the_contracts_pattern_and_nothing_else() {
     assert!(crate::engine::double::SPAM_PATTERN.chars().all(|c| c.is_ascii_alphanumeric() || "*.-".contains(c)));
     assert_eq!(rspamd::TEST_RULE, format!("regexp {{\n  \"FP_TEST_PATTERN\" {{\n    re = \"/{exact}/{{mime}}\";\n    score = {};\n  }}\n}}\n", rspamd::threshold(Sensitivity::Low)));
     assert_eq!(rspamd::TEST_RULE.lines().collect::<Vec<_>>(), crate::engine::a::allowed::TEST_RULE);
+}
+
+/// The rule on the From field: the renderer and the reader of a revision hold the same text, what stands for a pattern
+/// in an address is written out, and a credential that comes or goes does not change the filter's part.
+#[test]
+fn the_rule_on_the_from_field_is_one_for_each_mailbox_whatever_its_credential() {
+    for address in ["olivia@example.test", "o.livia+x_y-z@mail-1.example.test"] {
+        assert_eq!(rspamd::from_rule("an-id", address).lines().collect::<Vec<_>>(), crate::engine::a::allowed::from_rule("an-id", address), "{address}");
+    }
+    assert!(rspamd::from_rule("an-id", "a.b+c@d.test").contains(r#"user = "/^a[.]b[+]c@d[.]test$/i";"#));
+    let mut settings = fixture("two-organizations");
+    let before = render(&settings).unwrap();
+    for organization in &mut settings.organizations { for mailbox in &mut organization.mailboxes { mailbox.credential = None } }
+    let after = render(&settings).unwrap();
+    assert_ne!(before.hash_of(Program::Postfix), after.hash_of(Program::Postfix));
+    assert_eq!(before.hash_of(Program::Rspamd), after.hash_of(Program::Rspamd), "a credential changes the filter's part");
 }
 
 #[test]

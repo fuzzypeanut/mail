@@ -1117,6 +1117,19 @@
    "path": "dovecot/dovecot.conf",
    "find": "lmtp_hdr_delivery_address = none\n",
    "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a mailbox whose member may write another's address in the From field",
+   "path": "rspamd/rspamd.conf",
+   "find": "    user = \"/^olivia@example[.]test$/i\";\n",
+   "replace": "    user = \"/^nobody@example[.]test$/i\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a settings rule of another kind",
+   "path": "rspamd/rspamd.conf",
+   "append": "settings {\n  whitelist {\n    want_spam = true;\n  }\n}\n"
   }
  ]
 }

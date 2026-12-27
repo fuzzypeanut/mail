@@ -131,7 +131,7 @@ def submit(user, sender, rcpt, subject, written_from=None):
         if out["rcpt"] == 250 and c.cmd("DATA")[0] == 354:
             text = message(sender, rcpt, subject)
             if written_from is not None: text = text.replace(f"From: <{sender}>\r\n", f"From: {written_from}\r\n", 1)
-            c.raw(text); out["end_of_data"] = c.reply()[0]
+            c.raw(text); out["end_of_data"], out["said"] = c.reply()[:2]
         return out
     finally:
         c.close()
@@ -187,31 +187,42 @@ def reply():
     return {"submission": sent, "peer": {"tls": entry["tls"], "dkim": entry["dkim"]}, "changed_copy": changed["result"]}
 
 
-@case("no-signature-in-another-domains-name")
+@case("a-member-writes-only-the-own-address-in-the-from-field")
 def written_from():
-    """E-10, the From header field, which the sender check of the transport does not read. A member of an organization
-    without a key who writes an address of the other organization, alone or beside the own one, and a member of the
-    organization with the key who writes an address of the other or of a stranger, get no signature of the domain
-    written there: at the peer no signature of a domain the member is not in verifies. That a member may write another
-    address of the own domain, and gets the domain's signature, is recorded and not judged (PRD 0093, piece 8c-29)."""
-    out, own = {}, {user[0]: user[0].split("@")[1] for user in (OLIVIA, NOAH)}
-    for number, (user, written) in enumerate((
-            (NOAH, f"<{OLIVIA[0]}>"), (NOAH, f"<{NOAH[0]}>, <{OLIVIA[0]}>"), (NOAH, f"<{OLIVIA[0]}>, <{NOAH[0]}>"),
-            (NOAH, f"\"{NOAH[0]}\" <{OLIVIA[0]}>"), (OLIVIA, f"<{NOAH[0]}>"), (OLIVIA, f"<ceo@{OUTSIDE}>"),
-            (OLIVIA, f"<another-name@{own[OLIVIA[0]]}>"))):
+    """E-10, the From header field, which the sender check of the transport does not read. A member who writes a
+    coworker's address, an address of the other organization or a stranger's, alone, beside the own one or in a second
+    field, is refused for good at the end of the message with a text that says why, whether the own domain has a key
+    or not, and nothing arrives at the peer. The own address with a name, with another name and in capitals is taken
+    (PRD 0093, piece 8d-1, provisional)."""
+    out, refused = {}, []
+    cases = [(user, written, True) for user in (OLIVIA, NOAH) for written in (f"Olivia <{user[0]}>", f'"P, O." <{user[0]}>', user[0].upper())]
+    coworker = LIAM[0] if LIAM[0] != OLIVIA[0] else f"another-name@{OLIVIA[0].split('@')[1]}"
+    cases += [(user, written, False) for user, written in (
+        (OLIVIA, f"<{coworker}>"), (OLIVIA, f"<{OLIVIA[0]}>, <{coworker}>"), (OLIVIA, f"<{coworker}>, <{OLIVIA[0]}>"), (OLIVIA, f"<{OLIVIA[0]}>\r\nFrom: <{coworker}>"),
+        (OLIVIA, f"<{NOAH[0]}>"), (OLIVIA, f"<ceo@{OUTSIDE}>"), (NOAH, f"<{OLIVIA[0]}>"), (NOAH, f"<{NOAH[0]}>, <{OLIVIA[0]}>"), (NOAH, f'"{NOAH[0]}" <{OLIVIA[0]}>'))]
+    for number, (user, written, own) in enumerate(cases):
         subject = f"smoke-from-{number}-{TAG}"
         sent = submit(user, user[0], f"sender@{PEER}", subject, written_from=written)
-        what = f"{user[0]} writes {written}"
-        if sent.get("end_of_data") != 250:   # a refusal is as good: nothing left in that name
-            expect(sent.get("sign_in") == 235 and 500 <= sent.get("end_of_data", 0) < 600, f"{what}: neither taken nor refused for good: {sent}")
-            out[what] = "refused"
-            continue
-        entry, raw = peer_received(subject)
-        signed = re.findall(rb"^dkim-signature:(?:.*\r?\n[ \t])*.*", raw, re.M | re.I)
-        domains = sorted({d.decode() for field in signed for d in re.findall(rb"[;\s]d=([^;\s]+)", field)})
-        expect(set(domains) <= {own[user[0]]}, f"{what}: the message left with a signature of {domains}")
-        expect(entry["dkim"]["result"] != "pass" or entry["dkim"]["domain"] == own[user[0]], f"{what}: the peer verified a signature of {entry['dkim']}")
-        out[what] = {"signed_for": domains, "peer": entry["dkim"]["result"]}
+        what = f"{user[0]} writes {written!r}"
+        expect(sent.get("sign_in") == 235 and sent.get("rcpt") == 250, f"{what}: the message was not taken as far as its content: {sent}")
+        if own:
+            expect(sent["end_of_data"] == 250, f"{what}: the own address was refused: {sent}")
+            entry, _ = peer_received(subject)
+            expect(entry["dkim"]["result"] != "pass" or entry["dkim"]["domain"] == user[0].split("@")[1], f"{what}: signed for {entry['dkim']}")
+            out[what] = "taken"
+        else:
+            expect(500 <= sent["end_of_data"] < 600 and "From address" in str(sent["said"]), f"{what}: not refused for good for its From field: {sent}")
+            refused.append(subject)
+            out[what] = f"{sent['end_of_data']} {sent['said']}"
+    # The messages that were taken came after, or beside, the refused ones: whatever was to arrive has.
+    last = f"smoke-from-last-{TAG}"
+    expect(submit(OLIVIA, OLIVIA[0], f"sender@{PEER}", last).get("end_of_data") == 250, "an ordinary message is not taken any more")
+    peer_received(last)
+    time.sleep(2)
+    for subject in refused:
+        try: peer_received(subject, wait=0)
+        except Failed: continue
+        raise Failed(f"a refused message arrived at the peer: {subject}")
     return out
 
 
@@ -448,6 +459,11 @@ def isolated():
     sent = peer_sends([OLIVIA[0], NOAH[0]], subject)
     expect(sent["code"] == 250 and set(sent["recipients"].values()) == {250}, f"not accepted for both: {sent}")
     expect(copies(OLIVIA, subject) == 1 and copies(NOAH, subject) == 1, "not one copy for each recipient")
+    # A text of each one's own: the message for both could not tell whose copy is whose (review of pull request 60).
+    canaries = {user[0]: f"canary-{os.urandom(12).hex()}" for user in (OLIVIA, NOAH)}
+    for user in (OLIVIA, NOAH):
+        alone = peer_sends([user[0]], canaries[user[0]])
+        expect(alone["code"] == 250 and copies(user, canaries[user[0]]) == 1, f"the message for {user[0]} alone did not arrive: {alone}")
     folders_before = {}
     for user in (OLIVIA, NOAH):
         c = Imap(user); folders_before[user[0]] = listing(c); c.close()
@@ -528,6 +544,17 @@ def isolated():
                 if c.cmd(f'EXAMINE "{folder}"')[0] != "OK": continue
                 planted = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "smoke-isolation-planted-{TAG}"')[1] if l.startswith("* SEARCH")]
                 expect(not planted or not planted[0], f"{user[0]} holds a message the other planted in {folder}")
+            # The other's text is in no folder of this one, in no part of any message; the own one is found the same way.
+            everywhere = {canary: 0 for canary in canaries.values()}
+            for line in listing(c):
+                if "\\Noselect" in line or "\\NonExistent" in line: continue
+                name = re.search(r'\) (?:"."|NIL) (.+)$', line.strip()).group(1)
+                expect(c.cmd(f"EXAMINE {name}")[0] == "OK", f"{user[0]} cannot open the own folder {name}")
+                for canary in everywhere:
+                    status, lines = c.cmd(f'UID SEARCH TEXT "{canary}"')[:2]
+                    expect(status == "OK", f"{user[0]} cannot search {name}: {lines}")
+                    everywhere[canary] += sum(len(l.split()[2:]) for l in lines if l.startswith("* SEARCH"))
+            expect(everywhere == {canaries[user[0]]: 1, canaries[other[0]]: 0}, f"{user[0]} finds the texts of the two members this often: {everywhere}")
             expect(c.cmd('EXAMINE "INBOX"')[0] == "OK", f"{user[0]} cannot open the own inbox")
             found = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
             expect(found and len(found[0]) == 1, f"{user[0]} does not hold exactly one copy afterwards")

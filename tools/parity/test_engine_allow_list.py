@@ -366,6 +366,19 @@ class Rendered(unittest.TestCase):
             self.assertNotEqual(changed, rule)
             self.assert_refused(conf, lambda t, changed=changed: t.replace(rule, changed), together)
         self.assert_refused(conf, 'regexp {\n  max_size = 1;\n}\n', other + "max_size, " + outside)
+        # The rules on the From field: one for each mailbox, all of them, word for word.
+        text = (FIXTURES / "two-organizations/expected" / conf).read_text()
+        section = text[text.index("settings {\n"):]
+        section = section[:section.index("\n}\n") + 3]
+        first = section[len("settings {\n"):section.index("\n  }\n") + 5]
+        lacking = "does not hold the rule on the From field for exactly the mailboxes the transport knows"
+        self.assert_refused(conf, lambda t: t.replace(section, ""), lacking)
+        self.assert_refused(conf, lambda t: t.replace(first, ""), lacking)
+        for old, new in (("emma", "emm"), ("reject = 0;", "reject = 9;"), ("/is", "/s"), ("(?!", "(?="), ("    apply {", "    priority = 1;\n    apply {"), ("fp-from-", "fp-")):
+            changed = first.replace(old, new)
+            self.assertNotEqual(changed, first)
+            self.assert_refused(conf, lambda t, changed=changed: t.replace(first, changed), lacking)
+        self.assert_refused(conf, section, "rspamd/rspamd.conf")
         for value in ("all", "reject"):
             self.assert_refused(conf, lambda t, value=value: t.replace('gtube_patterns = "disable";', f'gtube_patterns = "{value}";'), "gtube_patterns is not what the template writes")
         # The score table: one weight for a listed symbol, in the group the pinned program keeps it in, and nothing else.

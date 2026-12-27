@@ -592,13 +592,29 @@ pub(super) const TEST_RULE: [&str; 6] = ["regexp {", "  \"FP_TEST_PATTERN\" {",
     "    re = \"/XJS[*]C4JDBQADN1[.]NSBN3[*]2IDNEN[*]GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL[*]C[.]34X/{mime}\";",
     "    score = 10;", "  }", "}"];
 
+/// The rule that keeps a member to the mailbox's own address in the From field, as the template writes it
+/// (`render::rspamd::from_rule`; a unit test holds the two equal).
+pub(super) fn from_rule(id: &str, address: &str) -> Vec<String> {
+    let exact = address.replace('.', "[.]").replace('+', "[+]");
+    vec![format!("  \"fp-from-{id}\" {{"), format!("    user = \"/^{exact}$/i\";"), "    header {".into(),
+        format!(r#"      "From" = "/^(?!\\s*(?:(?:\"(?:[^\"\\\\]|\\\\.)*\"|[^<>@]*)\\s*<{exact}>|{exact})\\s*$)/is";"#), "    }".into(), "    apply {".into(), "      actions {".into(),
+        "        reject = 0;".into(), "      }".into(), "      messages {".into(), "        smtp_message = \"The From address is not the address of the signed-in mailbox\";".into(), "      }".into(), "    }".into(), "  }".into()]
+}
+/// The whole section: one rule for each mailbox the transport knows, in the order of their addresses, and nothing else.
+fn from_rules(renamed: &BTreeMap<String, String>) -> Vec<String> {
+    if renamed.is_empty() { return Vec::new() }
+    let rules = renamed.iter().flat_map(|(address, internal)| from_rule(internal.split('@').next().unwrap_or_default(), address));
+    std::iter::once("settings {".to_owned()).chain(rules).chain(std::iter::once("}".to_owned())).collect()
+}
+
 fn quoted(text: &str) -> Option<&str> { text.strip_prefix('"')?.strip_suffix('"').filter(|inner| !inner.contains(['"', '\\']) && all(inner, |c| (c as u32) >= 0x20)) }
 fn rspamd_value(text: &str) -> bool {
     text == "true" || text == "false" || some(text, digit) || quoted(text).is_some()
         || text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|inner| inner.split(", ").all(|one| quoted(one).is_some()))
 }
 
-fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
+/// `renamed`: the mailboxes the transport knows, each address with its internal one.
+fn rspamd(files: &BTreeMap<&str, &[u8]>, renamed: &BTreeMap<String, String>, found: &mut Found) {
     if files.keys().copied().collect::<Vec<&str>>() != ["rspamd.conf"] { return found.error("rspamd", format!("holds more than its one file: {:?}", files.keys())) }
     let (mut stack, mut placed, mut opened, mut leaves): (Vec<Section>, BTreeSet<(Vec<Section>, String)>, BTreeSet<Vec<Section>>, Vec<(Vec<Section>, String, String, String)>) = Default::default();
     let read = lines(files["rspamd.conf"], found, "rspamd/rspamd.conf");
@@ -606,7 +622,17 @@ fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
     // and nothing on the list allows it.
     let rule = read.windows(TEST_RULE.len()).position(|part| part == TEST_RULE);
     if let Some(at) = rule { found.uses("rspamd", "module", "regexp", &format!("rspamd/rspamd.conf:{}", at + 1)); opened.insert(vec![("regexp".to_owned(), None, false)]); }
+    // The rules on the From field are taken the same way: exactly those of the mailboxes, all of them. A mailbox
+    // without its rule could write in another's name and be signed, so a revision that lacks one is refused.
+    let own = from_rules(renamed);
+    let ruled = if own.is_empty() { None } else { read.windows(own.len()).position(|part| part.iter().zip(&own).all(|(line, rule)| line == rule)) };
+    if let Some(at) = ruled { found.uses("rspamd", "module", "settings", &format!("rspamd/rspamd.conf:{}", at + 1)); opened.insert(vec![("settings".to_owned(), None, false)]); }
+    else if !own.is_empty() { found.error("rspamd/rspamd.conf", "does not hold the rule on the From field for exactly the mailboxes the transport knows".into()); }
     for (number, line) in read.into_iter().enumerate() {
+        if ruled.is_some_and(|at| (at..at + own.len()).contains(&number)) {
+            if !stack.is_empty() { found.error(&format!("rspamd/rspamd.conf:{}", number + 1), "the rules on the From field inside another section".into()); }
+            continue
+        }
         if rule.is_some_and(|at| (at..at + TEST_RULE.len()).contains(&number)) {
             if !stack.is_empty() { found.error(&format!("rspamd/rspamd.conf:{}", number + 1), "the test pattern's rule inside another section".into()); }
             continue
@@ -704,7 +730,7 @@ pub fn outside(revision: &Revision) -> Vec<String> {
     let delivered = dovecot(&programs["dovecot"], &mut found);
     // The transport and the store agree on every mailbox: what an address is renamed to is what the store finds it by.
     if found.errors.is_empty() && renamed != delivered { found.error("postfix/virtual_aliases", "does not rename each address to the internal address the store knows its mailbox by".into()); }
-    rspamd(&programs["rspamd"], &mut found);
+    rspamd(&programs["rspamd"], &renamed, &mut found);
     found.errors
 }
 

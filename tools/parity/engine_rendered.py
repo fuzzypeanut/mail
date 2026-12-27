@@ -576,7 +576,24 @@ TEST_RULE = ["regexp {", '  "FP_TEST_PATTERN" {',
              "    score = 10;", "  }", "}"]
 
 
-def rspamd_tree(lines, found):
+def from_rule(key, address):
+    """The rule that keeps a member to the mailbox's own address in the From field, as the template writes it
+    (src/engine/a/render/rspamd.rs, from_rule)."""
+    exact = address.replace(".", "[.]").replace("+", "[+]")
+    return [f'  "fp-from-{key}" {{', f'    user = "/^{exact}$/i";', "    header {",
+            r'''      "From" = "/^(?!\\s*(?:(?:\"(?:[^\"\\\\]|\\\\.)*\"|[^<>@]*)\\s*<ADDRESS>|ADDRESS)\\s*$)/is";'''.replace("ADDRESS", exact),
+            "    }", "    apply {", "      actions {", "        reject = 0;", "      }", "      messages {",
+            '        smtp_message = "The From address is not the address of the signed-in mailbox";', "      }", "    }", "  }"]
+
+
+def from_rules(renamed):
+    """The whole section: one rule for each mailbox the transport knows, in the order of their addresses."""
+    if not renamed:
+        return []
+    return ["settings {"] + [line for address in sorted(renamed) for line in from_rule(renamed[address].split("@")[0], address)] + ["}"]
+
+
+def rspamd_tree(lines, found, renamed):
     """The settings of the one file as (path, value, line number). A path is the names of the sections around a key."""
     stack, leaves, placed, opened = [], [], set(), set()
     # The rule is taken as a whole, once. A second one, another one or a changed one is read like any other section,
@@ -585,8 +602,20 @@ def rspamd_tree(lines, found):
     if rule is not None:
         found.use("rspamd", "module", "regexp", f"rspamd/rspamd.conf:{rule + 1}")
         opened.add((("regexp", None, False),))
+    # The rules on the From field are taken the same way: exactly those of the mailboxes, all of them.
+    own = from_rules(renamed)
+    ruled = next((at for at in range(len(lines)) if lines[at:at + len(own)] == own), None) if own else None
+    if ruled is not None:
+        found.use("rspamd", "module", "settings", f"rspamd/rspamd.conf:{ruled + 1}")
+        opened.add((("settings", None, False),))
+    elif own:
+        found.error("rspamd/rspamd.conf", "does not hold the rule on the From field for exactly the mailboxes the transport knows")
     for number, line in enumerate(lines, 1):
         where = f"rspamd/rspamd.conf:{number}"
+        if ruled is not None and ruled < number <= ruled + len(own):
+            if stack:
+                found.error(where, "the rules on the From field inside another section")
+            continue
         if rule is not None and rule < number <= rule + len(TEST_RULE):
             if stack:
                 found.error(where, "the test pattern's rule inside another section")
@@ -627,13 +656,13 @@ def test_rule(lines):
     return next((at for at in range(len(lines)) if lines[at:at + len(TEST_RULE)] == TEST_RULE), None)
 
 
-def rspamd(root, found, off):
+def rspamd(root, found, off, renamed):
     names = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
     if names != ["rspamd.conf"]:
         found.error("rspamd", f"holds more than its one file: {names}")
         return
     lines = lines_of(root / "rspamd.conf", found, "rspamd/rspamd.conf")
-    for sections, key, value, where in rspamd_tree(lines, found):
+    for sections, key, value, where in rspamd_tree(lines, found, renamed):
         for variable in re.findall(r"\$[A-Za-z_{][A-Za-z0-9_}/.]*", value):
             if variable not in CLOSED["rspamd variable"]:
                 found.error(where, f"{key} uses the variable {variable}")
@@ -722,5 +751,5 @@ def read(rendered, inventory, off=()):
     # The transport and the store agree on every mailbox: what an address is renamed to is what the store finds it by.
     if renamed is not None and delivered is not None and renamed != delivered:
         found.error("postfix/virtual_aliases", "does not rename each address to the internal address the store knows its mailbox by")
-    rspamd(root / "rspamd", found, set(off))
+    rspamd(root / "rspamd", found, set(off), renamed or {})
     return found

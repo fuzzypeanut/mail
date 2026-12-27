@@ -783,6 +783,8 @@ impl EngineA {
         if !from.positive() { return Err(if from.temporary() { Refusal::Deferred } else { Refusal::Invalid }) }
         // A member may send only from the mailbox's own address: the transport refuses every recipient for that reason.
         if member.is_some() && !sent.recipients.is_empty() && sent.recipients.iter().all(|reply| reply.code == 553) { return Err(Refusal::SenderNotOwned) }
+        // The same for the From field, which the filter reads when the whole message is there (`render::FROM_REFUSED`).
+        if member.is_some() && sent.data.as_ref().is_some_and(|data| !data.positive() && !data.temporary() && data.text.contains(render::FROM_REFUSED)) { return Err(Refusal::SenderNotOwned) }
         let mut replies = sent.recipients.iter();
         let recipients = recipients.iter().map(|recipient| {
             let refused = |outcome, reason| Recipient { recipient: recipient.clone(), outcome, reason: Some(reason), deliveries: Vec::new() };

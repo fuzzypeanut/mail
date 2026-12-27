@@ -25,6 +25,7 @@ use crate::engine::{Address, Domain, Entry, KeyReference, MailboxId, Sensitivity
 mod dovecot;
 mod postfix;
 mod rspamd;
+pub use rspamd::FROM_REFUSED;
 
 /// Listeners, all above 1023 and all on the engine's private network. The agents and the definitions use the same numbers.
 pub mod ports {
