@@ -32,6 +32,10 @@ pub enum Fault {
     KeepsRefusedList,
     /// Reports itself healthy while it can not be reached.
     HealthyWhileUnreachable,
+    /// Makes a change that gives or keeps access while a withdrawal of access is owed.
+    ChangesWhileAWithdrawalIsOwed,
+    /// Takes a new operation when it has no room to remember it.
+    TakesAnOperationWithoutRoom,
 }
 
 /// What a test bench can bring about in an engine that no value of the interface can (`contract::Witness::arrange`).
@@ -42,6 +46,11 @@ pub enum Condition {
     RevisionRefused,
     /// The engine can not be reached.
     Unreachable,
+    /// A withdrawal of access (a revocation, a disabled or removed mailbox, a disabled domain) was asked for and the
+    /// engine has not confirmed it.
+    WithdrawalOwed,
+    /// The engine has no room to remember another operation: every one it keeps is one Mail may ask for again.
+    LedgerFull,
 }
 
 /// The bytes of one list of blocked senders that a double built with `holding` this much keeps: the contract's
@@ -72,6 +81,9 @@ struct State {
     /// `Condition::RevisionRefused` and `Condition::Unreachable`, while a bench arranged them.
     refusing: bool,
     unreachable: bool,
+    /// `Condition::WithdrawalOwed`, and the ledger that `Condition::LedgerFull` put a full one in the place of.
+    owing: bool,
+    roomy: Option<Ledger<()>>,
 }
 
 pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault>, capacity: Option<usize> }
@@ -85,7 +97,8 @@ fn hashed(salt: &[u8; 16], secret: &Credential) -> Vec<u8> {
 
 impl State {
     /// Whether the double's own check takes a change now. A change that takes access away is never asked.
-    fn takes(&self) -> Result<(), Refusal> { if self.refusing { Err(Refusal::Invalid) } else { Ok(()) } }
+    /// While a withdrawal is owed nothing else is changed: the call is deferred, to be asked again.
+    fn takes(&self) -> Result<(), Refusal> { if self.owing { Err(Refusal::Deferred) } else if self.refusing { Err(Refusal::Invalid) } else { Ok(()) } }
     fn changed(&mut self, fault: Option<Fault>) -> Change {
         self.revision += 1;
         // The faulty double answers with a revision that status never reports.
@@ -187,7 +200,21 @@ impl Double {
     /// What a bench arranges (`contract::Witness::arrange`). The double can be brought to both conditions.
     pub fn arrange(&self, condition: Condition, on: bool) {
         let mut state = self.state.lock().expect("double state");
-        match condition { Condition::RevisionRefused => state.refusing = on, Condition::Unreachable => state.unreachable = on }
+        match condition {
+            Condition::RevisionRefused => state.refusing = on,
+            Condition::Unreachable => state.unreachable = on,
+            // The faulty doubles do not notice.
+            Condition::WithdrawalOwed => state.owing = on && self.fault != Some(Fault::ChangesWhileAWithdrawalIsOwed),
+            Condition::LedgerFull if self.fault == Some(Fault::TakesAnOperationWithoutRoom) => {}
+            // A ledger of one operation that is not resolved, in the place of the double's own, which comes back afterwards.
+            Condition::LedgerFull if on => {
+                let mut full = Ledger::keeping(1);
+                full.seed("org-bench", Intended { id: Uuid::new_v4(), content: [0; 32] }, ());
+                let roomy = std::mem::replace(&mut state.ledger, full);
+                state.roomy.get_or_insert(roomy);
+            }
+            Condition::LedgerFull => if let Some(roomy) = state.roomy.take() { state.ledger = roomy },
+        }
     }
 
     fn ask<'a, T: Send + 'a>(&'a self, operation: Operation, fallback: impl FnOnce(&mut State) -> T, act: impl FnOnce(&mut State) -> Result<T, Refusal>) -> Asked<'a, T> {
@@ -377,6 +404,8 @@ impl Engine for Double {
         let fault = self.fault;
         self.ask(Operation::Receive, |_| Receipt { recipients: Vec::new() }, move |state| {
             if mail.recipients.is_empty() { return Err(Refusal::Invalid) }
+            // While a withdrawal of access is owed no mail is taken: the sender keeps it and tries again.
+            if state.owing { return Err(Refusal::Deferred) }
             Ok(Receipt { recipients: mail.recipients.iter().map(|recipient| state.deliver(recipient, &mail.message, fault)).collect() })
         })
     }

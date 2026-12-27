@@ -537,6 +537,14 @@ Run on the development host (Linux AMD64, other builds running beside it), on th
 
 Not run: `bash tests/engine-a.sh` and the harness, on this machine or hosted (the hosted workflows start on a pull request; none was opened for this branch). So for Engine A nothing here is shown beyond the unit test of its path for a change: not the three new scenarios, not the walk of Mail's answers. Not shown at all: `unavailable` against Engine A by the fixtures; `deferred` as the answer to a call; the spam scenario, which still fails against Engine A and is still listed; anything for a route, a screen or a settings declaration of hosting, or for a native part.
 
+### Since piece 8c-15: `deferred` as a call's answer, and the unreachable engine against Engine A
+
+The fixtures are 17 scenarios and 216 steps: two more scenarios, for a withdrawal of access that is owed and for an engine with no room to remember another operation, each expecting `deferred` of a call; the first 14 are unchanged, and in the unreachable engine's scenario the change was replaced, three steps (it is a list of blocked senders now: Engine A answers the adding of an unverified domain without asking an agent). The test double is brought to both conditions and passes all 17 (214 steps asked when it holds 1 MiB, 212 when it holds anything); eleven planted faults are each caught; a bench that can not arrange one of the four conditions gets that scenario reported and not passed.
+
+Engine A's bench now arranges three of the four: a refused revision, a full ledger, and an engine that can not be reached (Mail's container is cut off the test network by the harness and joined again, and the bench waits until one revision is in force and healthy). It does not arrange an owed withdrawal: once the lease has stopped the programs the adapter's status reports revision 0, which the runner reads as a revision that went back; read in the code, not observed. **None of this ran against Engine A.**
+
+@@RUNS2@@
+
 ## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
 
 Provisional and in the harness only. What was built, the defects found on the way, every measured number, the limits and the owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-3". Linux AMD64 only.

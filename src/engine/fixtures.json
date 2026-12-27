@@ -1,6 +1,6 @@
 {
  "contract": "1.1.0",
- "about": "Contract fixtures of the engine interface (PRD 0093 E-2). They run against the test double now, and unchanged against Engine A and each native part later. Scenarios run in order against one fresh engine. Synthetic names under .test only. '$name' in a step's input is a value kept by an earlier step, and '$spam' is the filter's standard test pattern. A step with 'capacity' gives the largest values Mail admits: an engine that can not hold them refuses them whole as too_large, one that can answers, and the steps with 'when' (refused or held) say what follows from each. '{\"$each\": {\"count\": n, \"text\": t}}' is a list of n texts, with '{n}' the item's number in five digits. 'bench.arrange' asks the test bench for a condition that no value can bring about (revision_refused: the engine's own check refuses every revision; unreachable: the engine can not be reached); a scenario that begins with a condition its bench can not arrange is reported as not arranged and never as passed.",
+ "about": "Contract fixtures of the engine interface (PRD 0093 E-2). They run against the test double now, and unchanged against Engine A and each native part later. Scenarios run in order against one fresh engine. Synthetic names under .test only. '$name' in a step's input is a value kept by an earlier step, and '$spam' is the filter's standard test pattern. A step with 'capacity' gives the largest values Mail admits: an engine that can not hold them refuses them whole as too_large, one that can answers, and the steps with 'when' (refused or held) say what follows from each. '{\"$each\": {\"count\": n, \"text\": t}}' is a list of n texts, with '{n}' the item's number in five digits. 'bench.arrange' asks the test bench for a condition that no value can bring about (revision_refused: the engine's own check refuses every revision; unreachable: the engine can not be reached); a scenario that begins with a condition its bench can not arrange is reported as not arranged and never as passed. The conditions withdrawal_owed (a withdrawal of access was asked for and the engine has not confirmed it) and ledger_full (the engine has no room to remember another operation) are arranged the same way. A step with 'operation' is asked as Mail's hosting layer asks it, under a proof that names that operation.",
  "actors": {
   "first": {
    "organization": "org-first",
@@ -2456,9 +2456,13 @@
     },
     {
      "as": "first",
-     "call": "domain.add",
+     "call": "blocked.set",
      "with": {
-      "domain": "late.test"
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "late.test"
+      ]
      },
      "refuses": "unavailable"
     },
@@ -2519,16 +2523,401 @@
     },
     {
      "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "late.test"
+      ]
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "While a withdrawal of access is owed, every other change and all mail is deferred, and nothing is lost",
+   "operation": "blocked_senders",
+   "steps": [
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "withdrawal_owed",
+      "on": true
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "owed.test"
+      ]
+     },
+     "refuses": "deferred"
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "high"
+     },
+     "refuses": "deferred"
+    },
+    {
+     "as": "first",
      "call": "domain.add",
      "with": {
-      "domain": "late.test"
+      "domain": "owed.test"
+     },
+     "refuses": "deferred"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "peer@peer.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "peer@peer.test"
+       ],
+       "subject": "While a withdrawal is owed",
+       "body": "A synthetic message."
+      }
+     },
+     "refuses": "deferred"
+    },
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "withdrawal_owed",
+      "on": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "owed.test"
+      ]
+     }
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@owed.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@owed.test"
+       ],
+       "subject": "After the withdrawal was confirmed",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "afterOwed": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$afterOwed"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "high"
+     }
+    },
+    {
+     "as": "first",
+     "call": "domain.add",
+     "with": {
+      "domain": "owed.test"
      }
     },
     {
      "as": "first",
      "call": "domain.remove",
      "with": {
-      "domain": "late.test"
+      "domain": "owed.test"
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "medium"
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "An engine with no room to remember another operation defers a new change, and never one that takes access away",
+   "operation": "blocked_senders",
+   "steps": [
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "ledger_full",
+      "on": true
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "ledger-full.test"
+      ]
+     },
+     "operation": "0f100000-0000-4000-8000-000000000001",
+     "refuses": "deferred"
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "high"
+     },
+     "operation": "0f100000-0000-4000-8000-000000000002",
+     "refuses": "deferred"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@ledger-full.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@ledger-full.test"
+       ],
+       "subject": "After the deferred change",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "unlisted": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$unlisted"
+     },
+     "gives": {
+      "folder": "inbox",
+      "cause": "none",
+      "levels": []
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.disable",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "operation": "0f100000-0000-4000-8000-000000000003"
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "gives": {
+      "accepted": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "operation": "0f100000-0000-4000-8000-000000000004",
+     "refuses": "deferred"
+    },
+    {
+     "as": null,
+     "call": "bench.arrange",
+     "with": {
+      "condition": "ledger_full",
+      "on": false
+     }
+    },
+    {
+     "as": "first",
+     "call": "mailbox.restore",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001"
+     },
+     "operation": "0f100000-0000-4000-8000-000000000004"
+    },
+    {
+     "as": "first",
+     "call": "credential.check",
+     "with": {
+      "mailbox": "0a000000-0000-4000-8000-000000000001",
+      "secret": "synthetic-credential-two-9c1e"
+     },
+     "gives": {
+      "accepted": true
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "ledger-full.test"
+      ]
+     },
+     "operation": "0f100000-0000-4000-8000-000000000001"
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test",
+       "ledger-full.test"
+      ]
+     },
+     "operation": "0f100000-0000-4000-8000-000000000001"
+    },
+    {
+     "as": null,
+     "call": "mail.receive",
+     "with": {
+      "sender": "someone@ledger-full.test",
+      "recipients": [
+       "olivia@example.test"
+      ],
+      "message": {
+       "from": [
+        "someone@ledger-full.test"
+       ],
+       "subject": "After the same change, with room",
+       "body": "A synthetic message."
+      }
+     },
+     "gives": {
+      "recipients": [
+       {
+        "outcome": "accepted"
+       }
+      ]
+     },
+     "keep": {
+      "listed": "/recipients/0/deliveries/0"
+     }
+    },
+    {
+     "as": "first",
+     "call": "status.diagnose",
+     "with": {
+      "delivery": "$listed"
+     },
+     "gives": {
+      "folder": "junk",
+      "cause": "blocked",
+      "levels": [
+       "organization"
+      ]
+     }
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "high"
+     },
+     "operation": "0f100000-0000-4000-8000-000000000002"
+    },
+    {
+     "as": "server",
+     "call": "spam.sensitivity.set",
+     "with": {
+      "sensitivity": "medium"
+     }
+    },
+    {
+     "as": "first",
+     "call": "blocked.set",
+     "with": {
+      "level": "organization",
+      "entries": [
+       "blocked-organization.test"
+      ]
      }
     }
    ]

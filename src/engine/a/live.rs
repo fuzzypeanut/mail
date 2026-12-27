@@ -627,7 +627,7 @@ impl Keys for FixtureKeys {
     }
 }
 /// What the fixtures observe at Engine A without asking the adapter: the mailbox over IMAP, and the synthetic peer.
-struct LiveWitness { engine: Arc<EngineA>, keys: Arc<FixtureKeys>, mailboxes: BTreeMap<MailboxId, (String, String)>, peer: PathBuf }
+struct LiveWitness { engine: Arc<EngineA>, keys: Arc<FixtureKeys>, mailboxes: BTreeMap<MailboxId, (String, String)>, peer: PathBuf, roomy: Mutex<Option<Ledger<Vec<String>>>> }
 impl Witness for LiveWitness {
     fn filed<'a>(&'a self, mailbox: MailboxId, wanted: DeliveryId) -> Pin<Box<dyn Future<Output = Option<Folder>> + Send + 'a>> {
         Box::pin(async move {
@@ -668,14 +668,43 @@ impl Witness for LiveWitness {
             None
         })
     }
-    /// A program's own checker refuses every revision while the adapter spoils what it renders (`CHECKER_REFUSES`, as
-    /// in the case of 8c-6): the checker, the agent's answer and the adapter's reading of it are the real ones. This
-    /// bench does not make the engine unreachable: the cases of the lease do that, with the harness, outside the fixtures.
+    /// What this bench brings about in Engine A, each as the adapter itself comes to it:
+    /// - a revision refused: the adapter spoils what it renders (`CHECKER_REFUSES`, as in the case of 8c-6), and a
+    ///   program's own checker, the agent's answer and the adapter's reading of it are the real ones;
+    /// - a full ledger: the adapter's ledger is put aside for one of a single operation that is not resolved, and comes
+    ///   back afterwards (the fixtures' adapter has no tables to ask what is resolved);
+    /// - unreachable: the harness cuts Mail's container off the test network, as the lease's case does, and joins it
+    ///   again; the programs, which the lease stopped meanwhile, are waited for until one revision is in force and
+    ///   healthy again, so nothing of it reaches the steps or the cases that follow.
+    /// Not a withdrawal that is owed: that is not arranged here, and the PRD says why (piece 8c-15).
     fn arrange<'a>(&'a self, condition: Condition, on: bool) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(std::future::ready(match condition {
-            Condition::RevisionRefused => { self.engine.spoil(on.then_some(CHECKER_REFUSES)); true }
-            Condition::Unreachable => false,
-        }))
+        Box::pin(async move {
+            match condition {
+                Condition::RevisionRefused => { self.engine.spoil(on.then_some(CHECKER_REFUSES)); true }
+                Condition::LedgerFull => {
+                    let mut inner = self.engine.inner.lock().await;
+                    let mut roomy = self.roomy.lock().expect("the ledger put aside");
+                    if on {
+                        let mut full = Ledger::keeping(1);
+                        full.seed("org-bench", Intended { id: Uuid::new_v4(), content: [0; 32] }, Vec::new());
+                        let own = std::mem::replace(&mut inner.ledger, full);
+                        roomy.get_or_insert(own);
+                    } else if let Some(own) = roomy.take() { inner.ledger = own }
+                    true
+                }
+                Condition::Unreachable => {
+                    asked(if on { "partition-mail" } else { "heal-mail" }).await;
+                    if on { return true }
+                    let proof = ServerChecked::synthetic(Uuid::new_v4());
+                    for _ in 0..360 {
+                        if self.engine.status(Reach::Server(&proof)).await.is_ok_and(|status| in_force(&status, status.active_revision)) { return true }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    false
+                }
+                Condition::WithdrawalOwed => false,
+            }
+        })
     }
 }
 
@@ -701,7 +730,7 @@ async fn the_contract_fixtures_run_against_engine_a() {
     let keys = Arc::new(FixtureKeys { secrets: Mutex::new(secrets) });
     let engine = Arc::new(EngineA::new(binding(), generous(), Some(keys.clone()), 1000).introduced_as(PEER));
     assert_eq!(engine.unsupported(), [Operation::Aliases, Operation::Quotas]);
-    let witness = LiveWitness { engine: engine.clone(), keys, mailboxes, peer: PathBuf::from(variable("FP_ENGINE_A_PEER")) };
+    let witness = LiveWitness { engine: engine.clone(), keys, mailboxes, peer: PathBuf::from(variable("FP_ENGINE_A_PEER")), roomy: Mutex::new(None) };
     let prepared = prepared(&engine).await;
     let report = contract::run_all(&*engine, &witness).await.expect("the fixtures start");
     result("contract", &json!({"engine": engine.describe(), "firstRevisionInForceAfterMs": prepared, "interface": crate::engine::VERSION, "steps": report.steps, "passed": report.passed, "refusedAsUnsupported": report.refused,
@@ -710,7 +739,7 @@ async fn the_contract_fixtures_run_against_engine_a() {
     assert_eq!(fixtures["contract"], crate::engine::VERSION);
     assert_eq!(report.passed.len() + report.refused.len() + report.unarranged.len() + report.failed.len(), fixtures["scenarios"].as_array().expect("scenarios").len(), "{report:?}");
     // What this bench can not arrange, and nothing else, is not shown here: it is never counted as passed.
-    assert_eq!(report.unarranged, ["An engine that can not be reached refuses as unavailable, accepts nothing and reports that it is not healthy"]);
+    assert_eq!(report.unarranged, ["While a withdrawal of access is owed, every other change and all mail is deferred, and nothing is lost"]);
     // Engine A can not hold the largest lists: both are refused as too large, and neither is held.
     assert!(report.held.is_empty() && report.refusals.contains("too_large"), "{report:?}");
     assert_eq!(report.refused, ["An alias delivers to mailboxes of its own organization until it is removed", "A storage limit is set and read with the usage"]);
