@@ -2215,8 +2215,11 @@ async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_i
 /// with a temporary error, or gave no answer in 30 seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Came { Taken(Uuid), Refused, Deferred, Unanswered }
-struct MailProbe { stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<(f64, Came)>>>, run: tokio::task::JoinHandle<()> }
-/// One message of the sender to the recipient every 200 ms, each in a session of its own, with the moment it began.
+/// Each probe with the moment it began and the moment its answer was there. The task ends with the number of probes
+/// whose own task was lost (it panicked or was cancelled), which leave no note.
+struct MailProbe { stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<(f64, f64, Came)>>>, run: tokio::task::JoinHandle<usize> }
+/// One message of the sender to the recipient every 200 ms, each in a session of its own, with the moment it began
+/// and the moment the transport acknowledged it (or refused it, or the wait for an answer ended).
 fn mail_probe(engine: &Arc<EngineA>, sender: &str, recipient: &str) -> MailProbe {
     let (stop, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
     let (engine, sender, recipient, stopped, noted) = (engine.clone(), sender.to_owned(), recipient.to_owned(), stop.clone(), seen.clone());
@@ -2234,11 +2237,13 @@ fn mail_probe(engine: &Arc<EngineA>, sender: &str, recipient: &str) -> MailProbe
                     Ok(Err(Refusal::Invalid)) => Came::Refused,
                     _ => Came::Unanswered,
                 };
-                noted.lock().expect("the probe's notes").push((began, came));
+                noted.lock().expect("the probe's notes").push((began, wall(), came));
             }));
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        for attempt in attempts { let _ = attempt.await; }
+        let mut lost = 0;
+        for attempt in attempts { if attempt.await.is_err() { lost += 1 } }
+        lost
     });
     MailProbe { stop, seen, run }
 }
@@ -2331,7 +2336,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     let server = ServerChecked::synthetic(Uuid::new_v4());
     prepared(engine).await;
     let (watch, probe) = (program_watch(engine), mail_probe(engine, sender, address));
-    let taken_so_far = |probe: &MailProbe| probe.seen.lock().expect("the probe's notes").iter().filter(|(_, came)| matches!(came, Came::Taken(_))).count();
+    let taken_so_far = |probe: &MailProbe| probe.seen.lock().expect("the probe's notes").iter().filter(|(_, _, came)| matches!(came, Came::Taken(_))).count();
     let waited = Instant::now();
     while taken_so_far(&probe) < 8 {
         assert!(waited.elapsed() < Duration::from_secs(60), "{case}: the transport did not take the probe's mail before the change: {:?}", probe.seen.lock().expect("the probe's notes").iter().rev().take(5).collect::<Vec<_>>());
@@ -2339,6 +2344,8 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     }
     let requested;
     let (mut deferred, mut healed, mut completed, mut in_force_after, mut repeated, mut first_taken) = (Vec::new(), None, 0usize, None, 0u32, None);
+    // How long each hand-over of deferred mail took that ended as unavailable, in milliseconds.
+    let mut unavailable: Vec<u64> = Vec::new();
     let revision = match cut {
         None => {
             requested = wall();
@@ -2384,15 +2391,32 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         // The mail Mail deferred is handed over again and delivered: as many as were deferred.
         // A transport that has just been started again, with the probe's sessions beside this one, may not answer the
         // first time (seen in the hosted run of 72d052c: unavailable, once, at the third rollout). A sender tries
-        // again, and so does this: for at most a minute, counted in the result. What is held is unchanged: every
-        // message is taken and filed.
+        // again, and so does this: up to four times for a message, counted in the result. By the number and not by
+        // the clock, because one hand-over can last as long as the adapter gives a session (a minute: hosted run of
+        // 67a0229, a filter that did not answer at the end of the data), and a window of a minute was then over
+        // after the first try. What is held is unchanged: every message is taken and filed.
+        const HAND_OVERS_MOST: u32 = 4;
         for mail in &deferred {
-            let trying = Instant::now();
+            let mut tried = 0;
             let receipt = loop {
-                match engine.receive(mail).await {
+                // Reported as it happens, so that a failure says what each hand-over got and how long it took.
+                // Nothing is held differently.
+                tried += 1;
+                let began = Instant::now();
+                let got = engine.receive(mail).await;
+                if got.as_ref().err() == Some(&Refusal::Unavailable) { unavailable.push(began.elapsed().as_millis() as u64) }
+                eprintln!("{case}: hand-over of deferred mail, attempt {tried} of at most {HAND_OVERS_MOST} at {} ms after in force was reported: {} after {} ms", reported.elapsed().as_millis(),
+                    match &got { Ok(receipt) => format!("{:?}", receipt.recipients.iter().map(|recipient| recipient.outcome).collect::<Vec<_>>()), Err(refusal) => format!("{refusal:?}") }, began.elapsed().as_millis());
+                match got {
                     Ok(receipt) => break receipt,
-                    Err(Refusal::Unavailable | Refusal::Deferred) if trying.elapsed() < Duration::from_secs(60) => { repeated += 1; tokio::time::sleep(Duration::from_millis(500)).await }
-                    Err(refusal) => panic!("{case}: the mail Mail had deferred was not taken once the revision was in force: {refusal:?}"),
+                    Err(Refusal::Unavailable | Refusal::Deferred) if tried < HAND_OVERS_MOST => { repeated += 1; tokio::time::sleep(Duration::from_millis(500)).await }
+                    Err(refusal) => {
+                        let samples = watch.samples.lock().expect("the watch's notes").clone();
+                        eprintln!("{case}: the programs since the workload came back, by the watch (stopped, agent not answering, lapses): {}; its last sample: {:?}; the agents now: {:?}",
+                            stopped_between(&samples, back, wall()).0, samples.last(), engine.binding.reports().await.map(|state| state.map(|state| (state.running, state.leased, state.lapses))));
+                        eprintln!("{case}: the last of the probe's hand-overs: {:?}", probe.seen.lock().expect("the probe's notes").iter().rev().take(8).collect::<Vec<_>>());
+                        panic!("{case}: the mail Mail had deferred was not taken once the revision was in force: {refusal:?}")
+                    }
                 }
             };
             // How long after Mail reported the revision as in force everywhere the transport took mail from Mail.
@@ -2407,15 +2431,22 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     let end = wall();
     probe.stop.store(true, Ordering::SeqCst);
     watch.stop.store(true, Ordering::SeqCst);
-    probe.run.await.expect("the probe ends");
+    let lost = probe.run.await.expect("the probe ends");
     watch.run.await.expect("the watch ends");
+    // A probe whose task was lost left no note: what it handed over would be judged by nobody.
+    assert_eq!(lost, 0, "{case}: {lost} of the probe's hand-overs were lost (their task panicked or was cancelled), so what they delivered was not judged");
     let seen = probe.seen.lock().expect("the probe's notes").clone();
     let samples = watch.samples.lock().expect("the watch's notes").clone();
-    let taken: Vec<(f64, Uuid)> = seen.iter().filter_map(|(at, came)| match came { Came::Taken(token) => Some((*at, *token)), _ => None }).collect();
-    let found = where_filed(engine, address, secret, &taken.iter().map(|(_, token)| *token).collect::<Vec<_>>(), Duration::from_secs(240)).await;
+    // Of each message the transport took: when its hand-over began, when the transport acknowledged it, its token.
+    let taken: Vec<(f64, f64, Uuid)> = seen.iter().filter_map(|(began, answered, came)| match came { Came::Taken(token) => Some((*began, *answered, *token)), _ => None }).collect();
+    let found = where_filed(engine, address, secret, &taken.iter().map(|(_, _, token)| *token).collect::<Vec<_>>(), Duration::from_secs(240)).await;
     let place = |token: &Uuid| found.get(&token.to_string()).copied().unwrap_or((0, 0));
-    let inbox: Vec<f64> = taken.iter().filter(|(_, token)| place(token).0 > 0).map(|(at, _)| *at).collect();
-    let junk: Vec<f64> = taken.iter().filter(|(_, token)| place(token).1 > 0).map(|(at, _)| *at).collect();
+    // The inbox by acknowledgement too: a message is let through when the transport takes it, not when its session
+    // began (one begun 4.9 s after the request and taken at 6 s was let through after the bound).
+    let let_through: Vec<f64> = taken.iter().filter(|(_, _, token)| place(token).0 > 0).map(|(_, answered, _)| *answered).collect();
+    let inbox: Vec<f64> = taken.iter().filter(|(_, _, token)| place(token).0 > 0).map(|(began, _, _)| *began).collect();
+    let junk: Vec<f64> = taken.iter().filter(|(_, _, token)| place(token).1 > 0).map(|(began, _, _)| *began).collect();
+    let taken: Vec<(f64, Uuid)> = taken.into_iter().map(|(began, _, token)| (began, token)).collect();
     let nowhere = taken.iter().filter(|(_, token)| place(token) == (0, 0)).count();
     let in_both = taken.iter().filter(|(_, token)| place(token).0 > 0 && place(token).1 > 0).count();
     let twice = taken.iter().filter(|(_, token)| place(token).0 + place(token).1 > 1).count();
@@ -2423,17 +2454,17 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     let (window, (programs, outage)) = (requested + 10.0, stopped_between(&samples, requested, end));
     let (_, outage_in_the_window) = stopped_between(&samples, requested, window);
     let got = |from: f64, to: f64| {
-        let within: Vec<&Came> = seen.iter().filter(|(at, _)| *at > from && *at <= to).map(|(_, came)| came).collect();
+        let within: Vec<&Came> = seen.iter().filter(|(at, _, _)| *at > from && *at <= to).map(|(_, _, came)| came).collect();
         json!({"asked": within.len(), "takenByTheTransport": within.iter().filter(|came| matches!(came, Came::Taken(_))).count(), "refused": within.iter().filter(|came| ***came == Came::Refused).count(),
             "temporaryError": within.iter().filter(|came| ***came == Came::Deferred).count(), "noAnswer": within.iter().filter(|came| ***came == Came::Unanswered).count(),
             "inTheInbox": inbox.iter().filter(|at| **at > from && **at <= to).count(), "inJunk": junk.iter().filter(|at| **at > from && **at <= to).count()})
     };
-    assert!(inbox.iter().any(|at| *at < requested), "{case}: the probe shows nothing, because no mail of the sender reached the inbox before the change");
-    let late = inbox.iter().copied().filter(|at| *at > requested + BOUND).reduce(f64::max);
+    assert!(let_through.iter().any(|at| *at < requested), "{case}: the probe shows nothing, because no mail of the sender reached the inbox before the change");
+    let late = let_through.iter().copied().filter(|at| *at > requested + BOUND).reduce(f64::max);
     assert!(late.is_none(), "{case}: mail of the blocked sender that the transport took {:.2} s after the request is in the inbox", late.unwrap_or(requested) - requested);
     assert_eq!(nowhere, 0, "{case}: {nowhere} messages that the transport took are in neither folder");
     assert_eq!(in_both, 0, "{case}: {in_both} messages are in the inbox and in Junk, filed under both values of the setting");
-    let asked_late = seen.iter().filter(|(at, _)| *at > requested + BOUND && *at <= window).count();
+    let asked_late = seen.iter().filter(|(at, _, _)| *at > requested + BOUND && *at <= window).count();
     assert!(asked_late > 0, "{case}: nothing was asked later than 5 seconds after the request");
     let first_in_junk = junk.iter().copied().filter(|at| *at > requested).reduce(f64::min);
     assert!(first_in_junk.is_some(), "{case}: no mail of the blocked sender was filed in Junk after the request, so the new value was never seen at work; programs that are stopped do not show it (the programs: {programs})");
@@ -2441,11 +2472,13 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     if cut.is_none() { assert!(junk.iter().any(|at| *at > requested + BOUND && *at <= window), "{case}: between 5 and 10 seconds after the request no mail of the blocked sender was filed in Junk (the programs: {programs})"); }
     json!({"setting": format!("blocked senders, {level}"), "situation": cut.map_or("undisturbed".to_owned(), |part| format!("stopped by cutting off the {part}")), "revision": revision,
         "lastInTheInboxMsAfterTheRequest": inbox.iter().copied().filter(|at| *at > requested).reduce(f64::max).map(|at| ms(at - requested)),
+        "lastInTheInboxAcknowledgedMsAfterTheRequest": let_through.iter().copied().filter(|at| *at > requested).reduce(f64::max).map(|at| ms(at - requested)),
         "firstInJunkMsAfterTheRequest": first_in_junk.map(|at| ms(at - requested)), "inForceMs": in_force_after.map(ms),
         "beforeTheRequest": got(0.0, requested), "withinTheBound": got(requested, requested + BOUND), "fromTheBoundToTenSeconds": got(requested + BOUND, window), "afterwards": got(window, end),
         "programsFromTheRequestToTheEnd": programs, "aProgramWasStoppedOrSilent": outage, "aProgramWasStoppedOrSilentInTheTenSeconds": outage_in_the_window,
         "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice,
-        "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "firstHandOverTakenMsAfterInForceWasReported": first_taken,
+        "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "handOversUnavailableAfterwards": unavailable.len(), "unavailableHandOversTookMs": unavailable,
+        "firstHandOverTakenMsAfterInForceWasReported": first_taken,
         "takenByTheTransportWhileTheRolloutWasPartial": healed.map(|back| taken.iter().filter(|(at, _)| *at > requested && *at <= back).count()), "ofThoseInNoFolder": nowhere})
 }
 

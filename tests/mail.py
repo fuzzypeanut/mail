@@ -121,7 +121,7 @@ def prepare():
         grouped["groups"] = {"mail-team": {}, "other-team": {}}
         grouped["members"][other_actor]["groupIds"] = groups
         write(name, grouped)
-    write("group-admission.json", [dict(organizationId="org-first", action=action, resource=resource("org-first"), groupIds=["mail-team"])])
+    group_admission()
     write("gateway-ca.crt", (root / "ca.crt").read_text())
     write("application.json", dict(databaseUrl=(root / "mail-runtime").read_text(),
                                    authorizationOrigin="https://fp-client:8443", workloadIdentity=WORKLOAD))
@@ -146,14 +146,30 @@ def prepare():
              allowPrivate=True),
     ]))
 
+def group_admission(diagnosis=False):
+    """The operator's admission of mail-team for Mail's route. Authorization reads the file for each check. Without
+    settingsDiagnosis it answers only a member's question about their own groups."""
+    entry = dict(organizationId="org-first", action=action, resource=resource("org-first"), groupIds=["mail-team"])
+    write("group-admission.json", [dict(entry, settingsDiagnosis=True) if diagnosis else entry])
+
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
-def token(org, who):
+# The two Gateways. Identity names the one that asked for a delegation in it. Authorization answers a settings check
+# for the server's and an organization's settings and for a diagnosis only on a delegation of the administrative Gateway
+# (FP_SETTINGS_GATEWAY_ISSUER in tests/run.sh); a workspace delegation for the same member and route is refused there.
+WORKSPACE_GATEWAY, ADMINISTRATIVE_GATEWAY = "fixture-gateway", "fixture-admin-gateway"
+
+def gateway_of(path):
+    """The Gateway through which a request for this path of Mail comes in an installation."""
+    administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization"))
+    return ADMINISTRATIVE_GATEWAY if administrative or path.startswith("/settings/diagnosis/") else WORKSPACE_GATEWAY
+
+def token(org, who, gateway=WORKSPACE_GATEWAY):
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
-    # As the Gateway's route delegation: issued by Identity's delegation issuer for the Gateway, for one member and route.
-    claims = encoded(json.dumps(dict(iss="fixture-issuer", delegated_by="fixture-gateway", aud="fp.authorization", sub=who, scope="authorization:check",
+    # As a Gateway's route delegation: issued by Identity's delegation issuer for that Gateway, for one member and route.
+    claims = encoded(json.dumps(dict(iss="fixture-issuer", delegated_by=gateway, aud="fp.authorization", sub=who, scope="authorization:check",
         iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
         resource_owner="org.fuzzypeanut.mail", resource_type="platform.route", resource_id="mailbox", capability_version="1.0.0")).encode())
     payload = f"{header}.{claims}"
@@ -164,10 +180,10 @@ def token(org, who):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None):  # noqa: PLR0913
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
-    all_headers = {"Authorization": "Bearer " + token(org, who)}
+    all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
     if body is not None:
         all_headers["Content-Type"] = "application/json"
     all_headers.update(headers or {})
@@ -2862,6 +2878,25 @@ def levels():
     print("PASS each settings permission opens only its own level: the organization's without the server's, and the server's only"
           " from the administrative organization")
 
+    # Platform PRD 0066, settings v1: the three permissions count only on a delegation of the administrative Gateway.
+    # Alice holds all three here. Through the workspace Gateway, as the same member on the same route, she is refused
+    # everything they open, and what needs none of them is hers through either Gateway.
+    workspace = dict(gateway=WORKSPACE_GATEWAY)
+    for path in (SERVER, ORGANIZATION, diagnosis_of(other_actor), diagnosis_of(alice_actor)):
+        assert api("GET", path, expected=403, **workspace)["code"] == "ACCESS_DENIED"
+    for path in (SERVER, ORGANIZATION):
+        refused = dict(revision=0, requestId=str(uuid4()), values={BLOCKED: ["workspace.test"]})
+        assert api("PUT", path, refused, expected=403, **workspace)["code"] == "ACCESS_DENIED"
+        assert api("GET", path) == UNSET, "a write through the workspace Gateway was stored"
+    asked = dict(mailbox="alice@example.test", sender="a@spam.test")
+    assert api("POST", diagnosis_of(alice_actor) + "/sender", asked, expected=403, **workspace)["code"] == "ACCESS_DENIED"
+    # (That the administrative Gateway's delegation opens a diagnosis and the check is shown by levels_diagnosis and
+    # levels_lookup, which count their audit records.)
+    for path in ("/settings/personal", "/settings/effective", "/settings/viewed"):
+        assert api("GET", path, **workspace) == api("GET", path, gateway=ADMINISTRATIVE_GATEWAY)
+    print("PASS the server's and the organization's settings, a diagnosis and the check of a sender are refused to their own"
+          " administrator through the workspace Gateway and nothing is stored; the member's own settings answer through either")
+
     for path in (SERVER, ORGANIZATION):
         for values in ({"org.fuzzypeanut.mail.other": True}, {SIGNATURES: []}, {"org.fuzzypeanut.mail.default-account": "x"}, {BLOCKED: "spam.test"},
                        {BLOCKED: {"value": ["spam.test"], "locked": True}}, {BLOCKED: ["com"]}, {DOMAINS: ["a@example.test"]},
@@ -3788,9 +3823,20 @@ def levels_references_groups():
     assert save(account, **hers)["value"]["defaultAccount"] == account
     assert effective(default, **hers) == is_
     assert diagnosed(other_actor, other_actor) == is_, f"a member's diagnosis of themselves differs from their effective settings: {diagnosed(other_actor, other_actor)}"
-    assert diagnosed(other_actor, alice_actor) is None, "another administrator's diagnosis showed an account that the member reaches only through a group"
+    assert diagnosed(other_actor, alice_actor) is None, "a diagnosis showed a group's account though the operator admitted no group for diagnosis"
     print("PASS a default account reached only through a group shows in the member's effective settings and in the member's diagnosis of"
-          " themselves, and reads as unset in another administrator's diagnosis of that member")
+          " themselves, and reads as unset in another administrator's diagnosis of that member while the operator admits no group for diagnosis")
+
+    # Platform PRD 0066 S-8: the operator admits mail-team for diagnosis. Authorization then confirms to Mail, for an
+    # authorized diagnosis, that the member is in a group with a grant on the account, and the reference is shown.
+    group_admission(diagnosis=True)
+    assert diagnosed(other_actor, alice_actor) == is_, "an admitted group did not show the member's default account in a diagnosis"
+    assert api("GET", diagnosis_of(other_actor))["values"] == api("GET", diagnosis_of(other_actor), who=other_actor)["values"]
+    # Through the workspace Gateway nothing of it is reachable, with the group admitted.
+    api("GET", diagnosis_of(other_actor), expected=403, gateway=WORKSPACE_GATEWAY)
+    print("PASS with the group admitted for diagnosis an administrator's diagnosis showed the default account that the member reaches through it,"
+          " and equalled the member's own diagnosis of themselves")
+    # The cases below run with the group admitted: Authorization is asked about the third member and denies.
 
     # A third member holds a reference to the same mailbox from a time when it was shared with everyone, and has no access
     # now. Olivia, who diagnoses, is in the group that has access; Alice, who diagnoses, owns the mailbox. Neither's access
@@ -3806,6 +3852,8 @@ def levels_references_groups():
           " who has no access to it")
 
     api("DELETE", "/accounts/access", params={"account": account, "group": "mail-team"})
+    assert diagnosed(other_actor, alice_actor) is None, "a withdrawn grant still showed the account in a diagnosis"
+    group_admission()
     assert effective(default, **hers) is None and diagnosed(other_actor, other_actor) is None and diagnosed(other_actor, alice_actor) is None
     assert preferences(**hers)["value"]["defaultAccount"] == account
     save(None, **hers)
