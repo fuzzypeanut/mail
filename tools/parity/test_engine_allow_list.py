@@ -155,6 +155,15 @@ class Rendered(unittest.TestCase):
     def test_an_unchanged_copy_passes(self):
         self.assertEqual(self.changed("postfix/main.cf", ""), [])
 
+    def test_the_scripts_of_the_match_table_pass(self):
+        """Every form of script the renderer writes for a blocked sender (piece 8c-29): one that is refused would keep
+        the whole server's revision from being staged as soon as one member blocks such a sender."""
+        scripts = sorted((FIXTURES / "blocked-matching" / "rendered" / "scripts").glob("*.sieve"))
+        self.assertTrue(any(" :localpart " in script.read_text(encoding="utf-8") for script in scripts))
+        for script in scripts:
+            text = script.read_text(encoding="utf-8")
+            self.assertEqual(self.changed("dovecot/sieve/mailbox/olivia@example.test.sieve", lambda _: text), [], script.name)
+
     def test_main_reports_a_rendered_identifier_outside_the_list(self):
         with tempfile.TemporaryDirectory() as work:
             tree = pathlib.Path(work) / "revision"
