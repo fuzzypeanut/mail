@@ -161,6 +161,20 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: more deliveries at once than the store takes for one user",
+   "path": "postfix/main.cf",
+   "find": "lmtp_destination_concurrency_limit = 8",
+   "replace": "lmtp_destination_concurrency_limit = 20"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: no limit of deliveries at once",
+   "path": "postfix/main.cf",
+   "find": "lmtp_destination_concurrency_limit = 8",
+   "replace": "lmtp_destination_concurrency_limit = 0"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Postfix: a whole network exempt from the limits by client address",
    "path": "postfix/main.cf",
    "find": "smtpd_client_event_limit_exceptions = 192.0.2.40",

@@ -178,6 +178,10 @@ def postfix_value(found, name, value, where, tables):
         # Nothing, or the one address of Mail's own client: never a network, a name, a table or a variable.
         if value and not one_address(value):
             found.error(where, f"{name} is not empty or one address: {value!r}")
+    elif name == "lmtp_destination_concurrency_limit":
+        # More, and the store defers a burst for one mailbox (its own limit is 10 for a user); none is no limit.
+        if not re.fullmatch("[1-9]", value):
+            found.error(where, f"{name} is not under the store's limit of 10: {value!r}")
     elif name == "local_transport":
         # One fixed refusal: a setting can not turn the local class into a way out.
         if CLOSED["postfix own address"].get(value) == "error":
