@@ -7,7 +7,29 @@
    "personal"
   ],
   "type": "list",
-  "rule": "merge"
+  "rule": "merge",
+  "test": {
+   "title": "Check a sender",
+   "description": "See whether new mail from a sender to one of the member's mailboxes is blocked or moved by a rule. The check looks only at the blocked senders and the member's rules, never at a message.",
+   "inputs": [
+    {
+     "id": "mailbox",
+     "title": "The member's mailbox address",
+     "maxLength": 254
+    },
+    {
+     "id": "sender",
+     "title": "Sender's address",
+     "maxLength": 320
+    },
+    {
+     "id": "sender-name",
+     "title": "Sender's name",
+     "maxLength": 200,
+     "optional": true
+    }
+   ]
+  }
  },
  {
   "id": "org.fuzzypeanut.mail.domains",

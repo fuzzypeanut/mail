@@ -60,10 +60,19 @@ def setting(name, title, description, kind, levels=("personal",), **more):
     return {"id": f"{plugin}.{name}", "title": title, "description": description, "levels": list(levels), "type": kind, **more}
 
 every_level = ("server", "organization", "personal")
+# B-9: an administrator's check of a sender for one member, which the platform shows with the member's settings.
+sender_test = {
+    "title": "Check a sender",
+    "description": "See whether new mail from a sender to one of the member's mailboxes is blocked or moved by a rule. "
+                   "The check looks only at the blocked senders and the member's rules, never at a message.",
+    "inputs": [{"id": "mailbox", "title": "The member's mailbox address", "maxLength": 254},
+               {"id": "sender", "title": "Sender's address", "maxLength": 320},
+               {"id": "sender-name", "title": "Sender's name", "maxLength": 200, "optional": True}],
+}
 settings = [
     setting("blocked-senders", "Blocked senders", "Addresses and domains whose new mail is moved to Junk. The lists of all levels add together. "
             "The server and organization lists apply only to mailboxes in the mail domains: if no mail domain is set, they have no effect.",
-            "list", every_level, rule="merge"),
+            "list", every_level, rule="merge", test=sender_test),
     setting("domains", "Mail domains", "The domains whose mailboxes the server and organization blocked senders apply to. "
             "If no mail domain is set at either level, those lists have no effect.",
             "list", ("server", "organization"), rule="merge"),

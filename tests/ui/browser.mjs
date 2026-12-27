@@ -958,96 +958,38 @@ try {
     assert.deepEqual(await note.getByRole('listitem').allInnerTexts().then(items => items.map(item => item.trim())), ['Blocked by the server'])
     assert.equal(await note.getByRole('button').count(), 0)
 
-    // PRD 0067 B-9 and B-10: an administrator checks a sender for a member, and the member sees who looked. Alice has the
-    // diagnosis permission and checks her own mailbox, so both sides are hers. The server blocks serverlist-ui.test, her
-    // organization orglist-ui.test and she herself minelist-ui.test; mail from pat@pest.test is in her Inbox and Junk.
+    // PRD 0067 B-9 and B-10: an administrator checks a sender for a member, and the member sees who looked. The form is the
+    // platform's, on the administration origin, so this suite sends what the Gateway sends (the host stands for it) and
+    // looks at the member's side. Alice has the diagnosis permission and checks her own mailbox. tests/mail.py has every answer.
     {
       const prefix = '/api/v1/plugins/org.fuzzypeanut.mail'
-      const call = (method, path, body, headers = {}) => tab.evaluate(async ({prefix, method, path, body, headers}) => {
-        const response = await fetch(prefix + path, {method, headers: {'X-FP-Organization': 'org-first', ...(body ? {'Content-Type': 'application/json'} : {}), ...headers},
+      const call = (method, path, body) => tab.evaluate(async ({prefix, method, path, body}) => {
+        const response = await fetch(prefix + path, {method, headers: {'X-FP-Organization': 'org-first', ...(body ? {'Content-Type': 'application/json'} : {})},
           body: body ? JSON.stringify(body) : undefined})
         return {status: response.status, body: await response.json().catch(() => null)}
-      }, {prefix, method, path, body, headers})
+      }, {prefix, method, path, body})
       const me = 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
-      const account = (await call('GET', '/accounts')).body.items.find(item => item.email === 'alice@example.test').id
-      const junk = (await call('GET', `/folders?account=${account}`)).body.items.find(item => item.role === 'junk')
-      const earlier = (await call('GET', `/rules?account=${account}`)).body
-      let revision = earlier.revision
-      const rules = async list => {
-        const saved = await call('PUT', `/rules?account=${account}`, {rules: list}, {'If-Match': `"${revision}"`})
-        assert.equal(saved.status, 200)
-        revision = saved.body.revision
-      }
-      const rule = (matching, ...conditions) => ({id: crypto.randomUUID(), name: 'UI rule', matching, conditions: conditions.map(([field, op, value]) => ({field, op, value})),
-        actions: {folder: junk.id}})
       const seen = (await call('GET', '/settings/viewed')).body.views.length
-      const raw = []
-      tab.on('response', async response => { if (response.url().endsWith('/sender')) raw.push(await response.text().catch(() => '')) })
-
-      await tab.getByRole('button', {name: 'Mail settings'}).click()
-      const form = tab.getByRole('group', {name: 'Check a sender for a member', exact: true})
-      const result = form.getByRole('status', {name: 'Result of the check'})
-      const ask = async (member, mailbox, sender, name = '') => {
-        await form.getByLabel('Member ID').fill(member)
-        await form.getByLabel('The member’s mailbox').fill(mailbox)
-        await form.getByLabel('Sender’s address').fill(sender)
-        await form.getByLabel('Sender’s name (optional)').fill(name)
-        const answered = tab.waitForResponse(response => response.url().endsWith('/sender'))
-        await form.getByRole('button', {name: 'Check sender'}).click()
-        await answered
-        await form.getByRole('button', {name: 'Check sender'}).waitFor()
+      const ask = (member, sender) => call('POST', `/settings/diagnosis/${member}/test/org.fuzzypeanut.mail.blocked-senders`,
+        {inputs: {mailbox: 'alice@example.test', sender}})
+      for (const [sender, source, entry] of [['A@ServerList-UI.test', 'server', 'serverlist-ui.test'], ['b@mail.orglist-ui.test', 'organization', 'orglist-ui.test'],
+        ['c@minelist-ui.test', 'personal', 'minelist-ui.test']]) {
+        const answer = await ask(me, sender)
+        assert.equal(answer.status, 200)
+        assert.deepEqual(answer.body.details.filter(detail => detail.source).map(({text, source}) => [text, source]), [[`Blocked entry: ${entry}`, source]])
       }
-      const said = async () => { await result.waitFor(); return (await result.innerText()).replace(/\s+/g, ' ').trim() }
-
-      await ask(me, 'alice@example.test', 'A@ServerList-UI.test')
-      let text = await said()
-      assert.match(text, /^Mail from a@serverlist-ui\.test to alice@example\.test is moved to Junk when it arrives\. It is not refused\. Blocked by the server: serverlist-ui\.test, added .+ Rules do not run on mail from a blocked sender\.$/)
-      assert.match(await result.locator('time').first().getAttribute('datetime'), /^20\d\d-\d\d-\d\dT/)
-      await tab.screenshot({path: `${shots}/b9-blocked-by-the-server.png`})
-      await ask(me, 'alice@example.test', 'b@mail.orglist-ui.test')
-      assert.match(await said(), /Blocked by the organization: orglist-ui\.test, added /)
-      await ask(me, 'alice@example.test', 'c@minelist-ui.test')
-      text = await said()
-      assert.match(text, /Blocked by the member: minelist-ui\.test, added /)
-      assert.doesNotMatch(text, /Blocked by the (server|organization)/)
-      pass('an administrator entered a member, a mailbox and a sender and was told which entry blocks the sender, at the level of the server, the organization and the member, with when it was added, that the mail is moved to Junk and not refused, and that rules do not run on it')
-
-      // Nothing blocks pat@pest.test now: the rules answer yes, can't tell and no.
-      await rules([rule('any', ['from', 'is', 'pat@pest.test'], ['subject', 'contains', 'before'])])
-      await ask(me, 'alice@example.test', 'Pat@Pest.test', 'Pat Pest')
-      text = await said()
-      assert.equal(text, `No blocked sender matches pat@pest.test for alice@example.test. Do the member’s rules move it? Yes: the rule “UI rule” moves it to ${junk.path}.`)
-      await tab.screenshot({path: `${shots}/b9-rule-moves.png`})
-      await rules([rule('all', ['from', 'is', 'pat@pest.test'], ['subject', 'contains', 'before'])])
-      await ask(me, 'alice@example.test', 'pat@pest.test', 'Pat Pest')
-      assert.equal(await said(), 'No blocked sender matches pat@pest.test for alice@example.test. Do the member’s rules move it? Can’t tell: it depends on the rule “UI rule” and on the subject, which this check does not know.')
-      await rules([rule('all', ['from', 'contains', 'Pat Pest'])])
-      await ask(me, 'alice@example.test', 'pat@pest.test')
-      assert.match(await said(), /Can’t tell: it depends on the rule “UI rule” and on the sender name, which this check does not know\.$/)
-      await ask(me, 'alice@example.test', 'someone@fine-ui.test', 'Someone Fine')
-      assert.equal(await said(), 'No blocked sender matches someone@fine-ui.test for alice@example.test. Do the member’s rules move it? No.')
-      // The answers hold nothing of the messages from that sender that are in the mailbox.
-      await wait(async () => raw.length === 7, 10)
-      for (const answer of raw) assert.doesNotMatch(answer, /Pest before the block|Pest after the block|Synthetic body|"subject":|recipients|messageId|alice@example\.test/)
-      pass('without a blocked entry the administrator was told whether the member\'s rules move the message: yes with the rule and the folder, can\'t tell with the rule and what is missing, and no; the raw answers held no subject, recipient or message')
-
-      // A mailbox the member does not have, and a member the administrator may not diagnose.
-      await ask(me, 'nobody@example.test', 'pat@pest.test')
-      await form.getByRole('alert').getByText('This member has no mailbox with this address.').waitFor()
-      assert.equal(await result.count(), 0)
-      await ask(crypto.randomUUID(), 'alice@example.test', 'pat@pest.test')
-      await form.getByRole('alert').getByText('You do not have the permission to check a member’s settings, or this person is not a member of your organization.').waitFor()
-      assert.equal(await result.count(), 0)
-
+      assert.equal((await ask(crypto.randomUUID(), 'pat@pest.test')).status, 403)
+      await tab.getByRole('button', {name: 'Mail settings'}).click()
       // B-10: the member's own view of who looked. The refused request left no record.
       const views = tab.getByRole('group', {name: 'Who looked at your settings', exact: true})
       const list = views.getByRole('list', {name: 'Views of your settings'})
-      await wait(async () => await list.getByRole('listitem').count() === seen + 8)
+      await wait(async () => await list.getByRole('listitem').count() === seen + 3)
       const items = (await list.getByRole('listitem').allInnerTexts()).map(item => item.replace(/\s+/g, ' ').trim())
-      for (const item of items.slice(0, 8)) assert.match(item, /^You checked a sender for one of your mailboxes .*20\d\d/)
+      for (const item of items.slice(0, 3)) assert.match(item, /^You checked a sender for one of your mailboxes .*20\d\d/)
       assert.doesNotMatch(items.join(' '), /pest|serverlist|orglist|minelist|example\.test|UI rule/)
-      text = (await views.innerText()).replace(/\s+/g, ' ')
-      assert.match(text, /can see your Mail settings/)
+      const text = (await views.innerText()).replace(/\s+/g, ' ')
+      assert.match(text, /An administrator with the permission to diagnose settings can see your Mail settings/)
+      assert.equal(await tab.getByText('Check a sender for a member').count(), 0)
       assert.match(text, /can’t see your signatures or templates, or any message/)
       await views.scrollIntoViewIfNeeded()
       await tab.screenshot({path: `${shots}/b10-who-looked.png`})
@@ -1056,7 +998,6 @@ try {
       await tab.getByRole('button', {name: 'Mail settings'}).click()
       await tab.getByRole('list', {name: 'Views of your settings'}).getByRole('listitem').first().getByText('You viewed your Mail settings').waitFor()
       await tab.locator('.mail-sheet').getByRole('button', {name: 'Close', exact: true}).first().click()
-      await rules(earlier.rules)
       // Regression: the settings are closed before the member's blocked senders have loaded. The load used to read the
       // entry to show from the sheet, which was gone by then, and failed with a page error.
       const errors = []

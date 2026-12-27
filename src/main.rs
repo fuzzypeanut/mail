@@ -292,9 +292,9 @@ async fn main() -> Result<()> {
         .route(&route("/settings/organization"), get(settings::organization).put(settings::write_organization)
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
         .route(&route("/settings/diagnosis/{member}"), get(settings::diagnosis))
-        // PRD 0067 B-9 and B-10, Mail's own routes: an administrator's check of a sender for a member, with the same
-        // diagnosis permission, and the member's own view of who looked at their settings.
-        .route(&route("/settings/diagnosis/{member}/sender"), post(settings::lookup).layer(DefaultBodyLimit::max(4096)))
+        // PRD 0067 B-9 and B-10: an administrator's check of a sender for a member, which is the diagnostic test that the
+        // blocked senders declare, with the same diagnosis permission; and the member's own view of who looked.
+        .route(&route("/settings/diagnosis/{member}/test/{setting}"), post(settings::test).layer(DefaultBodyLimit::max(4096)))
         .route(&route("/settings/viewed"), get(settings::viewed))
         .route(&route("/send"), post(send::send))
         .route(&route("/submissions"), get(send::list))
