@@ -1206,12 +1206,40 @@ async fn revocation_ends_an_open_session_within_the_bound() {
         idle.idle().await.expect("the session waits");
         let mut quiet = signed_in(&engine, address, &secret).await.expect("the credential signs in twice");
         assert!(quiet.command("SELECT INBOX").await.expect("a folder").0);
+        // And two that work without a pause until the store ends them: one fetches the whole mailbox again and again,
+        // one is in the middle of appending a message.
+        let mut appending = signed_in(&engine, address, &secret).await.expect("the credential signs in a third time");
+        for _ in 0..4 { appending.append("INBOX", Duration::ZERO).await.expect("a message is appended"); }
+        let mut fetching = signed_in(&engine, address, &secret).await.expect("the credential signs in a fourth time");
+        assert!(fetching.command("SELECT INBOX").await.expect("a folder").0);
+        let worked = Arc::new([std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)]);
+        let fetched = worked.clone();
+        let fetching = tokio::spawn(async move {
+            while let Ok((true, pieces)) = fetching.command("UID FETCH 1:4 (BODY.PEEK[])").await {
+                assert_eq!(pieces.iter().filter(|piece| matches!(piece, mailer::Piece::Literal(_))).count(), 4);
+                fetched[0].fetch_add(1, Ordering::SeqCst);
+            }
+            Instant::now()
+        });
+        let appended = worked.clone();
+        let appending = tokio::spawn(async move {
+            let acknowledged = appending.appending("INBOX").await;
+            let ended = Instant::now();
+            appended[1].store(acknowledged, Ordering::SeqCst);
+            ended
+        });
+        let waited = Instant::now();
+        while worked[0].load(Ordering::SeqCst) < 2 { assert!(waited.elapsed() < Duration::from_secs(30) && !fetching.is_finished() && !appending.is_finished(), "the working sessions do not work"); tokio::time::sleep(Duration::from_millis(50)).await; }
         let sessions = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
-        assert_eq!((sessions.sessions, sessions.sign_in), (Some(2), Some(true)), "{sessions:?}");
+        assert_eq!((sessions.sessions, sessions.sign_in), (Some(4), Some(true)), "{sessions:?}");
 
         let leases = leased(&engine).await;
+        assert!(!fetching.is_finished() && !appending.is_finished(), "{case}: a working session was over before the request");
         let start = Instant::now();
-        let watched = watching(&engine, address, &secret, vec![idle, quiet], start);
+        let mut watched = watching(&engine, address, &secret, vec![idle, quiet], start);
+        for working in [fetching, appending] {
+            watched.sessions.push(tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(30), working).await.ok().map(|ended| ended.expect("a working session").saturating_duration_since(start)) }));
+        }
         if case == "revoke" {
             let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
             assert!(revoked.confirmed, "the engine did not confirm the revocation");
@@ -1223,6 +1251,7 @@ async fn revocation_ends_an_open_session_within_the_bound() {
         leases.kept(&engine, case, start, confirmed, &mut kept).await;
         let mut seen = watched.held(case, start, confirmed).await;
         for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
+        seen["workingSessions"] = json!({"fetchesOfTheWholeMailbox": worked[0].load(Ordering::SeqCst), "messagesAppendedAndAcknowledged": worked[1].load(Ordering::SeqCst)});
         assert!(signed_in(&engine, address, &secret).await.is_none(), "{case}: a new sign-in was taken");
         let after = engine.binding.ask(Program::Dovecot, &Request::Sessions { user: address.into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
         assert_eq!((after.sessions, after.sign_in), (Some(0), Some(false)), "{after:?}");
@@ -1706,6 +1735,92 @@ async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
     assert_eq!(found["deliveredTwice"], 0, "{found}");
     assert_eq!(after[2] - before[2], 0, "a new mailbox reloaded the filter");
     assert_eq!(found["missing"], 0, "{found}");
+}
+
+/// The three lists of E-14, full: the server's, an organization's and a member's, of ordinary entries, addresses and
+/// domains in turn, no entry in two lists. The longest names a list may hold are another matter: a shared list full of
+/// those is refused as too large (`a_full_international_list_beyond_the_script_limit_is_refused…`).
+fn full_lists() -> [Vec<Entry>; 3] {
+    [("server", render::SHARED_ENTRIES), ("organization", render::SHARED_ENTRIES), ("member", render::PERSONAL_ENTRIES)].map(|(list, most)| (0..most)
+        .map(|number| Entry::parse(&if number % 2 == 0 { format!("newsletter{number}@sender-{number}.{list}-list.test") } else { format!("sender-{number}.{list}-list.test") }).expect("an entry")).collect())
+}
+#[test]
+fn the_three_full_lists_of_ordinary_entries_render_within_the_programs_limits() {
+    let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
+        store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address"), mail: None };
+    let who = checked("org-first");
+    let [server, organization, member] = full_lists();
+    assert_eq!((server.len(), organization.len(), member.len()), (10_000, 10_000, 1_000));
+    let mut model = Model { sensitivity: Sensitivity::Medium, blocked: server, organizations: BTreeMap::new() };
+    let own = model.organization(&who);
+    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, key: None });
+    own.mailboxes.insert(MailboxId(Uuid::from_u128(1)), Held { address: Address::parse("olivia@example.test").expect("an address"), disabled: false, credential: None, revoking: Vec::new(), blocked: member });
+    own.blocked = organization;
+    model.after(|_| Ok(()), &deployment, generous()).expect("the revision with the three full lists renders");
+}
+/// Hands 500 messages for one address to the transport over five connections at a time, and waits until each is in
+/// the mailbox. The milliseconds from the first until all were handed over, and until all were filed.
+async fn five_hundred(engine: &Arc<EngineA>, address: &'static str, secret: &Credential) -> (u64, u64) {
+    let began = Instant::now();
+    let host = engine.binding.host(Program::Postfix).to_owned();
+    let senders: Vec<_> = (0..5).map(|sender| {
+        let host = host.clone();
+        tokio::spawn(async move {
+            let mut tokens = Vec::new();
+            for sent in 0..100 {
+                let token = Uuid::new_v4();
+                let text = format!("{}: {token}\r\nFrom: peer@peer.test\r\nTo: undisclosed-recipients:;\r\nSubject: List {sender}/{sent}\r\nMessage-ID: <{token}@burst.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n", mailer::TOKEN);
+                let outcome = tokio::time::timeout(Duration::from_secs(60), mailer::send(&host, ports::INBOUND, None, PEER, Some("peer@peer.test"), &[address], text.as_bytes())).await.expect("an answer").expect("a session");
+                assert!(outcome.data.as_ref().is_some_and(mailer::Reply::positive), "message {sender}/{sent} was not taken");
+                tokens.push(token);
+            }
+            tokens
+        })
+    }).collect();
+    let mut wanted = Vec::new();
+    for sender in senders { wanted.extend(sender.await.expect("a sender")); }
+    let taken = began.elapsed().as_millis() as u64;
+    let found = where_filed(engine, address, secret, &wanted, Duration::from_secs(600)).await;
+    let filed = began.elapsed().as_millis() as u64;
+    assert_eq!(wanted.len(), 500);
+    for token in &wanted { assert_eq!(found.get(&token.to_string()), Some(&(1, 0)), "a message is not in the inbox once") }
+    (taken, filed)
+}
+/// PRD 0093 E-14: with 10,000 entries of the server, 10,000 of the organization and 1,000 of the member, 500 messages
+/// to one mailbox are delivered within the budget. The same is measured with no list first, for the difference. The
+/// last entry of each list still files its sender in Junk, so the lists are in force and read to their end.
+/// BUDGET is provisional: the row wants it set by a measurement, and the first one is this case's.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn five_hundred_deliveries_with_the_three_lists_full_stay_within_the_budget() {
+    const BUDGET: u64 = 180_000;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-lists-credential"));
+    let mailbox = probe_mailbox(&engine, "org-burst", "burst.test", address, &secret).await;
+    let without = five_hundred(&engine, address, &secret).await;
+    let (server, who) = (ServerChecked::synthetic(Uuid::new_v4()), checked("org-burst"));
+    let [shared, organization, member] = full_lists();
+    let mut settings = Vec::new();
+    for (list, entries) in [(Blocked::Server(&server), &shared), (Blocked::Organization(&who), &organization), (Blocked::Personal(&who, mailbox), &member)] {
+        let asked = Instant::now();
+        let change = engine.blocked_senders_set(list, entries).await.expect("the full list is taken");
+        assert_eq!(change.state, RevisionState::Active);
+        settings.push(asked.elapsed().as_millis() as u64);
+    }
+    let with = five_hundred(&engine, address, &secret).await;
+    // The last entry of each list is a domain; its senders are filed in Junk.
+    let mut blocked = Vec::new();
+    for entries in [&shared, &organization, &member] {
+        let sender = format!("anybody@{}", entries.last().expect("an entry").as_str());
+        let receipt = engine.receive(&Inbound { sender: Some(sender.clone()), recipients: vec![address.into()], message: message(&sender, "From a blocked sender") }).await.expect("the transport is reached");
+        blocked.push(filed(&engine, address, &secret, receipt.recipients[0].deliveries[0], Duration::from_secs(60)).await);
+    }
+    result("lists", &json!({"withoutLists": {"handedOverMs": without.0, "filedMs": without.1}, "withLists": {"handedOverMs": with.0, "filedMs": with.1},
+        "settingEachListMs": settings, "budgetMs": BUDGET, "lastEntryFiledIn": blocked}));
+    // Put back, for the cases after this one.
+    for list in [Blocked::Personal(&who, mailbox), Blocked::Organization(&who), Blocked::Server(&server)] { engine.blocked_senders_set(list, &[]).await.expect("the list is emptied"); }
+    assert!(blocked.iter().all(|folder| *folder == Some(Folder::Junk)), "{blocked:?}");
+    assert!(with.1 <= BUDGET, "500 deliveries with the lists took {} ms, more than the budget of {BUDGET} ms", with.1);
 }
 
 /// The settings of the stress case below: the burst's mailbox with its credential, `extra` more mailboxes beside it,

@@ -174,6 +174,44 @@ impl Imap {
         }
     }
 
+    /// Appends to a folder without an end, for the live cases (E-16): message after message, each in pieces with a
+    /// pause between them, so that the session is in the middle of one nearly all the time. Returns when the store
+    /// ends the session, with the number of messages it acknowledged.
+    #[cfg(test)]
+    pub async fn appending(&mut self, folder: &str) -> usize {
+        let mut acknowledged = 0;
+        while self.append(folder, Duration::from_millis(20)).await.is_ok() { acknowledged += 1; }
+        acknowledged
+    }
+    /// One message of 1 MiB in 16 pieces, with this pause after each.
+    #[cfg(test)]
+    pub async fn append(&mut self, folder: &str, pause: Duration) -> io::Result<()> {
+        self.tag += 1;
+        let tag = format!("a{} ", self.tag);
+        let mut message = b"From: peer@peer.test\r\nSubject: Appended\r\n\r\n".to_vec();
+        while message.len() + 72 <= 1024 * 1024 { message.extend_from_slice(b"A line of a synthetic message that a member's client keeps for them.\r\n"); }
+        self.stream.write_all(format!("{tag}APPEND {folder} {{{}}}\r\n", message.len()).as_bytes()).await?;
+        self.stream.flush().await?;
+        self.until(|line| line.starts_with('+')).await?;
+        for piece in message.chunks(64 * 1024) {
+            self.stream.write_all(piece).await?;
+            self.stream.flush().await?;
+            tokio::time::sleep(pause).await;
+        }
+        self.stream.write_all(b"\r\n").await?;
+        self.stream.flush().await?;
+        if self.until(|line| line.starts_with(&tag)).await?.starts_with(&format!("{tag}OK")) { Ok(()) } else { Err(other("the store did not keep the message")) }
+    }
+    /// The next line that is the one waited for. A goodbye or a closed connection is an error.
+    #[cfg(test)]
+    async fn until(&mut self, wanted: impl Fn(&str) -> bool) -> io::Result<String> {
+        loop {
+            let mut line = String::new();
+            if self.stream.read_line(&mut line).await? == 0 || line.starts_with("* BYE") { return Err(other("the store closed the session")) }
+            if wanted(&line) { return Ok(line) }
+        }
+    }
+
     /// Whether the store ends this session within the time given: it says goodbye or closes the connection.
     pub async fn ended(&mut self, within: Duration) -> bool {
         let closed = async {

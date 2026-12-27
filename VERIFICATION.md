@@ -317,6 +317,21 @@ Run locally on Linux AMD64 on the joined tree (`f3bafe0`; after it only the PRD 
 
 `tests/run.sh` requires 37 hosting tests, and one more over HTTP with the suite's Authorization service. The `engine` job's limit is 90 minutes instead of 60: the runs of the single branches took 31 to 37 minutes, each with the cases of one piece.
 
+## Engine A: limits, sign-in methods, names, full lists and working sessions (PRD 0093, piece 8c-25, 2026-12-27)
+
+Test code only, on the branch `feat/0093-limits`; no product change. Linux AMD64.
+
+**Run and passed** (`bash tests/engine-render.sh` and `bash tests/engine.sh`), with the pinned Postfix and Dovecot, the rendered two-organization revision without its four filter lines, and one client on a shared loopback interface:
+
+- *E-21.* From one address within one minute: 100 recipients of a message, then `452`; 600 recipients, then `450 too many recipients`; 120 messages, then `450 too much mail`; 60 connections, then `421 too many connections`. A minute later the address is served again. A message announced at 26,214,400 bytes is begun, one byte more is `552`; an unannounced one over the limit is `552` after it was sent, and nothing of it is in the mailbox. Ten sessions of one member at the store, then `NO [LIMIT]`, and one more when one has ended. The limits are read from the rendered files.
+- *E-19.* 14 methods, all the store's inventory knows but PLAIN, each asked for at both listeners inside TLS: `535` at the transport, `NO` at the store; only PLAIN is offered. Without TLS the submission port offers none and answers a correct credential with `530`.
+- *E-27.* `tools/engine/names.py` with its self-tests. It found one name outside `.test`, `mail.example.org` in a self-test, now changed.
+- A unit test: the three full lists of ordinary entries (10,000, 10,000 and 1,000) render within the programs' limits.
+
+**Written and not run:** the live cases in `tests/engine-a.sh`: 500 deliveries with the three lists full (E-14; the budget of 180 seconds is provisional until this has run), and a revocation and a disabled mailbox while one session fetches and one appends (E-16). They compile.
+
+**Not shown:** E-19 and E-21 in the deployed harness or on K3s; `tests/compat.sh` was not run for this piece, which changes nothing it covers.
+
 ## Engine A: the acceptance rows shown without the live harness (PRD 0093, order step 8, piece 8c-13, 2026-12-26)
 
 Checks, the release script and documents, on the branch `feat/0093-static` from `feat/0093-integration` at `c6408b1`. Linux AMD64 only. **No workload was started for this, the Engine A harness (`tests/engine-a.sh`) was not run, and no row of [PRD 0093](prds/Todo/0093-mail-hosting-engines.md) is closed.** Mail's code, the agent, the lock, the definitions and the migrations are unchanged. Each row was first read for what was already checked; what follows is only what was added.

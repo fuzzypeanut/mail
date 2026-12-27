@@ -57,6 +57,9 @@ tool definitions.py check /mail
 # E-34: no file of the repository but the lock names an image of an engine program otherwise than the lock gives it,
 # apart from the listed refusal cases (tools/engine/refusal-cases.json).
 tool images.py sources /mail
+# E-27: no file of the engine's tests, fixtures, examples and definitions names a mail domain outside .test.
+tool test_names.py
+tool names.py check /mail
 
 # E-1: with no engine selected, neither definition holds a workload.
 docker compose -f "$definitions/compose.yaml" config --services | nothing

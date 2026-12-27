@@ -8,7 +8,7 @@
 # src/engine/a/render (docker build --target test .) hold those trees byte for byte to what the renderer writes, so a
 # tree that passes here is what Mail renders for those settings.
 #
-# Mail is taken in one check only ("Bound" below), by the transport and the store on a loopback interface, and the
+# Mail is taken in two checks only ("Bound" and "Limits" below), by the transport and the store on a loopback interface, and the
 # filter is started alone for the lookups. Otherwise no program is started: each program's own checker reads the tree at the path the deployment definitions mount
 # (/revision/current/<program>), in the pinned image, as the user and with the capabilities of the hardening profile
 # (deploy/engine-a/hardening.json), with a read-only root file system and no network at all: nothing is published and
@@ -34,6 +34,8 @@
 #             organization's new mailbox gets its address, and the store comes back. The message is returned and is
 #             in no mailbox; the internal form of an address is refused from outside and from a signed-in member
 #             (PRD 0093, piece 8c-21, review of pull request 56). This is the one check here in which mail is taken.
+#   Limits    the same two programs and one client address: each limit of the rendered revision is exceeded by one, and
+#             each sign-in method but PLAIN is tried and refused (E-21, E-19; tests/engine-a/limits.py)
 #   Lookups   the filter itself, started alone on a loopback interface with the harness's test resolver beside it: a
 #             zone whose lookups the resolver fails is scored, the loss of the resolver defers every message, and
 #             the filter decides as before when the resolver is back
@@ -331,11 +333,14 @@ store_up() {
     -v "$bd/store:/revision/current:ro" -v "$run-mail:/srv/vmail" -v "$work/secrets/tls:/secrets/tls:ro" --entrypoint /dovecot/sbin/dovecot "$dovecot" \
     -F -c /revision/current/dovecot/dovecot.conf >/dev/null
 }
-docker run -d --rm "${shared[@]}" --name "$run-postfix" --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
-  --tmpfs /var/lib/postfix:size=32m,mode=0700,uid=995,gid=995 --tmpfs /var/spool/postfix:size=64m --tmpfs /revision:size=16m \
-  -v "$bd:/bound:ro" -v "$work/secrets/tls:/secrets/tls:ro" "$postfix" sh -euc '
-    mkdir -p /revision/current && cp -r /bound/first/postfix /revision/current/postfix && chmod -R go-w /revision/current/postfix
-    exec postfix -c /revision/current/postfix start-fg' >/dev/null
+transport_up() {
+  docker run -d --rm "${shared[@]}" --name "$run-postfix" --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
+    --tmpfs /var/lib/postfix:size=32m,mode=0700,uid=995,gid=995 --tmpfs /var/spool/postfix:size=64m --tmpfs /revision:size=16m \
+    -v "$bd:/bound:ro" -v "$work/secrets/tls:/secrets/tls:ro" "$postfix" sh -euc '
+      mkdir -p /revision/current && cp -r /bound/first/postfix /revision/current/postfix && chmod -R go-w /revision/current/postfix
+      exec postfix -c /revision/current/postfix start-fg' >/dev/null
+}
+transport_up
 store_up
 # One session: bound PORT SENDER SUBJECT RECIPIENT... [--auth USER PASSWORD], the transport's answers one to a line.
 bound() {
@@ -451,6 +456,41 @@ sleep 2
 docker rm -f "$run-postfix" "$run-dovecot" "$run-loopback" >/dev/null
 docker volume rm "$run-mail" >/dev/null
 echo "PASS bound: the pinned transport renamed every recipient to its mailbox's internal address when it took the message, and the store filed by the recipient's own lists; 2 messages taken for a mailbox while the store was away were returned when the mailbox was gone and another organization's new mailbox had its address (the store refused the identifier), and are in no mailbox; the new holder got only mail sent afterwards; a hosted address that names no mailbox was returned by the transport without asking the store; the internal form was refused as a recipient, a sender and a sign-in, from outside and from a signed-in member (without the filter: its four lines taken out of main.cf)"
+# ---- Limits (PRD 0093, E-21) and excluded sign-in methods (E-19): tests/engine-a/limits.py against the pinned
+# transport and store with the two-organizations revision. The two and the client share one loopback interface and have
+# no other network. As in the bound check, the four lines that name the filter are taken out of main.cf and nothing
+# else differs. What each limit is, the client is told from the rendered files; the methods it tries are the ones the
+# pinned store's inventory holds. About four minutes, most of it waiting for the transport's minute.
+limit_of() { sed -n "s/^$2 = //p" "$first/$1"; }
+grep -q '^smtpd_client_event_limit_exceptions = ' "$first/postfix/main.cf" && ! limit_of postfix/main.cf smtpd_client_event_limit_exceptions | grep -q '127\.' \
+  || fail "limits: the revision does not say that the loopback address, from which this client comes, is counted"
+methods=$(sed -n 's/.*"kind": "sasl-mechanism", "id": "\([A-Z0-9-]*\)".*/\1/p' parity/inventory/dovecot.json | grep -v -x PLAIN | tr '\n' ' ')
+read -r member credential _ < <(grep -v -e '^#' -e '^[[:space:]]*$' "$fixtures/two-organizations/accounts.txt")
+rm -rf "$bd/store/dovecot" && cp -r "$first/dovecot" "$bd/store/dovecot" && chmod -R a+rX "$bd"
+docker volume create "$run-mail" >/dev/null
+docker run --rm --network none --user 0:0 -v "$run-mail:/srv/vmail" "$python" chown 1000:1000 /srv/vmail
+docker run -d --rm --platform "$platform" --name "$run-loopback" --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --add-host dovecot:127.0.0.1 --add-host postfix:127.0.0.1 "$python" sleep 900 >/dev/null
+store_up
+transport_up
+limits() {
+  docker run --rm "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine-a:/harness:ro" \
+    -e TARGET_SMTP_HOST=127.0.0.1 -e TARGET_SMTP_PORT=2525 -e TARGET_SUBMISSION_HOST=127.0.0.1 -e TARGET_SUBMISSION_PORT=2587 -e TARGET_IMAP_HOST=127.0.0.1 -e TARGET_IMAPS_PORT=10993 \
+    -e "MEMBER=$member" -e "MEMBER_CREDENTIAL=$credential" -e "TRIED_METHODS=$methods" -e "LIMIT_SIGN_INS=$(limit_of postfix/main.cf smtpd_client_auth_rate_limit)" \
+    -e "LIMIT_CONNECTIONS=$(limit_of postfix/main.cf smtpd_client_connection_rate_limit)" -e "LIMIT_MESSAGES=$(limit_of postfix/main.cf smtpd_client_message_rate_limit)" \
+    -e "LIMIT_RECIPIENTS=$(limit_of postfix/main.cf smtpd_client_recipient_rate_limit)" -e "LIMIT_PER_MESSAGE=$(limit_of postfix/main.cf smtpd_recipient_limit)" \
+    -e "LIMIT_SIZE=$(limit_of postfix/main.cf message_size_limit)" -e "LIMIT_SESSIONS=$(limit_of dovecot/dovecot.conf mail_max_userip_connections)" \
+    "$python" python -I -B /harness/limits.py "$1" >"$work/limits-$1.txt" 2>&1 \
+    || { cat "$work/limits-$1.txt" >&2; transport_log | tail -20 >&2; docker logs "$run-dovecot" 2>&1 | tail -20 >&2; fail "limits: the case $1 does not hold"; }
+}
+for _ in $(seq 60); do bound 2525 billing@peer.test limits-ready "$member" 2>/dev/null | grep -q -x 'DATA 250' && break; sleep 1; done
+sleep 61   # the sessions that asked whether it is up are no longer counted
+limits limits
+echo "PASS limits: each limit of the rendered revision was exceeded by one at the pinned transport and store, taken up to it and refused after it: $(grep -c '^HOLDS' "$work/limits-limits.txt") judgements for the recipients of a message, the recipients, messages and connections of an address in a minute, the size of a message and the sessions of a member (E-21; the count of sign-ins is tests/engine-a/budget.py)"
+limits methods
+echo "PASS sign-in methods: the pinned transport and store offer PLAIN alone, inside TLS alone, and refuse the $(wc -w <<<"$methods") other methods the store's inventory knows ($(grep -c '^HOLDS' "$work/limits-methods.txt") judgements; E-19)"
+docker rm -f "$run-postfix" "$run-dovecot" "$run-loopback" >/dev/null
+docker volume rm "$run-mail" >/dev/null
 # ---- Lookups: the loss of the resolver against one domain's failed lookup (PRD 0093, Order, step 8, second review).
 # The pinned filter runs alone with the rendered configuration of the two-organization fixture, in a container with
 # no network but its own loopback interface. The one change to the rendered file is the resolver's address, which
@@ -534,4 +574,4 @@ grep -qx 'Spam is filed in Junk, and the diagnosis says so' tests/engine-a/contr
 docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
 echo "GAP the contract's spam pattern: the pinned filter with the rendered configuration refuses it unscored (action reject, GTUBE at 0, \"Gtube pattern\"), so nothing is filed in Junk and the scenario stays listed as failing"
 echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
-echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network; mail was taken in the bound check only"
+echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network; mail was taken in the bound and limits checks only"
