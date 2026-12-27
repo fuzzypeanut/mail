@@ -4,7 +4,12 @@
 //! the engine is configured from (domains, mailboxes, one credential hash for each mailbox, blocked senders, DKIM key
 //! names, the sensitivity), renders the whole configuration from it for every change (`render`), and puts the
 //! revision in force through the agents (`revision`). Mail's database stays the authority: with a database attached the
-//! adapter starts from what `hosting::held` reads there.
+//! adapter starts from what `hosting::held` reads there, which leaves out a change no engine answered for
+//! (`Model::start`), and no error of that first rendering is answered as a refusal of anybody's change (`started`).
+//!
+//! - An address is told to be free again (`drained`) only when no revision is pending, no mailbox of the model has
+//!   it, the transport runs the revision in force and holds no message at all: the agent counts the queue, not its
+//!   recipients. A delivery is noted for the mailbox that held the address when the message was handed over.
 //!
 //! - A change is answered as active only when all three agents report that their programs run its revision. Otherwise
 //!   it is pending, or it was refused and the revision before is still in force everywhere (`Refusal::Unavailable`).
@@ -102,11 +107,17 @@ impl Model {
     fn addressed(&self, address: &str) -> Option<(&str, MailboxId)> {
         self.organizations.iter().find_map(|(name, own)| own.mailboxes.iter().find(|(_, held)| held.address.as_str() == address).map(|(id, _)| (name.as_str(), *id)))
     }
+    /// Who holds each of these addresses now: the address, its organization and its mailbox. Taken before a message is
+    /// handed over, so that its deliveries are noted for whoever held the address then (`EngineA::recorded`).
+    fn owners(&self, recipients: impl Iterator<Item = impl AsRef<str>>) -> Vec<(String, String, MailboxId)> {
+        recipients.filter_map(|recipient| self.addressed(recipient.as_ref()).map(|(organization, mailbox)| (recipient.as_ref().to_owned(), organization.to_owned(), mailbox))).collect()
+    }
     /// Everything Mail's tables hold that a revision is rendered from: the server's sensitivity and blocked senders,
     /// and each organization's domains with their DKIM key names, mailboxes, credential hashes and blocked senders.
     /// What the adapter starts from, so that a restart of Mail renders the revision that was in force.
-    async fn read(db: &PgPool, ledger: &mut Ledger<Vec<String>>) -> Result<Model, Refusal> {
-        let all = hosting::held(db).await.map_err(|_| Refusal::Unavailable)?;
+    /// `asked`: with the unsettled changes the engine was asked for (`hosting::held`).
+    async fn read(db: &PgPool, ledger: &mut Ledger<Vec<String>>, asked: bool) -> Result<Model, Refusal> {
+        let all = hosting::held(db, asked).await.map_err(|_| Refusal::Unavailable)?;
         let entries = |list: Vec<String>| list.iter().map(|entry| Entry::parse(entry)).collect::<Result<Vec<_>, _>>().map_err(|_| Refusal::Unavailable);
         let mut model = Model { sensitivity: all.sensitivity, blocked: entries(all.blocked)?, organizations: BTreeMap::new() };
         // The server's values that are read here include its changes that Mail committed and has no answer for.
@@ -130,6 +141,16 @@ impl Model {
             }
         }
         Ok(model)
+    }
+    /// What the adapter starts from. Mail's tables with every unsettled change the engine was asked for, which is what
+    /// an engine that applied one runs, so a start makes no revision and applies nothing twice. If that does not
+    /// render, one of those changes is the reason (the engine was asked, refused, and Mail died before it recorded
+    /// the refusal), and nobody can say here whose: the adapter starts from the tables without any of them, a state
+    /// the engine acknowledged, and the reconciler asks for each by itself, so the refusal is that change's own.
+    async fn start(db: &PgPool, ledger: &mut Ledger<Vec<String>>, deployment: &render::Deployment, limits: Limits) -> Result<Model, Refusal> {
+        let whole = Model::read(db, &mut Ledger::default(), true).await;
+        let renders = whole.is_ok_and(|model| model.settings(deployment, limits).and_then(|settings| render::render(&settings)).is_ok());
+        Model::read(db, ledger, renders).await
     }
     fn settings(&self, deployment: &render::Deployment, limits: Limits) -> Result<render::Settings, RenderError> {
         let organizations = self.organizations.iter().map(|(name, own)| Ok(render::Organization {
@@ -204,7 +225,7 @@ pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
 /// renders it at its start.
 #[cfg(test)]
 pub(crate) async fn rendered_from(db: &PgPool, deployment: &render::Deployment, limits: Limits, organizations: &[&str]) -> Result<render::Revision, Refusal> {
-    let mut model = Model::read(db, &mut Ledger::default()).await?;
+    let mut model = Model::start(db, &mut Ledger::default(), deployment, limits).await?;
     model.organizations.retain(|name, _| organizations.contains(&name.as_str()));
     render::render(&model.settings(deployment, limits).map_err(refused)?).map_err(refused)
 }
@@ -216,6 +237,24 @@ pub(crate) async fn rendered_from(db: &PgPool, deployment: &render::Deployment, 
 /// put in force stays "unavailable" or "deferred": an agent that was not reached, an answer that did not come, a
 /// program that did not load the revision and went back, a rollout that stopped part-way.
 fn definite(alone: bool, withdrawing: bool) -> bool { alone && !withdrawing }
+
+/// The revision of a model that no call changed: what Mail's tables hold when the adapter starts, or the model kept
+/// with a pending revision. If it does not render, that is nobody's change: the call that happens to come first, of
+/// whatever organization, is not answered with a refusal of its own change (which Mail would take back), only that
+/// the engine can not be used. What the adapter starts from holds no change that an engine did not render before
+/// (`Model::start`).
+fn started(model: &Model, deployment: &render::Deployment, limits: Limits) -> Result<render::Revision, Refusal> {
+    let rendered = model.settings(deployment, limits).and_then(|settings| render::render(&settings));
+    if rendered.is_err() { eprintln!("engine a: what Mail's tables hold for mail hosting does not render; no change is refused for it") }
+    rendered.map_err(|_| Refusal::Unavailable)
+}
+
+/// For tests without an engine: what the adapter answers the first call after its start when Mail's tables hold these
+/// blocked senders of the server, or None when they render.
+#[cfg(test)]
+pub(crate) fn start_refusal(blocked: &[Entry], deployment: &render::Deployment, limits: Limits) -> Option<Refusal> {
+    started(&Model { sensitivity: Sensitivity::Medium, blocked: blocked.to_vec(), organizations: BTreeMap::new() }, deployment, limits).err()
+}
 
 /// For the tests: a text in a rendered file, and what replaces it, that Mail's reader of the allow-list passes and the
 /// pinned Dovecot's checker refuses ("Invalid boolean value").
@@ -295,7 +334,7 @@ impl EngineA {
 
     async fn load(&self, ledger: &mut Ledger<Vec<String>>) -> Result<Model, Refusal> {
         let Some(db) = self.source.get() else { return Ok(Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }) };
-        Model::read(db, ledger).await
+        Model::start(db, ledger, &self.binding.deployment, self.limits).await
     }
 
 
@@ -309,7 +348,7 @@ impl EngineA {
             if self.binding.switch(number, &hash, false).await != Applied::Active {
                 // An agent that was stopped in between may not hold the revision any more: Mail pushes it again. The
                 // model that renders to it is the one kept with it.
-                let rendered = render::render(&inner.model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
+                let rendered = started(&inner.model, &self.binding.deployment, self.limits)?;
                 if rendered.hash() != hash || self.binding.resume(number, &rendered).await != Applied::Active { return Err(Refusal::Deferred) }
             }
             self.settled(inner, number, hash).await;
@@ -321,7 +360,7 @@ impl EngineA {
         inner.number = states.iter().flat_map(|state| state.loaded.iter().chain(&state.current).chain(&state.staged)).map(|named| named.revision).max().unwrap_or(0).max(inner.number);
         let model = self.load(&mut inner.ledger).await?;
         self.noticed(inner);
-        let rendered = render::render(&model.settings(&self.binding.deployment, self.limits).map_err(refused)?).map_err(refused)?;
+        let rendered = started(&model, &self.binding.deployment, self.limits)?;
         let hash = rendered.hash();
         let running = states[0].loaded.clone().filter(|loaded| loaded.hash == hash && states.iter().all(|state| revision::runs(state, loaded.revision, &hash)));
         match running {
@@ -648,10 +687,18 @@ impl EngineA {
     }
 
     /// Notes the accepted deliveries of a message for the mailboxes they belong to, under the lock, after the session.
-    fn recorded(inner: &mut Inner, token: Uuid, revision: u64, receipt: &Receipt) {
+    /// `owners` is who held each address before the message was handed over (`Model::owners`): a delivery is noted
+    /// for that organization and mailbox, and only if they still hold the address now. The session takes up to a
+    /// minute with the lock released, and an address that changed hands meanwhile belongs to nobody this adapter
+    /// could name for certain, so nothing is noted for it and no organization can ask about it.
+    fn recorded(inner: &mut Inner, token: Uuid, revision: u64, owners: &[(String, String, MailboxId)], receipt: &Receipt) {
+        Self::noted(&inner.model, &mut inner.deliveries, token, revision, owners, receipt)
+    }
+    fn noted(model: &Model, deliveries: &mut BTreeMap<DeliveryId, Delivered>, token: Uuid, revision: u64, owners: &[(String, String, MailboxId)], receipt: &Receipt) {
         for recipient in receipt.recipients.iter().filter(|recipient| recipient.outcome == Accepted::Accepted) {
-            let Some((organization, mailbox)) = inner.model.addressed(&recipient.recipient).map(|(organization, mailbox)| (organization.to_owned(), mailbox)) else { continue };
-            for id in &recipient.deliveries { inner.deliveries.insert(*id, Delivered { organization: organization.clone(), mailbox, address: recipient.recipient.clone(), token, revision }); }
+            let Some((_, organization, mailbox)) = owners.iter().find(|(address, _, _)| *address == recipient.recipient) else { continue };
+            if model.addressed(&recipient.recipient) != Some((organization.as_str(), *mailbox)) { continue }
+            for id in &recipient.deliveries { deliveries.insert(*id, Delivered { organization: organization.clone(), mailbox: *mailbox, address: recipient.recipient.clone(), token, revision }); }
         }
     }
 }
@@ -773,13 +820,13 @@ impl Engine for EngineA {
 
     fn receive<'a>(&'a self, mail: &'a Inbound) -> Asked<'a, Receipt> {
         Box::pin(async move {
-            let revision = {
+            let (revision, owners) = {
                 let mut inner = self.inner.lock().await;
                 self.ready(&mut inner, false).await?;
-                inner.active.as_ref().map_or(0, |(number, _)| *number)
+                (inner.active.as_ref().map_or(0, |(number, _)| *number), inner.model.owners(mail.recipients.iter()))
             };
             let (token, receipt) = self.hand_over(None, mail.sender.as_deref(), &mail.recipients, &mail.message).await?;
-            Self::recorded(&mut *self.inner.lock().await, token, revision, &receipt);
+            Self::recorded(&mut *self.inner.lock().await, token, revision, &owners, &receipt);
             Ok(receipt)
         })
     }
@@ -787,17 +834,17 @@ impl Engine for EngineA {
     fn submit<'a>(&'a self, who: &'a Checked, mail: &'a Outbound) -> Asked<'a, Receipt> {
         Box::pin(async move {
             let Some(keys) = &self.keys else { return Err(Refusal::Unsupported) };
-            let (user, revision) = {
+            let (user, revision, owners) = {
                 let mut inner = self.inner.lock().await;
                 self.ready(&mut inner, false).await?;
                 let held = inner.model.held(who, mail.mailbox)?;
                 if held.disabled { return Err(Refusal::Disabled) }
-                (held.address.as_str().to_owned(), inner.active.as_ref().map_or(0, |(number, _)| *number))
+                (held.address.as_str().to_owned(), inner.active.as_ref().map_or(0, |(number, _)| *number), inner.model.owners(mail.recipients.iter().map(Address::as_str)))
             };
             let secret = keys.secret(who.organization(), mail.mailbox).await.ok_or(Refusal::Unavailable)?;
             let recipients: Vec<String> = mail.recipients.iter().map(|recipient| recipient.as_str().to_owned()).collect();
             let (token, receipt) = self.hand_over(Some((&user, &secret)), Some(mail.sender.as_str()), &recipients, &mail.message).await?;
-            Self::recorded(&mut *self.inner.lock().await, token, revision, &receipt);
+            Self::recorded(&mut *self.inner.lock().await, token, revision, &owners, &receipt);
             Ok(receipt)
         })
     }
@@ -833,11 +880,29 @@ impl Engine for EngineA {
 
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> { Box::pin(self.status_now(reach)) }
 
+    /// The transport keeps a queued message under the address it accepted it for, and its agent counts the queue as a
+    /// whole. So the address is free only when no mailbox holds it in the revision that is in force everywhere, the
+    /// transport itself runs that revision (it refuses the address), and its queue is empty: then nothing it accepted
+    /// for the address is left. Provisional: any queued message, for whomever, keeps every such address taken.
+    fn drained<'a>(&'a self, _who: &'a Checked, address: &'a Address) -> Asked<'a, bool> {
+        Box::pin(async move {
+            let mut inner = self.inner.lock().await;
+            self.ready(&mut inner, false).await?;
+            let Some((number, hash)) = inner.active.clone().filter(|_| inner.pending.is_none()) else { return Ok(false) };
+            if inner.model.addressed(address.as_str()).is_some() { return Ok(false) }
+            let answer = self.binding.ask(Program::Postfix, &Request::Queue {}, Duration::from_secs(20)).await.filter(|answer| answer.refused.is_none()).ok_or(Refusal::Unavailable)?;
+            Ok(revision::runs(&answer.state, number, &hash) && answer.queued == Some(0))
+        })
+    }
+
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         Box::pin(async move {
             let (mailbox, address, token, revision, lists) = {
                 let inner = self.inner.lock().await;
                 let found = inner.deliveries.get(&delivery).filter(|found| found.organization == who.organization()).ok_or(Refusal::NotFound)?;
+                // The mailbox the delivery was accepted for, and no other: one that was removed since is not found,
+                // whoever holds its address now, and the lists read below are those of that mailbox and its organization.
+                if !inner.model.held(who, found.mailbox).is_ok_and(|held| held.address.as_str() == found.address) { return Err(Refusal::NotFound) }
                 let own = inner.model.organizations.get(who.organization());
                 let text = |entries: &[Entry]| entries.iter().map(|entry| entry.as_str().to_owned()).collect::<Vec<_>>();
                 let lists = blocking::Lists::new(text(&inner.model.blocked), own.map(|own| text(&own.blocked)).unwrap_or_default(),

@@ -1385,8 +1385,8 @@ const STOPPED: Option<crate::hosting::Refused> = Some(crate::hosting::Refused::B
 /// database. The adapter before is dropped (it renews nothing any more) just before the new one is first used, or just
 /// after, so the programs still run under the lease they hold: a restart of Mail within the 5 seconds of a lease.
 ///   - before the intent is committed: nothing is left, in Mail or in the engine;
-///   - after the intent is committed and before the engine is asked: the new adapter renders the change from Mail's
-///     tables, and its answer to the replay is that revision;
+///   - after the intent is committed and before the engine is asked: the new adapter starts from Mail's tables
+///     without the change, which the engine never heard of (piece 8c-21), and the replay makes its revision;
 ///   - after the engine applied it and before Mail knew: the new adapter finds the engine running what the tables say
 ///     and makes no revision; the replay is answered with the one in force;
 ///   - Mail's commit of the engine's answer fails: the same adapter answers the replay as the repetition it is.
@@ -1443,7 +1443,8 @@ async fn an_organizations_intent_is_replayed_once_after_mail_stopped_at_each_ste
         assert_eq!(running(&first.binding).await, start, "the engine was told of a change before Mail asked it");
         (start, format!("{refused:?}"))
     };
-    // The second life: the adapter starts from Mail's tables, which hold the change, and the reconciler replays it.
+    // The second life: the adapter starts from Mail's tables without the change nobody asked the engine for, and the
+    // reconciler replays it.
     let second = adapter();
     let committed = {
         let hosting = Hosting::new(&db, Some(&*second), &sealer);
@@ -2101,6 +2102,117 @@ async fn a_change_that_a_programs_checker_refuses_is_taken_back_and_holds_nothin
 // programs do. A program that is stopped takes nothing, and that is not the setting at work: what the three agents
 // report (running under a lease, and how often the lease lapsed) is sampled beside the probe and reported apart,
 // and a case passes only if mail of the blocked sender was seen filed in Junk by a store that ran.
+
+/// Review of pull request 56, first finding (piece 8c-21), against the real programs. The transport takes a message
+/// for a mailbox while the store is off the test network, and keeps it, under the address. The store comes back; before
+/// the transport tries again the mailbox is retired (its credential revoked, the mailbox and its domain removed), and
+/// another organization adds the domain. That organization is refused the address for as long as the transport holds
+/// anything, as it would be for an address in use. Once the transport's queue is empty (it found nobody at the address
+/// and returned the message) the address is free; the new mailbox holds nothing of the old message, the new
+/// organization can not ask about the old delivery, and mail from then on is the new holder's.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_its_address() {
+    const ADDRESS: &str = "olivia@reuse.test";
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    prepared(&engine).await;
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let (first_who, second_who) = (Admitted::synthetic("org-reuse-first", Uuid::new_v4()), Admitted::synthetic("org-reuse-second", Uuid::new_v4()));
+    let first = side(&hosting, &db, &sealer, &first_who, "org-reuse-first", "reuse.test", ADDRESS).await;
+    let queued = || async { engine.binding.ask(Program::Postfix, &Request::Queue {}, Duration::from_secs(20)).await.and_then(|answer| answer.queued) };
+    // Every change of an organization in force, however long the engine takes to confirm it.
+    let settled = |who: &'static str| { let (hosting, db) = (&hosting, &db); async move {
+        let waited = Instant::now();
+        loop {
+            let _ = hosting.reconcile_of(who).await;
+            let open: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_intent WHERE organization=$1 AND state='pending') + (SELECT count(*) FROM hosting_revision WHERE organization=$1 AND state IN ('target','pending'))
+                + (SELECT count(*) FROM hosted_credential WHERE organization=$1 AND revoked_at IS NOT NULL AND confirmed_at IS NULL)").bind(who).fetch_one(db).await.expect("Mail's record");
+            if open == 0 { return }
+            assert!(waited.elapsed() < Duration::from_secs(180), "{who}: {open} changes are not in force");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    } };
+    let whole = |what: &'static str| { let (engine, who) = (&engine, &first_who); async move {
+        let waited = Instant::now();
+        loop {
+            if engine.status(Reach::Organization(who.proof())).await.is_ok_and(|status| in_force(&status, status.active_revision)) { return }
+            assert!(waited.elapsed() < Duration::from_secs(180), "{what}: the engine is not whole");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    } };
+
+    // The store is away. The transport takes the message and keeps it.
+    asked("partition-store").await;
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![ADDRESS.into()], message: message("peer@peer.test", "For the first holder of the address") }).await
+        .expect("the transport takes mail while the store is away");
+    assert!(receipt.recipients.len() == 1 && receipt.recipients[0].outcome == Accepted::Accepted && receipt.recipients[0].deliveries.len() == 1, "{receipt:?}");
+    let old = receipt.recipients[0].deliveries[0];
+    hosting.delivery_record(first.mailbox, old, None).await.expect("the delivery is recorded for the mailbox that holds the address");
+    asked("heal-store").await;
+    whole("after the store came back").await;
+    let waiting = queued().await.expect("the transport's queue is counted");
+    assert!(waiting >= 1, "the message did not wait in the transport, so this case shows nothing");
+    assert_eq!(filed(&engine, ADDRESS, &first.secret, old, Duration::ZERO).await, None, "the message was delivered before the mailbox was retired, so this case shows nothing");
+
+    // The mailbox is retired and the domain changes hands, before the transport tries again.
+    let _ = hosting.credential_revoke(&first_who, first.mailbox.0, first.credential.0).await.expect("the revocation is recorded");
+    settled("org-reuse-first").await;
+    let _ = hosting.mailbox_remove(&first_who, first.mailbox.0).await.expect("the removal is recorded");
+    settled("org-reuse-first").await;
+    let _ = hosting.domain_remove(&first_who, "reuse.test").await.expect("the domain's removal is recorded");
+    settled("org-reuse-first").await;
+    let account = member(&db, "org-reuse-second").await;
+    let _ = hosting.domain_add(&second_who, "reuse.test").await.expect("the domain, for the second organization");
+    let _ = hosting.domain_verify(&second_who, &DnsProof::synthetic("reuse.test")).await.expect("verified");
+    settled("org-reuse-second").await;
+    // The address is taken while the transport holds anything.
+    let held = queued().await.expect("the transport's queue is counted");
+    assert!(held >= 1, "the transport delivered or returned the message by itself before the address was asked for, so this case shows nothing");
+    refused_as!("the address of the removed mailbox, for the second organization", hosting.mailbox_create(&second_who, ADDRESS, account).await, Refused::Because(Refusal::Conflict));
+    assert_eq!(hosting.mailboxes(&second_who).await.expect("the mailboxes").len(), 0);
+
+    // The transport tries again: nobody holds the address, and the message goes back to its sender. Then the address is free.
+    let waited = Instant::now();
+    let (mut refusals, mut tries) = (0, 0);
+    let (new, created) = loop {
+        asked("flush-transport").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tries += 1;
+        match hosting.mailbox_create(&second_who, ADDRESS, account).await {
+            Ok(made) => break made,
+            Err(Refused::Because(Refusal::Conflict)) => refusals += 1,
+            // The engine is busy with something else for a moment.
+            Err(Refused::Because(Refusal::Deferred | Refusal::Unavailable)) => {}
+            Err(other) => panic!("the address of the removed mailbox: {other:?}"),
+        }
+        assert!(waited.elapsed() < Duration::from_secs(240), "the address was not free again although the transport was asked to try {tries} times: {:?} queued", queued().await);
+    };
+    assert_ne!(new, first.mailbox);
+    settled("org-reuse-second").await;
+    let issued = hosting.credential_issue(&second_who, new.0).await.expect("a credential for the new mailbox");
+    settled("org-reuse-second").await;
+    let secret = sealer.open(&issued.sealed, "org-reuse-second", account, new.0).expect("the sealed credential opens");
+    // The new holder has nothing of the old message, now or a little later, and can not ask about it.
+    assert_eq!(filed(&engine, ADDRESS, &secret, old, Duration::from_secs(10)).await, None, "mail accepted for the first holder was delivered to the new holder of the address");
+    let mut imap = signed_in(&engine, ADDRESS, &secret).await.expect("the new holder signs in");
+    assert_eq!(tokens(&mut imap).await, Vec::new(), "the new mailbox is not empty");
+    refused_as!("the old delivery, for the second organization", hosting.diagnose(&second_who, old.0).await, Refused::Because(Refusal::NotFound));
+    // The first holder's credential opens nothing.
+    assert!(signed_in(&engine, ADDRESS, &first.secret).await.is_none(), "the first holder's credential opens the new mailbox");
+    // Mail from here on is the new holder's.
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![ADDRESS.into()], message: message("peer@peer.test", "For the new holder of the address") }).await.expect("the transport is reached");
+    assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
+    let folder = filed(&engine, ADDRESS, &secret, receipt.recipients[0].deliveries[0], Duration::from_secs(60)).await;
+    assert_eq!(folder, Some(Folder::Inbox), "mail for the new holder was not delivered");
+    assert_eq!(tokens(&mut imap).await.len(), 1);
+    keeping.abort();
+    result("address-reuse", &json!({"queuedWhenTheStoreCameBack": waiting, "queuedWhenTheAddressWasRefused": held, "refusedAfterwards": refusals, "askedUntilFree": tries,
+        "freeAfterMs": waited.elapsed().as_millis() as u64, "newMailboxCreated": format!("{:?}", created.state), "oldMessageInTheNewMailbox": false}));
+}
 
 /// What came of one probe: the transport took the message (with the token that marks it), refused it, answered
 /// with a temporary error, or gave no answer in 30 seconds.

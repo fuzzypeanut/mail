@@ -50,6 +50,7 @@ async fn snapshot(db: &PgPool, organization: &str) -> String {
         UNION ALL SELECT 'delivery' || to_jsonb(t)::text FROM hosted_delivery t WHERE organization=$1
         UNION ALL SELECT 'blocked' || to_jsonb(t)::text FROM hosted_blocked_organization t WHERE organization=$1
         UNION ALL SELECT 'personal' || to_jsonb(t)::text FROM hosted_blocked_personal t WHERE organization=$1
+        UNION ALL SELECT 'grant' || to_jsonb(t)::text FROM hosting_dkim_grant t WHERE organization=$1
         UNION ALL SELECT 'audit' || to_jsonb(t)::text FROM mail_audit t WHERE organization=$1) s").bind(organization).fetch_one(db).await.expect("a snapshot")
 }
 /// Every row Mail holds for the organization's hosting, and every audit record, as text.
@@ -154,7 +155,9 @@ struct Lagging { inner: Double, sized: AtomicBool, sessions: AtomicU32, pending:
     refuse: std::sync::Mutex<Option<Refusal>>,
     /// The engine does not read in Mail's tables by itself which operations are settled (`relieve` does nothing): a
     /// test that tells it at its own moments what the tables resolve sets this.
-    untold: AtomicBool }
+    untold: AtomicBool,
+    /// How often the engine was asked whether an address is free of mail (`Engine::drained`).
+    drains: AtomicU64 }
 /// Whether Engine A's renderer refuses these blocked senders because the script made from them is larger than the store
 /// takes (`render::SCRIPT_BYTES`): the one case its adapter answers as too large. They are rendered as the server's
 /// list; an organization's list is written by the same code.
@@ -185,7 +188,7 @@ fn content(revision: u64) -> String { crate::engine::double::hash_of(revision) }
 impl Lagging {
     fn new() -> Lagging {
         Lagging { inner: Double::new(), sized: AtomicBool::new(false), sessions: AtomicU32::new(0), pending: AtomicBool::new(false), held: AtomicU64::new(0), deaf: AtomicBool::new(false), down: AtomicBool::new(false),
-            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default(), untold: AtomicBool::new(false) }
+            lose: AtomicBool::new(false), asked: AtomicU64::new(0), says: Default::default(), overtaken: Default::default(), witness: None, seen: Default::default(), named: Default::default(), tables: None, refuse: Default::default(), untold: AtomicBool::new(false), drains: AtomicU64::new(0) }
     }
     fn say(&self, generation: Option<(u64, String)>) { *self.says.lock().unwrap() = generation }
     fn is(&self, flag: &AtomicBool) -> bool { flag.load(Ordering::SeqCst) }
@@ -304,6 +307,11 @@ impl Engine for Lagging {
         })
     }
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> { self.inner.diagnose(who, delivery) }
+    fn drained<'a>(&'a self, who: &'a Checked, address: &'a Address) -> Asked<'a, bool> {
+        if self.is(&self.down) { return Box::pin(std::future::ready(Err(Refusal::Unavailable))) }
+        self.drains.fetch_add(1, Ordering::SeqCst);
+        self.inner.drained(who, address)
+    }
 }
 
 #[test]
@@ -849,6 +857,11 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
     let (first_domain, first_mailbox, _) = hosted(&hosting, &first, "olivia").await;
     let (_, second_mailbox, _) = hosted(&hosting, &second, "sam").await;
+    // The names of the keys, each granted to the one domain that names it below, by an administrator of the server
+    // whose audit records are not the ones counted here (piece 8c-21: a name alone is no right to a key).
+    let (key_first, key_second, key_other) = { let tag = tag(); (format!("example-test-{tag}"), format!("second-test-{tag}"), format!("another-key-{tag}")) };
+    let operator = AdmittedServer::synthetic(&format!("org-hosting-operator-{}", tag()), Uuid::new_v4());
+    for (organization, key) in [(&first, &key_first), (&first, &key_other), (&second, &key_second)] { hosting.dkim_grant(&operator, &organization.name, &organization.domain, key).await.expect("the key is granted"); }
     let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
     let (server_list, shared, personal, other) = (list(&["planted-server@blocked-server.test", "blocked-server.test"]), list(&["planted-shared@blocked-organization.test"]),
         list(&["planted-personal@personal.test", "personal.test"]), list(&["planted-second@blocked-second.test"]));
@@ -865,12 +878,12 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     }
     assert_eq!(hosting.blocked_personal_set(&first.who, first_mailbox.0, &(0..=PERSONAL_ENTRIES_MOST).map(|n| format!("p{n}@many.test")).collect::<Vec<_>>()).await, Err(because(Refusal::Invalid)));
     for invalid in ["-key", "Key", "key.pem", "../key", "key\n", ""] { assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some(invalid)).await, Err(because(Refusal::Invalid)), "{invalid:?}"); }
-    assert_eq!(hosting.dkim_set(&first.who, "unknown.example.test", Some("example-test-2026")).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.dkim_set(&first.who, "unknown.example.test", Some(key_first.as_str())).await, Err(because(Refusal::NotFound)));
     assert_eq!(hosting.blocked_personal_set(&first.who, Uuid::new_v4(), &personal).await, Err(because(Refusal::NotFound)));
     // One organization can not read or change another's lists or key names.
     assert_eq!(hosting.blocked_personal_set(&second.who, first_mailbox.0, &other).await, Err(because(Refusal::NotFound)));
     assert_eq!(hosting.blocked_personal(&second.who, first_mailbox.0).await, Err(because(Refusal::NotFound)));
-    assert_eq!(hosting.dkim_set(&second.who, &first.domain, Some("second-test-2026")).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.dkim_set(&second.who, &first.domain, Some(key_second.as_str())).await, Err(because(Refusal::NotFound)));
     assert_eq!(hosting.dkim(&second.who, &first.domain).await, Err(because(Refusal::NotFound)));
     let unable = Double::without(&[Operation::Spam, Operation::BlockedSenders, Operation::Dkim]);
     let refusing = Hosting::new(&db, Some(&unable), &sealer);
@@ -900,7 +913,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
         let change = match step {
             0 => hosting.blocked_organization_set(&first.who, &shared).await.expect("the organization's list is set"),
             1 => hosting.blocked_personal_set(&first.who, first_mailbox.0, &personal).await.expect("the member's list is set"),
-            _ => hosting.dkim_set(&first.who, &first.domain, Some("example-test-2026")).await.expect("the key is named"),
+            _ => hosting.dkim_set(&first.who, &first.domain, Some(key_first.as_str())).await.expect("the key is named"),
         };
         assert_eq!(change.state, RevisionState::Active);
         let revisions = hosting.revisions(&first.who).await.unwrap();
@@ -916,7 +929,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     assert_eq!(hosting.blocked_organization(&second.who).await.as_ref(), Ok(&other));
     assert_eq!(hosting.blocked_personal(&first.who, first_mailbox.0).await.as_ref(), Ok(&personal));
     assert_eq!(hosting.blocked_personal(&second.who, second_mailbox.0).await, Ok(Vec::new()));
-    assert_eq!(hosting.dkim(&first.who, &first.domain).await, Ok(Some("example-test-2026".to_owned())));
+    assert_eq!(hosting.dkim(&first.who, &first.domain).await, Ok(Some(key_first.clone())));
     assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(None));
     let admin = first.who.actor();
     let first_audits = audits(&db, &first.name).await;
@@ -936,7 +949,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
         (listed.revision as i64, "hosting.blocked.server.set".to_owned(), "acknowledged".to_owned(), false, 1)]);
     for organization in [first.name.as_str(), second.name.as_str(), server.organization()] {
         for record in rows(&db, organization, true).await {
-            for planted in ["planted-", "blocked-server.test", "personal.test", "example-test-2026", "high"] { assert!(!record.contains(planted), "an audit record holds a value: {record}"); }
+            for planted in ["planted-", "blocked-server.test", "personal.test", key_first.as_str(), "high"] { assert!(!record.contains(planted), "an audit record holds a value: {record}"); }
         }
     }
     // The schema itself keeps a member's list in the mailbox's own organization.
@@ -950,21 +963,21 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     assert_eq!(refusing.blocked_organization_set(&first.who, &other).await, Err(because(Refusal::Unsupported)));
     assert_eq!(refusing.blocked_personal_set(&first.who, first_mailbox.0, &other).await, Err(because(Refusal::Unsupported)));
     assert_eq!(refusing.dkim_set(&first.who, &first.domain, None).await, Err(because(Refusal::Unsupported)));
-    assert_eq!(refusing.dkim_set(&first.who, &first.domain, Some("another-key-2026")).await, Err(because(Refusal::Unsupported)));
+    assert_eq!(refusing.dkim_set(&first.who, &first.domain, Some(key_other.as_str())).await, Err(because(Refusal::Unsupported)));
     assert_eq!(hosting.blocked_organization(&first.who).await.as_ref(), Ok(&shared));
     assert_eq!(hosting.blocked_personal(&first.who, first_mailbox.0).await.as_ref(), Ok(&personal));
-    assert_eq!(hosting.dkim(&first.who, &first.domain).await, Ok(Some("example-test-2026".to_owned())));
+    assert_eq!(hosting.dkim(&first.who, &first.domain).await, Ok(Some(key_first.clone())));
     let after = hosting.revisions(&first.who).await.unwrap();
     assert_eq!((after.target.as_ref().map(|target| target.revision), after.active.as_ref().map(|active| active.revision)), (Some(7), Some(7)));
     assert_eq!(hash(after), hashes[3], "a refused change is in the content hash");
     assert_eq!(intents(&db, &first.name).await[7..].iter().map(|intent| (intent.0, intent.2.as_str())).collect::<Vec<_>>(), [(8, "refused"), (9, "refused"), (10, "refused"), (11, "refused")]);
     assert_eq!(kept().await, 0, "a refused change left the value it replaced");
-    for record in rows(&db, &first.name, true).await { assert!(!record.contains("another-key-2026") && !record.contains("planted-"), "an audit record holds a value: {record}"); }
+    for record in rows(&db, &first.name, true).await { assert!(!record.contains(key_other.as_str()) && !record.contains("planted-"), "an audit record holds a value: {record}"); }
 
     // The service dies after it committed the name of a key and before the engine hears of it: the intent is replayed,
     // and the engine is asked for it once.
     hosting.breaking(Some(Step::AfterIntent));
-    assert_eq!(hosting.dkim_set(&second.who, &second.domain, Some("second-test-2026")).await, Err(because(Refusal::Unavailable)));
+    assert_eq!(hosting.dkim_set(&second.who, &second.domain, Some(key_second.as_str())).await, Err(because(Refusal::Unavailable)));
     hosting.breaking(None);
     assert_eq!(intents(&db, &second.name).await.last(), Some(&(6, "hosting.dkim.set".to_owned(), "pending".to_owned(), false, 0)));
     assert_eq!(kept().await, 0, "no key was named before, so nothing is kept");
@@ -976,7 +989,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     assert_eq!(hosting.reconcile_of(&second.name).await.map(|reconciled| reconciled.remaining), Ok(0));
     assert_eq!(intents(&db, &second.name).await, told, "the reconciler asked again for a settled change");
     assert_eq!(numbers(hosting.revisions(&second.who).await.unwrap()), (Some(7), None, Some(7)));
-    assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(Some("second-test-2026".to_owned())));
+    assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(Some(key_second.clone())));
     assert_eq!(hosting.dkim_set(&second.who, &second.domain, None).await.map(|change| (change.revision, change.state)), Ok((8, RevisionState::Active)));
     assert_eq!(kept().await, 0);
 
@@ -986,7 +999,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     let limits = render::Limits::new(a::LIMITS).unwrap();
     let entries = |list: &[String]| list.iter().map(|entry| Entry::parse(entry).unwrap()).collect::<Vec<_>>();
     let mut organizations = Vec::new();
-    for (organization, mailbox, local, key, blocked, own) in [(&first, first_mailbox, "olivia", Some("example-test-2026"), &shared, &personal), (&second, second_mailbox, "sam", None, &other, &Vec::new())] {
+    for (organization, mailbox, local, key, blocked, own) in [(&first, first_mailbox, "olivia", Some(key_first.as_str()), &shared, &personal), (&second, second_mailbox, "sam", None, &other, &Vec::new())] {
         let credential: String = sqlx::query_scalar("SELECT hash FROM hosted_credential WHERE organization=$1 AND mailbox_id=$2").bind(&organization.name).bind(mailbox.0).fetch_one(&db).await.unwrap();
         organizations.push(render::Organization { id: render::OrganizationId::parse(&organization.name).unwrap(), blocked: entries(blocked),
             domains: vec![render::HostedDomain { domain: Domain::parse(&organization.domain).unwrap(), state: render::DomainState::Active, dkim: key.map(|key| KeyReference::parse(key).unwrap()) }],
@@ -1003,7 +1016,7 @@ async fn sensitivity_blocked_senders_and_dkim_keys_are_kept_apart_audited_and_re
     assert_eq!((again.hash(), again.files()), (read.hash(), read.files()));
     let text = |path: &str| String::from_utf8_lossy(&read.files()[path]).into_owned();
     assert!(read.files().iter().any(|(path, bytes)| path.starts_with("dovecot/sieve/") && String::from_utf8_lossy(bytes).contains("planted-personal@personal.test")), "the member's list is not rendered");
-    assert!(text("dovecot/sieve/server.sieve").contains("planted-server@blocked-server.test") && text("rspamd/rspamd.conf").contains("example-test-2026"));
+    assert!(text("dovecot/sieve/server.sieve").contains("planted-server@blocked-server.test") && text("rspamd/rspamd.conf").contains(key_first.as_str()));
     // Without those rows the revision is another one: this is what a restart lost before the rows existed.
     let bare = render::render(&render::Settings { deployment: deployment.clone(), limits, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: Vec::new() }).unwrap();
     assert_ne!(read.files().get("rspamd/rspamd.conf"), bare.files().get("rspamd/rspamd.conf"));
@@ -1110,7 +1123,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=17).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
+    assert_eq!(versions, (1..=18).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0015");
 
@@ -1146,7 +1159,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migrations 0016 and 0017 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 to 0018 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -1154,13 +1167,13 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     let added: Vec<String> = sqlx::query_scalar("SELECT table_name::text FROM information_schema.tables WHERE table_schema=$1 AND table_name<>'_sqlx_migrations'
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_intent", "hosting_intent_before", "hosting_organization",
+    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_dkim_grant", "hosting_intent", "hosting_intent_before", "hosting_organization",
         "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
         + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)
         + (SELECT count(*) FROM hosting_server) + (SELECT count(*) FROM hosting_server_blocked) + (SELECT count(*) FROM hosting_server_revision)
         + (SELECT count(*) FROM hosting_server_intent) + (SELECT count(*) FROM hosting_server_intent_before)
-        + (SELECT count(*) FROM hosting_intent) + (SELECT count(*) FROM hosting_intent_before) + (SELECT count(*) FROM hosted_blocked_organization) + (SELECT count(*) FROM hosted_blocked_personal)").fetch_one(&db).await.unwrap();
+        + (SELECT count(*) FROM hosting_dkim_grant) + (SELECT count(*) FROM hosting_intent) + (SELECT count(*) FROM hosting_intent_before) + (SELECT count(*) FROM hosted_blocked_organization) + (SELECT count(*) FROM hosted_blocked_personal)").fetch_one(&db).await.unwrap();
     assert_eq!(filled, 0, "the migration creates no hosting state");
     // The one change to an existing table: audit records gain a revision, and the earlier ones have none.
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mail_audit WHERE revision IS NULL").fetch_one(&db).await.unwrap(), 3);
@@ -1176,6 +1189,21 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.sensitivity.set").bind(actor).execute(&db).await.expect("an intent of the server");
     assert!(sqlx::query(intent).bind(Uuid::new_v4()).bind(2i64).bind("hosting.blocked.server.set").bind(actor).execute(&db).await.is_err(), "two intents for one revision");
     assert!(sqlx::query("INSERT INTO hosting_server_intent_before (id,position,value) VALUES ($1,0,'medium')").bind(Uuid::new_v4()).execute(&db).await.is_err(), "a kept value without its intent");
+    // Migration 0018: a mailbox is drained only once it is removed, and a key is granted to one domain, of the
+    // organization that has the domain.
+    let (domain, other, mailbox) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO hosting_organization (organization) VALUES ('org-first'), ('org-second')").execute(&db).await.expect("organizations");
+    sqlx::query("INSERT INTO hosted_domain (organization,id,name) VALUES ('org-first',$1,'example.test'), ('org-second',$2,'second.test')").bind(domain).bind(other).execute(&db).await.expect("domains");
+    sqlx::query("INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ('org-first',$1,$2,'olivia',$3)").bind(mailbox).bind(domain).bind(actor).execute(&db).await.expect("a mailbox");
+    assert!(sqlx::query("UPDATE hosted_mailbox SET drained_at=clock_timestamp() WHERE id=$1").bind(mailbox).execute(&db).await.is_err(), "a mailbox that is not removed was recorded as drained");
+    sqlx::query("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE id=$1").bind(mailbox).execute(&db).await.expect("removed");
+    assert_eq!(sqlx::query_scalar::<_, bool>("SELECT drained_at IS NULL FROM hosted_mailbox WHERE id=$1").bind(mailbox).fetch_one(&db).await.unwrap(), true, "a removed mailbox is drained without the engine's word");
+    let grant = "INSERT INTO hosting_dkim_grant (organization,domain_id,key,granted_by) VALUES ($1,$2,$3,$4)";
+    sqlx::query(grant).bind("org-first").bind(domain).bind("example-test-2026").bind(actor).execute(&db).await.expect("a grant");
+    assert!(sqlx::query(grant).bind("org-second").bind(other).bind("example-test-2026").bind(actor).execute(&db).await.is_err(), "one key was granted to two domains");
+    assert!(sqlx::query(grant).bind("org-second").bind(domain).bind("second-test-2026").bind(actor).execute(&db).await.is_err(), "a grant names a domain of another organization");
+    assert!(sqlx::query(grant).bind("org-first").bind(domain).bind("../key").bind(actor).execute(&db).await.is_err(), "a grant holds something that is no key name");
+    for table in ["hosting_dkim_grant", "hosted_mailbox", "hosted_domain", "hosting_organization"] { sqlx::query(&format!("DELETE FROM {table}")).execute(&db).await.expect("the synthetic rows removed"); }
     sqlx::query("DELETE FROM hosting_server_intent").execute(&db).await.expect("the synthetic intent removed");
     sqlx::query("DELETE FROM hosting_server_revision").execute(&db).await.expect("the synthetic revisions removed");
     // Running it again changes nothing.
@@ -1768,7 +1796,7 @@ async fn an_engine_without_room_defers_a_change_and_forgets_no_operation_that_is
 
     // A restart of an adapter that rebuilds its ledger from Mail's tables (Engine A): the unsettled operation is
     // seeded and answered as applied, it is the only one of this organization, and a ledger it fills admits no other.
-    let all = held(&db).await.expect("what Mail holds");
+    let all = held(&db, true).await.expect("what Mail holds");
     let resumed: Vec<Uuid> = all.organizations.iter().filter(|held| held.organization == first.name).flat_map(|held| &held.resumed).map(|resumed| resumed.intended.id).collect();
     assert_eq!(resumed, [restore]);
     let mut ledger = crate::engine::Ledger::keeping(1);
@@ -2159,7 +2187,7 @@ async fn a_change_of_the_server_is_resolved_deferred_and_taken_again_by_the_ledg
     assert_eq!((engine_revision().await, engine.inner.server_values(), engine.inner.kept()), (before, (Some(one), first_list.clone()), two_first.clone()), "a deferred change of the server changed the engine");
     assert_eq!(hosting.reconcile_server().await, Ok(1));
     assert_eq!(settled_for_good(&db, &[third]).await, Vec::<Uuid>::new(), "an intent of the server that is not settled is not resolved");
-    let resumed = held(&db).await.expect("what Mail holds").resumed;
+    let resumed = held(&db, true).await.expect("what Mail holds").resumed;
     assert_eq!(resumed.iter().map(|intended| intended.id).collect::<Vec<_>>(), [third]);
     let mut ledger = crate::engine::Ledger::keeping(1);
     ledger.seed_server(resumed[0], ());
@@ -2362,4 +2390,266 @@ async fn a_definite_refusal_is_taken_back_and_an_ambiguous_one_keeps_the_intent_
     answers(None);
     assert_eq!(hosting.blocked_organization_set(&first.who, &other).await.map(|changed| changed.state), Ok(RevisionState::Active));
     assert_eq!(held().await, other);
+}
+
+/// Review of pull request 56, first finding (piece 8c-21). An engine keeps a message it accepted and could not deliver
+/// under the address, and files it for whoever holds the address when the store is back. So the address of a removed
+/// mailbox is given to no new mailbox, of the same organization or of the one that has the domain afterwards, until
+/// the engine has confirmed that it holds nothing for it. The old message reaches nobody, the new holder can not ask
+/// about it, and "taken" is all either learns.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn mail_queued_for_a_removed_mailbox_never_reaches_a_new_holder_of_its_address_hosting() {
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let first = organization(&db, "example.test").await;
+    let (_, mailbox, issued) = hosted(&hosting, &first, "olivia").await;
+    let address = format!("olivia@{}", first.domain);
+
+    // Accepted while the store is away: the message waits in the engine, under the address.
+    engine.inner.stall(true);
+    let old = delivered(&engine, &[address.clone()], "for the first holder", "what only the first holder may read").await;
+    assert_eq!(engine.inner.stored(mailbox, old[0]), None, "the message did not wait");
+    hosting.delivery_record(mailbox, old[0], None).await.expect("the delivery is recorded for the mailbox that holds the address now");
+    // The mailbox is retired: its credential revoked with the engine's confirmation, then removed, with the engine's word.
+    assert!(hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.expect("revoked").confirmed);
+    assert_eq!(hosting.mailbox_remove(&first.who, mailbox.0).await.map(|change| change.state), Ok(RevisionState::Active));
+    let held = || async { sqlx::query_scalar::<_, bool>("SELECT drained_at IS NULL FROM hosted_mailbox WHERE id=$1").bind(mailbox.0).fetch_one(&db).await.unwrap() };
+    assert!(held().await, "a removed mailbox is free of mail without the engine's word");
+
+    // The same organization, for another member: the address is taken, nothing is written, and the engine was asked.
+    let another = member(&db, &first.name).await;
+    let before = snapshot(&db, &first.name).await;
+    assert_eq!(hosting.mailbox_create(&first.who, &address, another).await.map(|_| ()), Err(because(Refusal::Conflict)));
+    assert_eq!(engine.drains.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot(&db, &first.name).await, before, "a refused mailbox wrote something");
+    // The domain changes hands. The organization that has it now is refused the address the same way, as it would be
+    // for an address that is in use, and nothing of the first organization changes.
+    hosting.domain_remove(&first.who, &first.domain).await.expect("the domain is removed");
+    let mut second = organization(&db, "second.test").await;
+    second.domain = first.domain.clone();
+    hosting.domain_add(&second.who, &second.domain).await.expect("the domain, for the second organization");
+    hosting.domain_verify(&second.who, &DnsProof::synthetic(&second.domain)).await.expect("verified");
+    let before = (snapshot(&db, &first.name).await, snapshot(&db, &second.name).await);
+    assert_eq!(hosting.mailbox_create(&second.who, &address, second.member).await.map(|_| ()), Err(because(Refusal::Conflict)));
+    // An engine that can not be reached frees nothing.
+    engine.down.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_create(&second.who, &address, second.member).await.map(|_| ()), Err(because(Refusal::Conflict)));
+    engine.down.store(false, Ordering::SeqCst);
+    assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await), before, "a refused mailbox wrote something");
+    assert!(held().await);
+    // Another address of the domain was never held and is free.
+    let (other, _) = hosting.mailbox_create(&second.who, &format!("sam@{}", second.domain), member(&db, &second.name).await).await.expect("an address nobody held");
+
+    // The store is back. The old message finds nobody at its address and is returned; nothing is filed anywhere.
+    engine.inner.stall(false);
+    assert!(engine.inner.holds(other).is_empty());
+    // Now the engine holds nothing for the address, says so, and the address is free: that is recorded, once.
+    let asked = engine.drains.load(Ordering::SeqCst);
+    let (new, change) = hosting.mailbox_create(&second.who, &address, second.member).await.expect("the address is free");
+    assert_eq!((change.state, engine.drains.load(Ordering::SeqCst)), (RevisionState::Active, asked + 1));
+    assert!(!held().await, "the engine's word was not recorded");
+    assert_ne!(new, mailbox);
+    // The new holder has none of the old mail, and can not ask about the old delivery; neither can the first organization
+    // learn anything of the new mailbox through it.
+    assert!(engine.inner.holds(new).is_empty(), "mail accepted for the first holder is in the new holder's mailbox");
+    assert_eq!(engine.inner.stored(new, old[0]), None);
+    assert_eq!(hosting.diagnose(&second.who, old[0].0).await.map(|_| ()), Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.diagnose(&first.who, old[0].0).await.map(|_| ()), Err(because(Refusal::NotFound)));
+    assert_eq!(sqlx::query_as::<_, (String, Uuid)>("SELECT organization, mailbox_id FROM hosted_delivery WHERE id=$1").bind(old[0].0).fetch_all(&db).await.unwrap(), [(first.name.clone(), mailbox.0)],
+        "the delivery is no longer recorded for the mailbox that held the address when it was accepted");
+    // Mail that is accepted from here on is the new holder's.
+    let fresh = delivered(&engine, &[address.clone()], "for the new holder", "new content").await;
+    assert_eq!(engine.inner.stored(new, fresh[0]), Some(crate::engine::Folder::Inbox));
+    assert_eq!(engine.inner.holds(new), fresh);
+
+    // A mailbox the engine refused to create held nothing: its address is free without a question.
+    *engine.refuse.lock().unwrap() = Some(Refusal::Invalid);
+    let refused_address = format!("riley@{}", second.domain);
+    let riley = member(&db, &second.name).await;
+    assert_eq!(hosting.mailbox_create(&second.who, &refused_address, riley).await.map(|_| ()), Err(because(Refusal::Invalid)));
+    *engine.refuse.lock().unwrap() = None;
+    let asked = engine.drains.load(Ordering::SeqCst);
+    hosting.mailbox_create(&second.who, &refused_address, riley).await.expect("the address of a mailbox the engine never had");
+    assert_eq!(engine.drains.load(Ordering::SeqCst), asked);
+}
+
+/// Review of pull request 56, second finding (piece 8c-21). Mail commits what is wanted before the engine is asked, so
+/// after a crash its tables hold changes no engine answered for. Engine A's adapter rendered all of them together at
+/// its start: one organization's list that is valid and too large to render made the start fail with that list's
+/// refusal, which went to whichever intent was replayed first and took that change back. Now what the adapter starts
+/// from is the state before every unsettled change; each is then asked for by itself, and a refusal is its own.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn an_unsettled_change_is_not_what_the_engine_starts_from_and_its_refusal_is_its_own_organizations_hosting() {
+    use crate::engine::a::{self, render};
+    let (db, sealer, mut engine) = (database().await, sealer(), Lagging::new());
+    let _turn = server_turn(&db).await;
+    engine.sized.store(true, Ordering::SeqCst);
+    engine.tables = Some(db.clone());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    hosted(&hosting, &first, "olivia").await;
+    let (second_domain, second_mailbox, _) = hosted(&hosting, &second, "sam").await;
+    let working = vec!["planted-shared@blocked-organization.test".to_owned()];
+    hosting.blocked_organization_set(&first.who, &working).await.expect("a list that fits");
+    let key = format!("second-test-{}", tag());
+    hosting.dkim_grant(&server, &second.name, &second.domain, &key).await.expect("granted");
+    let server_list = hosting.blocked_server(&server).await.expect("the server's list");
+    let deployment = render::Deployment { hostname: Domain::parse("mail.example.test").unwrap(), transport: render::Host::parse("postfix").unwrap(), store: render::Host::parse("dovecot").unwrap(),
+        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap() };
+    let limits = render::Limits::new(a::LIMITS).unwrap();
+    let own = [first.name.as_str(), second.name.as_str()];
+    let good = a::rendered_from(&db, &deployment, limits, &own).await.expect("what the engine acknowledged renders");
+
+    // The service dies after it committed each change and before the engine heard of it: the first organization's
+    // list that is valid and too large, the server's list likewise, and four changes of the second organization
+    // that are fine (one at a time: an organization's next change waits for the one before).
+    let longest = longest_names(SHARED_ENTRIES_MOST);
+    assert!(beyond_the_script_limit(&entries(&longest, SHARED_ENTRIES_MOST).expect("valid entries")));
+    hosting.breaking(Some(Step::AfterIntent));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &longest).await, Err(because(Refusal::Unavailable)));
+    assert_eq!(hosting.blocked_server_set(&server, &longest).await, Err(because(Refusal::Unavailable)));
+    let riley = member(&db, &second.name).await;
+    let stopped = hosting.mailbox_create(&second.who, &format!("riley@{}", second.domain), riley).await;
+    hosting.breaking(None);
+    assert_eq!(stopped.map(|_| ()), Err(because(Refusal::Unavailable)));
+    assert_eq!(intents(&db, &first.name).await.last().map(|intent| (intent.1.as_str(), intent.2.as_str(), intent.4)), Some(("hosting.blocked.organization.set", "pending", 0)));
+    assert_eq!(intents(&db, &second.name).await.last().map(|intent| (intent.1.as_str(), intent.2.as_str(), intent.4)), Some(("hosting.mailbox.create", "pending", 0)));
+
+    // Mail starts again. What the adapter reads renders, and to the revision the engine ran: none of the three
+    // unsettled changes is in it. (Before: the start itself failed, as "too large".)
+    let started = a::rendered_from(&db, &deployment, limits, &own).await;
+    assert_eq!(started.as_ref().map(|revision| revision.hash()), Ok(good.hash()), "what the adapter starts from is not the state the engine acknowledged");
+    assert!(!started.unwrap().files().keys().any(|path| path.contains("riley@")));
+    // And had it not rendered, no call would have been answered with a refusal of its own change.
+    assert_eq!(a::start_refusal(&entries(&longest, SHARED_ENTRIES_MOST).unwrap(), &deployment, limits), Some(Refusal::Unavailable));
+    assert_eq!(a::start_refusal(&entries(&working, SHARED_ENTRIES_MOST).unwrap(), &deployment, limits), None);
+
+    // Each unsettled change is asked for by itself. The second organization's is taken, whatever the others are.
+    let asked = engine.asked.load(Ordering::SeqCst);
+    assert_eq!(hosting.reconcile_of(&second.name).await.map(|reconciled| reconciled.remaining), Ok(0));
+    assert_eq!(engine.asked.load(Ordering::SeqCst), asked + 1);
+    assert_eq!(intents(&db, &second.name).await.last().map(|intent| (intent.1.as_str(), intent.2.as_str(), intent.4)), Some(("hosting.mailbox.create", "acknowledged", 1)));
+    assert_eq!(hosting.mailboxes(&second.who).await.unwrap().len(), 2);
+    assert!(audits(&db, &second.name).await.iter().all(|record| record.3 != "refused"), "another organization's refusal is in this organization's audit records");
+    // The first organization's list is refused, to the first organization: taken back, with its own audit record.
+    assert_eq!(hosting.reconcile_of(&first.name).await.map(|reconciled| reconciled.remaining), Ok(0));
+    assert_eq!(intents(&db, &first.name).await.last().map(|intent| (intent.1.as_str(), intent.2.as_str(), intent.4)), Some(("hosting.blocked.organization.set", "refused", 1)));
+    assert_eq!(hosting.blocked_organization(&first.who).await.as_ref(), Ok(&working));
+    assert_eq!(audits(&db, &first.name).await.last().map(|record| (record.1.as_str(), record.3.as_str())), Some(("hosting.blocked.organization.set", "refused")));
+    // The server's, to the server.
+    assert_eq!(hosting.reconcile_server().await, Ok(0));
+    assert_eq!(hosting.blocked_server(&server).await, Ok(server_list));
+    assert_eq!(audits(&db, server.organization()).await.last().map(|record| (record.1.as_str(), record.3.as_str())), Some(("hosting.blocked.server.set", "refused")));
+
+    // The engine was asked, refused, and Mail died before it recorded the refusal: the engine may have the change, for
+    // all Mail knows, so it is read with the tables, and they do not render. The adapter then starts from the tables
+    // without it, and the refusal is again the first organization's own. A change the engine was asked for and took
+    // is part of the start: an engine that runs it makes no revision for it.
+    hosting.breaking(Some(Step::AfterEngine));
+    assert_eq!(hosting.blocked_organization_set(&first.who, &longest).await, Err(because(Refusal::Unavailable)));
+    hosting.breaking(None);
+    assert_eq!(intents(&db, &first.name).await.last().map(|intent| (intent.1.as_str(), intent.2.as_str(), intent.3, intent.4)), Some(("hosting.blocked.organization.set", "pending", true, 1)));
+    let fallen_back = a::rendered_from(&db, &deployment, limits, &own).await.expect("the tables without the change the engine refused render");
+    assert!(fallen_back.files().keys().any(|path| path.contains("riley@")) && !String::from_utf8_lossy(&fallen_back.files()[&format!("dovecot/sieve/domain/{}.sieve", first.domain)]).contains("xn--"));
+    assert_eq!(hosting.reconcile_of(&first.name).await.map(|reconciled| reconciled.remaining), Ok(0));
+    assert_eq!(intents(&db, &first.name).await.last().map(|intent| (intent.1.as_str(), intent.2.as_str())), Some(("hosting.blocked.organization.set", "refused")));
+    assert_eq!(a::rendered_from(&db, &deployment, limits, &own).await.map(|revision| revision.hash()), Ok(fallen_back.hash()));
+    hosting.breaking(Some(Step::AfterEngine));
+    assert_eq!(hosting.blocked_organization_set(&second.who, &working).await, Err(because(Refusal::Unavailable)));
+    hosting.breaking(None);
+    let applied = a::rendered_from(&db, &deployment, limits, &own).await.expect("renders");
+    assert!(String::from_utf8_lossy(&applied.files()[&format!("dovecot/sieve/domain/{}.sieve", second.domain)]).contains("planted-shared@"), "a change the engine was asked for and took is not in what it starts from");
+    assert_eq!(hosting.reconcile_of(&second.name).await.map(|reconciled| reconciled.remaining), Ok(0));
+    assert_eq!(a::rendered_from(&db, &deployment, limits, &own).await.map(|revision| revision.hash()), Ok(applied.hash()));
+
+    // Every other kind of change that is committed and not told is left out of the start the same way: a key name, a
+    // member's list, a domain, a verification. Each is in Mail's tables, and none in what the adapter reads.
+    let settled = a::rendered_from(&db, &deployment, limits, &own).await.expect("the settled state renders");
+    assert!(settled.files().keys().any(|path| path.contains("riley@")), "the change that was taken is not rendered");
+    let personal = vec!["planted-personal@personal.test".to_owned()];
+    let third = organization(&db, "third.test").await;
+    hosting.breaking(Some(Step::AfterIntent));
+    assert_eq!(hosting.dkim_set(&second.who, &second.domain, Some(&key)).await, Err(because(Refusal::Unavailable)));
+    assert_eq!(hosting.blocked_personal_set(&first.who, hosting.mailboxes(&first.who).await.unwrap()[0].id.0, &personal).await, Err(because(Refusal::Unavailable)));
+    assert_eq!(hosting.domain_add(&third.who, &third.domain).await.map(|_| ()), Err(because(Refusal::Unavailable)));
+    hosting.breaking(None);
+    assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(Some(key.clone())));
+    let all = [first.name.as_str(), second.name.as_str(), third.name.as_str()];
+    let unsettled = a::rendered_from(&db, &deployment, limits, &all).await.expect("the state before the unsettled changes renders");
+    assert_eq!(unsettled.hash(), settled.hash(), "a change the engine never answered for is part of what it starts from");
+    // A withdrawal of access is the exception: it is part of the start from the moment it is committed.
+    for organization in [&first, &second, &third] { assert_eq!(hosting.reconcile_of(&organization.name).await.map(|reconciled| reconciled.remaining), Ok(0)); }
+    let told = a::rendered_from(&db, &deployment, limits, &all).await.expect("renders");
+    assert!(String::from_utf8_lossy(&told.files()["rspamd/rspamd.conf"]).contains(&key) && told.hash() != settled.hash());
+    hosting.breaking(Some(Step::AfterIntent));
+    assert_eq!(hosting.mailbox_disable(&second.who, second_mailbox.0).await, Err(because(Refusal::Unavailable)));
+    hosting.breaking(None);
+    let withdrawn = a::rendered_from(&db, &deployment, limits, &all).await.expect("renders");
+    assert_ne!(withdrawn.hash(), told.hash(), "a withdrawal of access that is committed is not in what the engine starts from");
+    assert!(String::from_utf8_lossy(&withdrawn.files()["postfix/held_recipients"]).contains(&format!("sam@{}", second.domain)));
+    let _ = second_domain;
+}
+
+/// Review of pull request 56, third finding (piece 8c-21). The name of a DKIM key names an operator secret, and every
+/// organization's names are read from one directory. A domain signs only with a key that the server's administrator
+/// granted to that domain, and the answer for any other name is the same whether the key is another organization's,
+/// another domain's or nobody's: nothing is written, no engine is asked, and nothing says which keys exist.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_dkim_key_is_named_only_by_the_domain_it_was_granted_to_and_no_answer_says_which_keys_exist_hosting() {
+    use crate::engine::a::{self, render};
+    let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
+    let server = AdmittedServer::synthetic(&format!("org-hosting-server-{}", tag()), Uuid::new_v4());
+    let (first_domain, _, _) = hosted(&hosting, &first, "olivia").await;
+    hosted(&hosting, &second, "sam").await;
+    let tag = tag();
+    let (granted, nobodys) = (format!("first-key-{tag}"), format!("no-such-key-{tag}"));
+
+    // Without an engine nothing is granted, and a grant is of a domain the organization has, by a name that is one.
+    assert_eq!(Hosting::new(&db, None, &sealer).dkim_grant(&server, &first.name, &first.domain, &granted).await, Err(NO_ENGINE));
+    assert_eq!(hosting.dkim_grant(&server, &first.name, &second.domain, &granted).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.dkim_grant(&server, &first.name, &first.domain, "../key").await, Err(because(Refusal::Invalid)));
+    hosting.dkim_grant(&server, &first.name, &first.domain, &granted).await.expect("the key is granted to the first organization's domain");
+    hosting.dkim_grant(&server, &first.name, &first.domain, &granted).await.expect("granting again changes nothing");
+    assert_eq!(hosting.dkim_grant(&server, &second.name, &second.domain, &granted).await, Err(because(Refusal::Conflict)), "one key for two domains");
+    let records = audits(&db, server.organization()).await;
+    assert_eq!(records.iter().map(|record| (record.1.as_str(), record.2, record.3.as_str())).collect::<Vec<_>>(), [("hosting.dkim.grant", Some(first_domain), "granted")]);
+    for record in rows(&db, server.organization(), true).await { assert!(!record.contains(&granted) && !record.contains(&first.domain), "an audit record holds a value: {record}"); }
+
+    // The second organization names the first's key, and a key that does not exist, for its own domain: one answer,
+    // nothing written, no engine asked. The same for the first organization's key that is not granted.
+    let before = (snapshot(&db, &first.name).await, snapshot(&db, &second.name).await, engine.asked.load(Ordering::SeqCst));
+    let another = hosting.dkim_set(&second.who, &second.domain, Some(&granted)).await;
+    let none = hosting.dkim_set(&second.who, &second.domain, Some(&nobodys)).await;
+    assert_eq!(another, Err(because(Refusal::NotFound)), "a domain named a key that was granted to another organization's domain");
+    assert_eq!(none, another, "the answer says whether the key exists");
+    assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some(&nobodys)).await, another);
+    assert_eq!((snapshot(&db, &first.name).await, snapshot(&db, &second.name).await, engine.asked.load(Ordering::SeqCst)), before, "a refused key name wrote something or reached the engine");
+    assert_eq!(hosting.dkim(&second.who, &second.domain).await, Ok(None));
+
+    // The domain it was granted to names it, and signs with it.
+    assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some(&granted)).await.map(|change| change.state), Ok(RevisionState::Active));
+    assert_eq!(hosting.dkim(&first.who, &first.domain).await, Ok(Some(granted.clone())));
+    let deployment = render::Deployment { hostname: Domain::parse("mail.example.test").unwrap(), transport: render::Host::parse("postfix").unwrap(), store: render::Host::parse("dovecot").unwrap(),
+        filter: render::Host::parse("rspamd").unwrap(), resolver: "192.0.2.53".parse().unwrap() };
+    let limits = render::Limits::new(a::LIMITS).unwrap();
+    let signs = || async { String::from_utf8_lossy(&a::rendered_from(&db, &deployment, limits, &[first.name.as_str(), second.name.as_str()]).await.expect("renders").files()["rspamd/rspamd.conf"]).contains(&granted) };
+    assert!(signs().await);
+    // A grant is not taken back while the domain signs with the key; once signing is off it is, and the name is
+    // nobody's again.
+    assert_eq!(hosting.dkim_grant_withdraw(&server, &first.name, &first.domain, &granted).await, Err(because(Refusal::Conflict)));
+    assert_eq!(hosting.dkim_grant_withdraw(&server, &second.name, &second.domain, &granted).await, Err(because(Refusal::NotFound)));
+    // A name that is in Mail's tables without a grant (a row from before the grants) is not what the engine is given.
+    sqlx::query("DELETE FROM hosting_dkim_grant WHERE organization=$1 AND key=$2").bind(&first.name).bind(&granted).execute(&db).await.expect("the grant is gone behind the layer's back");
+    assert!(!signs().await, "a key that is not granted is rendered");
+    hosting.dkim_grant(&server, &first.name, &first.domain, &granted).await.expect("granted again");
+    hosting.dkim_set(&first.who, &first.domain, None).await.expect("signing is off");
+    hosting.dkim_grant_withdraw(&server, &first.name, &first.domain, &granted).await.expect("the grant is taken back");
+    assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some(&granted)).await, Err(because(Refusal::NotFound)));
+    assert_eq!(hosting.dkim_grant_withdraw(&server, &first.name, &first.domain, &granted).await, Err(because(Refusal::NotFound)));
 }

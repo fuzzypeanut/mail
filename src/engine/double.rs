@@ -51,6 +51,10 @@ struct State {
     leaked: Option<String>,
     /// The operations of the hosting layer that were applied.
     ledger: Ledger<()>,
+    /// The store can not be reached: mail is accepted and waits, each message under the address it was accepted for.
+    stalled: bool,
+    /// What waits: the address, the message, the delivery it was accepted as, and which of the address's mailboxes it is for.
+    queued: Vec<(String, Vec<u8>, DeliveryId, usize)>,
 }
 
 pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault> }
@@ -91,7 +95,8 @@ impl State {
         }
         Ok(targets)
     }
-    fn file(&mut self, mailbox: MailboxId, message: &[u8], fault: Option<Fault>) -> DeliveryId {
+    fn file(&mut self, mailbox: MailboxId, message: &[u8], fault: Option<Fault>) -> DeliveryId { self.file_as(mailbox, message, fault, DeliveryId(Uuid::new_v4())) }
+    fn file_as(&mut self, mailbox: MailboxId, message: &[u8], fault: Option<Fault>, delivery: DeliveryId) -> DeliveryId {
         let found = &self.mailboxes[&mailbox];
         let organization = match fault {
             Some(Fault::AppliesAnotherOrganizationsList) => self.organization_blocked.values().flatten().cloned().collect(),
@@ -107,7 +112,6 @@ impl State {
         levels.sort_by_key(|level| *level as u8);
         let spam = String::from_utf8_lossy(message).contains(SPAM_PATTERN);
         let (folder, cause) = if !levels.is_empty() { (Folder::Junk, Cause::Blocked) } else if spam { (Folder::Junk, Cause::Spam) } else { (Folder::Inbox, Cause::None) };
-        let delivery = DeliveryId(Uuid::new_v4());
         self.filed.insert(delivery, Filed { organization: found.organization.clone(), mailbox, folder, cause, levels, revision: self.revision });
         let found = self.mailboxes.get_mut(&mailbox).expect("routed");
         found.used += message.len() as u64;
@@ -116,6 +120,12 @@ impl State {
     }
     fn deliver(&mut self, recipient: &str, message: &[u8], fault: Option<Fault>) -> Recipient {
         match self.route(recipient) {
+            // Accepted while the store is away: it waits under its address, as a transport's queue keeps it.
+            Ok(targets) if self.stalled => Recipient { recipient: recipient.to_owned(), outcome: Accepted::Accepted, reason: None, deliveries: (0..targets.len()).map(|nth| {
+                let delivery = DeliveryId(Uuid::new_v4());
+                self.queued.push((recipient.to_owned(), message.to_vec(), delivery, nth));
+                delivery
+            }).collect() },
             Ok(targets) => Recipient { recipient: recipient.to_owned(), outcome: Accepted::Accepted, reason: None,
                 deliveries: targets.into_iter().map(|mailbox| self.file(mailbox, message, fault)).collect() },
             // The faulty double says it accepted, and the message is gone.
@@ -193,6 +203,22 @@ impl Double {
         })
     }
 
+    /// The store goes away, or comes back. While it is away, mail is accepted and waits. When it is back, each waiting
+    /// message is filed for whoever holds its address then, as a transport that routes by the address does, and one
+    /// whose address nobody holds is returned to its sender. Nothing here keeps mail from a new holder of the
+    /// address: that is Mail's part (`hosting::mailbox_create` and `Engine::drained`).
+    pub fn stall(&self, away: bool) {
+        let mut state = self.state.lock().expect("double state");
+        state.stalled = away;
+        if away { return }
+        for (recipient, message, delivery, nth) in std::mem::take(&mut state.queued) {
+            if let Some(mailbox) = state.route(&recipient).ok().and_then(|targets| targets.get(nth).copied()) { state.file_as(mailbox, &message, self.fault, delivery); }
+        }
+    }
+    /// Every delivery a mailbox holds.
+    pub fn holds(&self, mailbox: MailboxId) -> Vec<DeliveryId> {
+        self.state.lock().expect("double state").mailboxes.get(&mailbox).map(|found| found.stored.keys().copied().collect()).unwrap_or_default()
+    }
     /// What the contract's witness sees: the folder a delivery is in, read from the mailbox itself.
     pub fn stored(&self, mailbox: MailboxId, delivery: DeliveryId) -> Option<Folder> {
         self.state.lock().expect("double state").mailboxes.get(&mailbox).and_then(|found| found.stored.get(&delivery).copied())
@@ -420,6 +446,11 @@ impl Engine for Double {
                     .map(|part| PartStatus { part, healthy: true, revision: state.revision, hash: hash.clone() }).collect(),
                 queue: 0 })
         })
+    }
+    fn drained<'a>(&'a self, _who: &'a Checked, address: &'a Address) -> Asked<'a, bool> {
+        let state = self.state.lock().expect("double state");
+        let free = !state.mailboxes.values().any(|found| &found.address == address) && !state.queued.iter().any(|(recipient, ..)| recipient == address.as_str());
+        Box::pin(std::future::ready(Ok(free)))
     }
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         let fault = self.fault;

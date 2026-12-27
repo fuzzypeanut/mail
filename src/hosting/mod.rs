@@ -217,10 +217,11 @@ impl Kind {
             Kind::DomainVerify => Some("UPDATE hosted_domain SET verification='unverified', verified_at=NULL WHERE organization=$1 AND id=$2"),
             Kind::DomainDisable => Some("UPDATE hosted_domain SET disabled=false WHERE organization=$1 AND id=$2"),
             Kind::DomainRemove => Some("UPDATE hosted_domain SET removed_at=NULL WHERE organization=$1 AND id=$2"),
-            Kind::MailboxCreate => Some("UPDATE hosted_mailbox SET removed_at=clock_timestamp() WHERE organization=$1 AND id=$2"),
+            // A mailbox the engine never had took no mail: its address is held by nothing (`released`).
+            Kind::MailboxCreate => Some("UPDATE hosted_mailbox SET removed_at=clock_timestamp(), drained_at=clock_timestamp() WHERE organization=$1 AND id=$2"),
             Kind::MailboxDisable => Some("UPDATE hosted_mailbox SET disabled=false WHERE organization=$1 AND id=$2"),
             Kind::MailboxRestore => Some("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2"),
-            Kind::MailboxRemove => Some("UPDATE hosted_mailbox SET removed_at=NULL WHERE organization=$1 AND id=$2"),
+            Kind::MailboxRemove => Some("UPDATE hosted_mailbox SET removed_at=NULL, drained_at=NULL WHERE organization=$1 AND id=$2"),
             Kind::CredentialIssue | Kind::CredentialRevoke | Kind::BlockedOrganizationSet | Kind::BlockedPersonalSet | Kind::DkimSet => None,
         }
     }
@@ -1345,11 +1346,66 @@ impl<'a> Hosting<'a> {
         let mut open = self.open(who, true).await?;
         let (id, _, _) = open.domain(&domain).await?;
         let organization = open.checked.organization();
+        // A name is not a right to a key: the secrets of every organization are read from one directory of the filter.
+        // The domain signs only with a key the server's administrator granted to this very domain (`dkim_grant`).
+        // Whatever else the name is, a key of another organization, of another domain of this one, or of nobody, the
+        // answer is the same, and nothing is written and no engine asked: it does not say which keys exist.
+        if let Some(key) = key {
+            let granted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_dkim_grant WHERE organization=$1 AND domain_id=$2 AND key=$3)")
+                .bind(organization).bind(id).bind(key).fetch_one(&mut *open.tx).await?;
+            if !granted { return Err(Refusal::NotFound.into()) }
+        }
         let before: Option<String> = sqlx::query_scalar("SELECT dkim_key FROM hosted_domain WHERE organization=$1 AND id=$2").bind(organization).bind(id).fetch_one(&mut *open.tx).await?;
         sqlx::query("UPDATE hosted_domain SET dkim_key=$3 WHERE organization=$1 AND id=$2").bind(organization).bind(id).bind(key).execute(&mut *open.tx).await?;
         let intent = open.intend(Kind::DkimSet, id, Some(id), false).await?;
         open.before(&intent, before.as_slice()).await?;
         self.told(open, intent, None).await
+    }
+
+    /// Grants one operator secret that holds a DKIM key to one domain of one organization, by its name. Only the
+    /// server's administrator does: the key is the operator's. The grant is of the domain's own row, so a domain that
+    /// is removed and added again, by this organization or another, has none, and a key is granted to one domain only
+    /// (a second grant of the name is a conflict). Granting again what is granted changes nothing. No engine is asked:
+    /// a grant signs nothing until the organization names the key (`dkim_set`). The audit record names the domain.
+    /// Provisional: the routes do not exist, and whether the grant is the server administrator's is the owner's.
+    pub async fn dkim_grant(&self, who: &AdmittedServer, organization: &str, domain: &str, key: &str) -> Result<(), Refused> {
+        self.engine()?;
+        who.proof.admits(Scope::Server)?;
+        let domain = Domain::parse(domain)?;
+        KeyReference::parse(key)?;
+        let mut tx = self.db.begin().await?;
+        let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM hosted_domain WHERE organization=$1 AND name=$2 AND removed_at IS NULL FOR UPDATE")
+            .bind(organization).bind(domain.as_str()).fetch_optional(&mut *tx).await?;
+        let id = id.ok_or(Refusal::NotFound)?;
+        let granted = sqlx::query("INSERT INTO hosting_dkim_grant (organization,domain_id,key,granted_by) VALUES ($1,$2,$3,$4) ON CONFLICT (organization,domain_id,key) DO NOTHING")
+            .bind(organization).bind(id).bind(key).bind(who.actor()).execute(&mut *tx).await.map_err(taken_error)?.rows_affected();
+        if granted == 1 { audit_of(&mut *tx, who.organization(), who.actor(), "hosting.dkim.grant", Some(id), "granted", None).await?; }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Takes a grant back. Refused as a conflict while the domain signs with the key or a change of its key is not
+    /// settled: the organization turns signing off first (`dkim_set` with None), so no revision in force names a key
+    /// that is not granted.
+    pub async fn dkim_grant_withdraw(&self, who: &AdmittedServer, organization: &str, domain: &str, key: &str) -> Result<(), Refused> {
+        self.engine()?;
+        who.proof.admits(Scope::Server)?;
+        let domain = Domain::parse(domain)?;
+        KeyReference::parse(key)?;
+        let mut tx = self.db.begin().await?;
+        // The domain's rows are locked, as `dkim_set` locks the one it changes: the two never interleave.
+        let rows: Vec<(Uuid, bool, Option<String>)> = sqlx::query_as("SELECT id, removed_at IS NULL, dkim_key FROM hosted_domain WHERE organization=$1 AND name=$2 FOR UPDATE")
+            .bind(organization).bind(domain.as_str()).fetch_all(&mut *tx).await?;
+        let ids: Vec<Uuid> = rows.iter().map(|(id, _, _)| *id).collect();
+        let unsettled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND target=ANY($2) AND operation=$3 AND state='pending')")
+            .bind(organization).bind(&ids).bind(Kind::DkimSet.action()).fetch_one(&mut *tx).await?;
+        if unsettled || rows.iter().any(|(_, live, named)| *live && named.as_deref() == Some(key)) { return Err(Refusal::Conflict.into()) }
+        let withdrawn: Vec<Uuid> = sqlx::query_scalar("DELETE FROM hosting_dkim_grant WHERE organization=$1 AND domain_id=ANY($2) AND key=$3 RETURNING domain_id")
+            .bind(organization).bind(&ids).bind(key).fetch_all(&mut *tx).await?;
+        if withdrawn.is_empty() { return Err(Refusal::NotFound.into()) }
+        for id in withdrawn { audit_of(&mut *tx, who.organization(), who.actor(), "hosting.dkim.grant", Some(id), "withdrawn", None).await?; }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// The name of the operator secret a domain signs with, as Mail's tables hold it. No engine is asked.
@@ -1436,18 +1492,47 @@ impl<'a> Hosting<'a> {
     pub async fn mailbox_create(&self, who: &'a Admitted, address: &str, account: Uuid) -> Result<(MailboxId, Changed), Refused> {
         self.engine()?;
         let address = Address::parse(address)?;
-        let mut open = self.open(who, true).await?;
-        let (domain, _, disabled) = open.domain(&address.domain()).await?;
-        if disabled { return Err(Refusal::Disabled.into()) }
-        let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM actor_access WHERE organization=$1 AND actor=$2 AND denied_at IS NULL)")
-            .bind(open.checked.organization()).bind(account).fetch_one(&mut *open.tx).await?;
-        if !member { return Err(Refusal::NotFound.into()) }
         let local = address.as_str().split_once('@').map(|(local, _)| local).unwrap_or_default();
+        let mut asked = false;
+        let (mut open, domain) = loop {
+            let mut open = self.open(who, true).await?;
+            let (domain, _, disabled) = open.domain(&address.domain()).await?;
+            if disabled { return Err(Refusal::Disabled.into()) }
+            let member: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM actor_access WHERE organization=$1 AND actor=$2 AND denied_at IS NULL)")
+                .bind(open.checked.organization()).bind(account).fetch_one(&mut *open.tx).await?;
+            if !member { return Err(Refusal::NotFound.into()) }
+            // The address may still be held by a mailbox that was removed: of this organization, or of the one that
+            // had the domain before (the name is compared, not the domain's row). Mail the engine accepted for that
+            // mailbox and has not delivered is kept under the address, and would be filed for whoever holds the
+            // address when it is delivered. So the address is taken until the engine has confirmed that it holds
+            // nothing for it (`released`), and "taken" is all the caller learns.
+            let held: Vec<Uuid> = sqlx::query_scalar("SELECT m.id FROM hosted_mailbox m JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id
+                WHERE d.name=$1 AND m.local_part=$2 AND m.removed_at IS NOT NULL AND m.drained_at IS NULL").bind(address.domain().as_str()).bind(local).fetch_all(&mut *open.tx).await?;
+            if held.is_empty() { break (open, domain) }
+            // Nothing was written. The engine is asked outside the transaction, once.
+            drop(open);
+            if asked || !self.released(&who.proof, &address, &held).await? { return Err(Refusal::Conflict.into()) }
+            asked = true;
+        };
         let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: address.clone(), account };
         sqlx::query("INSERT INTO hosted_mailbox (organization,id,domain_id,local_part,account) VALUES ($1,$2,$3,$4,$5)")
             .bind(open.checked.organization()).bind(mailbox.id.0).bind(domain).bind(local).bind(account).execute(&mut *open.tx).await.map_err(taken_error)?;
         let intent = open.intend(Kind::MailboxCreate, mailbox.id.0, Some(mailbox.id.0), false).await?;
         Ok((mailbox.id, self.told(open, intent, None).await?))
+    }
+
+    /// Whether the address of removed mailboxes is free again: the engine confirmed that it accepts nothing for the
+    /// address and holds nothing it accepted for it (`Engine::drained`). Only that answer frees it, and it is recorded
+    /// on each removed mailbox whose removal is settled, so it is asked for once. An engine that can not be reached,
+    /// can not say, or still holds mail leaves the address taken. The rows may be another organization's (a domain
+    /// that changed hands): nothing of them is read here but that they hold the address, and the caller learns nothing.
+    async fn released(&self, checked: &Checked, address: &Address, held: &[Uuid]) -> Result<bool, Refused> {
+        let engine = self.engine()?;
+        if !matches!(engine.drained(checked, address).await, Ok(true)) { return Ok(false) }
+        sqlx::query("UPDATE hosted_mailbox SET drained_at=clock_timestamp() WHERE id=ANY($1) AND removed_at IS NOT NULL AND drained_at IS NULL
+            AND NOT EXISTS (SELECT FROM hosting_intent i WHERE i.organization=hosted_mailbox.organization AND i.target=hosted_mailbox.id AND i.operation=$2 AND i.state='pending')")
+            .bind(held).bind(Kind::MailboxRemove.action()).execute(self.db).await?;
+        Ok(true)
     }
 
     /// Disables a mailbox: the engine takes no sign-in for it and defers its mail.
@@ -1668,30 +1753,48 @@ pub async fn credential_hash(credential: CredentialId, secret: &Credential) -> R
     match hash_of(Credential::from(secret.expose()), salt).await { Ok((_, hash)) => Ok(hash), Err(_) => Err(Refusal::Unavailable) }
 }
 
-/// What Mail's tables hold for the server and for every organization, for an engine that is configured from them.
-/// `resumed` are the changes of the server that these values include and whose intent is not settled: Mail will ask
-/// the engine for each, by this name.
+/// What an engine that is configured from Mail's tables starts from: the server's values and every organization's.
+///
+/// A change whose intent is not settled is in Mail's tables already (the tables say what is wanted), and no engine
+/// answered for it. Whether it is part of this reading:
+/// - A change the engine was never asked for (the service died after the commit) is left out: the domain or mailbox it
+///   added is not read, the value it replaced is read from what the change kept (`hosting_intent_before`), and so on,
+///   each kind by its own rule below. So one organization's change that can not be rendered (a list that is valid and
+///   too large) is never rendered together with another's, and is never answered to another's intent. The reconciler
+///   asks for each such change by itself, and a refusal is that change's own.
+/// - A change the engine was asked for (`outstanding`) may be in force there. With `asked` it is part of the reading
+///   and named in `resumed`, so that an engine that runs it makes no revision and answers the reconciler's question as
+///   the same operation. Without `asked` it is left out like the others: the reading an adapter falls back to when
+///   the first does not render (the engine was asked, refused, and Mail died before it recorded the refusal).
+/// - A change that takes access away (`Kind::withdraws`; a revocation is in the mailbox's `revoking`) is always part
+///   of it, from the moment it is committed, and named in `resumed`: no revision may give that access back, and such a
+///   change only ever takes something out.
 pub struct HeldAll { pub sensitivity: Sensitivity, pub blocked: Vec<String>, pub resumed: Vec<Intended>, pub organizations: Vec<Held> }
 /// `blocked` is the organization's own list, in its order.
 pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox>, pub blocked: Vec<String>, pub resumed: Vec<Resumed> }
-/// A change that these tables include and whose intent is not settled: Mail will ask the engine for it, by this name.
+/// A change that this reading includes and whose intent is not settled: Mail will ask the engine for it, by this name.
 /// `users` are the addresses whose sessions the change ends, for a change that takes access away.
 pub struct Resumed { pub intended: Intended, pub users: Vec<String> }
-/// `key` names the operator secret with the domain's DKIM key.
+/// `key` names the operator secret with the domain's DKIM key, and only one that is granted to this domain.
 pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool, pub key: Option<String> }
 /// `credential` is the one in use, with its hash. `revoking` are credentials whose revocation is recorded and that the
 /// engine has not confirmed yet.
 /// `blocked` is the list of the mailbox's member, in its order.
 pub struct HeldMailbox { pub id: Uuid, pub address: String, pub account: Uuid, pub disabled: bool, pub credential: Option<(Uuid, String)>, pub revoking: Vec<Uuid>, pub blocked: Vec<String> }
 
-/// The server's sensitivity and blocked senders, and every organization's domains with their DKIM key names, mailboxes,
-/// credential hashes and blocked senders that are not removed, as one consistent reading.
+/// The reading `HeldAll` describes, as one consistent reading.
 /// No member asks for this: the adapter of the selected engine does, once, when it starts to configure the engine.
-pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
+pub async fn held(db: &PgPool, asked: bool) -> Result<HeldAll, sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
-    let domains: Vec<(String, String, String, bool, Option<String>)> = sqlx::query_as("SELECT organization,name,verification,disabled,dkim_key FROM hosted_domain WHERE removed_at IS NULL ORDER BY organization,name")
-        .fetch_all(&mut *tx).await?;
+    // A revocation is not among them: the mailbox's `revoking` says it, and it is asked for as often as needed.
+    let unsettled: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE state='pending' AND operation<>$1 ORDER BY 1,3"))
+        .bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
+    // A domain whose removal is not settled is still the engine's.
+    let domains: Vec<(String, Uuid, String, String, bool, Option<String>)> = sqlx::query_as("SELECT organization,id,name,verification,disabled,dkim_key FROM hosted_domain
+        WHERE removed_at IS NULL OR id IN (SELECT target FROM hosting_intent WHERE state='pending' AND operation=$1) ORDER BY organization,name")
+        .bind(Kind::DomainRemove.action()).fetch_all(&mut *tx).await?;
+    let grants: Vec<(Uuid, String)> = sqlx::query_as("SELECT domain_id,key FROM hosting_dkim_grant").fetch_all(&mut *tx).await?;
     let sensitivity: Option<String> = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_optional(&mut *tx).await?;
     let server: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(&mut *tx).await?;
     let shared: Vec<(String, String)> = sqlx::query_as("SELECT organization,entry FROM hosted_blocked_organization ORDER BY organization,position").fetch_all(&mut *tx).await?;
@@ -1700,34 +1803,79 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
         JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.removed_at IS NULL ORDER BY 1,3").fetch_all(&mut *tx).await?;
     let credentials: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as("SELECT mailbox_id, id, hash, revoked_at IS NOT NULL FROM hosted_credential WHERE confirmed_at IS NULL ORDER BY issued_at, id")
         .fetch_all(&mut *tx).await?;
-    // A revocation is not among them: the mailbox's `revoking` says it, and it is asked for as often as needed.
-    let unsettled: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE state='pending' AND operation<>$1 ORDER BY 1,3"))
-        .bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
+    // What each unsettled change of a list or a key name replaced, and what the server's unsettled changes replaced.
+    let kept: Vec<(Uuid, String)> = sqlx::query_as("SELECT b.id, b.value FROM hosting_intent_before b JOIN hosting_intent i ON i.organization=b.organization AND i.id=b.id
+        WHERE i.state='pending' ORDER BY b.id, b.position").fetch_all(&mut *tx).await?;
     let unsettled_server: Vec<ServerIntentRow> = sqlx::query_as(&format!("SELECT {SERVER_INTENT} FROM hosting_server_intent i WHERE i.state='pending' ORDER BY i.revision")).fetch_all(&mut *tx).await?;
+    // The unsettled changes the engine was asked for: it may have them.
+    let outstanding: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM hosting_intent WHERE state='pending' AND outstanding UNION ALL SELECT id FROM hosting_server_intent WHERE state='pending' AND outstanding")
+        .fetch_all(&mut *tx).await?;
+    let kept_server: Vec<(Uuid, String)> = sqlx::query_as("SELECT b.id, b.value FROM hosting_server_intent_before b JOIN hosting_server_intent i ON i.id=b.id
+        WHERE i.state='pending' ORDER BY b.id, b.position").fetch_all(&mut *tx).await?;
     let mut ended: Vec<(Uuid, Vec<String>)> = Vec::new();
-    for (_, id, _, operation, target, ..) in &unsettled { ended.push((*id, sessions_ended(&mut tx, operation, *target).await?)); }
+    for (_, id, _, operation, target, ..) in &unsettled {
+        if Kind::named(operation).is_some_and(Kind::withdraws) { ended.push((*id, sessions_ended(&mut tx, operation, *target).await?)); }
+    }
     tx.commit().await?;
+
+    let intents: Vec<Intent> = unsettled.into_iter().filter_map(|row| intent_of(row).ok()).collect();
+    // Whether an unsettled change is not part of this reading.
+    let left_out = |intent: &Intent| !intent.kind.withdraws() && !(asked && outstanding.contains(&intent.id));
+    // The unsettled change of this kind for this target that is left out, if there is one: its identifier.
+    let unsettled_of = |kind: Kind, organization: &str, target: Uuid| intents.iter().find(|intent| left_out(intent) && intent.kind == kind && intent.organization == organization && intent.target == target).map(|intent| intent.id);
+    let before = |intent: Uuid| kept.iter().filter(|(id, _)| *id == intent).map(|(_, value)| value.clone()).collect::<Vec<String>>();
     let mut held: Vec<Held> = Vec::new();
     let of = |held: &mut Vec<Held>, organization: &str| -> usize {
         held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new(), blocked: Vec::new(), resumed: Vec::new() }); held.len() - 1 })
     };
-    for (organization, name, verification, disabled, key) in domains { let at = of(&mut held, &organization); held[at].domains.push(HeldDomain { name, verified: verification == "verified", disabled, key }); }
-    for (organization, entry) in shared { let at = of(&mut held, &organization); held[at].blocked.push(entry); }
-    for (organization, id, address, account, disabled) in mailboxes {
+    for (organization, id, name, verification, disabled, key) in domains {
+        // Added and not told: the engine has no such domain.
+        if unsettled_of(Kind::DomainAdd, &organization, id).is_some() { continue }
+        let verified = verification == "verified" && unsettled_of(Kind::DomainVerify, &organization, id).is_none();
+        // The name before an unsettled change of the key, and never a name that is not granted to this domain.
+        let key = match unsettled_of(Kind::DkimSet, &organization, id) { Some(intent) => before(intent).into_iter().next(), None => key };
+        let key = key.filter(|key| grants.iter().any(|(domain, granted)| *domain == id && granted == key));
         let at = of(&mut held, &organization);
-        let credential = credentials.iter().find(|(mailbox, _, _, revoked)| *mailbox == id && !revoked).map(|(_, credential, hash, _)| (*credential, hash.clone()));
+        held[at].domains.push(HeldDomain { name, verified, disabled, key });
+    }
+    for (organization, entry) in shared {
+        if unsettled_of(Kind::BlockedOrganizationSet, &organization, Uuid::nil()).is_some() { continue }
+        let at = of(&mut held, &organization);
+        held[at].blocked.push(entry);
+    }
+    for (organization, id, address, account, disabled) in mailboxes {
+        if unsettled_of(Kind::MailboxCreate, &organization, id).is_some() { continue }
+        let at = of(&mut held, &organization);
+        // A credential whose issuing is left out: the engine did not take it while Mail held its secret, and it is
+        // never offered again (`withdraw`).
+        let credential = credentials.iter().find(|(mailbox, credential, _, revoked)| *mailbox == id && !revoked && unsettled_of(Kind::CredentialIssue, &organization, *credential).is_none())
+            .map(|(_, credential, hash, _)| (*credential, hash.clone()));
         let revoking = credentials.iter().filter(|(mailbox, _, _, revoked)| *mailbox == id && *revoked).map(|(_, credential, _, _)| *credential).collect();
-        let blocked = personal.iter().filter(|(mailbox, _)| *mailbox == id).map(|(_, entry)| entry.clone()).collect();
+        let blocked = match unsettled_of(Kind::BlockedPersonalSet, &organization, id) {
+            Some(intent) => before(intent),
+            None => personal.iter().filter(|(mailbox, _)| *mailbox == id).map(|(_, entry)| entry.clone()).collect(),
+        };
+        // A mailbox whose restoring is not settled is still disabled.
+        let disabled = disabled || unsettled_of(Kind::MailboxRestore, &organization, id).is_some();
         held[at].mailboxes.push(HeldMailbox { id, address, account, disabled, credential, revoking, blocked });
     }
-    for row in unsettled {
-        let Ok(intent) = intent_of(row) else { continue };
+    for intent in &intents {
         let at = of(&mut held, &intent.organization);
+        if left_out(intent) {
+            if intent.kind == Kind::BlockedOrganizationSet { held[at].blocked = before(intent.id); }
+            continue
+        }
         let users = ended.iter().find(|(id, _)| *id == intent.id).map(|(_, users)| users.clone()).unwrap_or_default();
         held[at].resumed.push(Resumed { intended: intent.intended(), users });
     }
-    let resumed = unsettled_server.into_iter().filter_map(|row| server_intent_of(row).ok()).map(|intent| intent.intended()).collect();
-    Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed, organizations: held })
+    // The server's values, by the same rule: before each unsettled change that is left out, and with the others resumed.
+    let of_server: Vec<ServerIntent> = unsettled_server.into_iter().filter_map(|row| server_intent_of(row).ok()).collect();
+    let (resumed, left): (Vec<&ServerIntent>, Vec<&ServerIntent>) = of_server.iter().partition(|intent| asked && outstanding.contains(&intent.id));
+    let before_server = |kind: ServerKind| left.iter().find(|intent| intent.kind == kind)
+        .map(|intent| kept_server.iter().filter(|(id, _)| *id == intent.id).map(|(_, value)| value.clone()).collect::<Vec<String>>());
+    let sensitivity = match before_server(ServerKind::SensitivitySet) { Some(before) => before.first().cloned(), None => sensitivity };
+    let server = before_server(ServerKind::BlockedSet).unwrap_or(server);
+    Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed: resumed.into_iter().map(ServerIntent::intended).collect(), organizations: held })
 }
 
 /// The addresses whose sessions a change that takes access away ends: the mailbox's, or those of the domain's mailboxes.
