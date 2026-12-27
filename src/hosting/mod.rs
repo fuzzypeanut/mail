@@ -50,6 +50,13 @@
 //!   again under the server's proof and no other (`ServerChecked::replayed`), the server's next change waits for it,
 //!   the reconciler replays it, and what the engine refuses is taken back from the value the change kept.
 //!
+//! - A withdrawal of access (a revocation, disabling a domain or a mailbox, removing a mailbox) is said to the engine
+//!   as owed at the moment its intent is committed, before anything is waited for (`Engine::withdrawal_owed`), and
+//!   its question takes the turn before every other change that waits (`Turn::first`). So a change that is slow at
+//!   the engine does not keep the old access alive (E-16). The recovery (`recovering`) runs beside the service for
+//!   as long as it runs: it asks first for every withdrawal that is not confirmed, then reconciles, and tries again
+//!   after a pause that grows to a bound, with nobody asking. PRD 0093, piece 8c-20.
+//!
 //! Nothing calls this yet: the routes, screens and settings declarations are another piece, and they wait for the
 //! platform permission that lets an administrator manage hosting.
 #![allow(dead_code)]
@@ -64,7 +71,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use crate::{App, Fault, secret::{Credential, Sealer}};
 use crate::engine::{Address, Blocked, Change, Checked, content, CredentialId, DeliveryId, Diagnosis, Domain, Engine, Entry, Intended, KeyReference, Mailbox, MailboxId, Reach, Refusal,
-    RevisionState, Scope, Sensitivity, ServerChecked, SignIn, Status};
+    RevisionState, Scope, Sensitivity, ServerChecked, SignIn, Status, Withdrawal};
 
 #[cfg(test)]
 mod tests;
@@ -331,7 +338,95 @@ pub struct Reconciled { pub organizations: usize, pub remaining: u64 }
 
 /// One at a time: asking the engine about an intent and recording its answer. A request and the reconciler, or two
 /// requests, never interleave their questions to the engine. Provisional: one Mail service drives one engine.
-static SETTLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// A withdrawal of access takes the turn first: while one waits or asks, no other question begins, and the ones that
+/// waited before it wait on (`Turn`).
+static SETTLING: Turn = Turn::new();
+
+/// The turn at the engine. `lock` is the turn of an ordinary change or of the reconciler, in the order of arrival.
+/// `first` is the turn of a withdrawal of access: it waits only for the question that is being asked now, and every
+/// `lock`, whenever it began to wait, comes after it.
+struct Turn { one: tokio::sync::Mutex<()>, withdrawing: std::sync::atomic::AtomicUsize, passed: tokio::sync::Notify }
+/// A withdrawal that waits for the turn or has it.
+struct Withdrawing<'a>(&'a Turn);
+impl Drop for Withdrawing<'_> {
+    fn drop(&mut self) { if self.0.withdrawing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 { self.0.passed.notify_waiters() } }
+}
+/// The turn, until it is dropped.
+struct Turned<'a> { _one: tokio::sync::MutexGuard<'a, ()>, _withdrawing: Option<Withdrawing<'a>> }
+impl Turn {
+    const fn new() -> Turn { Turn { one: tokio::sync::Mutex::const_new(()), withdrawing: std::sync::atomic::AtomicUsize::new(0), passed: tokio::sync::Notify::const_new() } }
+    fn waiting(&self) -> bool { self.withdrawing.load(std::sync::atomic::Ordering::SeqCst) > 0 }
+    async fn lock(&self) -> Turned<'_> {
+        loop {
+            let passed = self.passed.notified();
+            tokio::pin!(passed);
+            passed.as_mut().enable();
+            if self.waiting() { passed.await; continue }
+            let one = self.one.lock().await;
+            // A withdrawal began to wait meanwhile: the turn is given up to it.
+            if !self.waiting() { return Turned { _one: one, _withdrawing: None } }
+        }
+    }
+    async fn first(&self) -> Turned<'_> {
+        self.withdrawing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let withdrawing = Withdrawing(self);
+        Turned { _one: self.one.lock().await, _withdrawing: Some(withdrawing) }
+    }
+}
+
+/// Wakes the recovery (`recovering`) when a request left a withdrawal of access unconfirmed.
+static RECOVER: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// What a change that takes access away withdraws, as Mail's tables name it: a credential of a mailbox, a mailbox,
+/// or a domain. What the engine is told is owed (`Engine::withdrawal_owed`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Access { Credential(Uuid, Uuid), Mailbox(Uuid), Domain(Domain) }
+impl Access {
+    pub fn of(&self) -> Withdrawal<'_> {
+        match self {
+            Access::Credential(mailbox, credential) => Withdrawal::Credential(MailboxId(*mailbox), CredentialId(*credential)),
+            Access::Mailbox(mailbox) => Withdrawal::Mailbox(MailboxId(*mailbox)),
+            Access::Domain(domain) => Withdrawal::Domain(domain),
+        }
+    }
+}
+/// The access an operation withdraws, read from the rows of its target. None for an operation that withdraws none.
+async fn access(db: &mut sqlx::PgConnection, organization: &str, operation: &str, target: Uuid) -> Result<Option<Access>, sqlx::Error> {
+    Ok(match Kind::named(operation) {
+        Some(Kind::CredentialRevoke) => sqlx::query_scalar("SELECT mailbox_id FROM hosted_credential WHERE organization=$1 AND id=$2").bind(organization).bind(target)
+            .fetch_optional(&mut *db).await?.map(|mailbox| Access::Credential(mailbox, target)),
+        Some(Kind::MailboxDisable | Kind::MailboxRemove) => Some(Access::Mailbox(target)),
+        Some(Kind::DomainDisable) => sqlx::query_scalar::<_, String>("SELECT name FROM hosted_domain WHERE organization=$1 AND id=$2").bind(organization).bind(target)
+            .fetch_optional(&mut *db).await?.and_then(|name| Domain::parse(&name).ok()).map(Access::Domain),
+        _ => None,
+    })
+}
+
+/// The pauses of the recovery (`Hosting::recovering`). After a pass that left something unsettled it waits `first`,
+/// then twice as long each time, up to `most`. After a pass that left nothing it waits `idle`, and begins at `first` again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pauses { pub first: std::time::Duration, pub most: std::time::Duration, pub idle: std::time::Duration }
+/// Provisional: one second, doubled to thirty; a look every fifteen seconds when nothing is unsettled.
+pub const PAUSES: Pauses = Pauses { first: std::time::Duration::from_secs(1), most: std::time::Duration::from_secs(30), idle: std::time::Duration::from_secs(15) };
+impl Pauses {
+    /// The pause after a pass, and the pause after the next one that leaves something unsettled.
+    fn after(&self, settled: bool, next: std::time::Duration) -> (std::time::Duration, std::time::Duration) {
+        if settled { (self.idle, self.first) } else { (next.min(self.most), (next * 2).min(self.most)) }
+    }
+}
+
+/// Runs the recovery beside the service for as long as it runs (`Hosting::recovering`), supervised: a pass that ends
+/// unexpectedly is written down and the recovery starts again. Without an engine it does nothing and ends.
+pub fn recover(app: std::sync::Arc<App>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while app.engine.is_some() {
+            let run = { let app = app.clone(); tokio::spawn(async move { Hosting::of(&app).recovering(PAUSES, |_| false).await }) };
+            if run.await.is_ok() { return }
+            eprintln!("mail hosting recovery: ended unexpectedly; it starts again");
+            tokio::time::sleep(PAUSES.first).await;
+        }
+    })
+}
 
 /// Where a test stops the layer, as a crash or a failed commit would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -698,8 +793,13 @@ impl<'a> Hosting<'a> {
         self.engine()?;
         // A proof that covers no organization opens nothing.
         who.proof.admits(who.proof.scope())?;
-        // An earlier change the engine has not heard of is told first, if the engine can be reached now.
-        if ordered { let _ = self.replay(who.proof.organization()).await; }
+        // An earlier change the engine has not heard of is told first, if the engine can be reached now. With none
+        // there is nothing to tell and nothing to wait for: a change that takes access away is then committed, and
+        // owed at the engine, without waiting for the turn of another organization's change.
+        if ordered {
+            let unsettled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND state='pending')").bind(who.proof.organization()).fetch_one(self.db).await?;
+            if unsettled { let _ = self.replay(who.proof.organization()).await; }
+        }
         let mut tx = self.db.begin().await?;
         // A refusal rolls a new row back with everything else.
         lock(&mut tx, who.proof.organization()).await?;
@@ -712,11 +812,18 @@ impl<'a> Hosting<'a> {
     }
 
     /// Commits what a change wrote, then asks the engine and records its answer.
-    async fn told(&self, open: Open<'a>, intent: Intent, secret: Option<&Credential>) -> Result<Changed, Refused> {
+    async fn told(&self, mut open: Open<'a>, intent: Intent, secret: Option<&Credential>) -> Result<Changed, Refused> {
+        // What a change that takes access away withdraws is read with the change, before the commit: between the
+        // commit and the engine's hold nothing is waited for.
+        let withdrawn = access(&mut open.tx, &intent.organization, intent.kind.action(), intent.target).await?;
+        let who = open.checked;
         self.reached(Step::IntentCommit)?;
         open.tx.commit().await?;
         self.reached(Step::AfterIntent)?;
-        let settled = { let _turn = SETTLING.lock().await; self.settle(&intent, secret, true).await? };
+        let settled = match &withdrawn {
+            Some(access) => self.withdrawing(who, &intent, access).await?,
+            None => { let _turn = SETTLING.lock().await; self.settle(&intent, secret, true).await? }
+        };
         let revision = number(intent.revision);
         match settled {
             Settled::Active => Ok(Changed { revision, state: RevisionState::Active }),
@@ -724,6 +831,69 @@ impl<'a> Hosting<'a> {
             Settled::Refused(refusal) => Err(refusal.into()),
         }
     }
+
+    /// A withdrawal of access whose intent a request just committed, under that request's proof. The engine is told at
+    /// once that it is owed, before the turn is waited for: an engine that lets its programs run only while Mail
+    /// renews their leases renews none from here on, whatever holds the turn and for however long. Then the
+    /// withdrawal is asked for before every other change that waits. It is owed no longer only when Mail's record of
+    /// it is settled (`settle`); left unconfirmed, the recovery is woken to ask again.
+    async fn withdrawing(&self, who: &Checked, intent: &Intent, access: &Access) -> Result<Settled, Refused> {
+        who.admits(Scope::Organization(&intent.organization))?;
+        self.engine()?.withdrawal_owed(who, access.of());
+        let settled = { let _turn = SETTLING.first().await; self.settle(intent, None, true).await };
+        if !matches!(settled, Ok(Settled::Active | Settled::Refused(_))) { RECOVER.notify_one() }
+        settled
+    }
+
+    /// Every withdrawal of access that is committed and not confirmed, of every organization (or of one), asked for
+    /// again, each before the changes that wait for the turn. Each is owed at the engine already (a request said so
+    /// when it committed it, and an engine that starts reads them, `owed`), and `settle` says it again. What is
+    /// still not confirmed stays owed.
+    async fn withdrawals(&self, only: Option<&str>) -> Result<(), Refused> {
+        self.engine()?;
+        let rows: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE state='pending' AND (operation=$1 OR operation=ANY($2))
+            AND ($3::text IS NULL OR organization=$3) ORDER BY created_at, organization, revision")).bind(Kind::CredentialRevoke.action()).bind(Kind::withdrawals()).bind(only).fetch_all(self.db).await?;
+        let mut failed = None;
+        for row in rows {
+            let intent = intent_of(row)?;
+            let settled = { let _turn = SETTLING.first().await; self.settle(&intent, None, false).await };
+            if let Err(refused) = settled { failed.get_or_insert(refused); }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// One pass of the recovery: the withdrawals of access that are not confirmed first, then the reconciler.
+    pub async fn recovered(&self) -> Result<Reconciled, Refused> { self.recovered_of(None).await }
+    async fn recovered_of(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
+        let first = self.withdrawals(only).await;
+        let rest = self.reconciling(only, only.is_none()).await;
+        first.and(rest)
+    }
+
+    /// The recovery: passes (`recovered`) for as long as the service runs, with nobody asking. What a pass leaves
+    /// unsettled (an engine that was not reached, an agent that was stopped) is asked for again after a pause that
+    /// grows to a bound (`Pauses`); a request that leaves a withdrawal unconfirmed wakes it at once. What it writes
+    /// is `report`'s line, when that changes. `ended`: for tests, which stop it after a pass.
+    pub async fn recovering(&self, pauses: Pauses, ended: impl FnMut(&Result<Reconciled, Refused>) -> bool) { self.recovering_of(None, pauses, ended).await }
+    async fn recovering_of(&self, only: Option<&str>, pauses: Pauses, mut ended: impl FnMut(&Result<Reconciled, Refused>) -> bool) {
+        if self.engine.is_none() { return }
+        let (mut next, mut written) = (pauses.first, None);
+        loop {
+            let result = self.recovered_of(only).await;
+            let line = report(&result);
+            if line != written {
+                eprintln!("{}", line.as_deref().unwrap_or("mail hosting reconciler: every change is settled with the engine"));
+                written = line;
+            }
+            if ended(&result) { return }
+            let (pause, after) = pauses.after(matches!(result, Ok(Reconciled { remaining: 0, .. })), next);
+            next = after;
+            tokio::select! { _ = tokio::time::sleep(pause) => {}, _ = RECOVER.notified() => {} }
+        }
+    }
+    /// For tests, which share one database and have an engine each: the recovery for one organization.
+    #[cfg(test)]
+    pub async fn recovering_for(&self, organization: &str, pauses: Pauses, ended: impl FnMut(&Result<Reconciled, Refused>) -> bool) { self.recovering_of(Some(organization), pauses, ended).await }
 
     /// The identifier an audit record names for an intent: the domain, the mailbox, or the mailbox of the credential.
     /// The organization's list of blocked senders has none: an organization has no identifier in Mail's tables.
@@ -788,6 +958,30 @@ impl<'a> Hosting<'a> {
         let checked = Checked::replayed(intent);
         // The proof made from an intent is for that intent's organization and nothing else.
         checked.admits(Scope::Organization(&intent.organization))?;
+        // A withdrawal of access is owed at the engine while it is asked for (it is already, when a request made
+        // it or the engine started with it), and owed no longer only when Mail's record of it is settled.
+        let withdrawn = match intent.kind.withdraws() || intent.kind == Kind::CredentialRevoke {
+            true => { let mut db = self.db.acquire().await?; access(&mut db, &intent.organization, intent.kind.action(), intent.target).await? }
+            false => None,
+        };
+        if let Some(access) = &withdrawn { engine.withdrawal_owed(&checked, access.of()) }
+        let settled = self.asking(engine, &checked, intent, secret, direct).await;
+        if let Some(access) = &withdrawn {
+            let over = match &settled {
+                Ok(Settled::Active | Settled::Refused(_)) => true,
+                // Not in force by the generation the engine reports now, and settled all the same: the engine
+                // confirmed it when it was acknowledged, and nothing asks for it under this name again.
+                Ok(Settled::Pending) => sqlx::query_scalar::<_, bool>("SELECT state<>'pending' FROM hosting_intent WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id)
+                    .fetch_optional(self.db).await.ok().flatten().unwrap_or(false),
+                Err(_) => false,
+            };
+            if over { engine.withdrawal_settled(&checked, access.of()) }
+        }
+        settled
+    }
+
+    /// `settle`, with the proof it made from the intent.
+    async fn asking(&self, engine: &dyn Engine, checked: &Checked, intent: &Intent, secret: Option<&Credential>, direct: bool) -> Result<Settled, Refused> {
         let now: Option<(String, i32)> = sqlx::query_as("SELECT state, attempts FROM hosting_intent WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.id)
             .fetch_optional(self.db).await?;
         let (state, attempts) = now.ok_or(Refusal::NotFound)?;
@@ -1541,6 +1735,7 @@ impl<'a> Hosting<'a> {
     /// not be repeated. A revocation never waits for another change of the organization.
     pub async fn credential_revoke(&self, who: &'a Admitted, mailbox: Uuid, credential: Uuid) -> Result<Revoked, Refused> {
         let mut open = self.open(who, false).await?;
+        let proof = open.checked;
         open.mailbox(mailbox).await?;
         let found: Option<(String, Option<i64>, bool)> = sqlx::query_as("SELECT organization, revoked_revision, confirmed_at IS NOT NULL FROM hosted_credential
             WHERE organization=$1 AND mailbox_id=$2 AND id=$3 FOR UPDATE").bind(open.checked.organization()).bind(mailbox).bind(credential)
@@ -1567,7 +1762,8 @@ impl<'a> Hosting<'a> {
                 intent_of(row)?
             }
         };
-        let settled = { let _turn = SETTLING.lock().await; self.settle(&intent, None, true).await? };
+        // Owed at the engine from here, before the turn is waited for, and asked before every change that waits.
+        let settled = self.withdrawing(proof, &intent, &Access::Credential(mailbox, credential)).await?;
         Ok(Revoked { confirmed: settled == Settled::Active, revision: number(intent.revision) })
     }
 
@@ -1728,6 +1924,32 @@ pub async fn held(db: &PgPool) -> Result<HeldAll, sqlx::Error> {
     }
     let resumed = unsettled_server.into_iter().filter_map(|row| server_intent_of(row).ok()).map(|intent| intent.intended()).collect();
     Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed, organizations: held })
+}
+
+/// A withdrawal of access that Mail's tables hold as committed and not confirmed, for an engine that is configured
+/// from them: whose it is, what it withdraws and the addresses whose sessions it ends.
+pub struct Owed { pub organization: String, pub access: Access, pub users: Vec<String> }
+
+/// Every withdrawal of access with an intent that is not settled: the revocations, and the domains and mailboxes that
+/// were disabled or removed. Mail asks the engine for each of them again until the engine confirms it (`recovering`).
+/// No member asks for this: the adapter of the selected engine does, when it starts, before it lets anything run.
+pub async fn owed(db: &PgPool) -> Result<Vec<Owed>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+    let rows: Vec<(String, String, Uuid)> = sqlx::query_as("SELECT organization, operation, target FROM hosting_intent WHERE state='pending' AND (operation=$1 OR operation=ANY($2)) ORDER BY organization, revision")
+        .bind(Kind::CredentialRevoke.action()).bind(Kind::withdrawals()).fetch_all(&mut *tx).await?;
+    let mut owed = Vec::new();
+    for (organization, operation, target) in rows {
+        let Some(access) = access(&mut tx, &organization, &operation, target).await? else { continue };
+        let users = match &access {
+            Access::Credential(mailbox, _) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
+                JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.organization=$1 AND m.id=$2").bind(&organization).bind(mailbox).fetch_all(&mut *tx).await?,
+            _ => sessions_ended(&mut tx, &operation, target).await?,
+        };
+        owed.push(Owed { organization, access, users });
+    }
+    tx.commit().await?;
+    Ok(owed)
 }
 
 /// The addresses whose sessions a change that takes access away ends: the mailbox's, or those of the domain's mailboxes.

@@ -13,6 +13,9 @@ fn because(refusal: Refusal) -> Refused { Refused::Because(refusal) }
 fn sealer() -> Sealer { Sealer::new(&[7; 32]).expect("a key") }
 fn tag() -> String { Uuid::new_v4().simple().to_string()[..12].to_owned() }
 
+#[path = "recovery_tests.rs"]
+mod recovery;
+
 /// The Mail database of tests/run.sh, as the runtime role.
 async fn database() -> PgPool {
     let _ = rustls::crypto::ring::default_provider().install_default();

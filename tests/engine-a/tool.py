@@ -261,6 +261,24 @@ def volume(program):
           % (program, name, len(list(secret.iterdir())), mount, len(AGENT_FILES), program))
 
 
+def empty(program):
+    """Runs as root in a helper container with the program's revision volume at /volume: the volume is replaced by
+    an empty one, as a new volume is when a workload is given one (PRD 0093, piece 8c-20). Nothing of it is kept:
+    no revision, no link. It belongs to the workload's user, as the volume does that "volume" fills. No other
+    volume of the workload is mounted here."""
+    profile = json.loads(pathlib.Path("/mail/deploy/engine-a/hardening.json").read_text())["workloads"][program]
+    root = pathlib.Path("/volume")
+    for path in sorted(root.iterdir()):
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    if any(root.iterdir()):
+        fail("the revision volume of %s is not empty" % program)
+    os.chown(root, profile["user"], profile["group"])
+    os.chmod(root, 0o755)
+
+
 def space(program, message_bytes):
     """Runs in a helper container with each volume of the program at the path the profile gives it."""
     profile = json.loads(pathlib.Path("/mail/deploy/engine-a/hardening.json").read_text())["workloads"][program]
@@ -509,7 +527,7 @@ def profile(root, status_directory):
 
 if __name__ == "__main__":
     command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
-    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2)}
+    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "empty": (empty, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
     commands["zone"] = (zone, 6 if len(arguments) == 6 else 5)
     if command not in commands or len(arguments) != commands[command][1]:

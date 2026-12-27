@@ -288,6 +288,21 @@ EOF
     if [ "${3:-}" = agents ]; then agents; else ready; fi
     publish >/dev/null
     ;;
+  replace-revisions)
+    # One workload is ended and started again with an empty revision volume, as when its configuration volume is
+    # replaced (PRD 0093, piece 8c-20). Its other volumes (the mailboxes, the queue) and its secrets are not touched.
+    # Only the agent is waited for: its program starts when Mail has put a revision in force there again.
+    case ${2:-} in transport) program=postfix ;; store) program=dovecot ;; filter) program=rspamd ;; *) fail "replace-revisions transport|store|filter" ;; esac
+    c=$(containers "$2")
+    docker kill -s KILL "$c" >/dev/null
+    docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+      --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume" -v "$root:/mail:ro" \
+      "$python" python -I -B /mail/tests/engine-a/tool.py empty "$program"
+    admit >/dev/null
+    docker start "$c" >/dev/null
+    agents
+    publish >/dev/null
+    ;;
   keeper)
     case ${2:-} in
       start) keep "${3:-0}" ;;

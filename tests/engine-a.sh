@@ -224,17 +224,19 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 }
 # What a live case can not do itself it asks of the harness by leaving a file: kill-PART (SIGKILL of a workload, the
 # agent and its program together, and its start), partition-PART and heal-PART (PART, or mail, leaves the test network
-# and joins it again). This loop does it, writes down when it had done it, and takes the file away.
+# and joins it again), replace-revisions-PART (the workload is ended and started again with an empty revision volume).
+# This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-*; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/replace-revisions-*; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
         kill-*) bash "$harness" kill "${name#kill-}" agents ;;
         partition-*) bash "$harness" partition "${name#partition-}" ;;
         heal-*) bash "$harness" heal "${name#heal-}" ;;
+        replace-revisions-*) bash "$harness" replace-revisions "${name#replace-revisions-}" ;;
       esac >>"$work/state/out/live-requests.txt" 2>&1 || echo "FAIL $name" >>"$work/state/out/live-requests.txt"
       date +%s.%N >"$work/state/out/live/done-$name"
       rm -f "$request"
@@ -328,6 +330,18 @@ live a_change_of_the_server_that_engine_a_refuses_is_taken_back
 echo "PASS a change of the server that Engine A refuses is taken back: $(value server-refusal) (Mail stopped after it committed a change of the sensitivity; the adapter held the intent's identifier for other content and refused the change as a conflict when the reconciler asked; Mail's tables then held the value before, the revision as refused and the intent as closed; the engine ran the revision it ran before, also after a restart of the adapter; and the same value, asked for again, was put in force)"
 live a_change_that_a_programs_checker_refuses_is_taken_back_and_holds_nothing_back
 echo "PASS a change that a program's own checker refuses is taken back and holds nothing back: $(value checker-refusal) (the adapter replaced one line of each revision it rendered with a value the store's checker refuses; a change of the server's sensitivity and a change of an organization's blocked senders were each refused as invalid, Mail's tables held the values before with the intents closed and the revisions refused, the agents held nothing of a refused revision and ran what they ran; then the same two changes were put in force)"
+# The review of pull request 56, piece 8c-20 (written 2026-12-26 and NOT run when they were added: their first run is
+# the hosted one). A revocation against a slow settings update, both through the hosting layer; the store's revision
+# volume replaced by an empty one (replace-revisions-store, above); a revocation that a stopped Mail left unconfirmed
+# (partition-store, heal-store).
+live a_revocation_is_not_held_up_by_a_slow_settings_update_that_has_mails_turn_at_the_engine
+echo "PASS a revocation asked through the hosting layer while a change of the server's sensitivity, 12 seconds from being staged and asked through the hosting layer too, had Mail's turn at the engine: the withdrawal was owed at the engine before it had the turn, the change gave way and was recorded as pending, the two open sessions were over within 5 seconds of the request and no sign-in that began later than that was taken, the engine confirmed the revocation, and the change was made when it was asked again: $(value preempt) (E-16; review of PR 56)"
+live a_store_whose_revision_volume_was_replaced_gets_the_revision_in_force_again_with_nothing_asked
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS the store's workload was started again with an empty revision volume, its mailboxes and the transport's queue kept, and nothing was asked of Mail: Mail found by the renewal the new agent refused that the revision was not in force there, renewed it nowhere, staged and switched the same revision again under its number, and renewed it when all three programs ran it; the mail that was in the mailbox was still there and new mail was delivered: $(value volume) (E-7, E-28; review of PR 56)"
+live a_revocation_mail_left_unconfirmed_is_owed_at_the_start_and_confirmed_by_the_recovery_when_the_store_is_back
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS a revocation recorded while the store was cut off the test network, and not confirmed when Mail stopped: a second adapter, started with every agent answering and only its keeper running, owed the withdrawal from Mail's tables before it renewed anything, and no program ran; with the store cut off again the recovery asked again by itself, with pauses; with the store back the engine confirmed the revocation and Mail renewed every lease, and nobody had asked for anything: $(value restart) (E-16; review of PR 56)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=
