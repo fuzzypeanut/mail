@@ -76,6 +76,7 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 smoke() { # the smoke cases, or the ones named, in a client container on the test network
   docker run --rm --name "$id-client" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
+    -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B /harness/smoke.py "$@"
 }
 
@@ -246,6 +247,9 @@ mkdir -p "$work/state/out/live"
 requests=$!
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
+# E-15 through Mail's own code and the running programs (written 2026-12-26 and NOT yet run when it was added).
+live two_organizations_on_engine_a_can_not_reach_each_other_through_mail_or_the_programs
+echo "PASS two organizations that Mail made on the one engine can not reach each other (E-15): the second's administrator was refused $(value isolation refusedThroughMail) operations of the hosting layer on the first's domain, mailbox, credential and deliveries, and $(value isolation refusedThroughTheEngineInterface) of the engine interface with its own proof; afterwards every program ran the revision of before and Mail held no new revision for either; the store took neither credential for the other's mailbox; two sessions with a recipient in each were filed by each recipient's lists only ($(value isolation filedByTheRecipientsListsOnly)); a mailbox the first disabled took nothing from the second"
 live a_revision_the_checker_refuses_is_not_switched
 echo "PASS a revision that a program's own checker refuses is staged and switched nowhere: for each of $(value refused-revision refused | grep -o '"program"' | grep -c .) programs in turn the agent answered check-refused, Mail's protocol reported the revision refused, and all three agents reported exactly what they reported before; a revision under another hash, a path outside the revision, key material, a switch to what is not staged and a discard of what is in force are refused as well (E-7)"
 echo "PASS a revision that every program would take, with a setting outside the rendering allow-list, was refused by Mail itself before any agent was asked, and nothing of it was staged (E-4): $(value unlisted)"
@@ -266,6 +270,20 @@ bash "$harness" probe start partial probe-account-partial.json
 live a_rollout_that_reaches_only_some_programs_defers_the_whole_server_until_it_is_complete
 bash "$harness" probe stop partial
 echo "PASS a rollout that reached one program (the filter cut off the test network) and one that reached two (the transport cut off): Mail reported the revision as pending and renewed nothing, deferred the mail it was handed, and within 5 seconds of the first program's switch no program took work; with the workload back Mail put the revision in force everywhere by itself, and every deferred message was delivered: $(value partial) (E-28, E-8: deferral for the whole server, the restrictive reading)"
+# E-8 and E-28, a setting probed every 200 ms: the blocked senders of each level, in an undisturbed rollout (48 seconds
+# in the hosted run of 72d052c) and with the rollout stopped after the first program for two levels and after the
+# second for the third (three rollouts, about 100 seconds each in that run, in which the third failed). The second case stops every program by the lease while
+# the transport may hold mail it took a moment before, so the queue is flushed while it runs.
+live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
+echo "PASS a sender newly blocked at the server's, an organization's and a member's level, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
+( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+flusher=$!
+live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+kill "$flusher" 2>/dev/null || true
+wait "$flusher" 2>/dev/null || true
+flusher=
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS the same probe with the rollout stopped after the first program (the filter cut off the test network) and after the second (the transport cut off), for each level: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, Mail deferred what it was handed and as many messages were delivered afterwards, and once the revision was in force everywhere the sender's mail was filed in Junk (E-8, E-28, Compose). For how long each program was stopped by its lease and what the probe got meanwhile is in the result; that outage is the deferral and is not counted as the setting at work: $(value e8-partial)"
 # E-7: the live case asks for an agent to be killed by leaving a file (kill-PART, above).
 live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
@@ -335,7 +353,7 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
 if [ -n "$only" ]; then
-  echo "PASS the Engine A harness, the K3s leg alone: the 12 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+  echo "PASS the Engine A harness, the K3s leg alone: the 13 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
 else
-  echo "PASS the Engine A harness: 12 smoke cases on Compose${helm:+ and the same 12 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+  echo "PASS the Engine A harness: 13 smoke cases on Compose${helm:+ and the same 13 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
 fi
