@@ -216,8 +216,8 @@ chart still opens no route from Mail to the engine; that stays the operator's an
 
 - a revision that each program's checker refuses in turn, through Mail's adapter (E-7);
 - each agent killed after a stage, after the first program switched and after all switched, and killed while it stages
-  a revision (here the node looks into the volume of the claim and kills when the unfinished directory of the revision
-  is there); and the filter's agent stopped where it stands for longer than a lease, during a switch (E-7, E-29);
+  a revision (the node looks into the volume of the claim and kills when the unfinished directory of the revision
+  is there; on Compose a helper beside the workload does the same); and the filter's agent stopped where it stands for longer than a lease, during a switch (E-7, E-29);
 - each first-slice setting probed every 200 ms, undisturbed rollout (E-8);
 - the backup and the restore with a queue that starts held (E-22). Here the held queue is listed and released by the
   Mail binary itself, `fp-mail engine-restored` and `fp-mail engine-release`, run beside the case.

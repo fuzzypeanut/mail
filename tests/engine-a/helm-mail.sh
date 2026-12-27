@@ -28,6 +28,7 @@ strike() { # part, program, and what is said beside the kill
   read -r pid _ <"$2"
   if [ "$(cat "/proc/$pid/comm")" != fp-mail-engine- ]; then echo "process $pid is no agent"; return; fi
   if [ "$3" = staging ]; then
+    : >"../live/armed-$1"
     end=$(($(date +%s) + 30)) turns=0
     while :; do
       for incoming in "/engine/$2-revision/revisions"/.incoming-*; do [ -e "$incoming" ] && break 2; done
@@ -193,7 +194,7 @@ mail_case a_revision_the_checker_refuses_is_not_switched
 note "PASS on K3s Mail's own adapter is refused a revision by each program's checker in turn, and it is staged and switched nowhere: all three agents report what they reported before (E-7; $took s): $(found refused-revision)"
 mail_case an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
 note "PASS on K3s, with Mail's own adapter, each agent was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills, each with a new pod): every workload came back holding one whole revision, the one before or the new one, and Mail put the new one in force everywhere (E-7; $took s): $(found killed)"
-mail_case an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges FP_ENGINE_A_KILLS_WHILE_STAGING=1
+mail_case an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges
 note "PASS on K3s each agent was killed with SIGKILL while its volume held the unfinished directory of a revision that Mail's own adapter sent it, with the three lists of blocked senders full: the staging was never answered, every program held the revision before, whole, none held the one that was cut off, and Mail staged it again and had it in force everywhere (E-7; $took s): $(found killed-staging)"
 mail_case a_switch_in_which_an_agent_is_held_up_for_longer_than_a_lease_ends_in_force
 note "PASS on K3s the filter's agent stood still (SIGSTOP) in the middle of a switch until the lease of the store was over, and the change was in force when it went on (E-7, E-29; $took s): $(found held-up)"

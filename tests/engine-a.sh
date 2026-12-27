@@ -277,7 +277,8 @@ for key in sys.argv[2:]: found = found[int(key)] if isinstance(found, list) else
 print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 }
 # What a live case can not do itself it asks of the harness by leaving a file: kill-PART (SIGKILL of a workload, the
-# agent and its program together, and its start), partition-PART and heal-PART (PART, or mail, leaves the test network
+# agent and its program together, and its start), kill-staging-PART (the same, when its volume holds a revision that is not
+# staged yet), partition-PART and heal-PART (PART, or mail, leaves the test network
 # and joins it again), hang-PART and unhang-PART (the agent of PART is stopped where it stands, and goes on), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
 # flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
 # again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
@@ -289,6 +290,7 @@ mkdir -p "$work/state/out/live"
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
+        kill-staging-*) bash "$harness" kill-staging "${name#kill-staging-}" ;;
         kill-*) bash "$harness" kill "${name#kill-}" agents ;;
         partition-*) bash "$harness" partition "${name#partition-}" ;;
         heal-*) bash "$harness" heal "${name#heal-}" ;;
@@ -363,7 +365,7 @@ if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$w
 echo "PASS each of the three agents was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills): every workload came back holding one whole revision, the one before or the new one, said which, and ran no program without a lease; Mail put the new revision in force everywhere by pushing it again: $(value killed)"
 live an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
-echo "PASS each of the three agents was killed with SIGKILL while it staged a revision with the three lists of blocked senders full: the staging was never answered, every program held the revision before, whole, and none held the one that was cut off; Mail staged it again and had it in force everywhere: $(value killed-staging) (E-7)"
+echo "PASS each of the three agents was killed with SIGKILL while it staged a revision with the three lists of blocked senders full, at a moment in which its volume held the unfinished directory of it: the staging was never answered, every program held the revision before, whole, and none held the one that was cut off; Mail staged it again and had it in force everywhere: $(value killed-staging) (E-7)"
 live a_switch_in_which_an_agent_is_held_up_for_longer_than_a_lease_ends_in_force
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
 echo "PASS the filter's agent stood still (SIGSTOP) in the middle of a switch until the lease of the store, which had switched first, was over: the change was in force when the agent went on, because Mail asked the programs once more: $(value held-up) (E-7, E-29)"
