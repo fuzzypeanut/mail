@@ -355,6 +355,17 @@ async fn mail_enables_a_domain_and_the_mailbox_receives_and_is_read() {
     // blocked senders at the three levels and the name of a DKIM key (the key of the settings fixture, an operator secret).
     let server = AdmittedServer::synthetic(organization, Uuid::new_v4());
     let list = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect::<Vec<String>>();
+    // A key is the operator's: the domain names it only after the server's administrator granted it to this domain
+    // (piece 8c-21). Without the grant the name is refused as unknown, nothing is recorded and no revision is made.
+    let ungranted = hosting.revisions(&who).await.expect("revisions");
+    match hosting.dkim_set(&who, "live.test", Some("example-test-2026")).await {
+        Err(Refused::Because(Refusal::NotFound)) => {}
+        other => panic!("a key that was not granted to the domain: {other:?}"),
+    }
+    assert_eq!(hosting.dkim(&who, "live.test").await.expect("the key name"), None, "a key that was not granted is named");
+    let after = hosting.revisions(&who).await.expect("revisions");
+    assert_eq!((after.active, after.target), (ungranted.active, ungranted.target), "a refused key name made a revision");
+    hosting.dkim_grant(&server, organization, "live.test", "example-test-2026").await.expect("the server's administrator grants the key to the domain");
     for (what, change) in [("sensitivity", hosting.sensitivity_set(&server, Sensitivity::High).await), ("the server's list", hosting.blocked_server_set(&server, &list(&["blocked-server.test"])).await),
         ("the organization's list", hosting.blocked_organization_set(&who, &list(&["pest@blocked-organization.test"])).await),
         ("the member's list", hosting.blocked_personal_set(&who, mailbox.0, &list(&["pest@blocked.test", "elsewhere.test"])).await),
