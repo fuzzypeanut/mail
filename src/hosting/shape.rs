@@ -189,14 +189,186 @@ mod tests {
     use crate::engine::{Description, double::Double};
     use super::super::tests::{database, member, sealer, server_turn, tag};
 
+    /// Rust source without its comments and without the content of its string and character literals, so that a brace
+    /// or a word in one of them is not read as code. Lifetimes stay.
+    fn code(source: &str) -> String {
+        let text: Vec<char> = source.chars().collect();
+        let (mut out, mut at) = (String::new(), 0);
+        while at < text.len() {
+            let rest = &text[at..];
+            if rest.starts_with(&['/', '/']) { while at < text.len() && text[at] != '\n' { at += 1 } continue }
+            if rest.starts_with(&['/', '*']) {
+                let mut depth = 0;
+                loop {
+                    if text[at..].starts_with(&['/', '*']) { depth += 1; at += 2 } else if text[at..].starts_with(&['*', '/']) { depth -= 1; at += 2 } else { at += 1 }
+                    if depth == 0 || at >= text.len() { break }
+                }
+                out.push(' ');
+                continue;
+            }
+            // r"…", r#"…"#, br#"…"#: to the quote that the same number of hashes follows.
+            let word = at == 0 || !(text[at - 1].is_alphanumeric() || text[at - 1] == '_');
+            let raw = if word && rest[0] == 'r' { Some(1) } else if word && rest.starts_with(&['b', 'r']) { Some(2) } else { None };
+            if let Some(skip) = raw {
+                let hashes = rest[skip..].iter().take_while(|c| **c == '#').count();
+                if rest.get(skip + hashes) == Some(&'"') {
+                    at += skip + hashes + 1;
+                    while at < text.len() && !(text[at] == '"' && text[at + 1..].iter().take(hashes).filter(|c| **c == '#').count() == hashes) { at += 1 }
+                    at += 1 + hashes;
+                    out.push_str("\"\"");
+                    continue;
+                }
+            }
+            if rest[0] == '"' {
+                at += 1;
+                while at < text.len() && text[at] != '"' { at += if text[at] == '\\' { 2 } else { 1 } }
+                at += 1;
+                out.push_str("\"\"");
+                continue;
+            }
+            if rest[0] == '\'' {
+                // A character: an escape, or one character and the closing quote. Anything else is a lifetime.
+                if rest.get(1) == Some(&'\\') {
+                    at += 3;
+                    while at < text.len() && text[at] != '\'' { at += 1 }
+                    at += 1;
+                    out.push_str("' '");
+                    continue;
+                }
+                if rest.get(2) == Some(&'\'') { at += 3; out.push_str("' '"); continue }
+            }
+            out.push(rest[0]);
+            at += 1;
+        }
+        out
+    }
+
+    /// The names of the methods anyone outside the layer can call (`pub fn`, `pub async fn`), of every inherent
+    /// `impl` of `Hosting` in the source: however many there are, wherever they stand and however they are indented.
+    fn inherent(source: &str) -> Vec<String> {
+        let code = code(source);
+        let bytes = code.as_bytes();
+        let words: Vec<(usize, &str)> = {
+            let (mut words, mut start) = (Vec::new(), None);
+            for (at, c) in code.char_indices().chain([(code.len(), ' ')]) {
+                match (c.is_alphanumeric() || c == '_', start) {
+                    (true, None) => start = Some(at),
+                    (false, Some(from)) => { words.push((from, &code[from..at])); start = None }
+                    _ => {}
+                }
+            }
+            words
+        };
+        let mut found = Vec::new();
+        for (at, _) in words.iter().filter(|(_, word)| *word == "impl") {
+            let Some(open) = code[*at..].find(['{', ';']).map(|offset| at + offset).filter(|open| bytes[*open] == b'{') else { continue };
+            // The header: "impl", generics, then the type. A trait's impl ("for") is not the layer's own.
+            let mut header = code[at + 4..open].trim();
+            if header.starts_with('<') {
+                let mut depth = 0;
+                let end = header.char_indices().find(|(_, c)| { match c { '<' => depth += 1, '>' => depth -= 1, _ => {} } depth == 0 }).map_or(header.len(), |(end, _)| end + 1);
+                header = header[end..].trim();
+            }
+            if header.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == "for") { continue }
+            let named = header.split(['<', ' ', '\n']).next().unwrap_or("").rsplit("::").next().unwrap_or("");
+            if named != "Hosting" { continue }
+            let mut depth = 0;
+            let mut end = open;
+            for (offset, byte) in bytes[open..].iter().enumerate() {
+                match byte { b'{' => depth += 1, b'}' => depth -= 1, _ => {} }
+                if depth == 0 { end = open + offset; break }
+            }
+            assert!(end > open, "an impl of Hosting that does not end");
+            // Its own methods: "pub", then "fn" or "async fn", where one brace is open.
+            let mut depth = 0;
+            let mut next = words.iter().skip_while(|(start, _)| *start < open).take_while(|(start, _)| *start < end).peekable();
+            let mut read = open;
+            while let Some((start, word)) = next.next() {
+                for byte in &bytes[read..*start] { match byte { b'{' => depth += 1, b'}' => depth -= 1, _ => {} } }
+                read = *start;
+                if depth != 1 || *word != "pub" || bytes[start + 3] == b'(' { continue }
+                let mut name = next.peek().map(|(_, word)| *word);
+                if name == Some("async") { next.next(); name = next.peek().map(|(_, word)| *word) }
+                if name != Some("fn") { continue }
+                next.next();
+                found.push(next.peek().expect("a method's name").1.to_owned());
+            }
+        }
+        found
+    }
+
+    /// Every file of Rust under `src/hosting`, read where the tests are built. Not a list kept here: a file that is
+    /// added is read without anyone remembering to add it.
+    fn sources() -> Vec<(String, String)> {
+        fn read(directory: &std::path::Path, into: &mut Vec<(String, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(directory).unwrap_or_else(|error| panic!("{}: {error}: this test reads the layer's source", directory.display())).map(|entry| entry.unwrap().path()).collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() { read(&path, into) } else if path.extension().is_some_and(|extension| extension == "rs") { into.push((path.display().to_string(), std::fs::read_to_string(&path).unwrap())) }
+            }
+        }
+        let mut found = Vec::new();
+        read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hosting"), &mut found);
+        found
+    }
+
+    /// What the layer can be asked: every public method of every `impl` of `Hosting` in every file under
+    /// `src/hosting`, but the three that make a layer and answer nothing.
+    fn layer() -> Vec<String> {
+        let sources = sources();
+        assert!(sources.iter().any(|(path, _)| path.ends_with("src/hosting/mod.rs")) && sources.len() >= 3, "{:?}", sources.iter().map(|(path, _)| path).collect::<Vec<_>>());
+        let all: Vec<String> = sources.iter().flat_map(|(_, source)| inherent(source)).collect();
+        for made in ["of", "new", "breaking"] { assert_eq!(all.iter().filter(|name| *name == made).count(), 1, "{made}") }
+        all.into_iter().filter(|name| !["of", "new", "breaking"].contains(&name.as_str())).collect()
+    }
+
+    /// The guard reads every impl of the layer, not the first one of one file (found in review of pull request 64: a
+    /// second `impl Hosting` in another file, as `src/hosting/client.rs` of piece E-11 is, was not read, so a call
+    /// without a declared shape would have passed).
+    #[test]
+    fn a_method_of_a_second_impl_of_the_layer_in_another_file_is_found() {
+        let first = "pub struct Hosting<'a> { db: &'a str }\nimpl<'a> Hosting<'a> {\n    pub fn new() -> Self { let brace = \"}\"; let c = '}'; Hosting { db: brace } }\n    pub async fn one(&self) -> u8 { if true { 1 } else { 2 } }\n}\n";
+        let second = r##"
+            use super::*;
+            // impl Hosting<'_> { pub async fn in_a_comment(&self) {} }
+            /* impl Hosting<'_> { pub async fn in_a_block_comment(&self) {} } */
+            const TEXT: &str = "impl Hosting<'_> { pub async fn in_a_string(&self) {} }";
+            const RAW: &str = r#"impl Hosting<'_> { pub async fn in_a_raw_string(&self) {} } "quoted" "#;
+            impl From<u8> for Hosting<'_> { fn from(_: u8) -> Self { todo!() } }
+            impl Other { pub async fn of_another_type(&self) {} }
+            mod inner {
+                impl<'a> super::Hosting<'a>
+                {
+                    /// Indented, its brace on a line of its own, and after a closing brace of its own.
+                    pub(super) async fn followed(&self) { match 1 { _ => {} } }
+                    async fn private(&self) {}
+                    pub async fn access_revoke(&self, who: &'a str) -> Result<(), ()> { let closure = || { pub_fn() }; Ok(()) }
+                    pub
+                    async
+                    fn account_connect<T>(&self) {}
+                    pub fn plain(&self) { fn nested() {} struct Inner; impl Inner { pub fn of_an_inner_type(&self) {} } }
+                }
+            }
+            impl crate::hosting::Hosting<'_> { pub async fn by_its_path(&self) {} }
+        "##;
+        assert_eq!(inherent(first), ["new", "one"]);
+        assert_eq!(inherent(second), ["access_revoke", "account_connect", "plain", "by_its_path"]);
+        // What the guard was before: the first impl of one file, to its first closing brace at the start of a line.
+        let before = &first[first.find("impl<'a> Hosting<'a> {").unwrap()..];
+        let before = &before[..before.find("\n}\n").unwrap()];
+        assert!(before.contains("one") && !before.contains("access_revoke"));
+        // And of this repository: the methods of mod.rs are found, and the other files have none today.
+        let own = inherent(include_str!("mod.rs"));
+        assert!(own.len() >= 35 && own.contains(&"reconcile".to_owned()) && own.contains(&"delivery_record".to_owned()), "{own:?}");
+        assert!(inherent(include_str!("shape.rs")).is_empty() && inherent(include_str!("tests.rs")).is_empty());
+    }
+
     /// Every call of the layer is declared with a shape, or named as one nobody asks; and nothing else is declared.
     #[test]
     fn every_answer_of_the_hosting_layer_has_a_declared_shape() {
         let (answers, definition): (Value, Value) = (serde_json::from_str(ANSWERS).unwrap(), contract::definition());
-        let source = include_str!("mod.rs");
-        let layer = &source[source.find("impl<'a> Hosting<'a> {").expect("the layer")..];
-        let layer = &layer[..layer.find("\n}\n").expect("its end")];
-        let methods: Vec<&str> = layer.lines().filter_map(|line| line.strip_prefix("    pub async fn ")).map(|rest| rest.split(['(', '<']).next().unwrap()).collect();
+        let methods = layer();
+        let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
         assert!(methods.len() >= 32, "{methods:?}");
         let calls = answers["calls"].as_array().unwrap();
         let unasked = answers["unasked"].as_object().unwrap();

@@ -608,8 +608,10 @@ Run on this machine, 2026-12-26, on the tree merged with the integration branch 
 | `bash tests/engine.sh` | exit 0, 22 PASS lines |
 | `bash tests/parity.sh --no-reproduce` | exit 0 |
 | `bash tests/dco.sh` | exit 0 |
-| `bash tests/compat.sh pinned service` | before the merge (the tree of this piece on `66f1de9`): exit 0. After the merge: the hosting tests passed, 26 of 26; the rest of the run had not ended when this was written |
+| `bash tests/compat.sh pinned service` | before the merge (the tree of this piece on `66f1de9`): exit 0. After the merge: **exit 1**. The hosting tests passed, 26 of 26; one line failed, in the outbox's part, which this branch does not touch: `FAIL a message whose authorization expired during its delivery: expected 'queued 0 none', found 'relayed 1 none'`. The machine was running several agents' suites at once; the run was not repeated (hosted CI runs it), so whether it is the load is not shown |
 | `bash tests/engine-a.sh`, the hosted `engine` job | not run |
+
+After that, the guard over the hosting layer's answers was corrected (it read one `impl` of one file; it reads every `impl` of `Hosting` in every file under `src/hosting` now, with a regression): `docker build --target test .` exit 0 (102 passed, 0 failed, 53 ignored; the agent's 16), `bash tests/engine.sh` exit 0, `bash tests/parity.sh --no-reproduce` exit 0, `bash tests/dco.sh` exit 0. The service suite was not run again: the change is one unit test, which it does not run.
 
 ## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
 
