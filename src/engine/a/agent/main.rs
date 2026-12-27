@@ -1684,6 +1684,32 @@ mod tests {
     }
 
     #[test]
+    fn what_joins_two_stores_hands_on_every_byte_as_it_comes() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        let ((mut store, near), (far, mut agent)) = (UnixStream::pair().expect("a pair"), UnixStream::pair().expect("a pair"));
+        near.set_nonblocking(true).expect("an end that does not wait");
+        far.set_nonblocking(true).expect("an end that does not wait");
+        agent.set_read_timeout(Some(Duration::from_secs(5))).expect("a limit");
+        let passing = std::thread::spawn(move || copy::passed(near.as_raw_fd(), far.as_raw_fd()));
+        // Without a line end, and with something after one: nothing waits for more.
+        for part in [&b"no line end"[..], b"a line\nand a rest"] {
+            store.write_all(part).expect("written");
+            let mut came = vec![0u8; part.len()];
+            agent.read_exact(&mut came).expect("handed on at once");
+            assert_eq!(came, part);
+        }
+        // More than the buffers between them hold.
+        let much: Vec<u8> = (0..4_000_000u32).map(|at| (at % 251) as u8).collect();
+        let sent = much.clone();
+        let writing = std::thread::spawn(move || { store.write_all(&sent).expect("written"); });
+        let mut came = vec![0u8; much.len()];
+        agent.read_exact(&mut came).expect("all of it");
+        assert!(came == much);
+        writing.join().expect("written");
+        passing.join().expect("ended").expect("ended well");
+    }
+
+    #[test]
     fn a_mailbox_that_is_copied_anew_is_put_aside_whole_and_only_once() {
         let root = Path::new("/tmp/fp-agent-test-aside");
         let _ = fs::remove_dir_all(root);

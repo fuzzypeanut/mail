@@ -15,7 +15,7 @@
 //! hashes. It is made by the store of each side alone, and says nothing about what the copy did.
 
 use super::*;
-use std::{collections::BTreeSet, os::{fd::{AsRawFd, OwnedFd}, linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixListener, UnixStream}}, process::Child, sync::Mutex};
+use std::{collections::BTreeSet, os::{fd::{AsFd, AsRawFd, OwnedFd}, linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixListener, UnixStream}}, process::Child, sync::Mutex};
 
 const CONF: &str = "/revision/current/dovecot/dovecot.conf";
 /// The store's end that is read, and the store's end that is written.
@@ -78,14 +78,35 @@ impl Running {
 /// The other side of `JOIN`: this process hands its input and its output to the agent, and ends when the agent says so.
 pub fn join(name: &str) -> Result<(), String> {
     let wrong = |error: std::io::Error| error.to_string();
+    // The files themselves: the library's own standard output keeps what comes after the last line end, and the two
+    // stores would wait for each other.
+    let (input, output) = (std::io::stdin().as_fd().try_clone_to_owned().map_err(wrong)?, std::io::stdout().as_fd().try_clone_to_owned().map_err(wrong)?);
     let socket = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name).map_err(wrong)?).map_err(wrong)?;
-    let mut back = socket.try_clone().map_err(wrong)?;
+    let back = socket.try_clone().map_err(wrong)?;
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut back);
+        let _ = passed(input.as_raw_fd(), back.as_raw_fd());
         let _ = back.shutdown(std::net::Shutdown::Write);
     });
-    let (mut socket, mut out) = (socket, std::io::stdout().lock());
-    std::io::copy(&mut socket, &mut out).and_then(|_| out.flush()).map(|_| ()).map_err(wrong)
+    passed(socket.as_raw_fd(), output.as_raw_fd()).map_err(wrong)
+}
+/// Hands on every byte as it comes, until there are no more. The store may have made its ends ones that do not wait.
+pub fn passed(from: i32, to: i32) -> std::io::Result<()> {
+    let wait = |fd, events| { let mut polled = libc::pollfd { fd, events, revents: 0 }; unsafe { libc::poll(&mut polled, 1, -1); } };
+    let again = |error: &std::io::Error| matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted);
+    let mut chunk = vec![0u8; CHUNK];
+    loop {
+        wait(from, libc::POLLIN);
+        let read = unsafe { libc::read(from, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if read == 0 { return Ok(()) }
+        let Ok(read) = usize::try_from(read) else { let error = std::io::Error::last_os_error(); if again(&error) { continue } return Err(error) };
+        let mut left = &chunk[..read];
+        while !left.is_empty() {
+            wait(to, libc::POLLOUT);
+            let written = unsafe { libc::write(to, left.as_ptr().cast(), left.len()) };
+            let Ok(written) = usize::try_from(written) else { let error = std::io::Error::last_os_error(); if again(&error) { continue } return Err(error) };
+            left = &left[written..];
+        }
+    }
 }
 
 type Stream = StreamOwned<ServerConnection, Timed>;
