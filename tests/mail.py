@@ -162,7 +162,9 @@ WORKSPACE_GATEWAY, ADMINISTRATIVE_GATEWAY = "fixture-gateway", "fixture-admin-ga
 
 def gateway_of(path):
     """The Gateway through which a request for this path of Mail comes in an installation."""
-    administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization"))
+    # The routes under /accounts/hosted are decided by the organization's settings permission (PRD 0093 E-11), which
+    # counts only on a delegation of the administrative Gateway.
+    administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization")) or path.startswith("/accounts/hosted")
     return ADMINISTRATIVE_GATEWAY if administrative or path.startswith("/settings/diagnosis/") else WORKSPACE_GATEWAY
 
 def token(org, who, gateway=WORKSPACE_GATEWAY):
@@ -2907,11 +2909,13 @@ def levels():
         assert api("GET", path) == UNSET, "a write through the workspace Gateway was stored"
     asked = dict(mailbox="alice@example.test", sender="a@spam.test")
     assert api("POST", diagnosis_of(alice_actor) + "/sender", asked, expected=403, **workspace)["code"] == "ACCESS_DENIED"
+    for hosted in ("/accounts/hosted", "/accounts/hosted/disable", "/accounts/hosted/restore", "/accounts/hosted/revoke"):
+        assert api("POST", hosted, dict(mailbox=str(uuid4())), expected=403, **workspace)["code"] == "ACCESS_DENIED"
     # (That the administrative Gateway's delegation opens a diagnosis and the check is shown by levels_diagnosis and
     # levels_lookup, which count their audit records.)
     for path in ("/settings/personal", "/settings/effective", "/settings/viewed"):
         assert api("GET", path, **workspace) == api("GET", path, gateway=ADMINISTRATIVE_GATEWAY)
-    print("PASS the server's and the organization's settings, a diagnosis and the check of a sender are refused to their own"
+    print("PASS the server's and the organization's settings, a diagnosis, the check of a sender and the four routes for a hosted mailbox are refused to their own"
           " administrator through the workspace Gateway and nothing is stored; the member's own settings answer through either")
 
     for path in (SERVER, ORGANIZATION):

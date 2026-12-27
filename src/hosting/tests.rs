@@ -2996,14 +2996,14 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
 /// and Alice org-second.
 const OLIVIA: &str = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac";
 const ALICE: &str = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e";
-/// A route delegation as the Gateway's, signed by the suite's issuer, for one request (tests/mail.py, `token`).
-fn delegation(bundle: &std::path::Path, organization: &str, member: &str) -> String {
+/// A route delegation as a Gateway's, signed by the suite's issuer, for one request (tests/mail.py, `token`).
+fn delegation(bundle: &std::path::Path, gateway: &str, organization: &str, member: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
     let key = PrivateKeyDer::from_pem_file(bundle.join("issuer.pem")).expect("the issuer's key of the suite");
     let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(key.secret_der()).expect("an Ed25519 key");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_secs();
-    let claims = serde_json::json!({"iss": "fixture-issuer", "delegated_by": "fixture-gateway", "aud": "fp.authorization", "sub": member, "scope": "authorization:check",
+    let claims = serde_json::json!({"iss": "fixture-issuer", "delegated_by": gateway, "aud": "fp.authorization", "sub": member, "scope": "authorization:check",
         "iat": now, "nbf": now, "exp": now + 5, "jti": Uuid::new_v4().to_string(), "organization_id": organization, "action": "org.fuzzypeanut.mail.mailbox",
         "resource_owner": "org.fuzzypeanut.mail", "resource_type": "platform.route", "resource_id": "mailbox", "capability_version": "1.0.0"});
     let payload = format!("{}.{}", URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(claims.to_string()));
@@ -3052,8 +3052,11 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     let at = listener.local_addr().expect("its address");
     tokio::spawn(async move { axum::serve(listener, crate::router(app)).await.expect("the router serves") });
     let (olivia, alice): (Uuid, Uuid) = (OLIVIA.parse().unwrap(), ALICE.parse().unwrap());
-    let as_olivia = || delegation(&bundle, "org-first", OLIVIA);
-    let elsewhere = || delegation(&bundle, "org-second", ALICE);
+    // The permission that decides these routes counts only on a delegation of the administrative Gateway (platform PRD
+    // 0066; FP_SETTINGS_GATEWAY_ISSUER in tests/run.sh).
+    let as_olivia = || delegation(&bundle, "fixture-admin-gateway", "org-first", OLIVIA);
+    let through_the_workspace = || delegation(&bundle, "fixture-gateway", "org-first", OLIVIA);
+    let elsewhere = || delegation(&bundle, "fixture-admin-gateway", "org-second", ALICE);
     let _ = alice;
     let sealer = sealer();
 
@@ -3071,6 +3074,7 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     // Without a delegation nothing is asked of anyone, and a mailbox nobody has is not found.
     for path in ROUTES {
         assert_eq!(code(&route(path, None, Uuid::new_v4()).await), refused(401, "AUTHENTICATION_REQUIRED"), "{path} without a delegation");
+        assert_eq!(code(&route(path, Some(through_the_workspace()), Uuid::new_v4()).await), refused(403, "ACCESS_DENIED"), "{path} for the administrator through the workspace Gateway");
         assert_eq!(code(&route(path, Some(as_olivia()), Uuid::new_v4()).await), refused(404, "NOT_FOUND"), "{path} for no mailbox");
         assert_eq!(code(&asked(at, "POST", path, Some(&as_olivia()), None, Some(json!({"mailbox": "none"}))).await), refused(400, "INVALID_REQUEST"), "{path} with no identifier");
     }
