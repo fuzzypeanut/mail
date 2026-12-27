@@ -118,14 +118,20 @@ def ask_runner(what, wait=240):
         if time.time() >= end: raise Failed("the runner did not answer: " + what)
         time.sleep(0.1)
 
-def submit(user, sender, rcpt, subject, written_from=None):
-    """A signed-in submission. Returns the reply code of each stage. written_from is the From header field as the
-    member writes it, where it is not the envelope sender."""
+def member_session(user):
+    """A session of a signed-in member on the submission port, and the reply code of each stage so far."""
     c = Smtp(SUBMISSION); out = {}
+    c.hello("client.test"); out["starttls"] = c.starttls()[0]; c.cmd("EHLO client.test")
+    out["tls"] = c.s.version() if out["starttls"] == 220 else None
+    out["sign_in"] = c.auth_plain(user[0], user[1])[0]
+    return c, out
+
+def submit(user, sender, rcpt, subject, written_from=None, session=None):
+    """A signed-in submission. Returns the reply code of each stage. written_from is the From header field as the
+    member writes it, where it is not the envelope sender. session is a member_session to send it in, which stays
+    open; without one the message has a session, and a sign-in, of its own."""
+    c, begun = session or member_session(user); out = dict(begun)
     try:
-        c.hello("client.test"); out["starttls"] = c.starttls()[0]; c.cmd("EHLO client.test")
-        out["tls"] = c.s.version() if out["starttls"] == 220 else None
-        out["sign_in"] = c.auth_plain(user[0], user[1])[0]
         out["mail"] = c.cmd(f"MAIL FROM:<{sender}>")[0]
         out["rcpt"] = c.cmd(f"RCPT TO:<{rcpt}>")[0]
         if out["rcpt"] == 250 and c.cmd("DATA")[0] == 354:
@@ -134,7 +140,7 @@ def submit(user, sender, rcpt, subject, written_from=None):
             c.raw(text); out["end_of_data"], out["said"] = c.reply()[:2]
         return out
     finally:
-        c.close()
+        if session is None: c.close()
 
 
 @case("receive-in-each-organization")
@@ -200,9 +206,12 @@ def written_from():
     cases += [(user, written, False) for user, written in (
         (OLIVIA, f"<{coworker}>"), (OLIVIA, f"<{OLIVIA[0]}>, <{coworker}>"), (OLIVIA, f"<{coworker}>, <{OLIVIA[0]}>"), (OLIVIA, f"<{OLIVIA[0]}>\r\nFrom: <{coworker}>"),
         (OLIVIA, f"<{NOAH[0]}>"), (OLIVIA, f"<ceo@{OUTSIDE}>"), (NOAH, f"<{OLIVIA[0]}>"), (NOAH, f"<{NOAH[0]}>, <{OLIVIA[0]}>"), (NOAH, f'"{NOAH[0]}" <{OLIVIA[0]}>'))]
+    # One session, and one sign-in, for each member: the transport takes twelve sign-ins a minute from one address
+    # (budget.py), and a session for each of these messages would be more.
+    sessions = {user: member_session(user) for user in (OLIVIA, NOAH)}
     for number, (user, written, own) in enumerate(cases):
         subject = f"smoke-from-{number}-{TAG}"
-        sent = submit(user, user[0], f"sender@{PEER}", subject, written_from=written)
+        sent = submit(user, user[0], f"sender@{PEER}", subject, written_from=written, session=sessions[user])
         what = f"{user[0]} writes {written!r}"
         expect(sent.get("sign_in") == 235 and sent.get("rcpt") == 250, f"{what}: the message was not taken as far as its content: {sent}")
         if own:
@@ -214,6 +223,7 @@ def written_from():
             expect(500 <= sent["end_of_data"] < 600 and "From address" in str(sent["said"]), f"{what}: not refused for good for its From field: {sent}")
             refused.append(subject)
             out[what] = f"{sent['end_of_data']} {sent['said']}"
+    for session, _ in sessions.values(): session.close()
     # The messages that were taken came after, or beside, the refused ones: whatever was to arrive has.
     last = f"smoke-from-last-{TAG}"
     expect(submit(OLIVIA, OLIVIA[0], f"sender@{PEER}", last).get("end_of_data") == 250, "an ordinary message is not taken any more")
