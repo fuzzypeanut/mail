@@ -41,3 +41,14 @@ The admission check admits the agent image only as the install step, by the repo
 **Keys are operator secrets, never part of a revision.** Each workload mounts exactly two secrets read-only. The first is the program's: Postfix and Dovecot their TLS key and certificate at `/secrets/tls` (`key.pem`, `cert.pem`), Rspamd the DKIM keys at `/secrets/dkim` (`SELECTOR.key`). The second is its agent's, at `/secrets/agent`: `ca.pem`, the CA that issued Mail's certificate, and the agent's own `cert.pem` and `key.pem`. On Compose these are the named volumes `postfix-tls`, `dovecot-tls` and `rspamd-dkim`, and `postfix-agent`, `dovecot-agent` and `rspamd-agent`, which the operator fills and which the workload cannot write. The checks refuse a secret mounted for writing, a third secret, another workload's secret and any host path.
 
 **The chart expects**, created by the operator in the release's namespace: five PersistentVolumeClaims, `mail-engine-a-postfix-queue`, `mail-engine-a-dovecot-mail` and one `mail-engine-a-<program>-revision` for each of the three programs; and six Secrets, `mail-engine-a-postfix-tls`, `mail-engine-a-dovecot-tls`, `mail-engine-a-rspamd-dkim` and one `mail-engine-a-<program>-agent` for each of the three programs, with the file names above as keys. The revision claims are mounted for writing. The queue claim needs at least 225 MiB free (`min_free_mib` in the profile): Postfix takes no mail with less than one and a half times the largest message size.
+
+## After a restore
+
+Restore Mail's database, the queue volume and the mailbox volume of one backup. Leave the three revision volumes empty:
+Mail makes the revision from its database, and an empty revision volume is what tells the transport's agent to put the
+restored queue on hold. A backup cannot know what was delivered after it was taken, so nothing in it is sent by itself.
+With Mail running, in its container or with its configuration mounted:
+
+1. `fp-mail engine-restored` prints, as JSON, the held messages with the recipients still outstanding, and the
+   mailboxes that only the store has or only Mail has. A mailbox that was never used is listed as in Mail only.
+2. `fp-mail engine-release` prints the held messages once more and releases all of them.
