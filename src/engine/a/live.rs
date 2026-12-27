@@ -776,14 +776,17 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let resumed_late = loop {
         let (asked, status, code, next, last): (bool, String, Option<String>, f64, Option<f64>) = sqlx::query_as("SELECT sync_requested, status, status_code,
             extract(epoch FROM next_sync_at)::float8, extract(epoch FROM last_sync_at)::float8 FROM account WHERE id=$1").bind(account.id).fetch_one(&db).await.expect("the account");
-        assert!(!asked, "a synchronization was asked for, so this would not show that the worker goes on by itself");
+        // Until the worker takes the account nothing may have asked for it. (Afterwards the flag is the worker's own:
+        // a pass that has more to do asks for the next.)
+        assert!(!asked || status != "error", "a synchronization was asked for, so this would not show that the worker goes on by itself");
         if status == "connected" {
             let late = last.expect("a synchronization that succeeded has its time") - due;
             assert!(tries >= 1 && (0.0..=30.0).contains(&late), "the worker synchronized {late:.1} s after the time it had set for the account (not before it, and at most 30 s after)");
             break late
         }
         if next != due { tries += 1; due = next }
-        assert!(status == "error" && unforced.elapsed() < Duration::from_secs(420), "the account does not synchronize again by itself: {status} {code:?}");
+        // "syncing" is the worker at work on the account: it took it at its time, and the pass has not ended.
+        assert!(matches!(status.as_str(), "error" | "syncing") && unforced.elapsed() < Duration::from_secs(420), "the account does not synchronize again by itself: {status} {code:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(cache(&db, account.id).await, before, "what Mail's cache holds after the engine came back is not what it held before");
