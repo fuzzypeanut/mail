@@ -74,6 +74,7 @@ use crate::engine::{Address, Blocked, Change, Checked, content, CredentialId, De
     RevisionState, Scope, Sensitivity, ServerChecked, SignIn, Status, Withdrawal};
 
 pub mod client;
+pub mod moves;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -454,7 +455,7 @@ pub enum Step { IntentCommit = 1, AfterIntent = 2, AfterEngine = 3, Acknowledgem
 pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer, #[cfg(test)] breaks: std::sync::atomic::AtomicU8 }
 
 /// A change in progress: the organization's row is locked, so its changes happen one after another.
-struct Open<'a> { tx: Transaction<'static, Postgres>, checked: &'a Checked }
+struct Open<'a> { tx: Transaction<'static, Postgres>, checked: &'a Checked, installation: &'a str }
 
 /// Records the next revision of an organization from what its tables say now, as a target: not in force.
 async fn revise(db: &mut sqlx::PgConnection, organization: &str, operation: &str) -> Result<(i64, Vec<u8>), Refused> {
@@ -759,6 +760,8 @@ impl Open<'_> {
     /// audit record. Nothing is committed here. `audited` is the domain or mailbox the audit record names.
     async fn intend(&mut self, kind: Kind, target: Uuid, audited: Option<Uuid>, outstanding: bool) -> Result<Intent, Refused> {
         let organization = self.checked.organization();
+        // Under the lock of the organization's row, which a move takes for its hold and its switch as well.
+        moves::admits(&mut self.tx, organization, self.installation, kind, target).await?;
         let (revision, desired) = revise(&mut self.tx, organization, kind.action()).await?;
         let intent = Intent { organization: organization.to_owned(), id: Uuid::new_v4(), revision, kind, target, actor: self.checked.actor(), desired };
         sqlx::query("INSERT INTO hosting_intent (organization,id,revision,operation,target,actor,outstanding) VALUES ($1,$2,$3,$4,$5,$6,$7)")
@@ -823,7 +826,7 @@ impl<'a> Hosting<'a> {
     /// `within`: the turn to tell the earlier changes is waited for no longer than this; then the change is deferred
     /// with nothing written.
     async fn opening(&self, who: &'a Admitted, ordered: bool, within: Option<std::time::Duration>) -> Result<Open<'a>, Refused> {
-        self.engine()?;
+        let installation = self.engine()?.installation();
         // A proof that covers no organization opens nothing.
         who.proof.admits(who.proof.scope())?;
         // An earlier change the engine has not heard of is told first, if the engine can be reached now. With none
@@ -849,7 +852,7 @@ impl<'a> Hosting<'a> {
                 .bind(who.proof.organization()).bind(Kind::CredentialRevoke.action()).fetch_one(&mut *tx).await?;
             if waiting { return Err(Refusal::Deferred.into()) }
         }
-        Ok(Open { tx, checked: &who.proof })
+        Ok(Open { tx, checked: &who.proof, installation })
     }
 
     /// Begins a withdrawal of access (a mailbox or a domain disabled, a mailbox removed). Like a revocation it does not
@@ -1024,6 +1027,8 @@ impl<'a> Hosting<'a> {
         let checked = Checked::replayed(intent);
         // The proof made from an intent is for that intent's organization and nothing else.
         checked.admits(Scope::Organization(&intent.organization))?;
+        // Only the installation that writes the domain is asked: another one's answer would confirm nothing.
+        { let mut db = self.db.acquire().await?; moves::written_here(&mut db, &intent.organization, engine.installation(), intent.kind, intent.target).await?; }
         // A withdrawal of access is owed at the engine while it is asked for (it is already, when a request made
         // it or the engine started with it), and owed no longer only when Mail's record of it is settled.
         let withdrawn = match intent.kind.withdraws() || intent.kind == Kind::CredentialRevoke {
@@ -1158,7 +1163,7 @@ impl<'a> Hosting<'a> {
         sqlx::query("UPDATE hosted_credential SET revoked_at=clock_timestamp(), revoked_by=$3, revoked_revision=0 WHERE organization=$1 AND id=$2 AND revoked_at IS NULL")
             .bind(&intent.organization).bind(intent.target).bind(intent.actor).execute(&mut *tx).await?;
         // The engine may have taken the credential without Mail learning of it: its "no such credential" then confirms.
-        let mut open = Open { tx, checked };
+        let mut open = Open { tx, checked, installation: engine.installation() };
         let revocation = open.intend(Kind::CredentialRevoke, intent.target, audited, true).await?;
         sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.target).bind(revocation.revision)
             .execute(&mut *open.tx).await?;
@@ -1355,7 +1360,7 @@ impl<'a> Hosting<'a> {
     /// Begins a change of the server. It waits for the server's earlier change to reach the engine, so the engine
     /// hears the server's changes in the order of their revisions and the value kept for a refusal is the right one.
     async fn open_server(&self, who: &'a AdmittedServer) -> Result<OpenServer<'a>, Refused> {
-        self.engine()?;
+        let engine = self.engine()?;
         // Only the server's own proof opens a change of the server.
         who.proof.admits(Scope::Server)?;
         // An earlier change of the server that the engine has not heard of is told first, if the engine can be reached now.
@@ -1363,6 +1368,7 @@ impl<'a> Hosting<'a> {
         let mut tx = self.db.begin().await?;
         // A refusal rolls a new row back with everything else.
         lock_server(&mut tx).await?;
+        moves::admits_server(&mut tx, engine.installation()).await?;
         let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_intent WHERE state='pending')").fetch_one(&mut *tx).await?;
         if waiting { return Err(Refusal::Deferred.into()) }
         Ok(OpenServer { tx, checked: &who.proof })

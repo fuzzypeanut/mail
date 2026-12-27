@@ -727,6 +727,12 @@ Provisional. [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-24", 
 - **Not reproduced:** the hosted failure of the integration branch at 67a0229. What is said about its cause in the PRD is read from the hosted log and the code.
 - **Reported by the hosted run of the integration branch at 66f1de9 (with 8c-11), not run here:** all green, Compose and K3s. The four withdrawal cases there: revoke confirmed after 780 ms (lease left at the request 2,600 ms), disable 853 (2,626), a receive and a submit stalled 969 (2,740), behind a change being staged 1,015 (2,272); no lease lapsed in any. The hosted runner was not slower than this host in these cases.
 
+## Moving a domain between two installations (PRD 0093, order step 9, 2026-12-27)
+
+Linux AMD64. What each piece is stands in the PRD.
+
+- **9a, the state machine.** Against the PostgreSQL of the service suite, as the runtime role, with two installations in memory and a sender and a member that write at every call a move makes. The process is killed at every point of the move in turn (before and after every commit and every question to an installation) and another goes on: there is never more than one writer, each message the sender was told is accepted is on the target once with its flags, nothing expunged returns, and each recipient is handed over at most once. Every item of the comparison is seen by itself. A move back and forth carries what changed since. This shows nothing about an engine: neither installation is one.
+
 ## Engine A: the spam pattern, the first-slice cases and the held queue (PRD 0093, order step 8, pieces 8c-28 to 8c-30, 2026-12-27)
 
 Linux AMD64. What each piece is stands in the PRD.

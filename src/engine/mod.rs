@@ -338,9 +338,14 @@ pub type Asked<'a, T> = Pin<Box<dyn Future<Output = Result<T, Refusal>> + Send +
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withdrawal<'a> { Credential(MailboxId, CredentialId), Mailbox(MailboxId), Domain(&'a Domain) }
 
+/// The installation of a domain that never moved (migration 0019).
+pub const PRIMARY: &str = "primary";
+
 /// What Mail asks of an engine: the twelve operations, in the order of the PRD's table.
 pub trait Engine: Send + Sync {
     fn describe(&self) -> Description;
+    /// Which installation this is, as `hosting_place` names it. With one installation it is the primary one.
+    fn installation(&self) -> &str { PRIMARY }
     /// The operations this engine refuses as unsupported. Every call of one answers `Refusal::Unsupported`.
     fn unsupported(&self) -> Vec<Operation>;
 

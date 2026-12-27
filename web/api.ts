@@ -23,6 +23,7 @@ const messages: Record<string, string> = {
   HOSTED_ACCOUNT: 'This mailbox is hosted here. Its connection is managed by your administrator.',
   HOSTED_MAILBOX_DISABLED: 'Your administrator has disabled this mailbox.',
   HOSTED_MAILBOX_REMOVED: 'Your administrator has removed this mailbox.',
+  HOSTED_DOMAIN_MOVING: 'This mailbox is being moved to another server. It will connect again by itself.',
   HOSTED_CHANGE_PENDING: 'This mailbox is being set up. It will connect by itself in a moment.',
   HOSTED_CREDENTIAL_REVOKED: 'Access to this mailbox was withdrawn. Ask your administrator to connect it again.',
   PASSWORD_REQUIRED: 'Enter the password to change mail servers.',

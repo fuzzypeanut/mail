@@ -15,6 +15,8 @@ pub(super) fn tag() -> String { Uuid::new_v4().simple().to_string()[..12].to_own
 
 #[path = "recovery_tests.rs"]
 mod recovery;
+#[path = "moves_tests.rs"]
+mod moves;
 
 /// The Mail database of tests/run.sh, as the runtime role.
 pub(super) async fn database() -> PgPool {
@@ -1119,7 +1121,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=18).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
+    assert_eq!(versions, (1..=19).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0015");
 
@@ -1155,7 +1157,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migrations 0016 to 0018 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 to 0019 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -1163,12 +1165,13 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     let added: Vec<String> = sqlx::query_scalar("SELECT table_name::text FROM information_schema.tables WHERE table_schema=$1 AND table_name<>'_sqlx_migrations'
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_dkim_grant", "hosting_intent", "hosting_intent_before", "hosting_organization",
-        "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision"]);
+    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_dkim_grant", "hosting_fence", "hosting_intent", "hosting_intent_before", "hosting_move", "hosting_move_recipient", "hosting_organization",
+        "hosting_place", "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
         + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)
         + (SELECT count(*) FROM hosting_server) + (SELECT count(*) FROM hosting_server_blocked) + (SELECT count(*) FROM hosting_server_revision)
         + (SELECT count(*) FROM hosting_server_intent) + (SELECT count(*) FROM hosting_server_intent_before)
+        + (SELECT count(*) FROM hosting_place) + (SELECT count(*) FROM hosting_move) + (SELECT count(*) FROM hosting_move_recipient) + (SELECT fence FROM hosting_fence)
         + (SELECT count(*) FROM hosting_dkim_grant) + (SELECT count(*) FROM hosting_intent) + (SELECT count(*) FROM hosting_intent_before) + (SELECT count(*) FROM hosted_blocked_organization) + (SELECT count(*) FROM hosted_blocked_personal)").fetch_one(&db).await.unwrap();
     assert_eq!(filled, 0, "the migration creates no hosting state");
     // The one change to an existing table: audit records gain a revision, and the earlier ones have none.
@@ -1195,7 +1198,20 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert!(sqlx::query(grant).bind("org-second").bind(other).bind("example-test-2026").bind(actor).execute(&db).await.is_err(), "one key was granted to two domains");
     assert!(sqlx::query(grant).bind("org-second").bind(domain).bind("second-test-2026").bind(actor).execute(&db).await.is_err(), "a grant names a domain of another organization");
     assert!(sqlx::query(grant).bind("org-first").bind(domain).bind("../key").bind(actor).execute(&db).await.is_err(), "a grant holds something that is no key name");
-    for table in ["hosting_dkim_grant", "hosted_mailbox", "hosted_domain", "hosting_organization"] { sqlx::query(&format!("DELETE FROM {table}")).execute(&db).await.expect("the synthetic rows removed"); }
+    // Migration 0019: one writer for a domain, only the writer is open, and one move of an organization at a time.
+    let place = "INSERT INTO hosting_place (organization,domain_id,installation,writer,open,fence) VALUES ($1,$2,$3,$4,$5,1)";
+    sqlx::query(place).bind("org-first").bind(domain).bind("primary").bind(true).bind(true).execute(&db).await.expect("the writer");
+    assert!(sqlx::query(place).bind("org-first").bind(domain).bind("second").bind(true).bind(false).execute(&db).await.is_err(), "two writers for one domain");
+    assert!(sqlx::query(place).bind("org-first").bind(domain).bind("second").bind(false).bind(true).execute(&db).await.is_err(), "open and not the writer");
+    assert!(sqlx::query(place).bind("org-second").bind(domain).bind("second").bind(false).bind(false).execute(&db).await.is_err(), "a place names a domain of another organization");
+    sqlx::query(place).bind("org-first").bind(domain).bind("second").bind(false).bind(false).execute(&db).await.expect("the other installation");
+    let step = "INSERT INTO hosting_move (organization,id,domain_id,source,target,step,fence) VALUES ('org-first',$1,$2,'primary',$3,$4,1)";
+    assert!(sqlx::query(step).bind(Uuid::new_v4()).bind(domain).bind("primary").bind("copying").execute(&db).await.is_err(), "a move to where the domain is");
+    assert!(sqlx::query(step).bind(Uuid::new_v4()).bind(domain).bind("second").bind("opening").execute(&db).await.is_err(), "a step after the switch without a switch");
+    assert!(sqlx::query(step).bind(Uuid::new_v4()).bind(domain).bind("second").bind("done").execute(&db).await.is_err(), "an end without its time");
+    sqlx::query(step).bind(Uuid::new_v4()).bind(domain).bind("second").bind("copying").execute(&db).await.expect("a move");
+    assert!(sqlx::query(step).bind(Uuid::new_v4()).bind(domain).bind("second").bind("copying").execute(&db).await.is_err(), "two moves at once");
+    for table in ["hosting_move", "hosting_place", "hosting_dkim_grant", "hosted_mailbox", "hosted_domain", "hosting_organization"] { sqlx::query(&format!("DELETE FROM {table}")).execute(&db).await.expect("the synthetic rows removed"); }
     sqlx::query("DELETE FROM hosting_server_intent").execute(&db).await.expect("the synthetic intent removed");
     sqlx::query("DELETE FROM hosting_server_revision").execute(&db).await.expect("the synthetic revisions removed");
     // Running it again changes nothing.
