@@ -1789,11 +1789,12 @@ async fn five_hundred(engine: &Arc<EngineA>, address: &'static str, secret: &Cre
 /// PRD 0093 E-14: with 10,000 entries of the server, 10,000 of the organization and 1,000 of the member, 500 messages
 /// to one mailbox are delivered within the budget. The same is measured with no list first, for the difference. The
 /// last entry of each list still files its sender in Junk, so the lists are in force and read to their end.
-/// BUDGET is provisional: the row wants it set by a measurement, and the first one is this case's.
+/// BUDGET is provisional: five times the first measurement (11.5 seconds on the development machine). Before the
+/// transport was held under the store's limit of deliveries for one user, 600 seconds were not enough.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn five_hundred_deliveries_with_the_three_lists_full_stay_within_the_budget() {
-    const BUDGET: u64 = 180_000;
+    const BUDGET: u64 = 60_000;
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     let (address, secret) = ("olivia@burst.test", Credential::from("synthetic-lists-credential"));
     let mailbox = probe_mailbox(&engine, "org-burst", "burst.test", address, &secret).await;
