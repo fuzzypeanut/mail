@@ -580,10 +580,23 @@ impl EngineA {
         // What Mail rendered for this change: the hosting layer confirms the change by this hash, not by a number.
         let acknowledged = content(&hash);
         // A change that renders to the same bytes (a domain that is not verified yet is not hosted) is in force already.
-        if let Some((number, active)) = inner.active.as_ref().filter(|_| inner.pending.is_none()) { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) } }
+        let already = inner.active.as_ref().filter(|(_, active)| inner.pending.is_none() && *active == hash).map(|(number, _)| *number);
+        if let (Some(number), false) = (already, withdrawing) { inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) }
         // Another withdrawal is owed that this model does not include yet: it is waiting for its turn, and its revision
         // carries this one too.
         if withdrawing && !self.clears(inner) { return Err(Refusal::Deferred) }
+        // A withdrawal that is asked again, because the store did not confirm it the first time. Nothing is renewed
+        // while it is owed, so by now the programs may be stopped, and a store that does not run confirms nothing:
+        // the same revision, which carries every withdrawal owed, is switched to again where it does not run under a
+        // lease, and staged again where a volume lost it. Without that no later question could be answered either.
+        if let Some(number) = already {
+            inner.model = model;
+            if !self.binding.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| state.leased && revision::runs(state, number, &hash)))
+                && self.binding.switch_as(number, &hash, false, true).await != Applied::Active && self.binding.resume_as(number, &rendered, true).await != Applied::Active {
+                return Err(Refusal::Unavailable)
+            }
+            return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged })
+        }
         inner.number += 1;
         let number = inner.number;
         // A revision that takes the place of one that is in force on some programs was not "untouched" anywhere.

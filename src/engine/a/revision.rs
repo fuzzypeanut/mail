@@ -187,13 +187,15 @@ impl Binding {
     /// Takes up a revision that was left pending: it is staged again wherever it is not there whole (an agent that was
     /// stopped while it wrote it, a volume that was replaced), which changes nothing where it is, and then switched
     /// wherever it is not in force. Nothing is discarded: a program may run it already.
-    pub async fn resume(&self, number: u64, revision: &Revision) -> Applied {
+    pub async fn resume(&self, number: u64, revision: &Revision) -> Applied { self.resume_as(number, revision, false).await }
+    /// `clears`: as for `switch_as`.
+    pub async fn resume_as(&self, number: u64, revision: &Revision, clears: bool) -> Applied {
         let hash = revision.hash();
         if !allowed::outside(revision).is_empty() { return Applied::Pending }
         let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
             self.stage(Program::Rspamd, number, &hash, revision));
         if !(transport && store && filter) { return Applied::Pending }
-        self.switch(number, &hash, false).await
+        self.switch_as(number, &hash, false, clears).await
     }
 
     /// Switches the programs that do not run a staged revision yet. `untouched`: no program was asked to switch to
@@ -201,8 +203,24 @@ impl Binding {
     pub async fn switch(&self, number: u64, hash: &str, untouched: bool) -> Applied { self.switch_as(number, hash, untouched, false).await }
 
     /// `clears`: the revision carries every withdrawal of access that is owed. Any other is not switched to while one is.
+    /// A program takes a switch and has no lease left when its agent was held up for longer than one (a disk that
+    /// answers late, a loaded host). Nothing is wrong with the revision then, and every agent answers: the programs
+    /// are asked once more, at once, and not only when Mail next looks (`EngineA::keeping`). Once: a host that is
+    /// that slow twice in a row is left pending, as any rollout that stopped half-way. An agent that did not answer,
+    /// or refused for another reason, is not asked again here.
     pub async fn switch_as(&self, number: u64, hash: &str, untouched: bool, clears: bool) -> Applied {
-        if self.lease.pass(clears).is_none() { return Applied::Withheld }
+        match self.switching(number, hash, untouched, clears).await {
+            Switched::Done(applied) => applied,
+            Switched::Late => {
+                eprintln!("engine a: revision {number} is in place and a program's lease ran out during the switch; the switch is asked once more");
+                match self.switching(number, hash, false, clears).await { Switched::Done(applied) => applied, Switched::Late => Applied::Pending }
+            }
+        }
+    }
+
+    async fn switching(&self, number: u64, hash: &str, untouched: bool, clears: bool) -> Switched {
+        use Switched::Done;
+        if self.lease.pass(clears).is_none() { return Done(Applied::Withheld) }
         let request = Request::Switch { revision: number, hash: hash.to_owned() };
         // Nobody is asked to switch unless every agent answers now and holds the revision. A rollout that could only
         // reach some programs is not begun, and one that stopped half-way is not taken up for the programs that can
@@ -210,9 +228,9 @@ impl Binding {
         let reports = self.reports().await;
         let holds = |state: &State| state.current.iter().chain(&state.staged).any(|named| named.revision == number && named.hash == hash);
         if !reports.iter().all(|state| state.as_ref().is_some_and(holds)) {
-            if !untouched { return Applied::Pending }
+            if !untouched { return Done(Applied::Pending) }
             self.discard(number, hash).await;
-            return Applied::Refused
+            return Done(Applied::Refused)
         }
         // What every agent reports before anything is asked to switch: a refusal of the first program counts as
         // "nothing changed" only against this.
@@ -222,7 +240,7 @@ impl Binding {
         // all three run the new revision.
         tokio::join!(self.lease.renew(&self.link, Program::Postfix), self.lease.renew(&self.link, Program::Dovecot), self.lease.renew(&self.link, Program::Rspamd));
         let renewed = self.lease.suspend();
-        let Some(generation) = self.lease.pass(clears) else { return Applied::Pending };
+        let Some(generation) = self.lease.pass(clears) else { return Done(Applied::Pending) };
         let still = || self.lease.still(generation);
         let began = tokio::time::Instant::now();
         while began.elapsed() < *self.pause.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) { tokio::time::sleep(Duration::from_millis(20)).await; }
@@ -233,16 +251,21 @@ impl Binding {
                     self.discard(number, hash).await;
                     // Nothing changed anywhere: the revision before is in force as it was, and is renewed again.
                     if let Some((revision, hash)) = renewed { self.grant(revision, &hash) }
-                    return Applied::Refused
+                    return Done(Applied::Refused)
                 }
-                _ => return Applied::Pending,
+                Some(answer) if late(&answer, number, hash) => return Switched::Late,
+                _ => return Done(Applied::Pending),
             }
         }
-        if self.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) {
+        let reports = self.reports().await;
+        if reports.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) {
             // Renewed only while nothing is owed (`Lease::renewable`), whatever happened meanwhile.
             self.grant(number, hash);
-            Applied::Active
-        } else { Applied::Pending }
+            Done(Applied::Active)
+        } else if reports.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash) || stopped(state, number, hash))) {
+            // Every program took it, and one that took it first was stopped while the others were asked.
+            Switched::Late
+        } else { Done(Applied::Pending) }
     }
 
     /// All three programs run this revision: Mail renews it, in loops that start with the first one.
@@ -250,6 +273,19 @@ impl Binding {
         self.lease.grant(number, hash);
         self.lease.keep(&self.link);
     }
+}
+
+/// What one round of a switch came to.
+enum Switched { Done(Applied), Late }
+
+/// The program is stopped with this revision in force and whole: what an agent reports when the lease ran out.
+fn stopped(state: &State, number: u64, hash: &str) -> bool {
+    !state.running && state.intact && state.current.as_ref().is_some_and(|current| current.revision == number && current.hash == hash)
+}
+/// Whether an agent's answer to a switch says that only time was short: it took the revision and its program is
+/// stopped, or the switch reached it when the lease it brings was over and it moved nothing (`Why::NotInForce`).
+fn late(answer: &Answer, number: u64, hash: &str) -> bool {
+    match answer.refused { None => stopped(&answer.state, number, hash), Some(why) => why == wire::Why::NotInForce }
 }
 
 /// Where a program's report is in `Binding::reports`: transport, store, filter.

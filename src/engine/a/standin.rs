@@ -27,6 +27,10 @@ struct Agent {
     /// The agent is not reached.
     down: bool,
     sessions: BTreeMap<String, u32>,
+    /// The store does not answer about sessions (it is starting, or its administration socket is not there).
+    silent: bool,
+    /// The next switches are held up, one each, for longer than the lease they bring.
+    late: u32,
     /// What is on the program's other volumes (the mailboxes, the queue): a replaced configuration volume leaves it.
     data: u64,
     asked: Vec<Asked>,
@@ -64,7 +68,7 @@ impl Agent {
             Request::Sessions { .. } => ("sessions", 0), Request::Queue {} => ("queue", 0),
             Request::Held {} => ("held", 0), Request::Release {} => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0),
         };
-        let store = |agent: &Agent| if program != Program::Dovecot { Err(Why::NotThisProgram) } else if !agent.whole() { Err(Why::Failed) } else { Ok(()) };
+        let store = |agent: &Agent| if program != Program::Dovecot { Err(Why::NotThisProgram) } else if agent.silent || !agent.whole() { Err(Why::Failed) } else { Ok(()) };
         let done = match request {
             Request::Report {} => Ok(()),
             Request::Stage { revision, hash, part, files } => {
@@ -77,6 +81,7 @@ impl Agent {
                 Some(named) => {
                     if !self.running || self.loaded.as_ref().map(|loaded| &loaded.part) != Some(&named.part) { self.reads += 1; }
                     (self.current, self.loaded, self.running, self.until) = (Some(named.clone()), Some(named), true, Some(began + LEASE));
+                    if self.late > 0 { self.late -= 1; (self.loaded, self.running, self.until) = (None, false, Some(began)); self.lapses += 1; }
                     Ok(())
                 }
             },
@@ -117,6 +122,10 @@ impl Agents {
     pub(crate) fn asked(&self, program: Program) -> Vec<Asked> { self.agent(program, |agent| agent.asked.clone()) }
     /// The agent is not reached, or is again.
     pub(crate) fn down(&self, program: Program, down: bool) { self.agent(program, |agent| agent.down = down) }
+    /// The store answers nothing about sessions, or does again.
+    pub(crate) fn silent(&self, silent: bool) { self.agent(Program::Dovecot, |agent| agent.silent = silent) }
+    /// The next `times` switches of this program are held up for longer than the lease they bring.
+    pub(crate) fn late(&self, program: Program, times: u32) { self.agent(program, |agent| agent.late = times) }
     /// The workload was replaced with an empty configuration volume: no revision is held and nothing runs. Its other
     /// volumes are the ones it had.
     pub(crate) fn replace_configuration(&self, program: Program) {
@@ -220,5 +229,74 @@ mod tests {
             assert!(between.is_empty(), "{program:?} was sent a renewal after Mail knew the revision was not in force everywhere and before it was switched: {between:?}");
         }
         eprintln!("the revision was in force again {restored:?} after the volume was replaced");
+    }
+
+    /// A mailbox with a credential, on an engine that runs. The engine, the caller, the mailbox and its credential.
+    async fn serving(agents: &Arc<Agents>, name: &str) -> (Arc<EngineA>, Checked, MailboxId, CredentialId) {
+        let engine = Arc::new(agents.engine());
+        let who = Checked::synthetic(&format!("org-{name}"), Uuid::new_v4());
+        let domain = Domain::parse(&format!("{name}.test")).expect("a domain");
+        engine.domain_add(&who, &domain).await.expect("the domain is added");
+        engine.domain_verify(&who, &domain).await.expect("the domain is verified");
+        let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: Address::parse(&format!("olivia@{name}.test")).expect("an address"), account: Uuid::new_v4() };
+        let credential = CredentialId(Uuid::new_v4());
+        engine.mailbox_create(&who, &mailbox).await.expect("the mailbox is created");
+        engine.credential_issue(&who, mailbox.id, credential, &Credential::from("a synthetic secret")).await.expect("the credential is issued");
+        (engine, who, mailbox.id, credential)
+    }
+
+    /// The review of pull request 56, "one-shot recovery of pending withdrawals can freeze all mail", the rest of it.
+    /// A withdrawal's revision is in force everywhere and the store does not say that the sessions ended. Nothing is
+    /// renewed while the withdrawal is owed, so the programs stop, and a store that is stopped confirms nothing. Asked
+    /// again, Mail puts the same revision in force again and gets its answer; `lost`: also when the store's volume was
+    /// replaced meanwhile. Mail is not started again, and no other change is made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withdrawal_whose_confirmation_outlasted_the_lease_is_confirmed_when_it_is_asked_again() {
+        for (name, lost, disables) in [("again-revoked", false, false), ("again-replaced", true, false), ("again-disabled", false, true)] {
+            let agents = Agents::new();
+            let (engine, who, mailbox, credential) = serving(&agents, name).await;
+            let user = format!("olivia@{name}.test");
+            tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+            until("every lease is renewed", Duration::from_secs(10), || renewed(&engine)).await;
+            agents.open(&user, 1);
+            agents.silent(true);
+            // True: confirmed.
+            let ask = || async {
+                if disables { engine.mailbox_disable(&who, mailbox).await.is_ok_and(|change| change.state == crate::engine::RevisionState::Active) }
+                else { engine.credential_revoke(&who, mailbox, credential).await.is_ok_and(|answer| answer.sign_in_refused && answer.open_sessions == 0) }
+            };
+            assert!(!ask().await, "{name}: confirmed by a store that said nothing");
+            tokio::time::sleep(LEASE + Duration::from_millis(300)).await;
+            assert!(Program::ALL.into_iter().all(|program| !agents.state(program).running) && engine.leases().withdrawals_owed == 1, "{name}: a program runs on while the withdrawal is owed");
+            if lost { agents.replace_configuration(Program::Dovecot) }
+            agents.silent(false);
+            let asked = Instant::now();
+            assert!(ask().await, "{name}: the store is back and the withdrawal is not confirmed");
+            // It was not a renewal that brought the programs back before the answer.
+            for program in Program::ALL { assert!(agents.asked(program).iter().filter(|one| one.at > asked).find(|one| matches!(one.verb, "renew" | "switch")).is_some_and(|one| one.verb == "switch"), "{name}: {program:?}") }
+            assert!(!agents.signs_in(&user) && agents.sessions(&user) == 0, "{name}");
+            until("the engine takes work again", Duration::from_secs(10), || renewed(&engine) && engine.leases().withdrawals_owed == 0).await;
+            engine.release_engine();
+        }
+    }
+
+    /// The harness run of pull request 81 that failed on the development machine: an agent was held up for longer
+    /// than a lease while it moved the link, so its program was stopped with the new revision in force, and the change
+    /// was answered as pending although nothing was wrong. One such delay costs a second question; an agent that is
+    /// late each time leaves the revision pending, and an agent that is not there is not asked twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_that_ran_out_during_a_switch_costs_one_more_question() {
+        use crate::engine::RevisionState::{Active, Pending};
+        for program in Program::ALL {
+            let agents = Agents::new();
+            let (engine, who, ..) = serving(&agents, "late").await;
+            let block = |entry: &str| vec![crate::engine::Entry::parse(entry).expect("an entry")];
+            agents.late(program, 1);
+            assert_eq!(engine.blocked_senders_set(crate::engine::Blocked::Organization(&who), &block("pest@peer.test")).await.expect("the list is taken").state, Active, "{program:?} was late once");
+            agents.late(program, 2);
+            assert_eq!(engine.blocked_senders_set(crate::engine::Blocked::Organization(&who), &block("other@peer.test")).await.expect("the list is taken").state, Pending, "{program:?} was late twice");
+            assert_eq!(engine.leases().revision, None, "a revision is renewed that is not in force everywhere");
+            engine.release_engine();
+        }
     }
 }
