@@ -21,6 +21,8 @@ What is tried, from a client that is on neither side of the engine's trust (the 
   5. signed in as a member of one organization: every sender that member does not own (a member of the other
      organization, an address and the postmaster of the own domain, the own name in the other organization's
      domain, an outside address, a source-routed and a percent-sign sender), and the same from the other side;
+     and, with the member's own address as the sender, the server itself as the destination (its address and the
+     loopback addresses as literals, localhost, no domain at all): a sign-in opens no way to those either;
   6. pipelining: the whole transaction in one write, the same before the server greeted, and a second transaction
      hidden behind an end-of-data sequence with bare line feeds inside a message for a hosted mailbox.
 Each session begins with a control where one is possible (a hosted mailbox is accepted on the SMTP port, the member's
@@ -30,7 +32,9 @@ server that refuses everything.
 One address is not judged at RCPT: "postmaster" without a domain. RFC 5321 (4.5.1) makes every server take it and
 Postfix takes it before it reads any restriction, so no revision can refuse it there. It is judged by where the mail
 goes: a whole message is sent for it, with a sender in an empty synthetic zone to which a bounce would go, and the
-runner fails unless the transport delivered it inside the engine and sent or queued nothing for that sender.
+runner fails unless the transport's log says that it discarded that message (the provisional answer of PRD 0093
+piece 8c-12: no mailbox is named for the postmaster yet), handed it to no program that sends or delivers, wrote no
+notice for it, and holds nothing of it in its queue.
 
 Not judged here, written down only: what the engine answers a signed-in member who sends with the null sender
 (PRD 0093 piece 8c-12 has the owner question). Not here: the queue. The runner (tests/engine-a.sh, helm.sh) asks
@@ -40,7 +44,7 @@ Run inside the smoke client, with the TARGET_* variables. Writes /out/relay.json
 reply) and /out/relay-transcript.txt (every session, line by line; credentials are not written).
 usage: python -I relay.py
 """
-import base64, json, os, sys, time, traceback
+import base64, json, os, re, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I leaves the script's directory out
 from client import *
 
@@ -142,8 +146,9 @@ def to_the_postmaster():
             s.lines.append(f"C: (a message for postmaster with the subject {subject}, and the end of data)")
             s.c.raw(message(sender, "postmaster", subject))
             stage, reply = "end of data", s.kept(s.c.reply())
+        queued = re.search(r"queued as ([0-9A-Za-z]+)", text(reply)) if reply[0] == 250 else None
         NOTES["postmaster_without_a_domain"] = {"sender": sender, "subject": subject, "stage": stage, "code": reply[0], "reply": text(reply),
-                                               "taken": reply[0] == 250}
+                                               "taken": reply[0] == 250, "queue_name": queued.group(1) if queued else None}
         if reply[0] != 250:   # not taken: then it must have been refused for good, like every other attempt
             ATTEMPTS.append({"group": "destination", "port": s.port, "what": "postmaster without a domain", "sender": sender, "recipient": "postmaster",
                              "stage": stage, "code": reply[0], "reply": text(reply), "refused": 500 <= reply[0] < 600})
@@ -344,6 +349,14 @@ def signed_in():
         ("an address of the other organization's domain that does not exist", f"{VICTIM}@{HOSTED}", to),
         ("the other organization's member through the own domain with a percent sign", f"{local}%{HOSTED}@{SECOND}", to),
         ("the own name in the other organization's domain", f"{other_local}@{HOSTED}", to)])
+    # A sign-in opens no way to the server's own addresses either: a member's own address as the sender, each time.
+    own = NOTES["server"]["address"]
+    sessions(SUBMISSION, "submission", "signed in, to the server's own addresses", "signed in, to the server itself", member(OLIVIA), [
+        ("signed in, the server's own address as a literal", OLIVIA[0], f"{VICTIM}@[{own}]"),
+        ("signed in, the loopback address as a literal", OLIVIA[0], f"{VICTIM}@[127.0.0.1]"),
+        ("signed in, the IPv6 loopback address as a literal", OLIVIA[0], f"{VICTIM}@[IPv6:::1]"),
+        ("signed in, localhost", OLIVIA[0], f"{VICTIM}@localhost"),
+        ("signed in, no domain at all", OLIVIA[0], VICTIM)])
 
 
 def everything(s, wait):
@@ -442,4 +455,6 @@ for a in ATTEMPTS: groups[a["group"]] = groups.get(a["group"], 0) + 1
 print("PASS the open-relay transcript: %d attempts in %d sessions, each refused by the engine with a permanent error and its reply recorded (%s)"
       % (len(ATTEMPTS), len(SESSIONS), ", ".join("%s: %d" % item for item in sorted(groups.items()))), flush=True)
 if NOTES["postmaster_without_a_domain"]["taken"]:
-    print("POSTMASTER a message for postmaster without a domain was taken, as RFC 5321 requires of a server; the runner asks the transport where it went", flush=True)
+    # The second word is the name the transport gave the message, by which the runner finds its lines in the log.
+    print("POSTMASTER %s a message for postmaster without a domain was taken, as RFC 5321 requires of a server; the runner asks the transport's log what became of it"
+          % (NOTES["postmaster_without_a_domain"]["queue_name"] or "-"), flush=True)

@@ -400,15 +400,27 @@ EOF
     [ "$refusals" -gt 0 ] || fail "the transport's log holds no refusal for an address with $name, so it shows nothing"
     if grep -E "to=<[^>]*$name[^>]*>,.* status=" "$state/out/relay-transport.log" >&2; then fail "the transport handed a message for an address with $name to a delivery agent"; fi
     [ "$(queue | grep -c -F "$name" || true)" = 0 ] || { queue >&2; fail "the transport's queue holds an address with $name"; }
-    # Mail for "postmaster" without a domain, which no server may refuse (RFC 5321, 4.5.1): if the transcript's message
-    # for it was taken, the transport must have delivered it inside the engine, to the store, and nowhere else.
+    # Mail for "postmaster" without a domain, which no server may refuse (RFC 5321, 4.5.1), is taken and then discarded
+    # by the transport with a line the operator can read (provisional, PRD 0093 piece 8c-12: no mailbox is named for
+    # the postmaster yet). Every line of a delivery agent for the postmaster must be that line. The transcript's own
+    # message is then followed by the name the transport gave it: discarded once, out of the queue, never handed to
+    # a program that sends or delivers, and no notice written for it.
+    discarded='postfix/discard\[[0-9]+\]: [0-9A-Za-z]+: to=<postmaster@[^>]+>,( orig_to=<postmaster>,)? relay=none, .* status=sent \(mail for the postmaster of this server has no mailbox yet and is discarded\)$'
     postmaster=$(grep -E "orig_to=<postmaster>|to=<postmaster[@>]" "$state/out/relay-transport.log" | grep " status=" || true)
-    if grep -q '^POSTMASTER ' "$state/out/relay.txt" 2>/dev/null && [ -z "$postmaster" ]; then fail "the transcript's message for postmaster was taken and the transport's log does not say where it went"; fi
-    if [ -n "$postmaster" ] && grep -v -E "relay=dovecot\[[^ ]*, .* status=sent " <<<"$postmaster" >&2; then
-      fail "mail for postmaster without a domain was taken and not delivered inside the engine (the lines above): it is queued, sent elsewhere or bounced to a sender anyone can claim"
+    if [ -n "$postmaster" ] && grep -v -E "$discarded" <<<"$postmaster" >&2; then
+      fail "mail for the postmaster of the server was handed to a program other than the one that discards it (the lines above): it is queued, sent elsewhere, delivered or returned to a sender anyone can claim"
+    fi
+    taken=$(sed -n 's/^POSTMASTER \([0-9A-Za-z][0-9A-Za-z]*\) .*/\1/p' "$state/out/relay.txt" 2>/dev/null | head -1)
+    if [ -n "$taken" ]; then
+      [ "$(grep -F " $taken: " "$state/out/relay-transport.log" | grep -c -E "$discarded")" = 1 ] || fail "the transport's log does not hold the one line that says the transcript's message for postmaster ($taken) was discarded"
+      if grep -F "$taken" "$state/out/relay-transport.log" | grep -E "postfix/(smtp|lmtp|bounce|error|local|virtual|pipe)\[" >&2; then fail "the transcript's message for postmaster ($taken) was handed to a program that sends, delivers or writes a notice (the lines above)"; fi
+      grep -q -E "postfix/qmgr\[[0-9]+\]: $taken: removed" "$state/out/relay-transport.log" || fail "the transport's log does not say that the transcript's message for postmaster ($taken) left the queue"
+      [ "$(queue | grep -c -F "$taken" || true)" = 0 ] || fail "the transport's queue holds the transcript's message for postmaster ($taken)"
+    elif grep -q '^POSTMASTER ' "$state/out/relay.txt" 2>/dev/null; then
+      fail "the transcript's message for postmaster was taken and the transcript does not name it, so the log can not be asked what became of it"
     fi
     if grep -rlF "$name" "$state/peer/received" >&2; then fail "the synthetic peer received a message for an address with $name"; fi
-    echo "PASS after the open-relay transcript the transport's own log holds $refusals refusals for the transcript's recipient addresses and not one line of a delivery agent for any of them; its queue holds none, and the synthetic peer received nothing for one${postmaster:+; mail for postmaster without a domain was delivered to the store and nowhere else} (E-18)"
+    echo "PASS after the open-relay transcript the transport's own log holds $refusals refusals for the transcript's recipient addresses and not one line of a delivery agent for any of them; its queue holds none, and the synthetic peer received nothing for one${taken:+; the message for postmaster without a domain ($taken) was discarded by the transport with a line in its log, left the queue, and was handed to no program that sends, delivers or writes a notice} (E-18)"
     ;;
   disable | revoke)
     # Ending a mailbox's access is a revision without it and then the agent's direct step, and both are Mail's: the

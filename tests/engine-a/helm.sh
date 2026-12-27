@@ -530,14 +530,24 @@ refusals=$(grep -c -E "reject: .* to=<[^>]*$victim" "$state/out/relay-transport-
 if grep -E "to=<[^>]*$victim[^>]*>,.* status=" "$state/out/relay-transport-k3s.log" >&2; then fail "the transport on K3s handed a message for an address with $victim to a delivery agent"; fi
 settle
 [ "$(queued | grep -c -F "$victim" || true)" = 0 ] || fail "the transport's queue on K3s holds an address with $victim"
+# The postmaster of the server, as on Compose (harness.sh relayed): discarded with a line in the log, and nothing else.
+discarded='postfix/discard\[[0-9]+\]: [0-9A-Za-z]+: to=<postmaster@[^>]+>,( orig_to=<postmaster>,)? relay=none, .* status=sent \(mail for the postmaster of this server has no mailbox yet and is discarded\)$'
 postmaster=$(grep -E "orig_to=<postmaster>|to=<postmaster[@>]" "$state/out/relay-transport-k3s.log" | grep " status=" || true)
-if grep -q '^POSTMASTER ' "$state/out/relay-k3s.txt" && [ -z "$postmaster" ]; then fail "the transcript's message for postmaster was taken on K3s and the transport's log does not say where it went"; fi
-if [ -n "$postmaster" ] && grep -v -E "relay=dovecot\[[^ ]*, .* status=sent " <<<"$postmaster" >&2; then
-  fail "mail for postmaster without a domain was taken on K3s and not delivered inside the engine (the lines above)"
+if [ -n "$postmaster" ] && grep -v -E "$discarded" <<<"$postmaster" >&2; then
+  fail "mail for the postmaster of the server on K3s was handed to a program other than the one that discards it (the lines above): it is queued, sent elsewhere, delivered or returned to a sender anyone can claim"
+fi
+taken=$(sed -n 's/^POSTMASTER \([0-9A-Za-z][0-9A-Za-z]*\) .*/\1/p' "$state/out/relay-k3s.txt" 2>/dev/null | head -1)
+if [ -n "$taken" ]; then
+  [ "$(grep -F " $taken: " "$state/out/relay-transport-k3s.log" | grep -c -E "$discarded")" = 1 ] || fail "the transport's log on K3s does not hold the one line that says the transcript's message for postmaster ($taken) was discarded"
+  if grep -F "$taken" "$state/out/relay-transport-k3s.log" | grep -E "postfix/(smtp|lmtp|bounce|error|local|virtual|pipe)\[" >&2; then fail "the transcript's message for postmaster ($taken) on K3s was handed to a program that sends, delivers or writes a notice (the lines above)"; fi
+  grep -q -E "postfix/qmgr\[[0-9]+\]: $taken: removed" "$state/out/relay-transport-k3s.log" || fail "the transport's log on K3s does not say that the transcript's message for postmaster ($taken) left the queue"
+  [ "$(queued | grep -c -F "$taken" || true)" = 0 ] || fail "the transport's queue on K3s holds the transcript's message for postmaster ($taken)"
+elif grep -q '^POSTMASTER ' "$state/out/relay-k3s.txt" 2>/dev/null; then
+  fail "the transcript's message for postmaster was taken on K3s and the transcript does not name it, so the log can not be asked what became of it"
 fi
 [ "$(queued | grep -c -F '@outside.test"' || true)" = 0 ] || fail "a message for another domain is queued on K3s after the open-relay transcript"
 if grep -rlF "$victim" "$state/k3s-run/peer/received" >&2; then fail "the synthetic peer on K3s received a message for an address with $victim"; fi
-note "PASS the open-relay transcript on K3s: $(grep -c '^REFUSED' "$state/out/relay-k3s.txt") attempts, each refused with a permanent error and its reply recorded; the transport's own log holds $refusals refusals for the transcript's recipient addresses and not one line of a delivery agent for any of them, its queue is empty, and the peer's pod received nothing for one (E-18)"
+note "PASS the open-relay transcript on K3s: $(grep -c '^REFUSED' "$state/out/relay-k3s.txt") attempts, each refused with a permanent error and its reply recorded; the transport's own log holds $refusals refusals for the transcript's recipient addresses and not one line of a delivery agent for any of them, its queue is empty, and the peer's pod received nothing for one${taken:+; the message for postmaster without a domain ($taken) was discarded by the transport with a line in its log} (E-18)"
 cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/out:ro" "$python" python -I -c '
 import json, sys
 results = json.load(open("/out/smoke.json"))

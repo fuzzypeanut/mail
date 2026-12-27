@@ -72,14 +72,15 @@ about three):
   policy for the forged message, SPF, DKIM and DMARC passes with a sum of 0 for the signed one, and the failed SPF
   and DMARC lookups for the message of `unreachable.test`, which the resolver's query log shows as server failures.
 - **The open-relay transcript** ([relay.py](relay.py), E-18; written on 2026-12-26 and **not yet run in the harness**):
-  74 attempts to make the engine take mail it must not take, from the smoke client, each answered by the engine and
+  79 attempts to make the engine take mail it must not take, from the smoke client, each answered by the engine and
   each reply recorded (`out/relay.json`, `out/relay-transcript.txt`; the lines of the run say each one). Refused
   means a permanent error at MAIL or RCPT. Then `harness.sh relayed open-relay-victim`: the transport's own log must
-  hold the refusals and no line of a delivery agent for a recipient of the transcript, its queue must be empty, the
-  peer must have received nothing, and mail for `postmaster` without a domain, which no server may refuse, must have
-  been delivered to the store and nowhere else. **With the revision as it is rendered today it fails**: mail for an
-  address literal of the server itself is taken, and mail for `postmaster` leaves for the server's own name (PRD
-  0093, piece 8c-12, which also says what was run outside the harness).
+  hold the refusals and no line of a delivery agent for a recipient of the transcript, its queue must be empty, and
+  the peer must have received nothing. Mail for `postmaster` without a domain, which no server may refuse, is taken
+  and must have been discarded by the transport: one line of the discard program for the transcript's message, out
+  of the queue, no program that sends, delivers or writes a notice. On the revision as it was rendered before this
+  test it failed (mail for the server itself was taken, mail for `postmaster` left for the server's own name); the
+  renderer was changed, and PRD 0093, piece 8c-12, says what was run outside the harness before and after.
 - **Reachability from outside** ([reach.sh](reach.sh), [reach.py](reach.py), E-20; written on 2026-12-26 and **not yet
   run in the harness**): before the run, which mail ports already answer at the host's addresses; after the first
   smoke cases and at the end, that the default Compose file and the run's definition publish nothing, that no mail

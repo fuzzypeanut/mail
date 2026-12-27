@@ -137,6 +137,51 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: a way out in the table of the server's own names",
+   "path": "postfix/own_addresses",
+   "append": "outside.test smtp:peer.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a hosted domain refused as a name of the server",
+   "path": "postfix/own_addresses",
+   "append": "example.test error:5.1.1 this server has no local mailboxes\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a member's mail discarded",
+   "path": "postfix/own_addresses",
+   "append": "olivia@example.test discard:mail for the postmaster of this server has no mailbox yet and is discarded\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a whole domain discarded",
+   "path": "postfix/own_addresses",
+   "append": "outside.test discard:mail for the postmaster of this server has no mailbox yet and is discarded\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the local class given a way out",
+   "path": "postfix/main.cf",
+   "find": "local_transport = error:5.1.1 this server has no local mailboxes",
+   "replace": "local_transport = smtp:peer.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the local class given another refusal text",
+   "path": "postfix/main.cf",
+   "find": "local_transport = error:5.1.1 this server has no local mailboxes",
+   "replace": "local_transport = error:4.3.0 try again"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the table of the server's own names taken from a hosted table",
+   "path": "postfix/main.cf",
+   "find": "transport_maps = texthash:$config_directory/own_addresses",
+   "replace": "transport_maps = texthash:$config_directory/virtual_domains"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Postfix: an access action",
    "path": "postfix/held_recipients",
    "append": "liam@example.test REJECT\n"

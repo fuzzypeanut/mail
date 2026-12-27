@@ -33,6 +33,10 @@ CLOSED = {
     "rspamd variable": {"$PLUGINSDIR"},
     # The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
     "postfix header check": {"/^X-Spam[[:space:]]*:/ IGNORE"},
+    # The two ends the template gives mail for the server itself, with the program of each: a name of the server is
+    # refused, and the postmaster of one is discarded with this in the log (PRD 0093, piece 8c-12).
+    "postfix own address": {"error:5.1.1 this server has no local mailboxes": "error",
+                            "discard:mail for the postmaster of this server has no mailbox yet and is discarded": "discard"},
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
     "sieve word": {"require": None, "if": None, "anyof": None, "allof": None, "not": None, "stop": None, "address": None, "header": None, "exists": None,
                    ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox",
@@ -136,6 +140,14 @@ def postfix_value(found, name, value, where, tables):
         tables[table(value)] = "plain"
     elif name == "header_checks":
         tables[table(value)] = "headers"
+    elif name == "transport_maps":
+        tables[table(value)] = "own"
+    elif name == "local_transport":
+        # One fixed refusal: a setting can not turn the local class into a way out.
+        if CLOSED["postfix own address"].get(value) == "error":
+            found.use("postfix", "daemon-program", "error", where)
+        else:
+            found.error(where, f"{name} is not the refusal the template writes: {value!r}")
     elif name.endswith("_restrictions"):
         for element in [part.strip() for part in value.split(",")]:
             words = element.split(" ")
@@ -219,6 +231,13 @@ def postfix(root, found):
     for parameter, value in (("virtual_transport", "lmtp"),):
         if value not in services:
             found.error("postfix/master.cf", f"has no service {value}, which {parameter} delivers through")
+    if "local_transport" in parameters and "error" not in services:
+        found.error("postfix/master.cf", "has no service error, which local_transport refuses through")
+    # What Mail hosts: no line of the table of the server's own names may take such mail away from the store.
+    hosted = set()
+    for name in names:
+        if tables.get(name) == "plain":
+            hosted |= {line.partition(" ")[0] for line in (root / name).read_text(errors="replace").split("\n") if line}
     for name in names:
         if name in ("main.cf", "master.cf"):
             continue
@@ -234,6 +253,18 @@ def postfix(root, found):
             continue
         for number, line in enumerate(lines_of(root / name, found, where), 1):
             key, _, value = line.partition(" ")
+            if tables[name] == "own":
+                # A name of the server is refused and the postmaster of one is discarded: two fixed texts and no other end.
+                program = CLOSED["postfix own address"].get(value)
+                if not re.fullmatch(HOST if program == "error" else "postmaster@" + HOST if program == "discard" else "(?!)", key):
+                    found.error(f"{where}:{number}", "is not a line of the table of the server's own names")
+                    continue
+                found.use("postfix", "daemon-program", program, f"{where}:{number}")
+                if program not in services:
+                    found.error(f"{where}:{number}", f"delivers through the service {program}, which master.cf does not have")
+                if key in hosted:
+                    found.error(f"{where}:{number}", f"names {key}, which is hosted: its mail would not reach the store")
+                continue
             good = re.fullmatch(KEY, key) and (re.fullmatch(r"[45]\d\d [245]\.\d\.\d [A-Za-z ]+", value) if tables[name] == "access"
                                                else re.fullmatch(KEY, value))
             if not good:
