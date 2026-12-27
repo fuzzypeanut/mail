@@ -39,6 +39,7 @@ Usage: python -I -B images.py verify ROOT
 FILE may be - for standard input.
 """
 import hashlib
+import io, lzma, tarfile, zlib, json
 import json
 import pathlib
 import re
@@ -574,18 +575,83 @@ def release_gate(data, artifacts=()):
     return reasons, named
 
 
+def unpacked(name, data):
+    """The files of an archive (tar, also compressed with gzip, bzip2 or xz), as (name, text), and one entry with the
+    names of everything in it. None: the bytes are no such archive, or it could not be read to its end."""
+    found, names = [], []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            for member in archive:
+                names.append(member.name + (" -> " + member.linkname if member.linkname else ""))
+                if member.isfile():
+                    found.append(("%s:%s" % (name, member.name), archive.extractfile(member).read().decode("utf-8", "replace")))
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error, lzma.LZMAError):
+        return None
+    return found + [(name + ": the names in it", "\n".join(names))]
+
+
+def layout_contents(name, layout):
+    """What an OCI image layout holds, as (name, text), and what of it could not be read. Every blob is read: one that
+    is an archive by the files in it (the layers, whatever their compression among gzip, bzip2, xz and none), any
+    other as it is (the index, the manifests, the configurations). A blob that does not have the digest it is named
+    by, and a layer that a manifest names and that is not there or could not be unpacked (zstd, for one, which this
+    cannot read), is reported as not read: the gate then fails, it does not pass what it could not see. Not read: an
+    archive or a compressed file inside a layer."""
+    found, missing, layers, opened = [], [], set(), set()
+    blobs = sorted(p for p in (layout / "blobs").rglob("*") if p.is_file()) if (layout / "blobs").is_dir() else []
+    for extra in ("index.json", "oci-layout"):
+        if (layout / extra).is_file():
+            found.append(("%s/%s" % (name, extra), (layout / extra).read_bytes().decode("utf-8", "replace")))
+    if not blobs:
+        missing.append("%s holds no blob to be read" % name)
+    for blob in blobs:
+        label, data = "%s@%s" % (name, blob.name[:12]), blob.read_bytes()
+        if blob.parent.name not in ("sha256", "sha512") or hashlib.new(blob.parent.name, data).hexdigest() != blob.name:
+            missing.append("%s does not have the digest it is named by" % label)
+            continue
+        inside = unpacked(label, data)
+        if inside is not None:
+            opened.add("%s:%s" % (blob.parent.name, blob.name))
+            found.extend(inside)
+            continue
+        text = data.decode("utf-8", "replace")
+        found.append((label, text))
+        try:
+            document = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(document, dict) and isinstance(document.get("layers"), list):
+            # The layers of an image are archives. What an attestation manifest calls a layer is a document (an SBOM,
+            # a provenance statement), which was read as it is; anything else whose type is not known to be a
+            # document must be an archive that was unpacked.
+            layers.update(layer.get("digest") for layer in document["layers"] if isinstance(layer, dict)
+                          and not str(layer.get("mediaType", "")).endswith(("json", "in-toto")))
+    for layer in sorted(str(layer) for layer in layers - opened):
+        missing.append("%s: the layer %s is not there or could not be unpacked, so what it holds was not read" % (name, layer))
+    return found, missing
+
+
 def artifacts(root, paths=()):
     """What release-gate reads, as (name, text): the files of RELEASE_FILES under root, then every path given, a
-    directory with every file below it. A file is read as bytes, so that a file that is not text is searched too.
+    directory with every file below it. A file is read as bytes, so that a file that is not text is searched too;
+    a file that is an archive is read by the files in it, and a directory that is an OCI image layout by what the
+    image holds, its layers unpacked (layout_contents).
     The second value is what could not be read: a release file that is missing fails the gate."""
     found, missing = [], []
 
     def add(name, path):
-        if path.is_dir():
+        if path.is_dir() and (path / "oci-layout").is_file():
+            # An image, as the release assembles it before it is copied anywhere: read by what it holds, not as files.
+            inside, unread = layout_contents(name.rstrip("/"), path)
+            found.extend(inside)
+            missing.extend(unread)
+        elif path.is_dir():
             for inner in sorted(p for p in path.rglob("*") if p.is_file()):
-                found.append(("%s/%s" % (name.rstrip("/"), inner.relative_to(path)), inner.read_bytes().decode("utf-8", "replace")))
+                add("%s/%s" % (name.rstrip("/"), inner.relative_to(path)), inner)
         elif path.is_file():
-            found.append((name, path.read_bytes().decode("utf-8", "replace")))
+            data = path.read_bytes()
+            inside = unpacked(name, data)
+            found.extend(inside if inside is not None else [(name, data.decode("utf-8", "replace"))])
         else:
             missing.append("%s is not there to be read" % name)
     for name in RELEASE_FILES:

@@ -106,11 +106,91 @@ gate_refused() {
 }
 engine_image=$(sed -n 's/.*"image": "\(rspamd[^"]*\)".*/\1/p' parity/baseline.json)
 [[ -n "$engine_image" ]] || { echo 'FAIL no engine image in parity/baseline.json to test with'; exit 1; }
+# The content of the image (review of pull request 66): a reference inside a layer. The gate reads an OCI image
+# layout by what the image holds, every layer unpacked, and stage asks after the image is assembled and before it is
+# copied anywhere. Synthetic images: one file in one layer, an attestation manifest as BuildKit writes it.
+image() { # image DIRECTORY TEXT [COMPRESSION]: an archive amd64.oci.tar there, whose one layer holds TEXT in one file
+    mkdir -p "$1"
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v "$1:/out" "$python" python -I -c '
+import gzip, hashlib, io, json, sys, tarfile
+text, how = sys.argv[1].encode(), sys.argv[2]
+blobs = {}
+def blob(data):
+    digest = hashlib.sha256(data).hexdigest()
+    blobs[digest] = data
+    return {"digest": "sha256:" + digest, "size": len(data)}
+def document(value, kind):
+    return dict(blob(json.dumps(value).encode()), mediaType=kind)
+plain = io.BytesIO()
+with tarfile.open(fileobj=plain, mode="w") as layer:
+    member = tarfile.TarInfo("usr/share/mail/notes.txt"); member.size = len(text)
+    layer.addfile(member, io.BytesIO(text))
+data, kind = {"gzip": (gzip.compress(plain.getvalue()), "application/vnd.oci.image.layer.v1.tar+gzip"),
+              "none": (plain.getvalue(), "application/vnd.oci.image.layer.v1.tar"),
+              "unreadable": (b"\x28\xb5\x2f\xfd" + gzip.compress(plain.getvalue()), "application/vnd.oci.image.layer.v1.tar+zstd")}[how]
+config = document({"architecture": "amd64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": []}}, "application/vnd.oci.image.config.v1+json")
+image = document({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": config,
+                  "layers": [dict(blob(data), mediaType=kind)]}, "application/vnd.oci.image.manifest.v1+json")
+statements = [dict(document({"predicateType": kind}, "application/vnd.in-toto+json"), annotations={"in-toto.io/predicate-type": kind})
+              for kind in ("https://spdx.dev/Document", "https://slsa.dev/provenance/v1")]
+attestation = document({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": config, "layers": statements},
+                       "application/vnd.oci.image.manifest.v1+json")
+index = document({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
+    dict(image, platform={"os": "linux", "architecture": "amd64"}),
+    dict(attestation, platform={"os": "unknown", "architecture": "unknown"},
+         annotations={"vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": image["digest"]})]},
+    "application/vnd.oci.image.index.v1+json")
+with tarfile.open("/out/amd64.oci.tar", "w") as archive:
+    def add(name, content):
+        member = tarfile.TarInfo(name); member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+    add("oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}")
+    add("index.json", json.dumps({"schemaVersion": 2, "manifests": [index]}).encode())
+    for digest, content in blobs.items(): add("blobs/sha256/" + digest, content)' "$2" "${3:-gzip}"
+    echo '{}' >"$1/amd64.vulnerabilities.json"
+    tar -cf "$1/amd64.notices.tar" -C "$1" amd64.vulnerabilities.json
+}
+# staged DIRECTORY: release.sh stage on that image, for a registry that does not exist. Nothing may be asked of it.
+staged() {
+    rm -rf "$work/staged"; status=0
+    mkdir -p "$work/gate-keys"; echo 'placeholder, not a key' | tee "$work/gate-keys/publisher.key" >"$work/gate-keys/index.key"
+    FP_RELEASE_KEYS=$work/gate-keys FP_RELEASE_ARCHITECTURES=amd64 FP_PUSH_REPOSITORY=registry.invalid/mail \
+        bash tools/release.sh stage "$1" 0.0.1-dev.1 1 "$work/staged" >"$work/log" 2>&1 || status=$?
+}
+not_copied() {
+    [[ $status != 0 ]] && grep -qF -- "$1" "$work/log" && grep -qF 'while the engine gate is closed (PRD 0093 E-26, E-34)' "$work/log" \
+        && [[ -d "$work/staged/layout" && ! -e "$work/staged/image.txt" && ! -e "$work/staged/guard.err" && ! -e "$work/staged/referrers.json" && ! -e "$work/staged/site" ]] \
+        && ! grep -q 'Pushing' "$work/log" ||
+        { cat "$work/log"; ls "$work/staged" 2>/dev/null; echo "FAIL expected stage to refuse the assembled image with '$1' before it asked anything of a registry"; exit 1; }
+}
+image "$work/planted" "pull $engine_image"
+staged "$work/planted"
+not_copied 'usr/share/mail/notes.txt names'
+image "$work/planted-plain" "see ${engine_image%%:*} for the filter" none
+staged "$work/planted-plain"
+not_copied 'usr/share/mail/notes.txt names'
+image "$work/unreadable" 'nothing of an engine' unreadable
+staged "$work/unreadable"
+not_copied 'could not be unpacked, so what it holds was not read'
+# The same image without the reference passes the gate (asked of the gate alone: stage would go on to a registry).
+image "$work/clean" 'nothing of an engine'
+mkdir "$work/layout" && tar -xf "$work/clean/amd64.oci.tar" -C "$work/layout"
+bash tools/release.sh engine-gate "$work/layout" "$work/clean/amd64.notices.tar" "$work/clean/amd64.vulnerabilities.json" >"$work/log" 2>&1 ||
+    { cat "$work/log"; echo 'FAIL an image that names no engine image did not pass the gate on its content'; exit 1; }
 printf '{"services": [{"id": "filter", "image": "%s"}]}\n' "$engine_image" >"$work/output/package/manifest.json"
 gate_refused 'package/manifest.json names' bash tools/release.sh engine-gate "$work/output"
 echo 'see parity/engine-images.json' >"$work/output/package/manifest.json"
 gate_refused 'package/manifest.json names' bash tools/release.sh engine-gate "$work/output"
 echo 'PASS the engine gate is closed; release output that names an engine image or the engine image lock is refused'
+# And through the gate alone, on that layout: a reference in what is attached to the image, and a blob changed after
+# it was named.
+echo "trivy scanned $engine_image" >"$work/report.json"
+gate_refused 'report.json names' bash tools/release.sh engine-gate "$work/layout" "$work/report.json"
+tar -cf "$work/notices.tar" -C "$work" report.json
+gate_refused 'notices.tar:report.json names' bash tools/release.sh engine-gate "$work/layout" "$work/notices.tar"
+blob=$(ls "$work/layout/blobs/sha256" | head -1); echo changed >>"$work/layout/blobs/sha256/$blob"
+gate_refused 'does not have the digest it is named by' bash tools/release.sh engine-gate "$work/layout"
+echo 'PASS stage reads the assembled image by its content before anything is copied: an engine image named in a file of a gzip or plain layer, and a layer that cannot be unpacked, stop it with nothing asked of a registry; an image that names none passes the gate; a reference in an attached report or notice archive and a blob that is not what its name says are refused'
 # A copy of what the gate reads, in which an installation document, the workflow or the packager names an engine image
 # or builds the agent's stage: the first step of a real release and stage both stop there. No key exists here.
 copy() {

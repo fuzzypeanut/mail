@@ -112,7 +112,9 @@ py() { docker run --rm --network none --user "$(id -u):$(id -g)" "${mounts[@]}" 
 # PRD 0093 E-26 and E-34: no release carries, bundles or names an image of a hosting engine while the engine image
 # lock holds a test-built entry or the licence review is not recorded and approved. The check reads the files that go
 # into a release and the installation documents (its own list) and every PATH given, which is what a release
-# produced. It ends with 3 while the gate is closed and nothing names such an image: Mail is then released without
+# produced: a file as it is, an archive by the files in it, an OCI image layout by what the image holds with its layers
+# unpacked. stage asks three times: before a key is read, after the image is assembled and before it is copied
+# anywhere, and at the end with the package, the module, the index and the operator's values. It ends with 3 while the gate is closed and nothing names such an image: Mail is then released without
 # an engine, as every release so far. Anything else but 0 stops the release. Prints nothing unless it fails; gate
 # holds its last line.
 gate=
@@ -263,6 +265,13 @@ stage() {
 
     say "Merging $release_arches into one image index ($version)"
     digest=$(py tools/release.py --architectures "$release_arches" "${rehearsal[@]}" merge "${archives[@]}" "$out/layout" "$version")
+    # Before anything is copied anywhere: what this release would publish, read by its content. The assembled image
+    # with every layer unpacked, its manifests, configurations and attestations, and the notices and the reports
+    # that are attached to it. A layer that cannot be unpacked stops the release as a reference would.
+    local published=("$out/layout")
+    for arch in "${architectures[@]}"; do published+=("$artifacts/$arch.notices.tar" "$artifacts/$arch.vulnerabilities.json"); done
+    engine_gate "${published[@]}"
+    say "Hosting engine gate, with the assembled image's content and what is attached to it: $gate"
     printf '%s %s\n' "$push" "$digest" >"$out/image.txt"
     say "Pushing $push:$version ($digest) with its notice and Trivy referrers"
     if absent "$push:$version" "$digest"; then
