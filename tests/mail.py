@@ -1530,6 +1530,14 @@ def ready():
     except (URLError, ConnectionError, AssertionError, OSError):
         return None
 
+def answering():
+    """The service was started again: it answers within a minute, or the suite stops here."""
+    for _ in range(60):
+        if ready() is not None:
+            return
+        time.sleep(1)
+    raise AssertionError("the service did not answer within 60 seconds of its start")
+
 def relay_control(path):
     with urlopen("http://relay:3080" + path, timeout=10) as answer:
         return json.loads(answer.read())
@@ -4199,7 +4207,7 @@ def levels_lookup():
         revision = [a for a in api("GET", "/accounts", **olivia)["items"] if a["id"] == mailbox][0]["revision"]
         api("DELETE", "/accounts", params={"id": mailbox}, headers={"If-Match": f'"{revision}"'}, **olivia)
 
-phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+phases = dict(answering=answering, harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,

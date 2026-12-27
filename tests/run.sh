@@ -215,6 +215,9 @@ hosting_ran() {
 }
 mkdir "$root/dovecot-exchange"
 chmod 0777 "$root/dovecot-exchange"
+# The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
+# accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
+docker stop "$project-mail" >/dev/null
 hosting_ran 37 hosting -- --ignored --skip pinned_dovecot --skip over_http
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
@@ -224,6 +227,8 @@ hosting_ran 1 hosting::tests::pinned_dovecot_is_given_a_hash_of_this_layer -- --
 docker run --rm --network none --entrypoint /bin/sh -v "$root/dovecot-exchange:/exchange" -v "$tests/hosting-dovecot.sh:/hosting-dovecot.sh:ro" \
     "$engine_dovecot" /hosting-dovecot.sh
 hosting_ran 1 hosting::tests::pinned_dovecot_wrote_a_hash_that_this_layer_accepts -- --ignored --exact
+docker start "$project-mail" >/dev/null
+run_phase answering
 echo "PASS PRD 0093: the pinned Dovecot ($engine_dovecot) verifies an Argon2id hash of the hosting layer for its secret and for no other, and the layer verifies a hash that Dovecot made"
 for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_organization_domain_id_fkey' 'ALTER TABLE hosted_domain DROP CONSTRAINT hosted_domain_pkey' \
     'DROP TABLE hosted_delivery' 'DROP TABLE hosting_intent' 'DROP TABLE hosting_server_intent' 'DROP TABLE hosting_server_intent_before' 'ALTER TABLE hosting_server_revision DROP COLUMN engine_hash' 'ALTER TABLE hosting_revision ADD COLUMN extra integer' 'ALTER TABLE mail_audit DROP COLUMN revision'; do
@@ -317,7 +322,11 @@ run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-s
 run_phase levels
 # PRD 0093 E-11: the hosting routes over HTTP with an engine selected. Mail's router on a loopback listener of the test,
 # the test double as its engine, this PostgreSQL and this Authorization, which now knows who administers an organization.
+# The service is stopped meanwhile, as above.
+docker stop "$project-mail" >/dev/null
 hosting_ran 1 hosting::tests::the_hosting_routes_answer_over_http_with_an_engine_selected -- --ignored --exact
+docker start "$project-mail" >/dev/null
+run_phase answering
 echo 'PASS PRD 0093 E-11: over HTTP with an engine selected, an administrator connected, disabled, restored and revoked a hosted mailbox, each request decided by Authorization; another organization and a request without a delegation got nothing; the member could not change the connection of the hosted account'
 run_phase levels_blocking
 run_phase levels_shown
