@@ -43,6 +43,22 @@ async fn a_withdrawal_takes_the_turn_before_every_change_that_waited_before_it()
     drop(turn.lock().await);
 }
 
+/// The turn of a withdrawal that is ordered after an older change is waited for no longer than its bound, and is
+/// taken when it is free.
+#[tokio::test]
+async fn an_ordinary_turn_is_waited_for_no_longer_than_its_bound() {
+    let turn: &'static Turn = Box::leak(Box::new(Turn::new()));
+    let asking = turn.lock().await;
+    let began = Instant::now();
+    assert!(turn.lock_within(Duration::from_millis(200)).await.is_none(), "a turn was taken beside the one that is held");
+    assert!(began.elapsed() >= Duration::from_millis(200) && began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    drop(asking);
+    assert!(turn.lock_within(Duration::from_millis(200)).await.is_some(), "a free turn was not taken");
+    // Giving up left nothing behind: the turn is free again.
+    assert!(turn.lock_within(Duration::from_millis(200)).await.is_some());
+    assert!(ORDERED_WAIT <= Duration::from_secs(5));
+}
+
 /// The pauses of the recovery grow to their bound and begin again after a pass that left nothing.
 #[test]
 fn the_recovery_waits_longer_each_time_up_to_a_bound() {

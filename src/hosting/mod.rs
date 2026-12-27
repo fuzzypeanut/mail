@@ -367,12 +367,18 @@ impl Turn {
             if !self.waiting() { return Turned { _one: one, _withdrawing: None } }
         }
     }
+    /// An ordinary turn that is waited for no longer than `wait`. Nothing was asked when it gives up.
+    async fn lock_within(&self, wait: std::time::Duration) -> Option<Turned<'_>> { tokio::time::timeout(wait, self.lock()).await.ok() }
     async fn first(&self) -> Turned<'_> {
         self.withdrawing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let withdrawing = Withdrawing(self);
         Turned { _one: self.one.lock().await, _withdrawing: Some(withdrawing) }
     }
 }
+
+/// How long a withdrawal of access that is ordered after an older change of the same mailbox or domain
+/// (`Hosting::open_withdrawal`) waits for the turn to tell that change. Provisional: two seconds.
+const ORDERED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Wakes the recovery (`recovering`) when a request left a withdrawal of access unconfirmed.
 static RECOVER: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -797,7 +803,10 @@ impl<'a> Hosting<'a> {
 
     /// Begins a change. `ordered`: the change waits for the organization's earlier changes to reach the engine, so the
     /// engine hears them in the order of their revisions. A revocation does not wait.
-    async fn open(&self, who: &'a Admitted, ordered: bool) -> Result<Open<'a>, Refused> {
+    async fn open(&self, who: &'a Admitted, ordered: bool) -> Result<Open<'a>, Refused> { self.opening(who, ordered, None).await }
+    /// `within`: the turn to tell the earlier changes is waited for no longer than this; then the change is deferred
+    /// with nothing written.
+    async fn opening(&self, who: &'a Admitted, ordered: bool, within: Option<std::time::Duration>) -> Result<Open<'a>, Refused> {
         self.engine()?;
         // A proof that covers no organization opens nothing.
         who.proof.admits(who.proof.scope())?;
@@ -806,7 +815,15 @@ impl<'a> Hosting<'a> {
         // owed at the engine, without waiting for the turn of another organization's change.
         if ordered {
             let unsettled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND state='pending')").bind(who.proof.organization()).fetch_one(self.db).await?;
-            if unsettled { let _ = self.replay(who.proof.organization()).await; }
+            if unsettled {
+                match within {
+                    None => { let _ = self.replay(who.proof.organization()).await; }
+                    Some(wait) => {
+                        let Some(_turn) = SETTLING.lock_within(wait).await else { return Err(Refusal::Deferred.into()) };
+                        let _ = self.replaying(who.proof.organization()).await;
+                    }
+                }
+            }
         }
         let mut tx = self.db.begin().await?;
         // A refusal rolls a new row back with everything else.
@@ -833,7 +850,9 @@ impl<'a> Hosting<'a> {
         let mut db = self.db.acquire().await?;
         let depends = depends(&mut db, who.proof.organization(), mailbox, domain).await?;
         drop(db);
-        Ok((self.open(who, depends).await?, depends))
+        // The request does not wait for the turn without a limit: it is answered, as deferred, when the turn to tell
+        // the older change does not come within `ORDERED_WAIT`.
+        Ok((self.opening(who, depends, depends.then_some(ORDERED_WAIT)).await?, depends))
     }
 
     /// Commits what a change wrote, then asks the engine and records its answer.
@@ -1175,6 +1194,10 @@ impl<'a> Hosting<'a> {
     async fn replay(&self, organization: &str) -> Result<(), Refused> {
         self.engine()?;
         let _turn = SETTLING.lock().await;
+        self.replaying(organization).await
+    }
+    /// `replay`, for a caller that has the turn.
+    async fn replaying(&self, organization: &str) -> Result<(), Refused> {
         let rows: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE organization=$1 AND state='pending' ORDER BY revision"))
             .bind(organization).fetch_all(self.db).await?;
         let mut waiting = false;
