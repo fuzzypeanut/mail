@@ -33,14 +33,18 @@ release, so confirm with the user before pushing the tag.
    current pin), or they will not be offered the upgrade. A version can never be reused; the release refuses it.
 2. Check `upgrade.from` and `migration.targetRevision` in `package.py` cover the versions users may have installed
    and the newest migration.
-3. Make sure `main` is green, including the Release workflow's `install` jobs, then tag the exact commit:
+3. No hosting engine is released (PRD 0093 E-26 and E-34): `bash tools/release.sh engine-gate` must not fail. While
+   the engine image lock holds a test-built entry or the Engine A licence review is not recorded and approved by the
+   owner, no release file, installation document or release output may name an image of a hosting engine; the
+   workflow checks it again before it reads a key and on what it stages. Never write the approval yourself.
+4. Make sure `main` is green, including the Release workflow's `install` jobs, then tag the exact commit:
    `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z` (after the user confirms).
-4. Watch the Release workflow (`gh run watch`). It publishes the image with its referrers, signs the package and
+5. Watch the Release workflow (`gh run watch`). It publishes the image with its referrers, signs the package and
    the source (earlier versions stay listed), deploys Pages and creates the GitHub release with the operator
    values (`operator.json`) in its notes.
-5. First release only: make the GHCR package public (GitHub → Packages → the image → settings) and set the
+6. First release only: make the GHCR package public (GitHub → Packages → the image → settings) and set the
    repository variable `FP_RELEASE_ENABLED` to `true`, so the weekly run re-signs the index before it expires.
-6. Edit the release notes: new permissions (operators must re-approve), migrations, upgrade strategy, known issues.
+7. Edit the release notes: new permissions (operators must re-approve), migrations, upgrade strategy, known issues.
 
 ## If the release workflow fails
 

@@ -87,3 +87,61 @@ refused 'FP_RELEASE_KEYS has no publisher.key' FP_RELEASE_ARCHITECTURES=amd64 --
 refused 'FP_RELEASE_KEYS has no publisher.key' FP_RELEASE_ARCHITECTURES=amd64 "${loopback[@]}" -- stage "$work/amd64" 1.0.0-dryrun.7 1
 refused 'not a pre-1.0 development release' FP_RELEASE_ARCHITECTURES=amd64 "${loopback[@]}" -- stage "$work/amd64" 0.3.0-dev.7 1
 echo 'PASS stage accepts 0.3.0-dev.7 for a release and 1.0.0-dryrun.7 only in the loopback rehearsal'
+
+# The hosting engine gate (PRD 0093 E-26, E-34). The engine image lock holds test-built entries and the licence review
+# is not approved, so the gate is closed: a release goes on only while no release file, installation document or
+# release output names an image of a hosting engine. publishable and stage ask before a key is read.
+bash tools/release.sh engine-gate >"$work/log" 2>&1 || { cat "$work/log"; echo 'FAIL the engine gate refuses the repository as it is'; exit 1; }
+grep -q '^==> GATE closed: no release may carry Engine A' "$work/log" || { cat "$work/log"; echo 'FAIL the engine gate is not closed'; exit 1; }
+mkdir -p "$work/output/package"
+echo '{"services": [{"id": "api", "port": 8080}]}' >"$work/output/package/manifest.json"
+bash tools/release.sh engine-gate "$work/output" >"$work/log" 2>&1 || { cat "$work/log"; echo 'FAIL the engine gate refuses release output that names no engine image'; exit 1; }
+# gate_refused MESSAGE COMMAND...: the command must fail on the gate and say MESSAGE.
+gate_refused() {
+    local message=$1 status=0
+    shift
+    "$@" >"$work/log" 2>&1 || status=$?
+    [[ $status != 0 ]] && grep -qF -- "$message" "$work/log" && grep -qF 'while the engine gate is closed (PRD 0093 E-26, E-34)' "$work/log" ||
+        { cat "$work/log"; echo "FAIL expected the engine gate to refuse with '$message': $*"; exit 1; }
+}
+engine_image=$(sed -n 's/.*"image": "\(rspamd[^"]*\)".*/\1/p' parity/baseline.json)
+[[ -n "$engine_image" ]] || { echo 'FAIL no engine image in parity/baseline.json to test with'; exit 1; }
+printf '{"services": [{"id": "filter", "image": "%s"}]}\n' "$engine_image" >"$work/output/package/manifest.json"
+gate_refused 'package/manifest.json names' bash tools/release.sh engine-gate "$work/output"
+echo 'see parity/engine-images.json' >"$work/output/package/manifest.json"
+gate_refused 'package/manifest.json names' bash tools/release.sh engine-gate "$work/output"
+echo 'PASS the engine gate is closed; release output that names an engine image or the engine image lock is refused'
+# A copy of what the gate reads, in which an installation document, the workflow or the packager names an engine image
+# or builds the agent's stage: the first step of a real release and stage both stop there. No key exists here.
+copy() {
+    rm -rf "$work/tree" && mkdir -p "$work/tree/prds" "$work/tree/src/bin" "$work/tree/src/engine/a/agent"
+    cp -r tools parity deploy compat .github .claude "$work/tree/"
+    cp README.md CONTRIBUTING.md SECURITY.md LICENSE NOTICE THIRD_PARTY_LICENSES.md package.py Dockerfile Web.Dockerfile Cargo.toml Cargo.lock ./*.openapi.json "$work/tree/"
+    cp prds/0093-engine-a-licence-review.md "$work/tree/prds/"
+    cp src/bin/fp-mail-engine-agent.rs "$work/tree/src/bin/"; cp src/engine/a/wire.rs "$work/tree/src/engine/a/"; cp src/engine/a/agent/main.rs "$work/tree/src/engine/a/agent/"
+    rm -rf "$work/tree/tools/engine/__pycache__"
+}
+copy
+FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7 >"$work/log" 2>&1 && [[ "$(cat "$work/log")" == 0.3.0-dev.7 ]] ||
+    { cat "$work/log"; echo 'FAIL the unchanged copy is not publishable'; exit 1; }
+while IFS='|' read -r file text message; do
+    copy
+    printf '%s\n' "$text" >>"$work/tree/$file"
+    gate_refused "$message" env FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7
+    gate_refused "$message" env FP_RELEASE_ARCHITECTURES=amd64 FP_RELEASE_KEYS="$work/no-keys" bash "$work/tree/tools/release.sh" stage "$work/amd64" 0.3.0-dev.7 1 "$work/gated"
+    [[ ! -e "$work/gated" ]] || { echo 'FAIL a release refused by the engine gate wrote output'; exit 1; }
+done <<CASES
+README.md|Run the filter with: docker run $engine_image|README.md names
+SECURITY.md|The filter image is ${engine_image%%:*}, the newest.|SECURITY.md names
+README.md|Install Engine A from deploy/engine-a/compose.yaml.|README.md names
+package.py|ENGINE = "${engine_image%%@*}"|package.py names
+.github/workflows/release.yml|#   target: engine-a-agent|.github/workflows/release.yml names
+tools/release.sh|# docker pull registry.example.test/${engine_image%%:*}|tools/release.sh names
+CASES
+copy
+rm "$work/tree/SECURITY.md"
+gate_refused 'SECURITY.md is not there to be read' env FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7
+copy
+sed -i 's/This directory is not an installation instruction and is part of no release\./Install Engine A as follows./' "$work/tree/deploy/engine-a/README.md"
+gate_refused 'does not say' env FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7
+echo 'PASS while the engine gate is closed a release is refused at its first step, before any key, when an installation document, the packager, the workflow or the release script names an engine image, the engine definitions or the agent stage, when a release file is missing, and when the engine document no longer says that it is no installation instruction (PRD 0093 E-26, E-34)'

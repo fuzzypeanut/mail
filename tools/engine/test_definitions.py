@@ -957,6 +957,39 @@ class Manifests(Case):
                          [("dovecot", port("DELIVERY")), ("dovecot", port("SIGN_IN")), ("rspamd", port("FILTER"))])
 
 
+class Unselected(Case):
+    """E-1 for these definitions: what the deployment tools print with no engine selected holds nothing."""
+    def test_definition_without_a_selection_holds_nothing(self):
+        self.assertEqual(definitions.unselected("--compose-json", '{"name": "mail-engine-a", "services": {}}'), [])
+        for nothing in ("", "\n", "---\n", "# Source: mail-engine-a/templates/engine-a.yaml\n---\n"):
+            self.assertEqual(definitions.unselected("--manifests", nothing), [])
+
+    def test_everything_of_the_selected_definition_is_found(self):
+        found = definitions.unselected("--compose-json", images.json.dumps(as_rendered(copy.deepcopy(definitions.compose(PROFILE, REFERENCES)))))
+        for expected in ["Compose services %s" % name for name in ("agent", "dovecot", "postfix", "rspamd")] + [
+                "Compose services postfix holds image", "Compose services postfix holds volumes", "Compose networks engine",
+                "Compose volumes postfix-queue", "Compose volumes dovecot-mail", "Compose volumes agent"]:
+            self.assertIn(expected, found)
+        found = definitions.unselected("--manifests", "\n---\n".join(images.json.dumps(doc) for doc in definitions.manifests(PROFILE, REFERENCES)))
+        for expected in ["StatefulSet mail-engine-a-%s" % program for program in definitions.PROGRAMS] + [
+                "StatefulSet mail-engine-a-postfix holds containers", "StatefulSet mail-engine-a-postfix holds initContainers",
+                "StatefulSet mail-engine-a-dovecot holds volumes", "Service mail-engine-a-dovecot holds ports", "NetworkPolicy mail-engine-a"]:
+            self.assertIn(expected, found)
+
+    def test_one_thing_is_enough(self):
+        for document, expected in (({"name": "x", "services": {}, "volumes": {"queue": {}}}, "Compose volumes queue"),
+                                   ({"name": "x", "services": {}, "networks": {"default": {}}}, "Compose networks default"),
+                                   ({"name": "x", "services": {}, "secrets": {"key": {"file": "/k"}}}, "Compose secrets key"),
+                                   ({"name": "x", "services": {"smtp": {"ports": [{"published": "25", "target": 25}]}}}, "Compose services smtp holds ports"),
+                                   ({"name": "x", "services": {}, "include": ["other.yaml"]}, "the Compose definition holds include")):
+            self.assertIn(expected, definitions.unselected("--compose-json", images.json.dumps(document)))
+        for doc, expected in (({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "empty"}}, "ConfigMap empty"),
+                              ({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "smtp"}, "spec": {"ports": [{"port": 25}]}}, "Service smtp holds ports"),
+                              ({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "mail"}}, "PersistentVolumeClaim mail")):
+            self.assertIn(expected, definitions.unselected("--manifests", images.json.dumps(doc)))
+        self.assertEqual(quiet(definitions.main, ["definitions.py", "unselected", str(ROOT), "--compose-file", "x"]), 2)
+
+
 class Generated(Case):
     def tree(self, work, change=None):
         """A copy of the files this check reads, with one generated file changed."""

@@ -33,6 +33,11 @@
 #       scope below, anything but 0.Y.Z-dev.N).
 #   source-url
 #       Print where the source tree is served: FP_SOURCE_URL, else this GitHub repository's Pages address.
+#   engine-gate [PATH...]
+#       The hosting engine gate (PRD 0093 E-26, E-34), which publishable and stage run themselves: fail if a file
+#       that goes into a release, an installation document, or a file under a PATH (release output) names an image
+#       of a hosting engine while the engine image lock holds a test-built entry or the licence review is not
+#       recorded and approved. tools/engine/images.py release-gate holds the list of files and the rules.
 #
 # stage reads FP_RELEASE_KEYS, a private directory holding publisher.key and index.key (Ed25519, PKCS#8 PEM), which
 # the caller creates and removes; resign needs only index.key. Optional: FP_PUSH_REPOSITORY (default: the image
@@ -100,9 +105,26 @@ publishable() {
     [[ $# == 1 && "$1" == v?* ]] || fail 'Usage: release.sh publishable TAG (a v* tag)'
     [[ -z "${FP_RELEASE_REHEARSAL:-}" ]] || fail 'FP_RELEASE_REHEARSAL is set: a rehearsal publishes nothing'
     scoped_version "${1#v}"
+    engine_gate
     printf '%s\n' "${1#v}"
 }
 py() { docker run --rm --network none --user "$(id -u):$(id -g)" "${mounts[@]}" -w "$PWD" "$python" python -B "$@"; }
+# PRD 0093 E-26 and E-34: no release carries, bundles or names an image of a hosting engine while the engine image
+# lock holds a test-built entry or the licence review is not recorded and approved. The check reads the files that go
+# into a release and the installation documents (its own list) and every PATH given, which is what a release
+# produced. It ends with 3 while the gate is closed and nothing names such an image: Mail is then released without
+# an engine, as every release so far. Anything else but 0 stops the release. Prints nothing unless it fails; gate
+# holds its last line.
+gate=
+engine_gate() {
+    local status=0 report
+    report=$(py -I tools/engine/images.py release-gate "$repo" "$@" 2>&1) || status=$?
+    case $status in
+        0 | 3) gate=$(tail -n 1 <<<"$report") ;;
+        *) printf '%s\n' "$report" >&2
+           fail 'A release file, an installation document or a release artifact names an image of a hosting engine, or could not be read, while the engine gate is closed (PRD 0093 E-26, E-34)' ;;
+    esac
+}
 field() { py -c 'import json, sys; value = json.load(open(sys.argv[1]))
 for key in sys.argv[2:]: value = value[int(key)] if isinstance(value, list) else value[key]
 print(value)' "$@"; }
@@ -217,6 +239,7 @@ stage() {
     [[ $# == 4 && "$3" =~ ^[1-9][0-9]*$ ]] || fail 'Usage: release.sh stage ARTIFACTS VERSION SERIAL OUT'
     local artifacts version=$2 serial=$3 push digest arch previous=() hosts=() host archives=() extra
     scoped_version "$version"
+    engine_gate
     artifacts=$(realpath "$1")
     mkdir -p "$4"
     out=$(realpath "$4")
@@ -293,6 +316,9 @@ stage() {
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
     cp LICENSE NOTICE THIRD_PARTY_LICENSES.md "$out/package/"
+    # What this release produced: the package files, the module, the source index and the operator's values.
+    engine_gate "$out/package" "$out/main.js" "$out/site/index.json" "$out/operator.json"
+    say "Hosting engine gate, with the release output: $gate"
     no_key_material "$out" "$artifacts"
     say "Staged $(field "$out/operator.json" pluginId) $version: $push@$digest"
 }
@@ -377,6 +403,16 @@ assert after["plugins"] == before["plugins"] and after["source"]["serial"] == be
 case "${1:-}" in
     image | stage | resign | mirror | publishable) command=$1; shift; "$command" "$@" ;;
     dry-run) shift; dry_run "$@" ;;
+    engine-gate)
+        shift
+        paths=()
+        for path in "$@"; do
+            [[ -e "$path" ]] || fail "engine-gate: $path does not exist"
+            paths+=("$(realpath "$path")")
+            volume "${paths[-1]}" ro
+        done
+        engine_gate "${paths[@]}"
+        say "$gate" ;;
     source-url)
         if [[ -n "${FP_SOURCE_URL:-}" ]]; then echo "$FP_SOURCE_URL"; else
             : "${GITHUB_REPOSITORY:?Set FP_SOURCE_URL}"

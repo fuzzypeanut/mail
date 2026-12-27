@@ -559,6 +559,171 @@ class ReleaseGate(unittest.TestCase):
             named = images.release_gate(DATA, [("release.sh", content)])[1]
             self.assertTrue(named and "release.sh names" in named[0], (content, named))
         self.assertEqual(images.release_gate(DATA, [("README.md", "Mail connects to Postfix, Dovecot and Rspamd servers elsewhere.")])[1], [])
+        # The bare repository, which a deployment tool reads as the newest image, and a mirror of it.
+        short = DATA["lock"]["images"]["rspamd"]["repository"].split("/", 1)[1]
+        for content in ("docker pull " + short, "image: registry.example.test/%s\n" % short, "FROM %s AS filter" % short):
+            named = images.release_gate(DATA, [("README.md", content)])[1]
+            self.assertEqual(len(named), 1, (content, named))
+        self.assertEqual(images.release_gate(DATA, [("README.md", "Sources: https://github.com/%s/releases and /etc/%s.conf" % (short, short))])[1], [])
+
+    APPROVAL = "Approved by the owner on a synthetic date (synthetic approval, used by this test only)"
+
+    def reviewed(self, lock_says, record):
+        changed = data()
+        if lock_says:
+            changed["lock"]["licence_review"].update(approved=True, approval=self.APPROVAL)
+        changed["review"] = record
+        return changed
+
+    def test_licence_review_counts_as_approved_only_with_the_lock_and_the_record_together(self):
+        """E-26. The committed files are not approved. No file alone, and no record that is empty, replaced or still
+        says that nothing is approved, opens the licence part of the gate: only the approval in the lock, found in
+        the same words in the record. The approval here is synthetic and in memory; none is written anywhere."""
+        named = [("README.md", "image: " + images.references(DATA["lock"])["dovecot"])]
+        licence = "the licence review is not recorded as approved (E-26)"
+        self.assertIn(images.NOT_APPROVED, DATA["review"])
+        self.assertEqual((DATA["lock"]["licence_review"]["approved"], DATA["lock"]["licence_review"]["approval"]), (False, None))
+        record = DATA["review"].replace(images.NOT_APPROVED, "The owner's approval follows") + "\n" + self.APPROVAL + "\n"
+        closed = {"the committed files": self.reviewed(False, DATA["review"]),
+                  "the lock alone": self.reviewed(True, DATA["review"]),
+                  "the record alone": self.reviewed(False, record),
+                  "the lock, and a record that is empty": self.reviewed(True, ""),
+                  "the lock, and a record without the approval it cites": self.reviewed(True, DATA["review"].replace(images.NOT_APPROVED, "The owner's approval follows")),
+                  "the lock, and a record with the approval that still says nothing is approved": self.reviewed(True, DATA["review"] + "\n" + self.APPROVAL + "\n"),
+                  "the lock citing another approval than the record holds": self.reviewed(True, record.replace("synthetic date", "another date"))}
+        for name, changed in closed.items():
+            self.assertFalse(images.review_approved(changed), name)
+            reasons, refused = images.release_gate(changed, named)
+            self.assertTrue(any(licence in reason or "the lock itself fails" in reason for reason in reasons), (name, reasons))
+            self.assertTrue(refused, name)
+        # A lock that says approved against a record that does not agree is itself an error, so nothing is admitted.
+        for name in list(closed)[3:]:
+            self.assertTrue(any("says the licence review is approved, but" in e for e in images.verify(closed[name])), name)
+        another = self.reviewed(True, record)
+        another["lock"]["licence_review"]["record"] = "prds/another-record.md"
+        self.assertFalse(images.review_approved(another))
+        self.assertTrue(any("licence_review must hold the record" in e for e in images.verify(another)))
+        # The lock and the record together: the licence reason is gone, and only then.
+        both = self.reviewed(True, record)
+        self.assertEqual(images.verify(both), [])
+        self.assertTrue(images.review_approved(both))
+        reasons, refused = images.release_gate(both, named)
+        self.assertFalse(any(licence in reason for reason in reasons), reasons)
+        # The release that names an engine image is still refused, for E-34: two entries are test-built.
+        self.assertEqual([reason.split(":")[0] for reason in reasons], ["postfix is test-built", "agent is test-built"])
+        self.assertTrue(refused)
+
+    def test_gate_reads_the_release_files_and_every_file_of_a_release_artifact(self):
+        read, missing = images.artifacts(ROOT)
+        self.assertEqual(([name for name, _ in read], missing), (list(images.RELEASE_FILES), []))
+        self.assertEqual(images.release_gate(DATA, read)[1], [])
+        # Every document at the top of the repository is read, apart from the record of what was verified and the
+        # instructions for contributors' tools.
+        documents = sorted(p.name for p in ROOT.glob("*.md") if p.name not in ("VERIFICATION.md", "AGENTS.md", "CLAUDE.md"))
+        self.assertEqual([name for name in documents if name not in images.RELEASE_FILES], [])
+        with tempfile.TemporaryDirectory() as work:
+            package = pathlib.Path(work, "package")
+            (package / "inner").mkdir(parents=True)
+            (package / "manifest.json").write_text('{"services": [{"id": "api", "port": 8080}]}')
+            (package / "inner" / "main.js").write_bytes(b"\xff\xfe\x00 not text")
+            read, missing = images.artifacts(ROOT, [str(package), str(pathlib.Path(work, "absent.json"))])
+            self.assertEqual([name for name, _ in read][len(images.RELEASE_FILES):], [str(package / "inner" / "main.js"), str(package / "manifest.json")])
+            self.assertEqual(missing, ["%s is not there to be read" % pathlib.Path(work, "absent.json")])
+            self.assertEqual(self.gate(str(package)), 3)
+            self.assertEqual(self.gate(str(package), str(pathlib.Path(work, "absent.json"))), 1)
+            # An artifact that names an engine image, in a file that is not text too.
+            reference = images.references(DATA["lock"])["rspamd"].encode()
+            (package / "inner" / "main.js").write_bytes(b"\xff\xfe\x00" + reference + b"\x00")
+            self.assertEqual(self.gate(str(package)), 1)
+            (package / "inner" / "main.js").write_bytes(b"\xff\xfe\x00 not text")
+            (package / "manifest.json").write_text('{"services": [{"id": "transport", "image": "%s"}]}' % DATA["baseline"]["references"]["dovecot"]["image"])
+            self.assertEqual(self.gate(str(package)), 1)
+        self.assertEqual(self.gate(), 3)
+
+    def gate(self, *paths):
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            return images.main(["images.py", "release-gate", str(ROOT)] + list(paths))
+
+    def test_engine_document_says_it_is_no_installation_instruction_while_the_gate_is_closed(self):
+        self.assertEqual(images.engine_document_errors(ROOT), [])
+        with tempfile.TemporaryDirectory() as work:
+            self.assertTrue(images.engine_document_errors(work))
+            target = pathlib.Path(work, images.ENGINE_DOCUMENT)
+            target.parent.mkdir(parents=True)
+            target.write_text((ROOT / images.ENGINE_DOCUMENT).read_text().replace(images.NOT_AN_INSTRUCTION, "Install Engine A as follows."))
+            self.assertTrue(images.engine_document_errors(work))
+
+
+class Sources(unittest.TestCase):
+    """E-34: the lock is the only source of engine image references. The references below are put together from the
+    lock, so that this file names none of its own."""
+    def setUp(self):
+        self.dovecot = DATA["lock"]["images"]["dovecot"]
+        self.repository = self.dovecot["repository"]
+        self.deployed = images.references(DATA["lock"])["dovecot"]
+        self.pinned = DATA["baseline"]["references"]["dovecot"]["image"]
+
+    def errors(self, files):
+        with tempfile.TemporaryDirectory() as work:
+            for name, content in files.items():
+                target = pathlib.Path(work, name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+            errors, counted = images.source_errors(work, DATA)
+        return [e for e in errors if "no longer holds" not in e], counted
+
+    def test_committed_tree_names_engine_images_only_as_the_lock_gives_them(self):
+        errors, counted = images.source_errors(ROOT, DATA)
+        self.assertEqual(errors, [])
+        self.assertGreater(counted, 20)
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(images.main(["images.py", "sources", str(ROOT)]), 0)
+
+    def test_references_the_lock_gives_pass_and_what_is_no_reference_is_not_counted(self):
+        base = DATA["lock"]["images"]["postfix"]["build"]["base_image"]
+        errors, counted = self.errors({"tests/a.sh": "image=%s\nother=%s\nFROM %s\n" % (self.deployed, self.pinned, base),
+                                       "deploy/more/compose.yaml": '{"image": "%s"}' % self.deployed,
+                                       "docs/notes.md": "See https://hub.docker.com/r/%s and /etc/%s.conf, digest %s alone."
+                                                        % (self.repository.split("/", 1)[1], self.repository.split("/", 1)[1], self.dovecot["baseline_index"])})
+        self.assertEqual((errors, counted), ([], 4))
+
+    def test_reference_the_lock_does_not_give_is_refused_wherever_it_stands(self):
+        short = self.repository.split("/", 1)[1]
+        other = "sha256:" + "a" * 64
+        cases = {"a tag": self.repository + ":latest", "no digest": self.repository, "the short name": short + ":2.4.5",
+                 "another digest": "%s@%s" % (self.repository, other), "a tag beside the digest": self.deployed.replace("@", ":2.4.5@"),
+                 "the digest of the index under the deployed name": "%s@%s" % (self.repository, self.dovecot["baseline_index"]),
+                 "a mirror": "registry.example.test/%s@%s" % (short, self.dovecot["manifests"]["linux/amd64"]),
+                 "a registry with a port": "localhost:5000/%s:2.4.5" % short,
+                 "the lock's digest under another name": "registry.example.test/mail/store@" + self.dovecot["manifests"]["linux/amd64"],
+                 "another base image digest": DATA["lock"]["images"]["postfix"]["build"]["base_image"].replace("debian@", "ubuntu@")}
+        for name, reference in cases.items():
+            for path in ("deploy/extra/compose.yaml", "tests/extra.sh", "docs/install.md", "README.md", "tools/extra.py", ".github/workflows/extra.yml"):
+                errors, counted = self.errors({path: 'run --rm "%s" true\n' % reference})
+                self.assertEqual((len(errors), counted), (1, 1), (name, path, errors))
+                self.assertIn("%s:1 names %s" % (path, reference), errors[0])
+
+    def test_definition_may_not_hold_the_tagged_reference_of_the_baseline(self):
+        errors, _ = self.errors({"deploy/extra/compose.yaml": '{"image": "%s"}' % self.pinned})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("is not a reference %s deploys an image by" % images.LOCK, errors[0])
+        self.assertEqual(self.errors({"tests/extra.sh": "image=%s\n" % self.pinned})[0], [])
+
+    def test_listed_refusal_case_counts_only_in_its_own_file_and_may_not_go_stale(self):
+        listed = sorted(images.OTHER_REFERENCES["tests/engine.sh"][1])
+        errors, _ = self.errors({"tests/engine.sh": "\n".join(listed) + "\n"})
+        self.assertEqual(errors, [])
+        errors, _ = self.errors({"tests/another.sh": listed[0] + "\n"})
+        self.assertEqual(len(errors), 1, errors)
+        with tempfile.TemporaryDirectory() as work:
+            stale = images.source_errors(work, DATA)[0]
+        self.assertEqual(len(stale), sum(len(entry[1]) for entry in images.OTHER_REFERENCES.values()))
+        self.assertTrue(all("no longer holds" in e and images.LISTED in e for e in stale), stale)
+        # Build output at the top of the repository is not source, and only there.
+        self.assertEqual(self.errors({"target/debug/notes": self.repository + ":latest"}), ([], 0))
+        self.assertEqual(len(self.errors({"deploy/target/compose.yaml": self.repository + ":latest"})[0]), 1)
 
 
 if __name__ == "__main__":
