@@ -137,6 +137,7 @@
     {"product": "postfix", "kind": "parameter", "id": "mynetworks", "use": "set", "basis": ["fixed by the template"]},
     {"product": "postfix", "kind": "parameter", "id": "non_smtpd_milters", "use": "set", "basis": ["setting: spam sensitivity"]},
     {"product": "postfix", "kind": "parameter", "id": "relay_domains", "use": "set", "basis": ["setting: the hosted domain"]},
+    {"product": "postfix", "kind": "parameter", "id": "sender_dependent_default_transport_maps", "use": "set", "basis": ["PRD 0093, moving a domain between engines, step 3 (2026-12-27): only while a domain is closed: what its members submitted before stays in the queue, for the one end retry and no other"]},
     {"product": "postfix", "kind": "parameter", "id": "smtp_tls_security_level", "use": "set", "basis": ["fixed by the template"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_client_auth_rate_limit", "use": "set", "basis": ["setting: sending limits"]},
     {"product": "postfix", "kind": "parameter", "id": "smtpd_client_connection_rate_limit", "use": "set", "basis": ["setting: sending limits"]},

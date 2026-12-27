@@ -117,6 +117,16 @@ impl Installations for Two {
         Box::pin(async move {
             let (open, fence): (bool, i64) = sqlx::query_as("SELECT open, fence FROM hosting_place WHERE organization=$1 AND domain_id=$2 AND installation=$3")
                 .bind(&moving.organization).bind(moving.domain).bind(installation).fetch_one(&self.db).await.map_err(|_| Refusal::Unavailable)?;
+            // What an installation is configured from says the same: it has the domain with its mailboxes, closed or
+            // not, and an installation without a place has nothing of it.
+            for (at, there) in [(installation, true), ("third", false)] {
+                let held = held(&self.db, true, at).await.map_err(|_| Refusal::Unavailable)?;
+                let own = held.organizations.iter().find(|own| own.organization == moving.organization);
+                let domains: Vec<(&str, bool)> = own.into_iter().flat_map(|own| &own.domains).map(|domain| (domain.name.as_str(), domain.closed)).collect();
+                assert_eq!(domains, if there { vec![(moving.name.as_str(), !open)] } else { Vec::new() }, "{at}");
+                assert_eq!(own.is_some_and(|own| !own.mailboxes.is_empty()), there, "{at}");
+                assert!(i64::try_from(held.fence).unwrap() >= fence, "the number a configuration carries is not older than the place's");
+            }
             let mut world = self.asked(installation, if open { "open" } else { "close" })?;
             let side = world.sides.get_mut(installation).unwrap();
             let (was, told) = (side.standing.unwrap_or(Standing { open: false, fence: 0 }), Standing { open, fence: u64::try_from(fence).unwrap() });

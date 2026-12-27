@@ -27,6 +27,11 @@
 //!   pinned programs; tests/engine-render.sh repeats it.
 //! - The internal form is closed to everyone outside: `closed_addresses` refuses it as a sender and as a recipient,
 //!   first of all rules, on both listeners, and no sign-in is made of it.
+//! - A closed domain (`DomainState::Closed`, a domain that is moved) has no writer here. Besides the deferral at RCPT,
+//!   each of its mailboxes has a line in `own_addresses` that keeps in the queue what was taken before
+//!   (`transport_maps` is asked before the delivery to the store), and `moved_senders` keeps in the queue what its
+//!   members submitted before (`sender_dependent_default_transport_maps`, asked for a recipient outside). Without a
+//!   closed domain neither is written.
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
@@ -45,6 +50,9 @@ fn bare(value: &str) -> Result<&str, RenderError> {
 pub(super) const NO_LOCAL: &str = "error:5.1.1 this server has no local mailboxes";
 /// Where mail for the postmaster of the server's own name goes until the owner names a mailbox: nowhere, with this in the log.
 pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this server has no mailbox yet and is discarded";
+
+/// Where what waits for or from a closed domain goes: nowhere. It stays in the queue, deferred, with this in the log.
+pub(super) const MOVING: &str = "retry:4.2.1 mail of this domain waits while the domain is moved";
 
 /// What the postmaster of the server's own name is renamed to when that name is a hosted domain and has no such mailbox.
 /// It has no form of an identifier, so no mailbox can have it, and `closed_addresses` refuses it like every other.
@@ -163,6 +171,12 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         main.push_str(&value);
         main.push('\n');
     }
+    if !plan.closed.is_empty() {
+        main.push_str("sender_dependent_default_transport_maps = texthash:$config_directory/moved_senders\n");
+        let mut senders = String::new();
+        for domain in &plan.closed { senders.push_str(&format!("@{} {MOVING}\n", bare(domain)?)) }
+        tree.put(Program::Postfix, "moved_senders", senders)?;
+    }
     tree.put(Program::Postfix, "main.cf", main)?;
 
     let mut master = format!("{} inet n - n - - smtpd\n{} inet n - n - - smtpd\n", ports::INBOUND, ports::SUBMISSION);
@@ -190,6 +204,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     // would take its mail away from the store.
     let mut own = std::collections::BTreeMap::new();
     for name in [hostname, "localhost"] { if !plan.domains.contains(&name) { own.insert(name.to_owned(), NO_LOCAL); } }
+    for slot in plan.slots.iter().filter(|slot| slot.closed) { own.insert(slot.internal(), MOVING); }
     let postmaster = format!("postmaster@{hostname}");
     if !plan.slots.iter().any(|slot| slot.address == postmaster) {
         if plan.domains.contains(&hostname) {

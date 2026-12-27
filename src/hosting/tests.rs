@@ -1822,7 +1822,7 @@ async fn an_engine_without_room_defers_a_change_and_forgets_no_operation_that_is
 
     // A restart of an adapter that rebuilds its ledger from Mail's tables (Engine A): the unsettled operation is
     // seeded and answered as applied, it is the only one of this organization, and a ledger it fills admits no other.
-    let all = held(&db, true).await.expect("what Mail holds");
+    let all = held(&db, true, crate::engine::PRIMARY).await.expect("what Mail holds");
     let resumed: Vec<Uuid> = all.organizations.iter().filter(|held| held.organization == first.name).flat_map(|held| &held.resumed).map(|resumed| resumed.intended.id).collect();
     assert_eq!(resumed, [restore]);
     let mut ledger = crate::engine::Ledger::keeping(1);
@@ -2214,7 +2214,7 @@ async fn a_change_of_the_server_is_resolved_deferred_and_taken_again_by_the_ledg
     assert_eq!((engine_revision().await, engine.inner.server_values(), engine.inner.kept()), (before, (Some(one), first_list.clone()), two_first.clone()), "a deferred change of the server changed the engine");
     assert_eq!(hosting.reconcile_server().await, Ok(1));
     assert_eq!(settled_for_good(&db, &[third]).await, Vec::<Uuid>::new(), "an intent of the server that is not settled is not resolved");
-    let resumed = held(&db, true).await.expect("what Mail holds").resumed;
+    let resumed = held(&db, true, crate::engine::PRIMARY).await.expect("what Mail holds").resumed;
     assert_eq!(resumed.iter().map(|intended| intended.id).collect::<Vec<_>>(), [third]);
     let mut ledger = crate::engine::Ledger::keeping(1);
     ledger.seed_server(resumed[0], ());

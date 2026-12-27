@@ -43,14 +43,17 @@ const OF_TARGET: &str = "SELECT d.id FROM hosted_domain d WHERE d.organization=$
 /// Whether the installation writes the domain a change is about. A change of the organization's own list is about all
 /// of its domains. A domain without a place is the primary installation's.
 pub(super) async fn written_here(db: &mut sqlx::PgConnection, organization: &str, installation: &str, kind: Kind, target: Uuid) -> Result<(), Refused> {
-    let elsewhere: bool = if kind == Kind::BlockedOrganizationSet {
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_domain d LEFT JOIN hosting_place p ON p.organization=d.organization AND p.domain_id=d.id AND p.writer
-            WHERE d.organization=$2 AND d.removed_at IS NULL AND coalesce(p.installation,$4)<>$1)").bind(installation).bind(organization).bind(target).bind(PRIMARY).fetch_one(&mut *db).await?
-    } else {
-        sqlx::query_scalar(&format!("SELECT coalesce((SELECT p.installation FROM hosting_place p WHERE p.organization=$2 AND p.writer AND p.domain_id IN ({OF_TARGET})), $4)<>$1"))
-            .bind(installation).bind(organization).bind(target).bind(PRIMARY).fetch_one(&mut *db).await?
-    };
-    if elsewhere { Err(Refusal::Unavailable.into()) } else { Ok(()) }
+    let here = if kind == Kind::BlockedOrganizationSet {
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM hosted_domain d LEFT JOIN hosting_place p ON p.organization=d.organization AND p.domain_id=d.id AND p.writer
+            WHERE d.organization=$2 AND d.removed_at IS NULL AND coalesce(p.installation,$3)<>$1)").bind(installation).bind(organization).bind(PRIMARY).fetch_one(&mut *db).await?
+    } else { is_written_here(db, organization, installation, target).await? };
+    if here { Ok(()) } else { Err(Refusal::Unavailable.into()) }
+}
+
+/// Whether the installation writes the domain of this target: a domain, a mailbox or a credential.
+pub(super) async fn is_written_here(db: &mut sqlx::PgConnection, organization: &str, installation: &str, target: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!("SELECT coalesce((SELECT p.installation FROM hosting_place p WHERE p.organization=$2 AND p.writer AND p.domain_id IN ({OF_TARGET})), $4)=$1"))
+        .bind(installation).bind(organization).bind(target).bind(PRIMARY).fetch_one(db).await
 }
 
 /// Whether a change may be written now, under the lock of the organization's row. While one of the organization's

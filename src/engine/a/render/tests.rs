@@ -41,7 +41,7 @@ fn typed(raw: RawSettings) -> Result<Settings, RenderError> {
     for organization in raw.organizations {
         let (mut domains, mut mailboxes) = (Vec::new(), Vec::new());
         for domain in organization.domains {
-            let state = match domain.state.as_str() { "unverified" => DomainState::Unverified, "active" => DomainState::Active, "disabled" => DomainState::Disabled, _ => return Err(RenderError::Invalid("state")) };
+            let state = match domain.state.as_str() { "unverified" => DomainState::Unverified, "active" => DomainState::Active, "disabled" => DomainState::Disabled, "closed" => DomainState::Closed, _ => return Err(RenderError::Invalid("state")) };
             domains.push(HostedDomain { domain: Domain::parse(&domain.domain).map_err(invalid)?, state, dkim: domain.dkim.map(|key| KeyReference::parse(&key).map_err(invalid)).transpose()? });
         }
         for mailbox in organization.mailboxes {
@@ -95,7 +95,7 @@ fn sieve_tokens(script: &str) -> (String, Vec<String>) {
 #[test]
 fn every_fixture_renders_to_its_expected_tree() {
     let names = names();
-    assert_eq!(names, ["address-reused", "empty", "hosted-name", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
+    assert_eq!(names, ["address-reused", "empty", "hosted-name", "moving", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
     // MAIL_RENDER_FIXTURES=write replaces the expected trees (tools/engine-render-fixtures.sh). Otherwise they are compared.
     let write = std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write");
     for name in names {
@@ -495,6 +495,18 @@ noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@ex
     let filter = text(&rendered, "rspamd/rspamd.conf");
     assert!(filter.contains("\"example.test\" {") && !filter.contains("second.test"), "only a domain with a key is signed for");
 
+    // A closed domain: as a disabled one, and what waits in the queue for its mailboxes and from its members stays there.
+    let (open, moving) = (render(&fixture("two-organizations")).unwrap(), render(&fixture("moving")).unwrap());
+    let changed: Vec<&str> = moving.files().iter().filter(|(path, bytes)| open.files().get(*path) != Some(*bytes)).map(|(path, _)| path.as_str()).collect();
+    assert_eq!(changed, ["dovecot/closed", "dovecot/passwd", "postfix/held_recipients", "postfix/main.cf", "postfix/moved_senders", "postfix/own_addresses", "postfix/sender_logins"]);
+    let noah = "0b000000-0000-4000-8000-000000000001";
+    assert_eq!(text(&moving, "dovecot/closed"), format!("{noah}\n"));
+    assert_eq!(text(&moving, "dovecot/users"), text(&open, "dovecot/users"), "the store still knows a mailbox that is copied");
+    assert!(!text(&moving, "dovecot/passwd").contains("@second.test:") && text(&moving, "dovecot/passwd").contains("@example.test:"));
+    assert_eq!(text(&moving, "postfix/moved_senders"), "@second.test retry:4.2.1 mail of this domain waits while the domain is moved\n");
+    assert!(text(&moving, "postfix/own_addresses").contains(&format!("{noah}@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved\n")));
+    assert!(text(&moving, "postfix/held_recipients").contains("second.test 450 4.2.1 Mail for this domain is deferred\n"));
+
     let rendered = render(&fixture("states")).unwrap();
     // An unverified domain is not hosted, whatever is below it. A disabled domain is deferred as a whole.
     assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nhosted.second.test hosted\n");
@@ -646,6 +658,8 @@ fn nothing_is_addressed_to_the_server_itself() {
         let hosted: Vec<&str> = [text(&rendered, "postfix/virtual_domains"), text(&rendered, "postfix/virtual_mailboxes"), text(&rendered, "postfix/virtual_aliases")].iter().flat_map(|table| table.lines()).map(|line| line.split(' ').next().unwrap()).collect();
         for line in text(&rendered, "postfix/own_addresses").lines() {
             let (key, to) = line.split_once(' ').unwrap();
+            // The mail of a closed domain waits: the one use of this table for a mailbox, seen above.
+            if to == postfix::MOVING { assert!(name == "moving" && key == "0b000000-0000-4000-8000-000000000001@mailbox.invalid", "{line}"); continue }
             assert!(to == refused && !key.contains('@') || to == discarded && (key.starts_with("postmaster@") || key == "discarded@mailbox.invalid"), "{name}: {line}");
             // Postfix does not ask this table for an address of a hosted domain, so a line for one would be dead.
             assert!(!hosted.contains(&key) && !hosted.contains(&key.rsplit('@').next().unwrap()), "{name}: {key} is hosted");
