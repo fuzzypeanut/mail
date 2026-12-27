@@ -324,6 +324,16 @@ Run locally on Linux AMD64 on the joined tree (`f3bafe0`; after it only the PRD 
 
 `tests/run.sh` requires 37 hosting tests, and one more over HTTP with the suite's Authorization service. The `engine` job's limit is 90 minutes instead of 60: the runs of the single branches took 31 to 37 minutes, each with the cases of one piece.
 
+## Engine A: a restore rehearsal (PRD 0093, piece 8c-26, 2026-12-27)
+
+On the branch `feat/0093-restore`. Linux AMD64, Compose, synthetic data.
+
+**Run and passed** on the development machine, in a shortened harness run (the harness's start and these two cases, not all of `tests/engine-a.sh`): a backup of the queue, the mailboxes and Mail's database with one message waiting for two members of two organizations; the restore into emptied volumes and a new database. Mail's revision was in force 1.7 seconds after the adapter started. Two mailboxes, 6 folders each, 4 and 5 messages: folders, subscriptions, UID validity, next UID and each message's UID, flags, keywords, date, size and hash as at the backup. The waiting message reached each member once.
+
+**Two runs before it failed.** The first showed a credential's change that stays pending after a restore. The second showed that the organization's next change did not settle it either, which was a fault of `src/hosting/mod.rs` (`proven`), corrected. `a_change_is_in_force_only_by_the_generation_acknowledged_for_it_hosting` holds it against PostgreSQL; the 37 hosting tests passed there. The live case requires that nothing else is pending after the restore, and nothing at all after the next change.
+
+**Not shown:** what the row E-22 of the PRD names as not built and not shown.
+
 ## Engine A: limits, sign-in methods, names, full lists and working sessions (PRD 0093, piece 8c-25, 2026-12-27)
 
 On the branch `feat/0093-limits`: test code, and two corrections of the product that the tests led to (a body that is no object; the deliveries at once, piece 8c-27). Linux AMD64.
