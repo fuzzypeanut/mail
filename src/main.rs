@@ -204,6 +204,8 @@ pub fn if_match(headers: &HeaderMap) -> Result<i64, Fault> {
 
 pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, Fault> {
     if !single(headers, "content-type").is_some_and(|v| v.split(';').next() == Some("application/json")) { return Err(INVALID) }
+    // Every request is an object. Without this a list of the fields' values in their order would be read as one.
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') { return Err(INVALID) }
     serde_json::from_slice(bytes).map_err(|_| INVALID)
 }
 

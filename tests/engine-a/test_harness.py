@@ -131,7 +131,7 @@ class Revision(unittest.TestCase):
                        ("rspamd/rspamd.conf", "/secrets/dkim/", "/secrets/tls/"),
                        ("postfix/virtual_domains", "second.test hosted", "peer.test hosted"),
                        ("postfix/virtual_domains", "second.test hosted", "second.example hosted"),
-                       ("postfix/main.cf", "myhostname = mail.example.test", "myhostname = mail.changed.test"),
+                       ("postfix/main.cf", "myhostname = mail.example.test", "myhostname = mail.second.example"),
                        ("postfix/master.cf", "2525 inet", "25 inet"),
                        ("dovecot/dovecot.conf", "port = 10993", "port = 993")):
             with self.assertRaises(SystemExit, msg=change) as refused, contextlib.redirect_stderr(io.StringIO()):
