@@ -298,6 +298,7 @@ echo "PASS a change that a program's own checker refuses is taken back and holds
 # E-11, first step (8c-9): Mail's own mail client against a hosted mailbox, through the operator's approved destinations.
 live mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_loses_nothing_while_the_engine_is_stopped
 echo "PASS Mail's own client code (the approved destinations, the connections, the synchronization, delivery and Sent-copy workers) used a hosted mailbox as it uses a provider's: $(value client rules) (what each set of approved destinations got); it synchronized what the peer delivered, read a message, set and took off flags, moved one to a folder it created and deleted one; a message through the submission listener reached the peer once, signed for the hosted domain, with one copy in Sent. With every program stopped after Mail renewed nothing: $(value client stopped); afterwards: $(value client back) (E-11, first step: the account path and the service suite are not built)"
+echo "PASS the account of the hosted mailbox came by the product's path, not by a row the test wrote: $(value client account); and with the mailbox disabled it stopped with the reason, opened no connection and sent nothing, and went on when the mailbox was restored: $(value client disabled)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=

@@ -69,6 +69,8 @@ pub enum Failure {
     Protocol,
     Authentication,
     Timeout,
+    /// The account is disabled: no connection is opened for it.
+    Disabled,
 }
 
 impl Failure {
@@ -81,6 +83,7 @@ impl Failure {
             Failure::Protocol => "PROTOCOL_ERROR",
             Failure::Authentication => "AUTHENTICATION_FAILED",
             Failure::Timeout => "SERVER_TIMEOUT",
+            Failure::Disabled => "ACCOUNT_DISABLED",
         }
     }
 }
@@ -113,6 +116,10 @@ impl Policy {
     }
 
     pub fn provider(&self, id: &str) -> Option<&Provider> { self.providers.iter().find(|p| p.id == id) }
+
+    /// The approved provider whose IMAP endpoint is exactly this one: the name, the port and the security. Mail's own
+    /// hosted mailboxes are reached only through such a provider (PRD 0093 E-11).
+    pub fn serving(&self, imap: &Endpoint) -> Option<&Provider> { self.providers.iter().find(|p| p.imap == *imap) }
 
     pub fn ca(&self, provider: &str) -> Option<&str> { self.provider(provider).and_then(|p| p.ca.as_deref()) }
 
@@ -213,6 +220,21 @@ mod tests {
         for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
+    }
+    /// PRD 0093 E-11: a hosted mailbox is reached only through the operator's provider at exactly the endpoint the
+    /// engine serves it at. Another port, another security or another name is no provider, and so is the member's own choice.
+    #[test]
+    fn a_provider_serves_only_its_exact_imap_endpoint() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let policy = Policy::load(br#"{"allowPublicHosts": true, "providers": [
+            {"id": "hosted", "name": "Hosted", "imap": {"host": "store.example.test", "port": 10993, "security": "tls"}, "smtp": {"host": "transport.example.test", "port": 2587, "security": "starttls"}}]}"#).unwrap();
+        let at = |host: &str, port, security| Endpoint { host: host.to_owned(), port, security };
+        assert_eq!(policy.serving(&at("store.example.test", 10993, Security::Tls)).map(|provider| provider.id.as_str()), Some("hosted"));
+        for other in [at("store.example.test", 993, Security::Tls), at("store.example.test", 10993, Security::Starttls), at("transport.example.test", 2587, Security::Starttls),
+            at("Store.example.test", 10993, Security::Tls), at("store.example.test.", 10993, Security::Tls)] {
+            assert!(policy.serving(&other).is_none(), "{other:?}");
+        }
+        assert!(Policy::load(br#"{"allowPublicHosts": true}"#).unwrap().serving(&at("store.example.test", 10993, Security::Tls)).is_none());
     }
     #[test]
     fn validates_hosts() {

@@ -217,34 +217,60 @@
       "$ref": "#/components/responses/Error"
      },
      "409": {
-      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. This operation has no other conflict.",
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. HOSTED_ACCOUNT (PRD 0093): the account is the one of a mailbox hosted here, whose servers, user name and secret the member does not change; it has the Error shape, and nothing is stored. The two alternatives exclude each other by their code.",
       "content": {
        "application/json": {
         "schema": {
-         "type": "object",
-         "additionalProperties": false,
-         "required": [
-          "code",
-          "min",
-          "max"
-         ],
-         "properties": {
-          "code": {
-           "const": "LIMIT_CONFLICT"
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "min",
+            "max"
+           ],
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFLICT"
+            },
+            "min": {
+             "type": [
+              "number",
+              "null"
+             ]
+            },
+            "max": {
+             "type": [
+              "number",
+              "null"
+             ]
+            }
+           }
           },
-          "min": {
-           "type": [
-            "number",
-            "null"
-           ]
-          },
-          "max": {
-           "type": [
-            "number",
-            "null"
-           ]
+          {
+           "type": "object",
+           "required": [
+            "code",
+            "message",
+            "requestId"
+           ],
+           "properties": {
+            "code": {
+             "enum": [
+              "HOSTED_ACCOUNT"
+             ]
+            },
+            "message": {
+             "type": "string"
+            },
+            "requestId": {
+             "type": "string",
+             "format": "uuid"
+            }
+           }
           }
-         }
+         ]
         }
        }
       }
@@ -4141,6 +4167,199 @@
              }
             }
            }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted": {
+   "post": {
+    "operationId": "connectHostedAccount",
+    "summary": "Connect Mail's own client to a hosted mailbox, for the member the mailbox belongs to (PRD 0093)",
+    "description": "An administrator's request: Authorization is asked for the permission to manage the organization's mail hosting (provisionally the organization level of the settings permission), for this request, in addition to the route delegation. Mail issues the mailbox's credential, keeps it sealed in the member's account and tells the engine; the answer holds no secret. The account's identifier is the mailbox's. The servers are those of the operator-approved provider whose IMAP endpoint is where the engine serves the mailbox; without such a provider nothing is connected. A mailbox of another organization is not found, like one that does not exist. The account stops, with status disabled and a statusCode of HOSTED_MAILBOX_DISABLED, HOSTED_MAILBOX_REMOVED or HOSTED_CREDENTIAL_REVOKED, when the mailbox or its domain is disabled or removed or the credential is revoked.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Connected. state is active when the engine runs the revision with the credential, pending when it has acknowledged it and does not run it yet.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "account",
+          "member",
+          "revision",
+          "state"
+         ],
+         "properties": {
+          "account": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "member": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "state": {
+           "enum": [
+            "active",
+            "pending"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST, or DESTINATION_NOT_APPROVED: the operator's approved destinations hold no provider at the endpoint the engine serves the mailbox at. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST",
+            "DESTINATION_NOT_APPROVED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting. Being a member of Mail is not enough.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the answer is the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "HOSTED_MAILBOX_DISABLED: the mailbox or its domain is disabled. CONFLICT: the mailbox has a credential in use, the member has the most accounts allowed, or the member holds the address as another account. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTED_MAILBOX_DISABLED",
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
           }
          }
         }

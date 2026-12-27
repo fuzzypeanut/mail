@@ -511,7 +511,7 @@ async fn programs(binding: &Binding) -> [Option<bool>; 3] { binding.reports().aw
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_loses_nothing_while_the_engine_is_stopped() {
-    use crate::net::{Endpoint, Failure, Policy, Security};
+    use crate::{hosting::client::{MAILBOX_DISABLED, NotConnected}, net::{Endpoint, Failure, Policy, Security}};
     const DOMAIN: &str = "example.test";
     const ADDRESS: &str = "olivia@example.test";
     let db = database().await;
@@ -529,11 +529,9 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let verified = hosting.domain_verify(&who, &DnsProof::synthetic(DOMAIN)).await.expect("the domain is verified");
     let key = hosting.dkim_set(&who, DOMAIN, Some("example-test-2026")).await.expect("the key is named");
     let (mailbox, created) = hosting.mailbox_create(&who, ADDRESS, owner).await.expect("the mailbox is created");
-    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
-    for (what, change) in [("domain.add", added), ("domain.verify", verified), ("dkim.set", key), ("mailbox.create", created), ("credential.issue", issued.change)] {
+    for (what, change) in [("domain.add", added), ("domain.verify", verified), ("dkim.set", key), ("mailbox.create", created)] {
         assert_eq!(change.state, RevisionState::Active, "{what} was recorded as {change:?}");
     }
-    let secret = sealer.open(&issued.sealed, organization, owner, mailbox.0).expect("the sealed credential opens");
     let tag = Uuid::new_v4().simple().to_string()[..8].to_owned();
 
     // Where the mailbox is served, as the adapter says it, and the transport's submission port: the two destinations.
@@ -549,6 +547,25 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
             "ca": ca, "allowPrivate": private, "sentCopy": "append"})).collect();
         Policy::load(json!({"allowPublicHosts": public, "providers": providers}).to_string().as_bytes()).expect("a document of approved destinations")
     };
+    // The account, by the product's path (`Hosting::account_connect`, which the route `POST /accounts/hosted` calls
+    // for an administrator whom Authorization admitted): refused while the operator approved no such destination and
+    // for another organization's administrator, each time with nothing written; then the member's account under the
+    // mailbox's identifier, with the credential the layer issued and sealed. Nobody typed or saw the secret.
+    let accounts = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account WHERE organization=$1").bind(organization).fetch_one(&db).await.expect("the accounts") };
+    let credentials = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hosted_credential WHERE organization=$1").bind(organization).fetch_one(&db).await.expect("the credentials") };
+    let stranger = Admitted::synthetic("org-client-other", Uuid::new_v4());
+    assert_eq!(hosting.account_connect(&who, mailbox.0, &destinations(false, None)).await, Err(NotConnected::NotApproved), "connected with nothing approved");
+    assert_eq!(hosting.account_connect(&who, mailbox.0, &destinations(true, None)).await, Err(NotConnected::NotApproved), "connected with only servers of the member's choice approved");
+    assert_eq!(hosting.account_connect(&stranger, mailbox.0, &destinations(false, Some((true, Some(&authority))))).await, Err(NotConnected::Refused(Refused::Because(Refusal::NotFound))),
+        "another organization's administrator");
+    assert_eq!((accounts().await, credentials().await), (0, 0), "a refused request left an account or a credential");
+    let connected = hosting.account_connect(&who, mailbox.0, &destinations(false, Some((true, Some(&authority))))).await.expect("Mail's client is connected to the mailbox");
+    assert_eq!((connected.account, connected.member, connected.change.state), (mailbox.0, owner, RevisionState::Active), "{connected:?}");
+    assert_eq!(hosting.account_connect(&who, mailbox.0, &destinations(false, Some((true, Some(&authority))))).await, Err(NotConnected::Refused(Refused::Because(Refusal::Conflict))),
+        "a mailbox with a credential in use was connected again");
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed_credential FROM account WHERE organization=$1 AND actor=$2 AND id=$3").bind(organization).bind(owner).bind(mailbox.0)
+        .fetch_one(&db).await.expect("the member's account");
+    let secret = sealer.open(&sealed, organization, owner, mailbox.0).expect("the account's sealed credential opens");
     // The rules hold for the engine's own addresses as for any provider's. Each line: what the operator approved, what
     // the store's client and the submission client got, and what they must get.
     let approved = destinations(false, Some((true, Some(&authority))));
@@ -584,17 +601,13 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         sending: crate::send::Limits::from_env(),
         engine: Some(engine.clone() as Arc<dyn crate::engine::Engine>),
     });
-    // The account row of `accounts::create`, for the operator's provider, after its two admissions.
-    let preset = app.policy.provider(CLIENT_PROVIDER).expect("the approved provider").clone();
-    assert!(app.policy.admit(CLIENT_PROVIDER, &preset.imap).is_ok() && app.policy.admit(CLIENT_PROVIDER, &preset.smtp).is_ok(), "the operator's provider is not admitted");
-    sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,
-        smtp_host,smtp_port,smtp_security,username,sealed_credential,sent_copy,status,retention_days) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'connected',NULL)")
-        .bind(organization).bind(owner).bind(mailbox.0).bind("Olivia").bind(ADDRESS).bind(CLIENT_PROVIDER)
-        .bind(&preset.imap.host).bind(preset.imap.port as i32).bind(preset.imap.security.as_str())
-        .bind(&preset.smtp.host).bind(preset.smtp.port as i32).bind(preset.smtp.security.as_str())
-        .bind(&access.username).bind(&issued.sealed).bind(preset.sent_copy.as_deref().unwrap_or("append")).execute(&db).await.expect("the account");
+    // The account the path made: the member's own, at the operator's provider and nowhere else.
     let actor = crate::Actor { organization: organization.to_owned(), id: owner, groups: Vec::new() };
     let account = crate::accounts::owned(&app, &actor, mailbox.0).await.expect("the member's account");
+    let preset = app.policy.provider(CLIENT_PROVIDER).expect("the approved provider").clone();
+    assert!((account.email.as_str(), account.provider.as_str(), account.username.as_str(), account.sent_copy.as_str()) == (ADDRESS, CLIENT_PROVIDER, access.username.as_str(), "append")
+        && account.imap() == preset.imap && account.smtp() == preset.smtp && account.status == "connected", "the account of the hosted mailbox is not the operator's provider for the member's address");
+    assert!(crate::hosting::client::hosted(&db, organization, owner, account.id).await.expect("the mailbox of the account"));
     crate::sync::spawn(app.clone());
     crate::send::spawn(app.clone());
 
@@ -704,10 +717,14 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     assert_eq!(cache(&db, account.id).await, before, "Mail's cache changed while the engine was stopped");
     let down_for = down.elapsed();
 
-    // 7. Mail looks again (`keeping`), puts its revision in force, and the client goes on by itself: the same
-    // messages under the same identifiers, mail that arrives afterwards, and the message that waited, once.
+    // 7. Mail renews its revision again, and the client goes on by itself: the same messages under the same
+    // identifiers, mail that arrives afterwards, and the message that waited, once. The stop above took the renewed
+    // revision away by hand, where the adapter does it only inside a switch that it then finishes as a pending
+    // revision; with nothing pending the adapter has nothing to finish (`ready`), so the case gives back exactly
+    // what it took, as a switch does that changed nothing (`Binding::switch`). The renewals start the programs.
     let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
     let returning = Instant::now();
+    engine.binding.grant(renewed.0, &renewed.1);
     prepared(&engine).await;
     while programs(&engine.binding).await != [Some(true); 3] {
         assert!(returning.elapsed() < Duration::from_secs(120), "the programs do not run again: {:?}", programs(&engine.binding).await);
@@ -741,6 +758,37 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     assert!(before.iter().all(|row| end.contains(row)) && end.len() == before.len() + 2, "Mail's cache at the end: {end:?}");
     let unknown: i64 = sqlx::query_scalar("SELECT count(*) FROM submission WHERE account_id=$1 AND status <> 'relayed'").bind(account.id).fetch_one(&db).await.expect("the submissions");
     assert_eq!(unknown, 0, "a submission is not relayed at the end");
+
+    // 8. The administrator disables the mailbox. The account stops with the reason, by Mail's own tables and in the
+    // commit of the change: no worker takes it, no connection of Mail's client is opened for it, a synchronization
+    // that is asked for does not run, and a message sent now waits. Restored, the account goes on by itself.
+    let state = || async { sqlx::query_as::<_, (String, Option<String>, bool)>("SELECT status, status_code, sync_claim IS NOT NULL FROM account WHERE id=$1").bind(account.id).fetch_one(&db).await.expect("the account") };
+    let disabling = Instant::now();
+    let disabled = hosting.mailbox_disable(&who, mailbox.0).await.expect("the mailbox is disabled");
+    let disabled_after = disabling.elapsed();
+    assert_eq!(state().await, ("disabled".to_owned(), Some(MAILBOX_DISABLED.to_owned()), false), "the account of a disabled mailbox");
+    let halted = crate::accounts::owned(&app, &actor, account.id).await.expect("the member still sees the account");
+    assert!(matches!(crate::accounts::connect_imap(&app, &halted).await, Err(Failure::Disabled)) && matches!(crate::accounts::connect_smtp(&app, &halted).await, Err(Failure::Disabled)),
+        "Mail's client opened a connection for the account of a disabled mailbox");
+    let third = format!("E-11 sent while disabled {tag}");
+    let held = queued(&app, &account, &third).await;
+    sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account.id).execute(&db).await.expect("the request for a synchronization");
+    app.wake.notify_waiters();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(state().await, ("disabled".to_owned(), Some(MAILBOX_DISABLED.to_owned()), false), "a worker took the account of a disabled mailbox");
+    let (status, _, _, tried_disabled, _) = submission(&db, held).await;
+    assert!(status == "queued" && tried_disabled == 0 && kept_by_the_peer(&third).is_empty(), "a message was sent for a disabled mailbox: {status} after {tried_disabled} attempts");
+    assert_eq!(cache(&db, account.id).await, end, "Mail's cache changed while the mailbox was disabled");
+    hosting.mailbox_restore(&who, mailbox.0).await.expect("the mailbox is restored");
+    let restoring = Instant::now();
+    loop {
+        let (status, code) = synchronized(&app, account.id).await;
+        if status == "connected" { break }
+        assert!(status == "error" && restoring.elapsed() < Duration::from_secs(180), "the account of the restored mailbox does not synchronize again: {status} {code:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    relayed_with_its_copy(&db, held, Duration::from_secs(360)).await;
+    the_peer_has_it_signed_once(&third, ADDRESS, DOMAIN).await;
     keeping.abort();
     let ms = |time: Duration| time.as_millis() as u64;
     result("client", &json!({"provider": {"imap": store, "smtp": transport, "allowPrivate": true, "authority": "the engine authority of the run"}, "rules": rules,
@@ -748,7 +796,10 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         "sent": {"attempts": 1, "copy": "appended by Mail, then found by its Message-ID", "signedFor": DOMAIN},
         "stopped": {"revisionRenewedBefore": renewed.0, "programsStoppedAfterMs": ms(stopped_after), "stoppedForAtLeastMs": ms(down_for), "account": {"status": "error", "code": code},
             "client": unreachable.code(), "cacheUnchanged": true, "submission": {"status": "queued", "code": held_back}},
-        "back": {"programsRunAfterMs": ms(back_after), "synchronizationsUntilConnected": tries, "cacheAsBefore": true, "waitingSubmissionAttempts": attempts, "relayedOnce": true}}));
+        "back": {"programsRunAfterMs": ms(back_after), "synchronizationsUntilConnected": tries, "cacheAsBefore": true, "waitingSubmissionAttempts": attempts, "relayedOnce": true},
+        "account": {"path": "Hosting::account_connect", "refusedFirst": ["nothing approved", "only a member's own choice approved", "another organization's administrator"], "connectedTwice": "conflict"},
+        "disabled": {"state": disabled.state, "answeredAfterMs": ms(disabled_after), "account": {"status": "disabled", "code": MAILBOX_DISABLED}, "client": Failure::Disabled.code(),
+            "submission": "queued, not tried", "restored": {"synchronizes": true, "waitingSubmissionRelayedOnce": true}}}));
 }
 
 fn base(binding: &Binding) -> Revision {

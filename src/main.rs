@@ -112,6 +112,7 @@ impl Fault {
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
+            Disabled => Fault(StatusCode::CONFLICT, "ACCOUNT_DISABLED", "This mailbox is disabled."),
         }
     }
 }
@@ -276,6 +277,7 @@ async fn main() -> Result<()> {
         .route(&route("/providers"), get(accounts::providers))
         .route(&route("/accounts"), get(accounts::list).post(accounts::create).put(accounts::update).delete(accounts::remove))
         .route(&route("/accounts/test"), post(accounts::test))
+        .route(&route("/accounts/hosted"), post(accounts::connect_hosted))
         .route(&route("/accounts/sync"), post(accounts::sync_now))
         .route(&route("/accounts/access"), get(accounts::sharing).put(accounts::share).delete(accounts::revoke))
         .route(&route("/accounts/access/recipients"),
