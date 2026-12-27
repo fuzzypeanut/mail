@@ -1406,8 +1406,9 @@ pub fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let done = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["install", directory] => install(directory),
-        // Run by the store's own command, inside a copy (`copy.rs`).
-        ["join", name] => copy::join(name),
+        // Run by the store's own command, inside a copy (`copy.rs`). That command adds the last word itself: the name
+        // of what it expects at the other end.
+        ["join", name, "dsync-server"] => copy::join(name),
         ["run", name] => match PROGRAMS.iter().find(|program| program.name == *name) { Some(program) => run(program), None => Err("run postfix, dovecot or rspamd".into()) },
         _ => Err(format!("usage: {NAME} install DIRECTORY | run postfix|dovecot|rspamd")),
     };

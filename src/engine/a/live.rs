@@ -3005,7 +3005,7 @@ const RESTORED: [(&str, &str, &str); 2] = [("org-restore-first", "restore.test",
 /// size and hash.
 async fn picture(engine: &EngineA, address: &str, secret: &Credential) -> Value {
     let mut imap = signed_in(engine, address, secret).await.expect("the member signs in");
-    let mut named = Vec::new();
+    let (mut named, mut levels) = (Vec::new(), Vec::new());
     for listing in ["LIST", "LSUB"] {
         let (taken, pieces) = imap.command(&format!("{listing} \"\" \"*\"")).await.expect("the store answers");
         assert!(taken, "{listing} was refused");
@@ -3015,9 +3015,20 @@ async fn picture(engine: &EngineA, address: &str, secret: &Credential) -> Value 
         }).collect();
         names.sort();
         named.push(names);
+        // A level that only holds other folders is listed, and has no messages to ask for.
+        if listing == "LIST" {
+            levels = pieces.iter().filter_map(|piece| match piece {
+                mailer::Piece::Line(line) => {
+                    let line = line.trim_end();
+                    let marks = line.split(')').next()?.to_ascii_lowercase();
+                    (marks.contains("\\noselect") || marks.contains("\\nonexistent")).then(|| line.rsplit(' ').next().unwrap_or_default().trim_matches('"').to_owned())
+                }
+                mailer::Piece::Literal(_) => None,
+            }).collect::<Vec<_>>();
+        }
     }
     let mut folders = BTreeMap::new();
-    for name in &named[0] {
+    for name in named[0].iter().filter(|name| !levels.contains(name)) {
         let (taken, pieces) = imap.command(&format!("STATUS \"{name}\" (UIDVALIDITY UIDNEXT)")).await.expect("the store answers");
         assert!(taken, "STATUS of {name} was refused");
         let status = pieces.iter().find_map(|piece| match piece { mailer::Piece::Line(line) => line.rsplit_once('(').map(|(_, numbers)| numbers.to_owned()), _ => None }).expect("a status");
