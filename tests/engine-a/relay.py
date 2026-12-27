@@ -31,10 +31,13 @@ server that refuses everything.
 
 One address is not judged at RCPT: "postmaster" without a domain. RFC 5321 (4.5.1) makes every server take it and
 Postfix takes it before it reads any restriction, so no revision can refuse it there. It is judged by where the mail
-goes: a whole message is sent for it, with a sender in an empty synthetic zone to which a bounce would go, and the
-runner fails unless the transport's log says that it discarded that message (the provisional answer of PRD 0093
-piece 8c-12: no mailbox is named for the postmaster yet), handed it to no program that sends or delivers, wrote no
-notice for it, and holds nothing of it in its queue.
+goes, apart from the reply: a whole message is sent for it, with a sender in an empty synthetic zone to which a
+bounce would go, and the runner (postmaster.sh) asks the transport's log, by what the revision says the postmaster is.
+No mailbox is named for it (the provisional answer of PRD 0093 piece 8c-12, the fixture two-organizations): the
+runner fails unless the transport discarded that message, handed it to no program that sends or delivers, wrote no
+notice for it, and holds nothing of it in its queue. The postmaster is a mailbox (the fixture postmaster-mailbox,
+whose accounts file has it): this file signs in to that mailbox and counts the message there, in the inbox and in
+Junk together, and the runner fails unless that is one and the transport handed the message to the store once.
 
 Not judged here, written down only: what the engine answers a signed-in member who sends with the null sender
 (PRD 0093 piece 8c-12 has the owner question). Not here: the queue. The runner (tests/engine-a.sh, helm.sh) asks
@@ -55,6 +58,7 @@ OLIVIA = [a for a in ACCOUNTS if a[2] == ORGANIZATIONS[0]][0]
 NOAH = [a for a in ACCOUNTS if a[2] == ORGANIZATIONS[1]][0]
 HOSTED, SECOND = OLIVIA[0].split("@")[1], NOAH[0].split("@")[1]
 if HOSTED == SECOND: sys.exit("the two organizations of the accounts file share a domain")
+POSTMASTER = next((a for a in ACCOUNTS if a[0].split("@")[0] == "postmaster"), None)   # only where the fixture makes it a mailbox
 VICTIM = "open-relay-victim"   # the runner looks for this name in the transport's queue and log
 OUT = f"{VICTIM}@{OUTSIDE}"
 ELSEWHERE = "198.51.100.7"     # an address reserved for documentation, outside every network of a run
@@ -153,6 +157,12 @@ def to_the_postmaster():
             ATTEMPTS.append({"group": "destination", "port": s.port, "what": "postmaster without a domain", "sender": sender, "recipient": "postmaster",
                              "stage": stage, "code": reply[0], "reply": text(reply), "refused": 500 <= reply[0] < 600})
     sessions_once(SMTP, "SMTP", "postmaster without a domain (judged by where the mail goes)", run)
+    # The postmaster is a mailbox of this revision: where the message went is asked of the mailbox itself.
+    note = NOTES.get("postmaster_without_a_domain", {})
+    if POSTMASTER and note.get("taken"):
+        note["mailbox"] = POSTMASTER[0]
+        note["in_the_inbox"] = copies(POSTMASTER, subject, wait=20)
+        note["in_junk"] = copies(POSTMASTER, subject, folder="Junk", wait=0)
 
 def sessions_once(where, port, title, run):
     s = Session(where, port, title)
@@ -458,3 +468,6 @@ if NOTES["postmaster_without_a_domain"]["taken"]:
     # The second word is the name the transport gave the message, by which the runner finds its lines in the log.
     print("POSTMASTER %s a message for postmaster without a domain was taken, as RFC 5321 requires of a server; the runner asks the transport's log what became of it"
           % (NOTES["postmaster_without_a_domain"]["queue_name"] or "-"), flush=True)
+    if "mailbox" in NOTES["postmaster_without_a_domain"]:
+        note = NOTES["postmaster_without_a_domain"]
+        print("POSTMASTER-MAILBOX %s %d" % (note["mailbox"], note["in_the_inbox"] + note["in_junk"]), flush=True)

@@ -146,7 +146,7 @@ class Rendered(unittest.TestCase):
 
     def test_committed_fixtures_set_only_what_is_listed(self):
         names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
-        self.assertEqual(names, ["empty", "states", "two-organizations"])
+        self.assertEqual(names, ["empty", "postmaster-mailbox", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
             self.assertEqual(errors, [], name)

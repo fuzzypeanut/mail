@@ -76,7 +76,10 @@ about three):
   each reply recorded (`out/relay.json`, `out/relay-transcript.txt`; the lines of the run say each one). Refused
   means a permanent error at MAIL or RCPT. Then `harness.sh relayed open-relay-victim`: the transport's own log must
   hold the refusals and no line of a delivery agent for a recipient of the transcript, its queue must be empty, and
-  the peer must have received nothing. Mail for `postmaster` without a domain, which no server may refuse, is taken
+  the peer must have received nothing. What became of mail for `postmaster` is judged apart from the SMTP reply, by
+  [postmaster.sh](postmaster.sh), from the revision: discarded where the postmaster is no mailbox (the default
+  fixture), handed to the store once and found once in the mailbox where it is one (the fixture
+  `postmaster-mailbox`; run on the scratch stand only). Mail for `postmaster` without a domain, which no server may refuse, is taken
   and must have been discarded by the transport: one line of the discard program for the transcript's message, out
   of the queue, no program that sends, delivers or writes a notice. On the revision as it was rendered before this
   test it failed (mail for the server itself was taken, mail for `postmaster` left for the server's own name); the

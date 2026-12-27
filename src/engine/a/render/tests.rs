@@ -94,7 +94,7 @@ fn sieve_tokens(script: &str) -> (String, Vec<String>) {
 #[test]
 fn every_fixture_renders_to_its_expected_tree() {
     let names = names();
-    assert_eq!(names, ["empty", "states", "two-organizations"], "the fixtures");
+    assert_eq!(names, ["empty", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
     // MAIL_RENDER_FIXTURES=write replaces the expected trees (tools/engine-render-fixtures.sh). Otherwise they are compared.
     let write = std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write");
     for name in names {
@@ -570,6 +570,15 @@ fn nothing_is_addressed_to_the_server_itself() {
     settings.organizations[0].mailboxes[0].address = Address::parse("postmaster@example.test").unwrap();
     assert!(text(&render(&settings).unwrap(), "postfix/virtual_mailboxes").contains("postmaster@example.test hosted\n"));
     assert_eq!(own(&settings), format!("localhost {refused}\n"));
+    // Both cases as fixtures the pinned programs are given (tests/engine-render.sh) and the transcript runs against
+    // (tests/engine-a/relay.py): no mailbox for the postmaster, and one. With one, nothing names it but the tables
+    // of hosted mail, the store knows it, and no line of the revision discards anything.
+    let hosted = render(&fixture("postmaster-mailbox")).unwrap();
+    assert_eq!(text(&hosted, "postfix/own_addresses"), format!("localhost {refused}\n"));
+    assert!(text(&hosted, "postfix/virtual_mailboxes").lines().any(|line| line == "postmaster@example.test hosted"));
+    assert!(text(&hosted, "dovecot/users").lines().any(|line| line.starts_with("postmaster@example.test:")));
+    assert!(!hosted.files().iter().any(|(_, bytes)| String::from_utf8_lossy(bytes).contains("discard:")), "a revision whose postmaster is a mailbox discards something");
+    assert!(text(&render(&sound).unwrap(), "postfix/virtual_mailboxes").lines().all(|line| !line.starts_with("postmaster@")));
     // An unverified domain is not hosted yet, so the server's name under it is still refused.
     let states = fixture("states");
     assert!(own(&states).contains(&format!("{} {refused}\n", states.deployment.hostname.as_str())));

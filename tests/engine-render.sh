@@ -119,8 +119,17 @@ for tree in "${trees[@]}"; do
       while read -r key program; do
         case "$program" in "error:5."*|"discard:"*) ;; *) echo "own_addresses: $key goes to $program"; exit 1 ;; esac
       done <"$c/own_addresses"
-      [ "$(postmap -c "$c" -q "postmaster@$(postconf -c "$c" -hx myhostname)" "texthash:$c/own_addresses" | cut -d: -f1)" = discard ] || { echo "the postmaster of the server is not discarded"; exit 1; }
-      echo "$(wc -l </tmp/n) parameters, $(wc -l </tmp/m) services, $(wc -l </tmp/p) overrides, $lines table lines"
+      # The postmaster of the server, both cases: a mailbox (then the tables of hosted mail answer for it and this
+      # table does not), or none (then it is discarded here). Never both, never neither.
+      postmaster="postmaster@$(postconf -c "$c" -hx myhostname)"
+      if [ "$(postmap -c "$c" -q "$postmaster" "texthash:$c/virtual_mailboxes")" = hosted ]; then
+        [ -z "$(postmap -c "$c" -q "$postmaster" "texthash:$c/own_addresses")" ] || { echo "the postmaster of the server is a mailbox and is discarded"; exit 1; }
+        echo "the postmaster of the server is a mailbox" >/tmp/postmaster
+      else
+        [ "$(postmap -c "$c" -q "$postmaster" "texthash:$c/own_addresses" | cut -d: -f1)" = discard ] || { echo "the postmaster of the server is no mailbox and is not discarded"; exit 1; }
+        echo "the postmaster of the server has no mailbox and is discarded" >/tmp/postmaster
+      fi
+      echo "$(wc -l </tmp/n) parameters, $(wc -l </tmp/m) services, $(wc -l </tmp/p) overrides, $lines table lines; $(cat /tmp/postmaster)"
     ' >"$out/postfix.txt" 2>&1 || { cat "$out/postfix.txt" >&2; fail "$name: Postfix does not accept the rendered configuration"; }
   echo "PASS $name: postconf and postfix check accept the rendered Postfix configuration ($(tail -1 "$out/postfix.txt"))"
 
