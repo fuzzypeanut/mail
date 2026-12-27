@@ -49,6 +49,9 @@ pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this serv
 /// What the postmaster of the server's own name is renamed to when that name is a hosted domain and has no such mailbox.
 /// It has no form of an identifier, so no mailbox can have it, and `closed_addresses` refuses it like every other.
 pub(super) const NOBODY: &str = "discarded";
+/// The deliveries to the store at once: under the 10 for one user at which the store defers (its default, which the
+/// revision does not change).
+pub(super) const DELIVERIES: u32 = 8;
 
 /// The services of master.cf besides the two listeners: name, type, private, wake-up time, process limit and program.
 /// Nothing runs in a chroot.
@@ -111,6 +114,10 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         // deployment puts the workloads' names. The delivery client would otherwise ask a resolver for it, and no
         // resolver may be asked for a name of the engine.
         ("lmtp_host_lookup", "native".to_owned()),
+        // The store answers 451 to more than 10 deliveries at once for one user, and the program's own limit is 20 at
+        // once to one destination: a burst for one mailbox was deferred, and each deferred message waits minutes in
+        // the queue. Under the store's limit nothing is deferred for that reason.
+        ("lmtp_destination_concurrency_limit", DELIVERIES.to_string()),
         ("smtpd_reject_unlisted_recipient", "yes".to_owned()),
         ("message_size_limit", limits.message_bytes.to_string()),
         ("smtpd_milters", format!("inet:{filter}:{}", ports::FILTER)),

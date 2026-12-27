@@ -192,6 +192,9 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
         // Nothing, or the one address of Mail's own client: never a network, a name, a table or a variable.
         let one = value.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).map_or_else(|| value.parse::<std::net::Ipv4Addr>().is_ok(), |inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
         if !(value.is_empty() || one) { found.error(place, format!("{name} is not empty or one address: {value:?}")) }
+    } else if name == "lmtp_destination_concurrency_limit" {
+        // More, and the store defers a burst for one mailbox (its own limit is 10 for a user); none is no limit.
+        if !matches!(value.as_bytes(), [b'1'..=b'9']) { found.error(place, format!("{name} is not under the store's limit of 10: {value:?}")) }
     } else if name == "local_transport" {
         // One fixed refusal: a setting can not turn the local class into a way out.
         if value == NO_LOCAL.0 { found.uses("postfix", "daemon-program", NO_LOCAL.1, place) } else { found.error(place, format!("{name} is not the refusal the template writes: {value:?}")) }
