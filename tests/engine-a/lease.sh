@@ -54,6 +54,18 @@ again() { # UNTIL WHAT...: waits until the probe has asked for each WHAT after U
     return 0   # not taken again within 20 seconds: the check that follows says so
   done
 }
+asked() { # MOMENT WHAT...: waits until the probe has asked for each WHAT later than the bound after MOMENT, so that a program
+  # that took it would be seen. One second beyond the bound is less than the 1.25 s between two SMTP sessions.
+  local what
+  for what in "${@:2}"; do
+    for _ in $(seq 100); do
+      awk -v from="$1" -v bound="$bound" -v what="\"what\": \"$what\"" 'match($0, /"t": [0-9.]+/) && substr($0, RSTART + 5, RLENGTH - 5) + 0 > from + bound && index($0, what) { found = 1 } END { exit !found }' \
+        "$state/out/live/probe-lease.jsonl" && continue 2
+      sleep 0.2
+    done
+    return 0   # not asked within 20 seconds: the check that follows says so
+  done
+}
 lapses() { h leases | awk '{ for (i = 2; i <= NF; i++) if ($i ~ /^lapses=/) { sub("lapses=", "", $i); n[$1] = $i } } END { print n["postfix"], n["dovecot"], n["rspamd"] }'; }   # transport, store, filter: the agents answer in no fixed order
 all_leased() { [ "$(h leases | grep -c 'running=True leased=True')" = 3 ]; }
 
@@ -76,6 +88,7 @@ for part in store transport filter; do
   moment=$(now)
   took=$(gone_within "$part" "$moment") || { h unhang "$part"; exit 1; }
   until_after "$moment" $((bound + 1))
+  case $part in store) asked "$moment" sign-in session ;; transport) asked "$moment" smtp ;; esac
   [ -z "$(h programs "$part")" ] || { h unhang "$part"; fail "the $part runs again although its agent hangs"; }
   h unhang "$part"
   end=$(now)
@@ -97,6 +110,7 @@ moment=$(now)
 took=
 for part in store transport filter; do took="$took $part $(gone_within "$part" "$moment") s,"; done
 until_after "$moment" $((bound + 1))
+asked "$moment" smtp sign-in session
 h kill store agents
 for part in store transport filter; do [ -z "$(h programs "$part")" ] || fail "the $part runs although nobody renews its lease"; done
 [ "$(h leases | grep -c 'running=False leased=False')" = 3 ] || { h leases >&2; fail "an agent reports a program or a lease although nobody renews"; }
