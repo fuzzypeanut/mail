@@ -1,8 +1,9 @@
 //! Rspamd: one self-contained rspamd.conf, read from `/revision/current/rspamd/rspamd.conf`.
 //!
 //! The file includes nothing, so no packaged configuration takes part, and it loads none of the program's bundled
-//! rule files: a check runs only if it is named here, and a result counts only if `SCORES` gives it a weight. The one
-//! compiled-in module in `filters` verifies DKIM signatures. Of the plugins, `spf` and `dmarc` get a section, and
+//! rule files: a check runs only if it is named here, and a result counts only if `SCORES` gives it a weight. Of the two
+//! compiled-in modules in `filters`, `dkim` verifies signatures and `regexp` holds one rule, the test pattern
+//! (`TEST_RULE`), and no other. Of the plugins, `spf` and `dmarc` get a section, and
 //! `dkim_signing` only while a domain has a key. Every module that looks something up at a third party, and the
 //! history, stay unconfigured. SPF, DKIM and DMARC are checked through the operator's resolver (owner decision 12).
 //!
@@ -12,8 +13,8 @@
 //! - A lookup the resolver answers with a failure is scored (`SCORES`). A lookup the resolver does not answer at all
 //!   is not: the message is deferred with a temporary error and the sending server tries again (`LOOKUP_SECONDS`).
 //!   So the loss of the resolver files nothing in Junk. Provisional (PRD 0093, Order, step 8).
-//! - The scores are Mail's own table, `SCORES`: the results of the SPF, DKIM and DMARC checks and nothing else. It is
-//!   provisional (PRD 0093, Order, step 8). No weight, rule or text of the packaged configuration is used.
+//! - The scores are Mail's own table, `SCORES`: the results of the SPF, DKIM and DMARC checks and nothing else; the test
+//!   pattern has its score in its rule. It is provisional (PRD 0093, Order, step 8). No weight, rule or text of the packaged configuration is used.
 //! - DMARC aggregate reports are off: the first slice sends nothing except to the synthetic peer.
 //! - Only mail from a signed-in sender is signed, for an active domain with a key, with the key an operator secret
 //!   holds. The selector is the key's name.
@@ -71,6 +72,20 @@ pub const SCORES: [(&str, u32); 20] = [
     ("R_SPF_SOFTFAIL", 1),
 ];
 
+/// The one rule of Mail's own that reads content: the published test pattern for spam filters, the one the contract of
+/// the engine interface sends (`double::SPAM_PATTERN`), is spam at every sensitivity and is filed in Junk like any
+/// other. Left to itself the program refuses a message with that pattern in the session, before any score
+/// (`gtube_patterns`, which is turned off for it), and nothing is refused by score here. The exact text only, in the
+/// decoded text of the message's parts. Both readers of a rendered revision (`allowed`,
+/// tools/parity/engine_rendered.py) take this section as it stands and refuse any other rule.
+pub(super) const TEST_RULE: &str = r#"regexp {
+  "FP_TEST_PATTERN" {
+    re = "/XJS[*]C4JDBQADN1[.]NSBN3[*]2IDNEN[*]GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL[*]C[.]34X/{mime}";
+    score = 10;
+  }
+}
+"#;
+
 /// How long the filter works on one message before it gives up and defers it (`task_timeout`, with
 /// `soft_reject_on_timeout`): the sending server gets a temporary error and keeps the message. The pinned program
 /// asks the resolver again every second and takes a lookup as failed after five, with its packaged values, which the
@@ -96,7 +111,8 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     let resolver = settings.deployment.resolver.to_string();
     let mut text = format!(
 "options {{
-  filters = \"dkim\";
+  filters = \"dkim,regexp\";
+  gtube_patterns = \"disable\";
   local_addrs = [\"127.0.0.1\", \"::1\"];
   max_message = {};
   soft_reject_on_timeout = true;
@@ -129,6 +145,7 @@ modules {{
     text.push_str(&format!("group \"{SCORE_GROUP}\" {{\n  symbols {{\n"));
     for (symbol, weight) in SCORES { text.push_str(&format!("    \"{symbol}\" {{\n      weight = {weight};\n    }}\n")) }
     text.push_str(&format!("  }}\n}}\nspf {{\n  enabled = true;\n}}\ndmarc {{\n  reporting {{\n    enabled = false;\n  }}\n  symbols {{\n    dnsfail = \"{DMARC_UNDECIDED}\";\n  }}\n}}\n"));
+    text.push_str(TEST_RULE);
     if !plan.signing.is_empty() {
         text.push_str("dkim_signing {\n  sign_authenticated = true;\n  sign_local = false;\n  use_domain = \"header\";\n  allow_username_mismatch = false;\n  try_fallback = false;\n  domain {\n");
         for (domain, key) in &plan.signing {

@@ -205,9 +205,9 @@ for tree in "${trees[@]}"; do
       cat /tmp/modules
     ' >"$out/rspamd.txt" 2>&1 || { cat "$out/rspamd.txt" >&2; fail "$name: Rspamd does not accept the rendered configuration"; }
   enabled=$(sed -n 's/^Modules enabled: *//p' "$out/rspamd.txt" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
-  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc spf "; else expected="dkim dmarc spf "; fi
+  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc regexp spf "; else expected="dkim dmarc regexp spf "; fi
   [ "$enabled" = "$expected" ] || fail "$name: Rspamd enables \"$enabled\", the template turns on \"$expected\""
-  for off in regexp rbl fuzzy_check gpt url_redirector external_services history_redis; do
+  for off in rbl fuzzy_check gpt url_redirector external_services history_redis; do
     case " $enabled" in *" $off "*) fail "$name: Rspamd enables $off, which the first slice keeps off" ;; esac
   done
   for state in explicitly "no Redis" experimental failed; do
@@ -562,16 +562,25 @@ resolver_up
 for _ in 1 2 3 4 5; do case $(scan peer) in no-action*) break ;; esac; sleep 1; done
 verdict back peer no-action 2 "R_SPF_ALLOW=0.00" "DMARC_POLICY_ALLOW=0.00"
 verdict back unreachable add-header 2 "R_SPF_DNSFAIL=3.00" "ARC_DNSFAIL=8.00[unreachable.test : server fail]"
-# The spam scenario of the contract, which Engine A does not pass (tests/engine-a/contract-fails.txt; PRD 0093, step 8,
-# "The spam scenario of the contract, measured"). Held here so that the reason stays the one that is written down: the
-# pinned filter, with the rendered configuration and a working resolver, does not score the contract's pattern. It
-# refuses the message itself, before any weight counts. When this stops being so, the scenario may pass: this line,
-# the PRD and the list of failing scenarios change together.
-gap=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test -F billing@peer.test -r noah@second.test /mail/pattern.eml 2>&1) || true
-{ grep -qx 'Action: reject' <<<"$gap" && grep -q '^Symbol: GTUBE (0.00)' <<<"$gap" && grep -q 'smtp_message: Gtube pattern' <<<"$gap" && grep -q '^Score: 0.00 / ' <<<"$gap"; } \
-  || { echo "$gap" >&2; fail "the pinned filter no longer refuses the contract's spam pattern unscored: see PRD 0093 (the spam scenario) and tests/engine-a/contract-fails.txt"; }
-grep -qx 'Spam is filed in Junk, and the diagnosis says so' tests/engine-a/contract-fails.txt || fail "the spam scenario is not listed as failing while the pinned filter refuses its pattern"
+# The contract's spam pattern is marked, which files it in Junk, in each form a mail program may send it in, by Mail's
+# own rule and at its whole score; not refused in the session. What only looks like it is ordinary mail: a letter less,
+# another first letter (the program's own second pattern), or the pattern in the subject alone.
+similar() { printf 'From: Sender <billing@peer.test>\r\nTo: <noah@second.test>\r\nSubject: %s\r\nMessage-ID: <%s@peer.test>\r\nDate: Sat, 26 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\n%s\r\n\r\n' "$2" "$1" "$3" >"$lk/mail/$1.eml"; cat >>"$lk/mail/$1.eml"; }
+echo "<p>Synthetic $pattern</p>" | similar html "Test pattern" 'Content-Type: text/html; charset=utf-8'
+echo "Synthetic $pattern" | base64 | similar base64 "Test pattern" $'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64'
+echo "${pattern%X}" | similar short "Test pattern" 'Content-Type: text/plain; charset=utf-8'
+echo "Y${pattern#X}" | similar second "Test pattern" 'Content-Type: text/plain; charset=utf-8'
+echo "Synthetic." | similar subject "$pattern" 'Content-Type: text/plain; charset=utf-8'
+chmod a+r "$lk"/mail/*.eml
+for message in pattern html base64 short second subject; do
+  got=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test -F billing@peer.test -r noah@second.test "/mail/$message.eml" 2>&1) || true
+  case $message in
+    pattern | html | base64) { grep -qx 'Action: add header' <<<"$got" && grep -q '^Symbol: FP_TEST_PATTERN (10.00)' <<<"$got" && grep -q '^Score: 10.00 / ' <<<"$got"; } \
+      || { echo "$got" >&2; fail "pattern: the filter does not mark the contract's spam pattern ($message) at 10 by Mail's rule"; } ;;
+    *) { grep -qx 'Action: no action' <<<"$got" && grep -q '^Score: 0.00 / ' <<<"$got"; } || { echo "$got" >&2; fail "pattern: the filter marks or refuses a message that does not hold the contract's pattern ($message)"; } ;;
+  esac
+done
 docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
-echo "GAP the contract's spam pattern: the pinned filter with the rendered configuration refuses it unscored (action reject, GTUBE at 0, \"Gtube pattern\"), so nothing is filed in Junk and the scenario stays listed as failing"
+echo "PASS pattern: the pinned filter with the rendered configuration marks the contract's spam pattern, plain, in HTML and in base64, at 10 (low sensitivity's threshold) by Mail's one rule, and refuses nothing; a pattern a letter short, the program's second pattern and the pattern in a subject are ordinary mail (E-2, E-12)"
 echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
 echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network; mail was taken in the bound and limits checks only"

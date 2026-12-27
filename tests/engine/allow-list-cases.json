@@ -575,18 +575,39 @@
    "append": "greylist {\n  expire = 86400;\n}\n"
   },
   {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a second content rule",
+   "path": "rspamd/rspamd.conf",
+   "find": "    score = 10;\n  }\n",
+   "replace": "    score = 10;\n  }\n  \"FP_OTHER\" {\n    re = \"/a/{mime}\";\n    score = 1;\n  }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: the test pattern's rule changed to match more",
+   "path": "rspamd/rspamd.conf",
+   "find": "re = \"/XJS[*]",
+   "replace": "re = \"/[*]"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: the program handling its test patterns itself",
+   "path": "rspamd/rspamd.conf",
+   "find": "gtube_patterns = \"disable\";",
+   "replace": "gtube_patterns = \"all\";"
+  },
+  {
    "kind": "unlisted identifier",
    "what": "Rspamd: a module kept off, turned on",
    "path": "rspamd/rspamd.conf",
-   "find": "filters = \"dkim\";",
-   "replace": "filters = \"dkim,fuzzy_check\";"
+   "find": "filters = \"dkim,regexp\";",
+   "replace": "filters = \"dkim,regexp,fuzzy_check\";"
   },
   {
    "kind": "unlisted identifier",
    "what": "Rspamd: a module that is not listed, turned on",
    "path": "rspamd/rspamd.conf",
-   "find": "filters = \"dkim\";",
-   "replace": "filters = \"dkim,chartable\";"
+   "find": "filters = \"dkim,regexp\";",
+   "replace": "filters = \"dkim,regexp,chartable\";"
   },
   {
    "kind": "unlisted identifier",
@@ -682,10 +703,10 @@
   },
   {
    "kind": "unlisted identifier",
-   "what": "Rspamd: the rules module turned on",
+   "what": "Rspamd: the test pattern's rule without the module that runs it",
    "path": "rspamd/rspamd.conf",
-   "find": "filters = \"dkim\";",
-   "replace": "filters = \"dkim,regexp\";"
+   "find": "filters = \"dkim,regexp\";",
+   "replace": "filters = \"dkim\";"
   },
   {
    "kind": "unlisted identifier",

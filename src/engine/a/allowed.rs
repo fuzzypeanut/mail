@@ -586,6 +586,12 @@ fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
 /// A section of the one file: its name, its label, and whether the name was written in quotes.
 type Section = (String, Option<String>, bool);
 
+/// The one content rule a revision may hold, as the template writes it (`render::rspamd::TEST_RULE`; a unit test
+/// holds the two equal). Its name is Mail's own, so the inventory of the program can not list it.
+pub(super) const TEST_RULE: [&str; 6] = ["regexp {", "  \"FP_TEST_PATTERN\" {",
+    "    re = \"/XJS[*]C4JDBQADN1[.]NSBN3[*]2IDNEN[*]GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL[*]C[.]34X/{mime}\";",
+    "    score = 10;", "  }", "}"];
+
 fn quoted(text: &str) -> Option<&str> { text.strip_prefix('"')?.strip_suffix('"').filter(|inner| !inner.contains(['"', '\\']) && all(inner, |c| (c as u32) >= 0x20)) }
 fn rspamd_value(text: &str) -> bool {
     text == "true" || text == "false" || some(text, digit) || quoted(text).is_some()
@@ -595,7 +601,16 @@ fn rspamd_value(text: &str) -> bool {
 fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
     if files.keys().copied().collect::<Vec<&str>>() != ["rspamd.conf"] { return found.error("rspamd", format!("holds more than its one file: {:?}", files.keys())) }
     let (mut stack, mut placed, mut opened, mut leaves): (Vec<Section>, BTreeSet<(Vec<Section>, String)>, BTreeSet<Vec<Section>>, Vec<(Vec<Section>, String, String, String)>) = Default::default();
-    for (number, line) in lines(files["rspamd.conf"], found, "rspamd/rspamd.conf").into_iter().enumerate() {
+    let read = lines(files["rspamd.conf"], found, "rspamd/rspamd.conf");
+    // The rule is taken as a whole, once. A second one, another one or a changed one is read like any other section,
+    // and nothing on the list allows it.
+    let rule = read.windows(TEST_RULE.len()).position(|part| part == TEST_RULE);
+    if let Some(at) = rule { found.uses("rspamd", "module", "regexp", &format!("rspamd/rspamd.conf:{}", at + 1)); opened.insert(vec![("regexp".to_owned(), None, false)]); }
+    for (number, line) in read.into_iter().enumerate() {
+        if rule.is_some_and(|at| (at..at + TEST_RULE.len()).contains(&number)) {
+            if !stack.is_empty() { found.error(&format!("rspamd/rspamd.conf:{}", number + 1), "the test pattern's rule inside another section".into()); }
+            continue
+        }
         let place = format!("rspamd/rspamd.conf:{}", number + 1);
         let Some(text) = indented(line, stack.len()) else { found.error(&place, format!("is not indented as the template writes it: {line:?}")); continue };
         if text == "}" { if stack.pop().is_none() { found.error(&place, "closes a section that is not open".into()); } continue }
@@ -666,7 +681,10 @@ fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
         let resolved = found.first("rspamd", &[("option", path.join(".")), ("packaged-config-key", path.join("."))], place);
         if resolved == Some(("option".to_owned(), "options.filters".to_owned())) {
             for module in value.trim_matches('"').split(',') { found.uses("rspamd", "module", module, place); }
+            // The module without the rule would run whatever else gives it rules.
+            if value.trim_matches('"').split(',').any(|module| module == "regexp") != rule.is_some() { found.error(place, "the module regexp and the test pattern's rule are there only together".into()); }
         }
+        if path == ["options", "gtube_patterns"] && value != "\"disable\"" { found.error(place, format!("{key} is not what the template writes: {value}")); }
     }
 }
 

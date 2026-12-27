@@ -569,11 +569,28 @@ def dovecot(root, found):
 
 # ---------------------------------------------------------------- Rspamd
 
+# The one content rule a revision may hold, as the template writes it (src/engine/a/render/rspamd.rs, TEST_RULE). Its
+# name is Mail's own, so the inventory of the program can not list it.
+TEST_RULE = ["regexp {", '  "FP_TEST_PATTERN" {',
+             '    re = "/XJS[*]C4JDBQADN1[.]NSBN3[*]2IDNEN[*]GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL[*]C[.]34X/{mime}";',
+             "    score = 10;", "  }", "}"]
+
+
 def rspamd_tree(lines, found):
     """The settings of the one file as (path, value, line number). A path is the names of the sections around a key."""
     stack, leaves, placed, opened = [], [], set(), set()
+    # The rule is taken as a whole, once. A second one, another one or a changed one is read like any other section,
+    # and nothing on the list allows it.
+    rule = test_rule(lines)
+    if rule is not None:
+        found.use("rspamd", "module", "regexp", f"rspamd/rspamd.conf:{rule + 1}")
+        opened.add((("regexp", None, False),))
     for number, line in enumerate(lines, 1):
         where = f"rspamd/rspamd.conf:{number}"
+        if rule is not None and rule < number <= rule + len(TEST_RULE):
+            if stack:
+                found.error(where, "the test pattern's rule inside another section")
+            continue
         text = line.strip()
         if line != line.rstrip() or not text or line[:len(line) - len(line.lstrip())] != "  " * (len(stack) - (text == "}")):
             found.error(where, f"is not indented as the template writes it: {line!r}")
@@ -605,12 +622,18 @@ def rspamd_tree(lines, found):
     return leaves
 
 
+def test_rule(lines):
+    """The index of the line the test pattern's rule begins on, or None."""
+    return next((at for at in range(len(lines)) if lines[at:at + len(TEST_RULE)] == TEST_RULE), None)
+
+
 def rspamd(root, found, off):
     names = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
     if names != ["rspamd.conf"]:
         found.error("rspamd", f"holds more than its one file: {names}")
         return
-    for sections, key, value, where in rspamd_tree(lines_of(root / "rspamd.conf", found, "rspamd/rspamd.conf"), found):
+    lines = lines_of(root / "rspamd.conf", found, "rspamd/rspamd.conf")
+    for sections, key, value, where in rspamd_tree(lines, found):
         for variable in re.findall(r"\$[A-Za-z_{][A-Za-z0-9_}/.]*", value):
             if variable not in CLOSED["rspamd variable"]:
                 found.error(where, f"{key} uses the variable {variable}")
@@ -669,6 +692,8 @@ def rspamd(root, found, off):
         if any(section[2] for section in sections):
             found.error(where, "a quoted section outside a module")
             continue
+        if path == ["options", "gtube_patterns"] and value != '"disable"':
+            found.error(where, f"{key} is not what the template writes: {value}")
         secret_value(found, "rspamd", ".".join(path), value, where)
         resolved = found.first("rspamd", [("option", ".".join(path)), ("packaged-config-key", ".".join(path))], where)
         if resolved == ("option", "options.filters"):
@@ -676,6 +701,9 @@ def rspamd(root, found, off):
                 found.use("rspamd", "module", module, where)
                 if module in off:
                     found.error(where, f"turns on the module {module}, which the allow-list says is off")
+            # The module without the rule would run whatever else gives it rules.
+            if ("regexp" in value.strip('"').split(",")) != (test_rule(lines) is not None):
+                found.error(where, "the module regexp and the test pattern's rule are there only together")
 
 
 def read(rendered, inventory, off=()):

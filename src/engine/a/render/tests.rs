@@ -725,6 +725,15 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
     }
 }
 
+/// The one content rule is the contract's spam pattern, letter for letter, and spam at every sensitivity.
+#[test]
+fn the_test_patterns_rule_is_the_contracts_pattern_and_nothing_else() {
+    let exact: String = crate::engine::double::SPAM_PATTERN.chars().map(|c| if matches!(c, '*' | '.') { format!("[{c}]") } else { c.to_string() }).collect();
+    assert!(crate::engine::double::SPAM_PATTERN.chars().all(|c| c.is_ascii_alphanumeric() || "*.-".contains(c)));
+    assert_eq!(rspamd::TEST_RULE, format!("regexp {{\n  \"FP_TEST_PATTERN\" {{\n    re = \"/{exact}/{{mime}}\";\n    score = {};\n  }}\n}}\n", rspamd::threshold(Sensitivity::Low)));
+    assert_eq!(rspamd::TEST_RULE.lines().collect::<Vec<_>>(), crate::engine::a::allowed::TEST_RULE);
+}
+
 #[test]
 fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
     let table = rspamd::SCORES;
@@ -767,11 +776,13 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
         assert_eq!(filter.matches("group \"").count(), 1, "{name}");
         assert!(filter.contains("group \"policies\" {\n  symbols {\n"), "{name}");
         // The checks that are on, and nothing that sends a report or loads the program's bundled rules.
-        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        assert!(filter.contains("  filters = \"dkim,regexp\";\n  gtube_patterns = \"disable\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        // One content rule, the test pattern's, and the module that runs it is named nowhere else.
+        assert_eq!((filter.matches(rspamd::TEST_RULE).count(), filter.matches("regexp").count(), filter.matches("    re = ").count(), filter.matches("score = ").count()), (1, 2, 1, 1), "{name}");
         // The DMARC check's undecided result is the one result that is renamed, and no check that owns that name is on.
         assert_eq!(filter.matches("\"ARC_").count(), 2, "{name}");
         assert!(!filter.contains("\narc {"), "{name}");
-        for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
+        for absent in ["lua", "RULESDIR", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
         // A lookup the resolver does not answer defers the message: the filter gives up before the program would take
         // the lookup as failed (five seconds, its packaged value, which the template leaves alone) and answers with a
         // temporary error. Neither of the program's two lookup timings is set, here or under their older names.

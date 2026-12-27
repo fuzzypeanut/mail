@@ -327,8 +327,8 @@ class Rendered(unittest.TestCase):
         self.assert_refused(conf, 'history_redis {\n  nrows = 200;\n}\n', "configures the module history_redis, which the allow-list says is off")
         self.assert_refused(conf, 'multimap {\n  blocked {\n    type = "from";\n  }\n}\n', "rspamd:module-option:multimap.blocked.type, which is not in parity/inventory")
         self.assert_refused(conf, 'greylist {\n  expire = 86400;\n}\n', "rspamd:module:greylist, " + outside)
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,chartable";'), "rspamd:module:chartable, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,chartable";'), "rspamd:module:chartable, " + outside)
         self.assert_refused(conf, lambda t: t.replace("  add_header = 6;", "  add_header = 6;\n  reject = 15;"), "rspamd:packaged-config-key:actions.reject, " + outside)
         self.assert_refused(conf, lambda t: t.replace('bind_socket = "*:11332";', 'bind_socket = "*:25";'), "a listener that is not on a port above 1023")
         self.assert_refused(conf, lambda t: t.replace('bind_socket = "127.0.0.1:11333";', 'bind_socket = "192.0.2.1:11333";'), "a listener that is not on a port above 1023")
@@ -344,7 +344,21 @@ class Rendered(unittest.TestCase):
         # The program's bundled rule files are not loaded, and the module that would run them is not turned on.
         self.assert_refused(conf, 'lua = "$RULESDIR/rspamd.lua";\n', "uses the variable $RULESDIR/rspamd.lua")
         self.assert_refused(conf, 'lua = "/usr/share/rspamd/rules/rspamd.lua";\n', "rspamd:option:lua, " + outside)
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,regexp";'), "rspamd:module:regexp, " + outside)
+        # The module that runs content rules is on for the test pattern's rule alone, which is taken word for word.
+        rule = "\n".join(engine_allow_list.engine_rendered.TEST_RULE) + "\n"
+        self.assertIn(rule, (FIXTURES / "two-organizations/expected" / conf).read_text())
+        together, other = "the module regexp and the test pattern's rule are there only together", "rspamd:module-option:regexp."
+        self.assert_refused(conf, lambda t: t.replace(rule, ""), together)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim";'), together)
+        self.assert_refused(conf, rule, "rspamd/rspamd.conf")
+        for old, new in (("XJS", "[XYZ]JS"), ("{mime}", "{header}"), ("score = 10;", "score = 0;"), ("FP_TEST_PATTERN", "FP_OTHER"),
+                         ("  }\n}\n", '  }\n  "FP_OTHER" {\n    re = "/a/{mime}";\n    score = 1;\n  }\n}\n')):
+            changed = rule.replace(old, new)
+            self.assertNotEqual(changed, rule)
+            self.assert_refused(conf, lambda t, changed=changed: t.replace(rule, changed), together)
+        self.assert_refused(conf, 'regexp {\n  max_size = 1;\n}\n', other + "max_size, " + outside)
+        for value in ("all", "reject"):
+            self.assert_refused(conf, lambda t, value=value: t.replace('gtube_patterns = "disable";', f'gtube_patterns = "{value}";'), "gtube_patterns is not what the template writes")
         # The score table: one weight for a listed symbol, in the group the pinned program keeps it in, and nothing else.
         weight = '    "R_SPF_FAIL" {\n      weight = 3;\n    }\n'
         self.assertIn(weight, (FIXTURES / "two-organizations/expected" / conf).read_text())
