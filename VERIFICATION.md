@@ -332,7 +332,7 @@ Test code only, on the branch `feat/0093-limits`; no product change. Linux AMD64
 
 - *E-21.* From one address within one minute: 100 recipients of a message, then `452`; 600 recipients, then `450 too many recipients`; 120 messages, then `450 too much mail`; 60 connections, then `421 too many connections`. A minute later the address is served again. A message announced at 26,214,400 bytes is begun, one byte more is `552`; an unannounced one over the limit is `552` after it was sent, and nothing of it is in the mailbox. Ten sessions of one member at the store, then `NO [LIMIT]`, and one more when one has ended. The limits are read from the rendered files.
 - *E-19.* 14 methods, all the store's inventory knows but PLAIN, each asked for at both listeners inside TLS: `535` at the transport, `NO` at the store; only PLAIN is offered. Without TLS the submission port offers none and answers a correct credential with `530`.
-- *E-27.* `tools/engine/names.py` with its self-tests. It found one name outside `.test`, `mail.example.org` in a self-test, now changed.
+- *E-27.* `tools/engine/names.py` with its self-tests. It found one name outside `.test` that is not reserved, `mail.example.org` in a self-test, which needs a name the harness must refuse; it is `mail.second.example` now.
 - A unit test: the three full lists of ordinary entries (10,000, 10,000 and 1,000) render within the programs' limits.
 
 **Written and not run:** the live cases in `tests/engine-a.sh`: 500 deliveries with the three lists full (E-14; the budget of 180 seconds is provisional until this has run), and a revocation and a disabled mailbox while one session fetches and one appends (E-16). They compile.
