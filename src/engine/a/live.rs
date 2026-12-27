@@ -3128,14 +3128,21 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     whole(&engine, RESTORED[0].0, "after the restore").await;
     let sealer = Sealer::new(&[7; 32]).expect("a key");
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
-    // Mail's record and the engine agree again: every change of the backup is in force in the revision made from it.
+    // Mail's record and the engine agree again: every change of the backup is recorded in force, in the revision made
+    // from it, but for one. The last change of each organization here is a credential's, which Mail never asks for
+    // again and which no later revision of the organization proves, so it stays recorded as pending until the
+    // organization's next change, below, although the store takes the credential. That is a limit of Mail's record
+    // (PRD 0093, piece 8c-26), stated and not passed over: anything else that is not in force fails here.
+    let open = |organization: &'static str| { let db = db.clone(); async move {
+        sqlx::query_scalar::<_, String>("SELECT operation FROM hosting_revision WHERE organization=$1 AND state NOT IN ('active','refused') ORDER BY revision").bind(organization).fetch_all(&db).await.expect("the revisions")
+    } };
     for (organization, _, _) in RESTORED {
         let waited = Instant::now();
         loop {
             let _ = hosting.reconcile_of(organization).await;
-            let now = hosting.revisions(&Admitted::synthetic(organization, Uuid::new_v4())).await.expect("revisions");
-            if now.pending.is_none() && now.active.as_ref().map(|r| r.revision) == now.target.as_ref().map(|r| r.revision) { break }
-            assert!(waited.elapsed() < Duration::from_secs(120), "{organization}: the changes of the backup are not in force");
+            let now = open(organization).await;
+            if now == ["hosting.credential.issue"] { break }
+            assert!(waited.elapsed() < Duration::from_secs(120), "{organization}: not in force after the restore: {now:?}");
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
@@ -3165,7 +3172,13 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
         let folders = was["folders"].as_object().expect("folders");
         compared.push(json!({"address": address, "folders": folders.len(), "messages": folders.values().map(|folder| folder["messages"].as_array().map_or(0, Vec::len)).sum::<usize>()}));
     }
-    // The installation takes mail.
+    // The next change of each organization is in force, and with it everything before it. The installation takes mail.
+    for (organization, _, _) in RESTORED {
+        let who = Admitted::synthetic(organization, Uuid::new_v4());
+        assert_eq!(hosting.blocked_organization_set(&who, &["pest@blocked-organization.test".to_owned()]).await.expect("a change after the restore").state, RevisionState::Active);
+        let _ = hosting.revisions_confirm(&who).await.expect("the revisions");
+        assert_eq!(open(organization).await, Vec::<String>::new(), "{organization}: not in force after the next change");
+    }
     let new = handed(&engine, &[RESTORED[0].2], "After the restore").await;
     assert_eq!(filed(&engine, RESTORED[0].2, &secrets[0], new[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
     let revision = engine.status(Reach::Organization(&checked(RESTORED[0].0))).await.expect("status").active_revision;
