@@ -778,6 +778,8 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         "stopped": {"revisionRenewedBefore": renewed.0, "programsStoppedAfterMs": ms(stopped_after), "stoppedForAtLeastMs": ms(down_for), "account": {"status": "error", "code": code},
             "client": unreachable.code(), "cacheUnchanged": true, "submission": {"status": "queued", "code": held_back}},
         "back": {"programsRunAfterMs": ms(back_after), "synchronizationsUntilConnected": tries, "cacheAsBefore": true, "waitingSubmissionAttempts": attempts, "relayedOnce": true}}));
+}
+
 /// One organization's hosting as Mail made it for the isolation case: a verified domain, a mailbox of a member, and the
 /// credential Mail issued for it.
 struct Side { organization: &'static str, domain: &'static str, address: &'static str, account: Uuid, mailbox: MailboxId, credential: CredentialId, sealed: Vec<u8>, secret: Credential }
