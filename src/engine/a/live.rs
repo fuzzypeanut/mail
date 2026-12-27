@@ -454,6 +454,12 @@ async fn arrived(app: &crate::App, account: Uuid, subject: &str) -> Cached {
 async fn cache(db: &PgPool, account: Uuid) -> Vec<(Uuid, Uuid, i64, i64, bool, bool, String)> {
     sqlx::query_as("SELECT id, folder_id, uidvalidity, uid, seen, flagged, subject FROM message WHERE account_id=$1 ORDER BY id").bind(account).fetch_all(db).await.expect("Mail's cache")
 }
+/// Every message of the account with what Mail has cached of its content: the state of the body, and the digests
+/// of the text taken from it and of the whole message as fetched (its attachments are part of that).
+async fn contents(db: &PgPool, account: Uuid) -> Vec<(Uuid, String, Option<String>, Option<String>)> {
+    sqlx::query_as("SELECT m.id, m.body_state, encode(sha256(convert_to(m.body_text,'UTF8')),'hex'), (SELECT encode(sha256(b.raw),'hex') FROM message_body b WHERE b.message_id=m.id)
+        FROM message m WHERE m.account_id=$1 ORDER BY m.id").bind(account).fetch_all(db).await.expect("Mail's cached content")
+}
 /// One connection of the account, as the service's routes open it (`messages::per_folder`), with the folder selected.
 async fn opened(app: &crate::App, account: &crate::accounts::Account, folder: &str) -> crate::imap::Connection {
     let mut connection = crate::accounts::connect_imap(app, account).await.expect("Mail's client signs in to the hosted mailbox");
@@ -476,15 +482,15 @@ async fn queued(app: &crate::App, account: &crate::accounts::Account, subject: &
     id
 }
 /// A submission's status, the state of its Sent copy, its error code, its attempts, and whether Mail still holds its content.
-async fn submission(db: &PgPool, id: Uuid) -> (String, String, Option<String>, i32, bool) {
-    sqlx::query_as("SELECT status, sent_copy, error_code, attempts, raw IS NOT NULL OR copy IS NOT NULL FROM submission WHERE id=$1").bind(id).fetch_one(db).await.expect("the submission")
+async fn submission(db: &PgPool, id: Uuid) -> (String, String, Option<String>, i32, bool, bool) {
+    sqlx::query_as("SELECT status, sent_copy, error_code, attempts, raw IS NOT NULL, copy IS NOT NULL FROM submission WHERE id=$1").bind(id).fetch_one(db).await.expect("the submission")
 }
 /// Waits until the delivery worker has relayed the submission and the Sent-copy worker has found the copy it appended.
 /// A submission that failed, whose outcome is unknown or whose copy is missing fails the case. The attempts it took.
 async fn relayed_with_its_copy(db: &PgPool, id: Uuid, within: Duration) -> i32 {
     let waited = Instant::now();
     loop {
-        let (status, copy, code, attempts, _) = submission(db, id).await;
+        let (status, copy, code, attempts, _, _) = submission(db, id).await;
         assert!(matches!(status.as_str(), "queued" | "sending" | "relayed"), "the submission ended as {status} ({code:?}) after {attempts} attempts");
         assert!(matches!(copy.as_str(), "pending" | "appended" | "reconciled"), "the Sent copy ended as {copy}");
         if status == "relayed" && copy == "reconciled" { return attempts }
@@ -681,15 +687,27 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let sent = queued(&app, &account, &first).await;
     let attempts = relayed_with_its_copy(&db, sent, Duration::from_secs(120)).await;
     assert_eq!(attempts, 1, "the submission took {attempts} attempts with the engine running");
-    assert!(!submission(&db, sent).await.4, "Mail still holds the content of a message whose copy is in Sent");
+    let kept = submission(&db, sent).await;
+    assert_eq!((kept.4, kept.5), (false, false), "Mail still holds content of a message whose copy is in Sent (the message, its copy)");
     the_peer_has_it_signed_once(&first, ADDRESS, DOMAIN).await;
     let copy = arrived(&app, account.id, &first).await;
     assert_eq!((copy.2.as_deref(), copy.4), (Some("sent"), true), "the Sent copy in Mail's cache: {copy:?}");
 
     // 6. Mail stops renewing, as while a switch is under way, and nothing puts a revision in force: every program
     // stops when its lease is over. Nothing of the engine answers Mail's client for as long as that lasts.
+    // What the cache holds is compared by content too: every body Mail has cached (the whole message, attachments
+    // included, and the text taken from it), by its digest. First every body the worker still owes is fetched, so
+    // that nothing is left for it to add later.
+    let settling = Instant::now();
+    while contents(&db, account.id).await.iter().any(|(_, state, _, _)| state == "pending") {
+        assert!(settling.elapsed() < Duration::from_secs(120), "Mail's worker did not fetch the bodies it owed: {:?}", contents(&db, account.id).await);
+        synchronized(&app, account.id).await;
+    }
     let before = cache(&db, account.id).await;
     assert_eq!(before.len(), 3, "{before:?}");
+    let held_before = contents(&db, account.id).await;
+    let bodies = held_before.iter().filter(|(_, _, _, whole)| whole.is_some()).count();
+    assert!(held_before.len() == 3 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
     keeping.abort();
     let renewed = engine.binding.lease.suspend().expect("a revision was renewed");
     let stopping = Instant::now();
@@ -703,6 +721,11 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let (status, code) = synchronized(&app, account.id).await;
     assert!(status == "error" && code.as_deref().is_some_and(|code| code != Failure::Authentication.code() && code != Failure::Policy.code()), "the account after a synchronization without the store: {status} {code:?}");
     assert_eq!(cache(&db, account.id).await, before, "a synchronization without the store changed Mail's cache");
+    assert_eq!(contents(&db, account.id).await, held_before, "a synchronization without the store changed a body Mail had cached");
+    // The worker put the account back by its own rule for a failure: two minutes from now, and nothing asked for.
+    let (waits, asked): (f64, bool) = sqlx::query_as("SELECT extract(epoch FROM next_sync_at - clock_timestamp())::float8, sync_requested FROM account WHERE id=$1")
+        .bind(account.id).fetch_one(&db).await.expect("the account");
+    assert!(!asked && waits > 100.0 && waits <= 120.0, "after the failure the account is due in {waits:.1} s (asked for: {asked}), not in the two minutes of the worker's rule");
     // A member's change has nowhere to go and changes nothing; what was read before is still read, from the cache.
     let unreachable = crate::accounts::connect_imap(&app, &account).await.err().expect("Mail's client signed in to a store that does not run");
     assert!(!matches!(unreachable, Failure::Authentication | Failure::Policy), "{unreachable:?}");
@@ -713,8 +736,10 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let waiting = queued(&app, &account, &second).await;
     let tried = Instant::now();
     let held_back = loop {
-        let (status, copy, code, attempts, held) = submission(&db, waiting).await;
-        assert!(matches!(status.as_str(), "queued" | "sending") && copy == "pending" && held, "a submission without the transport is {status} ({code:?}), its copy {copy}");
+        let (status, copy, code, attempts, message_held, copy_held) = submission(&db, waiting).await;
+        // Both halves are kept while it waits: the message to relay, and the copy for Sent.
+        assert!(matches!(status.as_str(), "queued" | "sending") && copy == "pending" && message_held && copy_held,
+            "a submission without the transport is {status} ({code:?}), its copy {copy}; Mail holds the message: {message_held}, the copy for Sent: {copy_held}");
         if status == "queued" && attempts >= 1 { break code }
         assert!(tried.elapsed() < Duration::from_secs(60), "the delivery worker did not try the submission");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -727,6 +752,7 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     tokio::time::sleep(Duration::from_secs(5).saturating_sub(down.elapsed())).await;
     assert_eq!(programs(&engine.binding).await, [Some(false); 3], "a program ran again although Mail renews nothing");
     assert_eq!(cache(&db, account.id).await, before, "Mail's cache changed while the engine was stopped");
+    assert_eq!(contents(&db, account.id).await, held_before, "a body Mail had cached changed while the engine was stopped");
     let down_for = down.elapsed();
 
     // 7. Mail renews its revision again, and the client goes on by itself: the same messages under the same
@@ -743,21 +769,33 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let back_after = returning.elapsed();
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        let (status, code) = synchronized(&app, account.id).await;
-        if status == "connected" { break }
-        assert!(status == "error" && returning.elapsed() < Duration::from_secs(180), "the account does not synchronize again: {status} {code:?}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // By itself: nothing asks for a synchronization here (no flag, no wake). The worker takes the account when the
+    // time it set after the failure has come, not before, and within 30 seconds of it (it looks every 5 seconds).
+    // Should a pass at its time fail once more, the worker sets the next time and that one is held to the same.
+    let (mut tries, mut due, unforced) = (0, f64::MIN, Instant::now());
+    let resumed_late = loop {
+        let (asked, status, code, next, last): (bool, String, Option<String>, f64, Option<f64>) = sqlx::query_as("SELECT sync_requested, status, status_code,
+            extract(epoch FROM next_sync_at)::float8, extract(epoch FROM last_sync_at)::float8 FROM account WHERE id=$1").bind(account.id).fetch_one(&db).await.expect("the account");
+        assert!(!asked, "a synchronization was asked for, so this would not show that the worker goes on by itself");
+        if status == "connected" {
+            let late = last.expect("a synchronization that succeeded has its time") - due;
+            assert!(tries >= 1 && (0.0..=30.0).contains(&late), "the worker synchronized {late:.1} s after the time it had set for the account (not before it, and at most 30 s after)");
+            break late
+        }
+        if next != due { tries += 1; due = next }
+        assert!(status == "error" && unforced.elapsed() < Duration::from_secs(420), "the account does not synchronize again by itself: {status} {code:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(cache(&db, account.id).await, before, "what Mail's cache holds after the engine came back is not what it held before");
+    assert_eq!(contents(&db, account.id).await, held_before, "a body Mail had cached is not what it was before the engine stopped");
     let later = format!("E-11 after {tag}");
     let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![ADDRESS.into()], message: message("peer@peer.test", &later) }).await.expect("the transport is reached");
     assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
     arrived(&app, account.id, &later).await;
     // The worker tries the message that waited again at the time it set itself (two minutes after the first failure).
     let attempts = relayed_with_its_copy(&db, waiting, Duration::from_secs(360)).await;
+    let kept = submission(&db, waiting).await;
+    assert_eq!((kept.4, kept.5), (false, false), "Mail still holds content of the message that waited, after it was relayed and its copy is in Sent (the message, its copy)");
     the_peer_has_it_signed_once(&second, ADDRESS, DOMAIN).await;
     let copy = arrived(&app, account.id, &second).await;
     assert_eq!((copy.2.as_deref(), copy.4), (Some("sent"), true), "the Sent copy of the message that waited: {copy:?}");
@@ -768,6 +806,8 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     }
     let end = cache(&db, account.id).await;
     assert!(before.iter().all(|row| end.contains(row)) && end.len() == before.len() + 2, "Mail's cache at the end: {end:?}");
+    let held_at_the_end = contents(&db, account.id).await;
+    assert!(held_before.iter().all(|row| held_at_the_end.contains(row)), "a body Mail had cached before the engine stopped is not the same at the end");
     let unknown: i64 = sqlx::query_scalar("SELECT count(*) FROM submission WHERE account_id=$1 AND status <> 'relayed'").bind(account.id).fetch_one(&db).await.expect("the submissions");
     assert_eq!(unknown, 0, "a submission is not relayed at the end");
     keeping.abort();
@@ -776,8 +816,9 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         "folders": roles, "deliveredTo": filed_in, "server": {"move": by_move, "exactRemoval": exactly, "condstore": condstore}, "archive": archive,
         "sent": {"attempts": 1, "copy": "appended by Mail, then found by its Message-ID", "signedFor": DOMAIN},
         "stopped": {"revisionRenewedBefore": renewed.0, "programsStoppedAfterMs": ms(stopped_after), "stoppedForAtLeastMs": ms(down_for), "account": {"status": "error", "code": code},
-            "client": unreachable.code(), "cacheUnchanged": true, "submission": {"status": "queued", "code": held_back}},
-        "back": {"programsRunAfterMs": ms(back_after), "synchronizationsUntilConnected": tries, "cacheAsBefore": true, "waitingSubmissionAttempts": attempts, "relayedOnce": true}}));
+            "client": unreachable.code(), "cacheUnchanged": true, "cachedBodiesCompared": bodies,
+            "nextSynchronizationSetInS": waits.round() as i64, "submission": {"status": "queued", "code": held_back, "messageKept": true, "copyKept": true}},
+        "back": {"programsRunAfterMs": ms(back_after), "synchronizationsUntilConnected": tries, "synchronizationAskedFor": false, "resumedMsAfterItsTime": (resumed_late * 1000.0) as i64, "cacheAsBefore": true, "contentKeptAfterTheRetry": false, "waitingSubmissionAttempts": attempts, "relayedOnce": true}}));
 }
 
 /// One organization's hosting as Mail made it for the isolation case: a verified domain, a mailbox of a member, and the
