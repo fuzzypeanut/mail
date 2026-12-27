@@ -15,6 +15,9 @@
 #   bash tests/engine-a.sh --helm-only  the K3s leg without the cases on Compose: the rendering and the start of the harness, then
 #                                      the chart on the K3s node, then the isolation check. With the first form in
 #                                      another run it covers what --helm covers in one (CI: the jobs engine and engine-k3s)
+#   bash tests/engine-a.sh --moves-only  the cases that move a domain between two installations and nothing else of the cases:
+#                                      the start of the harness, a second installation beside it, and moves.sh
+#                                      (E-25, E-30 to E-33). No other form runs them (CI: the job engine-moves)
 #   bash tests/engine-a.sh --keep      leaves the harness running, also after a failure, and says how to stop it
 #   ENGINE_A_FIXTURE=NAME              the settings fixture to render (tests/engine/render-fixtures/NAME, which must
 #                                      have an accounts.txt; default two-organizations)
@@ -33,14 +36,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-measure= helm= keep= only=
+measure= helm= keep= only= moves=
 for argument in "$@"; do
   case $argument in
     --measure) measure=1 ;;
     --helm) helm=1 ;;
     --helm-only) helm=1 only=1 ;;
+    --moves-only) moves=1 only=1 ;;
     --keep) keep=1 ;;
-    *) echo "usage: bash tests/engine-a.sh [--measure] [--helm | --helm-only] [--keep]" >&2; exit 2 ;;
+    *) echo "usage: bash tests/engine-a.sh [--measure] [--helm | --helm-only | --moves-only] [--keep]" >&2; exit 2 ;;
   esac
 done
 [ -z "$only" ] || [ -z "$measure" ] || { echo "FAIL --measure measures on Compose, whose cases --helm-only leaves out" >&2; exit 2; }
@@ -452,6 +456,10 @@ echo "PASS after SIGKILL of all three workloads each agent starts its program ag
 searched=$(bash "$harness" leaks) || fail "a log of the run holds a secret"
 echo "PASS no log line of the three programs, their agents or Mail's cases in the whole run holds a credential, as it is or in the base64 of a sign-in, a credential's hash or a private key: $searched (E-6, the log lines, Compose)"
 fi   # the cases on Compose
+if [ -n "$moves" ]; then
+  docker build -q --target engine-a-live -t "$id-live:test" . >"$work/live.txt" 2>&1 || { tail -40 "$work/live.txt" >&2; fail "Mail's test binary could not be built"; }
+  ENGINE_A_MAIL_IMAGE=$id-live:test bash tests/engine-a/moves.sh "$work/second" ${ENGINE_A_MOVES:-}
+fi
 if [ -n "$helm" ]; then bash tests/engine-a/helm.sh; fi
 # E-20: with the engine taking mail inside the test network, no mail port of the run answers a container outside
 # that network, and none answers at an address of the host. Written on 2026-12-26 and NOT run in the harness when
@@ -471,7 +479,9 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
   [ ! -f "$work/state/out/profile-k3s/profile.json" ] || cp "$work/state/out/profile-k3s/profile.json" "$ENGINE_A_EVIDENCE/profile-k3s.json"
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
-if [ -n "$only" ]; then
+if [ -n "$moves" ]; then
+  echo "PASS the Engine A harness, the moves between two installations alone; the other cases are the other runs'"
+elif [ -n "$only" ]; then
   echo "PASS the Engine A harness, the K3s leg alone: the 16 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
 else
   echo "PASS the Engine A harness: 16 smoke cases on Compose${helm:+ and the same 16 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"

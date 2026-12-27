@@ -5,9 +5,10 @@ workload's revision volume, writing the test resolver's zone, and comparing what
                            host name, the hosted domains, the listener ports, the maximum message size and the DKIM
                            keys the filter names. Refuses a revision that holds a key or reads one from anywhere but
                            the operator secrets the definitions mount.
-  keys REVISION OUT        makes the run's test keys in OUT: a TLS key and certificate for the engine and for the
+  keys REVISION OUT [NAME] makes the run's test keys in OUT: a TLS key and certificate for the engine and for the
                            peer, one DKIM key for each key the revision names, and one for the peer. Test material;
-                           it leaves with the run.
+                           it leaves with the run. NAME begins the workloads' container names: the engine's certificate
+                           carries them too, and a second binding names the workloads by them.
   volume PROGRAM           copies /input/PROGRAM into /volume/revisions/HASH/PROGRAM and points /volume/current at
                            it, owned as the profile says and with the modes the renderer's writer gave the files; and
                            fills the program's operator secret, mounted at /secret, with its test keys from /keys.
@@ -70,6 +71,8 @@ PROBE = "leak-probe.invalid"
 # range K3s gives a single node): the transport's pod asks its one resolver who connected. Refused, like every name
 # outside the zones; counted apart so that any other name still fails the run.
 REVERSE = re.compile(r"(\d+\.2\.0\.192|\d+\.\d+\.42\.10)\.in-addr\.arpa\Z")
+# The same for the network of a second installation (198.51.100.0/24, moves.sh), and only for a run that is on it.
+REVERSE_SECOND = re.compile(r"\d+\.100\.51\.198\.in-addr\.arpa\Z")
 
 
 def fail(message):
@@ -141,7 +144,7 @@ def read_plan(path):
     return dict(line.split("=", 1) for line in pathlib.Path(path).read_text().splitlines() if line)
 
 
-def keys(revision, out):
+def keys(revision, out, containers=None):
     out = pathlib.Path(out)
     values = {}
     for line in subprocess.run([sys.executable, "-I", "-B", __file__, "plan", revision], check=True, capture_output=True, text=True).stdout.splitlines():
@@ -171,7 +174,8 @@ def keys(revision, out):
     # the name of an approved destination and verifies the certificate for that same name, so a certificate for the
     # host name alone would be refused there (PRD 0093, piece 8c-9).
     authority(out / "engine-ca", "mail-engine-a-test engine authority")
-    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth", ("postfix", "dovecot"))
+    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth",
+           ("postfix", "dovecot") + ((containers + "-postfix-1", containers + "-dovecot-1") if containers else ()))
     # The control link (PRD 0093 order step 8, 8c): a second authority of this run issues one certificate to each
     # agent and one to Mail. Each agent's operator secret holds its own key, its certificate and the authority's
     # certificate; Mail's binding holds its own. "stranger" is from the same authority under another name, and
@@ -184,15 +188,20 @@ def keys(revision, out):
     issued(out / "control-ca", out / "control" / "stranger", "stranger.control.mail-engine-a.internal", "clientAuth")
     authority(out / "outsider-ca", "mail-engine-a-test unknown authority")
     issued(out / "outsider-ca", out / "control" / "outsider", "mail.control.mail-engine-a.internal", "clientAuth")
-    # Mail's binding to this deployment: operator configuration, read by Mail from one directory.
-    binding = out / "binding"
-    binding.mkdir(parents=True, exist_ok=True)
-    (binding / "binding.json").write_text(json.dumps({"version": 1, "hostname": values["PLAN_HOSTNAME"], "transport": "postfix", "store": "dovecot",
-                                                      "filter": "rspamd", "resolver": values["PLAN_RESOLVER"]}))
-    shutil.copyfile(out / "control-ca" / "ca.pem", binding / "agent-ca.pem")
-    shutil.copyfile(out / "engine-ca" / "ca.pem", binding / "engine-ca.pem")
-    shutil.copyfile(out / "control" / "mail" / "cert.pem", binding / "client-cert.pem")
-    shutil.copyfile(out / "control" / "mail" / "key.pem", binding / "client-key.pem")
+    # Mail's binding to this deployment: operator configuration, read by Mail from one directory. The second one names
+    # the workloads by their containers: a Mail that is on the networks of two installations tells them apart by that.
+    names = {"binding": "%s"}
+    if containers:
+        names["binding-by-container"] = containers + "-%s-1"
+    for directory, name in names.items():
+        binding = out / directory
+        binding.mkdir(parents=True, exist_ok=True)
+        (binding / "binding.json").write_text(json.dumps({"version": 1, "hostname": values["PLAN_HOSTNAME"], "transport": name % "postfix", "store": name % "dovecot",
+                                                          "filter": name % "rspamd", "resolver": values["PLAN_RESOLVER"]}))
+        shutil.copyfile(out / "control-ca" / "ca.pem", binding / "agent-ca.pem")
+        shutil.copyfile(out / "engine-ca" / "ca.pem", binding / "engine-ca.pem")
+        shutil.copyfile(out / "control" / "mail" / "cert.pem", binding / "client-cert.pem")
+        shutil.copyfile(out / "control" / "mail" / "key.pem", binding / "client-key.pem")
     (out / "dkim").mkdir(parents=True, exist_ok=True)
     wanted = [(out / "dkim", pair.split(":")[1]) for pair in filter(None, values["PLAN_DKIM"].split(","))]
     # The peer signs its own mail, so that the filter has a signature to verify (owner decision 12).
@@ -452,6 +461,8 @@ def isolation(network_path, queries_path, zone_path):
             errors.append("%s publishes a port: %s %s" % (name, host.get("PortBindings"), published))
         if sorted(settings.get("Networks") or {}) != [network["Name"]] or host.get("NetworkMode") != network["Name"]:
             errors.append("%s is on %s, not only on %s" % (name, sorted(settings.get("Networks") or {}), network["Name"]))
+    subnets = [given.get("Subnet") for given in (network.get("IPAM") or {}).get("Config") or []]
+    own = REVERSE_SECOND if subnets == ["198.51.100.0/24"] else REVERSE
     answered, outside, probes, reverse = {}, [], 0, 0
     for line in pathlib.Path(queries_path).read_text().splitlines():
         entry = json.loads(line)
@@ -460,7 +471,7 @@ def isolation(network_path, queries_path, zone_path):
             answered[entry["rcode"]] = answered.get(entry["rcode"], 0) + 1
         elif name == PROBE and entry["rcode"] == "REFUSED" and not entry["answers"]:
             probes += 1   # the smoke case that shows the resolver refuses a name outside its zones
-        elif REVERSE.match(name) and entry["rcode"] == "REFUSED" and not entry["answers"]:
+        elif own.match(name) and entry["rcode"] == "REFUSED" and not entry["answers"]:
             reverse += 1
         else:
             outside.append("%s %s from %s (%s)" % (entry["type"], name, entry["from"], entry["rcode"]))
@@ -711,6 +722,7 @@ if __name__ == "__main__":
     commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "empty": (empty, 1), "leaks": (leaks, 3), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2), "profile-k3s": (profile_k3s, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
     commands["zone"] = (zone, 6 if len(arguments) == 6 else 5)
+    commands["keys"] = (keys, 3 if len(arguments) == 3 else 2)
     if command not in commands or len(arguments) != commands[command][1]:
         sys.exit("usage:" + __doc__.split("\n\n")[1])
     commands[command][0](*arguments)

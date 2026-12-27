@@ -146,6 +146,26 @@ to 8 minutes more and had not run when this was written):
   other, as the jobs `engine` (`bash tests/engine-a.sh`) and `engine-k3s` (`bash tests/engine-a.sh --helm-only`);
   together they run what `--helm` runs in one.
 
+## A second installation: a domain moves
+
+`bash tests/engine-a.sh --moves-only` runs [moves.sh](moves.sh) (E-25, E-30 to E-33, and E-24 between two installations of
+Engine A); in CI it is the job `engine-moves`. The second installation is another run of `harness.sh up` with an ID and a
+state directory of its own and `ENGINE_A_NETWORK=198.51.100`: another internal network (198.51.100.0/24, also reserved
+for documentation), other volumes, names, keys, resolver, registry and peer. Its first revision is the first
+installation's with the addresses replaced (`revise.py make BASE OUT second`). The two networks do not reach each
+other. `harness.sh move TEST...` runs a live case of [live/moves.rs](../../src/engine/a/live/moves.rs) in one container that is on both, as
+Mail would be, with a binding of each that names the workloads by their containers.
+
+- `conformance`: the transcripts of [tests/engine/conformance](../engine/conformance/conformance.py) against both installations.
+- `move`: a steady sender and a member at work, Mail killed at every point of every step, the target's store and
+  transport killed, and the way back.
+- `planted`: one difference in the target's store for each compared item, made between the last copy and the comparison.
+- `queue`: recipients that wait at the hold, two whose answer was lost, and one queue identifier for two deliveries.
+  The peer keeps a message for a `silent-` recipient and closes the connection in the place of its answer, once for
+  each subject; it puts off `carry-` and `again-` recipients until the runner lets them in.
+
+`ENGINE_A_MOVES="move"` chooses cases.
+
 ## Helm
 
 `tests/signed/k3s.sh` already runs a local K3s, so there is a Helm leg, with the same K3s image: [helm.sh](helm.sh). The

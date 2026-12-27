@@ -13,7 +13,7 @@
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
-#              backup | restore | control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
+#              backup | restore | control | mail TEST... [NAME=value...] | move TEST... [NAME=value...] | staged [AT_LEAST] |
 #              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
 #              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
 #              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
@@ -33,7 +33,11 @@ registry_image=registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d920
 platform=linux/amd64
 # The test network's addresses are from the range reserved for documentation (192.0.2.0/24), which is routed nowhere.
 # The resolver's address is the one a revision names for the filter.
-subnet=192.0.2.0/24 resolver=192.0.2.53 peer_address=192.0.2.25 mail_address=192.0.2.40
+# A second installation beside it (the cases that move a domain, E-25 and E-30 to E-33) is another run of "up" with
+# ENGINE_A_NETWORK=198.51.100, the next range for documentation, and with an ID, a state directory and a revision of its own.
+network=${ENGINE_A_NETWORK:-192.0.2}
+[ "$network" = 192.0.2 ] || [ "$network" = 198.51.100 ] || { echo "FAIL the harness only uses the documentation ranges 192.0.2 and 198.51.100" >&2; exit 2; }
+subnet=$network.0/24 resolver=$network.53 peer_address=$network.25 mail_address=$network.40
 net=${id}_engine registry=$id-registry dns=$id-dns peer=$id-peer database=$id-db keeper=$id-keeper
 built=$registry:5000/postfix built_agent=$registry:5000/agent
 # The PostgreSQL of the live cases, the one of tests/run.sh. Synthetic data; it leaves with the run.
@@ -138,7 +142,7 @@ case ${1:-} in
     cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
     # So do the other synthetic domains the live cases and the contract fixtures name: senders that publish nothing,
     # and domains that Mail hosts only during a case. A name outside every zone would fail the isolation check.
-    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test checker-refused.test ledger-full.test owed.test server-list.test organization-list.test member-list.test restore.test restore-second.test \
+    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test checker-refused.test ledger-full.test move.test plant.test carry.test stays.test owed.test server-list.test organization-list.test member-list.test restore.test restore-second.test \
       bucher.test notspammer.test other.test spammer.test strasse.test xn--bcher-kva.test xn--notbcher-95a.test xn--r8jz45g.test xn--strae-oqa.test; do   # the second line: the match table of blocked senders
       grep -qF -- "@$extra" "$state/senders.txt" || echo "someone@$extra" >>"$state/senders.txt"
     done
@@ -151,7 +155,7 @@ case ${1:-} in
       python -I -B /mail/tests/engine-a/tool.py links /mail /input
     [ "$PLAN_RESOLVER" = "$resolver" ] || fail "the revision names the resolver $PLAN_RESOLVER; the test resolver is at $resolver"
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" -v "$state/secrets:/out" "$python" \
-      python -I -B /mail/tests/engine-a/tool.py keys /input /out
+      python -I -B /mail/tests/engine-a/tool.py keys /input /out "$id"
 
     # One internal network. It carries the labels Compose gives its own networks, so that Compose joins the workloads
     # to it as the network "engine" of the generated definition; made here only to give it fixed synthetic addresses.
@@ -488,7 +492,10 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
     # The keeper renews again once the places are free.
     ready
     ;;
-  mail)
+  mail | move)
+    # "move": cases that move a domain between this installation and a second one (ENGINE_A_SECOND_ID and
+    # ENGINE_A_SECOND_STATE, started with ENGINE_A_NETWORK=198.51.100). The container of the cases is on both test
+    # networks, which stay apart from each other: no workload of the one reaches the other. The keepers of both stop.
     # Live cases of Mail's own code (src/engine/a/live.rs) against the running engine: the unit-test binary of the Dockerfile's stage engine-a-live,
     # in one container on the test network at the address the resolver lists as a sender of the peer, with the
     # run's binding (operator configuration: names, authorities, Mail's certificate) and a PostgreSQL of the run.
@@ -515,13 +522,25 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
     # Mail renews the leases itself in a live case. The keeper stands in for it again afterwards, and the engine is
     # waited for, whatever the case left.
     "$0" keeper stop
-    code=0
-    docker run --rm --name "$id-mail" --network "$net" --ip "$mail_address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
-      --read-only --tmpfs /tmp:size=64m -v "$state/secrets/binding:/binding:ro" -v "$state/peer:/peer:ro" -v "$state/out/live:/out" \
+    code=0 binding=binding second=()
+    if [ "$1" = move ]; then
+      second_id=${ENGINE_A_SECOND_ID:?the second installation} second_state=${ENGINE_A_SECOND_STATE:?the state of the second installation}
+      [[ $second_id =~ ^mail-engine-a-test-[a-z0-9]+$ ]] && [ "$second_id" != "$id" ] || fail "the second installation needs a name of its own"
+      other() { env ENGINE_A_ID="$second_id" ENGINE_A_STATE="$second_state" ENGINE_A_NETWORK=198.51.100 bash "$0" "$@"; }
+      other keeper stop
+      binding=binding-by-container
+      second=(-v "$second_state/secrets/$binding:/second:ro" -v "$second_state/peer:/second-peer:ro" -e FP_ENGINE_A_SECOND_BINDING=/second -e FP_ENGINE_A_SECOND_PEER=/second-peer)
+    fi
+    docker create --name "$id-mail" --network "$net" --ip "$mail_address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true "${second[@]}" \
+      --read-only --tmpfs /tmp:size=64m -v "$state/secrets/$binding:/binding:ro" -v "$state/peer:/peer:ro" -v "$state/out/live:/out" \
       -e FP_ENGINE_A_BINDING=/binding -e FP_ENGINE_A_PEER=/peer -e FP_ENGINE_A_OUT=/out \
       -e FP_ENGINE_A_DATABASE_URL=postgres://postgres:synthetic-live-database@db/fp_mail "${settings[@]}" \
-      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}" || code=$?
+      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}" >/dev/null
+    [ "$1" = mail ] || docker network connect --ip 198.51.100.40 "${second_id}_engine" "$id-mail"
+    docker start -a "$id-mail" || code=$?
+    docker rm -f "$id-mail" >/dev/null 2>&1 || true
     "$0" keeper start
+    if [ "$1" = move ]; then other keeper start; [ "$code" != 0 ] || other ready; fi
     [ "$code" = 0 ] || exit "$code"
     ready
     ;;

@@ -32,7 +32,7 @@ client_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 client_tls.check_hostname = False              # the engine's certificate is a run-time test certificate
 client_tls.verify_mode = ssl.CERT_NONE
 client_tls.minimum_version = ssl.TLSVersion.TLSv1_2
-lock, counter = threading.Lock(), [0]
+lock, counter, silenced = threading.Lock(), [0], set()
 
 
 def write_json(path, value):
@@ -77,8 +77,8 @@ class Session(socketserver.StreamRequestHandler):
                 recipient = text.split(":", 1)[1].split()[0].strip("<>").lower() if ":" in text else ""
                 if sender is None:
                     self.say("503 MAIL first")
-                elif recipient.startswith("later-") and not os.path.exists(os.path.join(directory, "accepts-later")):
-                    # Put off until the runner lets it in (the request peer-accepts-later, E-22).
+                elif recipient.startswith(("later-", "carry-", "again-")) and not os.path.exists(os.path.join(directory, "accepts-" + recipient.split("-")[0])):
+                    # Put off until the runner lets it in (the requests peer-accepts-later, E-22, peer-accepts-carry and peer-accepts-again, E-33).
                     self.say("451 4.3.0 the synthetic peer takes this recipient later")
                 elif recipient.endswith("@" + DOMAIN):
                     recipients.append(recipient)
@@ -106,7 +106,13 @@ class Session(socketserver.StreamRequestHandler):
                 subject = next((l.split(b":", 1)[1].strip().decode("latin1") for l in data.split(b"\r\n") if l.lower().startswith(b"subject:")), "")
                 write_json(os.path.join(directory, "received", "%d.json" % number), {
                     "sender": sender, "recipients": recipients, "subject": subject, "tls": self.connection.version() if tls else None,
-                    "from_address": self.client_address[0], "dkim": dkim.verify(data, resolver)})
+                    "from_address": self.client_address[0], "dkim": dkim.verify(data, resolver),
+                    "delivery": next((l.split(b":", 1)[1].strip().decode("latin1") for l in data.split(b"\r\n\r\n")[0].split(b"\r\n") if l.lower().startswith(b"x-fp-delivery-id:")), "")})
+                if any(recipient.startswith("silent-") for recipient in recipients) and subject not in silenced and not os.path.exists(os.path.join(directory, "accepts-silent")):
+                    # The message is kept and nobody is told: the connection ends in the place of the reply. Once for
+                    # each subject, so that a second attempt would be answered (E-33).
+                    silenced.add(subject)
+                    return
                 self.say("250 2.0.0 kept as %d" % number)
                 sender, recipients = None, []
             elif verb == "RSET":
