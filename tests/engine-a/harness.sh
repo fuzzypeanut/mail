@@ -561,10 +561,19 @@ for found in sorted(pathlib.Path("/volume/revisions").iterdir()):
       | grep -E '^(ERROR|FAIL|PASS)' || fail "the allow-list reader refused a staged revision"
     echo "PASS $count revisions that the agents staged, read from the three revision volumes, set and name only identifiers on the allow-list (E-4)"
     ;;
+  leaks)
+    # E-6, the log lines: every line the three workloads (the agent and its program) and Mail's live cases wrote since
+    # the run began, searched for the credentials, the hashes and the private keys of the run.
+    rm -rf "$state/out/logs"; mkdir -p "$state/out/logs"
+    for program in postfix dovecot rspamd; do docker logs "$(workload "$program")" >"$state/out/logs/$program.log" 2>&1; done
+    for file in "$state/out"/live-*.txt; do [ -s "$file" ] && cp "$file" "$state/out/logs/"; done
+    cp "${ENGINE_A_ACCOUNTS:?the accounts file of the run}" "$state/accounts-searched.txt"
+    helper leaks /work/out/logs /work/accounts-searched.txt /work/secrets
+    ;;
   logs)
     for c in "$(workload postfix)" "$(workload dovecot)" "$(workload rspamd)" "$id-agent-1" "$keeper" "$peer" "$dns" "$registry"; do
       echo "--- $c"; docker logs --tail "${2:-60}" "$c" 2>&1 || true
     done
     ;;
-  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|relayed NAME|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
+  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|relayed NAME|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|leaks|logs [LINES]" >&2; exit 2 ;;
 esac

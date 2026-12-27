@@ -3286,11 +3286,15 @@ async fn probe_mailbox(engine: &EngineA, organization: &str, domain: &str, addre
     mailbox
 }
 type Changing = Pin<Box<dyn Future<Output = Result<Change, Refusal>> + Send>>;
-/// The change under test: the sender is put on the blocked list of one level, which replaces the list before.
+/// What the probe calls a setting: the spam sensitivity, or the blocked senders of a level.
+fn probed_setting(level: &str) -> String { if level == "sensitivity" { "the spam sensitivity".to_owned() } else { format!("blocked senders, {level}") } }
+/// The change under test: the sender is put on the blocked list of one level, which replaces the list before. Or the
+/// sensitivity goes from low to medium, for a sender whose mail is spam at medium and not at low (doubtful.test, 6).
 fn blocking(engine: &Arc<EngineA>, level: &'static str, organization: &'static str, mailbox: MailboxId, sender: &str) -> Changing {
     let (engine, entries) = (engine.clone(), vec![Entry::parse(sender).expect("an entry")]);
     Box::pin(async move {
         match level {
+            "sensitivity" => { let who = ServerChecked::synthetic(Uuid::new_v4()); engine.spam_sensitivity_set(&who, Sensitivity::Medium).await }
             "server" => { let who = ServerChecked::synthetic(Uuid::new_v4()); engine.blocked_senders_set(Blocked::Server(&who), &entries).await }
             "organization" => { let who = checked(organization); engine.blocked_senders_set(Blocked::Organization(&who), &entries).await }
             _ => { let who = checked(organization); engine.blocked_senders_set(Blocked::Personal(&who, mailbox), &entries).await }
@@ -3308,7 +3312,7 @@ fn blocking(engine: &Arc<EngineA>, level: &'static str, organization: &'static s
 /// and how often its lease lapsed, what the probe got while that lasted, and messages that are in a folder twice
 /// (the open copies of piece 8c-5, when a store is stopped inside a delivery).
 async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&'static str>, sender: &str, address: &str, secret: &Credential, change: Changing) -> Value {
-    let case = format!("blocked senders of the {level}, {}", cut.map_or("an undisturbed rollout".to_owned(), |part| format!("the rollout stopped by cutting off the {part}")));
+    let case = format!("{}, {}", probed_setting(level), cut.map_or("an undisturbed rollout".to_owned(), |part| format!("the rollout stopped by cutting off the {part}")));
     let server = ServerChecked::synthetic(Uuid::new_v4());
     prepared(engine).await;
     let (watch, probe) = (program_watch(engine), mail_probe(engine, sender, address));
@@ -3437,16 +3441,16 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     };
     assert!(let_through.iter().any(|at| *at < requested), "{case}: the probe shows nothing, because no mail of the sender reached the inbox before the change");
     let late = let_through.iter().copied().filter(|at| *at > requested + BOUND).reduce(f64::max);
-    assert!(late.is_none(), "{case}: mail of the blocked sender that the transport took {:.2} s after the request is in the inbox", late.unwrap_or(requested) - requested);
+    assert!(late.is_none(), "{case}: mail of the sender that the transport took {:.2} s after the request is in the inbox", late.unwrap_or(requested) - requested);
     assert_eq!(nowhere, 0, "{case}: {nowhere} messages that the transport took are in neither folder");
     assert_eq!(in_both, 0, "{case}: {in_both} messages are in the inbox and in Junk, filed under both values of the setting");
     let asked_late = seen.iter().filter(|(at, _, _)| *at > requested + BOUND && *at <= window).count();
     assert!(asked_late > 0, "{case}: nothing was asked later than 5 seconds after the request");
     let first_in_junk = junk.iter().copied().filter(|at| *at > requested).reduce(f64::min);
-    assert!(first_in_junk.is_some(), "{case}: no mail of the blocked sender was filed in Junk after the request, so the new value was never seen at work; programs that are stopped do not show it (the programs: {programs})");
+    assert!(first_in_junk.is_some(), "{case}: no mail of the sender was filed in Junk after the request, so the new value was never seen at work; programs that are stopped do not show it (the programs: {programs})");
     let shown_in_the_window = junk.iter().any(|at| *at > requested + BOUND && *at <= window) && !outage_in_the_window;
-    if cut.is_none() { assert!(junk.iter().any(|at| *at > requested + BOUND && *at <= window), "{case}: between 5 and 10 seconds after the request no mail of the blocked sender was filed in Junk (the programs: {programs})"); }
-    json!({"setting": format!("blocked senders, {level}"), "situation": cut.map_or("undisturbed".to_owned(), |part| format!("stopped by cutting off the {part}")), "revision": revision,
+    if cut.is_none() { assert!(junk.iter().any(|at| *at > requested + BOUND && *at <= window), "{case}: between 5 and 10 seconds after the request no mail of the sender was filed in Junk (the programs: {programs})"); }
+    json!({"setting": probed_setting(level), "situation": cut.map_or("undisturbed".to_owned(), |part| format!("stopped by cutting off the {part}")), "revision": revision,
         "lastInTheInboxMsAfterTheRequest": inbox.iter().copied().filter(|at| *at > requested).reduce(f64::max).map(|at| ms(at - requested)),
         "lastInTheInboxAcknowledgedMsAfterTheRequest": let_through.iter().copied().filter(|at| *at > requested).reduce(f64::max).map(|at| ms(at - requested)),
         "firstInJunkMsAfterTheRequest": first_in_junk.map(|at| ms(at - requested)), "inForceMs": in_force_after.map(ms),
@@ -3458,7 +3462,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         "takenByTheTransportWhileTheRolloutWasPartial": healed.map(|back| taken.iter().filter(|(at, _)| *at > requested && *at <= back).count()), "ofThoseInNoFolder": nowhere})
 }
 
-/// E-8, an undisturbed rollout: for the blocked senders of each level, mail of the sender is handed over every 200 ms
+/// E-8, an undisturbed rollout: for the blocked senders of each level and for the spam sensitivity, mail of the sender is handed over every 200 ms
 /// from before the change until 10 seconds after it. None that the transport took later than 5 seconds after the
 /// request is in the inbox, and between 5 and 10 seconds after it the sender's mail is filed in Junk. Whether a
 /// program was stopped meanwhile is reported apart, and such a stop is not what passes the case.
@@ -3474,6 +3478,10 @@ async fn a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an
         let sender = format!("probe-{level}-whole@peer.test");
         cases.push(setting_probe(&engine, level, None, &sender, address, &secret, blocking(&engine, level, "org-e8-whole", mailbox, &sender)).await);
     }
+    // The sensitivity, which the filter alone enforces: at low the sender's mail reaches the inbox, at medium it is spam.
+    assert_eq!(engine.spam_sensitivity_set(&ServerChecked::synthetic(Uuid::new_v4()), Sensitivity::Low).await.expect("the sensitivity is lowered").state, RevisionState::Active);
+    let sender = "probe-sensitivity@doubtful.test";
+    cases.push(setting_probe(&engine, "sensitivity", None, sender, address, &secret, blocking(&engine, "sensitivity", "org-e8-whole", mailbox, sender)).await);
     keeping.abort();
     result("e8-undisturbed", &json!(cases));
 }
@@ -3503,6 +3511,69 @@ async fn a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the
     }
     keeping.abort();
     result("e8-partial", &json!(cases));
+}
+
+/// E-13: the match table of blocked senders (PRD 0067, B-1) at a hosted mailbox. One revision holds a mailbox for every
+/// entry of the table, with that entry as the member's whole list; every message of the table goes through the
+/// transport and the filter to the mailbox of its entry. It is in Junk with the keyword of the personal level exactly
+/// when Mail's own matching, which files mail of an external account, blocks the sender; where the table names a
+/// difference, the engine must do what the table says. Then the rest of the row's list: a message with two From
+/// addresses is filed when either is on the list, and is not when neither is (B-2). The levels are the smoke case
+/// "blocked-senders-are-filed-by-each-recipients-lists". The sensitivity is low, because the filter can look up nothing
+/// for most of the table's domains, which counts as a failed check (8 of 10): only the lists file here.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailbox() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    let table: Vec<Value> = serde_json::from_str(include_str!("../../../tests/engine/render-fixtures/blocked-matching/cases.json")).expect("the match table");
+    let mut messages: Vec<(String, String, bool, bool)> = Vec::new(); // entry, From field, blocked by Mail, filed by the engine
+    for case in &table {
+        let stored = crate::blocking::entry(case["entry"].as_str().expect("an entry")).expect("an entry as Mail stores it");
+        let sender = case["sender"].as_str().expect("a sender");
+        let blocked = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([sender]).is_empty();
+        messages.push((stored, format!("<{sender}>"), blocked, match case.get("engine").and_then(Value::as_str) { None => blocked, Some(does) => does == "files" }));
+    }
+    for (first, second, blocked) in [("friend@peer.test", "a@spammer.test", true), ("a@spammer.test", "friend@peer.test", true), ("friend@peer.test", "other@peer.test", false)] {
+        let mail = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec!["spammer.test".to_owned()]).blocking([first, second]).is_empty();
+        assert_eq!(mail, blocked, "Mail's own answer for {first} and {second}");
+        messages.push(("spammer.test".to_owned(), format!("<{first}>, <{second}>"), blocked, blocked));
+    }
+    let entries: Vec<String> = messages.iter().map(|(entry, ..)| entry.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let secret = Credential::from("synthetic-match-credential");
+    let hash = hosting::credential_hash(CredentialId(Uuid::new_v4()), &secret).await.expect("a hash");
+    let credential = render::CredentialHash::parse(&format!("{{{}}}{hash}", render::CredentialHash::SCHEME)).expect("a credential hash");
+    let address = |entry: &str| format!("match{:03}@match.test", entries.iter().position(|known| known == entry).expect("an entry of the table"));
+    let mailboxes = entries.iter().enumerate().map(|(number, entry)| render::HostedMailbox { id: MailboxId(Uuid::from_u128(0x3a7c_0000 + number as u128)), address: Address::parse(&address(entry)).expect("an address"),
+        enabled: true, credential: Some(credential.clone()), blocked: vec![Entry::parse(entry).expect("an entry")] }).collect();
+    let revision = render::render(&Settings { deployment: Deployment { ..engine.binding.deployment.clone() }, limits: generous(), sensitivity: Sensitivity::Low, blocked: Vec::new(), organizations: vec![render::Organization {
+        id: render::OrganizationId::parse("org-match").expect("an organization"), blocked: Vec::new(),
+        domains: vec![render::HostedDomain { domain: Domain::parse("match.test").expect("a domain"), state: render::DomainState::Active, dkim: None }], mailboxes }] }).expect("renders");
+    let number = next(&engine.binding).await;
+    assert_eq!(engine.binding.apply(number, &revision).await, Applied::Active);
+    let mut sent = Vec::new();
+    for (entry, from, blocked, files) in &messages {
+        let (token, receipt) = engine.hand_over(None, Some("sender@peer.test"), &[address(entry)], &message(from, "Match table")).await.unwrap_or_else(|refusal| panic!("mail from {from} was not taken: {refusal:?}"));
+        assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "mail from {from}");
+        sent.push((token, entry, from, *blocked, *files));
+    }
+    let (mut wrong, mut junk, mut differences) = (Vec::new(), 0, 0);
+    for entry in &entries {
+        let mut imap = signed_in(&engine, &address(entry), &secret).await.expect("the credential signs in");
+        for (token, _, from, blocked, files) in sent.iter().filter(|(_, of, ..)| *of == entry) {
+            let waited = Instant::now();
+            let found = loop {
+                if let Some(found) = imap.find(&token.to_string()).await.expect("the store answers") { break found }
+                assert!(waited.elapsed() < Duration::from_secs(120), "mail from {from} for the list [{entry}] is in neither folder");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            let (in_junk, marked) = (found.folder == Folder::Junk, found.keywords.iter().any(|keyword| keyword == "$fp_blocked_personal"));
+            if in_junk != *files || marked != *files || found.keywords.iter().any(|keyword| keyword == "$fp_spam") { wrong.push(format!("[{entry}] {from}: expected {}, found in {:?} with {:?}", if *files { "Junk" } else { "the inbox" }, found.folder, found.keywords)) }
+            junk += usize::from(in_junk);
+            differences += usize::from(files != blocked);
+        }
+    }
+    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "twoFromAddresses": 3, "wrong": wrong}));
+    assert!(wrong.is_empty(), "the hosted mailbox does not answer as the match table says: {wrong:#?}");
 }
 
 /// Every program's lease was renewed by this adapter, waited for.

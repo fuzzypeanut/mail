@@ -39,6 +39,11 @@ workload's revision volume, writing the test resolver's zone, and comparing what
                            STATUS_DIRECTORY/PROGRAM.status, .mountinfo (the pod's /proc/1) and .processes ("UID COMMAND"
                            of every process of the pod's container, read by the node), and fails unless the pods as
                            admitted and as they run are the recorded profile, with the listed exceptions and no other
+  leaks LOGS ACCOUNTS SECRETS
+                           reads every file of the directory LOGS (the logs of a run's workloads and of Mail's cases)
+                           and fails when one holds a credential of ACCOUNTS or of a live case, as it is or in the
+                           base64 of a sign-in, a credential's hash, or a line of a private key of SECRETS. It fails
+                           too when a log is empty or no log names an account: a search of nothing shows nothing.
 
 Standard library only. Synthetic .test names only.
 """
@@ -57,6 +62,7 @@ TLS_KEY, TLS_CERTIFICATE, DKIM_KEYS = "/secrets/tls/key.pem", "/secrets/tls/cert
 # Pigeonhole gives the directories it makes the mode of the script it runs.
 FILE_MODES = {"postfix": 0o644, "dovecot": 0o640, "rspamd": 0o640}
 PEER, FORGED = "peer.test", "forged.test"
+DOUBTFUL = "doubtful.test"   # it says nothing about who sends for it, and its policy is to quarantine: 6 in Mail's score table
 UNREACHABLE = "unreachable.test"   # a zone whose name servers do not answer: the test resolver fails every query for it
 PEER_SELECTOR = "peer-test-2026"
 PROBE = "leak-probe.invalid"
@@ -119,7 +125,7 @@ def plan(revision):
     for domain, selector, path in keys:
         if not DOMAIN.match(domain) or not KEY_NAME.match(selector) or path != "%s/%s.key" % (DKIM_KEYS, selector):
             fail("the DKIM key of %s must be named by its selector and read from %s/SELECTOR.key" % (domain, DKIM_KEYS))
-    if set(domains) & {PEER, FORGED, UNREACHABLE} or any(d.endswith("." + z) for d in domains for z in (PEER, FORGED, UNREACHABLE)):
+    if set(domains) & {PEER, FORGED, DOUBTFUL, UNREACHABLE} or any(d.endswith("." + z) for d in domains for z in (PEER, FORGED, DOUBTFUL, UNREACHABLE)):
         fail("the revision hosts a domain the harness keeps for the synthetic peer")
     print("PLAN_HOSTNAME=%s" % hostname.group(1))
     print("PLAN_DOMAINS=%s" % ",".join(domains))
@@ -318,7 +324,9 @@ def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=
                "mx.peer.test": {"A": [peer_address], "TXT": ["v=spf1 %s -all" % senders]},
                "_dmarc." + PEER: {"TXT": ["v=DMARC1; p=reject"]},
                "%s._domainkey.%s" % (PEER_SELECTOR, PEER): {"TXT": [key(pathlib.Path(secrets, "peer", PEER_SELECTOR + ".pub.der"))]},
-               FORGED: {"TXT": ["v=spf1 -all"]}, "_dmarc." + FORGED: {"TXT": ["v=DMARC1; p=reject"]}}
+               FORGED: {"TXT": ["v=spf1 -all"]}, "_dmarc." + FORGED: {"TXT": ["v=DMARC1; p=reject"]},
+               # doubtful.test: spam at medium sensitivity and not at low, for the live case that changes the sensitivity (E-8).
+               DOUBTFUL: {"TXT": ["v=spf1 ?all"]}, "_dmarc." + DOUBTFUL: {"TXT": ["v=DMARC1; p=quarantine"]}}
     domains = values["PLAN_DOMAINS"].split(",")
     for domain in domains:
         records.setdefault(domain, {})["MX"] = [[10, values["PLAN_HOSTNAME"]]]
@@ -329,7 +337,7 @@ def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=
     for public in sorted(pathlib.Path(secrets, "dkim").glob("*.pub.der")):
         for domain in domains:
             records.setdefault("%s._domainkey.%s" % (public.name[:-len(".pub.der")], domain), {"TXT": [key(public)]})
-    zones = set(domains) | {PEER, FORGED, UNREACHABLE}
+    zones = set(domains) | {PEER, FORGED, DOUBTFUL, UNREACHABLE}
     # The domains of the fixture's blocked senders are zones with no record: they publish nothing, so the filter has
     # nothing against their mail, and what files it is the recipient's lists alone.
     senders, kept = pathlib.Path(plan_path).with_name("senders.txt"), set(zones)
@@ -654,9 +662,53 @@ def profile_k3s(root, status_directory):
           "profile is the two listed exceptions of Postfix and nothing else (PRD 0093 E-23, on K3s)")
 
 
+# The credentials the live cases and the contract fixtures plant (src/engine/a/live.rs, src/engine/fixtures.json).
+PLANTED = re.compile(rb"synthetic-(?:[a-z0-9]+-)*(?:credential|secret|guess)\b")
+
+
+def leaks(logs, accounts, secrets):
+    """E-6 for the log lines. What is found is named by its kind and its place, never by its value."""
+    import base64
+    wanted, addresses = {}, []
+    for line in pathlib.Path(accounts).read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            address, credential, _ = line.split()
+            addresses.append(address.encode())
+            wanted[credential.encode()] = "a credential"
+            wanted[base64.b64encode(("\0%s\0%s" % (address, credential)).encode())] = "a sign-in with its credential"
+    for start in range(3):   # the text at each place it can have in a group of three bytes, without the ends that depend on what is beside it
+        wanted[base64.b64encode(b"x" * start + b"synthetic-credential")[4 if start else 0:-4]] = "a credential in base64"
+    keys = 0
+    for path in sorted(pathlib.Path(secrets).rglob("*")):
+        text = path.read_bytes() if path.is_file() else b""
+        if b"PRIVATE KEY-----" in text:
+            body = [line.strip() for line in text.splitlines() if len(line.strip()) >= 40 and b"-----" not in line]
+            keys += bool(body)
+            # The first line of a key is the same for every key of its kind.
+            for line in body[1:] or body: wanted[line[:40]] = "a line of a private key"
+    if not addresses or not keys:
+        fail("there is no credential or no private key to look for")
+    named, found, size = False, [], 0
+    for path in sorted(pathlib.Path(logs).iterdir()):
+        text = path.read_bytes()
+        size += len(text)
+        if not text.strip(): found.append("%s is empty, so it shows nothing" % path.name)
+        named |= any(address in text for address in addresses)
+        for number, line in enumerate(text.splitlines(), 1):
+            kinds = {kind for value, kind in wanted.items() if value in line}
+            if PLANTED.search(line): kinds.add("a credential of a live case")
+            if b"$argon2" in line.lower(): kinds.add("a credential's hash")
+            if b"PRIVATE KEY" in line: kinds.add("a private key")
+            found += ["%s, line %d, holds %s" % (path.name, number, kind) for kind in sorted(kinds)]
+    if not named: found.append("no log names an account of the run, so the search shows nothing")
+    for one in found[:20]: print("ERROR " + one, file=sys.stderr)
+    if found: fail("%d places in the logs (PRD 0093 E-6)" % len(found))
+    print("SEARCHED %d files, %d bytes, for %d credentials and the lines of %d private keys" % (len(list(pathlib.Path(logs).iterdir())), size, len(addresses), keys))
+
+
 if __name__ == "__main__":
     command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
-    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "empty": (empty, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2), "profile-k3s": (profile_k3s, 2)}
+    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "empty": (empty, 1), "leaks": (leaks, 3), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2), "profile-k3s": (profile_k3s, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
     commands["zone"] = (zone, 6 if len(arguments) == 6 else 5)
     if command not in commands or len(arguments) != commands[command][1]:

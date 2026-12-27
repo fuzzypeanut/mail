@@ -565,8 +565,21 @@ profile() { # the recorded hardening profile against the pods as the cluster adm
 }
 profile | tee -a "$log"
 # The filter taken away: its StatefulSet has no pod. The transport must fail closed, and work again afterwards.
+# As on Compose it is taken in the middle of a message, and the case that sends it asks for the stop and the start.
+rm -f "$state/k3s-run/out"/ask-filter-* "$state/k3s-run/out"/done-filter-*
+smoke the-filter-lost-inside-a-message-defers-it >"$state/out/filter-lost-k3s.txt" 2>&1 &
+inside=$!
+asks() { # what the case beside this asks for; a case that ended without asking has failed
+  while [ ! -e "$state/k3s-run/out/ask-$1" ]; do
+    kill -0 "$inside" 2>/dev/null || { cat "$state/out/filter-lost-k3s.txt" >&2; fail "the case of the filter lost inside a message ended on K3s before it asked for $1"; }
+    sleep 0.1
+  done
+}
+asks filter-stop
 kube -n "$namespace" scale statefulset mail-engine-a-rspamd --replicas=0 >/dev/null
 kube -n "$namespace" wait --for=delete pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
+: >"$state/k3s-run/out/done-filter-stop"
+asks filter-start
 smoke without-the-filter-mail-is-deferred | tee -a "$log"
 # Before the filter starts again: the same admission and hardening check on what Helm renders.
 tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml >/dev/null
@@ -579,6 +592,9 @@ keeper_hosts
 open_to "rspamd does not listen again on K3s" within rspamd 127.0.0.1 11332
 open_to "the transport does not reach the filter again" within postfix rspamd 11332
 open_to "the engine on K3s does not greet the client again" greets
+: >"$state/k3s-run/out/done-filter-start"
+wait "$inside" || { cat "$state/out/filter-lost-k3s.txt" >&2; fail "the case of the filter lost inside a message failed on K3s"; }
+tee -a "$log" <"$state/out/filter-lost-k3s.txt"
 smoke receive-in-each-organization >/dev/null
 settle
 
@@ -850,7 +866,7 @@ cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/ou
 import json, sys
 results = json.load(open("/out/smoke.json"))
 failed = sorted(name for name, result in results.items() if result["result"] != "pass")
-if failed or len(results) != 13: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
+if failed or len(results) != 16: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
 print(len(results))')
 cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 # Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.

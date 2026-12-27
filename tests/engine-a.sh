@@ -75,7 +75,7 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 client() { # a file of tests/engine-a with its arguments, in a client container on the test network
-  docker run --rm --name "$id-client" --network "${id}_engine" ${CLIENT_IP:+--ip "$CLIENT_IP"} ${CLIENT_LIMIT:+-e "TARGET_AUTH_LIMIT=$CLIENT_LIMIT"} --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
+  docker run --rm --name "$id-client${CLIENT_NAME:-}" --network "${id}_engine" ${CLIENT_IP:+--ip "$CLIENT_IP"} ${CLIENT_LIMIT:+-e "TARGET_AUTH_LIMIT=$CLIENT_LIMIT"} --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
     -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B "/harness/$1" "${@:2}"
@@ -186,9 +186,25 @@ left=$(bash "$harness" settle) || fail "the transport still holds $left messages
 echo "PASS nothing is queued after the smoke cases, and nothing for a domain outside the engine (E-18, for the smoke cases only)"
 bash "$harness" profile
 # The filter taken away: the transport must fail closed, and work again when the filter is back.
+# It is taken in the middle of a message that a second client is sending; that case (E-12) asks for the stop and for
+# the start, and the case without a filter runs between the two.
+rm -f "$work/state/out"/ask-filter-* "$work/state/out"/done-filter-*
+CLIENT_NAME=-inside smoke the-filter-lost-inside-a-message-defers-it &
+inside=$!
+asks() { # what the case beside this asks for; a case that ended without asking has failed
+  while [ ! -e "$work/state/out/ask-$1" ]; do
+    kill -0 "$inside" 2>/dev/null || fail "the case of the filter lost inside a message ended before it asked for $1"
+    sleep 0.1
+  done
+}
+asks filter-stop
 bash "$harness" stop filter
+: >"$work/state/out/done-filter-stop"
+asks filter-start   # after what the case holds without the filter, so that one record is written at a time
 smoke without-the-filter-mail-is-deferred
 bash "$harness" start filter
+: >"$work/state/out/done-filter-start"
+wait "$inside" || fail "the case of the filter lost inside a message failed"
 smoke receive-in-each-organization >/dev/null
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the filter came back"
 echo "PASS with the filter back, mail is delivered again and nothing is queued"
@@ -325,8 +341,10 @@ echo "PASS a rollout that reached one program (the filter cut off the test netwo
 # in the hosted run of 72d052c) and with the rollout stopped after the first program for two levels and after the
 # second for the third (three rollouts, about 100 seconds each in that run, in which the third failed). The second case stops every program by the lease while
 # the transport may hold mail it took a moment before, so the queue is flushed while it runs.
+live the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailbox
+echo "PASS the match table of blocked senders gives on a hosted mailbox the answers Mail gives on an external one, but for the differences the table names, and a message with two From addresses is filed when either is blocked: $(value match-table) (E-13; 0067 B-1 and B-2)"
 live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
-echo "PASS a sender newly blocked at the server's, an organization's and a member's level, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
+echo "PASS a sender newly blocked at the server's, an organization's and a member's level, and a sender whose mail became spam when the sensitivity went from low to medium, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
 ( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
@@ -429,6 +447,8 @@ bash "$harness" kill all
 bash "$harness" control
 bash "$harness" profile >/dev/null
 echo "PASS after SIGKILL of all three workloads each agent starts its program again with the revision Mail put in force, and reports it; the hardening profile still holds"
+searched=$(bash "$harness" leaks) || fail "a log of the run holds a secret"
+echo "PASS no log line of the three programs, their agents or Mail's cases in the whole run holds a credential, as it is or in the base64 of a sign-in, a credential's hash or a private key: $searched (E-6, the log lines, Compose)"
 fi   # the cases on Compose
 if [ -n "$helm" ]; then bash tests/engine-a/helm.sh; fi
 # E-20: with the engine taking mail inside the test network, no mail port of the run answers a container outside
@@ -450,7 +470,7 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
 if [ -n "$only" ]; then
-  echo "PASS the Engine A harness, the K3s leg alone: the 13 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+  echo "PASS the Engine A harness, the K3s leg alone: the 16 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
 else
-  echo "PASS the Engine A harness: 13 smoke cases on Compose${helm:+ and the same 13 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
+  echo "PASS the Engine A harness: 16 smoke cases on Compose${helm:+ and the same 16 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
 fi

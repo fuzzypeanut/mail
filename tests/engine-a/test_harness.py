@@ -146,6 +146,28 @@ class Revision(unittest.TestCase):
                 self.plan(plant=plant)
             self.assertIn("holds key material", str(refused.exception), plant)
 
+    def test_a_secret_in_a_log_is_found_and_not_repeated(self):
+        import base64
+        work = pathlib.Path(tempfile.mkdtemp())
+        (work / "logs").mkdir(); (work / "secrets").mkdir()
+        (work / "accounts.txt").write_text("# a comment\nolivia@example.test synthetic-credential-olivia org-first\n")
+        body = [base64.b64encode(bytes([n]) * 48).decode() for n in range(3)]
+        (work / "secrets/key.pem").write_text("-----BEGIN PRIVATE KEY-----\n" + "\n".join(body) + "\n-----END PRIVATE KEY-----\n")
+        def search(line):
+            (work / "logs/store.log").write_text(line + "\n")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+                tool.leaks(work / "logs", work / "accounts.txt", work / "secrets")
+            return said.getvalue()
+        good = "imap-login: Login: user=<olivia@example.test>, method=PLAIN, a synthetic body, synthetic-e8-whole"
+        search(good)
+        signed_in = base64.b64encode(b"\0olivia@example.test\0synthetic-credential-olivia").decode()
+        for number, planted in enumerate(("pass=synthetic-credential-olivia", "AUTH PLAIN " + signed_in, "x" + base64.b64encode(b"ab synthetic-credential-noah").decode(), "x" + base64.b64encode(b"a synthetic-credential-noah").decode(),
+                                          "secret synthetic-e8-whole-credential", "synthetic-wrong-guess", "{ARGON2ID}$argon2id$v=19$m=65536", "-----BEGIN PRIVATE KEY-----", body[1], None, "nobody named")):
+            with self.assertRaises(SystemExit, msg=planted) as refused:
+                search("" if planted is None else planted if planted == "nobody named" else good + " " + planted)
+            self.assertIn("places in the logs", str(refused.exception), number)
+            self.assertNotIn("olivia", str(refused.exception))
+
     def test_the_verdict_of_the_filter_is_read_from_its_log(self):
         line = ("2026-12-25 12:00:00 #1(normal) <abc123>; task; rspamd_task_write_log: id: <smoke-x@peer.test>, qid: <Q1>, ip: 192.0.2.25, "
                 "from: <a@forged.test>, (default: F (add header): [11.00/6.00] [DMARC_POLICY_REJECT(8.00){forged.test;reject;},R_SPF_FAIL(3.00){-all;},R_DKIM_NA(0.00){}]), len: 1\n")
