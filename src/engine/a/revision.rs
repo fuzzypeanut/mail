@@ -26,7 +26,7 @@ pub const ORDER: [Program; 3] = [Program::Dovecot, Program::Rspamd, Program::Pos
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BindingFile { version: u32, hostname: String, transport: String, store: String, filter: String, resolver: IpAddr }
+struct BindingFile { version: u32, hostname: String, transport: String, store: String, filter: String, resolver: IpAddr, #[serde(default)] mail: Option<IpAddr> }
 
 /// The operator's binding of Mail to one Engine A deployment: what the server is called, the names of the three
 /// workloads on the private network, the resolver, and the certificates of the control link. Operator configuration,
@@ -101,7 +101,7 @@ impl Binding {
         anyhow::ensure!(file.version == 1, "the mail engine binding for Engine A has an unknown version");
         let host = |name: &str| Host::parse(name).map_err(|_| wrong());
         let deployment = Deployment { hostname: Domain::parse(&file.hostname).map_err(|_| wrong())?, transport: host(&file.transport)?, store: host(&file.store)?,
-            filter: host(&file.filter)?, resolver: file.resolver };
+            filter: host(&file.filter)?, resolver: file.resolver, mail: file.mail };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let chain = CertificateDer::pem_file_iter(directory.join("client-cert.pem")).map_err(|_| wrong())?.collect::<Result<Vec<_>, _>>().map_err(|_| wrong())?;
         let key = PrivateKeyDer::from_pem_file(directory.join("client-key.pem")).map_err(|_| wrong())?;
@@ -120,7 +120,7 @@ impl Binding {
     pub(super) fn standing(agents: Arc<dyn StandIn>) -> Binding {
         let host = |name: &str| Host::parse(name).expect("a host");
         let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: host("postfix"), store: host("dovecot"), filter: host("rspamd"),
-            resolver: "192.0.2.53".parse().expect("an address") };
+            resolver: "192.0.2.53".parse().expect("an address"), mail: None };
         let nobody = || Arc::new(ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("the protocol versions")
             .with_root_certificates(RootCertStore::empty()).with_no_client_auth());
         let link = Link { transport: "postfix".into(), store: "dovecot".into(), filter: "rspamd".into(), control: nobody(), stand_in: Some(agents) };

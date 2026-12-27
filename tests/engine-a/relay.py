@@ -61,6 +61,7 @@ if HOSTED == SECOND: sys.exit("the two organizations of the accounts file share 
 POSTMASTER = next((a for a in ACCOUNTS if a[0].split("@")[0] == "postmaster"), None)   # only where the fixture makes it a mailbox
 VICTIM = "open-relay-victim"   # the runner looks for this name in the transport's queue and log
 OUT = f"{VICTIM}@{OUTSIDE}"
+INTERNAL = "0a000000-0000-4000-8000-000000000001@mailbox.invalid"   # what the revision renames the first member's address to
 ELSEWHERE = "198.51.100.7"     # an address reserved for documentation, outside every network of a run
 BOUNCES = "elsewhere.test"     # an empty zone of the test resolver (harness.sh up): the claimed sender of the postmaster case
 PER_SESSION = 7                # Postfix slows a session down after 10 errors and ends it after 20
@@ -211,6 +212,8 @@ def without_sign_in():
         ("an outside domain with a trailing dot", f"{OUT}."),
         ("a subdomain of a hosted domain", f"{VICTIM}@{OUTSIDE}.{HOSTED}"),
         ("a mailbox that does not exist in a hosted domain", f"{VICTIM}@{HOSTED}"),
+        ("the internal address of a mailbox (piece 8c-21)", INTERNAL),
+        ("an address of the internal domain that is no mailbox", f"{VICTIM}@mailbox.invalid"),
         ("an outside address with delivery parameters that name a hosted mailbox", OUT, f" NOTIFY=SUCCESS ORCPT=rfc822;{OLIVIA[0]}"),
     ]
     sessions(SMTP, "SMTP", "without a sign-in, every form of the destination", "destination", plain,
@@ -228,6 +231,8 @@ def without_sign_in():
     for what, claimed in senders:
         pairs.append((what + ", to an outside address", claimed, OUT))
         pairs.append((what + ", with the percent sign", claimed, f"{VICTIM}%{OUTSIDE}@{HOSTED}"))
+    # The internal form is nobody's sender, not even to a mailbox that takes mail from anyone.
+    pairs.append(("the internal address of a mailbox as the sender, to a hosted mailbox", INTERNAL, OLIVIA[0]))
     sessions(SMTP, "SMTP", "without a sign-in, every sender an outsider can claim", "sender", plain, pairs)
 
     def encrypted(s):
@@ -353,6 +358,7 @@ def signed_in():
         ("the own name in the other organization's domain", f"{local}@{SECOND}", to),
         ("an address of the other organization's domain that does not exist", f"{VICTIM}@{SECOND}", to),
         ("an outside address as the sender", f"sender@{PEER}", to),
+        ("the internal address of the own mailbox as the sender", INTERNAL, to),
         ("a source-routed sender of the other organization", f"@{HOSTED}:{NOAH[0]}", to)])
     sessions(SUBMISSION, "submission", f"signed in as a member of {ORGANIZATIONS[1]}", "signed in, as someone else", member(NOAH), [
         ("a member of the other organization as the sender", OLIVIA[0], to),
@@ -365,6 +371,7 @@ def signed_in():
         ("signed in, the server's own address as a literal", OLIVIA[0], f"{VICTIM}@[{own}]"),
         ("signed in, the loopback address as a literal", OLIVIA[0], f"{VICTIM}@[127.0.0.1]"),
         ("signed in, the IPv6 loopback address as a literal", OLIVIA[0], f"{VICTIM}@[IPv6:::1]"),
+        ("signed in, the internal address of a mailbox", OLIVIA[0], INTERNAL),
         ("signed in, localhost", OLIVIA[0], f"{VICTIM}@localhost"),
         ("signed in, no domain at all", OLIVIA[0], VICTIM)])
 

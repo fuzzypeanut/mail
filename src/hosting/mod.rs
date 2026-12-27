@@ -509,6 +509,13 @@ fn verified(secret: &Credential, hash: &str) -> bool {
     Argon2::default().verify_password(secret.expose().as_bytes(), &parsed).is_ok()
 }
 
+/// Whether a secret is the one a stored hash was made from, checked off the request's thread. For an engine that
+/// presents to its programs only what Mail's own tables say they hold.
+pub(crate) async fn credential_verified(secret: &Credential, hash: &str) -> bool {
+    let (secret, hash) = (Credential::from(secret.expose()), hash.to_owned());
+    tokio::task::spawn_blocking(move || verified(&secret, &hash)).await.unwrap_or(false)
+}
+
 /// The hash of a new secret, made off the request's thread: 64 MiB and three passes take a moment.
 async fn hash_of(secret: Credential, salt: [u8; 16]) -> Result<(Credential, String), Refused> {
     tokio::task::spawn_blocking(move || hashed(&secret, &salt).map(|hash| (secret, hash))).await.map_err(|_| Refused::Because(Refusal::Unavailable))?

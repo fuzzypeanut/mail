@@ -161,6 +161,27 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: a whole network exempt from the limits by client address",
+   "path": "postfix/main.cf",
+   "find": "smtpd_client_event_limit_exceptions = 192.0.2.40",
+   "replace": "smtpd_client_event_limit_exceptions = 192.0.2.0/24"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: two addresses exempt from the limits by client address",
+   "path": "postfix/main.cf",
+   "find": "smtpd_client_event_limit_exceptions = 192.0.2.40",
+   "replace": "smtpd_client_event_limit_exceptions = 192.0.2.40 192.0.2.25"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the default exemption of the limits by client address",
+   "path": "postfix/main.cf",
+   "find": "smtpd_client_event_limit_exceptions = 192.0.2.40",
+   "replace": "smtpd_client_event_limit_exceptions = $mynetworks"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Postfix: the local class given a way out",
    "path": "postfix/main.cf",
    "find": "local_transport = error:5.1.1 this server has no local mailboxes",

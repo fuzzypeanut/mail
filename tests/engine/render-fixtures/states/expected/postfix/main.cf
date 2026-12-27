@@ -28,6 +28,7 @@ smtpd_client_connection_rate_limit = 10
 smtpd_client_message_rate_limit = 20
 smtpd_client_recipient_rate_limit = 40
 smtpd_client_auth_rate_limit = 3
+smtpd_client_event_limit_exceptions =
 smtpd_recipient_limit = 5
 smtpd_relay_restrictions = reject_unauth_destination
 smtpd_recipient_restrictions = check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, reject_unauth_destination, check_recipient_access texthash:$config_directory/held_recipients, reject_unlisted_recipient

@@ -78,6 +78,12 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     let held = "check_recipient_access texthash:$config_directory/held_recipients";
     // First of all rules, signed in or not: nobody sends from or to the internal form of an address.
     let closed = "check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses";
+    let exempt = match deployment.mail {
+        None => String::new(),
+        Some(address) if address.is_unspecified() || address.is_multicast() => return Err(RenderError::Invalid("the address of Mail")),
+        Some(std::net::IpAddr::V4(address)) => address.to_string(),
+        Some(std::net::IpAddr::V6(address)) => format!("[{address}]"),
+    };
     let mut main = String::new();
     for (name, value) in [
         ("compatibility_level", "3.11".to_owned()),
@@ -125,6 +131,9 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         ("smtpd_client_message_rate_limit", limits.messages_per_minute.to_string()),
         ("smtpd_client_recipient_rate_limit", limits.recipients_per_minute.to_string()),
         ("smtpd_client_auth_rate_limit", limits.sign_ins_per_minute.to_string()),
+        // The limits by client address count every client but Mail's own, which is one address for every member and
+        // counts each account itself. The default would be $mynetworks; here it is that one address or nothing.
+        ("smtpd_client_event_limit_exceptions", exempt),
         ("smtpd_recipient_limit", limits.recipients_per_message.to_string()),
         ("smtpd_relay_restrictions", "reject_unauth_destination".to_owned()),
         ("smtpd_recipient_restrictions", format!("{closed}, reject_unauth_destination, {held}, reject_unlisted_recipient")),

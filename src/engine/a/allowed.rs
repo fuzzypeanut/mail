@@ -188,6 +188,10 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
         table(found, value, Table::Headers);
     } else if name == "transport_maps" {
         table(found, value, Table::Own);
+    } else if name == "smtpd_client_event_limit_exceptions" {
+        // Nothing, or the one address of Mail's own client: never a network, a name, a table or a variable.
+        let one = value.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).map_or_else(|| value.parse::<std::net::Ipv4Addr>().is_ok(), |inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+        if !(value.is_empty() || one) { found.error(place, format!("{name} is not empty or one address: {value:?}")) }
     } else if name == "local_transport" {
         // One fixed refusal: a setting can not turn the local class into a way out.
         if value == NO_LOCAL.0 { found.uses("postfix", "daemon-program", NO_LOCAL.1, place) } else { found.error(place, format!("{name} is not the refusal the template writes: {value:?}")) }

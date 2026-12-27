@@ -69,6 +69,17 @@ SECRET_VALUES = {
 DOVECOT_EXECUTABLE = "/lib64/ld-linux-x86-64.so.2 /dovecot/libexec/dovecot/"
 
 
+def one_address(value):
+    """One IPv4 address, or one IPv6 address in brackets as Postfix writes it in a list."""
+    import ipaddress
+    try:
+        if value.startswith("[") and value.endswith("]"):
+            return isinstance(ipaddress.ip_address(value[1:-1]), ipaddress.IPv6Address)
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv4Address) and re.fullmatch(r"[0-9.]+", value) is not None
+    except ValueError:
+        return False
+
+
 def secret_value(found, product, name, value, where):
     """True when the setting is one that names a key. Any other setting that mentions a key path is an error."""
     pattern = SECRET_VALUES.get((product, name))
@@ -163,6 +174,10 @@ def postfix_value(found, name, value, where, tables):
         tables[table(value)] = "headers"
     elif name == "transport_maps":
         tables[table(value)] = "own"
+    elif name == "smtpd_client_event_limit_exceptions":
+        # Nothing, or the one address of Mail's own client: never a network, a name, a table or a variable.
+        if value and not one_address(value):
+            found.error(where, f"{name} is not empty or one address: {value!r}")
     elif name == "local_transport":
         # One fixed refusal: a setting can not turn the local class into a way out.
         if CLOSED["postfix own address"].get(value) == "error":
