@@ -2707,6 +2707,8 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     }
     let requested;
     let (mut deferred, mut healed, mut completed, mut in_force_after, mut repeated, mut first_taken) = (Vec::new(), None, 0usize, None, 0u32, None);
+    // How long each hand-over of deferred mail took that ended as unavailable, in milliseconds.
+    let mut unavailable: Vec<u64> = Vec::new();
     let revision = match cut {
         None => {
             requested = wall();
@@ -2752,20 +2754,25 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         // The mail Mail deferred is handed over again and delivered: as many as were deferred.
         // A transport that has just been started again, with the probe's sessions beside this one, may not answer the
         // first time (seen in the hosted run of 72d052c: unavailable, once, at the third rollout). A sender tries
-        // again, and so does this: for at most a minute, counted in the result. What is held is unchanged: every
-        // message is taken and filed.
+        // again, and so does this: up to four times for a message, counted in the result. By the number and not by
+        // the clock, because one hand-over can last as long as the adapter gives a session (a minute: hosted run of
+        // 67a0229, a filter that did not answer at the end of the data), and a window of a minute was then over
+        // after the first try. What is held is unchanged: every message is taken and filed.
+        const HAND_OVERS_MOST: u32 = 4;
         for mail in &deferred {
-            let trying = Instant::now();
+            let mut tried = 0;
             let receipt = loop {
-                // Reported as it happens, so that a failure says what each hand-over got and how long it took (the
-                // adapter gives a session a minute, which is also how long this tries). Nothing is held differently.
+                // Reported as it happens, so that a failure says what each hand-over got and how long it took.
+                // Nothing is held differently.
+                tried += 1;
                 let began = Instant::now();
                 let got = engine.receive(mail).await;
-                eprintln!("{case}: hand-over of deferred mail, attempt {} at {} ms after in force was reported: {} after {} ms", repeated + 1, reported.elapsed().as_millis(),
+                if got.as_ref().err() == Some(&Refusal::Unavailable) { unavailable.push(began.elapsed().as_millis() as u64) }
+                eprintln!("{case}: hand-over of deferred mail, attempt {tried} of at most {HAND_OVERS_MOST} at {} ms after in force was reported: {} after {} ms", reported.elapsed().as_millis(),
                     match &got { Ok(receipt) => format!("{:?}", receipt.recipients.iter().map(|recipient| recipient.outcome).collect::<Vec<_>>()), Err(refusal) => format!("{refusal:?}") }, began.elapsed().as_millis());
                 match got {
                     Ok(receipt) => break receipt,
-                    Err(Refusal::Unavailable | Refusal::Deferred) if trying.elapsed() < Duration::from_secs(60) => { repeated += 1; tokio::time::sleep(Duration::from_millis(500)).await }
+                    Err(Refusal::Unavailable | Refusal::Deferred) if tried < HAND_OVERS_MOST => { repeated += 1; tokio::time::sleep(Duration::from_millis(500)).await }
                     Err(refusal) => {
                         let samples = watch.samples.lock().expect("the watch's notes").clone();
                         eprintln!("{case}: the programs since the workload came back, by the watch (stopped, agent not answering, lapses): {}; its last sample: {:?}; the agents now: {:?}",
@@ -2833,7 +2840,8 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         "beforeTheRequest": got(0.0, requested), "withinTheBound": got(requested, requested + BOUND), "fromTheBoundToTenSeconds": got(requested + BOUND, window), "afterwards": got(window, end),
         "programsFromTheRequestToTheEnd": programs, "aProgramWasStoppedOrSilent": outage, "aProgramWasStoppedOrSilentInTheTenSeconds": outage_in_the_window,
         "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice,
-        "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "firstHandOverTakenMsAfterInForceWasReported": first_taken,
+        "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "handOversUnavailableAfterwards": unavailable.len(), "unavailableHandOversTookMs": unavailable,
+        "firstHandOverTakenMsAfterInForceWasReported": first_taken,
         "takenByTheTransportWhileTheRolloutWasPartial": healed.map(|back| taken.iter().filter(|(at, _)| *at > requested && *at <= back).count()), "ofThoseInNoFolder": nowhere})
 }
 
