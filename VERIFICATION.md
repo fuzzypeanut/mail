@@ -613,6 +613,8 @@ Run on this machine, 2026-12-26, on the tree merged with the integration branch 
 
 After that, the guard over the hosting layer's answers was corrected (it read one `impl` of one file; it reads every `impl` of `Hosting` in every file under `src/hosting` now, with a regression): `docker build --target test .` exit 0 (102 passed, 0 failed, 53 ignored; the agent's 16), `bash tests/engine.sh` exit 0, `bash tests/parity.sh --no-reproduce` exit 0, `bash tests/dco.sh` exit 0. The service suite was not run again: the change is one unit test, which it does not run.
 
+The first hosted run of the contract case (pull request 64, `6aeef0e`, job `engine`) failed: three scenarios failed where one is listed. The unreachable engine's scenario passed, and the full ledger's first steps were answered `deferred`. The two new failures were each mail expected in the Inbox and filed in Junk by the filter's score, `ARC_DNSFAIL(8.00){ledger-full.test : query refused;}, R_SPF_DNSFAIL(3.00)`: the harness's resolver had no zone for the sender domains these scenarios introduced. The domains were added to the harness's list (`tests/engine-a/harness.sh`); fixtures' steps and engine unchanged. **Not run again.**
+
 ## Engine A: the lease (PRD 0093, order step 8, piece 8c-3, 2026-12-26)
 
 Provisional and in the harness only. What was built, the defects found on the way, every measured number, the limits and the owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-3". Linux AMD64 only.
