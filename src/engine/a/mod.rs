@@ -278,6 +278,8 @@ impl EngineA {
     pub(crate) fn losses(&self) -> u64 { self.binding.lease.losses() }
     #[cfg(test)]
     pub(crate) fn lost_at(&self) -> Option<std::time::Instant> { self.binding.lease.lost_at() }
+    #[cfg(test)]
+    pub(crate) fn withheld_at(&self) -> Option<std::time::Instant> { self.binding.lease.withheld_at() }
     /// For the live cases: every revision rendered from here on has this text in one of its files replaced, so that
     /// a program's own checker meets a revision it refuses. No value that Mail admits renders one.
     #[cfg(test)]

@@ -62,6 +62,8 @@ struct State {
     losses: u64,
     /// When the last one was given up.
     lost: Option<std::time::Instant>,
+    /// When a withdrawal was last owed with none owed before it.
+    withheld: Option<std::time::Instant>,
     stopped: bool,
 }
 
@@ -76,7 +78,7 @@ fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Prog
 
 impl Lease {
     pub fn new() -> Arc<Lease> {
-        Arc::new(Lease { state: Mutex::new(State { generation: 0, revision: None, owed: BTreeSet::new(), seen: [Held::Unknown; 3], renewed: [None; 3], losses: 0, lost: None, stopped: false }), changed: Arc::new(Notify::new()),
+        Arc::new(Lease { state: Mutex::new(State { generation: 0, revision: None, owed: BTreeSet::new(), seen: [Held::Unknown; 3], renewed: [None; 3], losses: 0, lost: None, withheld: None, stopped: false }), changed: Arc::new(Notify::new()),
             keeping: AtomicBool::new(false) })
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
@@ -115,7 +117,9 @@ impl Lease {
     /// When the last such revision was given up: no renewal was let through later than this until a revision was in force again.
     pub fn lost_at(&self) -> Option<std::time::Instant> { self.state().lost }
     /// A withdrawal of access is asked for.
-    pub fn withhold(&self, key: &str) { self.change(|state| { state.owed.insert(key.to_owned()); }) }
+    pub fn withhold(&self, key: &str) { self.change(|state| { if state.owed.is_empty() { state.withheld = Some(std::time::Instant::now()) } state.owed.insert(key.to_owned()); }) }
+    /// When a withdrawal was last owed with none owed before it: from then on nothing was renewed.
+    pub fn withheld_at(&self) -> Option<std::time::Instant> { self.state().withheld }
     /// It is confirmed, or it was refused for a reason that is not the engine's.
     pub fn release(&self, key: &str) { self.change(|state| { state.owed.remove(key); }) }
     pub fn owed(&self) -> BTreeSet<String> { self.state().owed.clone() }

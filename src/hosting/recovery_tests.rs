@@ -110,13 +110,10 @@ async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes
 
     let before = engine.leases().revision.expect("a revision is renewed before the revocation");
     let asked = Instant::now();
-    let owed = { let engine = engine.clone(); tokio::spawn(async move {
-        while engine.leases().withdrawals_owed == 0 { assert!(asked.elapsed() < Duration::from_secs(60), "the withdrawal was never owed"); tokio::time::sleep(Duration::from_millis(2)).await; }
-        Instant::now()
-    }) };
     let revoked = hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     let confirmed = Instant::now();
-    let owed = owed.await.expect("the withdrawal is owed");
+    // The moment the lease itself recorded: from then on it renewed nothing.
+    let owed = engine.withheld_at().filter(|owed| *owed >= asked).expect("the withdrawal was never owed at the engine");
     engine.stalling(Duration::ZERO);
 
     assert!(owed.duration_since(asked) < Duration::from_secs(1), "the engine was told that the withdrawal is owed {:?} after the request: it waited for the turn", owed.duration_since(asked));
@@ -148,6 +145,123 @@ async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes
     assert_eq!((revisions.target.map(|r| r.revision), revisions.active.map(|r| r.revision)), (Some(5), Some(5)));
     until("every lease is renewed again", Duration::from_secs(10), || renewed(&engine)).await;
     assert!(!agents.signs_in(&user) && agents.signs_in(&format!("noah@{}", second.domain)));
+    engine.release_engine();
+}
+
+/// E-16 is about every withdrawal of access: a credential revoked, a mailbox disabled, a mailbox removed, a domain
+/// disabled. Each is asked through the hosting layer while its own organization has an older change pending that the
+/// engine has not heard of, and while another organization's slow settings update has the turn. Each is committed and
+/// owed at the engine at once, nothing of the revision before is renewed from then on, the engine confirms it inside
+/// the 5 seconds, and the older change is still pending then and is made when it is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn every_withdrawal_of_access_is_owed_at_once_and_asked_before_the_older_change_of_its_organization() {
+    let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+    let kinds = ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"];
+    let mut organizations = Vec::new();
+    for _ in 0..kinds.len() * 2 { organizations.push(organization(&db, "example.test").await); }
+    let engine = Arc::new(agents.engine().confined(&organizations.iter().map(|organization| organization.name.as_str()).collect::<Vec<_>>()));
+    engine.attach(&db);
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    for (number, kind) in kinds.into_iter().enumerate() {
+        let (own, other) = (&organizations[number * 2], &organizations[number * 2 + 1]);
+        let (_, mailbox, issued) = hosted(&hosting, own, "olivia").await;
+        let _ = hosted(&hosting, other, "noah").await;
+        let user = format!("olivia@{}", own.domain);
+        // A removal is of a mailbox whose credentials are revoked and confirmed: what it withdraws is the mailbox.
+        if kind == "a mailbox removed" { assert!(hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.expect("a revocation").confirmed); }
+        until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+        if kind != "a mailbox removed" { agents.open(&user, 2); assert!(agents.signs_in(&user) && agents.sessions(&user) == 2, "{kind}"); }
+
+        // An older change of the same organization, committed and not told to the engine: Mail stopped there.
+        hosting.breaking(Some(Step::AfterIntent));
+        assert!(hosting.blocked_organization_set(&own.who, &["pest@blocked.test".to_owned()]).await.is_err(), "{kind}");
+        hosting.breaking(None);
+        let pending = |db: PgPool, name: String| async move {
+            sqlx::query_scalar::<_, String>("SELECT operation FROM hosting_intent WHERE organization=$1 AND state='pending' ORDER BY revision").bind(name).fetch_all(&db).await.unwrap()
+        };
+        assert_eq!(pending(db.clone(), own.name.clone()).await, ["hosting.blocked.organization.set"], "{kind}");
+        // Another organization's settings update has the turn and the adapter, 12 seconds from being staged.
+        engine.stalling(Duration::from_secs(12));
+        let slow = { let (db, engine, name, actor) = (db.clone(), engine.clone(), other.name.clone(), other.who.actor()); tokio::spawn(async move {
+            let (sealer, who) = (super::sealer(), Admitted::synthetic(&name, actor));
+            Hosting::new(&db, Some(&*engine), &sealer).blocked_organization_set(&who, &["pest@blocked.test".to_owned()]).await
+        }) };
+        until("the slow change holds the adapter", Duration::from_secs(20), || engine.held()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(engine.held() && !slow.is_finished(), "{kind}: the settings update does not hold the adapter");
+
+        let before = engine.leases().revision.expect("a revision is renewed before the withdrawal");
+        let asked = Instant::now();
+        let answered = match kind {
+            "a credential revoked" => hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.map(|revoked| revoked.confirmed),
+            "a mailbox disabled" => hosting.mailbox_disable(&own.who, mailbox.0).await.map(|changed| changed.state == RevisionState::Active),
+            "a mailbox removed" => hosting.mailbox_remove(&own.who, mailbox.0).await.map(|changed| changed.state == RevisionState::Active),
+            _ => hosting.domain_disable(&own.who, &own.domain).await.map(|changed| changed.state == RevisionState::Active),
+        };
+        let confirmed = Instant::now();
+        // The moment the lease itself recorded: from then on it renewed nothing.
+        let owed = engine.withheld_at().filter(|owed| *owed >= asked).unwrap_or_else(|| panic!("{kind}: the withdrawal was never owed at the engine"));
+        engine.stalling(Duration::ZERO);
+
+        assert!(owed.duration_since(asked) < Duration::from_secs(1), "{kind}: the engine was told that the withdrawal is owed {:?} after the request: it waited", owed.duration_since(asked));
+        assert_eq!(answered, Ok(true), "{kind}: the engine did not confirm the withdrawal while the organization had an older change pending and a slow change had the turn");
+        assert!(confirmed.duration_since(asked) < Duration::from_secs(5), "{kind}: confirmed {:?} after the request", confirmed.duration_since(asked));
+        assert!(!agents.signs_in(&user), "{kind}: the store still takes the member's sign-in");
+        assert_eq!(agents.sessions(&user), 0, "{kind}: a session of the member is still open");
+        for program in Program::ALL {
+            let later: Vec<_> = agents.asked(program).into_iter().filter(|asked| asked.verb == "renew" && asked.revision == before && asked.at > owed).collect();
+            assert!(later.is_empty(), "{kind}: {program:?} was sent a renewal of the revision before the withdrawal after it was owed: {later:?}");
+        }
+        // The older change was not told before the withdrawal, and is not lost: it is pending, and made when asked again.
+        assert_eq!(pending(db.clone(), own.name.clone()).await, ["hosting.blocked.organization.set"], "{kind}: the older change");
+        assert_eq!(slow.await.expect("the slow change ends").map(|changed| changed.state), Ok(RevisionState::Pending), "{kind}: the slow change gave way");
+        assert_eq!(engine.leases().withdrawals_owed, 0, "{kind}");
+        for organization in [own, other] {
+            assert_eq!(hosting.reconcile_of(&organization.name).await, Ok(Reconciled { organizations: 1, remaining: 0 }), "{kind}");
+            assert!(pending(db.clone(), organization.name.clone()).await.is_empty(), "{kind}");
+            let revisions = hosting.revisions_confirm(&organization.who).await.unwrap();
+            assert_eq!(revisions.active.map(|r| r.revision), revisions.target.map(|r| r.revision), "{kind}: a revision of Mail is not in force after the changes were made");
+        }
+        assert!(!agents.signs_in(&user) && agents.signs_in(&format!("noah@{}", other.domain)), "{kind}");
+        match kind {
+            "a mailbox disabled" => assert!(hosting.mailboxes(&own.who).await.unwrap()[0].disabled),
+            "a mailbox removed" => assert!(hosting.mailboxes(&own.who).await.unwrap().is_empty()),
+            "a domain disabled" => assert!(hosting.domains(&own.who).await.unwrap()[0].disabled),
+            _ => {}
+        }
+    }
+    engine.release_engine();
+}
+
+/// The one withdrawal that is ordered: the organization has an older change of the same mailbox pending (here its
+/// restoration, which the engine has not heard of). Asked first, the engine would refuse the withdrawal (the mailbox
+/// is disabled there), and the restoration replayed later would give the access back. The restoration is told first,
+/// then the mailbox is disabled, and it stays disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_withdrawal_after_a_pending_change_of_the_same_mailbox_is_told_after_it_and_holds() {
+    let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+    let own = organization(&db, "example.test").await;
+    let engine = Arc::new(agents.engine().confined(&[&own.name]));
+    engine.attach(&db);
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let (_, mailbox, _) = hosted(&hosting, &own, "olivia").await;
+    let user = format!("olivia@{}", own.domain);
+    tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    assert_eq!(hosting.mailbox_disable(&own.who, mailbox.0).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+    assert!(!agents.signs_in(&user));
+    hosting.breaking(Some(Step::AfterIntent));
+    assert!(hosting.mailbox_restore(&own.who, mailbox.0).await.is_err());
+    hosting.breaking(None);
+    assert_eq!(hosting.mailbox_disable(&own.who, mailbox.0).await.map(|changed| changed.state), Ok(RevisionState::Active));
+    let operations: Vec<(String, String)> = sqlx::query_as("SELECT operation, state FROM hosting_intent WHERE organization=$1 ORDER BY revision DESC LIMIT 2").bind(&own.name).fetch_all(&db).await.unwrap();
+    assert_eq!(operations, [("hosting.mailbox.disable".to_owned(), "acknowledged".to_owned()), ("hosting.mailbox.restore".to_owned(), "acknowledged".to_owned())]);
+    assert_eq!(hosting.reconcile_of(&own.name).await.map(|reconciled| reconciled.remaining), Ok(0));
+    until("every lease is renewed again", Duration::from_secs(15), || renewed(&engine) && engine.leases().withdrawals_owed == 0).await;
+    assert!(hosting.mailboxes(&own.who).await.unwrap()[0].disabled && !agents.signs_in(&user), "the mailbox is not disabled after its restoration and its disabling");
     engine.release_engine();
 }
 

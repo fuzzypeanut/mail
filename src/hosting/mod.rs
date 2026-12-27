@@ -402,6 +402,14 @@ async fn access(db: &mut sqlx::PgConnection, organization: &str, operation: &str
     })
 }
 
+/// Whether the organization has a pending change of this mailbox or domain that is not a credential's revocation: a
+/// withdrawal of access to it is then ordered after that change (`Hosting::open_withdrawal`).
+async fn depends(db: &mut sqlx::PgConnection, organization: &str, mailbox: Option<Uuid>, domain: Option<&Domain>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent i WHERE i.organization=$1 AND i.state='pending' AND i.operation<>$2
+        AND (i.target=$3 OR i.target IN (SELECT id FROM hosted_domain WHERE organization=$1 AND name=$4)))")
+        .bind(organization).bind(Kind::CredentialRevoke.action()).bind(mailbox).bind(domain.map(Domain::as_str)).fetch_one(db).await
+}
+
 /// The pauses of the recovery (`Hosting::recovering`). After a pass that left something unsettled it waits `first`,
 /// then twice as long each time, up to `most`. After a pass that left nothing it waits `idle`, and begins at `first` again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -809,6 +817,23 @@ impl<'a> Hosting<'a> {
             if waiting { return Err(Refusal::Deferred.into()) }
         }
         Ok(Open { tx, checked: &who.proof })
+    }
+
+    /// Begins a withdrawal of access (a mailbox or a domain disabled, a mailbox removed). Like a revocation it does not
+    /// wait: its intent is committed, and owed at the engine, whatever else the organization has pending, and the
+    /// engine is asked for it before those changes (it defers them while a withdrawal is owed). One case can not go
+    /// that way: an older change of the same mailbox or domain that the engine has not heard of. The withdrawal's
+    /// outcome depends on it (the engine would not find what it is to disable, or a restoration replayed later would
+    /// undo it), and the engine can not be told of it while a withdrawal is owed. That one is ordered like every
+    /// other change: the older change is told first, and the withdrawal is deferred, with nothing committed, if it
+    /// can not be.
+    async fn open_withdrawal(&self, who: &'a Admitted, mailbox: Option<Uuid>, domain: Option<&Domain>) -> Result<(Open<'a>, bool), Refused> {
+        self.engine()?;
+        who.proof.admits(who.proof.scope())?;
+        let mut db = self.db.acquire().await?;
+        let depends = depends(&mut db, who.proof.organization(), mailbox, domain).await?;
+        drop(db);
+        Ok((self.open(who, depends).await?, depends))
     }
 
     /// Commits what a change wrote, then asks the engine and records its answer.
@@ -1591,9 +1616,11 @@ impl<'a> Hosting<'a> {
     pub async fn domain_disable(&self, who: &'a Admitted, domain: &str) -> Result<Changed, Refused> {
         self.engine()?;
         let domain = Domain::parse(domain)?;
-        let mut open = self.open(who, true).await?;
+        let (mut open, ordered) = self.open_withdrawal(who, None, Some(&domain)).await?;
         let (id, _, disabled) = open.domain(&domain).await?;
         if disabled { return Err(Refusal::Conflict.into()) }
+        // A change of this domain that was committed meanwhile: asked again, the withdrawal is ordered after it.
+        if !ordered && depends(&mut open.tx, open.checked.organization(), None, Some(&domain)).await? { return Err(Refusal::Deferred.into()) }
         sqlx::query("UPDATE hosted_domain SET disabled=true WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(id).execute(&mut *open.tx).await?;
         let intent = open.intend(Kind::DomainDisable, id, Some(id), false).await?;
         self.told(open, intent, None).await
@@ -1646,9 +1673,10 @@ impl<'a> Hosting<'a> {
 
     /// Disables a mailbox: the engine takes no sign-in for it and defers its mail.
     pub async fn mailbox_disable(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Changed, Refused> {
-        let mut open = self.open(who, true).await?;
+        let (mut open, ordered) = self.open_withdrawal(who, Some(mailbox), None).await?;
         let (_, disabled) = open.mailbox(mailbox).await?;
         if disabled { return Err(Refusal::Conflict.into()) }
+        if !ordered && depends(&mut open.tx, open.checked.organization(), Some(mailbox), None).await? { return Err(Refusal::Deferred.into()) }
         sqlx::query("UPDATE hosted_mailbox SET disabled=true WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(mailbox).execute(&mut *open.tx).await?;
         let intent = open.intend(Kind::MailboxDisable, mailbox, Some(mailbox), false).await?;
         self.told(open, intent, None).await
@@ -1667,8 +1695,9 @@ impl<'a> Hosting<'a> {
     /// Removes a mailbox whose every credential is revoked with the engine's confirmation. Its row stays, so its
     /// identifier, which names its storage, is never used again.
     pub async fn mailbox_remove(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Changed, Refused> {
-        let mut open = self.open(who, true).await?;
+        let (mut open, ordered) = self.open_withdrawal(who, Some(mailbox), None).await?;
         open.mailbox(mailbox).await?;
+        if !ordered && depends(&mut open.tx, open.checked.organization(), Some(mailbox), None).await? { return Err(Refusal::Deferred.into()) }
         let usable: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_credential WHERE organization=$1 AND mailbox_id=$2 AND confirmed_at IS NULL)")
             .bind(open.checked.organization()).bind(mailbox).fetch_one(&mut *open.tx).await?;
         if usable { return Err(Refusal::Conflict.into()) }
