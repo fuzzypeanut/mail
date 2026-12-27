@@ -1537,13 +1537,20 @@ def sessions(sender, since=0):
     return [e[2] for e in relay_control("/events") if e[1] == sender and e[0] >= since]
 
 def authority_held(subject):
-    """Olivia's message is held by the relay at its first recipient ("slow8-..."), after Mail has claimed it."""
-    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address=f"{r}@example.test") for r in ("slow8-a", "bob")],
+    """Olivia's message is held by the relay at its first recipient ("gate-..."), after Mail has claimed it, until the
+    relay's gate is opened (authority_passed). Not for a number of seconds: what the test does meanwhile must be done
+    before the body however slow the machine is, or the message is rightly sent and the test says nothing."""
+    relay_control("/gate")
+    draft = api("POST", "/drafts", dict(account=load_state()["grace"], fields=dict(to=[dict(address=f"{r}@example.test") for r in ("gate-a", "bob")],
                 subject=subject, html="<p>Synthetic</p>")), expected=201, **OLIVIA)
     started = time.time()
     identifier = api("POST", "/send", dict(draft=draft["id"], revision=draft["revision"]), expected=202, **OLIVIA)["id"]
     save_state(held=dict(started=started, draft=draft["id"], submission=identifier))
-    wait(lambda: "start" in sessions("grace@example.test", started), "the delivery", 20, 0.2)
+    wait(lambda: "held" in sessions("grace@example.test", started), "the delivery to be held at its first recipient", 60, 0.2)
+
+def authority_passed():
+    """The relay lets the held delivery go on: Mail's next step is the body."""
+    relay_control("/pass")
 
 def authority_revoked():
     """Access is withdrawn after the delivery has started but before its body: nothing is sent."""
@@ -1551,6 +1558,7 @@ def authority_revoked():
     authority_held("Authority revoked")
     held = load_state()["held"]
     olivia_access()
+    authority_passed()
     ended = olivia_submission(held["submission"], {"failed"}, 30)
     assert ended["errorCode"] == "SEND_NOT_PERMITTED", ended
     assert "body" not in sessions("grace@example.test", held["started"]) and not received("bob", "Authority revoked")
@@ -4219,7 +4227,7 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               retry_failed=retry_failed, retry_unrecorded=retry_unrecorded, retry_locked=retry_locked, retry_delivered=retry_delivered,
               retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered,
               authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
-              authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
+              authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_passed=authority_passed, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
               sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,
