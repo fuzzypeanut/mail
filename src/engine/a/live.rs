@@ -3597,17 +3597,22 @@ fn a_member_can_block_every_entry_of_the_match_table() {
 /// when Mail's own matching, which files mail of an external account, blocks the sender; where the table names a
 /// difference, the engine must do what the table says. Then the rest of the row's list: a message with two From
 /// addresses is filed when either is on the list, and is not when neither is (B-2). The levels are the smoke case
-/// "blocked-senders-are-filed-by-each-recipients-lists". The sensitivity is low, because the filter can look up nothing
-/// for most of the table's domains, which counts as a failed check (8 of 10): only the lists file here.
+/// "blocked-senders-are-filed-by-each-recipients-lists". The table's domains publish nothing, and the sensitivity is
+/// low: only the lists file here.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailbox() {
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     let table: Vec<Value> = serde_json::from_str(include_str!("../../../tests/engine/render-fixtures/blocked-matching/cases.json")).expect("the match table");
+    let mut left_out = Vec::new();
     let mut messages: Vec<(String, String, bool, bool)> = Vec::new(); // entry, From field, blocked by Mail, filed by the engine
     for case in &table {
         let stored = crate::blocking::entry(case["entry"].as_str().expect("an entry")).expect("an entry as Mail stores it");
         let sender = case["sender"].as_str().expect("a sender");
+        // The filter looks the sender's domain up, and the test resolver serves names under .test alone. The table's
+        // few others (spammer.tes, spammer.test.example) stay with the check against the pinned store (tests/engine-render.sh).
+        let domain = sender.rsplit('@').next().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_ascii() && domain.contains('.') && !domain.ends_with(".test") { left_out.push(sender.to_owned()); continue }
         let blocked = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([sender]).is_empty();
         messages.push((stored, format!("<{sender}>"), blocked, match case.get("engine").and_then(Value::as_str) { None => blocked, Some(does) => does == "files" }));
     }
@@ -3646,7 +3651,8 @@ async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_m
             differences += usize::from(files != blocked);
         }
     }
-    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "twoFromAddresses": 3, "wrong": wrong}));
+    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "sendersOutsideTheTestZones": &left_out, "twoFromAddresses": 3, "wrong": wrong}));
+    assert_eq!(left_out, ["a@spammer.test.example", "a@spammer.tes", "a@spammer.test.example."]);
     assert!(wrong.is_empty(), "the hosted mailbox does not answer as the match table says: {wrong:#?}");
 }
 
