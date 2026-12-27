@@ -144,6 +144,14 @@ pub fn serve(mut stream: Stream, volume: &Volume, state: State, request: &Reques
     stream.write_all(&wire::Piece::Ended(code).framed()).and_then(|_| stream.flush()).map_err(|error| error.to_string())?;
     stream.conn.send_close_notify();
     let _ = stream.conn.complete_io(&mut stream.sock);
+    // What the other store still said is read first. A connection that is closed with something unread is reset, and
+    // Mail could lose the word above.
+    let (mut socket, end) = (&stream.sock.socket, Instant::now() + Duration::from_secs(5));
+    let _ = socket.shutdown(std::net::Shutdown::Write);
+    let mut chunk = vec![0u8; CHUNK];
+    while let Some(left) = end.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+        if socket.set_read_timeout(Some(left)).is_err() || !socket.read(&mut chunk).is_ok_and(|read| read > 0) { break }
+    }
     Ok(())
 }
 
@@ -350,7 +358,7 @@ fn statuses(output: &[u8]) -> Option<BTreeMap<String, wire::Status>> {
 
 /// The messages in what `MESSAGES` prints: a line for each field, and after `text:` exactly as many bytes as the size
 /// says, whatever they hold. Between two messages is a form feed.
-fn messages(mut output: impl std::io::BufRead, folders: &BTreeSet<String>) -> Result<Vec<wire::Message>, Why> {
+pub fn messages(mut output: impl std::io::BufRead, folders: &BTreeSet<String>) -> Result<Vec<wire::Message>, Why> {
     let index: BTreeMap<&str, u32> = folders.iter().enumerate().map(|(at, name)| (name.as_str(), at as u32)).collect();
     let mut found = Vec::new();
     let mut line = Vec::new();
@@ -383,10 +391,7 @@ fn messages(mut output: impl std::io::BufRead, folders: &BTreeSet<String>) -> Re
         let content = sha2::Digest::finalize(hash).iter().map(|byte| format!("{byte:02x}")).collect();
         found.push(wire::Message { folder, uid: uid.parse().map_err(|_| Why::Failed)?, flags: flags.split_whitespace().filter(|flag| *flag != r"\Recent").map(str::to_owned).collect(),
             received: received.parse().map_err(|_| Why::Failed)?, size, content });
-        // A line end, and then nothing more or a form feed and the next message.
-        let mut between = [0u8; 1];
-        output.read_exact(&mut between).map_err(|_| Why::Failed)?;
-        if between != *b"\n" { return Err(Why::Failed) }
+        // Nothing more, or at once a form feed and the next message: the store adds no line end of its own.
         if output.fill_buf().map_err(|_| Why::Failed)?.is_empty() { return Ok(found) }
         let mut feed = [0u8; 2];
         output.read_exact(&mut feed).map_err(|_| Why::Failed)?;

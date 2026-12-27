@@ -1297,7 +1297,7 @@ fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &
                 else if !(state.running && state.leased && state.intact && state.loaded.is_some() && state.loaded == state.current) { Some(Why::Failed) } else { None };
             match (refused, &request) {
                 (Some(why), _) => answer.refused = Some(why),
-                (None, Request::Contents { mailbox }) => match copy::contents(mailbox) { Ok(contents) => answer.contents = Some(contents), Err(why) => answer.refused = Some(why) },
+                (None, Request::Contents { mailbox }) => match copy::contents(mailbox) { Ok(contents) => answer.contents = Some(contents), Err(why) => { log("a mailbox could not be read for a comparison"); answer.refused = Some(why) } },
                 (None, Request::Deliver { mailbox, sender, content }) => {
                     if !volume.closed().is_some_and(|closed| !closed.contains(mailbox)) { answer.refused = Some(Why::InForce) }
                     else { match queue::deliver(mailbox, sender, content) { Ok(delivered) => answer.delivered = Some(delivered), Err(why) => answer.refused = Some(why) } }
@@ -1681,6 +1681,26 @@ mod tests {
         assert_eq!(mailboxes_in(root), Some(vec!["org-a/1".to_owned(), "org-b/2".to_owned()]));
         assert_eq!(mailboxes_in(&root.join("nowhere")), None);
         fs::remove_dir_all(root).expect("removed");
+    }
+
+    #[test]
+    fn every_message_of_a_mailbox_is_read_by_its_size_whatever_it_holds() {
+        // What Dovecot 2.4.5 prints: a text that ends without a line end, one that looks like the next message, one
+        // without a body, and a last one without a line end.
+        let texts = ["Subject: c\n\nno end", "Subject: d\n\nform\n\x0c\nmailbox: x\n\n", "Subject: e\n\n", "Subject: last\n\nno end"];
+        let printed: Vec<String> = texts.iter().enumerate().map(|(at, text)| format!("mailbox: INBOX\nuid: {}\nflags: \\Seen \\Recent Mine\ndate.received.unixtime: 1798400817\nsize.physical: {}\ntext:\n{text}", at + 7, text.len())).collect();
+        let folders = std::collections::BTreeSet::from(["INBOX".to_owned()]);
+        let read = |output: &str| copy::messages(output.as_bytes(), &folders);
+        let found = read(&printed.join("\x0c\n")).expect("read");
+        assert_eq!(found.iter().map(|one| (one.uid, one.size as usize)).collect::<Vec<_>>(), texts.iter().enumerate().map(|(at, text)| (at as u32 + 7, text.len())).collect::<Vec<_>>());
+        for (one, text) in found.iter().zip(texts) {
+            let hash: String = sha2::Digest::finalize(sha2::Digest::chain_update(sha2::Sha256::default(), text)).iter().map(|byte: &u8| format!("{byte:02x}")).collect();
+            assert_eq!((one.content.as_str(), &one.flags[..]), (hash.as_str(), &["\\Seen".to_owned(), "Mine".to_owned()][..]));
+        }
+        assert_eq!(read("").expect("an empty mailbox"), []);
+        // Cut short, longer than its size, in a folder nobody listed, or ended after the mark: not read at all.
+        let (first, all) = (&printed[0], printed.join("\x0c\n"));
+        for wrong in [all[..all.len() - 1].to_owned(), format!("{first}x"), format!("{first}\n\x0c\n{}", printed[1]), format!("{first}\x0c\n"), first.replace("INBOX", "Other")] { assert!(read(&wrong).is_err(), "{wrong:?}"); }
     }
 
     #[test]

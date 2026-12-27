@@ -255,7 +255,9 @@ async fn moved(db: &PgPool, keys: &Arc<FixtureKeys>, organization: &str, domain:
         if kills { moves.kill.store(point, Ordering::SeqCst); }
         let result = moves.advance(organization, id).await;
         let after = step_of(db, id).await;
-        eprintln!("{:?} point {point}: {before} to {after}, {}", started.elapsed(), if result.is_ok() { "ended" } else { "stopped" });
+        eprintln!("{:?} point {point}: {before} to {after}, {}", started.elapsed(), match &result { Ok(_) => "ended".to_owned(), Err(stopped) => format!("{stopped:?}") });
+        // A step has far fewer points than this: one that is always stopped before its end does not go on.
+        assert!(point < 80, "the step {before} does not end");
         // One writer whatever happened, and which one it is follows the step.
         let switched = ["opening", "carrying", "done"].contains(&after.as_str());
         let writer = writers(db, domain).await;
