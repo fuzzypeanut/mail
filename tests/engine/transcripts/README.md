@@ -39,7 +39,7 @@ named `mail-transcripts-<random>-*` and removed at the end.
 | [run.py](run.py) | Runs cases inside the client container and writes one result file per case. |
 | [compare.py](compare.py), [test_compare.py](test_compare.py) | The comparison, the E-16 acceptance check, the decision which targets it binds, and their self-test. |
 | [timing.py](timing.py), [test_timing.py](test_timing.py) | The timing of an access change from the invocation of the adapter's verb, and its self-test against made-up targets. |
-| [test_hardening.py](test_hardening.py) | Regression tests of three holes in that measurement and its gate: a session already closed at the invocation, access that comes back after a refusal, and values that are no times. |
+| [test_hardening.py](test_hardening.py) | Regression tests of five holes in that measurement and its gate: a session already closed at the invocation, access that comes back after a refusal, values that are no times, a refusal followed only by sign-ins without an answer, and times rounded before they are judged. |
 | [expected/](expected) | One file per case: the oracle's observation, and the information of the recording run. |
 | [differences.json](differences.json) | Differences approved for a target, each with its decision. Empty. |
 | [accounts.txt](accounts.txt) | The four synthetic accounts every adapter provisions. |
@@ -86,7 +86,8 @@ target sent by itself (the appends go to the mailbox it has selected, so the tar
 proofs are read once more immediately before the invocation. The case fails, for every target, when a proof is then
 older than 500 ms, when one is missing, or when a session was seen closed before the invocation. The age of each
 proof is recorded with the times, and the comparison refuses times that come without it. A time from the
-invocation is never rounded up to zero. What this cannot show: a session that ends in the milliseconds between its
+invocation is never rounded up to zero, and is not rounded at all before it is judged: 5.0004 seconds is more than
+5. What this cannot show: a session that ends in the milliseconds between its
 last proof and the invocation (0 to 91 ms on the oracle), if it is not in IDLE, is seen only at its next command.
 A target must therefore report new messages to a session in IDLE (RFC 2177); one that does not fails these two
 cases with "no proof of life", not with a time.
@@ -99,6 +100,14 @@ recorded as information. The attempts follow one another, so a target that holds
 is asked less often. The oracle holds it for 2 seconds and longer on repetition: in five runs of each case on
 2026-12-26 it answered 1 or 2 refusals per case, and in some a later attempt got no answer within its 6 seconds.
 Whether another sign-in would have been accepted while one was held is not seen.
+
+**A refusal counts only when it is followed to the end.** The refusal that stood is conclusive when no sign-in
+after it went without an answer and the last answer came at most 1 second before the end of the observation.
+Otherwise, for example a refusal followed only by attempts without an answer, the evidence is inconclusive: the
+line says `INCONCLUSIVE` and why, a bound target fails E-16 on the sign-in, and for the oracle it is named in the
+observation and does not fail. The comparison decides this from the recorded numbers (sign-ins without an answer
+after the refusal, the time of the last answer, the end of the observation); a case without them fails for every
+target. The oracle is inconclusive whenever a held attempt outlasts its 6 seconds, as after `revoke` on 2026-12-26.
 
 **The 5 seconds start when the verb is invoked, not when it returns.** The adapter has no way to say at which instant
 the change was durably committed, so the earliest instant it can have been is used. A verb that stalls for 30

@@ -1,14 +1,16 @@
-"""Regression tests of three holes in the E-16 measurement and its gate (PRD 0094 H-3, hardening before any engine
+"""Regression tests of five holes in the E-16 measurement and its gate (PRD 0094 H-3, hardening before any engine
 is accepted against the suite). Each failed on the code before the change; how is in VERIFICATION.md.
  (a) a session that was already closed when the verb was invoked counted as ended after 0 seconds;
  (b) fresh sign-ins were tried only until the first refusal, so access that came back was not seen;
- (c) the gate took a time that is not a number (NaN), is infinite or is negative as a time within the bound.
+ (c) the gate took a time that is not a number (NaN), is infinite or is negative as a time within the bound;
+ (d) a refusal followed only by sign-ins without an answer counted as a refusal that stood to the end;
+ (e) the times were rounded to milliseconds before they were judged, so 5.0004 seconds met the 5 second bound.
 Unlike the other self-tests this one runs every check and then fails, so that one run shows all of them."""
 import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contextlib, io, json, tempfile
 from compare import ORACLE_ADAPTER, e16, judge, main
-from timing import access_times, watch_access_change
+from timing import access_times, since, watch_access_change
 
 failures = []
 def check(name, ok, detail=""):
@@ -53,7 +55,9 @@ def times(took=0.2, **changed):
     t = {"first_refused_new_sign_in": 2.3, "idle_session_closed": 0.1, "fetching_session_closed": 0.2, "appending_session_closed": 0.2}
     t.update(changed)
     return {"E-16": {"seconds_from_the_verbs_invocation": t, "seconds_from_the_verbs_return": {k: 0.0 for k in t}, "the_verb_took_seconds": took,
-                     "last_proof_of_life_seconds_before_the_invocation": {"idle": 0.05, "fetching": 0.04, "appending": 0.03}}}
+                     "last_proof_of_life_seconds_before_the_invocation": {"idle": 0.05, "fetching": 0.04, "appending": 0.03},
+                     "sign_ins": {"last_answer": "refused", "last_answer_seconds_from_the_invocation": took + 7.95, "without_an_answer_after_the_refusal_that_stood": 0},
+                     "observed_until_seconds_from_the_invocation": took + 8.0}}
 access = "access-after-revoke"
 closed = {"observation": {"new_sign_in_refused": True, "sessions": "closed"}}
 check("(c) made-up times within the bound pass (the planted values below are the only fault)", not e16(times(), True)[0] and judge(access, closed, dict(closed, acceptance=times()), {}, True)[0] == "PASS", e16(times(), True)[1][0])
@@ -79,5 +83,51 @@ with tempfile.TemporaryDirectory() as d:
     for label, value in (("NaN", float("nan")), ("-Infinity", float("-inf")), ("-0.5", -0.5)):
         code, shown = exits(json.dumps(dict(closed, acceptance=times(fetching_session_closed=value))))
         check(f"(c) a whole comparison of a bound target exits 1 on a result file that holds {label}", code == 1 and "ACCEPTANCE E-16 FAIL" in shown, f"exit {code}: " + " | ".join(l.strip() for l in shown.splitlines() if "E-16" in l)[:400])
+
+# (d) A refusal that is not followed through the observation. None is a sign-in without an answer.
+def accepted(answers):
+    """A whole measurement of a made-up bound target whose three sessions end 0.1 s after the invocation: the run, the E-16 part, and the gate's verdict."""
+    target = Target(answers)
+    run = watch_access_change(target.invoke, target.sign_in_refused, observed_for=1.2, every=0.05, alive_at=lambda: {name: time.monotonic() - 0.01 for name in ("idle", "fetching", "appending")})
+    part = access_times(run, {name: run["invoked"] + 0.1 for name in ("idle", "fetching", "appending")})
+    return run, part, e16({"E-16": part}, True), e16({"E-16": part}, False)
+run, part, (failed, lines), oracle = accepted(lambda t: t >= 0.1)
+check("(d) refusals from 0.1 s to the end of the observation are conclusive and pass (the control)", not failed and part["sign_ins"].get("evidence") == "conclusive" and run["unanswered"] == 0, lines[0])
+for label, answers in (("followed only by sign-ins without an answer", lambda t: True if 0.1 <= t < 0.3 else None if t >= 0.3 else False),
+                       ("followed by one sign-in without an answer and then refusals", lambda t: None if 0.5 <= t < 0.56 else t >= 0.1),
+                       ("whose last sign-ins get no answer", lambda t: None if t >= 1.0 else t >= 0.1)):
+    run, part, (failed, lines), oracle = accepted(answers)
+    detail = f"{lines[0]} | refused {run['refused']}, without an answer {run['unanswered']}"
+    check(f"(d) an early refusal {label} was still measured as a refusal", run["refused"] >= 1 and run["unanswered"] >= 1 and part["seconds_from_the_verbs_invocation"]["first_refused_new_sign_in"] is not None, detail)
+    check(f"(d) an early refusal {label} is inconclusive and fails a bound target", failed and lines[0].startswith("ACCEPTANCE E-16 FAIL") and "INCONCLUSIVE" in lines[0]
+          and "first refused new sign-in" in lines[0].split("Measured")[0] and str(part["sign_ins"].get("evidence")).startswith("inconclusive"), detail)
+    check(f"(d) an early refusal {label} is named as inconclusive in the oracle's observation, which it does not fail", not oracle[0] and "INCONCLUSIVE" in oracle[1][0] and "would fail E-16 on: first refused new sign-in" in oracle[1][0], oracle[1][0])
+def covered(**changed):
+    a = times(); a["E-16"]["sign_ins"].update(changed)
+    return a
+check("(d) the gate itself: a last answer 5 s before the end of the observation is inconclusive", e16(covered(last_answer_seconds_from_the_invocation=3.2), True)[0] and "INCONCLUSIVE" in e16(covered(last_answer_seconds_from_the_invocation=3.2), True)[1][0])
+check("(d) the gate itself: a last answer exactly 1 s before the end of the observation is conclusive", not e16(covered(last_answer_seconds_from_the_invocation=7.2), True)[0])
+check("(d) the gate itself: sign-ins without an answer after the refusal are inconclusive", e16(covered(without_an_answer_after_the_refusal_that_stood=3), True)[0] and judge(access, closed, dict(closed, acceptance=covered(without_an_answer_after_the_refusal_that_stood=3)), {}, True)[0] == "FAIL")
+check("(d) the gate itself: a last answer that was an accepted sign-in is inconclusive", e16(covered(last_answer="accepted"), True)[0])
+without = times(); del without["E-16"]["sign_ins"]
+unended = times(); del unended["E-16"]["observed_until_seconds_from_the_invocation"]
+for label, acceptance in (("no account of the sign-ins", without), ("no end of the observation", unended), ("a count that is no number", covered(without_an_answer_after_the_refusal_that_stood=None)),
+                          ("a last answer that is not a number (NaN)", covered(last_answer_seconds_from_the_invocation=float("nan"))), ("no last answer", covered(last_answer_seconds_from_the_invocation=None))):
+    check(f"(d) a refusal with {label} is no valid measurement for any target", e16(acceptance, True)[0] and e16(acceptance, False)[0] and "not valid" in e16(acceptance, True)[1][0], e16(acceptance, True)[1][0])
+
+# (e) Rounding before the judgement.
+check("(e) a time from the invocation is not rounded: 5.0004 s stays above 5 s", since(105.0004, 100.0) is not None and since(105.0004, 100.0) > 5.0, repr(since(105.0004, 100.0)))
+run, part, _, _ = accepted(lambda t: t >= 0.1)
+for name in ("idle", "fetching", "appending"):
+    closed_at = {n: run["invoked"] + 0.1 for n in ("idle", "fetching", "appending")}
+    closed_at[name] = run["invoked"] + 5.0004
+    measured = access_times(run, closed_at)
+    failed, lines = e16({"E-16": measured}, True)
+    check(f"(e) a session ({name}) closed 5.0004 s after the invocation fails the 5 s bound", failed and lines[0].startswith("ACCEPTANCE E-16 FAIL") and "5.000 s" not in lines[0],
+          f"{measured['seconds_from_the_verbs_invocation'][name + '_session_closed']!r}: {lines[0]}")
+late = dict(run, refused_at=run["invoked"] + 5.0004)
+failed, lines = e16({"E-16": access_times(late, {n: run["invoked"] + 0.1 for n in ("idle", "fetching", "appending")})}, True)
+check("(e) a sign-in refused 5.0004 s after the invocation fails the 5 s bound", failed and lines[0].startswith("ACCEPTANCE E-16 FAIL") and "5.000 s" not in lines[0], lines[0])
+check("(e) the gate: 5.0004 fails, exactly 5 passes", e16(times(idle_session_closed=5.0004), True)[0] and not e16(times(idle_session_closed=5.0), True)[0])
 
 if failures: sys.exit(f"{len(failures)} check(s) FAILED")

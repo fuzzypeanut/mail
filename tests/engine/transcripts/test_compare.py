@@ -38,7 +38,9 @@ def times(took=0.2, **changed):
     t = {"first_refused_new_sign_in": 2.3, "idle_session_closed": 0.1, "fetching_session_closed": 0.2, "appending_session_closed": 0.2}
     t.update(changed)
     return {"E-16": {"seconds_from_the_verbs_invocation": t, "seconds_from_the_verbs_return": {k: 0.0 for k in t}, "the_verb_took_seconds": took,
-                     "last_proof_of_life_seconds_before_the_invocation": {"idle": 0.05, "fetching": 0.04, "appending": 0.03}}}
+                     "last_proof_of_life_seconds_before_the_invocation": {"idle": 0.05, "fetching": 0.04, "appending": 0.03},
+                     "sign_ins": {"last_answer": "refused", "last_answer_seconds_from_the_invocation": took + 7.95, "without_an_answer_after_the_refusal_that_stood": 0},
+                     "observed_until_seconds_from_the_invocation": took + 8.0}}
 access = "access-after-revoke"
 closed = {"observation": {"new_sign_in_refused": True, "sessions": "closed"}}
 def run(acceptance=None, **kw): return dict(closed, **({"acceptance": acceptance} if acceptance is not None else {}), **kw)

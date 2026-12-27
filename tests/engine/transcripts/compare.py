@@ -26,6 +26,12 @@ infinity, a negative number, a yes/no value, a text) fails the case for every ta
 fault of the measurement, and it is never read as a time within the bound. "No time" (null) stays what it was: the
 thing did not happen while observed. The same holds for the evidence that the three sessions were alive when the
 verb was invoked (timing.py): without it, or with a proof older than ALIVE_WITHIN, the case fails for every target.
+
+The times are judged as they were measured, not as they are printed: 5.0004 seconds is more than 5. And a refused
+sign-in counts only with conclusive evidence that the refusal stood through the observation (coverage): every sign-in
+after it was answered, and the last answer came at most COVERED_WITHIN seconds before the observation ended. A
+refusal followed only by attempts without an answer is inconclusive: it fails a bound target, and is named as
+inconclusive in the oracle's observation. A case without that evidence fails for every target.
 """
 import hashlib, json, math, os, sys
 
@@ -49,6 +55,7 @@ def approvals(listing, target):
 
 E16_BOUND = 5.0   # seconds, 0093 E-16
 ALIVE_WITHIN = 0.5   # seconds: the oldest proof of life before the invocation that is accepted (the same value as timing.ALIVE_WITHIN)
+COVERED_WITHIN = 1.0   # seconds before the end of the observation within which the last sign-in must have been answered (timing.COVERED_WITHIN)
 ALIVE = "last_proof_of_life_seconds_before_the_invocation"
 SESSIONS = (("idle", "session in IDLE"), ("fetching", "fetching session"), ("appending", "appending session"))
 E16_CASES = ("access-after-disable", "access-after-revoke")
@@ -85,6 +92,29 @@ def is_time(t):
     """A finite number that is not negative. NaN, the infinities, negative numbers and yes/no values are no times."""
     return isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t >= 0
 
+def coverage(part, refused):
+    """(invalid, inconclusive) for the evidence of how the sign-ins went through the observation. invalid: what is
+    missing or is no number, a fault of the measurement. inconclusive: why a refusal that was measured ('refused')
+    is not shown to have stood until the end of the observation, or None."""
+    signs, until = part.get("sign_ins"), part.get("observed_until_seconds_from_the_invocation")
+    if not isinstance(signs, dict): return ["no evidence of how the sign-ins went through the observation"], None
+    invalid = []
+    if not is_time(until): invalid.append(f"the end of the observation ({until!r})")
+    if not refused: return invalid, None
+    after, last = signs.get("without_an_answer_after_the_refusal_that_stood"), signs.get("last_answer_seconds_from_the_invocation")
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0: invalid.append(f"the number of sign-ins without an answer after the refusal ({after!r})")
+    if not is_time(last): invalid.append(f"the time of the last answered sign-in ({last!r})")
+    if invalid: return invalid, None
+    if signs.get("last_answer") != "refused": return [], f"the last answered sign-in was not a refusal ({signs.get('last_answer')!r})"
+    if after: return [], f"{after} sign-in(s) after the refusal got no answer"
+    if last < until - COVERED_WITHIN:
+        return [], f"the last sign-in was answered after {last:.3f} s and the observation ended after {until:.3f} s, more than {COVERED_WITHIN:g} s later"
+    return [], None
+
+def shown_time(t):
+    """Three decimals, unless they would show a time above the bound as the bound."""
+    return f"{t:.3f}" if not (t > E16_BOUND and round(t, 3) <= E16_BOUND) else repr(t)
+
 def e16(acceptance, bound):
     """(failed, lines) for the times one access case measured from the INVOCATION of the verb, so that a verb which
     stalls counts its stall. With bound true this is the product acceptance check of 0093 E-16: every time must exist
@@ -102,8 +132,13 @@ def e16(acceptance, bound):
         if t is None: shown.append(f"{label}: not while observed"); missed.append(label)
         elif not is_time(t): shown.append(f"{label}: {t!r} is not a time"); invalid.append(f"{label} ({t!r})")
         else:
-            shown.append(f"{label} after {t:.3f} s")
+            shown.append(f"{label} after {shown_time(t)} s")
             if t > E16_BOUND: missed.append(label)
+    faults, inconclusive = coverage(part, is_time(measured.get("first_refused_new_sign_in")))
+    invalid += faults
+    if inconclusive:
+        shown[0] += f", INCONCLUSIVE: {inconclusive}"
+        if E16_TIMES[0][1] not in missed: missed.insert(0, E16_TIMES[0][1])
     verb = part.get("the_verb_took_seconds")
     took = f". The verb took {verb:.3f} s" if is_time(verb) else ""
     if verb is not None and not is_time(verb): invalid.append(f"the time the verb took ({verb!r})")
