@@ -215,7 +215,7 @@ hosting_ran() {
 }
 mkdir "$root/dovecot-exchange"
 chmod 0777 "$root/dovecot-exchange"
-hosting_ran 26 hosting -- --ignored --skip pinned_dovecot
+hosting_ran 26 hosting -- --ignored --skip pinned_dovecot --skip over_http
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
 engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
@@ -315,6 +315,10 @@ if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then base_policy=policy-org-first-groups-with
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-settings
 run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-settings
 run_phase levels
+# PRD 0093 E-11: the hosting routes over HTTP with an engine selected. Mail's router on a loopback listener of the test,
+# the test double as its engine, this PostgreSQL and this Authorization, which now knows who administers an organization.
+hosting_ran 1 hosting::tests::the_hosting_routes_answer_over_http_with_an_engine_selected -- --ignored --exact
+echo 'PASS PRD 0093 E-11: over HTTP with an engine selected, an administrator connected, disabled, restored and revoked a hosted mailbox, each request decided by Authorization; another organization and a request without a delegation got nothing; the member could not change the connection of the hosted account'
 run_phase levels_blocking
 run_phase levels_shown
 run_phase levels_lookup

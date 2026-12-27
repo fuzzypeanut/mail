@@ -2496,3 +2496,153 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
     untouched().await;
     assert_eq!(account_state(&db, other.0).await, running());
 }
+
+/// PRD 0093 E-11, piece 8c-17: the hosting routes over HTTP with an engine selected. Mail's own router on a loopback
+/// listener of this test, with the test double as the engine (a deployment can never select it) and everything else
+/// as the service has it in the suite: the suite's PostgreSQL, and its Authorization service, which decides every
+/// request. tests/run.sh runs this after the settings policy of the suite is installed: Olivia administers org-first
+/// and Alice org-second.
+const OLIVIA: &str = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac";
+const ALICE: &str = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e";
+/// A route delegation as the Gateway's, signed by the suite's issuer, for one request (tests/mail.py, `token`).
+fn delegation(bundle: &std::path::Path, organization: &str, member: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+    let key = PrivateKeyDer::from_pem_file(bundle.join("issuer.pem")).expect("the issuer's key of the suite");
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(key.secret_der()).expect("an Ed25519 key");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_secs();
+    let claims = serde_json::json!({"iss": "fixture-issuer", "delegated_by": "fixture-gateway", "aud": "fp.authorization", "sub": member, "scope": "authorization:check",
+        "iat": now, "nbf": now, "exp": now + 5, "jti": Uuid::new_v4().to_string(), "organization_id": organization, "action": "org.fuzzypeanut.mail.mailbox",
+        "resource_owner": "org.fuzzypeanut.mail", "resource_type": "platform.route", "resource_id": "mailbox", "capability_version": "1.0.0"});
+    let payload = format!("{}.{}", URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(claims.to_string()));
+    format!("{payload}.{}", URL_SAFE_NO_PAD.encode(key.sign(payload.as_bytes())))
+}
+/// One request to the listener, as plain HTTP/1.1: the status and the JSON of the answer.
+async fn asked(at: std::net::SocketAddr, method: &str, path: &str, token: Option<&str>, revision: Option<i64>, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = body.map(|body| body.to_string()).unwrap_or_default();
+    let mut request = format!("{method} {}{path} HTTP/1.1\r\nHost: mail.test\r\nConnection: close\r\nContent-Length: {}\r\n", crate::PREFIX, body.len());
+    if !body.is_empty() { request.push_str("Content-Type: application/json\r\n") }
+    if let Some(token) = token { request.push_str(&format!("Authorization: Bearer {token}\r\n")) }
+    if let Some(revision) = revision { request.push_str(&format!("If-Match: \"{revision}\"\r\n")) }
+    let mut stream = tokio::net::TcpStream::connect(at).await.expect("the listener of this test");
+    stream.write_all(format!("{request}\r\n{body}").as_bytes()).await.expect("the request");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("the answer");
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let status = answer.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or_else(|| panic!("no status in {answer:?}"));
+    let (head, text) = answer.split_once("\r\n\r\n").unwrap_or((answer.as_str(), ""));
+    assert!(!head.to_ascii_lowercase().contains("transfer-encoding"), "an answer this test can not read: {head}");
+    (status, serde_json::from_str(text).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL and the Authorization service of tests/run.sh, with the settings policy installed"]
+async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
+    use serde_json::{Value, json};
+    let db = database().await;
+    let bundle = PathBuf::from(std::env::var("FP_MAIL_TEST_BUNDLE").expect("FP_MAIL_TEST_BUNDLE"));
+    let config: Value = serde_json::from_slice(&fs::read(bundle.join("application.json")).expect("application.json")).expect("a configuration");
+    let double = std::sync::Arc::new(Double::new());
+    let app = std::sync::Arc::new(crate::App {
+        db: db.clone(),
+        authorization: fuzzypeanut_sdk::Client::new(config["authorizationOrigin"].as_str().expect("authorizationOrigin"), &fs::read(bundle.join("gateway-ca.crt")).expect("the authority")).expect("the Authorization client"),
+        principal: config["workloadIdentity"].as_str().expect("workloadIdentity").to_owned(),
+        readiness: ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8")).expect("the readiness key")).expect("a key"),
+        policy: approved(993),
+        sealer: sealer(),
+        sync_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        wake: tokio::sync::Notify::new(),
+        sending: crate::send::Limits::from_env(),
+        engine: Some(double.clone() as std::sync::Arc<dyn Engine>),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback listener");
+    let at = listener.local_addr().expect("its address");
+    tokio::spawn(async move { axum::serve(listener, crate::router(app)).await.expect("the router serves") });
+    let (olivia, alice): (Uuid, Uuid) = (OLIVIA.parse().unwrap(), ALICE.parse().unwrap());
+    let as_olivia = || delegation(&bundle, "org-first", OLIVIA);
+    let elsewhere = || delegation(&bundle, "org-second", ALICE);
+    let _ = alice;
+    let sealer = sealer();
+
+    // The mailbox, by the layer: no route creates a domain or a mailbox yet. The administrator is the one the
+    // requests below are admitted for, and the member is herself: Mail knows her from the suite's requests.
+    let who = Admitted::synthetic("org-first", olivia);
+    let hosting = Hosting::new(&db, Some(&*double), &sealer);
+    let domain = format!("h{}.example.test", tag());
+    let address = format!("olivia@{domain}");
+    let route = |path: &'static str, token: Option<String>, mailbox: Uuid| async move { asked(at, "POST", path, token.as_deref(), None, Some(json!({"mailbox": mailbox}))).await };
+    let code = |answer: &(u16, Value)| (answer.0, answer.1["code"].as_str().unwrap_or_default().to_owned());
+    let refused = |status: u16, code: &str| (status, code.to_owned());
+    const ROUTES: [&str; 4] = ["/accounts/hosted", "/accounts/hosted/disable", "/accounts/hosted/restore", "/accounts/hosted/revoke"];
+
+    // Without a delegation nothing is asked of anyone, and a mailbox nobody has is not found.
+    for path in ROUTES {
+        assert_eq!(code(&route(path, None, Uuid::new_v4()).await), refused(401, "AUTHENTICATION_REQUIRED"), "{path} without a delegation");
+        assert_eq!(code(&route(path, Some(as_olivia()), Uuid::new_v4()).await), refused(404, "NOT_FOUND"), "{path} for no mailbox");
+        assert_eq!(code(&asked(at, "POST", path, Some(&as_olivia()), None, Some(json!({"mailbox": "none"}))).await), refused(400, "INVALID_REQUEST"), "{path} with no identifier");
+    }
+    hosting.domain_add(&who, &domain).await.expect("a domain");
+    hosting.domain_verify(&who, &DnsProof::synthetic(&domain)).await.expect("a verified domain");
+    let mailbox = hosting.mailbox_create(&who, &address, olivia).await.expect("a mailbox").0.0;
+
+    // Another organization's administrator: not found, on every route, and nothing changes.
+    let before = snapshot(&db, "org-first").await;
+    for path in ROUTES { assert_eq!(code(&route(path, Some(elsewhere()), mailbox).await), refused(404, "NOT_FOUND"), "{path} from another organization") }
+    assert_eq!(snapshot(&db, "org-first").await, before);
+
+    // Connected: the answer names the account and its member and holds no secret; the member sees the account.
+    let connected = route(ROUTES[0], Some(as_olivia()), mailbox).await;
+    assert_eq!((connected.0, &connected.1["account"], &connected.1["member"], &connected.1["state"]), (201, &json!(mailbox), &json!(olivia), &json!("active")), "{connected:?}");
+    assert_eq!(connected.1.as_object().map(|answer| answer.len()), Some(4), "{connected:?}");
+    assert_eq!(code(&route(ROUTES[0], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "connected twice");
+    let listed = || async {
+        let (status, list) = asked(at, "GET", "/accounts", Some(&as_olivia()), None, None).await;
+        assert_eq!(status, 200, "{list}");
+        list["items"].as_array().and_then(|items| items.iter().find(|item| item["id"] == json!(mailbox)).cloned()).unwrap_or(Value::Null)
+    };
+    let seen = listed().await;
+    assert_eq!((&seen["email"], &seen["provider"], &seen["status"], &seen["statusCode"], &seen["hasCredential"]), (&json!(address), &json!("hosted-double"), &json!("connected"), &Value::Null, &json!(true)), "{seen}");
+
+    // The member changes the name, and nothing of the connection: not the secret, not the user name.
+    let settings = |name: &str, more: Value| { let mut body = json!({"displayName": name, "email": address, "provider": "hosted-double", "username": seen["username"]}); body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); body };
+    let revision = seen["revision"].as_i64().expect("a revision");
+    let put = |body: Value, revision: i64| async move { asked(at, "PUT", &format!("/accounts?id={mailbox}"), Some(&as_olivia()), Some(revision), Some(body)).await };
+    assert_eq!(code(&put(settings("Olivia", json!({"password": "a secret somebody typed"})), revision).await), refused(409, "HOSTED_ACCOUNT"));
+    assert_eq!(code(&put(settings("Olivia", json!({"username": "somebody-else"})), revision).await), refused(409, "HOSTED_ACCOUNT"));
+    assert_eq!(listed().await, seen, "a refused change changed the account");
+    let renamed = put(settings("Olivia at work", json!({})), revision).await;
+    assert_eq!((renamed.0, &renamed.1["displayName"], &renamed.1["status"]), (200, &json!("Olivia at work"), &json!("connected")), "{renamed:?}");
+
+    // Disabled and restored.
+    let state = || async { let seen = listed().await; (seen["status"].as_str().unwrap_or_default().to_owned(), seen["statusCode"].as_str().map(str::to_owned)) };
+    let disabled = route(ROUTES[1], Some(as_olivia()), mailbox).await;
+    assert_eq!((disabled.0, &disabled.1["mailbox"], &disabled.1["state"]), (200, &json!(mailbox), &json!("active")), "{disabled:?}");
+    assert_eq!(state().await, ("disabled".to_owned(), Some(client::MAILBOX_DISABLED.to_owned())));
+    assert_eq!(code(&route(ROUTES[1], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "disabled twice");
+    assert_eq!(code(&route(ROUTES[0], Some(as_olivia()), mailbox).await), refused(409, "HOSTED_MAILBOX_DISABLED"), "connected while disabled");
+    assert_eq!(route(ROUTES[2], Some(as_olivia()), mailbox).await.0, 200);
+    assert_eq!(code(&route(ROUTES[2], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "restored twice");
+    assert_eq!(state().await, ("connected".to_owned(), None));
+
+    // Revoked, and connected again.
+    let revoked = route(ROUTES[3], Some(as_olivia()), mailbox).await;
+    assert_eq!((revoked.0, &revoked.1["confirmed"]), (200, &json!(true)), "{revoked:?}");
+    assert_eq!(state().await, ("disabled".to_owned(), Some(client::CREDENTIAL_REVOKED.to_owned())));
+    assert_eq!(code(&route(ROUTES[3], Some(as_olivia()), mailbox).await), refused(409, "CONFLICT"), "revoked twice");
+    assert_eq!(route(ROUTES[0], Some(as_olivia()), mailbox).await.0, 201, "connected again");
+    assert_eq!(state().await, ("connected".to_owned(), None));
+
+    // Each change is in the audit under the administrator Authorization admitted, with the mailbox and no content.
+    let records: Vec<(Uuid, String)> = sqlx::query_as("SELECT actor, action FROM mail_audit WHERE organization='org-first' AND target=$1 ORDER BY id").bind(mailbox).fetch_all(&db).await.unwrap();
+    assert!(records.iter().all(|record| record.0 == olivia), "{records:?}");
+    for (action, least) in [("hosting.account.connect", 2), ("hosting.mailbox.disable", 2), ("hosting.mailbox.restore", 2), ("hosting.credential.revoke", 2), ("hosting.credential.issue", 4), ("account.update", 1)] {
+        assert!(records.iter().filter(|record| record.1 == action).count() >= least, "{action}: {records:?}");
+    }
+
+    // The suite goes on after this test: the member removes the account, and the administrator ends the mailbox.
+    let last = listed().await["revision"].as_i64().expect("a revision");
+    assert_eq!(asked(at, "DELETE", &format!("/accounts?id={mailbox}"), Some(&as_olivia()), Some(last), None).await.0, 200);
+    assert_eq!(listed().await, Value::Null);
+    assert_eq!(route(ROUTES[3], Some(as_olivia()), mailbox).await.0, 200, "the credential nobody holds is revoked");
+}

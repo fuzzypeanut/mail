@@ -4371,6 +4371,561 @@
      }
     }
    }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted/disable": {
+   "post": {
+    "operationId": "disableHostedMailbox",
+    "summary": "Disable a hosted mailbox (PRD 0093)",
+    "description": "An administrator's request, admitted like connectHostedAccount: Authorization is asked for the permission to manage the organization's mail hosting, for this request, before the body is read. A mailbox of another organization is not found, like one that does not exist. Mail commits the change and stops the account of the mailbox in the same commit (status disabled, statusCode HOSTED_MAILBOX_DISABLED), then asks the engine to end the access. state is active only when the engine answered that sign-in is refused and no session is left; pending until then.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Done and recorded in the audit.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "mailbox",
+          "revision",
+          "state"
+         ],
+         "properties": {
+          "mailbox": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "state": {
+           "enum": [
+            "active",
+            "pending"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "CONFLICT: the mailbox is disabled already. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted/restore": {
+   "post": {
+    "operationId": "restoreHostedMailbox",
+    "summary": "Restore a disabled hosted mailbox (PRD 0093)",
+    "description": "An administrator's request, admitted like connectHostedAccount: Authorization is asked for the permission to manage the organization's mail hosting, for this request, before the body is read. A mailbox of another organization is not found, like one that does not exist. The account of the mailbox synchronizes again by itself.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Done and recorded in the audit.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "mailbox",
+          "revision",
+          "state"
+         ],
+         "properties": {
+          "mailbox": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "state": {
+           "enum": [
+            "active",
+            "pending"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "CONFLICT: the mailbox is not disabled. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted/revoke": {
+   "post": {
+    "operationId": "revokeHostedCredential",
+    "summary": "Revoke the credential of a hosted mailbox (PRD 0093)",
+    "description": "An administrator's request, admitted like connectHostedAccount: Authorization is asked for the permission to manage the organization's mail hosting, for this request, before the body is read. A mailbox of another organization is not found, like one that does not exist. Mail refuses the credential and stops the account of the mailbox (statusCode HOSTED_CREDENTIAL_REVOKED) from the commit of the revocation, whatever the engine answers. confirmed says whether the engine confirmed that sign-in is refused and no session is left; asking again asks the engine again. Connecting the mailbox again issues another credential.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Done and recorded in the audit.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "mailbox",
+          "revision",
+          "confirmed"
+         ],
+         "properties": {
+          "mailbox": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "confirmed": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "CONFLICT: the mailbox has no credential whose revocation is not confirmed. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
   }
  },
  "components": {

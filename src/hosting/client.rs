@@ -23,7 +23,7 @@ use sqlx::PgExecutor;
 use uuid::Uuid;
 use crate::engine::{CredentialId, MailboxId, Refusal};
 use crate::net::{Endpoint, Policy, Security};
-use super::{audit, generated, hash_of, taken_error, Admitted, Changed, Hosting, Kind, Refused, SCHEME};
+use super::{audit, generated, hash_of, taken_error, Admitted, Changed, Hosting, Kind, Refused, Revoked, SCHEME};
 
 /// The most accounts a member has (`accounts::create` has the same limit).
 const ACCOUNTS_MOST: i64 = 20;
@@ -83,6 +83,25 @@ impl<'a> Hosting<'a> {
     /// its account back, and a credential that was withdrawn stops it. A failure here stops nothing that the change's
     /// own transaction did not stop already, and the next change of the organization repeats it.
     pub(super) async fn followed(&self, organization: &str) { let _ = follow(self.db, organization).await; }
+
+    /// Revokes what gives access to a mailbox: its credential in use, and any whose revocation the engine has not
+    /// confirmed yet, each by `credential_revoke` and its rules. A mailbox with nothing left to revoke is a conflict.
+    /// The revision is the last revocation's; confirmed only if the engine confirmed every one.
+    pub async fn access_revoke(&self, who: &'a Admitted, mailbox: Uuid) -> Result<Revoked, Refused> {
+        self.engine()?;
+        who.proof.admits(who.proof.scope())?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosted_mailbox WHERE organization=$1 AND id=$2 AND removed_at IS NULL)")
+            .bind(who.proof.organization()).bind(mailbox).fetch_one(self.db).await?;
+        if !known { return Err(Refusal::NotFound.into()) }
+        let open: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM hosted_credential WHERE organization=$1 AND mailbox_id=$2 AND confirmed_at IS NULL ORDER BY issued_at, id")
+            .bind(who.proof.organization()).bind(mailbox).fetch_all(self.db).await?;
+        let mut result = None;
+        for credential in open {
+            let revoked = self.credential_revoke(who, mailbox, credential).await?;
+            result = Some(Revoked { confirmed: revoked.confirmed && result.is_none_or(|before: Revoked| before.confirmed), revision: revoked.revision });
+        }
+        result.ok_or(Refusal::Conflict.into())
+    }
 
     /// Connects Mail's own client to a hosted mailbox, for the mailbox's member: issues the mailbox's credential and
     /// keeps it sealed in the member's account, which it makes, or renews if the member has it already. A mailbox
