@@ -139,9 +139,11 @@ jobs:
     # holds the whole build tree. Nothing is published to a registry outside the run's own test network. Measured
     # before piece 8c-17: about 9 minutes (the test stage, the Postfix and agent images, 2 min 37 s to 2 min 50 s on
     # K3s). Piece 8c-17 adds, on K3s, the hardening profile against the pods, the resolver taken away, the kill of all
-    # pods, and seven revisions over the control link with each agent stopped and killed in turn: estimated at 6 to 8
-    # minutes more, not measured (the cases have not run when this was written), so about 16 of the 30 minutes.
-    timeout-minutes: 30
+    # pods, and seven revisions over the control link with each agent stopped and killed in turn; with them the job took
+    # about 15 minutes. Mail's own live cases in a pod (tests/engine-a/helm-mail.sh: E-7, E-8, E-22) took a little over 6
+    # minutes on the development machine on 2026-12-27, without the build of the test binary, and have not been
+    # measured on a hosted runner; so about 23 of the 45 minutes are expected.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -164,7 +166,9 @@ jobs:
         # without a lease, then the same smoke cases as on Compose with test-only pods and policies beside it, the
         # hardening profile against the pods, the agents' control link, the lease, revisions over the control link
         # with each agent stopped and killed in turn, the open-relay transcript (E-18) and the reachability test of
-        # the node (E-20). Then the isolation of the test network. Test code only, on AMD64 only.
+        # the node (E-20). Then Mail's own live cases from a test-only pod: a revision that a checker refuses, agents
+        # killed during a stage and a switch (E-7), a setting probed every 200 ms (E-8), and a backup restored into
+        # empty volumes with a queue that starts held (E-22). Then the isolation of the test network. Test code only, on AMD64 only.
         run: bash tests/engine-a.sh --helm-only
 
   transcripts:

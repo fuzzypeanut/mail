@@ -1635,6 +1635,8 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges() {
     const ATTEMPTS: u32 = 8;
+    // On K3s the harness sees the agent's volume and times the kill by it; elsewhere it kills as soon as it is asked.
+    let watched = std::env::var_os("FP_ENGINE_A_KILLS_WHILE_STAGING").is_some();
     let binding = Arc::new(binding());
     let [server, organization, member] = full_lists();
     // With the three lists full there is something to write and to check. Every program's part changes each time.
@@ -1658,6 +1660,15 @@ async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_for
                 number += 1;
                 let new = Arc::new(revision(step));
                 assert!(new.hash_of(program) != before.hash_of(program), "a part did not change");
+                if watched {
+                    // The harness waits for the agent to have begun and kills it then, so the first staging is the one.
+                    let killing = tokio::spawn(async move { asked(&format!("kill-staging-{part}")).await });
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let answer = binding.stage_asked(program, number, &new.hash(), &new).await;
+                    killing.await.expect("the kill is made");
+                    assert_eq!(answer, None, "{part}: the staging was answered although its agent was killed in the middle of it");
+                    break 'killed (new, attempt)
+                }
                 let staging = { let (binding, new) = (binding.clone(), new.clone()); tokio::spawn(async move { binding.stage_asked(program, number, &new.hash(), &new).await }) };
                 // The request is with the agent by then: it is one connection to a program that waits for it.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1675,7 +1686,7 @@ async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_for
         assert_eq!(binding.resume(number, &new).await, Applied::Active, "{part}: Mail did not converge");
         let after = answering(&binding).await;
         assert!(after.iter().all(|state| revision::runs(state, number, &new.hash())), "{part}: {after:?}");
-        steps.push(json!({"killed": part, "whileItStaged": number, "heldAfterTheKill": old, "attempts": attempt, "converged": true}));
+        steps.push(json!({"killed": part, "whileItStaged": number, "heldAfterTheKill": old, "attempts": attempt, "killedWhenItsVolumeHeldTheUnfinishedRevision": watched, "converged": true}));
         before = new;
     }
     result("killed-staging", &json!(steps));
@@ -3289,6 +3300,14 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     // The peer would take the two now, the transport is asked to try again, and it is killed once: nothing leaves.
     asked("peer-accepts-later").await;
     let listed = engine.restored().await.expect("Mail lists what is held");
+    // On K3s the Mail binary itself is run beside this case, as an operator runs it beside the service: its two
+    // commands are asked of the harness, which keeps what each printed.
+    let commands = std::env::var_os("FP_ENGINE_A_COMMANDS").is_some();
+    let command = |what: &'static str| async move {
+        asked(&format!("command-{what}")).await;
+        serde_json::from_slice::<Value>(&std::fs::read(PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("command-{what}.json"))).expect("what the command printed")).expect("the command prints JSON")
+    };
+    if commands { assert_eq!(command("restored").await, json!(listed), "fp-mail engine-restored prints another list") }
     let outstanding = |found: &restored::Restored, sender: &str, wanted: &[&str]| found.held.iter().filter(|one| one.sender == sender && {
         let mut to: Vec<&str> = one.recipients.iter().map(|to| to.address.as_str()).collect();
         to.sort();
@@ -3312,7 +3331,8 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     assert!(!listed.in_mail_only.iter().any(|one| RESTORED.iter().any(|(_, _, address)| one.address == *address)), "{:?}", listed.in_mail_only);
     assert!(!listed.at_the_store_only.is_empty() && !listed.at_the_store_only.iter().any(|one| RESTORED.iter().any(|(organization, _, _)| one.directory.starts_with(&format!("{organization}/")))), "{:?}", listed.at_the_store_only);
 
-    assert_eq!(engine.release_held().await.expect("the operator releases the queue").held, listed.held);
+    let released = if commands { command("release").await } else { json!(engine.release_held().await.expect("the operator releases the queue")) };
+    assert_eq!(released["held"], json!(listed.held));
     assert!(engine.restored().await.expect("Mail lists what is held").held.is_empty());
     assert!(engine.release_held().await.expect("a second release has nothing to release").held.is_empty());
     for (organization, _, _) in RESTORED {
@@ -3359,7 +3379,7 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     assert_eq!(filed(&engine, RESTORED[0].2, &secrets[0], new[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
     let revision = engine.status(Reach::Organization(&checked(RESTORED[0].0))).await.expect("status").active_revision;
     keeping.abort();
-    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "held": listed.held.len(), "outstanding": listed.held.iter().map(|one| one.recipients.len()).sum::<usize>(), "atTheStoreOnly": listed.at_the_store_only.len(), "inMailOnly": listed.in_mail_only.len(), "deliveredOnceToEach": 4, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after}));
+    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "held": listed.held.len(), "outstanding": listed.held.iter().map(|one| one.recipients.len()).sum::<usize>(), "atTheStoreOnly": listed.at_the_store_only.len(), "inMailOnly": listed.in_mail_only.len(), "deliveredOnceToEach": 4, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after, "byTheCommandsOfTheBinary": commands}));
 }
 
 /// What came of one probe: the transport took the message, refused it, answered with a temporary error, or gave no

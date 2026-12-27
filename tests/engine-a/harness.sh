@@ -13,10 +13,10 @@
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
-#              backup | restore | control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
+#              backup | restore | backup-files PREFIX | restore-files PREFIX | database [tls] | control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
 #              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
 #              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
-#              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
+#              publish [ADDRESS [PEER_ADDRESS [MAIL_ADDRESS]]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
 set -euo pipefail
@@ -122,7 +122,44 @@ publish() { # the resolver's records, with the address the transport has now, or
   local address=${1:-}
   [ -n "$address" ] || address=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$(workload postfix)")
   [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the transport has no address to publish"
-  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}" "$mail_address"
+  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}" "${3:-$mail_address}"
+}
+database() { # the PostgreSQL of the live cases, started once
+  [ -z "$(docker ps -q --filter "name=^/$database$")" ] || return 0
+  docker rm -f "$database" >/dev/null 2>&1 || true
+  docker run -d --name "$database" --network "$net" --network-alias db --user 999:999 --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+    --tmpfs /data:size=512m,uid=999,gid=999,mode=0700 --tmpfs /var/run/postgresql:size=1m,uid=999,gid=999 --tmpfs /tmp:size=16m \
+    -e PGDATA=/data/pg -e POSTGRES_PASSWORD=synthetic-live-database -e POSTGRES_DB=fp_mail "$postgres" >/dev/null
+  for _ in $(seq 200); do
+    docker exec "$database" pg_isready -q -h db -U postgres 2>/dev/null && break
+    sleep 0.3
+  done
+  docker exec "$database" pg_isready -q -h db -U postgres || fail "the PostgreSQL of the live cases did not start"
+  # Mail's migrations name the runtime role of a deployment. Here the cases connect as the owner.
+  docker exec "$database" psql -X -q -U postgres -d fp_mail -v ON_ERROR_STOP=1 -c 'CREATE ROLE fp_mail_runtime NOLOGIN' >/dev/null
+}
+backup_files() { # the set of a backup, with the workloads stopped by the caller; $1: what the names of the volumes begin with
+  rm -rf "$state/backup"; mkdir -p "$state/backup"
+  for volume in postfix-queue dovecot-mail; do
+    docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --read-only -v "$1$volume:/volume:ro" \
+      "$python" python -I -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add("/volume", arcname=".")' >"$state/backup/$volume.tar"
+  done
+  docker exec "$database" pg_dump -U postgres -Fc fp_mail >"$state/backup/mail.dump"
+}
+restore_files() { # that set put into emptied volumes and an empty database, the same way
+  [ -s "$state/backup/mail.dump" ] || fail "there is no backup to restore"
+  for volume in postfix-revision dovecot-revision rspamd-revision postfix-queue dovecot-mail; do
+    docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
+      -v "$1$volume:/volume" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py empty "${volume%%-*}"
+  done
+  for volume in postfix-queue dovecot-mail; do
+    docker run --rm -i --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --security-opt no-new-privileges:true --read-only \
+      -v "$1$volume:/volume" "$python" python -I -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extractall("/volume", filter="fully_trusted")' <"$state/backup/$volume.tar"
+  done
+  docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE fp_mail WITH (FORCE)' -c 'CREATE DATABASE fp_mail' >/dev/null
+  docker exec -i "$database" pg_restore -U postgres -d fp_mail --exit-on-error <"$state/backup/mail.dump"
 }
 
 case ${1:-} in
@@ -311,15 +348,9 @@ EOF
   backup)
     # What an operator backs up, as one set (PRD 0093, E-22): the queue volume, the mailbox volume and Mail's database.
     # The workloads are stopped while the volumes are read, so that the set is of one moment. They start again after it.
-    rm -rf "$state/backup"; mkdir -p "$state/backup"
     # shellcheck disable=SC2046
     docker stop $(containers all) >/dev/null
-    for volume in postfix-queue dovecot-mail; do
-      docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --read-only -v "${id}_$volume:/volume:ro" \
-        "$python" python -I -c 'import sys, tarfile
-with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add("/volume", arcname=".")' >"$state/backup/$volume.tar"
-    done
-    docker exec "$database" pg_dump -U postgres -Fc fp_mail >"$state/backup/mail.dump"
+    backup_files "${id}_"
     admit >/dev/null
     # shellcheck disable=SC2046
     docker start $(containers all) >/dev/null
@@ -335,22 +366,29 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add(
     "$0" keeper stop
     # shellcheck disable=SC2046
     docker kill -s KILL $(containers all) >/dev/null
-    for volume in postfix-revision dovecot-revision rspamd-revision postfix-queue dovecot-mail; do
-      docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
-        -v "${id}_$volume:/volume" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py empty "${volume%%-*}"
-    done
-    for volume in postfix-queue dovecot-mail; do
-      docker run --rm -i --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --security-opt no-new-privileges:true --read-only \
-        -v "${id}_$volume:/volume" "$python" python -I -c 'import sys, tarfile
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extractall("/volume", filter="fully_trusted")' <"$state/backup/$volume.tar"
-    done
-    docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE fp_mail WITH (FORCE)' -c 'CREATE DATABASE fp_mail' >/dev/null
-    docker exec -i "$database" pg_restore -U postgres -d fp_mail --exit-on-error <"$state/backup/mail.dump"
+    restore_files "${id}_"
     admit >/dev/null
     # shellcheck disable=SC2046
     docker start $(containers all) >/dev/null
     agents
     publish >/dev/null
+    ;;
+  backup-files)
+    # "backup" and "restore" without the workloads, for the K3s leg, whose pods are stopped and started by helm-mail.sh.
+    backup_files "${2:?what the names of the volumes begin with}"
+    ;;
+  restore-files)
+    restore_files "${2:?what the names of the volumes begin with}"
+    ;;
+  database)
+    # The PostgreSQL of the live cases by itself. "tls": it also takes TLS, with a certificate of the run for the name
+    # db, because the Mail binary connects no other way (the live cases connect without).
+    database
+    if [ "${2:-}" = tls ]; then
+      for file in key cert; do docker exec -i "$database" sh -c "umask 077; cat >/tmp/$file.pem" <"$state/secrets/database/$file.pem"; done
+      docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_cert_file = '/tmp/cert.pem'" -c "ALTER SYSTEM SET ssl_key_file = '/tmp/key.pem'" \
+        -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()' >/dev/null
+    fi
     ;;
   keeper)
     case ${2:-} in
@@ -431,7 +469,7 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
   publish)
     # The resolver's records again, for the transport and the peer of this run or at the addresses given (the pods
     # of tests/engine-a/helm.sh).
-    publish "${2:-}" "${3:-}"
+    publish "${2:-}" "${3:-}" "${4:-}"
     ;;
   verdict)
     # What the filter decided for the one message whose Message-ID holds this subject, from the filter's own log.
@@ -494,19 +532,7 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
     # run's binding (operator configuration: names, authorities, Mail's certificate) and a PostgreSQL of the run.
     # ENGINE_A_MAIL_IMAGE is that stage's image. Arguments: the test names, then NAME=value for the tests.
     image=${ENGINE_A_MAIL_IMAGE:?the runner builds the stage engine-a-live of the Dockerfile and names it here}
-    if [ -z "$(docker ps -q --filter "name=^/$database$")" ]; then
-      docker rm -f "$database" >/dev/null 2>&1 || true
-      docker run -d --name "$database" --network "$net" --network-alias db --user 999:999 --cap-drop ALL --security-opt no-new-privileges:true --read-only \
-        --tmpfs /data:size=512m,uid=999,gid=999,mode=0700 --tmpfs /var/run/postgresql:size=1m,uid=999,gid=999 --tmpfs /tmp:size=16m \
-        -e PGDATA=/data/pg -e POSTGRES_PASSWORD=synthetic-live-database -e POSTGRES_DB=fp_mail "$postgres" >/dev/null
-      for _ in $(seq 200); do
-        docker exec "$database" pg_isready -q -h db -U postgres 2>/dev/null && break
-        sleep 0.3
-      done
-      docker exec "$database" pg_isready -q -h db -U postgres || fail "the PostgreSQL of the live cases did not start"
-      # Mail's migrations name the runtime role of a deployment. Here the cases connect as the owner.
-      docker exec "$database" psql -X -q -U postgres -d fp_mail -v ON_ERROR_STOP=1 -c 'CREATE ROLE fp_mail_runtime NOLOGIN' >/dev/null
-    fi
+    database
     names=() settings=()
     for argument in "${@:2}"; do
       case $argument in *=*) settings+=(-e "$argument") ;; *) names+=("$argument") ;; esac

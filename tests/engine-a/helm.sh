@@ -20,6 +20,8 @@
 #   6. The agents' control link and the lease (control.py, the keeper). Then revisions over that link without Mail's
 #      code (revise.py): one that the store's checker refuses, and six changes of revision with each agent in turn
 #      stopped where it stands and killed (E-7, E-29, at the level of the control link; piece 8c-17).
+#   7. Mail's own code in a pod of the test-only namespace (helm-mail.sh): the live cases of an interrupted revision
+#      (E-7), of a setting probed every 200 ms (E-8), and of a backup and its restore (E-22).
 #
 # How the workloads find each other is the chart's: a fixed cluster address for the store and for the filter, and a
 # host alias for each in the transport's pod. No name of the engine is looked up anywhere, and the chart opens no
@@ -88,6 +90,7 @@ node_report() { # what the node's container says of itself. The node is removed 
 }
 cleanup() { # this leg's own containers and routes; the rest of the run is the runner's
   code=$?
+  [ -z "${mail_requests:-}" ] || kill "$mail_requests" 2>/dev/null || true   # helm-mail.sh
   # A node that stopped answers nothing below: its state and its own log are what is left to read, and they are
   # printed for every failure of the leg (2026-12-26: a hosted run lost the node while it took an image, and the log
   # of that run holds neither).
@@ -630,7 +633,7 @@ located() { # where the three pods are now
   [[ $transport =~ ^[0-9.]+$ && $store =~ ^[0-9.]+$ && $filter =~ ^[0-9.]+$ ]] || fail "the cluster did not report the new pods' addresses"
   keeper_hosts
   aim
-  h publish "$transport" "$peer" >/dev/null
+  h publish "$transport" "$peer" "${mail_pod:-}" >/dev/null   # and Mail's test pod, once there is one (helm-mail.sh)
 }
 declare -A had
 for program in postfix dovecot rspamd; do had[$program]=$(kube -n "$namespace" get pod "mail-engine-a-$program-0" -o jsonpath='{.metadata.uid}'); done
@@ -873,3 +876,7 @@ cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 [ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
 [ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
 note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone, and with the resolver gone, mail is deferred, and delivered again when each is back; nothing is queued (E-23, protocol level)"
+
+# ---- Mail's own code on K3s (E-7, E-8, E-22), after every case that needs the fixture's revision and accounts.
+# shellcheck source=tests/engine-a/helm-mail.sh
+. "$here/helm-mail.sh"

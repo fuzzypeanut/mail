@@ -11,7 +11,8 @@
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
 #                                      smoke cases there, with test-only pods and policies, the hardening profile
 #                                      against the pods, and revisions over the control link with each agent
-#                                      stopped and killed in turn (tests/engine-a/helm.sh)
+#                                      stopped and killed in turn (tests/engine-a/helm.sh); then live cases of Mail's
+#                                      own code in a test-only pod (tests/engine-a/helm-mail.sh; E-7, E-8, E-22)
 #   bash tests/engine-a.sh --helm-only  the K3s leg without the cases on Compose: the rendering and the start of the harness, then
 #                                      the chart on the K3s node, then the isolation check. With the first form in
 #                                      another run it covers what --helm covers in one (CI: the jobs engine and engine-k3s)
@@ -479,7 +480,7 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
 if [ -n "$only" ]; then
-  echo "PASS the Engine A harness, the K3s leg alone: the 16 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+  echo "PASS the Engine A harness, the K3s leg alone: the 16 smoke cases and 7 of Mail's live cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's other live cases are the other run's (bash tests/engine-a.sh)"
 else
   echo "PASS the Engine A harness: 16 smoke cases on Compose${helm:+ and the same 16 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
 fi

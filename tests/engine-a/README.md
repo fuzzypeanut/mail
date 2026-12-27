@@ -23,7 +23,7 @@ Everything is named `mail-engine-a-test-<random>…` and removed at the end. The
 | `…-dns` | [dns.py](dns.py) at 192.0.2.53: answers only for the hosted domains, `peer.test`, `forged.test` and the empty zones of the fixture's blocked senders, refuses every other name, has no upstream, logs every query. |
 | `…-peer` | [peer.py](peer.py) at 192.0.2.25 (`peer.test`): receives mail for `peer.test` with STARTTLS and verifies DKIM against the test resolver ([dkim.py](dkim.py)); sends mail in on request, signed with its own DKIM key when it is in its own name. |
 | `…-client` | [smoke.py](smoke.py), for the length of the cases. |
-| `…-k3s` | Only with `--helm`: a K3s node on the same network ([helm.sh](helm.sh)), with the engine's three pods and, in a namespace of their own, a test-only peer and client. |
+| `…-k3s` | Only with `--helm`: a K3s node on the same network ([helm.sh](helm.sh)), with the engine's three pods and, in a namespace of their own, a test-only peer, a client and at the end a pod for Mail's own code. |
 
 Order of `harness.sh up`, each step failing the run:
 
@@ -54,7 +54,7 @@ that does not hold.
 
 `bash tests/engine-a.sh` (about three minutes once the test stage is built; `--measure` adds about three; the K3s
 leg of `--helm` took 2 min 37 s to 2 min 50 s on the hosted runner before piece 8c-17, whose cases are estimated at 6
-to 8 minutes more and had not run when this was written):
+to 8 minutes more; [helm-mail.sh](helm-mail.sh) took a little over 6 minutes on the development machine):
 
 - Self-tests of the resolver, the DKIM verifier and signer, the revision reader and the reader of the filter's log
   ([test_harness.py](test_harness.py)).
@@ -138,11 +138,11 @@ to 8 minutes more and had not run when this was written):
 - SIGKILL of all three workloads again: each agent starts its program with the revision Mail put in force.
 - `--measure` ([measure.sh](measure.sh)): Postfix with each of its five capabilities removed in turn, on the used
   queue volume and on a new one.
-- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same smoke cases with test-only openings beside it (all sixteen, among them the resolver taken away); then the hardening profile against the pods, and revisions over the control link with each agent stopped and killed in turn. See below.
+- `--helm` ([helm.sh](helm.sh)): the chart on K3s, closed as shipped, and the same smoke cases with test-only openings beside it (all sixteen, among them the resolver taken away); then the hardening profile against the pods, and revisions over the control link with each agent stopped and killed in turn; then live cases of Mail's own code in a pod ([helm-mail.sh](helm-mail.sh)). See below.
 - `--helm-only`: the K3s leg without the cases on Compose. The revision is rendered and compared, the harness is
   started with its admission and hardening checks, then [helm.sh](helm.sh) runs, then the isolation check. The
   self-tests, the refusals before start, the smoke cases on Compose, the lease cases, the agents' control link on
-  Compose and Mail's live cases are left out: they are the run without this option. CI runs the two beside each
+  Compose and Mail's other live cases are left out: they are the run without this option. CI runs the two beside each
   other, as the jobs `engine` (`bash tests/engine-a.sh`) and `engine-k3s` (`bash tests/engine-a.sh --helm-only`);
   together they run what `--helm` runs in one.
 
@@ -192,7 +192,7 @@ Order of the leg, each step failing the run:
    at once** (deleted without a grace period; the new pods start through the same checks, and mail is delivered).
 9. The agents' control link ([control.py](control.py)) and the lease with nobody renewing.
 10. **Revisions over the control link** ([revise.py](revise.py), E-7 and E-29 at the level of the control link). Mail's
-    adapter does not run on K3s, so `revise.py` says what the adapter says, from the client's pod with Mail's test
+    adapter has no part in this step, so `revise.py` says what the adapter says, from the client's pod with Mail's test
     certificate. A revision that the store's checker refuses is staged and switched nowhere, and every agent reports
     what it reported before. Then six changes of revision: each agent in turn is stopped where it stands (SIGSTOP from
     the node) while the other two switch, and its program is gone within 5 seconds of the moment the change began; and
@@ -202,6 +202,31 @@ Order of the leg, each step failing the run:
     keeper by itself renews whatever each agent has in force, which Mail never does. The revisions are the run's
     rendered one and copies of it with one comment line more in each program's configuration, or with the one line
     the store's checker refuses: they are no revisions of Mail's renderer.
+11. The open-relay transcript, and the count of the smoke cases.
+12. **Mail's own code** ([helm-mail.sh](helm-mail.sh); E-7, E-8, E-22), last, because it replaces the fixture's
+    revision and accounts. See below.
+
+**Mail's own code on K3s.** A pod of the test-only namespace holds the test binary of the live cases
+(src/engine/a/live.rs, the binary that runs on Compose) and the Mail binary. It has Mail's test certificate and binding. The
+PostgreSQL is a container of the run on the test network. [k3s-test-mail.yaml](k3s-test-mail.yaml) is the pod and all
+that opens the engine to it, test-only like the others: three policies `test-only-mail-*` for that pod alone (port 2610 of the three agents,
+the SMTP and submission ports of the transport, the IMAP port of the store), and three cluster-internal Services
+`test-only-*` with fixed addresses, so that Mail finds a pod that was replaced by the name its binding gives. The
+chart still opens no route from Mail to the engine; that stays the operator's and an owner question. The cases:
+
+- a revision that each program's checker refuses in turn, through Mail's adapter (E-7);
+- each agent killed after a stage, after the first program switched and after all switched, and killed while it stages
+  a revision (here the node looks into the volume of the claim and kills when the unfinished directory of the revision
+  is there); and the filter's agent stopped where it stands for longer than a lease, during a switch (E-7, E-29);
+- each first-slice setting probed every 200 ms, undisturbed rollout (E-8);
+- the backup and the restore with a queue that starts held (E-22). Here the held queue is listed and released by the
+  Mail binary itself, `fp-mail engine-restored` and `fp-mail engine-release`, run beside the case.
+
+What a case asks of the harness is done with the means of a cluster. *Kill*: SIGKILL from the node to the agent, the
+container's first process, and then the pod is deleted, so that the StatefulSet makes a new one with the same claims (after a few
+kills in the same pod the kubelet waits minutes before it starts the container again; that way back is shown in
+step 10). *Cut off*: the node's end of the pod's network link is taken down. *Hang*: SIGSTOP from the node. *Backup* and *restore*: the
+StatefulSets are scaled to no pod while the volumes of the claims are read or replaced.
 
 **Why the peer and the client are pods here.** Nothing outside a cluster reaches a pod unless a port is published, and
 the harness publishes none; a route through the node was tried and carried nothing on Docker's internal network. So on K3s a
@@ -222,12 +247,10 @@ shell and `openssl`, whose client reports the TCP connection before any handshak
 
 **The agent on K3s.** The pods start through the chart's init container, and each agent starts its program from the
 restored revision. Port 2610 is refused from everywhere with the shipped chart; a fourth test-only policy opens it
-to the client's pod alone, in the place of Mail, and [control.py](control.py) runs there. **Mail's adapter and the
-five live cases do not run on K3s**: the chart opens no route from Mail to the agents, and there is no Mail pod.
+to the client's pod alone, in the place of Mail, and [control.py](control.py) runs there.
 
-**Not on K3s:** Mail's adapter and everything that needs it (a revocation, a rollout that Mail cuts short, the
-contract fixtures, the burst cases), an agent cut off by the network instead of stopped, slow renewals, an agent
-killed while it writes a staged revision, `--measure`, more than one node, IPv6.
+**Not on K3s:** the other live cases (a revocation, a rollout that Mail cuts short and the probe of a setting during
+one, the contract fixtures, the burst cases), slow renewals, `--measure`, more than one node, IPv6.
 
 ## Another settings fixture or revision
 

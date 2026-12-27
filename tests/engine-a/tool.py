@@ -172,6 +172,8 @@ def keys(revision, out):
     # host name alone would be refused there (PRD 0093, piece 8c-9).
     authority(out / "engine-ca", "mail-engine-a-test engine authority")
     issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth", ("postfix", "dovecot"))
+    # The PostgreSQL of the live cases, for the Mail binary, which verifies its database's certificate (helm-mail.sh).
+    issued(out / "engine-ca", out / "database", "db", "serverAuth")
     # The control link (PRD 0093 order step 8, 8c): a second authority of this run issues one certificate to each
     # agent and one to Mail. Each agent's operator secret holds its own key, its certificate and the authority's
     # certificate; Mail's binding holds its own. "stranger" is from the same authority under another name, and
