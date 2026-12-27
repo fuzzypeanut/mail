@@ -2379,7 +2379,7 @@ fn running() -> Option<AccountState> { Some(("connected".to_owned(), None, true,
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stops_when_its_access_ends_hosting() {
-    use client::{Connected, NotConnected, CREDENTIAL_REVOKED, MAILBOX_DISABLED, MAILBOX_REMOVED};
+    use client::{Connected, NotConnected, CHANGE_PENDING, CREDENTIAL_REVOKED, MAILBOX_DISABLED, MAILBOX_REMOVED};
     let (db, sealer, engine) = (database().await, sealer(), Lagging::new());
     let hosting = Hosting::new(&db, Some(&engine), &sealer);
     let (first, second) = (organization(&db, "example.test").await, organization(&db, "second.test").await);
@@ -2450,7 +2450,15 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
     hosting.mailbox_disable(&first.who, mailbox.0).await.unwrap();
     assert_eq!(account_state(&db, mailbox.0).await, stopped(MAILBOX_DISABLED));
     assert_eq!(hosting.account_connect(&first.who, mailbox.0, &approved(993)).await, refused(Refusal::Disabled));
-    hosting.mailbox_restore(&first.who, mailbox.0).await.unwrap();
+    // Restored, but the engine has not put the revision in force: the account does not go on. (A client that went on
+    // at Mail's commit met the transport of the revision before, which refused its message for good: hosted run of
+    // 3cdbe74.) It goes on when the revision is in force.
+    engine.pending.store(true, Ordering::SeqCst);
+    assert_eq!(hosting.mailbox_restore(&first.who, mailbox.0).await.unwrap().state, RevisionState::Pending);
+    assert_eq!(account_state(&db, mailbox.0).await, stopped(MAILBOX_DISABLED), "the account of a mailbox whose restoring is not in force");
+    engine.pending.store(false, Ordering::SeqCst);
+    hosting.revisions_confirm(&first.who).await.unwrap();
+    hosting.reconcile_of(&first.name).await.unwrap();
     assert_eq!(account_state(&db, mailbox.0).await, running());
 
     // Revoked: stopped from the commit of the revocation, while the engine has not confirmed it, and after.
@@ -2490,7 +2498,7 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
         hosting.breaking(Some(step));
         assert_eq!(hosting.account_connect(&first.who, second_box.0, &approved(993)).await, refused(Refusal::Unavailable), "{step:?}");
         hosting.breaking(None);
-        assert_eq!(account_state(&db, second_box.0).await, running(), "{step:?}: the account of an intent whose outcome is not known");
+        assert_eq!(account_state(&db, second_box.0).await, stopped(CHANGE_PENDING), "{step:?}: the account of an intent whose outcome is not known waits");
         let kept: Vec<u8> = sqlx::query_scalar("SELECT sealed_credential FROM account WHERE id=$1").bind(second_box.0).fetch_one(&db).await.unwrap();
         let held = sealer.open(&kept, &first.name, ada, second_box.0).expect("the secret the account keeps");
         let taken = engine.credential_check(first.who.proof(), second_box, &held).await.is_ok_and(|sign_in| sign_in.accepted);

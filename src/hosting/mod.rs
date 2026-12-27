@@ -630,6 +630,8 @@ async fn settle_pending(db: &mut sqlx::PgConnection, organization: &str, generat
         sqlx::query("UPDATE hosting_revision SET state='active', activated_at=clock_timestamp() WHERE organization=$1 AND revision=$2 AND state='pending'")
             .bind(organization).bind(revision).execute(&mut *db).await?;
     }
+    // An account of Mail's own client that waited for a revision goes on when it is in force (`client::follow`).
+    client::follow(&mut *db, organization).await?;
     Ok(())
 }
 

@@ -32,6 +32,8 @@ const ACCOUNTS_MOST: i64 = 20;
 pub const MAILBOX_REMOVED: &str = "HOSTED_MAILBOX_REMOVED";
 pub const MAILBOX_DISABLED: &str = "HOSTED_MAILBOX_DISABLED";
 pub const CREDENTIAL_REVOKED: &str = "HOSTED_CREDENTIAL_REVOKED";
+/// The account waits for a change of the mailbox that the engine does not have in force yet.
+pub const CHANGE_PENDING: &str = "HOSTED_CHANGE_PENDING";
 
 /// What was connected: the account (its identifier is the mailbox's), its member, the credential and its revision.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,7 +59,10 @@ const REASON: &str = "CASE WHEN m.removed_at IS NOT NULL OR d.removed_at IS NOT 
 
 /// Brings the accounts of an organization's hosted mailboxes in step with its hosting tables. An account whose
 /// mailbox gives no access is disabled with the reason, loses a synchronization it holds, and asks for none; one that
-/// was stopped for such a reason and has access again is connected and synchronizes. Any other account, and an
+/// was stopped for such a reason and has access again is connected and synchronizes, but only once the organization's
+/// newest revision is in force at the engine: Mail's tables say what shall be, and a client that goes on before the
+/// engine has it meets the programs of the revision before (a message sent then was refused for good by a transport
+/// that did not know the restored mailbox yet). Taking access away does not wait. Any other account, and an
 /// account disabled for another reason, is not touched. The number of accounts changed.
 pub(super) async fn follow(db: impl PgExecutor<'_>, organization: &str) -> Result<u64, sqlx::Error> {
     let statement = format!("UPDATE account a SET status=CASE WHEN r.reason IS NULL THEN 'connected' ELSE 'disabled' END, status_code=r.reason,
@@ -67,7 +72,8 @@ pub(super) async fn follow(db: impl PgExecutor<'_>, organization: &str) -> Resul
             JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.organization=$1) r
         WHERE a.organization=$1 AND a.organization=r.organization AND a.id=r.id AND a.actor=r.account
           AND ((r.reason IS NOT NULL AND (a.status<>'disabled' OR a.status_code IS DISTINCT FROM r.reason))
-            OR (r.reason IS NULL AND a.status='disabled' AND a.status_code IN ('HOSTED_MAILBOX_REMOVED','HOSTED_MAILBOX_DISABLED','HOSTED_CREDENTIAL_REVOKED')))");
+            OR (r.reason IS NULL AND a.status='disabled' AND a.status_code IN ('HOSTED_MAILBOX_REMOVED','HOSTED_MAILBOX_DISABLED','HOSTED_CREDENTIAL_REVOKED','HOSTED_CHANGE_PENDING')
+                AND (SELECT v.state FROM hosting_revision v WHERE v.organization=$1 AND v.state<>'refused' ORDER BY v.revision DESC LIMIT 1)='active'))");
     Ok(sqlx::query(&statement).bind(organization).execute(db).await?.rows_affected())
 }
 
@@ -141,9 +147,11 @@ impl<'a> Hosting<'a> {
             .bind(organization).bind(credential.0).bind(mailbox).bind(SCHEME).bind(&hash).bind(open.checked.actor())
             .execute(&mut *open.tx).await.map_err(taken_error)?;
         let sealed = self.sealer.seal(secret.expose(), organization, member, mailbox).map_err(|_| Refused::Because(Refusal::Unavailable))?;
+        // The account waits until the engine has the credential in force (`follow`, after the change is settled): a
+        // worker that took it at this commit would sign in with a secret the engine does not know yet.
         let written = if existing.is_some() {
             sqlx::query("UPDATE account SET provider=$4, imap_host=$5, imap_port=$6, imap_security=$7, smtp_host=$8, smtp_port=$9, smtp_security=$10, username=$11,
-                sealed_credential=$12, status='connected', status_code=NULL, sync_requested=true, revision=revision+1 WHERE organization=$1 AND actor=$2 AND id=$3")
+                sealed_credential=$12, status='disabled', status_code='HOSTED_CHANGE_PENDING', sync_requested=false, revision=revision+1 WHERE organization=$1 AND actor=$2 AND id=$3")
                 .bind(organization).bind(member).bind(mailbox).bind(&provider.id)
                 .bind(&provider.imap.host).bind(i32::from(provider.imap.port)).bind(provider.imap.security.as_str())
                 .bind(&provider.smtp.host).bind(i32::from(provider.smtp.port)).bind(provider.smtp.security.as_str())
@@ -151,7 +159,7 @@ impl<'a> Hosting<'a> {
         } else {
             // The member may hold the address as an account of another kind already: that one is not replaced.
             sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,
-                username,sealed_credential,sent_copy,status) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'connected') ON CONFLICT (organization,actor,email) DO NOTHING")
+                username,sealed_credential,sent_copy,status,status_code) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'disabled','HOSTED_CHANGE_PENDING') ON CONFLICT (organization,actor,email) DO NOTHING")
                 .bind(organization).bind(member).bind(mailbox).bind(&address).bind(&provider.id)
                 .bind(&provider.imap.host).bind(i32::from(provider.imap.port)).bind(provider.imap.security.as_str())
                 .bind(&provider.smtp.host).bind(i32::from(provider.smtp.port)).bind(provider.smtp.security.as_str())
@@ -177,7 +185,7 @@ impl<'a> Hosting<'a> {
                 // intent is committed and its outcome is not known to Mail yet: the engine was not asked, or took the
                 // secret and Mail did not record it. Only the durable row decides. Withdrawn: an account that only
                 // this request made holds a secret for nothing, and goes; one the member had before stays, stopped
-                // (`follow`). Not known: the account stays as committed, with the secret the engine may have. The
+                // (`follow`). Not known: the account stays as committed, waiting, with the secret the engine may have. The
                 // reconciler settles the intent, always by withdrawing (an intent holds no secret to offer again), and
                 // `follow` then stops the account; connecting again settles it first and renews the account.
                 let withdrawn: Option<bool> = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM hosted_credential WHERE organization=$1 AND id=$2")
