@@ -148,7 +148,7 @@ for host in hosts:
                      b'{"verb":"renew"}', b'{"verb":"renew","revision":1,"hash":"' + b"0" * 64 + b'","seconds":86400}', b'{"verb":"lease","seconds":86400}',
                      b'{"verb":"release","message":"ALL"}', b'{"verb":"held","delete":true}', b'{"verb":"mailboxes","path":"/"}', b'{"verb":"fence"}',
                      # What a move asks of the store and of the transport: the other two agents refuse the verb itself.
-                     b'{"verb":"contents","mailbox":"../../etc"}', b'{"verb":"send","mailbox":"*"}', b'{"verb":"take","mailbox":"-A","fence":1}',
+                     b'{"verb":"contents","mailbox":"../../etc"}', b'{"verb":"send","mailbox":"*"}', b'{"verb":"take","mailbox":"-A","fence":1,"anew":false}',
                      b'{"verb":"deliver","mailbox":"x@y.test","sender":"","content":""}',
                      b'{"verb":"message","message":"-q"}', b'{"verb":"remove","message":"ALL","arrived":1}', b'{"verb":"hold","message":"ALL","arrived":1}'):
         answer = ask(program, address, "mail", document)

@@ -41,8 +41,8 @@ impl Installations for Between {
     fn knows(&self, installation: &str) -> bool { self.at(installation).is_ok() }
     fn provider(&self, installation: &str) -> Option<Provider> { self.installations.iter().find(|(engine, _)| engine.installation == installation).and_then(|(_, provider)| provider.clone()) }
     fn placed<'a>(&'a self, installation: &'a str, moving: &'a Moving) -> moves::Answer<'a, Standing> { Box::pin(async move { self.at(installation)?.placed(moving).await }) }
-    fn copied<'a>(&'a self, from: &'a str, to: &'a str, _moving: &'a Moving, mailbox: Uuid) -> moves::Answer<'a, bool> {
-        Box::pin(async move { copied(self.at(from)?, self.at(to)?, mailbox).await })
+    fn copied<'a>(&'a self, from: &'a str, to: &'a str, _moving: &'a Moving, mailbox: Uuid, anew: bool) -> moves::Answer<'a, bool> {
+        Box::pin(async move { copied(self.at(from)?, self.at(to)?, mailbox, anew).await })
     }
     fn contents<'a>(&'a self, installation: &'a str, _moving: &'a Moving, mailbox: Uuid) -> moves::Answer<'a, Contents> {
         Box::pin(async move {
@@ -178,19 +178,26 @@ async fn handed_on(mut from: ReadHalf<Link>, mut to: WriteHalf<Link>) -> Option<
     }
 }
 
-async fn copied(from: &EngineA, to: &EngineA, mailbox: Uuid) -> Result<bool, Refusal> {
+async fn copied(from: &EngineA, to: &EngineA, mailbox: Uuid, anew: bool) -> Result<bool, Refusal> {
     let mailbox = mailbox.as_hyphenated().to_string();
-    // The target first: it refuses a mailbox that is open there, and a number that is over.
-    let target = to.binding.converse(Program::Dovecot, &Request::Take { mailbox: mailbox.clone(), fence: to.binding.fence() }).await.ok_or(Refusal::Unavailable)?;
-    let source = from.binding.converse(Program::Dovecot, &Request::Send { mailbox }).await.ok_or(Refusal::Unavailable)?;
-    let ((source_reads, source_writes), (target_reads, target_writes)) = (tokio::io::split(source), tokio::io::split(target));
-    let (sent, taken) = tokio::join!(handed_on(source_reads, target_writes), handed_on(target_reads, source_writes));
-    match (sent, taken) {
+    let ended = copy(from, to, &mailbox, anew).await?;
+    // The store's command does not get from what the target has to what the source has (the inbox of an older copy that
+    // went on by itself, for example, which it would have to delete and can not). Then the copy is made from nothing.
+    let ended = if !anew && matches!(ended, (Some(_), Some(code)) if code != 0 && code != 2) { eprintln!("engine a: a copy of a mailbox ended with {ended:?} (source, target) and is made anew"); copy(from, to, &mailbox, true).await? } else { ended };
+    match ended {
         (Some(0), Some(0)) => Ok(true),
         // The program's own word for "some changes could not be made, run it again": the mailbox changed meanwhile.
         (Some(_), Some(2)) => Ok(false),
         ended => { eprintln!("engine a: a copy of a mailbox ended with {ended:?} (source, target)"); Err(Refusal::Unavailable) }
     }
+}
+/// One run of the two stores' commands, and how each ended.
+async fn copy(from: &EngineA, to: &EngineA, mailbox: &str, anew: bool) -> Result<(Option<i32>, Option<i32>), Refusal> {
+    // The target first: it refuses a mailbox that is open there, and a number that is over.
+    let target = to.binding.converse(Program::Dovecot, &Request::Take { mailbox: mailbox.to_owned(), fence: to.binding.fence(), anew }).await.ok_or(Refusal::Unavailable)?;
+    let source = from.binding.converse(Program::Dovecot, &Request::Send { mailbox: mailbox.to_owned() }).await.ok_or(Refusal::Unavailable)?;
+    let ((source_reads, source_writes), (target_reads, target_writes)) = (tokio::io::split(source), tokio::io::split(target));
+    Ok(tokio::join!(handed_on(source_reads, target_writes), handed_on(target_reads, source_writes)))
 }
 
 async fn carried(from: &EngineA, to: &EngineA, moving: &Moving, waiting: &Waiting, delivery: Uuid) -> Result<Carried, Refusal> {

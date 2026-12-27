@@ -137,9 +137,9 @@ impl Installations for Two {
             Ok(told)
         })
     }
-    fn copied<'a>(&'a self, from: &'a str, to: &'a str, _moving: &'a Moving, mailbox: Uuid) -> Answer<'a, bool> {
+    fn copied<'a>(&'a self, from: &'a str, to: &'a str, _moving: &'a Moving, mailbox: Uuid, anew: bool) -> Answer<'a, bool> {
         Box::pin(async move {
-            let mut world = self.asked(from, "copy")?;
+            let mut world = self.asked(from, if anew { "copy anew" } else { "copy" })?;
             assert!(!world.sides[to].standing.is_some_and(|standing| standing.open) && world.sides[to].standing.is_some(), "copied to an installation that is not closed");
             let copy = world.sides[from].mail.get(&mailbox).cloned().unwrap_or_default();
             world.sides.get_mut(to).unwrap().mail.insert(mailbox, copy);
@@ -356,8 +356,12 @@ async fn a_difference_or_an_open_writer_stops_a_move_before_its_switch_and_it_ca
     assert_eq!(found.iter().map(|one| one.item).collect::<BTreeSet<_>>(), BTreeSet::from([Item::Count, Item::NextUid, Item::MessageExtra]));
     before_the_switch(placed(&db, &first.name).await);
     assert_eq!(step(&db, &first.name).await, ("reconciling".to_owned(), Some("different".to_owned())));
-    // It stays closed while the difference does, and nothing in the record names a folder or a message.
+    // It stays closed while the difference does, and nothing in the record names a folder or a message. The next copy
+    // is not built on the one that was found different.
+    let anew = |world: &World| world.asked.iter().filter(|asked| asked.starts_with("copy anew")).count();
+    assert_eq!(anew(&two.world()), 0);
     assert!(matches!(moves.advance(&first.name, id).await, Err(Stopped::Different(_))));
+    assert_eq!(anew(&two.world()), 1);
     before_the_switch(placed(&db, &first.name).await);
     // Cancelling needs the target's word that it is closed; then the source goes on with everything that waited.
     two.world().sides.get_mut(TO).unwrap().down = true;

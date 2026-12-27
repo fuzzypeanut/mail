@@ -17,6 +17,11 @@ use crate::engine::a::moving::Between;
 const SECOND: &str = "second";
 fn second_binding() -> Binding { Binding::load(Path::new(&variable("FP_ENGINE_A_SECOND_BINDING"))).expect("the binding of the second installation") }
 
+/// A case that does not end says nothing of where it stands: after 15 minutes it is ended, with what it printed.
+fn limited() {
+    std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(900)); eprintln!("the case did not end within 15 minutes"); std::process::exit(101) });
+}
+
 /// Mail as one process of it has the two installations: an adapter of each and what keeps their leases.
 struct Pair { first: Arc<EngineA>, second: Arc<EngineA>, keeping: [tokio::task::JoinHandle<()>; 2] }
 impl Pair {
@@ -240,6 +245,7 @@ async fn moved(db: &PgPool, keys: &Arc<FixtureKeys>, organization: &str, domain:
     let id = { let between = pair.between(); Moves::new(db, &between).begin(organization, domain, from, to).await.expect("the move begins") };
     let (mut died, mut point, mut within, mut tried) = (Vec::new(), 0, String::new(), 0);
     let mut struck = HashSet::new();
+    let started = Instant::now();
     loop {
         let before = step_of(db, id).await;
         if before != within { within = before.clone(); point = 0; }
@@ -249,6 +255,7 @@ async fn moved(db: &PgPool, keys: &Arc<FixtureKeys>, organization: &str, domain:
         if kills { moves.kill.store(point, Ordering::SeqCst); }
         let result = moves.advance(organization, id).await;
         let after = step_of(db, id).await;
+        eprintln!("{:?} point {point}: {before} to {after}, {}", started.elapsed(), if result.is_ok() { "ended" } else { "stopped" });
         // One writer whatever happened, and which one it is follows the step.
         let switched = ["opening", "carrying", "done"].contains(&after.as_str());
         let writer = writers(db, domain).await;
@@ -355,6 +362,7 @@ fn turns(known: &Known) -> Vec<usize> {
 #[tokio::test]
 #[ignore = "needs two installations of the Engine A harness (tests/engine-a/moves.sh)"]
 async fn a_domain_moves_and_moves_back_with_mail_arriving_a_member_at_work_and_mail_killed_at_every_step() {
+    limited();
     const ADDRESS: &str = "olivia@move.test";
     let db = database().await;
     let keys = Arc::new(FixtureKeys { secrets: Mutex::new(BTreeMap::new()) });
@@ -430,7 +438,7 @@ impl Installations for Planted {
     fn knows(&self, installation: &str) -> bool { self.between.knows(installation) }
     fn provider(&self, installation: &str) -> Option<crate::net::Provider> { self.between.provider(installation) }
     fn placed<'a>(&'a self, installation: &'a str, moving: &'a Moving) -> Told<'a, Standing> { self.between.placed(installation, moving) }
-    fn copied<'a>(&'a self, from: &'a str, to: &'a str, moving: &'a Moving, mailbox: Uuid) -> Told<'a, bool> { self.between.copied(from, to, moving, mailbox) }
+    fn copied<'a>(&'a self, from: &'a str, to: &'a str, moving: &'a Moving, mailbox: Uuid, anew: bool) -> Told<'a, bool> { self.between.copied(from, to, moving, mailbox, anew) }
     fn contents<'a>(&'a self, installation: &'a str, moving: &'a Moving, mailbox: Uuid) -> Told<'a, Contents> {
         Box::pin(async move {
             let plant = if installation == self.to { self.plant.lock().expect("the plant").take() } else { None };
@@ -446,10 +454,12 @@ impl Installations for Planted {
 /// E-31 with the running stores. Two messages with identical bytes, delivered twice and appended twice, are two
 /// messages on the target. One planted difference for each item of move step 4 that a store can have by itself stops
 /// the move before its switch, with the source as the writer; the next copy makes the target the source's picture
-/// again. (A size that differs alone, and a recipient twice, are planted in `hosting::moves_tests`.)
+/// again. (A size that differs alone, a special use, which
+/// the store takes from its configuration and lets nobody change, and a recipient twice are planted in `hosting::moves_tests`.)
 #[tokio::test]
 #[ignore = "needs two installations of the Engine A harness (tests/engine-a/moves.sh)"]
 async fn a_planted_difference_in_each_item_stops_the_move_before_its_switch() {
+    limited();
     const ADDRESS: &str = "olivia@plant.test";
     let db = database().await;
     let keys = Arc::new(FixtureKeys { secrets: Mutex::new(BTreeMap::new()) });
@@ -474,11 +484,12 @@ async fn a_planted_difference_in_each_item_stops_the_move_before_its_switch() {
     let moves = Moves::new(&db, &planted);
     let id = moves.begin("org-plant", "plant.test", crate::engine::PRIMARY, SECOND).await.expect("the move begins");
     let mut stopped = BTreeMap::new();
-    for (plant, wanted) in [("flag", vec![Item::Flags]), ("keyword", vec![Item::Keywords]), ("subscription", vec![Item::Subscription]), ("special", vec![Item::SpecialUse]), ("validity", vec![Item::Validity]), ("next", vec![Item::NextUid]),
+    for (plant, wanted) in [("flag", vec![Item::Flags]), ("keyword", vec![Item::Keywords]), ("subscription", vec![Item::Subscription]), ("validity", vec![Item::Validity]), ("next", vec![Item::NextUid]),
         ("extra", vec![Item::MessageExtra, Item::Count, Item::NextUid]), ("missing", vec![Item::MessageMissing, Item::Count]), ("uid", vec![Item::MessageMissing, Item::MessageExtra]), ("content", vec![Item::Content]),
         ("received", vec![Item::Received]), ("folderextra", vec![Item::FolderExtra]), ("foldermissing", vec![Item::FolderMissing])] {
         *planted.plant.lock().expect("the plant") = Some(plant.to_owned());
         let result = moves.advance("org-plant", id).await;
+        eprintln!("planted {plant}: {result:?}");
         assert!(planted.plant.lock().expect("the plant").is_none(), "{plant} was not planted: {result:?}");
         let Err(Stopped::Different(found)) = result else { panic!("{plant}: the move did not stop: {result:?}") };
         let items: Vec<Item> = found.iter().map(|one| one.item).collect();
@@ -525,6 +536,7 @@ async fn until(what: &str, within: u64, mut done: impl AsyncFnMut() -> bool) {
 #[tokio::test]
 #[ignore = "needs two installations of the Engine A harness (tests/engine-a/moves.sh)"]
 async fn recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_one_only_by_the_operators_word() {
+    limited();
     const ADDRESS: &str = "olivia@carry.test";
     let db = database().await;
     let keys = Arc::new(FixtureKeys { secrets: Mutex::new(BTreeMap::new()) });

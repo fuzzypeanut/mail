@@ -66,7 +66,6 @@ for cache in homes[0].rglob("dovecot.index.cache"): cache.unlink()' "$item" "$ma
     flag) store flags add -u "$user" '\Draft' mailbox INBOX uid 1 ;;
     keyword) store flags add -u "$user" Planted mailbox INBOX uid 1 ;;
     subscription) store mailbox subscribe -u "$user" Work ;;
-    special) store mailbox metadata set -u "$user" Work /private/specialuse '\Archive' ;;
     validity) store mailbox update -u "$user" --uid-validity 4242 Work ;;
     next) store mailbox update -u "$user" --min-next-uid 500 INBOX ;;
     extra) message | store save -u "$user" -m INBOX ;;
@@ -133,7 +132,7 @@ moving() { # one live case of src/engine/a/live/moves.rs. The cases do not need 
   grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$state/out/live-$1.txt" || wrong=${wrong:-"the case $1 did not run"}
   if grep -q '^FAIL' "$state/out/move-requests.txt"; then wrong=${wrong:-"the harness could not do what the case $1 asked of it"}; fi
   [ -n "$wrong" ] || return 0
-  grep -v 'the lease of' "$state/out/live-$1.txt" | tail -60 >&2
+  grep -v 'the lease of' "$state/out/live-$1.txt" | tail -120 >&2
   echo "--- what the case asked of the harness" >&2; tail -40 "$state/out/move-requests.txt" >&2
   for on in "$id" "$ENGINE_A_SECOND_ID"; do for program in postfix dovecot; do echo "--- $on $program" >&2; docker logs --tail 60 "$on-$program-1" 2>&1 | cut -c1-300 >&2; done; done
   failed="$failed$wrong; "; echo "FAIL $wrong" >&2

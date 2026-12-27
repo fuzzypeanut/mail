@@ -100,7 +100,7 @@ pub fn serve(mut stream: Stream, volume: &Volume, state: State, request: &Reques
     let begun = if place.is_none() { Err(Why::Failed) } else {
         match request {
             Request::Send { mailbox } => send(mailbox),
-            Request::Take { mailbox, fence } => take(volume, mailbox, *fence),
+            Request::Take { mailbox, fence, anew } => take(volume, mailbox, *fence, *anew),
             _ => Err(Why::Malformed),
         }
     };
@@ -109,13 +109,16 @@ pub fn serve(mut stream: Stream, volume: &Volume, state: State, request: &Reques
     let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|error| error.to_string())?).ok_or("an answer beyond the limit")?;
     stream.sock.until = Instant::now() + ANSWER_WITHIN;
     stream.write_all(&bytes).and_then(|_| stream.flush()).map_err(|error| error.to_string())?;
-    let Some((mut running, ends, _taking)) = begun else { return Ok(()) };
+    let Some((mut running, ends, taking)) = begun else { return Ok(()) };
     let moved = pump(&mut stream, ends);
     // Mail is told how the command ended, and nothing if it did not end by itself.
     let code = if moved.is_ok() { running.code(Duration::from_secs(20)) } else { None };
     drop(running);
     moved?;
     let code = code.ok_or("the store's command did not end by itself")?;
+    // Before Mail is told that the copy is whole: nothing that the source does not have is left here.
+    if code == 0 && let Some(home) = taking.as_ref().and_then(|taking| taking.home.as_ref()) { removed(&home.join(ASIDE)).map_err(|error| format!("what was put aside could not be deleted: {error}"))?; }
+    drop(taking);
     stream.sock.until = Instant::now() + ANSWER_WITHIN;
     stream.write_all(&wire::Piece::Ended(code).framed()).and_then(|_| stream.flush()).map_err(|error| error.to_string())?;
     stream.conn.send_close_notify();
@@ -124,8 +127,28 @@ pub fn serve(mut stream: Stream, volume: &Volume, state: State, request: &Reques
 }
 
 /// A copy into this store is known by its process until it is over.
-struct Taking<'a> { volume: &'a Volume, pid: u32 }
+struct Taking<'a> { volume: &'a Volume, pid: u32, home: Option<PathBuf> }
 impl Drop for Taking<'_> { fn drop(&mut self) { takes(self.volume).remove(&self.pid); } }
+
+/// Where the store keeps a mailbox's folders in its home, and where what was there waits until a copy made anew is whole.
+const MAIL: &str = "mail";
+pub const ASIDE: &str = "mail-put-aside";
+/// The home of a mailbox. None: nothing was ever stored in it.
+pub fn home(root: &Path, mailbox: &str) -> Result<Option<PathBuf>, ()> {
+    let mut found = mailboxes_in(root).ok_or(())?.into_iter().filter(|one| one.rsplit('/').next() == Some(mailbox));
+    let first = found.next().map(|one| root.join(one));
+    if found.next().is_some() { Err(()) } else { Ok(first) }
+}
+pub fn removed(directory: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(directory) { Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error), _ => Ok(()) }
+}
+/// Leaves the mailbox empty. What is aside already is from before a copy that did not end: that one is kept, and what
+/// the copy had made is deleted.
+pub fn put_aside(home: &Path) -> std::io::Result<()> {
+    let (mail, aside) = (home.join(MAIL), home.join(ASIDE));
+    if fs::exists(&aside)? { return removed(&mail) }
+    match fs::rename(&mail, &aside) { Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error), _ => Ok(()) }
+}
 
 fn send(mailbox: &str) -> Result<(Running, Ends, Option<Taking<'static>>), Why> {
     let mut running = started(&arguments(SEND, &user(mailbox)), Stdio::piped(), Stdio::piped())?;
@@ -133,7 +156,7 @@ fn send(mailbox: &str) -> Result<(Running, Ends, Option<Taking<'static>>), Why> 
     Ok((running, Ends { input: Some(input.into()), output: output.into() }, None))
 }
 
-fn take<'a>(volume: &'a Volume, mailbox: &str, fence: u64) -> Result<(Running, Ends, Option<Taking<'a>>), Why> {
+fn take<'a>(volume: &'a Volume, mailbox: &str, fence: u64, anew: bool) -> Result<(Running, Ends, Option<Taking<'a>>), Why> {
     let mut name = [0u8; 16];
     fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut name)).map_err(|_| Why::Failed)?;
     let name = format!("fp-mail-copy-{}", name.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
@@ -148,10 +171,12 @@ fn take<'a>(volume: &'a Volume, mailbox: &str, fence: u64) -> Result<(Running, E
         if volume.fence() != Some(fence) { return Err(Why::Fenced) }
         if !volume.closed().is_some_and(|closed| closed.contains(mailbox)) { return Err(Why::InForce) }
         if now.values().any(|other| other == mailbox) { return Err(Why::Failed) }
+        let home = home(Path::new(MAILBOXES), mailbox).map_err(|()| Why::Failed)?;
+        if anew && let Some(home) = &home { put_aside(home).map_err(|error| { log(&format!("a mailbox could not be put aside: {error}")); Why::Failed })?; }
         let running = started(&command, Stdio::null(), Stdio::null())?;
         now.insert(running.child.id(), mailbox.to_owned());
         let pid = running.child.id();
-        (Taking { volume, pid }, running)
+        (Taking { volume, pid, home }, running)
     };
     let end = Instant::now() + Duration::from_secs(20);
     let joined = loop {

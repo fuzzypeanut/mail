@@ -1439,6 +1439,8 @@ mod tests {
         for user in ["olivia@example.test", "first.last+tag@mail.example.test"] { assert!(wire::is_user(user), "{user}") }
         for user in ["", "olivia", "*@example.test", "-A", "-f@example.test", "olivia@example.test other@example.test", "olivia@example.test\n", "o?ivia@example.test",
             "olivia@*", "Olivia@example.test", "olivia@example", "../x@example.test", "olivia@example.test/..", "$(id)@example.test"] { assert!(!wire::is_user(user), "{user:?}") }
+        for id in ["D69F748F7EA", "4bXqCv1Zyz"] { assert!(wire::is_message(id), "{id}") }
+        for id in ["", "ALL", "all", "-", "-q", "A B", "../A1", "A1\n"] { assert!(!wire::is_message(id), "{id:?}") }
         for path in ["main.cf", "sieve/mailbox/olivia@example.test.sieve"] { assert!(wire::is_path(path), "{path}") }
         for path in ["", "/etc/passwd", "../main.cf", "a/../b", "a//b", "a/b/c/d/e", "Main.cf", "a b", "a\nb", "a/./b", "..", "a\\b"] { assert!(!wire::is_path(path), "{path:?}") }
     }
@@ -1678,6 +1680,31 @@ mod tests {
         fs::write(root.join("org-a/file"), "").expect("a file");
         assert_eq!(mailboxes_in(root), Some(vec!["org-a/1".to_owned(), "org-b/2".to_owned()]));
         assert_eq!(mailboxes_in(&root.join("nowhere")), None);
+        fs::remove_dir_all(root).expect("removed");
+    }
+
+    #[test]
+    fn a_mailbox_that_is_copied_anew_is_put_aside_whole_and_only_once() {
+        let root = Path::new("/tmp/fp-agent-test-aside");
+        let _ = fs::remove_dir_all(root);
+        let home = root.join("org-a/1");
+        fs::create_dir_all(home.join("mail/cur")).expect("a mailbox");
+        fs::create_dir_all(root.join("org-a/2")).expect("another");
+        fs::write(home.join("mail/cur/old"), "old").expect("a message");
+        assert_eq!((copy::home(root, "1"), copy::home(root, "3")), (Ok(Some(home.clone())), Ok(None)));
+        copy::put_aside(&home).expect("put aside");
+        assert!(!home.join("mail").exists() && home.join(copy::ASIDE).join("cur/old").exists());
+        // The copy dies half done and is begun again: what was there first is still aside, and the half is gone.
+        fs::create_dir_all(home.join("mail/cur")).expect("half a copy");
+        fs::write(home.join("mail/cur/half"), "half").expect("a message");
+        copy::put_aside(&home).expect("put aside again");
+        assert!(!home.join("mail").exists() && home.join(copy::ASIDE).join("cur/old").exists());
+        copy::removed(&home.join(copy::ASIDE)).and_then(|_| copy::removed(&home.join(copy::ASIDE))).expect("deleted, and nothing to delete");
+        // Nothing stored yet: nothing to put aside. One mailbox at two places is not guessed at.
+        copy::put_aside(&home).expect("nothing to put aside");
+        assert!(!home.join(copy::ASIDE).exists());
+        fs::create_dir_all(root.join("org-b/1")).expect("the same again");
+        assert_eq!(copy::home(root, "1"), Err(()));
         fs::remove_dir_all(root).expect("removed");
     }
 

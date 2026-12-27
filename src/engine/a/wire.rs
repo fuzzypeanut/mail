@@ -95,8 +95,9 @@ pub enum Request {
     /// The store only: the source's end of a copy of one mailbox. The answer is followed by pieces (`Piece`).
     Send { mailbox: String },
     /// The store only: the target's end, which makes the mailbox here what it is at the source. Only for a mailbox that
-    /// the revision in force closes, and only under the number the agent was given last.
-    Take { mailbox: String, fence: u64 },
+    /// the revision in force closes, and only under the number the agent was given last. `anew`: what is here is put
+    /// aside first, and the copy begins with nothing; it is deleted when a copy has ended well.
+    Take { mailbox: String, fence: u64, anew: bool },
 }
 
 /// A message in the transport's queue, by its identifier there and the time it was taken (seconds), with its envelope.
@@ -299,7 +300,8 @@ pub fn is_mailbox(text: &str) -> bool {
 }
 
 /// A queue identifier of the transport, in its short or its long form.
-pub fn is_message(text: &str) -> bool { (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric()) }
+/// `ALL` is none: it is the word by which the transport's own command means every message.
+pub fn is_message(text: &str) -> bool { (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric()) && !text.eq_ignore_ascii_case("all") }
 /// An envelope sender, or none: nothing that could end the address or the command it is written in.
 pub fn is_sender(text: &str) -> bool { text.len() <= 320 && text.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>')) }
 

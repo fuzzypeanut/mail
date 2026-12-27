@@ -182,7 +182,8 @@ pub trait Installations: Send + Sync {
     /// delivery runs. It refuses a number older than one it was given.
     fn placed<'a>(&'a self, installation: &'a str, moving: &'a Moving) -> Answer<'a, Standing>;
     /// Makes the mailbox at `to` what it is at `from`. `false`: something changed meanwhile, and it has to run again.
-    fn copied<'a>(&'a self, from: &'a str, to: &'a str, moving: &'a Moving, mailbox: Uuid) -> Answer<'a, bool>;
+    /// `anew`: from nothing, and not from what `to` has of it.
+    fn copied<'a>(&'a self, from: &'a str, to: &'a str, moving: &'a Moving, mailbox: Uuid, anew: bool) -> Answer<'a, bool>;
     fn contents<'a>(&'a self, installation: &'a str, moving: &'a Moving, mailbox: Uuid) -> Answer<'a, Contents>;
     fn waiting<'a>(&'a self, installation: &'a str, moving: &'a Moving) -> Answer<'a, Vec<Waiting>>;
     /// Hands one recipient that waits at `from` to `to`, with its delivery ID. It stays in the source's queue.
@@ -490,9 +491,13 @@ impl<'a> Moves<'a> {
     }
 
     async fn copies(&self, moved: &Move) -> Result<(), Stopped> {
+        // After a difference the target's copy is not built on: a synchronization passes over a message that has the
+        // same UID and name on both sides, whatever is in it. The code stays until the step is over or another
+        // reason to stop replaces it, and the first copy after it does not.
+        let anew: bool = sqlx::query_scalar("SELECT stopped IS NOT DISTINCT FROM 'different' FROM hosting_move WHERE organization=$1 AND id=$2").bind(&moved.moving.organization).bind(moved.id).fetch_one(self.db).await?;
         for mailbox in self.mailboxes(&moved.moving).await? {
             let mut tries = 0;
-            while !self.installations.copied(&moved.source, &moved.target, &moved.moving, mailbox).await? {
+            while !self.installations.copied(&moved.source, &moved.target, &moved.moving, mailbox, anew && tries == 0).await? {
                 tries += 1;
                 if tries == COPIES_MOST { return Err(Refusal::Unavailable.into()) }
             }
