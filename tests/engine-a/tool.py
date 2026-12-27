@@ -273,7 +273,7 @@ def empty(program):
     """Runs as root in a helper container with the program's revision volume at /volume: the volume is replaced by
     an empty one, as a new volume is when a workload is given one (PRD 0093, piece 8c-20). Nothing of it is kept:
     no revision, no link. It belongs to the workload's user, as the volume does that "volume" fills. No other
-    volume of the workload is mounted here."""
+    volume of the workload is mounted here. "restore" empties each volume of an installation the same way (E-22)."""
     profile = json.loads(pathlib.Path("/mail/deploy/engine-a/hardening.json").read_text())["workloads"][program]
     root = pathlib.Path("/volume")
     for path in sorted(root.iterdir()):

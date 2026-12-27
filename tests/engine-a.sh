@@ -268,13 +268,14 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 mkdir -p "$work/state/out/live"
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-*; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-*; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
         kill-*) bash "$harness" kill "${name#kill-}" agents ;;
         partition-*) bash "$harness" partition "${name#partition-}" ;;
         heal-*) bash "$harness" heal "${name#heal-}" ;;
+        backup-all) bash "$harness" backup ;;
         replace-revisions-*) bash "$harness" replace-revisions "${name#replace-revisions-}" ;;
         # The transport tries again at once what it holds (flush-transport).
         # The rendered transport has no pickup service, which postqueue -f also wakes, so the queue manager is woken itself.
@@ -410,6 +411,15 @@ echo "PASS the store's workload was started again with an empty revision volume,
 live a_revocation_mail_left_unconfirmed_is_owed_at_the_start_and_confirmed_by_the_recovery_when_the_store_is_back
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
 echo "PASS a revocation recorded while the store was cut off the test network, and not confirmed when Mail stopped: a second adapter, started with every agent answering and only its keeper running, owed the withdrawal from Mail's tables before it renewed anything, and no program ran; with the store cut off again the recovery asked again by itself, with pauses; with the store back the engine confirmed the revocation and Mail renewed every lease, and nobody had asked for anything: $(value restart) (E-16; review of PR 56)"
+# E-22, first step (piece 8c-26; written on 2026-12-27): an installation backed up with a message waiting in the transport,
+# and restored into empty volumes and an empty database. Last, because the database of the run goes back too.
+live an_installation_is_backed_up_with_mail_waiting_and_goes_on
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+bash "$harness" staged 1
+bash "$harness" restore
+live a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS a backup of the queue, the mailboxes and Mail's database, taken while a message to two members waited, was restored into empty volumes and an empty database: Mail put a revision made from its tables in force, each mailbox agreed with the backup on its folders, subscriptions, UID validity, next UID and each message's UID, flags, keywords, date, size and hash, the waiting message was delivered to each once, and nothing from after the backup was there (E-22, first step; a restored queue does not start held yet, and Mail reports no mailbox that is on one side only): $(value restore)"
 kill "$requests" 2>/dev/null || true
 wait "$requests" 2>/dev/null || true
 requests=

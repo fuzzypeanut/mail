@@ -13,7 +13,7 @@
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
 #   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
-#              control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
+#              backup | restore | control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
 #              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
 #              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
 #              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
@@ -138,7 +138,7 @@ case ${1:-} in
     cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
     # So do the other synthetic domains the live cases and the contract fixtures name: senders that publish nothing,
     # and domains that Mail hosts only during a case. A name outside every zone would fail the isolation check.
-    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test checker-refused.test ledger-full.test owed.test server-list.test organization-list.test member-list.test; do
+    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test checker-refused.test ledger-full.test owed.test server-list.test organization-list.test member-list.test restore.test restore-second.test; do
       grep -qF -- "@$extra" "$state/senders.txt" || echo "someone@$extra" >>"$state/senders.txt"
     done
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
@@ -304,6 +304,50 @@ EOF
       "$python" python -I -B /mail/tests/engine-a/tool.py empty "$program"
     admit >/dev/null
     docker start "$c" >/dev/null
+    agents
+    publish >/dev/null
+    ;;
+  backup)
+    # What an operator backs up, as one set (PRD 0093, E-22): the queue volume, the mailbox volume and Mail's database.
+    # The workloads are stopped while the volumes are read, so that the set is of one moment. They start again after it.
+    rm -rf "$state/backup"; mkdir -p "$state/backup"
+    # shellcheck disable=SC2046
+    docker stop $(containers all) >/dev/null
+    for volume in postfix-queue dovecot-mail; do
+      docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --read-only -v "${id}_$volume:/volume:ro" \
+        "$python" python -I -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add("/volume", arcname=".")' >"$state/backup/$volume.tar"
+    done
+    docker exec "$database" pg_dump -U postgres -Fc fp_mail >"$state/backup/mail.dump"
+    admit >/dev/null
+    # shellcheck disable=SC2046
+    docker start $(containers all) >/dev/null
+    agents
+    publish >/dev/null
+    ;;
+  restore)
+    # The set of "backup" put into an installation that has nothing (E-22): the five volumes that change while the engine
+    # runs are emptied, as new ones are, the queue, the mailboxes and the database come from the backup, and the
+    # revisions do not: Mail renders them from its tables. The operator secrets are the operator's to keep, and stay.
+    # Only the agents are waited for: no program has a revision until Mail puts one in force.
+    [ -s "$state/backup/mail.dump" ] || fail "there is no backup to restore"
+    "$0" keeper stop
+    # shellcheck disable=SC2046
+    docker kill -s KILL $(containers all) >/dev/null
+    for volume in postfix-revision dovecot-revision rspamd-revision postfix-queue dovecot-mail; do
+      docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
+        -v "${id}_$volume:/volume" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py empty "${volume%%-*}"
+    done
+    for volume in postfix-queue dovecot-mail; do
+      docker run --rm -i --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --security-opt no-new-privileges:true --read-only \
+        -v "${id}_$volume:/volume" "$python" python -I -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extractall("/volume", filter="fully_trusted")' <"$state/backup/$volume.tar"
+    done
+    docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE fp_mail WITH (FORCE)' -c 'CREATE DATABASE fp_mail' >/dev/null
+    docker exec -i "$database" pg_restore -U postgres -d fp_mail --exit-on-error <"$state/backup/mail.dump"
+    admit >/dev/null
+    # shellcheck disable=SC2046
+    docker start $(containers all) >/dev/null
     agents
     publish >/dev/null
     ;;

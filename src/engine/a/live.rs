@@ -2995,6 +2995,184 @@ async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_i
         "askedToReturnForMs": returned.elapsed().as_millis() as u64, "newMailboxCreated": format!("{:?}", created.state), "oldMessageInTheNewMailbox": false}));
 }
 
+/// The two mailboxes of the restore rehearsal (E-22, piece 8c-26): organization, domain, address.
+const RESTORED: [(&str, &str, &str); 2] = [("org-restore-first", "restore.test", "olivia@restore.test"), ("org-restore-second", "restore-second.test", "noah@restore-second.test")];
+/// What the member's own session shows of a mailbox, for the items of move step 4 of PRD 0093: the folders, the
+/// subscriptions, and of each folder the UID validity, the next UID and each message's UID, flags, keywords, date,
+/// size and hash.
+async fn picture(engine: &EngineA, address: &str, secret: &Credential) -> Value {
+    let mut imap = signed_in(engine, address, secret).await.expect("the member signs in");
+    let mut named = Vec::new();
+    for listing in ["LIST", "LSUB"] {
+        let (taken, pieces) = imap.command(&format!("{listing} \"\" \"*\"")).await.expect("the store answers");
+        assert!(taken, "{listing} was refused");
+        let mut names: Vec<String> = pieces.iter().filter_map(|piece| match piece {
+            mailer::Piece::Line(line) => line.strip_prefix(&format!("* {listing} "))?.trim_end().rsplit(' ').next().map(|name| name.trim_matches('"').to_owned()),
+            mailer::Piece::Literal(_) => None,
+        }).collect();
+        names.sort();
+        named.push(names);
+    }
+    let mut folders = BTreeMap::new();
+    for name in &named[0] {
+        let (taken, pieces) = imap.command(&format!("STATUS \"{name}\" (UIDVALIDITY UIDNEXT)")).await.expect("the store answers");
+        assert!(taken, "STATUS of {name} was refused");
+        let status = pieces.iter().find_map(|piece| match piece { mailer::Piece::Line(line) => line.rsplit_once('(').map(|(_, numbers)| numbers.to_owned()), _ => None }).expect("a status");
+        let number = |item: &str| status.split(item).nth(1).and_then(|rest| rest.trim_start().split([' ', ')']).next()).and_then(|number| number.parse::<u32>().ok()).unwrap_or_else(|| panic!("{item} of {name}: {status}"));
+        assert!(imap.command(&format!("EXAMINE \"{name}\"")).await.expect("the store answers").0, "{name} can not be read");
+        let (taken, pieces) = imap.command("UID FETCH 1:* (FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])").await.expect("the store answers");
+        assert!(taken, "the messages of {name} can not be read");
+        let (mut messages, mut line) = (Vec::new(), None);
+        for piece in &pieces {
+            match piece {
+                mailer::Piece::Line(text) => line = Some(text),
+                mailer::Piece::Literal(bytes) => {
+                    let head = line.take().expect("a line before the message");
+                    let item = |item: &str, end: char| head.split_once(item).and_then(|(_, rest)| rest.split(end).next()).unwrap_or_else(|| panic!("{item} in {head}")).to_owned();
+                    let mut flags: Vec<String> = item("FLAGS (", ')').split_whitespace().filter(|flag| *flag != "\\Recent").map(str::to_owned).collect();
+                    flags.sort();
+                    let hash = ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                    messages.push(json!({"uid": item("UID ", ' ').parse::<u32>().expect("a UID"), "flags": flags, "date": item("INTERNALDATE \"", '"'), "size": item("RFC822.SIZE ", ' '), "sha256": hash}));
+                }
+            }
+        }
+        folders.insert(name.clone(), json!({"uidValidity": number("UIDVALIDITY"), "uidNext": number("UIDNEXT"), "messages": messages}));
+    }
+    json!({"subscribed": named[1], "folders": folders})
+}
+/// Waits until the three programs run one revision and Mail knows it.
+async fn whole(engine: &EngineA, organization: &str, what: &str) {
+    let waited = Instant::now();
+    loop {
+        if engine.status(Reach::Organization(&checked(organization))).await.is_ok_and(|status| in_force(&status, status.active_revision)) { return }
+        assert!(waited.elapsed() < Duration::from_secs(180), "{what}: the engine is not whole");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+async fn handed(engine: &EngineA, recipients: &[&str], subject: &str) -> Vec<DeliveryId> {
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: recipients.iter().map(|&address| address.into()).collect(), message: message("peer@peer.test", subject) }).await
+        .expect("the transport takes the message");
+    assert!(receipt.recipients.len() == recipients.len() && receipt.recipients.iter().all(|one| one.outcome == Accepted::Accepted && one.deliveries.len() == 1), "{receipt:?}");
+    receipt.recipients.iter().map(|one| one.deliveries[0]).collect()
+}
+
+/// E-22, first step (piece 8c-26), before the restore. Two organizations with a mailbox each. The members file, mark,
+/// remove and keep messages. A message to both waits in the transport, taken while the store was away. Then the
+/// harness takes a backup of the queue, the mailboxes and Mail's database. After it the installation goes on and
+/// differs from the backup: the waiting message is delivered, another arrives, one is removed and a folder is made.
+/// What the mailboxes were at the backup is left for the case after the restore.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_installation_is_backed_up_with_mail_waiting_and_goes_on() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    prepared(&engine).await;
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let who = RESTORED.map(|(organization, _, _)| Admitted::synthetic(organization, Uuid::new_v4()));
+    let mut sides = Vec::new();
+    for (who, (organization, domain, address)) in who.iter().zip(RESTORED) { sides.push(side(&hosting, &db, &sealer, who, organization, domain, address).await) }
+    for (at, side) in sides.iter().enumerate() {
+        for number in 1..=3 {
+            let delivered = handed(&engine, &[side.address], &format!("Message {number}")).await;
+            assert_eq!(filed(&engine, side.address, &side.secret, delivered[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
+        }
+        let mut imap = signed_in(&engine, side.address, &side.secret).await.expect("the member signs in");
+        for command in ["CREATE \"Archive\"", "SUBSCRIBE \"Archive\"", "SELECT INBOX", "UID COPY 1 \"Archive\"", "UID STORE 2 +FLAGS (\\Flagged \\Answered $Kept)", "UID STORE 3 +FLAGS (\\Deleted)", "EXPUNGE"].iter().take(if at == 0 { 7 } else { 5 }) {
+            assert!(imap.command(command).await.expect("the store answers").0, "{command}");
+        }
+        imap.append("Archive", Duration::ZERO).await.expect("the store keeps a message of the member's own");
+    }
+    let queued = || async { engine.binding.ask(Program::Postfix, &Request::Queue {}, Duration::from_secs(20)).await.and_then(|answer| answer.queued) };
+    asked("partition-store").await;
+    let waiting = handed(&engine, &[sides[0].address, sides[1].address], "Waiting at the backup").await;
+    asked("heal-store").await;
+    whole(&engine, sides[0].organization, "after the store came back").await;
+    let mut pictures = Vec::new();
+    for side in &sides { pictures.push(picture(&engine, side.address, &side.secret).await) }
+    let held = queued().await.expect("the transport's queue is counted");
+    assert!(held >= 1, "no message waited at the backup, so the queue shows nothing");
+    asked("backup-all").await;
+    whole(&engine, sides[0].organization, "after the backup").await;
+    let at_backup = engine.status(Reach::Organization(&checked(sides[0].organization))).await.expect("status").active_revision;
+
+    // The installation goes on.
+    asked("flush-transport").await;
+    for (side, delivery) in sides.iter().zip(&waiting) { assert_eq!(filed(&engine, side.address, &side.secret, *delivery, Duration::from_secs(120)).await, Some(Folder::Inbox), "the waiting message was not delivered in the installation that was backed up") }
+    let later = handed(&engine, &[sides[0].address], "After the backup").await;
+    assert_eq!(filed(&engine, sides[0].address, &sides[0].secret, later[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
+    let mut imap = signed_in(&engine, sides[0].address, &sides[0].secret).await.expect("the member signs in");
+    for command in ["CREATE \"Later\"", "SELECT INBOX", "UID STORE 2 +FLAGS (\\Deleted)", "EXPUNGE"] { assert!(imap.command(command).await.expect("the store answers").0, "{command}") }
+    assert_ne!(picture(&engine, sides[0].address, &sides[0].secret).await, pictures[0], "the installation does not differ from its backup, so the restore shows nothing");
+    keeping.abort();
+    result("restore-before", &json!({"queued": held, "revision": at_backup, "waiting": waiting.iter().map(|delivery| delivery.0).collect::<Vec<_>>(), "pictures": pictures,
+        "credentials": sides.iter().map(|side| side.secret.expose().to_owned()).collect::<Vec<_>>()}));
+}
+
+/// E-22, first step, after the restore: the volumes were emptied and hold the backup's queue and mailboxes, no revision,
+/// and Mail's database is the backup's. Mail renders the revision from its tables and puts it in force. Then each
+/// mailbox agrees with the backup on every item of `picture`, the message that waited is delivered to each recipient
+/// once, with the next UID, and nothing that happened after the backup is there. **Not shown, because Mail has neither:**
+/// a restored queue that starts held with its outstanding recipients listed, and a report of a mailbox on one side only.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
+    let before: Value = serde_json::from_slice(&std::fs::read(PathBuf::from(variable("FP_ENGINE_A_OUT")).join("restore-before.json")).expect("what the case before left")).expect("JSON");
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let ready_after = prepared(&engine).await;
+    whole(&engine, RESTORED[0].0, "after the restore").await;
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    // Mail's record and the engine agree again: every change of the backup is in force in the revision made from it.
+    for (organization, _, _) in RESTORED {
+        let waited = Instant::now();
+        loop {
+            let _ = hosting.reconcile_of(organization).await;
+            let now = hosting.revisions(&Admitted::synthetic(organization, Uuid::new_v4())).await.expect("revisions");
+            if now.pending.is_none() && now.active.as_ref().map(|r| r.revision) == now.target.as_ref().map(|r| r.revision) { break }
+            assert!(waited.elapsed() < Duration::from_secs(120), "{organization}: the changes of the backup are not in force");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let secrets: Vec<Credential> = (0..2).map(|at| Credential::from(before["credentials"][at].as_str().expect("a credential"))).collect();
+    asked("flush-transport").await;
+    for (at, (_, _, address)) in RESTORED.iter().enumerate() {
+        let waiting = DeliveryId(before["waiting"][at].as_str().and_then(|id| id.parse().ok()).expect("a delivery"));
+        assert_eq!(filed(&engine, address, &secrets[at], waiting, Duration::from_secs(120)).await, Some(Folder::Inbox), "{address}: the message that waited at the backup was not delivered");
+    }
+    let waited = Instant::now();
+    while engine.binding.ask(Program::Postfix, &Request::Queue {}, Duration::from_secs(20)).await.and_then(|answer| answer.queued) != Some(0) {
+        assert!(waited.elapsed() < Duration::from_secs(120), "the restored queue is not empty");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut compared = Vec::new();
+    for (at, (_, _, address)) in RESTORED.iter().enumerate() {
+        let mut now = picture(&engine, address, &secrets[at]).await;
+        let was = &before["pictures"][at];
+        let next = was["folders"]["INBOX"]["uidNext"].as_u64().expect("the next UID");
+        // The one difference: the message that waited, once, with the UID that was next.
+        let inbox = &mut now["folders"]["INBOX"];
+        assert_eq!(inbox["uidNext"], json!(next + 1), "{address}: more or less than one message came after the backup");
+        inbox["uidNext"] = json!(next);
+        let last = inbox["messages"].as_array_mut().and_then(Vec::pop).expect("the message that waited");
+        assert_eq!(last["uid"], json!(next));
+        assert_eq!(&now, was, "{address}: the restored mailbox is not what the backup held");
+        let folders = was["folders"].as_object().expect("folders");
+        compared.push(json!({"address": address, "folders": folders.len(), "messages": folders.values().map(|folder| folder["messages"].as_array().map_or(0, Vec::len)).sum::<usize>()}));
+    }
+    // The installation takes mail.
+    let new = handed(&engine, &[RESTORED[0].2], "After the restore").await;
+    assert_eq!(filed(&engine, RESTORED[0].2, &secrets[0], new[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
+    let revision = engine.status(Reach::Organization(&checked(RESTORED[0].0))).await.expect("status").active_revision;
+    keeping.abort();
+    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "deliveredOnceToEach": 2, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after}));
+}
+
 /// What came of one probe: the transport took the message (with the token that marks it), refused it, answered
 /// with a temporary error, or gave no answer in 30 seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
