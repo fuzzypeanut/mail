@@ -2870,3 +2870,248 @@ async fn a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the
     keeping.abort();
     result("e8-partial", &json!(cases));
 }
+
+/// Every program's lease was renewed by this adapter, waited for.
+async fn renewing(engine: &EngineA, what: &str, within: Duration) {
+    let waited = Instant::now();
+    loop {
+        let leases = engine.leases();
+        if [leases.transport, leases.store, leases.filter] == [lease::Held::Renewed; 3] && leases.withdrawals_owed == 0 { return }
+        assert!(waited.elapsed() < within, "{what}: Mail does not renew every lease: {leases:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The review of pull request 56, "revocation does not preempt actual hosting calls" (piece 8c-20). As the case
+/// before it, with both calls made through the hosting layer, so that the slow change has Mail's turn at the engine
+/// and not only the adapter: a change of the server's sensitivity that the engine takes 12 seconds to stage, and then
+/// a revocation, with two sessions of the member open and the credential still taken by the store. The revocation is
+/// owed at the engine before it has the turn; the change gives way; the sessions are over and no later sign-in is
+/// taken within 5 seconds of the request; the engine confirms; and the change is made when it is asked again.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_revocation_is_not_held_up_by_a_slow_settings_update_that_has_mails_turn_at_the_engine() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-preempt";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    prepared(&engine).await;
+    let _ = hosting.domain_add(&who, "preempt.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("preempt.test")).await.expect("the domain is verified");
+    let account = member(&db, organization).await;
+    let (mailbox, _) = hosting.mailbox_create(&who, "olivia@preempt.test", account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    let mut open = signed_in(&engine, "olivia@preempt.test", &secret).await.expect("the credential signs in");
+    assert!(open.command("SELECT INBOX").await.expect("a folder").0);
+    let quiet = signed_in(&engine, "olivia@preempt.test", &secret).await.expect("the credential signs in twice");
+
+    // The server's sensitivity, through the hosting layer: 12 seconds before it is even staged. It has the turn.
+    let server = AdmittedServer::synthetic(organization, Uuid::new_v4());
+    let before = hosting.sensitivity(&server).await.expect("the sensitivity");
+    let other = if before == Sensitivity::Low { Sensitivity::High } else { Sensitivity::Low };
+    engine.stall(Duration::from_secs(12));
+    let changing = { let (db, engine) = (db.clone(), engine.clone()); tokio::spawn(async move {
+        let (sealer, server) = (Sealer::new(&[7; 32]).expect("a key"), AdmittedServer::synthetic(organization, Uuid::new_v4()));
+        Hosting::new(&db, Some(&*engine), &sealer).sensitivity_set(&server, other).await
+    }) };
+    let waited = Instant::now();
+    while engine.inner.try_lock().is_ok() { assert!(waited.elapsed() < Duration::from_secs(60), "the change did not start"); tokio::time::sleep(Duration::from_millis(20)).await; }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(engine.inner.try_lock().is_err() && !changing.is_finished(), "the change does not hold the adapter");
+
+    let leases = leased(&engine).await;
+    let asked = Instant::now();
+    let watched = watching(&engine, "olivia@preempt.test", &secret, vec![open, quiet], asked);
+    let owing = { let engine = engine.clone(); tokio::spawn(async move {
+        while engine.leases().withdrawals_owed == 0 { assert!(asked.elapsed() < Duration::from_secs(60), "the withdrawal was never owed"); tokio::time::sleep(Duration::from_millis(2)).await; }
+        asked.elapsed()
+    }) };
+    let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+    let confirmed = asked.elapsed();
+    let owed = owing.await.expect("the withdrawal is owed");
+    let mut kept = json!({});
+    leases.kept(&engine, "a slow settings update has the turn", asked, confirmed, &mut kept).await;
+    let mut seen = watched.held("a slow settings update has the turn", asked, confirmed).await;
+    let gave_way = changing.await.expect("the change ends");
+    engine.stall(Duration::ZERO);
+    // Asked again, as the recovery asks: the change that gave way is made.
+    prepared(&engine).await;
+    let reconciled = hosting.reconcile().await;
+    let held = hosting.sensitivity(&server).await.expect("the sensitivity");
+    let back = hosting.sensitivity_set(&AdmittedServer::synthetic(organization, Uuid::new_v4()), before).await;
+    for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
+    seen["owedMs"] = json!(owed.as_millis() as u64);
+    seen["confirmed"] = json!(revoked.confirmed);
+    seen["theChangeWasAnswered"] = json!(format!("{:?}", gave_way.as_ref().map(|change| change.state)));
+    seen["reconciled"] = json!(format!("{reconciled:?}"));
+    seen["setBack"] = json!(format!("{:?}", back.as_ref().map(|change| change.state)));
+    seen["leases"] = json!(engine.leases());
+    result("preempt", &seen);
+    assert!(owed < Duration::from_secs(1), "the engine was told that the withdrawal is owed {owed:?} after the request: it waited for the turn");
+    assert!(revoked.confirmed, "the revocation was not confirmed while a slow change had the turn");
+    assert_eq!(gave_way.map(|change| change.state), Ok(RevisionState::Pending), "the change that gave way is not recorded as pending");
+    assert_eq!(held, other, "Mail's tables do not hold the change that gave way");
+    assert_eq!(back.expect("the sensitivity is set back, after the change that gave way was made").state, RevisionState::Active);
+    assert_eq!(engine.leases().withdrawals_owed, 0);
+}
+
+/// The review of pull request 56, "lost or corrupt active revision volume never reconverges" (piece 8c-20). The
+/// store's workload is ended and started again with an empty revision volume (the harness does it: its mailboxes and
+/// the transport's queue stay). From then on the case asks nothing of the adapter, no change and no status: it reads
+/// what the agents report. Mail learns from the renewal the new agent refuses that the revision is not in force
+/// there, renews it nowhere, stages and switches the same revision again, and renews it once all three run it. The
+/// mail that was in the mailbox is still there, and new mail is delivered.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_store_whose_revision_volume_was_replaced_gets_the_revision_in_force_again_with_nothing_asked() {
+    let db = database().await;
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    engine.attach(&db);
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let organization = "org-volume";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    prepared(&engine).await;
+    let _ = hosting.domain_add(&who, "volume.test").await.expect("the domain is added");
+    let _ = hosting.domain_verify(&who, &DnsProof::synthetic("volume.test")).await.expect("the domain is verified");
+    let account = member(&db, organization).await;
+    let (mailbox, _) = hosting.mailbox_create(&who, "olivia@volume.test", account).await.expect("the mailbox is created");
+    let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+    assert_eq!(issued.change.state, RevisionState::Active);
+    let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+    let mail = |subject: &str| Inbound { sender: Some("peer@peer.test".into()), recipients: vec!["olivia@volume.test".into()], message: message("peer@peer.test", subject) };
+    let first = engine.receive(&mail("Before the volume was replaced")).await.expect("the transport is reached").recipients[0].deliveries[0];
+    assert_eq!(filed(&engine, "olivia@volume.test", &secret, first, Duration::from_secs(60)).await, Some(Folder::Inbox));
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    let (number, hash) = running(&engine.binding).await;
+    renewing(&engine, "before the volume is replaced", Duration::from_secs(60)).await;
+    let losses = engine.binding.lease.losses();
+
+    asked("replace-revisions-store").await;
+    let replaced = Instant::now();
+    // Watched only, from here to the end of the wait.
+    while engine.binding.lease.losses() == losses {
+        assert!(replaced.elapsed() < Duration::from_secs(120), "Mail did not find that the store's agent does not hold the revision: {:?}", engine.leases());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let found = replaced.elapsed();
+    loop {
+        let reports = engine.binding.reports().await;
+        let leases = engine.leases();
+        if reports.iter().all(|state| state.as_ref().is_some_and(|state| state.leased && revision::runs(state, number, &hash)))
+            && [leases.transport, leases.store, leases.filter] == [lease::Held::Renewed; 3] && leases.revision == Some(number) { break }
+        assert!(replaced.elapsed() < Duration::from_secs(240), "the revision was not put in force again: {reports:?} {leases:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let restored = replaced.elapsed();
+    keeping.abort();
+
+    assert_eq!(engine.binding.lease.losses(), losses + 1, "the revision was given up more than once");
+    // The mailbox is the one it was, and the store takes the member's sign-in and new mail.
+    assert_eq!(filed(&engine, "olivia@volume.test", &secret, first, Duration::from_secs(60)).await, Some(Folder::Inbox), "the mail that was in the mailbox is not there");
+    let second = engine.receive(&mail("After the volume was replaced")).await.expect("the transport is reached").recipients[0].deliveries[0];
+    assert_eq!(filed(&engine, "olivia@volume.test", &secret, second, Duration::from_secs(60)).await, Some(Folder::Inbox));
+    let status = hosting.status(&who).await.expect("status");
+    assert!(in_force(&status, number) && status.parts[0].hash == hash, "{status:?}");
+    let revisions = hosting.revisions_confirm(&who).await.expect("revisions");
+    assert_eq!(revisions.active, revisions.target, "Mail's tables hold a revision that is not in force after the volume was replaced");
+    result("volume", &json!({"revision": number, "hash": hash, "foundAfterMs": found.as_millis() as u64, "inForceAgainAfterMs": restored.as_millis() as u64, "losses": 1,
+        "mailBeforeIsInTheMailbox": true, "mailAfterIsDelivered": true, "leases": engine.leases()}));
+}
+
+/// The review of pull request 56, "one-shot recovery of pending withdrawals can freeze all mail" (piece 8c-20). A
+/// revocation is recorded while the store is cut off the test network, and Mail stops before it is confirmed. Mail
+/// starts again with every agent answering and only the adapter's keeper running: the withdrawal that Mail's tables
+/// hold is owed before anything is renewed, and no program runs. Then the store is cut off again and the recovery
+/// runs: it asks again by itself, with pauses. When the store is back the revocation is confirmed and the engine
+/// takes work again, and nobody asked for anything.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_revocation_mail_left_unconfirmed_is_owed_at_the_start_and_confirmed_by_the_recovery_when_the_store_is_back() {
+    let db = database().await;
+    let sealer = Sealer::new(&[7; 32]).expect("a key");
+    let organization = "org-restart";
+    let who = Admitted::synthetic(organization, Uuid::new_v4());
+    let adapter = || { let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER)); engine.attach(&db); engine };
+    let confirmed_in_mail = |credential: Uuid| { let db = db.clone(); async move {
+        sqlx::query_scalar::<_, bool>("SELECT confirmed_at IS NOT NULL FROM hosted_credential WHERE id=$1").bind(credential).fetch_one(&db).await.expect("the credential's row")
+    } };
+
+    // The first life of Mail.
+    let first = adapter();
+    prepared(&first).await;
+    let (mailbox, credential, secret) = {
+        let hosting = Hosting::new(&db, Some(&*first), &sealer);
+        let _ = hosting.domain_add(&who, "restart.test").await.expect("the domain is added");
+        let _ = hosting.domain_verify(&who, &DnsProof::synthetic("restart.test")).await.expect("the domain is verified");
+        let account = member(&db, organization).await;
+        let (mailbox, _) = hosting.mailbox_create(&who, "olivia@restart.test", account).await.expect("the mailbox is created");
+        let issued = hosting.credential_issue(&who, mailbox.0).await.expect("the credential is issued");
+        let secret = sealer.open(&issued.sealed, organization, account, mailbox.0).expect("the sealed credential opens");
+        assert!(signed_in(&first, "olivia@restart.test", &secret).await.is_some(), "the credential does not sign in");
+        asked("partition-store").await;
+        let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+        assert!(!revoked.confirmed, "a revocation was confirmed by a store that was cut off");
+        (mailbox, issued.credential, secret)
+    };
+    assert!(!confirmed_in_mail(credential.0).await);
+    first.release_engine();
+    drop(first);
+    asked("heal-store").await;
+    answering(&binding()).await;
+
+    // The second life: only the adapter's keeper runs.
+    let second = adapter();
+    let keeping = tokio::spawn(EngineA::keeping(Arc::downgrade(&second)));
+    let started = Instant::now();
+    while second.leases().withdrawals_owed != 1 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the withdrawal that Mail's tables hold is not owed at the start: {:?}", second.leases());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let owed = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(wire::LEASE_MS + wire::STOPS_WITHIN_MS + 1_500)).await;
+    assert_eq!(second.leases().revision, None, "Mail renews a revision with a withdrawal that is not confirmed");
+    assert_eq!(second.binding.lease.renewed(), [None; 3], "a program's lease was renewed with a withdrawal that is not confirmed");
+    let stopped = answering(&second.binding).await;
+    for (index, state) in stopped.iter().enumerate() { assert!(!state.running && !state.leased, "{:?} runs with a withdrawal that is not confirmed: {state:?}", Program::ALL[index]); }
+    let taken = tokio::time::timeout(Duration::from_secs(5), second.sign_in("olivia@restart.test", &secret)).await;
+    assert!(!matches!(taken, Ok(Ok(_))), "the revoked credential signed in after the restart");
+
+    // The store is out of reach again, and the recovery runs.
+    asked("partition-store").await;
+    let (passes, stop) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let recovery = { let (db, engine, passes, stop) = (db.clone(), second.clone(), passes.clone(), stop.clone()); tokio::spawn(async move {
+        let sealer = Sealer::new(&[7; 32]).expect("a key");
+        let pauses = crate::hosting::Pauses { first: Duration::from_millis(500), most: Duration::from_secs(4), idle: Duration::from_secs(4) };
+        Hosting::new(&db, Some(&*engine), &sealer).recovering_for(organization, pauses, |_| { passes.fetch_add(1, Ordering::SeqCst); stop.load(Ordering::SeqCst) }).await
+    }) };
+    let waited = Instant::now();
+    while passes.load(Ordering::SeqCst) < 3 { assert!(waited.elapsed() < Duration::from_secs(600), "the recovery did not ask three times"); tokio::time::sleep(Duration::from_millis(100)).await; }
+    let asked_while_cut_off = passes.load(Ordering::SeqCst);
+    assert!(!confirmed_in_mail(credential.0).await && second.leases().withdrawals_owed == 1, "{:?}", second.leases());
+
+    // The store is back. Nobody asks for anything.
+    asked("heal-store").await;
+    let healed = Instant::now();
+    while !confirmed_in_mail(credential.0).await {
+        assert!(healed.elapsed() < Duration::from_secs(300), "the revocation was not confirmed after the store came back: {:?}", second.leases());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let confirmed = healed.elapsed();
+    renewing(&second, "after the revocation was confirmed", Duration::from_secs(120)).await;
+    let renewed = healed.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let unasked = refused_by_the_store(&second, "olivia@restart.test", &secret, "the revoked credential signs in").await;
+    let after = second.binding.ask(Program::Dovecot, &Request::Sessions { user: "olivia@restart.test".into() }, Duration::from_secs(20)).await.expect("the store's agent answers");
+    assert_eq!((after.sessions, after.sign_in), (Some(0), Some(false)), "{after:?}");
+    let hosting = Hosting::new(&db, Some(&*second), &sealer);
+    assert_eq!(hosting.credentials(&who, mailbox.0).await.expect("the credentials").into_iter().map(|held| held.revoked).collect::<Vec<_>>(), [Some(true)]);
+    let _ = tokio::time::timeout(Duration::from_secs(60), recovery).await.expect("the recovery ends when it is told to");
+    keeping.abort();
+    result("restart", &json!({"owedAfterTheStartMs": owed.as_millis() as u64, "passesWhileTheStoreWasCutOff": asked_while_cut_off, "passes": passes.load(Ordering::SeqCst),
+        "confirmedAfterTheStoreCameBackMs": confirmed.as_millis() as u64, "renewedAfterTheStoreCameBackMs": renewed.as_millis() as u64, "theStoreCouldNotBeAsked": unasked, "leases": second.leases()}));
+}

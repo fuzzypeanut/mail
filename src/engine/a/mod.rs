@@ -28,6 +28,12 @@
 //!   0017), and is taken once (`Ledger`). Without a database attached (some live cases) the adapter keeps only what it
 //!   was asked for.
 //!
+//! - A withdrawal is owed before its operation gets the adapter's turn: Mail says so at the moment its own record is
+//!   durable (`Engine::withdrawal_owed`), and what Mail's tables hold as not confirmed when the adapter starts is owed
+//!   before any revision is renewed (`unconfirmed`). A revision that an agent answers it does not hold (a replaced or
+//!   damaged volume) is renewed nowhere and put in force again through the revision protocol, with nothing asked
+//!   (`Lease::lose`, `ready`). PRD 0093, piece 8c-20.
+//!
 //! Provisional, each listed in the PRD under order step 8, "8c": one Mail service drives one engine; the limits are
 //! constants; a message's delivery is recognised by a token header that the adapter adds to mail it hands over itself.
 #![allow(dead_code)]
@@ -40,6 +46,8 @@ pub mod revision;
 pub mod wire;
 #[cfg(test)]
 mod live;
+#[cfg(test)]
+pub(crate) mod standin;
 
 use std::{collections::{BTreeMap, VecDeque}, future::Future, pin::Pin, sync::{Arc, OnceLock}, time::Duration};
 use sha2::{Digest, Sha256};
@@ -188,7 +196,11 @@ pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys
     /// Zero otherwise.
     stalls: std::sync::Mutex<Duration>,
     #[cfg(test)]
-    spoils: std::sync::Mutex<Option<(String, String, String)>> }
+    spoils: std::sync::Mutex<Option<(String, String, String)>>,
+    /// For tests that share one database with others: the organizations this adapter is configured from, and none
+    /// of the server's own values.
+    #[cfg(test)]
+    only: Option<Vec<String>> }
 
 /// The identifier of one delivery of a message the adapter handed over: from the message's token and the recipient.
 pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
@@ -224,6 +236,16 @@ const CHECKER_REFUSES: (&str, &str, &str) = ("dovecot/dovecot.conf", "auth_allow
 
 /// A generated script beyond the store's limit is the one refusal an administrator can act on: the list is valid and
 /// too large once every spelling is written out. Its message names the limit and what to shorten, and no entry.
+/// The name of a withdrawal of access while it is owed (`Lease::withhold`): the same for the operation that asks for
+/// it, for Mail's word that it is committed (`Engine::withdrawal_owed`) and for what is read at the start (`unconfirmed`).
+fn owing(organization: &str, access: Withdrawal<'_>) -> String {
+    match access {
+        Withdrawal::Credential(mailbox, credential) => format!("credential/{organization}/{}/{}", mailbox.0, credential.0),
+        Withdrawal::Mailbox(mailbox) => format!("mailbox/{organization}/{}", mailbox.0),
+        Withdrawal::Domain(domain) => format!("domain/{organization}/{}", domain.as_str()),
+    }
+}
+
 fn refused(error: RenderError) -> Refusal {
     match error { RenderError::Conflict(_) => Refusal::Conflict, RenderError::TooLarge("script") => Refusal::TooLarge, RenderError::Invalid(_) | RenderError::TooLarge(_) => Refusal::Invalid }
 }
@@ -240,8 +262,24 @@ impl EngineA {
             model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
             kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO),
             #[cfg(test)]
-            spoils: std::sync::Mutex::new(None) }
+            spoils: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            only: None }
     }
+    #[cfg(test)]
+    pub(crate) fn confined(mut self, organizations: &[&str]) -> EngineA { self.only = Some(organizations.iter().map(|name| (*name).to_owned()).collect()); self }
+    #[cfg(test)]
+    pub(crate) fn stalling(&self, before_the_stage: Duration) { self.stall(before_the_stage) }
+    /// For tests: whether a call holds the adapter now.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> bool { self.inner.try_lock().is_err() }
+    /// For tests: how often a revision was given up because an agent did not hold it.
+    #[cfg(test)]
+    pub(crate) fn losses(&self) -> u64 { self.binding.lease.losses() }
+    #[cfg(test)]
+    pub(crate) fn lost_at(&self) -> Option<std::time::Instant> { self.binding.lease.lost_at() }
+    #[cfg(test)]
+    pub(crate) fn withheld_at(&self) -> Option<std::time::Instant> { self.binding.lease.withheld_at() }
     /// For the live cases: every revision rendered from here on has this text in one of its files replaced, so that
     /// a program's own checker meets a revision it refuses. No value that Mail admits renders one.
     #[cfg(test)]
@@ -295,7 +333,25 @@ impl EngineA {
 
     async fn load(&self, ledger: &mut Ledger<Vec<String>>) -> Result<Model, Refusal> {
         let Some(db) = self.source.get() else { return Ok(Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }) };
-        Model::read(db, ledger).await
+        #[allow(unused_mut)]
+        let mut model = Model::read(db, ledger).await?;
+        #[cfg(test)]
+        if let Some(only) = &self.only {
+            model.organizations.retain(|name, _| only.contains(name));
+            (model.sensitivity, model.blocked) = (Sensitivity::Medium, Vec::new());
+        }
+        Ok(model)
+    }
+    /// The withdrawals of access that Mail's tables hold as committed and not confirmed (`hosting::owed`), each with
+    /// its name here and the users whose sessions it ends. Read before the model, so the model includes each of them.
+    /// Without tables there are none.
+    async fn unconfirmed(&self) -> Result<Vec<(String, Vec<String>)>, Refusal> {
+        let Some(db) = self.source.get() else { return Ok(Vec::new()) };
+        #[allow(unused_mut)]
+        let mut owed = hosting::owed(db).await.map_err(|_| Refusal::Unavailable)?;
+        #[cfg(test)]
+        if let Some(only) = &self.only { owed.retain(|owed| only.contains(&owed.organization)) }
+        Ok(owed.into_iter().map(|owed| (owing(&owed.organization, owed.access.of()), owed.users)).collect())
     }
 
 
@@ -305,6 +361,16 @@ impl EngineA {
     /// does not finish a pending revision first, because its own revision takes that one's place.
     async fn ready(&self, inner: &mut Inner, withdrawing: bool) -> Result<(), Refusal> {
         if !withdrawing && !self.binding.lease.owed().is_empty() { return Err(Refusal::Deferred) }
+        // The revision in force is renewed no more and nothing took its place: an agent answered that it does not
+        // hold it (`Lease::lose`). It is taken up like a revision that was left pending: staged again where it is
+        // not whole and switched where it is not in force, under its own number, and renewed again only when all
+        // three run it. Nothing is renewed meanwhile, so no program runs on beside one that can not.
+        if inner.ready && !withdrawing && inner.pending.is_none() && self.binding.lease.granted().is_none() {
+            if let Some((number, hash)) = inner.active.clone() {
+                eprintln!("engine a: revision {number} is renewed no more and nothing took its place; it is put in force again");
+                inner.pending = Some((number, hash));
+            }
+        }
         if let Some((number, hash)) = inner.pending.clone().filter(|_| !withdrawing) {
             if self.binding.switch(number, &hash, false).await != Applied::Active {
                 // An agent that was stopped in between may not hold the revision any more: Mail pushes it again. The
@@ -315,6 +381,12 @@ impl EngineA {
             self.settled(inner, number, hash).await;
         }
         if inner.ready { return Ok(()) }
+        // Before anything is renewed: what Mail's tables hold as a withdrawal of access that is not confirmed is owed.
+        // Mail may have stopped between its record and the engine's answer, and the engine may still run a revision
+        // with that access, or hold a session of it. Only the withdrawal's own operation, asked again, ends that.
+        let owed = self.unconfirmed().await?;
+        for (key, _) in &owed { self.binding.lease.withhold(key) }
+        if !withdrawing && !owed.is_empty() { return Err(Refusal::Deferred) }
         let reports = self.binding.reports().await;
         let Some(states) = reports.iter().map(|state| state.as_ref()).collect::<Option<Vec<&State>>>() else { return Err(Refusal::Unavailable) };
         // Numbers go on from the highest any agent holds, so a revision number is never used twice in a volume.
@@ -327,27 +399,37 @@ impl EngineA {
         match running {
             // The engine runs what the tables say: Mail renews it from here on.
             Some(loaded) => { self.binding.grant(loaded.revision, &hash); inner.active = Some((loaded.revision, hash)) }
+            // A withdrawal of access puts its own revision in force, which is rendered from this model too.
+            None if withdrawing => {}
             None => {
                 inner.number += 1;
                 match self.binding.apply(inner.number, &rendered).await {
                     Applied::Active => self.settled(inner, inner.number, hash).await,
                     // Staged everywhere and not switched (a withdrawal is owed) or switched in part: the call that
                     // comes next takes it up, or puts a revision in its place.
-                    Applied::Pending | Applied::Withheld => { inner.pending = Some((inner.number, hash)); inner.model = model; inner.ready = true; return Err(Refusal::Deferred) }
+                    Applied::Pending | Applied::Withheld => { inner.pending = Some((inner.number, hash)); self.loaded(inner, model, owed); return Err(Refusal::Deferred) }
                     Applied::Refused => return Err(Refusal::Unavailable),
                 }
             }
         }
-        inner.model = model;
-        inner.ready = true;
+        self.loaded(inner, model, owed);
         Ok(())
+    }
+
+    /// The model that was read is the adapter's from here on. It includes every withdrawal that was owed when it was
+    /// read (`unconfirmed`), so a revision rendered from it carries each of them.
+    fn loaded(&self, inner: &mut Inner, model: Model, owed: Vec<(String, Vec<String>)>) {
+        inner.model = model;
+        for (key, users) in owed { inner.owed.entry(key).or_insert(users); }
+        inner.ready = true;
     }
 
     /// A revision is in force everywhere: it is the active one, and the agents drop what is older than `keep` revisions.
     async fn settled(&self, inner: &mut Inner, number: u64, hash: String) {
         inner.pending = None;
         inner.active = Some((number, hash.clone()));
-        inner.kept.push_back((number, hash));
+        // A revision that was put in force again (`ready`) is kept once.
+        if inner.kept.back() != Some(&(number, hash.clone())) { inner.kept.push_back((number, hash)); }
         while inner.kept.len() > self.keep {
             if let Some((old, hash)) = inner.kept.pop_front() { self.binding.discard(old, &hash).await; }
         }
@@ -683,7 +765,7 @@ impl Engine for EngineA {
         Box::pin(self.change(who, move |model| { model.domain(who, domain)?.verified = true; Ok(()) }))
     }
     fn domain_disable<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(format!("domain/{}/{}", who.organization(), domain.as_str()), who, move |model| {
+        Box::pin(self.withdrawn(owing(who.organization(), Withdrawal::Domain(domain)), who, move |model| {
             model.domain(who, domain)?.disabled = true;
             Ok(model.organization(who).mailboxes.values().filter(|held| &held.address.domain() == domain).map(|held| held.address.as_str().to_owned()).collect())
         }))
@@ -708,7 +790,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_disable<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(format!("mailbox/{}/{}", who.organization(), mailbox.0), who, move |model| {
+        Box::pin(self.withdrawn(owing(who.organization(), Withdrawal::Mailbox(mailbox)), who, move |model| {
             let held = model.mailbox(who, mailbox)?;
             if held.disabled { return Err(Refusal::Conflict) }
             held.disabled = true;
@@ -724,7 +806,7 @@ impl Engine for EngineA {
         }))
     }
     fn mailbox_remove<'a>(&'a self, who: &'a Checked, mailbox: MailboxId) -> Asked<'a, Change> {
-        Box::pin(self.withdrawn(format!("mailbox/{}/{}", who.organization(), mailbox.0), who, move |model| {
+        Box::pin(self.withdrawn(owing(who.organization(), Withdrawal::Mailbox(mailbox)), who, move |model| {
             let address = model.mailbox(who, mailbox)?.address.as_str().to_owned();
             model.organization(who).mailboxes.remove(&mailbox);
             Ok(vec![address])
@@ -767,7 +849,7 @@ impl Engine for EngineA {
         Box::pin(async move {
             // Owed from here on: no lease is renewed and nothing that still holds the credential is put in force
             // until the store confirms that it is gone, however long that takes and whatever this call returns.
-            let key = format!("credential/{}/{}/{}", who.organization(), mailbox.0, credential.0);
+            let key = owing(who.organization(), Withdrawal::Credential(mailbox, credential));
             self.binding.lease.withhold(&key);
             let done = self.revoke(&key, who, mailbox, credential).await;
             self.settle(&key, match &done { Ok(revoked) => revoked.sign_in_refused && revoked.open_sessions == 0, Err(refusal) => !matches!(refusal, Refusal::Unavailable | Refusal::Deferred) });
@@ -839,6 +921,11 @@ impl Engine for EngineA {
     }
 
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status> { Box::pin(self.status_now(reach)) }
+
+    /// Owed from here on, before the operation has the adapter's turn or Mail's: no lease is renewed, nothing that
+    /// does not carry the withdrawal is put in force, and a change that is being staged gives way.
+    fn withdrawal_owed(&self, who: &Checked, access: Withdrawal<'_>) { self.binding.lease.withhold(&owing(who.organization(), access)) }
+    fn withdrawal_settled(&self, who: &Checked, access: Withdrawal<'_>) { self.binding.lease.release(&owing(who.organization(), access)) }
 
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis> {
         Box::pin(async move {

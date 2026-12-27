@@ -266,12 +266,12 @@ async fn main() -> Result<()> {
     send::spawn(app.clone());
     // PRD 0093: with an engine selected, what Mail committed and the engine was not told, or did not acknowledge,
     // before the last stop is replayed now. Without one this does nothing: no engine is the default.
-    if app.engine.is_some() {
-        let app = app.clone();
-        // Its result is not dropped: what is left unsettled, and an engine that refuses a change it had acknowledged,
-        // are written where the workers write their failures.
-        tokio::spawn(async move { if let Some(line) = hosting::report(&hosting::Hosting::of(&app).reconcile().await) { eprintln!("{line}") } });
-    }
+    // And not once: the recovery runs for as long as the service does. It asks first for every withdrawal of access
+    // that the engine has not confirmed, then reconciles, and tries again by itself after a pause that grows to a
+    // bound, so an engine that could not be reached at the start is asked again without anybody's request. What is
+    // left unsettled, and an engine that refuses a change it had acknowledged, are written where the workers write
+    // their failures.
+    if app.engine.is_some() { hosting::recover(app.clone()); }
     let router = Router::new()
         .route(&route("/providers"), get(accounts::providers))
         .route(&route("/accounts"), get(accounts::list).post(accounts::create).put(accounts::update).delete(accounts::remove))

@@ -326,6 +326,11 @@ pub struct Status {
 
 pub type Asked<'a, T> = Pin<Box<dyn Future<Output = Result<T, Refusal>> + Send + 'a>>;
 
+/// An access that Mail takes away from users who may be signed in: a credential, a mailbox (disabled or removed), or
+/// a domain (disabled). What `Engine::withdrawal_owed` and `Engine::withdrawal_settled` name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawal<'a> { Credential(MailboxId, CredentialId), Mailbox(MailboxId), Domain(&'a Domain) }
+
 /// What Mail asks of an engine: the twelve operations, in the order of the PRD's table.
 pub trait Engine: Send + Sync {
     fn describe(&self) -> Description;
@@ -380,6 +385,17 @@ pub trait Engine: Send + Sync {
     // Status and diagnosis: health, the configuration revision in force, queue size and why a message was filed.
     fn status<'a>(&'a self, reach: Reach<'a>) -> Asked<'a, Status>;
     fn diagnose<'a>(&'a self, who: &'a Checked, delivery: DeliveryId) -> Asked<'a, Diagnosis>;
+
+    // Not operations, and nothing is answered: what Mail says about a withdrawal of access beside the operation that
+    // asks for it. Neither waits for anything, so Mail can say it at the moment its own record is durable.
+    /// Mail has committed this withdrawal of access and the engine has not confirmed it: it is owed from now on,
+    /// whenever the operation that asks for it gets its turn. An engine whose programs run only as long as Mail lets
+    /// them (Engine A's leases) lets none run on from here until the withdrawal is confirmed. Said again for a
+    /// withdrawal that is owed already, it changes nothing. An engine without such a hold does nothing.
+    fn withdrawal_owed(&self, _who: &Checked, _access: Withdrawal<'_>) {}
+    /// Mail's record of this withdrawal is settled: the engine confirmed it, or refused it and Mail took it back. It
+    /// is owed no longer.
+    fn withdrawal_settled(&self, _who: &Checked, _access: Withdrawal<'_>) {}
 }
 
 #[cfg(test)]

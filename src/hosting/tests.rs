@@ -13,6 +13,9 @@ fn because(refusal: Refusal) -> Refused { Refused::Because(refusal) }
 fn sealer() -> Sealer { Sealer::new(&[7; 32]).expect("a key") }
 fn tag() -> String { Uuid::new_v4().simple().to_string()[..12].to_owned() }
 
+#[path = "recovery_tests.rs"]
+mod recovery;
+
 /// The Mail database of tests/run.sh, as the runtime role.
 async fn database() -> PgPool {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1346,9 +1349,13 @@ async fn a_crash_or_a_failed_commit_leaves_nothing_or_an_intent_that_is_replayed
     assert_eq!((asked(), engine_accepts().await, disabled().await), (before.1, true, true));
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(4)), "a target is not in force");
     assert_eq!(last().await, (5, "hosting.mailbox.disable".to_owned(), "pending".to_owned(), false, 0));
-    // While the engine can not be reached the intent stays, and the organization's next change waits for it.
+    // While the engine can not be reached the intent stays, and the organization's next change waits for it. (Until
+    // piece 8c-20 the change asked here was the disabling of the domain. A withdrawal of access no longer waits for
+    // another change of its organization: it is committed and owed at once, which
+    // `recovery::every_withdrawal_of_access_is_owed_at_once_and_asked_before_the_older_change_of_its_organization`
+    // shows. What waits is every other change.)
     engine.down.store(true, Ordering::SeqCst);
-    assert_eq!(hosting.domain_disable(&first.who, &first.domain).await, Err(because(Refusal::Deferred)));
+    assert_eq!(hosting.dkim_set(&first.who, &first.domain, Some("example-test-2026")).await, Err(because(Refusal::Deferred)));
     assert_eq!(hosting.reconcile_of(&first.name).await, Ok(Reconciled { organizations: 1, remaining: 1 }));
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(5), None, Some(4)));
     assert!(!hosting.domains(&first.who).await.unwrap()[0].disabled, "the change that waited wrote nothing");

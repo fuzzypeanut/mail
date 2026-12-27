@@ -21,7 +21,7 @@
 use std::{collections::BTreeSet, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}, time::Duration};
 use serde::Serialize;
 use tokio::sync::Notify;
-use super::{render::Program, revision::Link, wire::Request};
+use super::{render::Program, revision::Link, wire::{self, Request}};
 
 /// How often each agent is sent a renewal. The PRD asks for at least every 2 seconds.
 pub const RENEW_EVERY: Duration = Duration::from_secs(1);
@@ -58,6 +58,12 @@ struct State {
     /// When Mail sent the last renewal each agent took: the agent counts the lease from the connection that carried
     /// it, which is not earlier, so the lease it gave is not over before this plus `wire::LEASE_MS`.
     renewed: [Option<std::time::Instant>; 3],
+    /// How often a revision was renewed no more because an agent answered that it does not hold it (`lose`).
+    losses: u64,
+    /// When the last one was given up.
+    lost: Option<std::time::Instant>,
+    /// When a withdrawal was last owed with none owed before it.
+    withheld: Option<std::time::Instant>,
     stopped: bool,
 }
 
@@ -72,7 +78,7 @@ fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Prog
 
 impl Lease {
     pub fn new() -> Arc<Lease> {
-        Arc::new(Lease { state: Mutex::new(State { generation: 0, revision: None, owed: BTreeSet::new(), seen: [Held::Unknown; 3], renewed: [None; 3], stopped: false }), changed: Arc::new(Notify::new()),
+        Arc::new(Lease { state: Mutex::new(State { generation: 0, revision: None, owed: BTreeSet::new(), seen: [Held::Unknown; 3], renewed: [None; 3], losses: 0, lost: None, withheld: None, stopped: false }), changed: Arc::new(Notify::new()),
             keeping: AtomicBool::new(false) })
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
@@ -89,8 +95,31 @@ impl Lease {
         self.change(|state| before = state.revision.take());
         before
     }
+    /// An agent answered a renewal and does not hold the revision that Mail renews (`lost`): its volume was replaced
+    /// or its files are not the staged ones any more. No renewal will ever be taken there, so the revision is in force
+    /// everywhere no longer: it is renewed nowhere from here on, like a revision during a switch, until Mail has put
+    /// it in force again (`EngineA::ready`). Only if nothing changed since the renewal was decided on.
+    fn lose(&self, generation: u64, program: Program) {
+        let lost = {
+            let mut state = self.state();
+            let lost = !state.stopped && state.generation == generation && state.revision.is_some();
+            if lost { state.revision = None; state.generation += 1; state.losses += 1; state.lost = Some(std::time::Instant::now()); }
+            lost
+        };
+        if lost {
+            // Content-free: the program.
+            eprintln!("engine a: the agent of {} does not hold the revision in force; nothing is renewed until it is in force everywhere again", program.directory());
+            self.changed.notify_waiters();
+        }
+    }
+    /// How often a revision was given up because an agent did not hold it.
+    pub fn losses(&self) -> u64 { self.state().losses }
+    /// When the last such revision was given up: no renewal was let through later than this until a revision was in force again.
+    pub fn lost_at(&self) -> Option<std::time::Instant> { self.state().lost }
     /// A withdrawal of access is asked for.
-    pub fn withhold(&self, key: &str) { self.change(|state| { state.owed.insert(key.to_owned()); }) }
+    pub fn withhold(&self, key: &str) { self.change(|state| { if state.owed.is_empty() { state.withheld = Some(std::time::Instant::now()) } state.owed.insert(key.to_owned()); }) }
+    /// When a withdrawal was last owed with none owed before it: from then on nothing was renewed.
+    pub fn withheld_at(&self) -> Option<std::time::Instant> { self.state().withheld }
     /// It is confirmed, or it was refused for a reason that is not the engine's.
     pub fn release(&self, key: &str) { self.change(|state| { state.owed.remove(key); }) }
     pub fn owed(&self) -> BTreeSet<String> { self.state().owed.clone() }
@@ -146,9 +175,12 @@ impl Lease {
             None => Held::Withheld,
             Some((generation, revision, hash)) => {
                 let still = || self.still(generation);
-                match link.ask(program, &Request::Renew { revision, hash }, RENEW_WITHIN, Some(&still)).await {
+                match link.ask(program, &Request::Renew { revision, hash: hash.clone() }, RENEW_WITHIN, Some(&still)).await {
                     Some(answer) if answer.refused.is_none() && answer.state.leased => Held::Renewed,
-                    Some(_) => Held::Refused,
+                    Some(answer) => {
+                        if lost(&answer.state, revision, &hash) { self.lose(generation, program) }
+                        Held::Refused
+                    }
                     // Not sent because something changed meanwhile: the next round says what.
                     None if !self.still(generation) => return self.state().seen[slot(program)],
                     None => Held::Unanswered,
@@ -169,6 +201,14 @@ impl Lease {
             tokio::spawn(keeping(lease, link, changed, program));
         }
     }
+}
+
+/// Whether an agent's answer says, for certain, that it does not hold the revision Mail renews: what it has in force
+/// is not that revision (nothing, after its volume was replaced, or another), or the files in force are not the ones
+/// that were staged. An agent that holds the revision and did not renew for another reason (the renewal came too
+/// late, the program did not start) has lost nothing, and is asked again.
+pub fn lost(state: &wire::State, revision: u64, hash: &str) -> bool {
+    !state.current.as_ref().is_some_and(|current| current.revision == revision && current.hash == hash) || !state.intact
 }
 
 async fn keeping(lease: Weak<Lease>, link: Arc<Link>, changed: Arc<Notify>, program: Program) {
@@ -216,5 +256,37 @@ mod tests {
         assert_eq!(lease.leases(), Leases { revision: Some(5), withdrawals_owed: 0, transport: Held::Unknown, store: Held::Unknown, filter: Held::Unknown });
         lease.stop();
         assert!(lease.renewable().is_none() && lease.pass(true).is_none());
+    }
+
+    /// The review of pull request 56, "lost or corrupt active revision volume": only an agent that answers and does
+    /// not hold the revision has lost it, and a revision that is lost is renewed nowhere.
+    #[test]
+    fn a_revision_an_agent_does_not_hold_is_renewed_no_more() {
+        let named = |revision: u64, hash: &str| wire::Named { revision, hash: hash.to_owned(), part: "cc".to_owned() };
+        let state = |current: Option<wire::Named>, intact: bool, running: bool| wire::State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: None, current, intact,
+            staged: Vec::new(), reads: 0, leased: false, lapses: 0 };
+        // A replaced volume holds nothing; another revision, or the same number with other content, is not this one;
+        // files that are not the staged ones are not this one either.
+        assert!(lost(&state(None, false, false), 4, "aa"));
+        assert!(lost(&state(Some(named(3, "aa")), true, true), 4, "aa") && lost(&state(Some(named(4, "bb")), true, true), 4, "aa"));
+        assert!(lost(&state(Some(named(4, "aa")), false, true), 4, "aa"));
+        // The agent holds it and did not renew (too late, or the program did not start): nothing is lost.
+        assert!(!lost(&state(Some(named(4, "aa")), true, false), 4, "aa"));
+
+        let lease = Lease::new();
+        lease.grant(4, "aa");
+        let (generation, ..) = lease.renewable().expect("the revision in force is renewed");
+        // A withdrawal was asked for meanwhile: the renewal that was decided on before it says nothing any more.
+        lease.withhold("credential/a");
+        lease.lose(generation, Program::Dovecot);
+        assert_eq!((lease.granted(), lease.losses()), (Some((4, "aa".to_owned())), 0));
+        lease.release("credential/a");
+        let (generation, ..) = lease.renewable().expect("the revision in force is renewed");
+        lease.lose(generation, Program::Dovecot);
+        assert_eq!((lease.granted(), lease.losses()), (None, 1));
+        assert!(lease.renewable().is_none() && !lease.still(generation), "a revision that an agent lost was still renewed elsewhere");
+        // Said twice (two renewals that were on their way), it is one loss.
+        lease.lose(generation, Program::Dovecot);
+        assert_eq!(lease.losses(), 1);
     }
 }

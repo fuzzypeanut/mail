@@ -46,7 +46,16 @@ pub struct Binding {
 impl Drop for Binding { fn drop(&mut self) { self.lease.stop() } }
 
 /// The control link: where the agents are, and the CA that issued their certificates with Mail's own certificate and key.
-pub struct Link { transport: String, store: String, filter: String, control: Arc<ClientConfig> }
+pub struct Link { transport: String, store: String, filter: String, control: Arc<ClientConfig>,
+    /// For tests without an engine: what answers in the place of the three agents (`standin`). Nothing is connected to.
+    #[cfg(test)]
+    stand_in: Option<Arc<dyn StandIn>> }
+
+/// For tests without an engine: the three agents, in memory. `None` is an agent that was not reached.
+#[cfg(test)]
+pub trait StandIn: Send + Sync {
+    fn ask(&self, program: Program, request: &Request, still: Option<&(dyn Fn() -> bool + Sync)>) -> Option<Answer>;
+}
 
 impl Link {
     fn host(&self, program: Program) -> &str { match program { Program::Postfix => &self.transport, Program::Dovecot => &self.store, Program::Rspamd => &self.filter } }
@@ -55,6 +64,8 @@ impl Link {
     /// `still` said, once the connection stood and before anything was sent on it, that the request is not to be sent
     /// any more. The agent counts a lease from the start of the connection, so what `still` allows was allowed then.
     pub async fn ask(&self, program: Program, request: &Request, wait: Duration, still: Option<&(dyn Fn() -> bool + Sync)>) -> Option<Answer> {
+        #[cfg(test)]
+        if let Some(agents) = &self.stand_in { return agents.ask(program, request, still).filter(|answer| answer.state.protocol == wire::PROTOCOL && answer.state.program == program.directory()) }
         let exchange = async {
             let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
             let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
@@ -98,8 +109,22 @@ impl Binding {
             .with_root_certificates(roots(&directory.join("agent-ca.pem")).map_err(|_| wrong())?).with_client_auth_cert(chain, key).map_err(|_| wrong())?;
         let mail = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|_| wrong())?
             .with_root_certificates(roots(&directory.join("engine-ca.pem")).map_err(|_| wrong())?).with_no_client_auth();
-        let link = Link { transport: deployment.transport.as_str().to_owned(), store: deployment.store.as_str().to_owned(), filter: deployment.filter.as_str().to_owned(), control: Arc::new(control) };
+        let link = Link { transport: deployment.transport.as_str().to_owned(), store: deployment.store.as_str().to_owned(), filter: deployment.filter.as_str().to_owned(), control: Arc::new(control),
+            #[cfg(test)]
+            stand_in: None };
         Ok(Binding { deployment, link: Arc::new(link), mail: Arc::new(mail), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO) })
+    }
+
+    /// For tests without an engine: a binding whose agents are stand-ins. No certificate is read and nothing is contacted.
+    #[cfg(test)]
+    pub(super) fn standing(agents: Arc<dyn StandIn>) -> Binding {
+        let host = |name: &str| Host::parse(name).expect("a host");
+        let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: host("postfix"), store: host("dovecot"), filter: host("rspamd"),
+            resolver: "192.0.2.53".parse().expect("an address") };
+        let nobody = || Arc::new(ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("the protocol versions")
+            .with_root_certificates(RootCertStore::empty()).with_no_client_auth());
+        let link = Link { transport: "postfix".into(), store: "dovecot".into(), filter: "rspamd".into(), control: nobody(), stand_in: Some(agents) };
+        Binding { deployment, link: Arc::new(link), mail: nobody(), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO) }
     }
 
     pub fn host(&self, program: Program) -> &str {
