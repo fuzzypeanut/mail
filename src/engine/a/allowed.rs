@@ -357,7 +357,7 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
 /// The extension that brings a word of a generated script; None for core Sieve. Words that are not here are refused.
 fn sieve_word(word: &str) -> Option<Option<&'static str>> {
     match word {
-        "require" | "if" | "anyof" | "allof" | "not" | "stop" | "address" | "header" | "exists" | ":is" | ":matches" | ":contains" | ":all" | ":domain" => Some(None),
+        "require" | "if" | "anyof" | "allof" | "not" | "stop" | "address" | "header" | "exists" | ":is" | ":matches" | ":contains" | ":all" | ":domain" | ":localpart" => Some(None),
         "fileinto" => Some(Some("fileinto")),
         ":create" => Some(Some("mailbox")),
         "addflag" | "hasflag" => Some(Some("imap4flags")),

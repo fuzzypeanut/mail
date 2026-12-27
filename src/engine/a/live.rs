@@ -3573,6 +3573,24 @@ async fn a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the
     result("e8-partial", &json!(cases));
 }
 
+/// The mailbox of one entry of the match table, and the revision with a mailbox for each entry (the next case).
+fn matched(number: usize) -> String { format!("match{number:03}@match.test") }
+fn matching(deployment: &Deployment, entries: &[String], credential: Option<render::CredentialHash>) -> Revision {
+    let mailboxes = entries.iter().enumerate().map(|(number, entry)| render::HostedMailbox { id: MailboxId(Uuid::from_u128(0x3a7c_0000 + number as u128)), address: Address::parse(&matched(number)).expect("an address"),
+        enabled: true, credential: credential.clone(), blocked: vec![Entry::parse(entry).expect("an entry")] }).collect();
+    render::render(&Settings { deployment: deployment.clone(), limits: generous(), sensitivity: Sensitivity::Low, blocked: Vec::new(), organizations: vec![render::Organization {
+        id: render::OrganizationId::parse("org-match").expect("an organization"), blocked: Vec::new(),
+        domains: vec![render::HostedDomain { domain: Domain::parse("match.test").expect("a domain"), state: render::DomainState::Active, dkim: None }], mailboxes }] }).expect("renders")
+}
+/// Mail stages the revision of the next case: every entry of the table can be on a member's list (E-4).
+#[test]
+fn a_member_can_block_every_entry_of_the_match_table() {
+    let table: Vec<Value> = serde_json::from_str(include_str!("../../../tests/engine/render-fixtures/blocked-matching/cases.json")).expect("the match table");
+    let entries: Vec<String> = table.iter().map(|case| crate::blocking::entry(case["entry"].as_str().expect("an entry")).expect("an entry as Mail stores it")).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let engine = standin::Agents::new().engine();
+    assert_eq!(allowed::outside(&matching(&engine.binding.deployment, &entries, None)), Vec::<String>::new());
+}
+
 /// E-13: the match table of blocked senders (PRD 0067, B-1) at a hosted mailbox. One revision holds a mailbox for every
 /// entry of the table, with that entry as the member's whole list; every message of the table goes through the
 /// transport and the filter to the mailbox of its entry. It is in Junk with the keyword of the personal level exactly
@@ -3602,12 +3620,8 @@ async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_m
     let secret = Credential::from("synthetic-match-credential");
     let hash = hosting::credential_hash(CredentialId(Uuid::new_v4()), &secret).await.expect("a hash");
     let credential = render::CredentialHash::parse(&format!("{{{}}}{hash}", render::CredentialHash::SCHEME)).expect("a credential hash");
-    let address = |entry: &str| format!("match{:03}@match.test", entries.iter().position(|known| known == entry).expect("an entry of the table"));
-    let mailboxes = entries.iter().enumerate().map(|(number, entry)| render::HostedMailbox { id: MailboxId(Uuid::from_u128(0x3a7c_0000 + number as u128)), address: Address::parse(&address(entry)).expect("an address"),
-        enabled: true, credential: Some(credential.clone()), blocked: vec![Entry::parse(entry).expect("an entry")] }).collect();
-    let revision = render::render(&Settings { deployment: Deployment { ..engine.binding.deployment.clone() }, limits: generous(), sensitivity: Sensitivity::Low, blocked: Vec::new(), organizations: vec![render::Organization {
-        id: render::OrganizationId::parse("org-match").expect("an organization"), blocked: Vec::new(),
-        domains: vec![render::HostedDomain { domain: Domain::parse("match.test").expect("a domain"), state: render::DomainState::Active, dkim: None }], mailboxes }] }).expect("renders");
+    let address = |entry: &str| matched(entries.iter().position(|known| known == entry).expect("an entry of the table"));
+    let revision = matching(&engine.binding.deployment, &entries, Some(credential));
     let number = next(&engine.binding).await;
     assert_eq!(engine.binding.apply(number, &revision).await, Applied::Active);
     let mut sent = Vec::new();

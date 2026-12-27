@@ -54,7 +54,7 @@ CLOSED = {
     "postfix closed address": {"mailbox.invalid 550 5.1.1 No such address"},
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
     "sieve word": {"require": None, "if": None, "anyof": None, "allof": None, "not": None, "stop": None, "address": None, "header": None, "exists": None,
-                   ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox",
+                   ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, ":localpart": None, "fileinto": "fileinto", ":create": "mailbox",
                    "addflag": "imap4flags", "hasflag": "imap4flags"},
 }
 # Where a private key or a certificate may be read from: the read-only operator secrets of deploy/engine-a/hardening.json.
