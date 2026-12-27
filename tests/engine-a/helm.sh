@@ -521,20 +521,25 @@ task() { # program: the number the node has for the first process of the pod's o
   [[ $pid =~ ^[0-9]+$ ]] || fail "the node's runtime names no running task for the container of $1 on K3s"
   echo "$pid"
 }
-processes() { # that number: "UID COMMAND" of every process in the same process namespace, which is the container's
+processes() { # that number: "UID COMMAND STATE" of every process in the same process namespace, which is the container's.
+  # STATE is the letter of /proc/PID/status: Z is a process that has ended and that its parent has not collected yet.
   docker exec "$node" sh -c '
 ns=$(readlink "/proc/$0/ns/pid") || exit 1
 for p in /proc/[0-9]*; do
   [ "$(readlink "$p/ns/pid" 2>/dev/null)" = "$ns" ] || continue
-  uid=
-  while read -r key value _; do if [ "$key" = Uid: ]; then uid=$value; fi; done 2>/dev/null <"$p/status"
+  uid= state=
+  while read -r key value _; do case $key in Uid:) uid=$value ;; State:) state=$value ;; esac; done 2>/dev/null <"$p/status"
   comm=$(cat "$p/comm" 2>/dev/null) || continue
-  if [ -n "$uid" ]; then echo "$uid $comm"; fi
+  if [ -n "$uid" ]; then echo "$uid $comm ${state:-?}"; fi
 done
 exit 0' "$1"
 }
-programs() { # that number: the processes of the container that are not the agent's, as "harness.sh programs" gives them on Compose. None: it takes no work.
-  processes "$1" | awk '$2 != "fp-mail-engine-" {print $2}' | sort | uniq -c | awk '{printf "%s%s x%s", sep, $2, $1; sep=", "} END {print ""}'
+# An ended process that waits to be collected (Z) is not counted: it runs nothing and holds no socket, and the agent
+# counts it the same way (runs() in src/engine/a/agent/main.rs). While the agent is stopped where it stands it
+# collects nothing, so the program the watcher ended stays in the table until the agent goes on. A state that could
+# not be read is counted.
+programs() { # that number: the processes of the container that are not the agent's and have not ended, as "harness.sh programs" gives them on Compose. None: it takes no work.
+  processes "$1" | awk '$2 != "fp-mail-engine-" && $3 != "Z" {print $2}' | sort | uniq -c | awk '{printf "%s%s x%s", sep, $2, $1; sep=", "} END {print ""}'
 }
 signal() { docker exec "$node" sh -c "kill -$1 $2"; }   # STOP, CONT or KILL, and the number
 profile() { # the recorded hardening profile against the pods as the cluster admitted them and as the node runs them (E-23)
@@ -547,7 +552,7 @@ profile() { # the recorded hardening profile against the pods as the cluster adm
       kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c 'while read -r line; do printf "%s\n" "$line"; done <"/proc/1/$0"' "$file" >"$state/out/profile-k3s/$program.$file"
     done
     pid=$(task "$program")
-    processes "$pid" >"$state/out/profile-k3s/$program.processes"
+    processes "$pid" | awk '{print $1, $2}' >"$state/out/profile-k3s/$program.processes"
     # And the root file system refuses a write by the workload's own user: in the transport that is root, with DAC_OVERRIDE.
     ! kube -n "$namespace" exec "mail-engine-a-$program-0" -- /bin/sh -c ': >/written-by-the-harness' >/dev/null 2>&1 \
       || fail "$program on K3s let its root file system be written"
@@ -719,7 +724,7 @@ gone_within() { # the agent's number at the node, a moment: until its container 
     left=$(programs "$1")
     took=$(since "$2")
     if awk -v took="$took" 'BEGIN { exit !(took > 5) }'; then
-      if [ -n "$left" ]; then echo "FAIL the program still runs ($left) $took s after the moment" >&2; else echo "FAIL the program was seen gone only $took s after the moment" >&2; fi
+      if [ -n "$left" ]; then echo "FAIL the program still runs ($left) $took s after the moment; every process of the container, with its state: $(processes "$1" | tr '\n' ';')" >&2; else echo "FAIL the program was seen gone only $took s after the moment" >&2; fi
       return 1
     fi
     [ -z "$left" ] && { echo "$took"; return 0; }
