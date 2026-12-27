@@ -36,6 +36,11 @@ state=${ENGINE_A_STATE:?the runner sets ENGINE_A_STATE}
 [[ $id =~ ^mail-engine-a-test-[a-z0-9]+$ ]] || { echo "FAIL the harness only manages names that begin with mail-engine-a-test-" >&2; exit 2; }
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 helm_image=alpine/helm@sha256:a3b9d617c0c30a6c488cebb429c4ba83995a26dc2184599af5fd408a361b2e67
+# ENGINE_A_K3S_KUBELET, if set, is one more argument for the node's kubelet. It is for a development host whose disk
+# is nearly full: with less than 5% free the kubelet reports DiskPressure a few seconds after it starts and lets no
+# pod be scheduled, so the chart is "not installed" with all pods Pending. There,
+#   ENGINE_A_K3S_KUBELET='eviction-hard=nodefs.available<1%,imagefs.available<1%' bash tests/engine-a.sh --helm
+# CI does not set it.
 # The K3s image that tests/signed/k3s.sh uses, and the sandbox image that K3s version names.
 k3s_image=rancher/k3s@sha256:2074403abe1bded11ef3dde09d457e13be8e0b64c218b1c4f8269b4565cfbc65
 pause=docker.io/rancher/mirrored-pause@sha256:74c4244427b7312c5b901fe0f67cbc53683d06f4f24c6faee65d4182bf0fa893
@@ -125,7 +130,7 @@ cp "$accounts" "$state/k3s-run/accounts.txt"
 cp "$senders" "$state/k3s-run/senders.txt"
 docker run -d --privileged --name "$node" --network "$net" --ip "$node_address" --tmpfs /run --tmpfs /var/run \
   -v "$state/k3s/registries.yaml:/etc/rancher/k3s/registries.yaml:ro" "${mounts[@]}" -v "$here:/engine-test/harness:ro" -v "$state/k3s-run:/engine-test/run" "$k3s_image" server \
-  --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage \
+  --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage ${ENGINE_A_K3S_KUBELET:+"--kubelet-arg=$ENGINE_A_K3S_KUBELET"} \
   --node-ip "$node_address" --advertise-address "$node_address" --flannel-iface eth0 --pause-image "$pause" >/dev/null
 for _ in $(seq 90); do kube get node 2>/dev/null | grep -q ' Ready' && break; sleep 1; done
 kube wait --for=condition=Ready nodes --all --timeout=120s >/dev/null || { docker logs --tail 30 "$node" >&2; fail "the K3s node did not become ready"; }
