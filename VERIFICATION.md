@@ -727,6 +727,15 @@ Provisional. [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-24", 
 - **Not reproduced:** the hosted failure of the integration branch at 67a0229. What is said about its cause in the PRD is read from the hosted log and the code.
 - **Reported by the hosted run of the integration branch at 66f1de9 (with 8c-11), not run here:** all green, Compose and K3s. The four withdrawal cases there: revoke confirmed after 780 ms (lease left at the request 2,600 ms), disable 853 (2,626), a receive and a submit stalled 969 (2,740), behind a change being staged 1,015 (2,272); no lease lapsed in any. The hosted runner was not slower than this host in these cases.
 
+## Engine A: the spam pattern, the first-slice cases and the held queue (PRD 0093, order step 8, pieces 8c-28 to 8c-30, 2026-12-27)
+
+Linux AMD64. What each piece is stands in the PRD.
+
+- **8c-28, the contract's spam pattern.** Hosted, pull request 81, job 161080394518: 14 contract scenarios passed, 2 refused as unsupported, 1 not arranged, none failed. `bash tests/engine-render.sh`, `bash tests/engine.sh`, `bash tests/parity.sh --no-reproduce` and `bash tests/compat.sh pinned service`: exit 0. `bash tests/engine-a.sh` on the development machine **failed** in the isolation case of two organizations: a change was recorded as pending where the case expects active, because the leases ran out during a rollout on a loaded machine. That the load was the cause is not proven; the case passed hosted and in every later run here.
+- **8c-29, the first-slice cases.** The match-table case failed at its first run here and hosted (41 departures from the rendering allow-list) and so found the fault of `address :localpart` that the PRD describes. The two tests for it fail without the fix. The next run failed at the end, because the table's domains were no zones of the test resolver; they are now, and the three senders whose domains are not under `.test` are left to `tests/engine-render.sh`.
+- **8c-30, the held queue.** `bash tests/engine-a.sh` on c636fc1, development machine: exit 0, Compose, with all of the above. The restore case: 2 messages held with 4 outstanding recipients, none delivered after a new attempt and after a kill of the transport; listed; released; each of the 4 had the message once, and the recipient that had it before the backup got nothing. The unit tests ran in the same build.
+- **Not shown.** The restore on Helm; `fp-mail engine-restored` and `fp-mail engine-release` as commands of the binary beside a running service (the case calls the functions behind them); a copy of the mailboxes while the store takes changes.
+
 ## Engine A: withdrawals ahead of the line, a lost revision, the recovery (PRD 0093, order step 8, piece 8c-20, 2026-12-26)
 
 Three findings of the review of pull request 56. Each was checked against the code of `feat/0093-integration` (67a0229) first; all three are real.
