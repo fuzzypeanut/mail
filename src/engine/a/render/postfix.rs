@@ -32,7 +32,7 @@
 //!   On its way out, to another server and to the store, that sender is written as the address again
 //!   (`internal_senders`). Postfix asks this table (`smtp_generic_maps`, `lmtp_generic_maps`) for the envelope recipient
 //!   and for the addresses in the headers too. A recipient has the other domain, so it is never in the table and the
-//!   store is asked for the identifier. A header that names either domain is refused as a message is taken
+//!   store is asked for the identifier. An address header that names either domain is refused as a message is taken
 //!   (`header_closed`), so nobody can have a member's address written into a header after the filter has judged it.
 //!   A message whose mailbox is gone has no address any more: it is not sent to another server under an address that
 //!   may be somebody else's by then (`sender_routes`). The sender another server claims for its own message is renamed
@@ -46,15 +46,20 @@ use super::{INTERNAL_DOMAIN, SENDER_DOMAIN, Plan, Program, RenderError, Tree, pa
 
 /// The refusal of the internal form of an address, as a sender and as a recipient.
 pub(super) const CLOSED: &str = "550 5.1.1 No such address";
-/// The lines of the header table that refuse a message with an internal address in a header, in every way of writing one
+/// The headers whose addresses the transport writes anew as a message leaves. The pinned program was given a header of
+/// each of the 10,851 words of its own files that can be a header's name, each with a sender's internal address: it
+/// rewrote these and no other (2026-12-28). `Bcc` and `Return-Path` it takes out.
+const ADDRESSED: &str = "Apparently-To|Cc|Disposition-Notification-To|Errors-To|From|Mail-Followup-To|Reply-To|Resent-(Cc|From|Reply-To|Sender|To)|Return-Receipt-To|Sender|To";
+/// The lines of the header table that refuse a message with an internal address in such a header, in every way of writing one
 /// that Postfix reads as that address: with quotes, backslashes, white space and comments between its signs, and with a
 /// `%` or a `!` in place of the @ (each seen rewritten by the pinned program without these lines). The domain of a sender
 /// holds the other one, so one name is for both. The patterns begin at the start of the header and hold no choice of
-/// where to begin, so a long header costs milliseconds and not seconds.
+/// where to begin, so a long header costs milliseconds and not seconds. A subject, a reference or the name of an
+/// attachment is nobody's address and is not judged: an outsider could otherwise make a member's reply be refused.
 pub(super) fn header_closed() -> [String; 2] {
     const BETWEEN: &str = r#"([\\"[:space:]]|\(.*\))*"#;
     let name = INTERNAL_DOMAIN.chars().map(|sign| if sign == '.' { "[.]".to_owned() } else { sign.to_string() }).collect::<Vec<_>>().join(BETWEEN);
-    [format!("/^[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^.*{name}.*!/ REJECT 5.7.1 No such address")]
+    [format!("/^({ADDRESSED})[[:space:]]*:[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^({ADDRESSED})[[:space:]]*:.*{name}.*!/ REJECT 5.7.1 No such address")]
 }
 
 /// A value written bare into main.cf or a table: host names, domains and addresses in the form Mail stores.

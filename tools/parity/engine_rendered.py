@@ -33,6 +33,9 @@ INTERNAL = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@mailbo
 # The same mailbox as the sender of what it sent (piece 8c-31): never a name a recipient has.
 SENDER_DOMAIN = "sender.mailbox.invalid"
 SENDER = INTERNAL.replace("@", r"@sender\.")
+# The headers whose addresses the transport writes anew as a message leaves.
+ADDRESSED = ("Apparently-To|Cc|Disposition-Notification-To|Errors-To|From|Mail-Followup-To|Reply-To|"
+             "Resent-(Cc|From|Reply-To|Sender|To)|Return-Receipt-To|Sender|To")
 # The internal domain in a header, with what Postfix takes out of an address between its signs.
 NAMED = r'([\\"[:space:]]|\(.*\))*'.join(sign if sign != "." else "[.]" for sign in INTERNAL_DOMAIN)
 # The first rules of every list a recipient is judged by: the internal form is nobody's sender and nobody's recipient.
@@ -52,7 +55,7 @@ CLOSED = {
     # The three lines of the header table: every copy of the filter's spam header that a sender wrote is taken out, and a
     # message whose header names an internal address, however it is written, is refused.
     "postfix header check": ["/^X-Spam[[:space:]]*:/ IGNORE",
-                             f"/^[^@%]*[@%].*{NAMED}/ REJECT 5.7.1 No such address", f"/^.*{NAMED}.*!/ REJECT 5.7.1 No such address"],
+                             f"/^({ADDRESSED})[[:space:]]*:[^@%]*[@%].*{NAMED}/ REJECT 5.7.1 No such address", f"/^({ADDRESSED})[[:space:]]*:.*{NAMED}.*!/ REJECT 5.7.1 No such address"],
     # The two ends the template gives mail for the server itself, with the program of each: a name of the server is
     # refused, and the postmaster of one is discarded with this in the log (PRD 0093, piece 8c-12).
     "postfix own address": {"error:5.1.1 this server has no local mailboxes": "error",

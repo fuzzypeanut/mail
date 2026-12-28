@@ -120,9 +120,9 @@ for tree in "${trees[@]}"; do
       taken "X-Spam-Status: Yes" ""; taken "Subject: X-Spam: Yes" ""; taken "XX-Spam: Yes" ""; taken "From: <x-spam@example.test>" ""
       # A header that names an internal address is refused, and one that only looks like it is not (piece 8c-31).
       closed="REJECT 5.7.1 No such address"
-      taken "From: <a@mailbox.invalid>" "$closed"; taken "Reply-To: a@SENDER.Mailbox.Invalid" "$closed"; taken "From: <a@sender.(b)mailbox.invalid>" "$closed"
+      taken "From: <a@mailbox.invalid>" "$closed"; taken "Reply-To: a@SENDER.Mailbox.Invalid" "$closed"; split="sender.mail(b)box.invalid"; taken "From: <a@$split>" "$closed"; taken "Resent-Sender: <a@$split>" "$closed"
       taken "From: <a%sender.mailbox.invalid>" "$closed"; taken "From: <sender.mailbox.invalid!a>" "$closed"
-      taken "From: <a@mailbox.test>" ""; taken "Subject: the name mailbox.invalid is reserved" ""; taken "From: <mailbox.invalid@example.test>" ""
+      taken "From: <a@mailbox.test>" ""; taken "Subject: about <a@mailbox.invalid>" ""; taken "References: <1@sender.mailbox.invalid>" ""; taken "From: <mailbox.invalid@example.test>" ""
       lines=$((lines + 1))
       # No right to relay, whatever the fixture: the values as the program expands them.
       same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
@@ -423,6 +423,9 @@ forged=$(docker run --rm "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/test
   || { echo "$forged" >&2; fail "bound: the messages with an internal address in a header could not be sent"; }
 grep -q -x 'REFUSED \([0-9]*\) of \1' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message whose header names a mailbox by an internal address was taken"; }
 [ -z "$(held bound-forged)" ] || fail "bound: a message with an internal address in a header was stored"
+grep -q -x 'MENTIONED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message that names an internal address in its subject, a reference and a file's name was not taken"; }
+for _ in $(seq 40); do [ -n "$(held "bound-mentioned <${liam%@*}@sender.mailbox.invalid>")" ] && break; sleep 0.5; done
+[ "$(stored "bound-mentioned <${liam%@*}@sender.mailbox.invalid>" | grep -c -F "<${liam%@*}@sender.mailbox.invalid>")" = 3 ] || fail "bound: an internal address in a subject or a reference was changed on its way"
 grep -q -x 'ENCLOSED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message that encloses a return was not taken"; }
 
 # A member asks to be told of a delivery to another organization's member. The report names the recipient by the address.

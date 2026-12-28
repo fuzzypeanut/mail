@@ -1087,8 +1087,8 @@
    "kind": "unreadable shape",
    "what": "Postfix: a header may name an internal address",
    "path": "postfix/header_checks",
-   "find": "/^[^@%]*[@%].*m(",
-   "replace": "/^[^@%]*[@%].*n("
+   "find": ":[^@%]*[@%].*m(",
+   "replace": ":[^@%]*[@%].*n("
   },
   {
    "kind": "unreadable shape",

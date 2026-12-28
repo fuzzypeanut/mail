@@ -7,16 +7,24 @@ sender address as the member's address when a message leaves it, in the headers 
 A message inside the message is not rewritten, and a member who passes on a return encloses one that names an
 identifier: it is taken (Subject: bound-enclosed).
 
+A subject, a reference and the name of an attachment are nobody's address and are not rewritten: they are taken too
+(bound-mentioned).
+
 Prints one line for each form that was not refused, then "REFUSED n of m". Exit 3 when the transport could not be
 reached or a recipient was refused. Standard library only. Synthetic names under .test."""
 import smtplib
 import sys
 
 
+# The headers that the pinned transport rewrites.
+ADDRESSED = ("Apparently-To", "Cc", "Disposition-Notification-To", "Errors-To", "From", "Mail-Followup-To", "Reply-To", "Resent-Cc",
+             "Resent-From", "Resent-Reply-To", "Resent-Sender", "Resent-To", "Return-Receipt-To", "Sender", "To")
+
+
 def forms(mailbox):
     for domain in ("mailbox.invalid", "sender.mailbox.invalid"):
         address = f"{mailbox}@{domain}"
-        for name in ("From", "Sender", "Reply-To", "To", "Cc", "Resent-From", "Errors-To", "Return-Path"):
+        for name in ADDRESSED:
             yield name, f"<{address}>"
         yield "From", address
         yield "From", f"Someone <{address.upper()}>"
@@ -64,6 +72,12 @@ def main(argv):
                 refused += 1
             else:
                 print(f"TAKEN {code} {name}: {value!r}")
+        session.mail("forger@peer.test")
+        session.rcpt(recipient)
+        address = f"{mailbox}@sender.mailbox.invalid"
+        code, _ = session.data((f"Subject: bound-mentioned <{address}>\r\nReferences: <{address}>\r\nIn-Reply-To: <{address}>\r\nMIME-Version: 1.0\r\n"
+                                f'Content-Type: text/plain; name="{address}"\r\n\r\nSynthetic.\r\n').encode())
+        print(f"MENTIONED {code}")
         session.mail("forger@peer.test")
         session.rcpt(recipient)
         code, _ = session.data(('Subject: bound-enclosed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="b"\r\n\r\n--b\r\n'

@@ -27,7 +27,29 @@ pub(super) async fn database() -> PgPool {
 }
 
 /// A synthetic organization with an administrator, one member Mail knows as authorized, and a domain name of its own.
-struct Organization { who: Admitted, name: String, domain: String, member: Uuid }
+struct Organization { who: Admitted, name: String, domain: String, member: Uuid, _among: Option<Among> }
+
+/// The tests run beside each other in one process and share what one Mail service has once: the turn at the engine and
+/// the tables. A test that holds the turn for longer than another test's change waits for it, or that puts a constraint
+/// on a table, runs `alone`: the other test would be deferred, or lose a lease, as it should with one service, and say
+/// nothing about its own case. Every other test is `among` the others for as long as it has an organization.
+static RUNNING: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false));
+struct Among;
+struct Alone;
+impl Drop for Among { fn drop(&mut self) { RUNNING.lock().unwrap().0 -= 1 } }
+impl Drop for Alone { fn drop(&mut self) { RUNNING.lock().unwrap().1 = false } }
+async fn among() -> Among {
+    loop {
+        { let mut running = RUNNING.lock().unwrap(); if !running.1 { running.0 += 1; return Among } }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+async fn alone() -> Alone {
+    loop {
+        { let mut running = RUNNING.lock().unwrap(); if *running == (0, false) { running.1 = true; return Alone } }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 pub(super) async fn member(db: &PgPool, organization: &str) -> Uuid {
     let member = Uuid::new_v4();
     sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())").bind(organization).bind(member)
@@ -35,9 +57,15 @@ pub(super) async fn member(db: &PgPool, organization: &str) -> Uuid {
     member
 }
 async fn organization(db: &PgPool, under: &str) -> Organization {
+    let among = among().await;
+    Organization { _among: Some(among), ..organization_of(db, under).await }
+}
+/// An organization of a test that runs `alone`.
+async fn organization_alone(db: &PgPool, under: &str, _: &Alone) -> Organization { organization_of(db, under).await }
+async fn organization_of(db: &PgPool, under: &str) -> Organization {
     let tag = tag();
     let name = format!("org-hosting-{tag}");
-    Organization { who: Admitted::synthetic(&name, Uuid::new_v4()), member: member(db, &name).await, domain: format!("h{tag}.{under}"), name }
+    Organization { who: Admitted::synthetic(&name, Uuid::new_v4()), member: member(db, &name).await, domain: format!("h{tag}.{under}"), name, _among: None }
 }
 
 /// Everything Mail holds for an organization's hosting, with its audit records, as one digest.

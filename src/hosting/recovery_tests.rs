@@ -364,11 +364,12 @@ async fn a_withdrawal_that_was_not_confirmed_is_owed_at_the_start_and_asked_agai
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_became_of_it() {
+    let alone = alone().await;
     for kind in ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"] {
         for (step, committed) in [(Step::Committed, true), (Step::CommitLost, true), (Step::Committing, false)] {
             let case = format!("{kind}, {step:?}");
             let (db, sealer, agents) = (database().await, sealer(), Agents::new());
-            let own = organization(&db, "example.test").await;
+            let own = organization_alone(&db, "example.test", &alone).await;
             let engine = Arc::new(agents.engine().confined(&[&own.name]));
             engine.attach(&db);
             let hosting = Hosting::new(&db, Some(&*engine), &sealer);
@@ -425,10 +426,11 @@ async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_be
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_withdrawal_whose_commit_the_database_refuses_leaves_nothing_owed_and_the_member_signs_in() {
+    let alone = alone().await;
     let owner = PgPoolOptions::new().max_connections(1).connect_with(migration_role()).await.expect("the Mail database as its owner");
     for kind in ["a credential revoked", "a mailbox disabled", "a domain disabled"] {
         let (db, sealer, agents) = (database().await, sealer(), Agents::new());
-        let own = organization(&db, "example.test").await;
+        let own = organization_alone(&db, "example.test", &alone).await;
         let engine = Arc::new(agents.engine().confined(&[&own.name]));
         engine.attach(&db);
         let hosting = Hosting::new(&db, Some(&*engine), &sealer);

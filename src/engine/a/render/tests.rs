@@ -417,7 +417,7 @@ fn the_spam_header_is_the_filters_alone() {
         // One fixed pattern: the header by its whole name, whatever its case and the space before the colon. No value reaches it.
         // The two after it refuse a message whose header names an internal address (piece 8c-31).
         let checks: Vec<&str> = text(&rendered, "postfix/header_checks").lines().collect();
-        assert!(checks.len() == 3 && checks[0] == "/^X-Spam[[:space:]]*:/ IGNORE" && checks[1].starts_with("/^[^@%]*[@%].*m(") && checks[1].ends_with(")*d/ REJECT 5.7.1 No such address") && checks[2].starts_with("/^.*m(") && checks[2].ends_with(")*d.*!/ REJECT 5.7.1 No such address"), "{name}: {checks:?}");
+        assert!(checks.len() == 3 && checks[0] == "/^X-Spam[[:space:]]*:/ IGNORE" && checks[1].contains("|Sender|To)[[:space:]]*:[^@%]*[@%].*m(") && checks[1].ends_with(")*d/ REJECT 5.7.1 No such address") && checks[2].contains("|Sender|To)[[:space:]]*:.*m(") && checks[2].ends_with(")*d.*!/ REJECT 5.7.1 No such address"), "{name}: {checks:?}");
         assert!(text(&rendered, "rspamd/rspamd.conf").contains("  spam_header = \"X-Spam\";\n"), "{name}");
         // Nothing lets a header that the filter adds go through the same table.
         assert!(!text(&rendered, "postfix/main.cf").contains("milter_header_checks"), "{name}");

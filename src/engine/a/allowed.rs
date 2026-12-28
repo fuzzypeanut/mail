@@ -159,8 +159,9 @@ fn internal(name: &str) -> bool { name == INTERNAL_DOMAIN || name.strip_suffix(I
 const HEADER_CHECK: &str = "/^X-Spam[[:space:]]*:/ IGNORE";
 fn header_closed() -> [String; 2] {
     let signs: Vec<String> = INTERNAL_DOMAIN.chars().map(|sign| if sign == '.' { "[.]".into() } else { sign.to_string() }).collect();
+    let headers = "Apparently-To|Cc|Disposition-Notification-To|Errors-To|From|Mail-Followup-To|Reply-To|Resent-(Cc|From|Reply-To|Sender|To)|Return-Receipt-To|Sender|To";
     let name = signs.join(r#"([\\"[:space:]]|\(.*\))*"#);
-    [format!("/^[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^.*{name}.*!/ REJECT 5.7.1 No such address")]
+    [format!("/^({headers})[[:space:]]*:[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^({headers})[[:space:]]*:.*{name}.*!/ REJECT 5.7.1 No such address")]
 }
 
 /// The kind of table a parameter of main.cf names.
