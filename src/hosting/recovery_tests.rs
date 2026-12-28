@@ -354,3 +354,136 @@ async fn a_withdrawal_that_was_not_confirmed_is_owed_at_the_start_and_asked_agai
     recovery.await.expect("the recovery ends when it is told to");
     engine.release_engine();
 }
+
+/// The review of pull request 56 at `0d11766`, point 2: between the commit of a withdrawal of access and the engine's
+/// hold nothing may be able to end the request. A request is dropped right after its commit, or the answer to its
+/// commit is lost, while another change has the turn at the engine: the withdrawal is owed at the engine at that
+/// moment, no program's lease is renewed any more, and the recovery confirms it with nobody asking. A request that
+/// is dropped before its commit, or whose commit was refused, leaves nothing owed once Mail has read that there is no
+/// such withdrawal, and the member keeps the access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_became_of_it() {
+    for kind in ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"] {
+        for (step, committed) in [(Step::Committed, true), (Step::CommitLost, true), (Step::Committing, false)] {
+            let case = format!("{kind}, {step:?}");
+            let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+            let own = organization(&db, "example.test").await;
+            let engine = Arc::new(agents.engine().confined(&[&own.name]));
+            engine.attach(&db);
+            let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+            let (_, mailbox, issued) = hosted(&hosting, &own, "olivia").await;
+            let user = format!("olivia@{}", own.domain);
+            tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+            until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+            // A mailbox is removed only when its credential is revoked: the member's sign-in is gone before.
+            let removal = kind == "a mailbox removed";
+            if removal {
+                assert_eq!(hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(true));
+                until("every lease is renewed after the revocation", Duration::from_secs(15), || renewed(&engine)).await;
+            }
+            agents.open(&user, 1);
+
+            // Another change has the turn at the engine, for as long as the test wants.
+            let turn = SETTLING.lock().await;
+            hosting.breaking(Some(step));
+            let request = async { match kind {
+                "a credential revoked" => hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.map(|_| ()),
+                "a mailbox disabled" => hosting.mailbox_disable(&own.who, mailbox.0).await.map(|_| ()),
+                "a mailbox removed" => hosting.mailbox_remove(&own.who, mailbox.0).await.map(|_| ()),
+                _ => hosting.domain_disable(&own.who, &own.domain).await.map(|_| ()),
+            } };
+            // The client goes away: the request is dropped where it stands.
+            let answered = tokio::time::timeout(Duration::from_secs(2), request).await;
+            let interrupted = Instant::now();
+            hosting.breaking(None);
+            match step { Step::CommitLost => assert_eq!(answered, Ok(Err(because(Refusal::Unavailable))), "{case}"), _ => assert!(answered.is_err(), "{case}: the request was not dropped") }
+            assert_eq!(engine.leases().withdrawals_owed, 1, "{case}: the withdrawal is not owed at the engine when its request ends");
+
+            // The turn is still not free: nothing is renewed, so the programs stop at the end of their leases.
+            tokio::time::sleep(Duration::from_millis(crate::engine::a::wire::LEASE_MS + 600)).await;
+            assert_eq!(done_since(&agents, "renew", interrupted), 0, "{case}: a lease was renewed while what became of the withdrawal was not known");
+            assert!(!agents.signs_in(&user) && agents.sessions(&user) == 0, "{case}: the store serves the member after its lease");
+            drop(turn);
+
+            // Nobody asks for anything: the recovery reads what became of it.
+            let pauses = Pauses { first: Duration::from_millis(200), most: Duration::from_secs(1), idle: Duration::from_secs(1) };
+            let began = Instant::now();
+            tokio::time::timeout(Duration::from_secs(30), hosting.recovering_for(&own.name, pauses, |_| engine.leases().withdrawals_owed == 0)).await.unwrap_or_else(|_| panic!("{case}: still owed after {:?}", began.elapsed()));
+            until("the engine takes work again", Duration::from_secs(15), || renewed(&engine)).await;
+            assert_eq!(agents.signs_in(&user), !committed && !removal, "{case}: whether the member still signs in");
+            assert_eq!(hosting.mailboxes(&own.who).await.unwrap().is_empty(), committed && removal, "{case}: whether the mailbox is there");
+            assert!(intents(&db, &own.name).await.iter().all(|intent| intent.2 != "pending"), "{case}");
+            engine.release_engine();
+        }
+    }
+}
+
+/// The review of pull request 84. A restored queue is released only as it was reviewed, and never without a record of
+/// the installation's: also when no sender and no recipient is anybody Mail knows. An organization is recorded for its
+/// mailboxes, a removed one included, and never for an address that the queue names without a mailbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_restored_queue_is_released_as_reviewed_and_recorded_for_the_installation() {
+    use crate::engine::a::{restored::NotReleased, wire::Waiting};
+    let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "example.test").await);
+    let engine = Arc::new(agents.engine().confined(&[&first.name, &second.name]));
+    engine.attach(&db);
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let (_, removed, issued) = hosted(&hosting, &first, "olivia").await;
+    let _ = hosted(&hosting, &second, "noah").await;
+    assert_eq!(hosting.credential_revoke(&first.who, removed.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(true));
+    hosting.mailbox_remove(&first.who, removed.0).await.expect("the mailbox is removed");
+    tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+
+    let one = |message: &str, arrived: i64, sender: &str| Waiting { message: message.into(), arrived, sender: sender.into(), recipients: vec!["someone@peer.test".into()] };
+    let installation = |review: String| { let db = db.clone(); async move {
+        sqlx::query_as::<_, (Uuid, i64, String)>("SELECT operation, messages, outcome FROM hosting_operator_audit WHERE review=$1 ORDER BY id").bind(review).fetch_all(&db).await.expect("the installation's audit")
+    } };
+    let outcomes = |found: &[(Uuid, i64, String)]| found.iter().map(|(_, messages, outcome)| (*messages, outcome.clone())).collect::<Vec<_>>();
+    let concerned = |name: String| { let db = db.clone(); async move {
+        sqlx::query_as::<_, (Option<Uuid>, String)>("SELECT target, outcome FROM mail_audit WHERE organization=$1 AND action='hosting.queue.release' ORDER BY id").bind(name).fetch_all(&db).await.expect("the organization's audit")
+    } };
+    // Queue identifiers of this run only, so that no review is another run's.
+    let tag = tag().to_uppercase();
+    let nobodys = [one(&format!("A{tag}"), 1, ""), one(&format!("B{tag}"), 2, &format!("{}@mailbox.invalid", Uuid::new_v4())), one(&format!("C{tag}"), 3, &format!("noah@{}", second.domain))];
+    agents.hold(&nobodys);
+    let listed = engine.restored().await.expect("the list");
+    assert!(listed.held.iter().all(|held| held.sender.organization.is_none()), "{:?}", listed.held);
+
+    // Something else is on hold than what was reviewed: seen by Mail, or only by the agent when it is asked.
+    let more = [&nobodys[..], &[one(&format!("D{tag}"), 4, "")]].concat();
+    agents.hold(&more);
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Changed));
+    assert!(installation(listed.review.clone()).await.is_empty(), "a release that was never asked for is recorded as one");
+    agents.hold(&nobodys);
+    agents.hold_meanwhile(&more);
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Changed), "the queue changed between the list and the release");
+    assert!(agents.released().is_empty(), "a message nobody reviewed was released: {:?}", agents.released());
+    assert_eq!(outcomes(&installation(listed.review.clone()).await), [(3, "intent".to_owned()), (3, "refused".to_owned())]);
+
+    // Two operators release the same list at once: one release.
+    agents.hold(&nobodys);
+    let (one_of, other) = tokio::join!(engine.release_held(&listed.review), engine.release_held(&listed.review));
+    assert!(one_of.is_ok() != other.is_ok() && [one_of.err(), other.err()].contains(&Some(NotReleased::Changed)));
+    assert_eq!(agents.released(), nobodys.iter().map(|held| held.message.clone()).collect::<Vec<_>>());
+    let recorded = installation(listed.review.clone()).await;
+    assert_eq!(recorded.iter().filter(|(_, _, outcome)| outcome == "success").count(), 1, "{recorded:?}");
+    for organization in [&first, &second] { assert!(concerned(organization.name.clone()).await.is_empty(), "an address alone was taken for a mailbox of {}", organization.name) }
+
+    // The removed mailbox's message is its organization's, and an answer that is lost is not a success.
+    let own = [one(&format!("E{tag}"), 5, &format!("{}@mailbox.invalid", removed.0))];
+    agents.hold(&own);
+    agents.lose_the_next_release();
+    let listed = engine.restored().await.expect("the list");
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Unknown));
+    let recorded = installation(listed.review.clone()).await;
+    assert_eq!(outcomes(&recorded), [(1, "intent".to_owned()), (1, "unknown".to_owned())]);
+    assert_eq!(concerned(first.name.clone()).await, [(Some(recorded[0].0), "intent".to_owned()), (Some(recorded[0].0), "unknown".to_owned())]);
+    assert!(concerned(second.name.clone()).await.is_empty());
+
+    // The record is append-only for the service.
+    for change in ["UPDATE hosting_operator_audit SET outcome='success'", "DELETE FROM hosting_operator_audit", "TRUNCATE hosting_operator_audit"] { assert!(sqlx::query(change).execute(&db).await.is_err(), "{change}") }
+}

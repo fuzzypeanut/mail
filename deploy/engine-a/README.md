@@ -51,4 +51,7 @@ With Mail running, in its container or with its configuration mounted:
 
 1. `fp-mail engine-restored` prints, as JSON, the held messages with the recipients still outstanding, and the
    mailboxes that only the store has or only Mail has. A mailbox that was never used is listed as in Mail only.
-2. `fp-mail engine-release` prints the held messages once more and releases all of them.
+   `review` names exactly the held messages of this list.
+2. `fp-mail engine-release REVIEW` releases the messages of the list that `REVIEW` names, and prints them. If anything
+   was put on hold, removed or changed since, it releases nothing: list and review again. The release is recorded in
+   Mail's database before and after it is asked for (`hosting_operator_audit`).

@@ -108,7 +108,7 @@ for tree in "${trees[@]}"; do
       [ "$(grep -c "^  -o " "$c/master.cf")" = "$(wc -l </tmp/p)" ] || { echo "postconf -P does not report the overrides of master.cf"; exit 1; }
       # Every table is read by the program: each key gives back its value.
       lines=0
-      for table in virtual_domains virtual_aliases virtual_mailboxes sender_logins held_recipients closed_addresses own_addresses; do
+      for table in virtual_domains virtual_aliases virtual_mailboxes sender_logins held_recipients closed_addresses own_addresses internal_senders sender_routes; do
         while read -r key value; do
           [ "$(postmap -c "$c" -q "$key" "texthash:$c/$table")" = "$value" ] || { echo "table $table: $key"; exit 1; }
           lines=$((lines + 1))
@@ -353,6 +353,8 @@ held() {
   docker run --rm --network none --user 1000:1000 --read-only -v "$run-mail:/srv/vmail:ro" "$python" \
     sh -c 'grep -rl -F -x -- "Subject: $0" /srv/vmail 2>/dev/null | sed "s|^/srv/vmail/||; s|/[^/]*$||" | grep -E "/(new|cur)$" | sort' "$1"
 }
+# The text of the stored messages with this subject.
+stored() { docker run --rm --network none --user 1000:1000 --read-only -v "$run-mail:/srv/vmail:ro" "$python" sh -c 'cat $(grep -rl -F -x -- "Subject: $0" /srv/vmail | grep -E "/(new|cur)/")' "$1" | tr -d '\r'; }
 queue() { docker exec "$run-postfix" postqueue -c /revision/current/postfix -j; }
 transport_log() { docker logs "$run-postfix" 2>&1; }
 answer() { # answer TEXT STEP WANTED WHAT: the session has the line "STEP WANTED"
@@ -372,6 +374,12 @@ for _ in $(seq 40); do [ "$(held bound-levels | wc -l)" = 2 ] && break; sleep 0.
 if docker run --rm --network none --user 1000:1000 --read-only -v "$run-mail:/srv/vmail:ro" "$python" grep -rl -e 'mailbox\.invalid' -e '^Delivered-To:' /srv/vmail/org-first /srv/vmail/org-second >&2; then
   fail "bound: a stored message names an internal address or carries a delivery address"
 fi
+
+# A member's message is held and delivered under the mailbox that signed in, and arrives with the member's address.
+out=$(bound 2587 noah@second.test bound-between-members liam@example.test --auth noah@second.test synthetic-credential-noah)
+answer "$out" DATA 250 "a member's message to a hosted address was not taken"
+for _ in $(seq 40); do [ -n "$(held bound-between-members)" ] && break; sleep 0.5; done
+grep -q -x 'Return-Path: <noah@second.test>' <<<"$(stored bound-between-members)" || { stored bound-between-members >&2; fail "bound: a member's message does not arrive with the member's address as its sender"; }
 
 # 2. The internal form is nobody's: not a recipient and not a sender from outside, not a recipient, a sender or a
 # sign-in for a member. A hosted address that names no mailbox is refused where it is asked for.
@@ -393,6 +401,19 @@ out=$(bound 2587 noah@second.test bound-closed-sign-in olivia@example.test --aut
 answer "$out" AUTH 535 "the internal address of a mailbox signs in"
 sleep 2
 [ -z "$(held bound-closed-sender)$(held bound-closed-member-sender)$(held bound-closed-sign-in)" ] || fail "bound: a refused session left a message"
+
+# Two members send to another server, which is not found here, so both messages wait: one of the first holder of
+# olivia@example.test, one of a mailbox that stays. Whoever is to hear of their failure is the mailbox that signed in.
+credential=synthetic-credential-olivia
+out=$(bound 2587 olivia@example.test bound-sent-by-the-first-holder someone@peer.test --auth olivia@example.test "$credential")
+answer "$out" AUTH 235 "the first holder could not sign in"; answer "$out" DATA 250 "the first holder's message to another server was not taken"
+out=$(bound 2587 noah@second.test bound-sent-by-one-who-stays someone-else@peer.test --auth noah@second.test synthetic-credential-noah)
+answer "$out" DATA 250 "a member's message to another server was not taken"
+for _ in $(seq 60); do [ "$(queue | grep -c -E '"address": "someone(-else)?@peer.test", "delay_reason"')" = 2 ] && break; sleep 0.5; done
+waiting=$(queue)
+for sender in "$old" "$noah"; do   # the identifiers of the two mailboxes
+  grep -q -F "\"sender\": \"$sender\"" <<<"$waiting" || { echo "$waiting" >&2; fail "bound: a message a member sent waits under the address, not under the mailbox that signed in ($sender)"; }
+done
 
 # 3. The store is away. The transport takes two messages for the first holder of olivia@example.test and keeps them,
 # under the mailbox's internal address. (The second has a hosted address that names no mailbox as its sender.)
@@ -428,6 +449,24 @@ for _ in $(seq 40); do unrenamed && break; sleep 0.5; done
 unrenamed || { transport_log | tail -30 >&2; fail "bound: a recipient of a hosted domain that names no mailbox was not returned by the transport itself"; }
 if transport_log | grep -F 'to=<ghost@example.test>' | grep -q 'relay=dovecot'; then fail "bound: the store was asked for a recipient by its address"; fi
 
+# The two messages to another server come back now: the transport gives them up at its next attempt (the days it would
+# wait are the one thing changed). What tells of the first is for the mailbox that signed in, which is gone, so nobody
+# gets it, least of all the new holder of the address. What tells of the second reaches the mailbox that sent it.
+docker exec "$run-postfix" sh -euc '
+  postconf -c /revision/current/postfix -e maximal_queue_lifetime=0
+  postfix -c /revision/current/postfix reload >/dev/null 2>&1'
+for i in $(seq 120); do
+  [ -n "$(queue)" ] || break
+  if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; fi
+  sleep 0.5
+done
+[ -z "$(queue)" ] || { queue >&2; fail "bound: the messages to another server are still waiting"; }
+told='Undelivered Mail Returned to Sender'
+for _ in $(seq 40); do [ -n "$(held "$told")" ] && break; sleep 0.5; done
+[ "$(held "$told")" = "org-second/${noah%@*}/mail/new" ] \
+  || { transport_log | tail -30 >&2; fail "bound: what the transport says of members' failed messages is not in the mailbox of the one sender that is left, and nowhere else: $(held "$told" | tr '\n' ' ')"; }
+grep -q -x 'To: noah@second.test' <<<"$(stored "$told")" || { stored "$told" >&2; fail "bound: a return is not addressed to the member by the address"; }
+
 # 5. The new holder gets mail from now on and nothing from before; nobody holds the two messages.
 out=$(bound 2525 billing@peer.test bound-new-holder olivia@example.test)
 answer "$out" DATA 250 "mail for the new holder was not taken"
@@ -457,7 +496,7 @@ sleep 2
 [ "$(transport_log | grep -c 'postfix/bounce' || true)" = "$returns" ] && [ -z "$(held bound-postmaster)" ] || { transport_log | tail -20 >&2; fail "bound: mail for the postmaster of a hosted server name was returned or stored"; }
 docker rm -f "$run-postfix" "$run-dovecot" "$run-loopback" >/dev/null
 docker volume rm "$run-mail" >/dev/null
-echo "PASS bound: the pinned transport renamed every recipient to its mailbox's internal address when it took the message, and the store filed by the recipient's own lists; 2 messages taken for a mailbox while the store was away were returned when the mailbox was gone and another organization's new mailbox had its address (the store refused the identifier), and are in no mailbox; the new holder got only mail sent afterwards; a hosted address that names no mailbox was returned by the transport without asking the store; the internal form was refused as a recipient, a sender and a sign-in, from outside and from a signed-in member (without the filter: its four lines taken out of main.cf)"
+echo "PASS bound: the pinned transport renamed every recipient to its mailbox's internal address when it took the message, and the store filed by the recipient's own lists; 2 messages taken for a mailbox while the store was away were returned when the mailbox was gone and another organization's new mailbox had its address (the store refused the identifier), and are in no mailbox; the new holder got only mail sent afterwards; a member's message to another server that failed after the member's mailbox was gone was told to nobody, and not to the new holder of the address, and another member's failure reached that member's mailbox; a hosted address that names no mailbox was returned by the transport without asking the store; the internal form was refused as a recipient, a sender and a sign-in, from outside and from a signed-in member (without the filter: its four lines taken out of main.cf)"
 # ---- Limits (PRD 0093, E-21) and excluded sign-in methods (E-19): tests/engine-a/limits.py against the pinned
 # transport and store with the two-organizations revision. The two and the client share one loopback interface and have
 # no other network. As in the bound check, the four lines that name the filter are taken out of main.cf and nothing
