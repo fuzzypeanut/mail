@@ -55,6 +55,11 @@ fields = ("id", "levels", "type", "rule", "choices", "private", "referenceType",
 expected = json.load(open("/mail/tests/settings-declared.json"))
 assert [{name: setting[name] for name in fields if name in setting} for setting in manifest["settings"]] == expected, manifest["settings"]
 print(f"PASS the manifest declares the {len(expected)} settings that the service suite checks the settings answers against")
+# PRD 0067 B-4: the pages of the server and organization levels are made from the declaration and show its description.
+described = {setting["id"]: setting["description"] for setting in manifest["settings"]}
+assert "if no mail domain is set, they have no effect" in described["org.fuzzypeanut.mail.blocked-senders"] \
+    and "If no mail domain is set at either level, those lists have no effect" in described["org.fuzzypeanut.mail.domains"], described
+print("PASS the declarations of the blocked senders and the mail domains say that the lists have no effect without a mail domain")
 declared = manifest["services"][0]["migration"]["targetRevision"]
 assert declared == latest, f"package.py declares migration {declared}, the newest is {latest}"
 print(f"PASS the manifest declares the newest migration, {latest}, as its target revision")

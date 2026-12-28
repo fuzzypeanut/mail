@@ -3163,6 +3163,20 @@
       "platformDelegation": []
      }
     ],
+    "parameters": [
+     {
+      "in": "header",
+      "name": "X-FP-Include-Inherited",
+      "required": false,
+      "description": "Ask for the server's values that affect this organization (settings v1). Needs the same organization permission and gives no access to the server level. Any other value is ignored.",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "server"
+       ]
+      }
+     }
+    ],
     "responses": {
      "200": {
       "description": "Snapshot",
@@ -3238,6 +3252,64 @@
             }
            },
            "additionalProperties": false
+          },
+          "inherited": {
+           "type": "object",
+           "propertyNames": {
+            "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)+(?![\\s\\S])",
+            "maxLength": 128
+           },
+           "properties": {
+            "org.fuzzypeanut.mail.blocked-senders": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.domains": {
+             "type": "array",
+             "maxItems": 10000,
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320
+             }
+            },
+            "org.fuzzypeanut.mail.retention-days": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "max"
+             ],
+             "properties": {
+              "max": {
+               "type": "integer",
+               "minimum": 7,
+               "maximum": 3650
+              }
+             }
+            },
+            "org.fuzzypeanut.mail.notifications": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "value"
+             ],
+             "properties": {
+              "value": {
+               "type": "boolean"
+              },
+              "locked": {
+               "type": "boolean"
+              }
+             }
+            }
+           },
+           "additionalProperties": false,
+           "description": "Only when requested: the server's stored values that apply to this organization, without the server's revision. An empty map means that the server has set none."
           }
          }
         }
