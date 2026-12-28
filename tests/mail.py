@@ -219,7 +219,9 @@ def fetched_messages(connection, uids):
     has no answer (imaplib gives [None]) and is left out: it is no longer in the folder."""
     messages = []
     for uid in uids:
-        _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
+        status, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
+        # Without this a refused FETCH would look like a message that is not there.
+        assert status == "OK", (uid, status, fetched)
         # A flag change that the server reported during the SEARCH comes first, as bytes and not as a tuple: imaplib
         # keeps every untagged FETCH response until the next FETCH command.
         answer = next((part for part in fetched if isinstance(part, tuple)), None)
@@ -2018,6 +2020,15 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    class Refusing:
+        def uid(self, *_):
+            return "NO", [b"not now"]
+    try:
+        fetched_messages(Refusing(), [b"1"])
+    except AssertionError:
+        print("PASS a refused FETCH stops the test instead of looking like a message that is not there")
+    else:
+        raise AssertionError("a refused FETCH was taken for a missing message")
     # A flag that changes before the UID SEARCH: its untagged response, bytes, comes before the message in the next FETCH.
     class Flagged:
         def uid(self, command, uid, *_):
