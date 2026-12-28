@@ -762,12 +762,20 @@ run_phase isolation_stalled
 run_phase isolation_refused
 run_phase isolation_limits
 run_phase isolation_refused_late
-# The claim is replaced while the worker waits to record a refusal: another transaction holds the account's row.
+# The claim is replaced while the worker waits to record a refusal: another transaction holds the account's row until it
+# sees the new claim, and a second more.
 run_phase isolation_superseded_send
 as_owner >/dev/null <<'SQL' &
 BEGIN;
 SELECT FROM account WHERE email='grace@example.test' FOR UPDATE;
-SELECT pg_sleep(8);
+DO $$ DECLARE was uuid := (SELECT claim FROM submission WHERE subject='Isolation superseded');
+BEGIN
+    FOR i IN 1..300 LOOP
+        PERFORM pg_sleep(0.2);
+        EXIT WHEN (SELECT claim FROM submission WHERE subject='Isolation superseded') IS DISTINCT FROM was;
+    END LOOP;
+    PERFORM pg_sleep(1);
+END $$;
 COMMIT;
 SQL
 holder=$!
@@ -814,10 +822,14 @@ sleep 5
 expect 'the lookup after the authorization was renewed' "$(submission_row 'Isolation steady 0' reconcile_failures)" 0
 echo 'PASS a Sent-copy lookup that another replica finished or put off, or whose authorization was withdrawn, was not made'
 run_phase isolation_claims_send
-as_owner <<'SQL'
-UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds'
-    WHERE subject IN ('Isolation guard','Isolation lost') AND status='sending';
+# Both must still be before their body, or taking the claim away says nothing. The gate is opened at once after that: the
+# first message then asks for its body with the claim it lost, mostly before the worker's next renewal finds the loss too.
+expect 'the deliveries whose claim was taken away before the body' "$(as_owner <<'SQL'
+WITH taken AS (UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds'
+    WHERE subject IN ('Isolation guard','Isolation lost') AND status='sending' AND phase='connecting' RETURNING 1) SELECT count(*) FROM taken;
 SQL
+)" 2
+docker exec "$project-relay" python -c 'from urllib.request import urlopen; urlopen("http://localhost:3080/pass", timeout=10)'
 run_phase isolation_claims
 run_phase isolation_kill_send
 docker kill "$project-mail" >/dev/null

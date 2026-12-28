@@ -180,9 +180,10 @@ def token(org, who, gateway=WORKSPACE_GATEWAY):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, again=5):  # noqa: PLR0913
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
+    asked = int(time.time())
     all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
     if body is not None:
         all_headers["Content-Type"] = "application/json"
@@ -195,8 +196,14 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
         answer = error
     with answer:
         text = answer.read()
-        expected_set = expected if isinstance(expected, (tuple, list, set)) else (expected,)
-        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400])
+        expected_set = set(expected) if isinstance(expected, (tuple, list, set)) else {expected}
+        # Authorization takes a delegation for five seconds at most. On a busy machine it can be over before Mail has asked,
+        # and the request is then refused before anything is done for it: it is asked again with a new one. A refusal that
+        # came while the delegation was good stands, and so does one that the caller expects.
+        if answer.status == 403 and not expected_set & {403} and time.time() >= asked + 5 and again:
+            print(f"AGAIN {method} {path}: 403 {time.time() - asked:.1f} s after its delegation was issued, for five seconds at most", file=sys.stderr, flush=True)
+            return api(method, path, body, who, org, expected, headers, params, raw, gateway, again - 1)
+        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400], f"{time.time() - asked:.1f} s after its delegation was issued")
         if raw:
             return text
         return json.loads(text) if text else None
@@ -1303,12 +1310,13 @@ def refuse_grace():
     login = account_status(load_state()["grace"])["username"]
     greenmail("DELETE", f"/api/user/{login}")
 
-def readmit_grace(name):
+def readmit_grace(name, synchronize=True):
     """GreenMail does not take back a deleted login, so the account continues with a new one."""
     login = f"grace.{name}@example.test"
     greenmail("POST", "/api/user", dict(email=login, login=login, password=f"grace-{name}"))
     grace_update(username=login, password=f"grace-{name}", sentCopy="append")
-    settled(load_state()["grace"])
+    if synchronize:
+        settled(load_state()["grace"])
 
 def bodies(subject):
     return [m[2].get_body(preferencelist=("plain", "html")).get_content() for m in received("bob", subject)]
@@ -1627,12 +1635,15 @@ def isolation_setup():
 
 def isolation_stalled():
     """R-3 and R-6: a stalled SMTP server, then a stalled IMAP server, do not hold up another server's deliveries."""
-    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "slow15-a") for n in range(1, 6)]
-    wait(lambda: sum("start" in sessions(f"lane{n}@example.test", time.time() - 10) for n in range(1, 6)) >= 4, "the stalled deliveries", 20, 0.2)
+    relay_control("/gate")
+    started = time.time()
+    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "gate-a") for n in range(1, 6)]
+    wait(lambda: sum("held" in sessions(f"lane{n}@example.test", started) for n in range(1, 6)) >= 4, "the stalled deliveries", 60, 0.2)
     for n in range(3):
         healthy = wait_submission(lane_sends("steady", f"Isolation steady {n}"), {"relayed"}, 12)
         assert delay(healthy) < 5, healthy
     assert not any(submission(i)["status"] == "relayed" for i in slow)
+    relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
     print("PASS messages on a healthy server were delivered within 5 seconds of being due while another server was stalled")
@@ -1650,29 +1661,36 @@ def isolation_stalled():
 def isolation_refused():
     """PRD 0064 R-3 while every delivery slot is taken by two stalled servers."""
     olivia_access(grant="full")
-    due = time.time() + 20
-    refused = olivia_sends("Isolation refused", 20)["submission"]
+    due = time.time() + 40
+    refused = olivia_sends("Isolation refused", 40)["submission"]
     olivia_access()
-    time.sleep(max(0, due - time.time() - 8))
+    relay_control("/gate")
     started = time.time()
     lanes = [1, 2, 3, 4, 6, 7, 8, 9]
-    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "slow20-a") for n in lanes]
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 20, 0.2)
-    ended = olivia_submission(refused, {"failed"}, 30)
+    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "gate-a") for n in lanes]
+    wait(lambda: all("held" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 40, 0.2)
+    assert time.time() < due, "the message was due before every slot was taken"
+    ended = olivia_submission(refused, {"failed"}, 60)
     assert ended["errorCode"] == "SEND_NOT_PERMITTED" and ended["attempts"] == 0 and delay(ended) < 10, ended
     assert all(submission(i)["status"] == "sending" for i in slow), "the slots were not all taken"
+    relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
 def isolation_limits():
-    """R-4: twelve accounts on three stalled hosts, with two messages each, all due at once."""
+    """R-4: twelve accounts on three stalled hosts, with two messages each, all due at once. The first ones wait until as many
+    as may run do, and two seconds more for any that may not."""
+    relay_control("/gate")
     at = int(time.time()) + 40
     sent = []
     for turn in ("a", "b"):
         for n in range(1, 13):
-            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", f"slow6-{turn}", at=at + (turn == "b")))
+            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", "gate-a" if turn == "a" else "slow6-b", at=at + (turn == "b")))
     assert time.time() < at, "the messages were not ready in time"
+    wait(lambda: sum(e[2] == "held" and e[0] >= at - 1 and e[1].startswith("lane") for e in relay_control("/events")) >= 8, "eight deliveries at once", 100, 0.2)
+    time.sleep(2)
+    relay_control("/pass")
     for identifier in sent:
         wait_submission(identifier, {"relayed"}, 180)
     log = [e for e in relay_control("/events") if e[0] >= at - 1 and e[1].startswith("lane")]
@@ -1693,10 +1711,12 @@ def isolation_limits():
     print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
 
 def isolation_claims_send():
-    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient."""
-    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "slow5-a"), lost=lane_sends("lane2", "Isolation lost", "slow18-a"),
+    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient: the first until
+    the runner opens the gate, the second for long enough that the worker's renewal finds the loss."""
+    relay_control("/gate")
+    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "gate-a"), lost=lane_sends("lane2", "Isolation lost", "slow40-a"),
                long=lane_sends("lane3", "Isolation long", "slow16-a", "slow16-b")))
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 20, 0.2)
+    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 60, 0.2)
 
 def isolation_claims():
     state = load_state()["claims"]
@@ -1708,11 +1728,13 @@ def isolation_claims():
     print("PASS a worker that lost its claim sent no body and changed nothing; a delivery longer than the claim period was sent once")
 
 def isolation_kill_send():
-    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "slow18-a"), body=lane_sends("lane2", "Isolation killed body", "body18-a")))
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 20, 0.2)
-    time.sleep(2)
+    """The runner kills the worker while the relay holds the first delivery's recipient and the second one's body."""
+    relay_control("/gate")
+    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "gate-a"), body=lane_sends("lane2", "Isolation killed body", "body25-a")))
+    wait(lambda: all("held" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 60, 0.2)
 
 def isolation_killed():
+    relay_control("/pass")
     wait(ready, "Mail")
     state = load_state()["killed"]
     assert wait_submission(state["envelope"], {"relayed"}, 180)["attempts"] == 2
@@ -1728,32 +1750,40 @@ def accepted(account):
     return account_status(account)["status"] in ("connected", "syncing")
 
 def isolation_refused_late():
-    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup."""
+    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup.
+    While a login is held only the new credentials are saved: Mail gives a login 60 seconds, and a synchronization may take
+    longer. That the server itself then refused the old ones is counted by the relay, not concluded from the time."""
     account = load_state()["grace"]
     def holding(login, count):
         wait(lambda: relay_control("/counts").get("held", 0) > count, "a held login", 60, 0.2)
+    def released(login, name, before):
+        relay_control(f"/release/{login}")
+        wait(lambda: relay_control("/counts").get(name, 0) > before.get(name, 0), "the server's refusal of the old credentials", 60, 0.2)
     old = account_status(account)["username"]
-    before = relay_control("/counts").get("held", 0)
+    counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
     identifier = grace_sends("Isolation refused late")
-    holding(old, before)
-    readmit_grace("fence")
-    relay_control(f"/release/{old}")
-    done = wait_submission(identifier, {"relayed"}, 60)
+    holding(old, counts.get("held", 0))
+    readmit_grace("fence", synchronize=False)
+    released(old, "refusedSmtp", counts)
+    # Longer than Mail waits after a failure of another kind, so that such a failure shows its reason here.
+    done = wait_submission(identifier, {"relayed"}, 180)
     assert done["attempts"] == 2 and accepted(account), (done, account_status(account))
+    settled(account)
     sent_copy(identifier, "reconciled", 150)
     old = account_status(account)["username"]
     identifier = grace_sends("Isolation lookup refused late")
     wait_submission(identifier, {"relayed"})
-    before = relay_control("/counts").get("held", 0)
+    counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
-    holding(old, before)
-    readmit_grace("fence2")
-    relay_control(f"/release/{old}")
+    holding(old, counts.get("held", 0))
+    readmit_grace("fence2", synchronize=False)
+    released(old, "refusedImap", counts)
     time.sleep(8)
     assert accepted(account), account_status(account)
+    settled(account)
     print("PASS credentials that were refused after they had been replaced did not mark the account, and the message was sent with the new ones")
 
 def isolation_superseded_send():
@@ -1782,8 +1812,7 @@ def isolation_renew():
 def isolation_outage_send():
     started = time.time()
     save_state(outage=lane_sends("lane4", "Isolation outage", "body12-a"))
-    wait(lambda: "start" in sessions("lane4@example.test", started), "the delivery", 20, 0.2)
-    time.sleep(1)
+    wait(lambda: "held" in sessions("lane4@example.test", started), "the delivery's body", 60, 0.2)
 
 def isolation_outage():
     done = wait_submission(load_state()["outage"], {"relayed", "unknown"}, 60)
@@ -1794,7 +1823,7 @@ def isolation_envelope():
     """R-5: the runner has limited the steps before the body to 15 seconds."""
     wait(ready, "Mail")
     identifier = lane_sends("lane1", "Isolation envelope", *(f"slow6-{c}" for c in "abcde"))
-    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 30)
+    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 60)
     assert ended["errorCode"] == "SERVER_TIMEOUT" and ended["attempts"] == 1 and 60 < -delay(ended) <= 120, ended
     assert not bodies("Isolation envelope")
     api("POST", "/submission/cancel", params={"id": identifier})
