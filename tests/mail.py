@@ -7,6 +7,7 @@ import email.policy
 import email.utils
 import hashlib
 import imaplib
+import io
 import json
 import os
 from pathlib import Path
@@ -180,11 +181,17 @@ def token(org, who, gateway=WORKSPACE_GATEWAY):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, again=5):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0):  # noqa: PLR0913
+    """One request. With repeat, for a read that a phase polls: asked again when its delegation was over on arrival."""
+    assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
-    asked = int(time.time())
-    all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+    # Authorization takes a delegation for five seconds at most. One whose signing took long is replaced before it is sent.
+    for _ in range(10):
+        asked = int(time.time())
+        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+        if time.time() < asked + 2:
+            break
     if body is not None:
         all_headers["Content-Type"] = "application/json"
     all_headers.update(headers or {})
@@ -197,12 +204,11 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
     with answer:
         text = answer.read()
         expected_set = set(expected) if isinstance(expected, (tuple, list, set)) else {expected}
-        # Authorization takes a delegation for five seconds at most. On a busy machine it can be over before Mail has asked,
-        # and the request is then refused before anything is done for it: it is asked again with a new one. A refusal that
-        # came while the delegation was good stands, and so does one that the caller expects.
-        if answer.status == 403 and not expected_set & {403} and time.time() >= asked + 5 and again:
+        # On a busy machine the delegation can be over before Mail has asked Authorization. Mail's answer does not say whether
+        # that was the reason, so nothing but a read that asked for it is repeated, and only after the refusal of access itself.
+        if repeat and answer.status == 403 and 403 not in expected_set and time.time() >= asked + 5 and json.loads(text).get("code") == "ACCESS_DENIED":
             print(f"AGAIN {method} {path}: 403 {time.time() - asked:.1f} s after its delegation was issued, for five seconds at most", file=sys.stderr, flush=True)
-            return api(method, path, body, who, org, expected, headers, params, raw, gateway, again - 1)
+            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1)
         assert answer.status in expected_set, (method, path, answer.status, expected, text[:400], f"{time.time() - asked:.1f} s after its delegation was issued")
         if raw:
             return text
@@ -313,7 +319,7 @@ def sync(account, who=alice_actor, org="org-first"):
     api("POST", "/accounts/sync", params={"id": account}, who=who, org=org)
 
 def account_status(account, who=alice_actor, org="org-first"):
-    return next(a for a in api("GET", "/accounts", who=who, org=org)["items"] if a["id"] == account)
+    return next(a for a in api("GET", "/accounts", who=who, org=org, repeat=5)["items"] if a["id"] == account)
 
 def settled(account, who=alice_actor, allow_error=False, org="org-first"):
     """Request a sync and wait until it has finished."""
@@ -450,7 +456,7 @@ def latest_revision(draft):
     return api("GET", "/draft", params={"id": draft})["revision"]
 
 def wait_submission(submission, statuses, seconds=120):
-    return wait(lambda: next((s for s in api("GET", "/submissions")["items"] if s["id"] == submission and s["status"] in statuses), None),
+    return wait(lambda: next((s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == submission and s["status"] in statuses), None),
                 f"submission {statuses}", seconds)
 
 def increment1():
@@ -1178,7 +1184,7 @@ def relay_counts(user="grace@example.test"):
         return json.loads(answer.read()).get(user, dict(logins=0, lookups=0))
 
 def submission(identifier):
-    return next(s for s in api("GET", "/submissions")["items"] if s["id"] == identifier)
+    return next(s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == identifier)
 
 def sent_copy(identifier, value, seconds=60):
     return wait(lambda: (lambda s: s if s["sentCopy"] == value else None)(submission(identifier)), f"Sent copy {value}", seconds)
@@ -1456,7 +1462,7 @@ def olivia_sends(subject, seconds=0):
 
 def olivia_submission(identifier, statuses=None, seconds=60):
     def current():
-        found = next((s for s in api("GET", "/submissions", **OLIVIA)["items"] if s["id"] == identifier), None)
+        found = next((s for s in api("GET", "/submissions", repeat=5, **OLIVIA)["items"] if s["id"] == identifier), None)
         return found if found and (not statuses or found["status"] in statuses) else None
     return wait(current, f"submission {statuses}", seconds)
 
@@ -2046,6 +2052,38 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    late_refusals()
+
+def late_refusals():
+    """A 403 that arrives after the delegation was over: one request, unless it is a read that asked to be repeated."""
+    from unittest import mock
+    def asks(method, answers, seconds=6, **more):
+        clock, sent = [1000.0], []
+        def answer(request, **_):
+            sent.append(request.get_method())
+            status, code = answers[min(len(sent), len(answers)) - 1]
+            clock[0] += seconds
+            body = io.BytesIO(json.dumps(dict(code=code)).encode())
+            if status == 200:
+                body.status = 200
+                return body
+            raise HTTPError(request.full_url, status, "", {}, body)
+        with mock.patch.multiple(sys.modules[__name__], urlopen=answer, token=lambda *_: "delegation", time=mock.Mock(time=lambda: clock[0])), \
+             mock.patch.object(ssl, "create_default_context"):
+            try:
+                api(method, "/accounts", **more)
+            except AssertionError:
+                return "failed", len(sent)
+        return "answered", len(sent)
+    denied, good = (403, "ACCESS_DENIED"), (200, "")
+    assert asks("POST", [denied, good], body={}) == ("failed", 1), "a request that changes something was sent again"
+    assert asks("GET", [denied, good]) == ("failed", 1), "a read that did not ask for it was sent again"
+    assert asks("GET", [(403, "SEND_NOT_PERMITTED"), good], repeat=5) == ("failed", 1), "a refusal for another reason was asked again"
+    assert asks("GET", [denied, good], seconds=1, repeat=5) == ("failed", 1), "a refusal while the delegation was good was asked again"
+    assert asks("GET", [denied, good], repeat=5) == ("answered", 2)
+    assert asks("GET", [denied], repeat=5) == ("failed", 6), "a lasting refusal passed"
+    assert asks("POST", [good], repeat=5) == ("failed", 0), "a request that changes something may be repeated"
+    print("PASS a late refusal is asked again only for a read that is polled, and any other request is sent once")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)

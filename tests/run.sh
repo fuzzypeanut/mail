@@ -772,9 +772,12 @@ DO $$ DECLARE was uuid := (SELECT claim FROM submission WHERE subject='Isolation
 BEGIN
     FOR i IN 1..300 LOOP
         PERFORM pg_sleep(0.2);
-        EXIT WHEN (SELECT claim FROM submission WHERE subject='Isolation superseded') IS DISTINCT FROM was;
+        IF (SELECT claim FROM submission WHERE subject='Isolation superseded') IS DISTINCT FROM was THEN
+            PERFORM pg_sleep(1);
+            RETURN;
+        END IF;
     END LOOP;
-    PERFORM pg_sleep(1);
+    RAISE EXCEPTION 'the claim was not replaced within 60 seconds';
 END $$;
 COMMIT;
 SQL
@@ -785,7 +788,7 @@ sleep 2
 as_owner <<'SQL'
 UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds' WHERE subject='Isolation superseded' AND status='sending';
 SQL
-wait "$holder"
+wait "$holder" || { echo 'FAIL the account was not held until the claim was replaced' >&2; exit 1; }
 sleep 2
 expect 'the account and the message after a superseded refusal' "$(as_owner <<'SQL'
 SELECT a.status <> 'credentials', s.status, s.attempts, s.error_code IS NULL, s.claim IS NOT NULL FROM submission s JOIN account a ON a.id=s.account_id
