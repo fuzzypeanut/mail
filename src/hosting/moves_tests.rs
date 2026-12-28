@@ -469,6 +469,40 @@ async fn while_a_domain_moves_only_access_is_taken_away_and_only_its_writer_is_t
     cleared(&db).await;
 }
 
+/// Review of pull request 86. The target does not take two recipients, however often it is asked. Everything the operator
+/// does about them comes from what the moves answer: nothing is read from the database.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn the_operator_is_told_which_recipients_the_target_does_not_take_and_decides_about_each() {
+    use crate::hosting::moves::Step;
+    let (db, sealer, engine) = (database().await, sealer(), Double::new());
+    let _turn = server_turn(&db).await;
+    let organization = organization(&db, "test").await;
+    let (_, mailbox, _) = hosted(&Hosting::new(&db, Some(&engine), &sealer), &organization, "olivia").await;
+    let two = Two::new(&db);
+    { let mut world = two.world(); world.mailbox = Some(mailbox.0); world.sides.get_mut(FROM).unwrap().queue = vec![waiting("4bXq", "peer-1@peer.test", true), waiting("4bXr", "peer-2@peer.test", true)]; }
+    let moves = Moves::new(&db, &two);
+    let id = moves.begin(&organization.name, &organization.domain, FROM, TO).await.unwrap();
+    two.world().answer = Some(Carried::No);
+    let Err(Stopped::NotCarried(refused)) = moves.advance(&organization.name, id).await else { panic!("the target took them") };
+    assert_eq!(refused.len(), 2);
+    assert_eq!(moves.advance(&organization.name, id).await, Err(Stopped::NotCarried(refused.clone())), "other delivery IDs the second time");
+    // An operator who comes later asks where the move is.
+    let outcome = moves.outcome(&organization.name, id).await.unwrap();
+    assert_eq!((outcome.step, outcome.carried, outcome.unknown, outcome.pending), (Step::Carrying, 0, Vec::new(), refused.clone()));
+    // One is given up. The other is still not taken, and the answer says which it is.
+    assert_eq!(moves.resolve("org-hosting-nobody", refused[0], Decision::Drop).await, Err(Stopped::Refused(because(Refusal::NotFound))));
+    assert_eq!(moves.resolve(&organization.name, refused[0], Decision::Drop).await, Err(Stopped::NotCarried(vec![refused[1]])));
+    assert_eq!(moves.outcome(&organization.name, id).await.unwrap().pending, [refused[1]]);
+    // The operator repaired the target, and the other is sent, with its delivery ID.
+    two.world().answer = None;
+    let after = moves.resolve(&organization.name, refused[1], Decision::Send).await.unwrap();
+    assert_eq!((after.step, after.carried, after.unknown.len(), after.pending.len()), (Step::Carrying, 1, 0, 0));
+    { let world = two.world(); assert_eq!((world.outside.taken.clone(), world.sides[FROM].queue.len()), (vec![("peer-2@peer.test".to_owned(), refused[1])], 0)); }
+    assert_eq!(moves.advance(&organization.name, id).await.unwrap().step, Step::Done);
+    cleared(&db).await;
+}
+
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_recipient_whose_state_is_unknown_is_sent_again_only_by_the_operator() {
@@ -483,7 +517,7 @@ async fn a_recipient_whose_state_is_unknown_is_sent_again_only_by_the_operator()
     let id = moves.begin(&organization.name, &organization.domain, FROM, TO).await.unwrap();
     // The target answers that it did not take it: nothing was delivered, and it is tried when the move goes on.
     two.world().answer = Some(Carried::No);
-    assert_eq!(moves.advance(&organization.name, id).await, Err(Stopped::NotCarried(1)));
+    assert!(matches!(moves.advance(&organization.name, id).await, Err(Stopped::NotCarried(refused)) if refused.len() == 1));
     assert_eq!(step(&db, &organization.name).await, ("carrying".to_owned(), Some("not-carried".to_owned())));
     // Then its answer is lost.
     two.world().answer = Some(Carried::Unknown);

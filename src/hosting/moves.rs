@@ -207,7 +207,7 @@ pub enum Stopped {
     /// The two sides do not agree. Nothing was switched.
     Different(Vec<Difference>),
     /// Recipients could not be handed over; none of them was delivered. They are carried when the move goes on.
-    NotCarried(usize),
+    NotCarried(Vec<Uuid>),
     /// The switch is committed, so there is nothing to cancel: a move back is a move of its own.
     Switched,
 }
@@ -254,9 +254,10 @@ impl Step {
 }
 
 /// How a move ended. `held`: how long the domain had no open writer, in milliseconds. `unknown`: the delivery IDs of
-/// the recipients that the operator has to decide about.
+/// the recipients that the operator has to decide about. `pending`: those of the recipients that still wait to be handed
+/// over; the operator may decide about one that the target does not take (`Stopped::NotCarried` names those).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Outcome { pub step: Step, pub held: Option<i64>, pub carried: usize, pub unknown: Vec<Uuid> }
+pub struct Outcome { pub step: Step, pub held: Option<i64>, pub carried: usize, pub unknown: Vec<Uuid>, pub pending: Vec<Uuid> }
 
 /// The operator's decision about a recipient whose state is unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,7 +367,7 @@ impl<'a> Moves<'a> {
     }
 
     /// The operator's decision about one recipient whose state is unknown, or that the target does not take, after the
-    /// switch.
+    /// switch. The decision stands also when the answer is `Stopped::NotCarried`: that names what the target still does not take.
     pub async fn resolve(&self, organization: &str, delivery: Uuid, decision: Decision) -> Result<Outcome, Stopped> {
         let id: Option<Uuid> = sqlx::query_scalar("SELECT move_id FROM hosting_move_recipient WHERE organization=$1 AND id=$2 AND state IN ('pending','unknown')").bind(organization).bind(delivery).fetch_optional(self.db).await?;
         let id = id.ok_or(Refusal::NotFound)?;
@@ -611,7 +612,7 @@ impl<'a> Moves<'a> {
             .bind(organization).bind(moved.id).fetch_all(self.db).await?;
         if rows.is_empty() { return Ok(()) }
         let waiting = self.installations.waiting(&moved.source, &moved.moving).await?;
-        let mut left = 0;
+        let mut left = Vec::new();
         for (id, queue, arrived, hash, state) in rows {
             let there = waiting.iter().find(|one| one.queue == queue && one.arrived == arrived && one.hash() == hash);
             if state == "pending" {
@@ -623,7 +624,7 @@ impl<'a> Moves<'a> {
                 self.reached()?;
                 match answer {
                     Ok(Carried::Accepted) => { self.recorded(organization, id, "sending", "carried").await?; }
-                    Ok(Carried::No) => { self.recorded(organization, id, "sending", "pending").await?; left += 1 }
+                    Ok(Carried::No) => { self.recorded(organization, id, "sending", "pending").await?; left.push(id) }
                     Ok(Carried::Unknown) | Err(_) => { self.recorded(organization, id, "sending", "unknown").await?; }
                 }
                 self.reached()?;
@@ -639,7 +640,7 @@ impl<'a> Moves<'a> {
             self.installations.cleared(&moved.source, &moved.moving, &Settled { queue, arrived, over }).await?;
             self.reached()?;
         }
-        if left == 0 { Ok(()) } else { Err(Stopped::NotCarried(left)) }
+        if left.is_empty() { Ok(()) } else { Err(Stopped::NotCarried(left)) }
     }
     async fn recorded(&self, organization: &str, id: Uuid, from: &str, to: &str) -> Result<bool, sqlx::Error> {
         Ok(sqlx::query("UPDATE hosting_move_recipient SET state=$4, changed_at=clock_timestamp() WHERE organization=$1 AND id=$2 AND state=$3").bind(organization).bind(id).bind(from).bind(to).execute(self.db).await?.rows_affected() == 1)
@@ -659,8 +660,9 @@ impl<'a> Moves<'a> {
         let step = self.read(organization, id).await?.step;
         let held: Option<i64> = sqlx::query_scalar("SELECT (extract(epoch FROM opened_at-held_at)*1000)::bigint FROM hosting_move WHERE organization=$1 AND id=$2").bind(organization).bind(id).fetch_one(self.db).await?;
         let carried: i64 = sqlx::query_scalar("SELECT count(*) FROM hosting_move_recipient WHERE organization=$1 AND move_id=$2 AND state='carried'").bind(organization).bind(id).fetch_one(self.db).await?;
-        let unknown = sqlx::query_scalar("SELECT id FROM hosting_move_recipient WHERE organization=$1 AND move_id=$2 AND state='unknown' ORDER BY arrived,queue_id,id").bind(organization).bind(id).fetch_all(self.db).await?;
-        Ok(Outcome { step, held, carried: usize::try_from(carried).unwrap_or_default(), unknown })
+        let of = |state| sqlx::query_scalar("SELECT id FROM hosting_move_recipient WHERE organization=$1 AND move_id=$2 AND state=$3 ORDER BY arrived,queue_id,id").bind(organization).bind(id).bind(state).fetch_all(self.db);
+        let (unknown, pending) = (of("unknown").await?, of("pending").await?);
+        Ok(Outcome { step, held, carried: usize::try_from(carried).unwrap_or_default(), unknown, pending })
     }
 }
 
