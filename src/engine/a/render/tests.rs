@@ -423,7 +423,9 @@ fn the_spam_header_is_the_filters_alone() {
         let rendered = render(&fixture(&name)).unwrap();
         assert!(text(&rendered, "postfix/main.cf").lines().any(|line| line == "header_checks = regexp:$config_directory/header_checks"), "{name}");
         // One fixed pattern: the header by its whole name, whatever its case and the space before the colon. No value reaches it.
-        assert_eq!(text(&rendered, "postfix/header_checks"), "/^X-Spam[[:space:]]*:/ IGNORE\n", "{name}");
+        // The two after it refuse a message whose header names an internal address (piece 8c-31).
+        let checks: Vec<&str> = text(&rendered, "postfix/header_checks").lines().collect();
+        assert!(checks.len() == 3 && checks[0] == "/^X-Spam[[:space:]]*:/ IGNORE" && checks[1].contains("|Sender|To)[[:space:]]*:[^@%]*[@%].*m(") && checks[1].ends_with(")*d/ REJECT 5.7.1 No such address") && checks[2].contains("|Sender|To)[[:space:]]*:.*m(") && checks[2].ends_with(")*d.*!/ REJECT 5.7.1 No such address"), "{name}: {checks:?}");
         assert!(text(&rendered, "rspamd/rspamd.conf").contains("  spam_header = \"X-Spam\";\n"), "{name}");
         // Nothing lets a header that the filter adds go through the same table.
         assert!(!text(&rendered, "postfix/main.cf").contains("milter_header_checks"), "{name}");
@@ -473,7 +475,9 @@ fn only_what_is_hosted_and_open_is_rendered() {
     let rendered = render(&fixture("two-organizations")).unwrap();
     assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nsecond.test hosted\n");
     assert_eq!(text(&rendered, "postfix/virtual_aliases"), "emma@example.test 0a000000-0000-4000-8000-000000000003@mailbox.invalid\nliam@example.test 0a000000-0000-4000-8000-000000000002@mailbox.invalid\n\
-noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@example.test 0a000000-0000-4000-8000-000000000001@mailbox.invalid\n");
+noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@example.test 0a000000-0000-4000-8000-000000000001@mailbox.invalid\n\
+0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid 0a000000-0000-4000-8000-000000000001@mailbox.invalid\n0a000000-0000-4000-8000-000000000002@sender.mailbox.invalid 0a000000-0000-4000-8000-000000000002@mailbox.invalid\n\
+0a000000-0000-4000-8000-000000000003@sender.mailbox.invalid 0a000000-0000-4000-8000-000000000003@mailbox.invalid\n0b000000-0000-4000-8000-000000000001@sender.mailbox.invalid 0b000000-0000-4000-8000-000000000001@mailbox.invalid\n");
     assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), "0a000000-0000-4000-8000-000000000001@mailbox.invalid hosted\n0a000000-0000-4000-8000-000000000002@mailbox.invalid hosted\n\
 0a000000-0000-4000-8000-000000000003@mailbox.invalid hosted\n0b000000-0000-4000-8000-000000000001@mailbox.invalid hosted\n");
     // A disabled mailbox gets no new mail and no sign-in. A mailbox without a credential gets mail and no sign-in.
@@ -506,7 +510,7 @@ noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@ex
     let rendered = render(&fixture("states")).unwrap();
     // An unverified domain is not hosted, whatever is below it. A disabled domain is deferred as a whole.
     assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nhosted.second.test hosted\n");
-    let aliases: Vec<&str> = text(&rendered, "postfix/virtual_aliases").lines().map(|line| line.split(' ').next().unwrap()).collect();
+    let aliases: Vec<&str> = text(&rendered, "postfix/virtual_aliases").lines().map(|line| line.split(' ').next().unwrap()).filter(|left| !left.ends_with(SENDER_DOMAIN)).collect();
     assert_eq!(aliases, ["amara@hosted.second.test", "olivia@example.test"]);
     assert_eq!(text(&rendered, "postfix/held_recipients"), "example.test 450 4.2.1 Mail for this domain is deferred\nolivia@example.test 450 4.2.1 Mail for this mailbox is deferred\n");
     assert_eq!(text(&rendered, "postfix/sender_logins"), "amara@hosted.second.test amara@hosted.second.test\n");
@@ -529,27 +533,34 @@ fn a_message_is_bound_to_the_mailbox_it_was_taken_for_and_the_internal_form_is_c
         let rendered = render(&fixture(&name)).unwrap();
         let main = text(&rendered, "postfix/main.cf");
         // A hosted domain only renames; the one domain that is delivered is the internal one, written as fixed text.
-        for line in ["virtual_alias_domains = texthash:$config_directory/virtual_domains", "virtual_alias_maps = texthash:$config_directory/virtual_aliases",
+        for line in ["virtual_alias_domains = sender.mailbox.invalid, texthash:$config_directory/virtual_domains", "virtual_alias_maps = texthash:$config_directory/virtual_aliases",
             "virtual_mailbox_domains = mailbox.invalid", "virtual_mailbox_maps = texthash:$config_directory/virtual_mailboxes"] { assert!(main.lines().any(|found| found == line), "{name}: {line}") }
         // On both listeners the refusal of the internal form is the first rule, before anything permits.
         let rules: Vec<&str> = main.lines().chain(text(&rendered, "postfix/master.cf").lines()).filter_map(|line| line.split_once("smtpd_recipient_restrictions = ").map(|(_, rules)| rules)).collect();
         assert_eq!(rules.len(), 2, "{name}");
         for rules in rules { assert!(rules.starts_with(closed), "{name}: {rules}") }
-        assert_eq!(text(&rendered, "postfix/closed_addresses"), "mailbox.invalid 550 5.1.1 No such address\n", "{name}");
-        let aliases: Vec<(&str, &str)> = text(&rendered, "postfix/virtual_aliases").lines().map(|line| line.split_once(' ').unwrap()).filter(|(_, to)| *to != "discarded@mailbox.invalid").collect();
+        assert_eq!(text(&rendered, "postfix/closed_addresses"), "mailbox.invalid 550 5.1.1 No such address\nsender.mailbox.invalid 550 5.1.1 No such address\n", "{name}");
+        let (returns, aliases): (Vec<(&str, &str)>, Vec<_>) = text(&rendered, "postfix/virtual_aliases").lines().map(|line| line.split_once(' ').unwrap()).filter(|(_, to)| *to != "discarded@mailbox.invalid").partition(|(from, _)| from.ends_with(SENDER_DOMAIN));
         let mut delivered: Vec<String> = aliases.iter().map(|(_, internal)| format!("{internal} hosted\n")).collect();
         delivered.sort();
         assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), delivered.concat(), "{name}: what is delivered is what an address is renamed to");
         // A member's message belongs to the mailbox that sent it, by the same renaming, on the envelope only; it leaves
         // under the address again, and not at all to another server when the mailbox is gone (piece 8c-31).
-        for line in ["sender_canonical_classes = envelope_sender", "sender_canonical_maps = texthash:$config_directory/virtual_aliases", "smtp_generic_maps = texthash:$config_directory/internal_senders",
+        for line in ["sender_canonical_classes = envelope_sender", "sender_canonical_maps = texthash:$config_directory/sender_identities", "smtp_generic_maps = texthash:$config_directory/internal_senders",
             "lmtp_generic_maps = texthash:$config_directory/internal_senders", "sender_dependent_default_transport_maps = texthash:$config_directory/sender_routes"] { assert!(main.lines().any(|found| found == line), "{name}: {line}") }
-        let mut senders: Vec<String> = aliases.iter().map(|(address, internal)| format!("{internal} {address}\n")).collect();
+        let sender = |internal: &str| internal.replace(INTERNAL_DOMAIN, SENDER_DOMAIN);
+        assert_eq!(text(&rendered, "postfix/sender_identities"), aliases.iter().map(|(address, internal)| format!("{address} {}\n", sender(internal))).collect::<String>(), "{name}");
+        // A return goes to the mailbox itself. The table that is asked for recipients and headers too has no recipient's name in it.
+        let mut expected: Vec<(String, &str)> = aliases.iter().map(|(_, internal)| (sender(internal), *internal)).collect();
+        expected.sort();
+        assert_eq!(returns.iter().map(|(from, to)| ((*from).to_owned(), *to)).collect::<Vec<_>>(), expected, "{name}");
+        assert!(!text(&rendered, "postfix/internal_senders").contains("@mailbox.invalid"), "{name}");
+        let mut senders: Vec<String> = aliases.iter().map(|(address, internal)| format!("{} {address}\n", sender(internal))).collect();
         senders.sort();
         assert_eq!(text(&rendered, "postfix/internal_senders"), senders.concat(), "{name}");
-        let mut routes: Vec<String> = aliases.iter().map(|(_, internal)| format!("{internal} DUNNO\n")).collect();
+        let mut routes: Vec<String> = aliases.iter().map(|(_, internal)| format!("{} DUNNO\n", sender(internal))).collect();
         routes.sort();
-        assert_eq!(text(&rendered, "postfix/sender_routes"), format!("{}@mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n", routes.concat()), "{name}");
+        assert_eq!(text(&rendered, "postfix/sender_routes"), format!("{}@sender.mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n", routes.concat()), "{name}");
         let users = text(&rendered, "dovecot/users");
         for (address, internal) in &aliases {
             // The mailbox's identifier and nothing of the address.

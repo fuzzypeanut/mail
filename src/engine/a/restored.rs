@@ -39,8 +39,10 @@ pub struct Restored {
 struct Known { organization: String, address: String, removed: bool }
 
 const WAIT: Duration = Duration::from_secs(90);
-/// The domain of the transport's own names for hosted mailboxes (`render`): `MAILBOX@mailbox.invalid`.
+/// The domains of the transport's own names for hosted mailboxes (`render`): `MAILBOX@mailbox.invalid` for one that
+/// receives, and `MAILBOX@sender.mailbox.invalid` for the one that sent the message.
 const INTERNAL: &str = "@mailbox.invalid";
+const SENDER: &str = "@sender.mailbox.invalid";
 /// Who an audit record of an operator's command names: no member.
 const OPERATOR: Uuid = Uuid::nil();
 /// Why a release was not made, or not shown to be made.
@@ -58,7 +60,7 @@ const RELEASED: &str = "hosting.queue.release";
 fn compared(known: &BTreeMap<Uuid, Known>, held: Vec<wire::Waiting>, directories: Vec<String>) -> Restored {
     let review = wire::reviewed(&held);
     let party = |address: String| {
-        let mailbox = address.strip_suffix(INTERNAL).and_then(|id| id.parse::<Uuid>().ok());
+        let mailbox = address.strip_suffix(SENDER).or_else(|| address.strip_suffix(INTERNAL)).and_then(|id| id.parse::<Uuid>().ok());
         match mailbox.and_then(|id| known.get(&id).map(|found| (id, found))) {
             Some((id, found)) => Party { address: found.address.clone(), organization: Some(found.organization.clone()), mailbox: Some(id) },
             None => Party { address, organization: None, mailbox },
@@ -137,9 +139,10 @@ mod tests {
         let id = |last: u8| Uuid::from_bytes([10, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, last]);
         let known = BTreeMap::from([(id(1), "org-a", "both@a.test", false), (id(2), "org-a", "lost@a.test", false), (id(3), "org-b", "gone@b.test", true), (id(4), "org-b", "moved@b.test", false)]
             .map(|(id, organization, address, removed)| (id, Known { organization: organization.into(), address: address.into(), removed })));
-        let held = vec![wire::Waiting { message: "4B1".into(), arrived: 7, sender: format!("{}{INTERNAL}", id(3)), recipients: vec![format!("{}{INTERNAL}", id(1)), "someone@peer.test".into(), format!("{}{INTERNAL}", id(9))] }];
+        let held = vec![wire::Waiting { message: "4B1".into(), arrived: 7, sender: format!("{}{SENDER}", id(3)), recipients: vec![format!("{}{INTERNAL}", id(1)), "someone@peer.test".into(), format!("{}{INTERNAL}", id(9))] }];
         let directories = vec![format!("org-a/{}", id(1)), format!("org-a/{}", id(4)), format!("org-b/{}", id(3)), "org-b/notes".into()];
         let found = compared(&known, held, directories);
+        assert_eq!((INTERNAL, SENDER), (&format!("@{}", super::super::render::INTERNAL_DOMAIN)[..], &format!("@{}", super::super::render::SENDER_DOMAIN)[..]));
         // The sender is a mailbox that was removed: still its organization's. An address alone is nobody's.
         assert_eq!(found.held[0].sender, Party { address: "gone@b.test".into(), organization: Some("org-b".into()), mailbox: Some(id(3)) });
         assert_eq!(compared(&known, vec![wire::Waiting { message: "4B1".into(), arrived: 7, sender: "both@a.test".into(), recipients: vec!["lost@a.test".into()] }], vec![]).held[0], HeldMessage { message: "4B1".into(), arrived: 7,
