@@ -97,8 +97,13 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
     let readable = |found: &[(String, String)]| found.iter().any(|(_, text)| !addresses(text).is_empty());
     let mut found = Vec::new();
     for header in message.headers().all(mail_parser::HeaderName::From) {
-        let raw = String::from_utf8_lossy(header.raw_value());
+        let mut raw = String::from_utf8_lossy(header.raw_value());
         let mut here = read(header.value().as_address());
+        let guarded = guarded(&raw);
+        if let Some(value) = &guarded && let Some(message) = parser().parse_headers(format!("From: {}\r\n\r\n", value.trim()).as_bytes()) {
+            here = read(message.from());
+            raw = value.clone().into();
+        }
         let relaxed = relaxed(&raw);
         if let Some(value) = &relaxed && let Some(message) = parser().parse_headers(format!("From: {value}\r\n\r\n").as_bytes()) {
             let mut again = read(message.from());
@@ -106,6 +111,9 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             here.append(&mut again);
         }
         if raw.len() <= REREAD && raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
+        if guarded.is_some() {
+            for (name, text) in &mut here { for (angle, stand) in ANGLES { *name = name.replace(stand, &angle.to_string()); *text = text.replace(stand, &angle.to_string()) } }
+        }
         found.append(&mut here);
     }
     // Each once. A domain alone says nothing more than an address in it.
@@ -164,6 +172,39 @@ fn relaxed(value: &str) -> Option<String> {
         at = end.unwrap_or(at + 1);
     }
     changed.then_some(out)
+}
+
+/// Stand for < and > in a quoted local part while the parser reads the field.
+const ANGLES: [(char, char); 2] = [('<', '\u{f8f0}'), ('>', '\u{f8f1}')];
+
+/// A From field with < and > replaced in every quoted string that is a local part. The parser ends an address at the first
+/// >, also in a quoted string, and what is left can look like somebody else's address. None if there is nothing to replace.
+fn guarded(value: &str) -> Option<String> {
+    if !value.contains('"') || ANGLES.iter().any(|(_, stand)| value.contains(*stand)) { return None }
+    let mut text: Vec<char> = value.chars().collect();
+    let (mut at, mut quotes, mut comments, mut changed) = (0, true, true, false);
+    // The quoted string that an @ would make a local part: only white space and comments came after it.
+    let mut last: Option<(usize, usize)> = None;
+    while let Some(&c) = text.get(at) {
+        let end = match c {
+            '"' if quotes => { let end = closed(&text, at); quotes = end.is_some(); end }
+            '(' if comments => { let end = closed(&text, at); comments = end.is_some(); end }
+            _ => None,
+        };
+        match (c, end) {
+            ('"', Some(end)) => last = Some((at, end)),
+            ('(', Some(_)) => {}
+            ('@', _) => if let Some((from, to)) = last.take() {
+                for c in &mut text[from..to] {
+                    if let Some((_, stand)) = ANGLES.iter().find(|(angle, _)| angle == c) { (*c, changed) = (*stand, true) }
+                }
+            },
+            _ if c.is_whitespace() => {}
+            _ => last = None,
+        }
+        at = end.unwrap_or(at + 1);
+    }
+    changed.then(|| text.into_iter().collect())
 }
 
 /// An address as blocking, rules and the check of a sender compare it.

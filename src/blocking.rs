@@ -329,12 +329,11 @@ mod tests {
     }
 
     /// The other direction, which matters more: a valid address at another domain never matches, whatever its quoted local
-    /// part, its comments and its name say. Not among them is a > in the quoted local part, at which the parser cuts the
-    /// address (a known limit, VERIFICATION.md).
+    /// part, its comments and its name say.
     #[test]
     fn generated_valid_senders_at_another_domain_are_not_blocked() {
         let names = ["", "Bob ", "\"a@spammer.com\" ", "\"<a@spammer.com>\" ", "\"a@spammer.com, b\" ", "=?utf-8?q?a=40spammer.com?= ", "(a@spammer.com) ", "b@example.com, "];
-        let locals = ["\"a@spammer.com\"", "\"a@spammer.com \"", "\" @spammer.com\"", "\"a @spammer.com\"", "\"b,a@spammer.com\"", "\"b;a@spammer.com\"", "\"<a@spammer.com\"",
+        let locals = ["\"a@spammer.com\"", "\"a@spammer.com \"", "\" @spammer.com\"", "\"a @spammer.com\"", "\"a @spammer.com>\"", "\"<a@spammer.com>\"", "\"a@spammer.com> <b\"", "\"b,a@spammer.com\"", "\"b;a@spammer.com\"", "\"<a@spammer.com\"",
             "\"\\\"a@spammer.com\"", "\"\\\"a@spammer.com\\\"\"", "\"x:a@spammer.com\"", "\"@@spammer.com\"", "\"@\"", "\"(a@spammer.com\"", "\"a\u{ff20}spammer.com\"", "a\u{ff20}spammer.com", "a", "spammer.com", "\"a b\""];
         let ats = ["@", " @", "@ ", "@\r\n ", "\r\n @", " @\r\n\t", "@(c)", "(c)@", "@(c) ", " (c) @ (c) ", "@(a@spammer.com)", "(a@spammer.com)@", "@\r\n (a@spammer.com)\r\n "];
         let hosts = ["example.com", "example.com.", "spammer.com.example.com", "notspammer.com", "x\u{3002}example.com"];
