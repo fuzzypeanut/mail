@@ -1219,30 +1219,32 @@ try {
       await watch.getByRole('button', {name: 'Check for new mail'}).click()
       await reveal(watch, subject, 120)
     }
+    // Click Save and wait until the new value is stored. The notice of an earlier save can still be on the screen.
+    const store = async () => {
+      const stored = watch.waitForResponse(response => response.request().method() === 'PUT' && response.ok() &&
+        response.url().endsWith('/plugins/org.fuzzypeanut.mail/preferences'))
+      await watch.getByRole('button', {name: 'Save settings'}).click()
+      await stored
+      await watch.getByRole('button', {name: 'Save settings'}).and(watch.locator(':enabled')).waitFor()
+      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+    }
     const settings = async checked => {
       await watch.getByRole('button', {name: 'Mail settings'}).click()
       const box = watch.getByRole('checkbox', {name: /Notify me about new Inbox mail/})
       if (checked) await box.check(); else await box.uncheck()
-      await watch.getByRole('button', {name: 'Save settings'}).click()
-      await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
-      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+      await store()
       assert.equal(await preference(), checked)
     }
 
     const applies = () => watch.evaluate(async () => (await (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/preferences',
       {headers: {'X-FP-Organization': 'org-first'}})).json()).effective.notifications)
-    const saveSettings = async () => {
-      await watch.getByRole('button', {name: 'Save settings'}).click()
-      await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
-      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
-    }
     assert.equal(await preference(), null, 'the member has made no choice by default')
     assert.deepEqual(await applies(), {value: false, source: null, locked: false, default: false}, 'notifications are off by default')
     // PRD 0067: saving another setting makes no notification choice, so a value set above the member keeps reaching them.
     for (const checked of [false, true]) {
       await watch.getByRole('button', {name: 'Mail settings'}).click()
       await watch.getByRole('checkbox', {name: /Mark messages as read/}).setChecked(checked)
-      await saveSettings()
+      await store()
       assert.equal(await preference(), null, 'saving another setting left the notification choice unset')
     }
     pass('saving another setting left the notification choice unset')
@@ -1453,7 +1455,7 @@ try {
     // The member's choice can be given up again: the default applies, which is off here.
     await watch.getByRole('button', {name: 'Mail settings'}).click()
     await watch.getByRole('button', {name: 'Use the default setting'}).click()
-    await saveSettings()
+    await store()
     assert.equal(await preference(), null, 'the choice was cleared')
     assert.equal((await applies()).source, null)
     await settings(true)
