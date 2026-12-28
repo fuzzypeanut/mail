@@ -223,7 +223,9 @@ mod tests {
         assert_eq!(layer.matches("ServerIntent { id").count(), 3, "the declaration, the commit and the row");
         let server_replays = layer.matches("ServerChecked::replayed(").count();
         assert_eq!(server_replays, 3, "a replay, the reconciler's status and asking again, for the server");
-        assert_eq!(layer.matches("Checked::replayed(").count() - server_replays, 4, "a replay, the reconciler's status, asking again, and the revocation of a credential the engine did not take");
+        assert_eq!(layer.matches("Checked::replayed(").count() - server_replays, 5, "a replay, the reconciler's status, asking again, the revocation of a credential the engine did not take, and the end of a hold whose withdrawal is not pending");
+        // The last one may be of an intent whose commit failed. It was opened under a proof all the same, and the only thing it is shown for is that nothing is owed.
+        assert!(layer.contains("if !pending { unfence(engine, &Checked::replayed(intent), intent, access) }"));
         for asks in ["settings::permitted(app, headers, Checked::PERMISSION, None).await?", "settings::permitted(app, headers, ServerChecked::PERMISSION, None).await?"] {
             assert_eq!(outside_tests.matches(asks).count(), 1, "{asks}");
         }
