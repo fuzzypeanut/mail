@@ -105,7 +105,12 @@ pub async fn quit(mut connection: AsyncSmtpConnection) {
 pub async fn submit<F: Future<Output = bool>>(connection: &mut AsyncSmtpConnection, from: &str, recipients: &[String], raw: &[u8],
     deadline: Instant, before_data: impl FnOnce() -> F) -> Outcome
 {
-    let rejected = |error: &lettre::transport::smtp::Error, code| if error.is_permanent() { Outcome::Rejected(code) } else { Outcome::Retry(code) };
+    // 421 may answer any command and is about the server, not the sender or the recipient. Nothing was sent of the body yet.
+    let rejected = |error: &lettre::transport::smtp::Error, code| match classify(error) {
+        Failure::Unavailable => Outcome::Retry(Failure::Unavailable.code()),
+        _ if error.is_permanent() => Outcome::Rejected(code),
+        _ => Outcome::Retry(code),
+    };
     let step = || deadline.min(Instant::now() + SMTP_TIMEOUT);
     let Ok(sender) = from.parse::<Address>() else { return Outcome::Rejected("INVALID_SENDER") };
     match timeout_at(step(), connection.command(Mail::new(Some(sender), vec![]))).await {
@@ -142,8 +147,8 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// The failure of a client that says EHLO and signs in at a server with these answers.
-    async fn failure(answers: &'static [&'static str]) -> Failure {
+    /// The address of a server that gives these answers, the first as its greeting and each other one to a line.
+    async fn server(answers: &'static [&'static str]) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -153,7 +158,12 @@ mod tests {
                 let _ = stream.read_line(&mut String::new()).await;
             }
         });
-        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        address
+    }
+
+    /// The failure of a client that says EHLO and signs in at a server with these answers.
+    async fn failure(answers: &'static [&'static str]) -> Failure {
+        let tcp = tokio::net::TcpStream::connect(server(answers).await).await.unwrap();
         let mut connection = match AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &ClientId::Domain("localhost".into())).await { Ok(connection) => connection, Err(error) => return classify(&error) };
         classify(&connection.auth(&[Mechanism::Plain], &Credentials::new("a".into(), "b".into())).await.expect_err("the sign-in is refused"))
     }
@@ -164,5 +174,34 @@ mod tests {
         assert_eq!(failure(&["220 ready\r\n", "250-hello\r\n250 AUTH PLAIN\r\n", "421 4.4.2 Too slow\r\n"]).await, Failure::Unavailable);
         assert_eq!(failure(&["220 ready\r\n", "250-hello\r\n250 AUTH PLAIN\r\n", "454 4.7.0 Not now\r\n"]).await, Failure::Protocol);
         assert_eq!(failure(&["nonsense\r\n"]).await, Failure::Protocol);
+    }
+
+    /// What becomes of a message for two recipients at a server with these answers after EHLO, and whether the body was begun.
+    async fn submitted(answers: &'static [&'static str]) -> (Outcome, bool) {
+        let tcp = tokio::net::TcpStream::connect(server(answers).await).await.unwrap();
+        let mut connection = AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &ClientId::Domain("localhost".into())).await.unwrap();
+        let begun = std::cell::Cell::new(false);
+        let recipients = ["bob@example.test".to_owned(), "carol@example.test".to_owned()];
+        let outcome = submit(&mut connection, "alice@example.test", &recipients, b"Subject: a\r\n\r\nb\r\n", Instant::now() + Duration::from_secs(20), || { begun.set(true); async { true } }).await;
+        (outcome, begun.get())
+    }
+
+    /// Review of pull request 101: a 421 before the body says at every step that the server is not available, and nothing
+    /// about the sender or a recipient. After the body its meaning stays what it was.
+    #[tokio::test]
+    async fn a_server_that_becomes_unavailable_before_the_body_is_not_a_refusal_of_the_sender_or_a_recipient() {
+        const NOT_NOW: &str = "421 4.3.2 Shutting down\r\n";
+        const OK: &str = "250 OK\r\n";
+        let away = (Outcome::Retry("SERVER_UNAVAILABLE"), false);
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", NOT_NOW]).await, away, "MAIL FROM");
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", OK, NOT_NOW]).await, away, "the first RCPT TO");
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", OK, OK, NOT_NOW]).await, away, "the second RCPT TO");
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", OK, OK, OK, NOT_NOW]).await, away, "DATA");
+        // Another answer at these steps keeps its meaning.
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", "450 4.7.1 Later\r\n"]).await, (Outcome::Retry("SENDER_REJECTED"), false));
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", OK, "550 5.1.1 Nobody\r\n"]).await, (Outcome::Rejected("RECIPIENT_REJECTED"), false));
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", OK, OK, OK, "451 4.3.0 Later\r\n"]).await, (Outcome::Retry("DATA_REJECTED"), false));
+        // The connection ends once the body has begun: nobody knows whether the server took it.
+        assert_eq!(submitted(&["220 ready\r\n", "250 hello\r\n", OK, OK, OK, "354 go on\r\n"]).await, (Outcome::Ambiguous, true));
     }
 }
