@@ -186,17 +186,19 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
     assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
-    # Authorization takes a delegation for five seconds at most. One whose signing took long is replaced before it is sent.
+    target = base + path + ("?" + urlencode(params) if params else "")
+    data = json.dumps(body).encode() if body is not None else None
+    # Authorization takes a delegation for five seconds at most. It is signed last, when the body is ready, and one whose
+    # signing took long is replaced before it is sent. A large body needs more of the five seconds to arrive.
+    fresh = 1 if data and len(data) > 1024 * 1024 else 2
     for _ in range(10):
         asked = int(time.time())
         all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
-        if time.time() < asked + 2:
+        if time.time() < asked + fresh:
             break
     if body is not None:
         all_headers["Content-Type"] = "application/json"
     all_headers.update(headers or {})
-    target = base + path + ("?" + urlencode(params) if params else "")
-    data = json.dumps(body).encode() if body is not None else None
     try:
         answer = urlopen(Request(target, method=method, headers=all_headers, data=data), context=tls, timeout=120)
     except HTTPError as error:
