@@ -91,11 +91,6 @@ fn roots(path: &Path) -> anyhow::Result<RootCertStore> {
     Ok(roots)
 }
 
-fn staging(program: Program, number: u64, hash: &str, revision: &Revision) -> Request {
-    let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
-    Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files }
-}
-
 impl Binding {
     /// Reads `binding.json`, `agent-ca.pem`, `client-cert.pem`, `client-key.pem` and `engine-ca.pem` from one directory.
     /// Nothing is contacted.
@@ -150,12 +145,9 @@ impl Binding {
     /// What the agent answered to the staging: `None` if it was not reached, `Some(None)` if it holds the revision,
     /// `Some(Some(why))` if it refused it.
     pub(super) async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
-        self.ask(program, &staging(program, number, hash, revision), Duration::from_secs(120)).await.map(|answer| answer.refused)
-    }
-    /// The same, and `sent` is called when the connection stands, right before the request goes out on it.
-    #[cfg(test)]
-    pub(super) async fn stage_sent(&self, program: Program, number: u64, hash: &str, revision: &Revision, sent: &(dyn Fn() -> bool + Sync)) -> Option<Option<wire::Why>> {
-        self.link.ask(program, &staging(program, number, hash, revision), Duration::from_secs(120), Some(sent)).await.map(|answer| answer.refused)
+        let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
+        let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
+        self.ask(program, &request, Duration::from_secs(120)).await.map(|answer| answer.refused)
     }
 
     /// Removes a staged revision wherever it is not in force.

@@ -12,7 +12,7 @@
 #   ENGINE_A_SENDERS   the blocked senders of the settings fixture (senders.txt), for the smoke case that uses them
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
-#   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
+#   harness.sh up | down | running | profile | isolation | kill PART [agents] | kill-staging PART | restart PART | stop PART | start PART | settle |
 #              backup | restore | control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
 #              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
 #              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
@@ -288,6 +288,39 @@ EOF
     # shellcheck disable=SC2046
     docker start $(containers "$2") >/dev/null
     if [ "${3:-}" = agents ]; then agents; else ready; fi
+    publish >/dev/null
+    ;;
+  kill-staging)
+    # As "kill PART agents", at a moment in which the agent holds a revision that it has not staged yet: its volume
+    # holds the unfinished directory, which the agent renames or takes away before it answers. The store needs a tenth
+    # of a second for one, less than "docker kill" takes to arrive, so a helper beside the workload watches the volume and
+    # signals the agent itself. It says when it watches (out/live/armed-PART), and the staging begins after that.
+    c=$(containers "${2:-}"); before=$(docker inspect -f '{{.State.StartedAt}}' "$c")
+    program=${2/transport/postfix}; program=${program/store/dovecot}; program=${program/filter/rspamd}
+    docker run --rm --name "$id-strike" --network none --pid host --cap-drop ALL --cap-add KILL --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume:ro" \
+      "$python" python -I -c '
+import os, pathlib, signal, sys, time
+pid = int(sys.argv[1])
+if pathlib.Path("/proc/%d/comm" % pid).read_text().strip() != "fp-mail-engine-": sys.exit("FAIL process %d is no agent" % pid)
+print("armed", flush=True)
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    found = [name for name in os.listdir("/volume/revisions") if name.startswith(".incoming-")]
+    if found:
+        os.kill(pid, signal.SIGKILL)
+        print("killed while %s was written or checked" % found[0], flush=True)
+        sys.exit(0)
+sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")" | while read -r line; do
+        echo "$line"
+        [ "$line" != armed ] || : >"$state/out/live/armed-$2"
+      done
+    # The runtime starts the workload again by itself: this kill was not asked of it, and the definition says so.
+    for _ in $(seq 300); do
+      [ "$(docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$c")" = "true $before" ] || [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ] || break
+      sleep 0.2
+    done
+    [ "$(docker inspect -f '{{.State.Running}}' "$c")" = true ] && [ "$(docker inspect -f '{{.State.StartedAt}}' "$c")" != "$before" ] || fail "the workload did not start again after its agent was killed"
+    agents
     publish >/dev/null
     ;;
   replace-revisions)
