@@ -255,7 +255,18 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/held_recipients", "mailbox.invalid 450 4.2.1 Mail for this domain is deferred\n", line)
         self.assert_refused("postfix/main.cf", lambda t: t.replace("virtual_mailbox_domains = mailbox.invalid", "virtual_mailbox_domains = texthash:$config_directory/virtual_domains"),
                             "virtual_mailbox_domains is not the internal domain the template writes")
-        self.assert_refused("postfix/main.cf", lambda t: t.replace("virtual_alias_domains = texthash:$config_directory/virtual_domains\n", ""), "does not set virtual_alias_domains")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("virtual_alias_domains = sender.mailbox.invalid, texthash:$config_directory/virtual_domains\n", ""), "does not set virtual_alias_domains")
+        # A sender is the mailbox under another name than the one it is delivered under (piece 8c-31): the table the program
+        # asks for recipients and headers too never holds a recipient, and a header that names either form is refused.
+        sender, senders = mailbox.replace("@", "@sender."), "does not write each mailbox's identifier as the address that is renamed to it"
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("sender.mailbox.invalid, texthash:", "texthash:"), "virtual_alias_domains does not begin with the domain of the senders")
+        self.assert_refused("postfix/internal_senders", f"{mailbox} olivia@example.test\n", line)
+        self.assert_refused("postfix/internal_senders", lambda t: t.replace(sender, mailbox), senders)
+        self.assert_refused("postfix/sender_identities", lambda t: t.replace(sender, mailbox), "does not hold each sender as the mailbox that its address is renamed to")
+        self.assert_refused("postfix/sender_identities", lambda t: t.replace(sender, sender.replace("0a", "0b", 1)), "does not hold each sender as the mailbox that its address is renamed to")
+        self.assert_refused("postfix/virtual_aliases", lambda t: t.replace(f"{sender} {mailbox}\n", ""), "does not return a message to the mailbox that sent it")
+        self.assert_refused("postfix/header_checks", lambda t: t.split("\n")[0] + "\n", "is not the header table the template writes")
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("lmtp_generic_maps = texthash:$config_directory/internal_senders", "lmtp_generic_maps = texthash:$config_directory/virtual_aliases"), "reads the table virtual_aliases as two kinds of table")
         for path in ("postfix/main.cf", "postfix/master.cf"):
             self.assert_refused(path, lambda t: t.replace("smtpd_recipient_restrictions = " + closed, "smtpd_recipient_restrictions = "), "does not begin by refusing the internal form of an address")
         self.assert_refused("postfix/master.cf", lambda t: t.replace("smtpd_recipient_restrictions = " + closed, "smtpd_recipient_restrictions = permit_sasl_authenticated, " + closed),
@@ -282,6 +293,7 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/header_checks", lambda t: "", "is not the header table the template writes")
         self.assert_refused("postfix/main.cf", lambda t: t.replace("regexp:$config_directory/header_checks", "pcre:$config_directory/header_checks"),
                             "postfix:lookup-table-type:pcre, " + outside)
+        self.assert_refused("postfix/main.cf", lambda t: t.replace("nested_header_checks =\n", "nested_header_checks = regexp:$config_directory/header_checks\n"), "nested_header_checks is not empty")
         # The last of two lines would win in the program, so one identifier is never set twice.
         self.assert_refused("postfix/main.cf", "smtpd_tls_auth_only = no\n", "sets smtpd_tls_auth_only a second time")
         self.assert_refused("postfix/master.cf", "smtp unix - - n - - smtp\n", "service smtp is there a second time")

@@ -55,7 +55,7 @@ fixtures=tests/engine/render-fixtures
 work=$(mktemp -d)
 run=mail-render-$$
 cleanup() {
-  docker rm -f "$run-postfix" "$run-dovecot" "$run-rspamd" "$run-resolver" "$run-loopback" >/dev/null 2>&1 || true
+  docker rm -f "$run-postfix" "$run-dovecot" "$run-rspamd" "$run-resolver" "$run-slow" "$run-loopback" >/dev/null 2>&1 || true
   docker volume rm "$run-mail" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -108,7 +108,7 @@ for tree in "${trees[@]}"; do
       [ "$(grep -c "^  -o " "$c/master.cf")" = "$(wc -l </tmp/p)" ] || { echo "postconf -P does not report the overrides of master.cf"; exit 1; }
       # Every table is read by the program: each key gives back its value.
       lines=0
-      for table in virtual_domains virtual_aliases virtual_mailboxes sender_logins held_recipients closed_addresses own_addresses internal_senders sender_routes; do
+      for table in virtual_domains sender_identities virtual_aliases virtual_mailboxes sender_logins held_recipients closed_addresses own_addresses internal_senders sender_routes; do
         while read -r key value; do
           [ "$(postmap -c "$c" -q "$key" "texthash:$c/$table")" = "$value" ] || { echo "table $table: $key"; exit 1; }
           lines=$((lines + 1))
@@ -118,6 +118,11 @@ for tree in "${trees[@]}"; do
       taken() { [ "$(postmap -c "$c" -q "$1" "regexp:$c/header_checks")" = "$2" ] || { echo "header_checks answers \"$1\" otherwise than \"$2\""; exit 1; }; }
       taken "X-Spam: Yes" IGNORE; taken "x-spam: no" IGNORE; taken "X-SPAM : Yes" IGNORE; taken "X-Spam:" IGNORE
       taken "X-Spam-Status: Yes" ""; taken "Subject: X-Spam: Yes" ""; taken "XX-Spam: Yes" ""; taken "From: <x-spam@example.test>" ""
+      # A header that names an internal address is refused, and one that only looks like it is not (piece 8c-31).
+      closed="REJECT 5.7.1 No such address"
+      taken "From: <a@mailbox.invalid>" "$closed"; taken "Reply-To: a@SENDER.Mailbox.Invalid" "$closed"; split="sender.mail(b)box.invalid"; taken "From: <a@$split>" "$closed"; taken "Resent-Sender: <a@$split>" "$closed"
+      taken "From: <a%sender.mailbox.invalid>" "$closed"; taken "From: <sender.mailbox.invalid!a>" "$closed"
+      taken "From: <a@mailbox.test>" ""; taken "Subject: about <a@mailbox.invalid>" ""; taken "References: <1@sender.mailbox.invalid>" ""; taken "From: <mailbox.invalid@example.test>" ""
       lines=$((lines + 1))
       # No right to relay, whatever the fixture: the values as the program expands them.
       same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
@@ -151,20 +156,31 @@ for tree in "${trees[@]}"; do
       # A message is bound to its mailbox (PRD 0093, piece 8c-21): a hosted domain only renames, the one domain that
       # is delivered is the internal one, every address is renamed to an internal address that is delivered, and the
       # internal form is refused to senders and recipients before any other rule, on both listeners.
-      same virtual_mailbox_domains mailbox.invalid; same virtual_alias_domains "texthash:$c/virtual_domains"
+      same virtual_mailbox_domains mailbox.invalid; same virtual_alias_domains "sender.mailbox.invalid, texthash:$c/virtual_domains"
       closed="check_sender_access texthash:$c/closed_addresses, check_recipient_access texthash:$c/closed_addresses, "
       case "$(postconf -c "$c" -hx smtpd_recipient_restrictions)" in "$closed"*) ;; *) echo "the inbound listener does not begin by refusing the internal form"; exit 1 ;; esac
       case "$(postconf -c "$c" -Phx 2587/inet/smtpd_recipient_restrictions)" in "$closed"*) ;; *) echo "the submission listener does not begin by refusing the internal form"; exit 1 ;; esac
       [ "$(postmap -c "$c" -q mailbox.invalid "texthash:$c/closed_addresses")" = "550 5.1.1 No such address" ] || { echo "the internal domain is not refused"; exit 1; }
+      [ "$(postmap -c "$c" -q sender.mailbox.invalid "texthash:$c/closed_addresses")" = "550 5.1.1 No such address" ] || { echo "the domain of the senders is not refused"; exit 1; }
       [ -z "$(postmap -c "$c" -q mailbox.invalid "texthash:$c/virtual_domains")" ] || { echo "the internal domain is hosted"; exit 1; }
       while read -r address internal; do
         [ "$address $internal" != "$postmaster discarded@mailbox.invalid" ] || continue   # judged above
+        case "$address" in *@sender.mailbox.invalid)   # a return to a sender: the same mailbox by its other name
+          [ "${address%@*}@mailbox.invalid" = "$internal" ] || { echo "a return to $address goes to $internal"; exit 1; }
+          continue ;;
+        esac
         case "$internal" in *@mailbox.invalid) ;; *) echo "$address is renamed to $internal"; exit 1 ;; esac
         [ "$(postmap -c "$c" -q "$internal" "texthash:$c/virtual_mailboxes")" = hosted ] || { echo "$address is renamed to $internal, which is not delivered"; exit 1; }
         [ -z "$(postmap -c "$c" -q "$address" "texthash:$c/virtual_mailboxes")" ] || { echo "$address is delivered by its address"; exit 1; }
         [ "$(postmap -c "$c" -q "${address#*@}" "texthash:$c/virtual_domains")" = hosted ] || { echo "$address is in no hosted domain"; exit 1; }
       done <"$c/virtual_aliases"
-      [ "$(grep -v -c " discarded@mailbox\.invalid$" "$c/virtual_aliases" || true)" = "$(wc -l <"$c/virtual_mailboxes")" ] || { echo "not every delivered mailbox has one address"; exit 1; }
+      [ "$(grep -v " discarded@mailbox\.invalid$" "$c/virtual_aliases" | grep -v -c "^[^ ]*@sender\.mailbox\.invalid " || true)" = "$(wc -l <"$c/virtual_mailboxes")" ] || { echo "not every delivered mailbox has one address"; exit 1; }
+      # The transport asks the generic tables for the recipient and the headers as well as the sender: none of them holds a
+      # name that is delivered, so the store is asked for the mailbox and never for the address (piece 8c-31).
+      same smtp_generic_maps "texthash:$c/internal_senders"; same lmtp_generic_maps "texthash:$c/internal_senders"
+      while read -r mailbox hosted; do
+        [ -z "$(postmap -c "$c" -q "$mailbox" "texthash:$c/internal_senders")" ] || { echo "the recipient $mailbox is written as an address on its way to the store"; exit 1; }
+      done <"$c/virtual_mailboxes"
       echo "$(wc -l </tmp/n) parameters, $(wc -l </tmp/m) services, $(wc -l </tmp/p) overrides, $lines table lines; $(cat /tmp/postmaster)"
     ' >"$out/postfix.txt" 2>&1 || { cat "$out/postfix.txt" >&2; fail "$name: Postfix does not accept the rendered configuration"; }
   echo "PASS $name: postconf and postfix check accept the rendered Postfix configuration ($(tail -1 "$out/postfix.txt"))"
@@ -402,6 +418,28 @@ answer "$out" AUTH 535 "the internal address of a mailbox signs in"
 sleep 2
 [ -z "$(held bound-closed-sender)$(held bound-closed-member-sender)$(held bound-closed-sign-in)" ] || fail "bound: a refused session left a message"
 
+# The generic tables write an internal sender as the address as a message leaves, in the headers too. So a header that
+# names a mailbox by an internal address, in any form the transport reads as one, is refused (piece 8c-31): it would
+# reach the reader as the member's address, after the filter has judged the message.
+forged=$(docker run --rm "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine/bound_headers.py:/bound_headers.py:ro" "$python" python -I -B /bound_headers.py "${liam%@*}" liam@example.test) \
+  || { echo "$forged" >&2; fail "bound: the messages with an internal address in a header could not be sent"; }
+grep -q -x 'REFUSED \([0-9]*\) of \1' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message whose header names a mailbox by an internal address was taken"; }
+[ -z "$(held bound-forged)" ] || fail "bound: a message with an internal address in a header was stored"
+grep -q -x 'MENTIONED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message that names an internal address in its subject, a reference and a file's name was not taken"; }
+for _ in $(seq 40); do [ -n "$(held "bound-mentioned <${liam%@*}@sender.mailbox.invalid>")" ] && break; sleep 0.5; done
+[ "$(stored "bound-mentioned <${liam%@*}@sender.mailbox.invalid>" | grep -c -F "<${liam%@*}@sender.mailbox.invalid>")" = 3 ] || fail "bound: an internal address in a subject or a reference was changed on its way"
+grep -q -x 'ENCLOSED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message that encloses a return was not taken"; }
+
+# A member asks to be told of a delivery to another organization's member. The report names the recipient by the address.
+out=$(bound 2587 noah@second.test bound-told liam@example.test --told --auth noah@second.test synthetic-credential-noah)
+answer "$out" DATA 250 "a member's message with a request for a report was not taken"
+report='Successful Mail Delivery Report'
+for _ in $(seq 40); do [ -n "$(held "$report")" ] && break; sleep 0.5; done
+[ "$(held "$report")" = "org-second/${noah%@*}/mail/new" ] || { transport_log | tail -20 >&2; fail "bound: the report of a delivery is not in the mailbox of the member who asked for it, and nowhere else: $(held "$report" | tr '\n' ' ')"; }
+told_of=$(stored "$report")
+if grep -q -F "${liam%@*}" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names another organization's mailbox by its identifier"; fi
+grep -q -x 'Final-Recipient: rfc822; liam@example.test' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery does not name the recipient by the address"; }
+
 # Two members send to another server, which is not found here, so both messages wait: one of the first holder of
 # olivia@example.test, one of a mailbox that stays. Whoever is to hear of their failure is the mailbox that signed in.
 credential=synthetic-credential-olivia
@@ -412,19 +450,27 @@ answer "$out" DATA 250 "a member's message to another server was not taken"
 for _ in $(seq 60); do [ "$(queue | grep -c -E '"address": "someone(-else)?@peer.test", "delay_reason"')" = 2 ] && break; sleep 0.5; done
 waiting=$(queue)
 for sender in "$old" "$noah"; do   # the identifiers of the two mailboxes
-  grep -q -F "\"sender\": \"$sender\"" <<<"$waiting" || { echo "$waiting" >&2; fail "bound: a message a member sent waits under the address, not under the mailbox that signed in ($sender)"; }
+  grep -q -F "\"sender\": \"${sender%@*}@sender.mailbox.invalid\"" <<<"$waiting" || { echo "$waiting" >&2; fail "bound: a message a member sent waits under the address, not under the mailbox that signed in ($sender)"; }
 done
 
 # 3. The store is away. The transport takes two messages for the first holder of olivia@example.test and keeps them,
 # under the mailbox's internal address. (The second has a hosted address that names no mailbox as its sender.)
 docker rm -f "$run-dovecot" >/dev/null
+# First a delivery that begins now and names its recipient after the address has changed hands: something takes the
+# transport's one connection and passes it on to the store once that is back.
+docker run -d "${shared[@]}" --name "$run-slow" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine/bound_slow.py:/bound_slow.py:ro" "$python" python -I -B /bound_slow.py >/dev/null
+for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -q -x LISTENING && break; sleep 0.25; done
+out=$(bound 2525 billing@peer.test bound-open-delivery olivia@example.test)
+answer "$out" DATA 250 "the transport did not take mail while a delivery was slow"
+for _ in $(seq 60); do docker logs "$run-slow" 2>&1 | grep -q -x ACCEPTED && break; sleep 0.25; done
+docker logs "$run-slow" 2>&1 | grep -q -x ACCEPTED || { transport_log | tail -20 >&2; fail "bound: the transport did not begin the delivery that was to stay open"; }
 out=$(bound 2525 billing@peer.test bound-first-holder olivia@example.test)
 answer "$out" DATA 250 "the transport did not take mail while the store was away"
 out=$(bound 2525 ghost@example.test bound-first-holder-ghost olivia@example.test)
 answer "$out" DATA 250 "the transport did not take mail while the store was away"
 for _ in $(seq 60); do [ "$(queue | grep -c -F "\"address\": \"$old\", \"delay_reason\"")" = 2 ] && break; sleep 0.5; done
 waiting=$(queue)
-[ "$(grep -c -F "\"orig_address\": \"olivia@example.test\", \"address\": \"$old\"" <<<"$waiting")" = 2 ] \
+[ "$(grep -c -F "\"orig_address\": \"olivia@example.test\", \"address\": \"$old\"" <<<"$waiting")" = 3 ] \
   || { echo "$waiting" >&2; transport_log | tail -20 >&2; fail "bound: what the transport holds for olivia@example.test does not name the mailbox it was taken for ($old)"; }
 if grep -q -F '"address": "olivia@example.test"' <<<"$waiting"; then echo "$waiting" >&2; fail "bound: the transport holds a recipient by its address"; fi
 
@@ -435,13 +481,14 @@ docker exec "$run-postfix" sh -euc '
   rm -rf /revision/current/postfix && cp -r /bound/second/postfix /revision/current/postfix && chmod -R go-w /revision/current/postfix
   postfix -c /revision/current/postfix reload >/dev/null 2>&1'
 store_up
-returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <$old> User doesn")" = 2 ]; }
+returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <$old> User doesn")" = 3 ]; }
 for i in $(seq 120); do
   returned && break
   if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; fi
   sleep 0.5
 done
-returned || { transport_log | tail -30 >&2; queue >&2; fail "bound: the two messages taken for the removed mailbox were not returned on the store's refusal of its identifier"; }
+returned || { transport_log | tail -30 >&2; queue >&2; docker logs "$run-slow" >&2; fail "bound: the three messages taken for the removed mailbox were not returned on the store's refusal of its identifier"; }
+docker logs "$run-slow" 2>&1 | grep -q -F -x "> RCPT TO:<$old>" || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
 # A hosted address that was not renamed (the sender of the second message, to which its return is addressed) has no
 # delivery at all: the transport returns it itself and the store is not asked.
 unrenamed() { transport_log | grep -F 'to=<ghost@example.test>' | grep -q 'status=bounced (User unknown in virtual alias table)'; }
@@ -473,7 +520,7 @@ answer "$out" DATA 250 "mail for the new holder was not taken"
 for _ in $(seq 40); do [ -n "$(held bound-new-holder)" ] && break; sleep 0.5; done
 [ "$(held bound-new-holder)" = "org-second/${new%@*}/mail/new" ] || { transport_log | tail -20 >&2; fail "bound: mail for the new holder is not in the new mailbox ($(held bound-new-holder))"; }
 sleep 2
-[ -z "$(held bound-first-holder)$(held bound-first-holder-ghost)" ] || fail "bound: mail taken for the first holder of the address is in a mailbox: $(held bound-first-holder | tr '\n' ' ')"
+[ -z "$(held bound-first-holder)$(held bound-first-holder-ghost)$(held bound-open-delivery)" ] || fail "bound: mail taken for the first holder of the address is in a mailbox: $(held bound-first-holder | tr '\n' ' ')"
 count=$(docker run --rm --network none --user 1000:1000 --read-only -v "$run-mail:/srv/vmail:ro" "$python" sh -c 'find "/srv/vmail/org-second/$0/mail" -type f -path "*/new/*" -o -type f -path "*/cur/*" | wc -l' "${new%@*}")
 [ "$count" = 1 ] || fail "bound: the new mailbox holds $count messages, not the one sent to its holder"
 
@@ -494,9 +541,9 @@ for _ in $(seq 40); do nobody && break; sleep 0.5; done
 nobody || { transport_log | tail -20 >&2; fail "bound: mail for the postmaster of a hosted server name was not discarded with its line in the log"; }
 sleep 2
 [ "$(transport_log | grep -c 'postfix/bounce' || true)" = "$returns" ] && [ -z "$(held bound-postmaster)" ] || { transport_log | tail -20 >&2; fail "bound: mail for the postmaster of a hosted server name was returned or stored"; }
-docker rm -f "$run-postfix" "$run-dovecot" "$run-loopback" >/dev/null
+docker rm -f "$run-postfix" "$run-dovecot" "$run-slow" "$run-loopback" >/dev/null 2>&1 || true
 docker volume rm "$run-mail" >/dev/null
-echo "PASS bound: the pinned transport renamed every recipient to its mailbox's internal address when it took the message, and the store filed by the recipient's own lists; 2 messages taken for a mailbox while the store was away were returned when the mailbox was gone and another organization's new mailbox had its address (the store refused the identifier), and are in no mailbox; the new holder got only mail sent afterwards; a member's message to another server that failed after the member's mailbox was gone was told to nobody, and not to the new holder of the address, and another member's failure reached that member's mailbox; a hosted address that names no mailbox was returned by the transport without asking the store; the internal form was refused as a recipient, a sender and a sign-in, from outside and from a signed-in member (without the filter: its four lines taken out of main.cf)"
+echo "PASS bound: the pinned transport renamed every recipient to its mailbox's internal address when it took the message, and the store filed by the recipient's own lists; 2 messages taken for a mailbox while the store was away were returned when the mailbox was gone and another organization's new mailbox had its address (the store refused the identifier), and are in no mailbox, and so was one whose delivery was open while the address changed hands; the new holder got only mail sent afterwards; a member's message to another server that failed after the member's mailbox was gone was told to nobody, and not to the new holder of the address, and another member's failure reached that member's mailbox; a hosted address that names no mailbox was returned by the transport without asking the store; the internal form was refused as a recipient, a sender, a sign-in and in a header in every form the transport reads as one, from outside and from a signed-in member (without the filter: its four lines taken out of main.cf)"
 # ---- Limits (PRD 0093, E-21) and excluded sign-in methods (E-19): tests/engine-a/limits.py against the pinned
 # transport and store with the two-organizations revision. The two and the client share one loopback interface and have
 # no other network. As in the bound check, the four lines that name the filter are taken out of main.cf and nothing
@@ -530,7 +577,7 @@ limits limits
 echo "PASS limits: each limit of the rendered revision was exceeded by one at the pinned transport and store, taken up to it and refused after it: $(grep -c '^HOLDS' "$work/limits-limits.txt") judgements for the recipients of a message, the recipients, messages and connections of an address in a minute, the size of a message and the sessions of a member (E-21; the count of sign-ins is tests/engine-a/budget.py)"
 limits methods
 echo "PASS sign-in methods: the pinned transport and store offer PLAIN alone, inside TLS alone, and refuse the $(wc -w <<<"$methods") other methods the store's inventory knows ($(grep -c '^HOLDS' "$work/limits-methods.txt") judgements; E-19)"
-docker rm -f "$run-postfix" "$run-dovecot" "$run-loopback" >/dev/null
+docker rm -f "$run-postfix" "$run-dovecot" "$run-slow" "$run-loopback" >/dev/null 2>&1 || true
 docker volume rm "$run-mail" >/dev/null
 # ---- Lookups: the loss of the resolver against one domain's failed lookup (PRD 0093, Order, step 8, second review).
 # The pinned filter runs alone with the rendered configuration of the two-organization fixture, in a container with
