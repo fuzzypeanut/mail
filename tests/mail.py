@@ -2843,6 +2843,9 @@ UNSET = {"revision": 0, "values": {}}
 HOME = "home@private.test"
 olivia, second = dict(who=other_actor), dict(org="org-second")
 
+# How the administrative Gateway asks for the server's values beside an organization's.
+INHERIT = {"X-FP-Include-Inherited": "server"}
+
 def change(path, values, expected=200, **who):
     """Write to a settings level at its current revision, under a new request ID."""
     revision = api("GET", path, **who)["revision"]
@@ -2873,6 +2876,7 @@ def levels():
     organization's settings are its own."""
     for path in (SERVER, ORGANIZATION):
         assert api("GET", path) == UNSET, "a refused write was stored"
+    assert api("GET", ORGANIZATION, headers=INHERIT) == dict(UNSET, inherited={})
     assert api("GET", ORGANIZATION, **second) == UNSET
     # Olivia manages her organization, not the server, and may not diagnose.
     assert api("GET", ORGANIZATION, **olivia) == UNSET
@@ -2928,8 +2932,15 @@ def levels():
     assert api("PUT", SERVER, dict(first, values={BLOCKED: ["other.test"]}), expected=409) == {"code": "REQUEST_ID_REUSED"}
     assert api("PUT", SERVER, dict(first, requestId=str(uuid4())), expected=409) == {"code": "STALE_REVISION"}
     assert api("GET", SERVER) == saved
+    # Olivia may not read the server level. The server's values that affect her organization are shown to her when the
+    # Gateway asks for them, only on the read and only with the organization's permission on the administrative Gateway.
+    assert api("GET", ORGANIZATION, headers=INHERIT, **olivia) == dict(UNSET, inherited=saved["values"])
+    for other_value in ("", "organization", "Server"):
+        assert api("GET", ORGANIZATION, headers={"X-FP-Include-Inherited": other_value}, **olivia) == UNSET
+    api("GET", SERVER, expected=403, headers=INHERIT, **olivia)
+    assert api("GET", ORGANIZATION, expected=403, headers=INHERIT, **workspace)["code"] == "ACCESS_DENIED"
     # The same request ID is a different request on another route and in another organization.
-    own = api("PUT", ORGANIZATION, dict(revision=0, requestId=request, values={BLOCKED: ["orgblock.test", "both.test"]}))
+    own = api("PUT", ORGANIZATION, dict(revision=0, requestId=request, values={BLOCKED: ["orgblock.test", "both.test"]}), headers=INHERIT)
     assert own == {"revision": 1, "values": {BLOCKED: ["orgblock.test", "both.test"]}}, own
     other = api("PUT", ORGANIZATION, dict(revision=0, requestId=request, values={BLOCKED: ["second.test"], DOMAINS: ["example.test", "private.test"]}), **second)
     assert other == {"revision": 1, "values": {BLOCKED: ["second.test"], DOMAINS: ["example.test", "private.test"]}}, other
@@ -3510,6 +3521,16 @@ def gw_document(body, level):
         and 0 <= body["revision"] <= 9007199254740991 and isinstance(body["values"], dict) \
         and all(setting in fields and gw_layer(fields[setting], value) for setting, value in body["values"].items())
 
+def gw_inherited(body):
+    """An organization read that asked for the server's values (managed_reply): a snapshot and, beside it, values of
+    settings declared at both levels that are neither private nor a reference."""
+    fields = {field["id"]: field for field in declared() if {"server", "organization"} <= set(field["levels"])
+              and field.get("private") is not True and "referenceType" not in field}
+    if not isinstance(body, dict) or not isinstance(body.get("inherited"), dict):
+        return False
+    return gw_document({name: value for name, value in body.items() if name != "inherited"}, "organization") \
+        and all(setting in fields and gw_layer(fields[setting], value) for setting, value in body["inherited"].items())
+
 def gw_conflict(body, level):
     if not isinstance(body, dict):
         return False
@@ -3590,8 +3611,18 @@ def levels_conformance():
                 ("organization", api("GET", ORGANIZATION, **second))]
     for level, body in answers:
         assert gw_document(body, level), (level, body)
-    # (D) The inherited server layers are not built: with the header the organization read is the ordinary snapshot.
-    assert api("GET", ORGANIZATION, headers={"X-FP-Include-Inherited": "server"}) == api("GET", ORGANIZATION)
+    # Platform PRD 0066 S-14: asked for, the server's values stand beside the organization's own, and nothing else does.
+    assert not gw_inherited({"revision": 1, "values": {}}) and not gw_inherited({"revision": 1, "values": {}, "inherited": {MARK: True}})
+    assert not gw_inherited({"revision": 1, "values": {}, "inherited": {RETENTION: {"byResource": {}}}})
+    api("GET", SERVER, expected=403, **second)
+    raw = api("GET", ORGANIZATION, headers=INHERIT, raw=True, **second)
+    seen = json.loads(raw)
+    assert gw_inherited(seen) and seen == dict(api("GET", ORGANIZATION, **second), inherited=api("GET", SERVER)["values"]), seen
+    assert set(seen["inherited"]) == {BLOCKED, DOMAINS, RETENTION, NOTIFY}, seen
+    assert b"conform-organization.test" not in raw and b"org-first" not in raw, raw
+    assert gw_document(api("GET", SERVER, headers=INHERIT), "server")
+    print("PASS an organization administrator without the server permission reads the server's four values beside the organization's own,"
+          " in the shape the Gateway passes on, and nothing of another organization")
     print(f"PASS {len(answers)} answers to reads and writes of the server and organization levels are exactly a revision and the values of settings"
           " declared at that level, each in the shape of its rule")
 
