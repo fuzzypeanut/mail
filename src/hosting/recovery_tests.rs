@@ -354,3 +354,67 @@ async fn a_withdrawal_that_was_not_confirmed_is_owed_at_the_start_and_asked_agai
     recovery.await.expect("the recovery ends when it is told to");
     engine.release_engine();
 }
+
+/// The review of pull request 56 at `0d11766`, point 2: between the commit of a withdrawal of access and the engine's
+/// hold nothing may be able to end the request. A request is dropped right after its commit, or the answer to its
+/// commit is lost, while another change has the turn at the engine: the withdrawal is owed at the engine at that
+/// moment, no program's lease is renewed any more, and the recovery confirms it with nobody asking. A request that
+/// is dropped before its commit, or whose commit was refused, leaves nothing owed once Mail has read that there is no
+/// such withdrawal, and the member keeps the access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_became_of_it() {
+    for kind in ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"] {
+        for (step, committed) in [(Step::Committed, true), (Step::CommitLost, true), (Step::Committing, false)] {
+            let case = format!("{kind}, {step:?}");
+            let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+            let own = organization(&db, "example.test").await;
+            let engine = Arc::new(agents.engine().confined(&[&own.name]));
+            engine.attach(&db);
+            let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+            let (_, mailbox, issued) = hosted(&hosting, &own, "olivia").await;
+            let user = format!("olivia@{}", own.domain);
+            tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+            until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+            // A mailbox is removed only when its credential is revoked: the member's sign-in is gone before.
+            let removal = kind == "a mailbox removed";
+            if removal {
+                assert_eq!(hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(true));
+                until("every lease is renewed after the revocation", Duration::from_secs(15), || renewed(&engine)).await;
+            }
+            agents.open(&user, 1);
+
+            // Another change has the turn at the engine, for as long as the test wants.
+            let turn = SETTLING.lock().await;
+            hosting.breaking(Some(step));
+            let request = async { match kind {
+                "a credential revoked" => hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.map(|_| ()),
+                "a mailbox disabled" => hosting.mailbox_disable(&own.who, mailbox.0).await.map(|_| ()),
+                "a mailbox removed" => hosting.mailbox_remove(&own.who, mailbox.0).await.map(|_| ()),
+                _ => hosting.domain_disable(&own.who, &own.domain).await.map(|_| ()),
+            } };
+            // The client goes away: the request is dropped where it stands.
+            let answered = tokio::time::timeout(Duration::from_secs(2), request).await;
+            let interrupted = Instant::now();
+            hosting.breaking(None);
+            match step { Step::CommitLost => assert_eq!(answered, Ok(Err(because(Refusal::Unavailable))), "{case}"), _ => assert!(answered.is_err(), "{case}: the request was not dropped") }
+            assert_eq!(engine.leases().withdrawals_owed, 1, "{case}: the withdrawal is not owed at the engine when its request ends");
+
+            // The turn is still not free: nothing is renewed, so the programs stop at the end of their leases.
+            tokio::time::sleep(Duration::from_millis(crate::engine::a::wire::LEASE_MS + 600)).await;
+            assert_eq!(done_since(&agents, "renew", interrupted), 0, "{case}: a lease was renewed while what became of the withdrawal was not known");
+            assert!(!agents.signs_in(&user) && agents.sessions(&user) == 0, "{case}: the store serves the member after its lease");
+            drop(turn);
+
+            // Nobody asks for anything: the recovery reads what became of it.
+            let pauses = Pauses { first: Duration::from_millis(200), most: Duration::from_secs(1), idle: Duration::from_secs(1) };
+            let began = Instant::now();
+            tokio::time::timeout(Duration::from_secs(30), hosting.recovering_for(&own.name, pauses, |_| engine.leases().withdrawals_owed == 0)).await.unwrap_or_else(|_| panic!("{case}: still owed after {:?}", began.elapsed()));
+            until("the engine takes work again", Duration::from_secs(15), || renewed(&engine)).await;
+            assert_eq!(agents.signs_in(&user), !committed && !removal, "{case}: whether the member still signs in");
+            assert_eq!(hosting.mailboxes(&own.who).await.unwrap().is_empty(), committed && removal, "{case}: whether the mailbox is there");
+            assert!(intents(&db, &own.name).await.iter().all(|intent| intent.2 != "pending"), "{case}");
+            engine.release_engine();
+        }
+    }
+}
