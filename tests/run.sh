@@ -253,7 +253,7 @@ chmod 0777 "$root/dovecot-exchange"
 # The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
 # accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
 docker stop "$project-mail" >/dev/null
-hosting_ran 40 hosting -- --ignored --skip pinned_dovecot --skip over_http
+hosting_ran 41 hosting -- --ignored --skip pinned_dovecot --skip over_http
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
 engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
