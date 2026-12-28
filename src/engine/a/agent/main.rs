@@ -1191,7 +1191,7 @@ impl Queued {
     fn work(request: &Request, busy: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Result<Queued, Why>> {
         if !matches!(request, Request::Queue {} | Request::Held {} | Request::Release { .. }) { return None }
         // Those that wait here hold a place for a connection each. The renewals always find one.
-        let Some(_place) = Place::take(busy, QUEUE_WORK_MOST) else { log("a request about the queue was refused: others are waiting for theirs"); return Some(Err(Why::Failed)) };
+        let Some(_place) = Place::take(busy, QUEUE_WORK_MOST) else { log("a request about the queue was refused: others are waiting for theirs"); return Some(Err(Why::Busy)) };
         let _one = QUEUE_TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         Some(match request {
             Request::Queue {} => fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| Queued::Count(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed),
@@ -1661,7 +1661,7 @@ mod tests {
         assert_eq!(agent.answer_at(Request::Queue {}, Some(Beside::Queue(Ok(Queued::Count(20_000)))), monotonic_ms()).queued, Some(20_000));
         // As many as may wait do; one more is refused at once, and connections are left for the renewals.
         let waiting: Vec<Place> = (0..QUEUE_WORK_MOST).map(|_| Place::take(&busy, QUEUE_WORK_MOST).expect("a place")).collect();
-        assert_eq!(Queued::work(&Request::Held {}, &busy), Some(Err(Why::Failed)));
+        for request in [Request::Held {}, Request::Release { review: String::new() }] { assert_eq!(Queued::work(&request, &busy), Some(Err(Why::Busy)), "{request:?}") }
         drop(waiting);
         assert!(QUEUE_WORK_MOST + 2 < CONNECTIONS_MOST && busy.load(Ordering::SeqCst) == 0);
         assert_eq!(Queued::work(&Request::Report {}, &busy), None);

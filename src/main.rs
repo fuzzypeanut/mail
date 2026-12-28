@@ -112,6 +112,7 @@ impl Fault {
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
+            Unavailable => Fault(StatusCode::BAD_GATEWAY, "SERVER_UNAVAILABLE", "The mail server is not available at the moment."),
             Disabled => Fault(StatusCode::CONFLICT, "ACCOUNT_DISABLED", "This mailbox is disabled."),
         }
     }

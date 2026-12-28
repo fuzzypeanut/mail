@@ -60,7 +60,7 @@ pub enum Outcome {
 }
 
 fn classify(error: &lettre::transport::smtp::Error) -> Failure {
-    if error.is_timeout() { Failure::Timeout } else if error.is_tls() { Failure::Tls } else { Failure::Protocol }
+    if error.is_timeout() { Failure::Timeout } else if error.is_tls() { Failure::Tls } else if error.status().is_some_and(|code| u16::from(code) == 421) { Failure::Unavailable } else { Failure::Protocol }
 }
 
 pub async fn connect(policy: &Policy, login: &Login<'_>) -> Result<AsyncSmtpConnection, Failure> {
@@ -134,5 +134,35 @@ pub async fn submit<F: Future<Output = bool>>(connection: &mut AsyncSmtpConnecti
         // A transient reply after the terminator is still an explicit refusal.
         Ok(Err(error)) if error.is_transient() => Outcome::Retry("MESSAGE_DEFERRED"),
         Ok(Err(_)) | Err(_) => Outcome::Ambiguous,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// The failure of a client that says EHLO and signs in at a server with these answers.
+    async fn failure(answers: &'static [&'static str]) -> Failure {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            for answer in answers {
+                stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+                let _ = stream.read_line(&mut String::new()).await;
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut connection = match AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &ClientId::Domain("localhost".into())).await { Ok(connection) => connection, Err(error) => return classify(&error) };
+        classify(&connection.auth(&[Mechanism::Plain], &Credentials::new("a".into(), "b".into())).await.expect_err("the sign-in is refused"))
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_available_is_told_from_one_that_answers_wrongly() {
+        assert_eq!(failure(&["421 4.3.2 Not now\r\n"]).await, Failure::Unavailable);
+        assert_eq!(failure(&["220 ready\r\n", "250-hello\r\n250 AUTH PLAIN\r\n", "421 4.4.2 Too slow\r\n"]).await, Failure::Unavailable);
+        assert_eq!(failure(&["220 ready\r\n", "250-hello\r\n250 AUTH PLAIN\r\n", "454 4.7.0 Not now\r\n"]).await, Failure::Protocol);
+        assert_eq!(failure(&["nonsense\r\n"]).await, Failure::Protocol);
     }
 }

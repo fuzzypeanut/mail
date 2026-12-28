@@ -3209,7 +3209,9 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     assert_eq!(hosting.mailbox_restore(&who, mailbox).await, Err(because(Refusal::Unavailable)));
     hosting.breaking(None);
     double.arrange(crate::engine::double::Condition::Unreachable, true);
-    assert_eq!(code(&route(ROUTES[0], Some(as_olivia()), mailbox).await), refused(503, "HOSTING_CHANGE_WAITS"), "connected while the restoration waits");
+    let waits = route(ROUTES[0], Some(as_olivia()), mailbox).await;
+    assert_eq!(code(&waits), refused(503, "HOSTING_CHANGE_WAITS"), "connected while the restoration waits");
+    assert!(waits.1["message"].as_str().is_some_and(|message| message.contains("was not connected") && message.contains("engine can be reached")), "{waits:?}");
     // The first request that finds the restoration marks it as one the engine may have heard of (`asking`). That is a mark
     // on the older change; the disabling itself writes nothing, which a request after it shows whole.
     let before = snapshot(&db, "org-first").await;

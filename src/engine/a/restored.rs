@@ -52,6 +52,8 @@ pub enum NotReleased {
     Changed,
     /// The engine or Mail's database did not answer before the release was asked for. Nothing was released.
     Unavailable,
+    /// The transport's agent had too many requests about the queue and did not begin this one. Nothing was released.
+    Busy,
     /// The release was asked for and its result is not known or could not be recorded: some or all may be released.
     Unknown,
 }
@@ -116,11 +118,12 @@ impl EngineA {
         } };
         audit("intent").await.map_err(|_| NotReleased::Unavailable)?;
         let answer = self.binding.ask(Program::Postfix, &Request::Release { review: review.to_owned() }, WAIT).await;
-        // Only the agent's own word that the queue was another one says that nothing was released. A failure may have
+        // Only the agent's own word that the queue was another one, or that it did not begin, says that nothing was released. A failure may have
         // come after a part of them, and no answer after all of them. The list says, and nothing is released twice.
         let (outcome, result) = match answer.map(|answer| answer.refused) {
             Some(None) => ("success", Ok(())),
             Some(Some(wire::Why::NotReviewed)) => ("refused", Err(NotReleased::Changed)),
+            Some(Some(wire::Why::Busy)) => ("refused", Err(NotReleased::Busy)),
             _ => ("unknown", Err(NotReleased::Unknown)),
         };
         let recorded = audit(outcome).await;
