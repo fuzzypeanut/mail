@@ -42,10 +42,14 @@ const TAIL: usize = 1024;
 
 /// A sender's domain in the form of an entry, or the end of one that is too long to be a domain (false).
 fn ascii(host: &str) -> Option<(String, bool)> {
-    // Characters that IDNA drops. Without them the end of the name can't be pushed out of the part that is looked at.
-    let host: Vec<char> = host.chars().filter(|c| !matches!(c, '\u{ad}' | '\u{34f}' | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{2060}' | '\u{2064}' | '\u{feff}'
+    // Characters that IDNA drops, or refuses and nobody sees. Without them the end of the name can't be pushed out of the
+    // part that is looked at.
+    let mut host: Vec<char> = host.chars().filter(|c| !matches!(c, '\u{ad}' | '\u{34f}' | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')).collect();
     const DOTS: [char; 4] = ['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
+    // The two joiners are part of some valid names, so they only go if the name isn't valid.
+    const JOINERS: [char; 2] = ['\u{200c}', '\u{200d}'];
+    if host.len() > TAIL { host.retain(|c| !JOINERS.contains(c)) }
     let (host, whole) = if host.len() <= TAIL { (host.iter().collect::<String>(), true) } else {
         let tail = &host[host.len() - TAIL..];
         (tail[tail.iter().position(|c| DOTS.contains(c))? + 1..].iter().collect(), false)
@@ -53,7 +57,7 @@ fn ascii(host: &str) -> Option<(String, bool)> {
     // A sender can write anything in From. If the domain as a whole is not valid, its labels are converted one by one, so
     // that an invalid name below a blocked domain still belongs to it.
     let host = idna::domain_to_ascii(&host).unwrap_or_else(|_| host.split(DOTS)
-        .map(|label| idna::domain_to_ascii(label).unwrap_or_else(|_| label.to_lowercase())).collect::<Vec<_>>().join("."));
+        .map(|label| idna::domain_to_ascii(label).or_else(|_| idna::domain_to_ascii(&label.replace(JOINERS, ""))).unwrap_or_else(|_| label.to_lowercase())).collect::<Vec<_>>().join("."));
     // IDNA also maps full-width forms of characters that can't be in a domain.
     Some((host.trim_end_matches(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric()).to_owned(), whole))
 }
@@ -260,6 +264,9 @@ mod tests {
             ("spammer.com", "a@spammer.com>"), ("spammer.com", "a@spammer.com;"), ("a@spammer.com", "[a@spammer.com]"), ("spammer.com", "a@spammer.com> x"),
             ("spammer.com", "a@spammer.com\u{bb}"), ("spammer.com", "a@spammer.com\u{ff1e}"), ("spammer.com", "a@bad!name.spammer.com"), ("spammer.com", "a@spam\u{ad}mer.com"),
             ("a@spammer.com", "\"a\"@spammer.com"), ("\"a\"@spammer.com", "\"a\"@spammer.com"), ("spammer.com", "a@spammer.com b@example.com"),
+            // Characters that nobody sees in the domain, or that look like an @.
+            ("spammer.com", "a@spam\u{200c}mer.com"), ("spammer.com", "a@\u{200d}spammer.com"), ("spammer.com", "a@spam\u{202e}mer.com"), ("spammer.com", "a@spammer.com\u{200f}"),
+            ("a@spammer.com", "a\u{ff20}spammer.com"), ("spammer.com", "@spammer.com"), ("spammer.com", "a@b c.spammer.com"), ("spammer.com", "\"a\\\"@\"mail.spammer.com"), ("spammer.com", "a@example.com x.spammer.com"), ("spammer.com", "a@@spammer.com"), ("spammer.com", "x:@spammer.com"),
         ] { assert!(blocks(value, sender), "{value} must match {sender}") }
         for (value, sender) in [
             ("spammer.com", "a@notspammer.com"), ("spammer.com", "a@spammer.com.example"), ("spammer.com", "spammer.com@example.com"),
@@ -268,7 +275,7 @@ mod tests {
             ("bücher.example", "a@bucher.example"), ("bücher.example", "a@xn--a.notbücher.example"), ("spammer.com", "a@xn--a.spammer.com\u{3002}example"),
             // An @ or a name in a quoted local part belongs to somebody at another domain.
             ("spammer.com", "\"a@spammer.com\"@example.com"), ("a@spammer.com", "\"a@spammer.com\"@example.com"), ("a@spammer.com", "\"b a\"@spammer.com"),
-            ("spammer.com", "a@spammer.computer"), ("spammer.com", "a@not spammer.com"), ("a@spammer.com", "b.a@spammer.com"),
+            ("spammer.com", "a@spammer.computer"), ("spammer.com", "a@not spammer.com"), ("spammer.com", "a\u{ff20}spammer.com@example.com"), ("a@spammer.com", "b.a@spammer.com"),
             ("spammer.com", "a@notspammer\u{3002}com"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
         ] { assert!(!blocks(value, sender), "{value} must not match {sender}") }
     }
@@ -281,6 +288,43 @@ mod tests {
             assert!(blocks("spammer.com", &sender), "{}", sender.len());
         }
         assert!(!blocks("spammer.com", &format!("a@{}notspammer.com", long(5_000, "x."))));
+    }
+
+    /// How senders were read before (623837d): the address of every author, up to 254 characters, from its last @.
+    fn blocked_before(raw: &[u8], domain: &str) -> bool {
+        let Some(message) = crate::mime::parser().parse_headers(raw) else { return false };
+        message.headers().all(mail_parser::HeaderName::From).filter_map(|header| header.value().as_address())
+            .flat_map(|list| list.mailboxes().filter_map(|m| m.address().map(|a| crate::mime::clean_line(a, 254))).collect::<Vec<_>>())
+            .any(|address| address.rsplit_once('@').is_some_and(|(_, host)| {
+                let host = idna::domain_to_ascii(host).unwrap_or_else(|_| host.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+                    .map(|label| idna::domain_to_ascii(label).unwrap_or_else(|_| label.to_lowercase())).collect::<Vec<_>>().join("."));
+                let host = host.trim_end_matches('.');
+                host == domain || host.ends_with(&format!(".{domain}"))
+            }))
+    }
+
+    /// Reading more forms of an address must not lose one: whatever was blocked before is blocked.
+    #[test]
+    fn every_sender_that_was_blocked_before_is_blocked() {
+        let names = ["", "Bob ", "\"Bob\" ", "=?utf-8?q?Bob?= ", "\"b@example.com\" ", "Bob, ", "(c) ", "Team: ", "a@example.com, ", "a@example.com ", "\"open ", "(open "];
+        let opens = ["", "<", "<<", "<("];
+        let locals = ["a", "", "a@", "a@ ", "@", "a@b", "x:", ":", "[]", "\"\"", "\"a b\"", "\"a@b.example\"", "\"a\\\"", "=?utf-8?q?a?=", "=?utf-8?q?a=40b?=", "é", "a(c)", "(", ")", ">", "'", "a,", "a;", "a b", ".", "\\",
+            "@r.example:a", "@spammer.com:a", "a\u{ff20}b.example", "a@b.example@"];
+        let ats = ["@", " @", "@ ", "@\r\n ", "@(c)", "@(", "@.", "@!", "@[", "@\"", "@@", "@\u{200d}"];
+        let hosts = ["spammer.com", "SPAMMER.com.", "mail.spammer.com", "bad!x.spammer.com", "x_y.spammer\u{3002}com", "b c.spammer.com"];
+        let ends = ["", ">", ">>", ";>", " >", "@>", "]", ":", " x>", "> x", "> (c)", ", b@example.com", "(", "\"", "'"];
+        let lists = Lists::new(vec!["spammer.com".into()], vec![], vec![]);
+        let (mut before, mut lost) = (0, Vec::new());
+        for name in names { for open in opens { for local in locals { for at in ats { for host in hosts { for end in ends {
+            let raw = format!("From: {name}{open}{local}{at}{host}{end}\r\nTo: d@example.com\r\n\r\n");
+            if !blocked_before(raw.as_bytes(), "spammer.com") { continue }
+            before += 1;
+            let found = crate::mime::senders(raw.as_bytes());
+            let stored = crate::mime::summarize(raw.as_bytes()).from.address;
+            if lists.blocking(found.iter().map(String::as_str)).is_empty() || !stored.contains('@') { lost.push(format!("{raw:?} {found:?} {stored:?}")) }
+        } } } } } }
+        println!("MEASURE {before} generated senders were blocked before, {} of them are not now", lost.len());
+        assert!(before > 50_000 && lost.is_empty(), "{before} {} {:#?}", lost.len(), lost.iter().step_by(lost.len() / 60 + 1).collect::<Vec<_>>());
     }
 
     #[test]

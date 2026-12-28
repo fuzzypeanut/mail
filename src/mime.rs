@@ -75,31 +75,44 @@ pub fn senders(raw: &[u8]) -> Vec<String> {
     parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
 }
 
+/// An @, or a character that is shown as one.
+fn is_at(c: char) -> bool { matches!(c, '@' | '\u{ff20}' | '\u{fe6b}') }
+
 /// Name and address text of every author. The parser reads each field as it is and, if it has comments or white space
 /// around an @, once more without them: a@, folded before the domain, is otherwise an address without a domain. An author
 /// with no address, whose name holds an @, is that name: a client shows it as the sender. A name beside an address is
-/// only a name, whatever it says.
+/// only a name, whatever it says. No text with an @ is dropped: if a field gives no address, the field itself is one more.
 fn authors(message: &Message<'_>) -> Vec<(String, String)> {
-    fn read(message: &Message<'_>) -> Vec<(String, String)> {
-        message.headers().all(mail_parser::HeaderName::From).filter_map(|header| header.value().as_address())
-            .flat_map(|list| list.mailboxes().filter_map(|m| {
-                let name = m.name().unwrap_or_default();
-                let text = m.address().filter(|a| !a.trim().is_empty()).or_else(|| name.contains('@').then_some(name))?;
-                Some((name.to_owned(), text.to_owned()))
-            }).collect::<Vec<_>>()).collect()
+    fn read(list: Option<mail_parser::AddressList<'_>>) -> Vec<(String, String)> {
+        list.map(|list| list.mailboxes().filter_map(|m| {
+            let name = m.name().unwrap_or_default();
+            let text = m.address().filter(|a| !a.trim().is_empty()).or_else(|| name.contains(is_at).then_some(name))?;
+            Some((name.to_owned(), text.to_owned()))
+        }).collect()).unwrap_or_default()
     }
-    let mut found = read(message);
-    let relaxed: String = message.headers().all(mail_parser::HeaderName::From)
-        .filter_map(|header| relaxed(&String::from_utf8_lossy(header.raw_value()))).map(|value| format!("From: {value}\r\n")).collect();
-    if !relaxed.is_empty() && let Some(message) = parser().parse_headers(format!("{relaxed}\r\n").as_bytes()) {
-        let mut again = read(&message);
-        if found.iter().any(|(_, text)| text.contains('@') && addresses(text).is_empty()) { std::mem::swap(&mut found, &mut again) }
-        found.append(&mut again);
+    let readable = |found: &[(String, String)]| found.iter().any(|(_, text)| !addresses(text).is_empty());
+    let mut found = Vec::new();
+    for header in message.headers().all(mail_parser::HeaderName::From) {
+        let raw = String::from_utf8_lossy(header.raw_value());
+        let mut here = read(header.value().as_address());
+        let relaxed = relaxed(&raw);
+        if let Some(value) = &relaxed && let Some(message) = parser().parse_headers(format!("From: {value}\r\n\r\n").as_bytes()) {
+            let mut again = read(message.from());
+            if here.iter().any(|(_, text)| text.contains('@') && addresses(text).iter().all(|s| s.local.is_empty())) { std::mem::swap(&mut here, &mut again) }
+            here.append(&mut again);
+        }
+        if raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
+        found.append(&mut here);
     }
-    let mut seen = std::collections::HashSet::new();
+    // Each once. A domain alone says nothing more than an address in it.
+    let read: Vec<Vec<Sender>> = found.iter().map(|(_, text)| addresses(text)).collect();
+    let whole: std::collections::HashSet<&str> = read.iter().flatten().filter(|s| !s.local.is_empty()).map(|s| s.host.as_str()).collect();
+    let (mut seen, mut unread, mut at) = (std::collections::HashSet::new(), std::collections::HashSet::new(), 0);
     found.retain(|(_, text)| {
-        let read = addresses(text);
-        if read.is_empty() { !text.contains('@') } else { seen.insert(read) }
+        let read = &read[at];
+        at += 1;
+        if read.is_empty() { return unread.insert(text.clone()) }
+        !read.iter().all(|s| s.local.is_empty() && whole.contains(s.host.as_str())) && seen.insert(read.clone())
     });
     found
 }
@@ -122,7 +135,8 @@ fn closed(text: &[char], start: usize) -> Option<usize> {
 }
 
 /// A From field without its comments and without white space around an @, both outside quoted strings. None if it has
-/// neither. A quoted string or comment that is not closed is ordinary text, and is looked for only once.
+/// neither. A quoted string or comment that is not closed is ordinary text, and is looked for only once; the parenthesis of
+/// such a comment right after an @ is left out, because the domain follows it.
 fn relaxed(value: &str) -> Option<String> {
     let text: Vec<char> = value.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
     let (mut out, mut space, mut changed, mut at) = (String::new(), false, false, 0);
@@ -133,7 +147,9 @@ fn relaxed(value: &str) -> Option<String> {
             '(' if comments => { let end = closed(&text, at); comments = end.is_some(); end }
             _ => None,
         };
-        if c.is_whitespace() || (c == '(' && end.is_some()) {
+        if c == '(' && end.is_none() && out.ends_with('@') {
+            changed = true;
+        } else if c.is_whitespace() || (c == '(' && end.is_some()) {
             (space, changed) = (true, changed || c == '(');
         } else {
             if std::mem::take(&mut space) {
@@ -150,6 +166,7 @@ fn relaxed(value: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Sender {
     /// Without quotation marks if they were not needed, and without what can stand before an address, such as < or mailto:.
+    /// Empty if there is none or it can't be read: the domain counts all the same.
     pub local: String,
     pub quoted: bool,
     /// Up to the first character that can't be in a domain.
@@ -163,12 +180,20 @@ fn in_host(c: char) -> bool { c.is_ascii_alphanumeric() || matches!(c, '-' | '_'
 /// The addresses in the text of one author (or in what an administrator entered). Usually one. A sender can write
 /// anything, so this reads what a person would see: white space around the @ and around the dots of the domain does not
 /// count, and more than one address in the text are all read. An @ in a quoted string separates nothing. The work grows
-/// only with the length of the text.
+/// only with the length of the text. If it has no @, a character that is shown as one is read as one, and if every @ is
+/// in a quoted string, the quotation marks are ordinary characters.
 pub fn addresses(text: &str) -> Vec<Sender> {
-    let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
-    // The words, each a list of (character, inside a quoted string).
+    let found = read_addresses(text, true);
+    if found.is_empty() && text.contains('"') { read_addresses(text, false) } else { found }
+}
+
+fn read_addresses(text: &str, quotes: bool) -> Vec<Sender> {
+    let real = text.contains('@');
+    let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).map(|c| if !real && is_at(c) { '@' } else { c }).collect();
+    // The words, each a list of (character, inside a quoted string), and which of them start after a comma or semicolon.
     let mut words: Vec<Vec<(char, bool)>> = vec![Vec::new()];
-    let (mut at, mut quotes, mut host) = (0, true, false);
+    let mut starts = std::collections::HashSet::new();
+    let (mut at, mut quotes, mut host) = (0, quotes, false);
     while let Some(&c) = text.get(at) {
         let word = words.last_mut().expect("a word");
         if c == '"' && quotes {
@@ -188,21 +213,30 @@ pub fn addresses(text: &str) -> Vec<Sender> {
             if !joined { words.push(Vec::new()); host = false }
             continue;
         }
-        if matches!(c, ',' | ';') { words.push(Vec::new()); host = false } else { word.push((c, false)); host |= c == '@' }
+        if matches!(c, ',' | ';') { starts.insert(words.len()); words.push(Vec::new()); host = false } else { word.push((c, false)); host |= c == '@' }
         at += 1;
     }
     let mut found = Vec::new();
-    for word in words {
+    for (index, word) in words.iter().enumerate() {
         let parts: Vec<&[(char, bool)]> = word.split(|c| *c == ('@', false)).collect();
-        found.extend(parts.windows(2).filter_map(|pair| sender(pair[0], pair[1])));
+        // The hosts of a source route (@relay.example:a@b.example) are not authors.
+        found.extend(parts.windows(2).enumerate().filter_map(|(at, pair)| {
+            // White space can't be in a domain either: the words that follow, up to the next address, are part of what was written.
+            let rest: String = if at + 2 < parts.len() { String::new() } else {
+                words[index + 1..].iter().enumerate().take_while(|(n, word)| !starts.contains(&(index + 1 + n)) && !word.contains(&('@', false)))
+                    .flat_map(|(_, word)| std::iter::once(' ').chain(word.iter().map(|c| c.0))).collect()
+            };
+            sender(pair[0], pair[1], &rest)
+            .filter(|s| !s.local.is_empty() || at + 2 == parts.len() || !pair[1].contains(&(':', false)))
+        }));
     }
     found
 }
 
-fn sender(local: &[(char, bool)], host: &[(char, bool)]) -> Option<Sender> {
+fn sender(local: &[(char, bool)], host: &[(char, bool)], rest: &str) -> Option<Sender> {
     let local = &local[local.iter().rposition(|c| *c == (':', false)).map_or(0, |at| at + 1)..];
-    let mut local = &local[local.iter().position(|c| c.1 || !matches!(c.0, '<' | '>' | '(' | ')' | '[' | ']' | '"'))?..];
-    let host: String = host.iter().map(|c| c.0).skip_while(|c| !in_host(*c) || *c == '.').collect();
+    let mut local = &local[local.iter().position(|c| c.1 || !matches!(c.0, '<' | '>' | '(' | ')' | '[' | ']' | '"')).unwrap_or(local.len())..];
+    let host: String = host.iter().map(|c| c.0).chain(rest.chars()).skip_while(|c| !in_host(*c) || *c == '.').collect();
     let end = host.find(|c| !in_host(c)).unwrap_or(host.len());
     if host[end..].starts_with('\'') && let [('\'', false), rest @ ..] = local && !rest.is_empty() { local = rest }
     let name = host[..end].trim_end_matches('.');
@@ -219,7 +253,8 @@ fn sender(local: &[(char, bool)], host: &[(char, bool)]) -> Option<Sender> {
 /// The first address in the text of an author, as it is stored, shown and compared by rules, in at most 254 characters.
 /// If it is longer, the local part is shortened and never the domain, which is what a rule or a person looks for.
 pub fn first_address(text: &str) -> Option<String> {
-    let first = addresses(text).into_iter().next()?;
+    let found = addresses(text);
+    let first = found.iter().find(|s| !s.local.is_empty()).or_else(|| found.first())?;
     let host = clean_line(&first.host, 252);
     let local = clean_line(&first.local, 253 - host.chars().count());
     Some(format!("{local}@{host}"))
@@ -512,6 +547,13 @@ mod tests {
             // The only address is in the name, which is what a client shows.
             "\"a@b.example\"", "=?utf-8?q?a=40b.example?=", "<=?utf-8?q?a=40b.example?=>", "\"open <a@b.example>", "(open <a@b.example>"] {
             assert_eq!(read(field), (vec!["a@b.example".to_owned()], "a@b.example".to_owned()), "{field:?}");
+        }
+        // Without a local part that can be read, the domain still counts, and is stored for rules.
+        for field in ["Bob <a@@b.example>", "a@@b.example", "Bob <a@@@b.example>", "Bob <a@ @b.example>", "Bob <@b.example>", "@b.example", "Bob <x:@b.example>", "Bob <:@b.example>",
+            "Bob <[]@b.example>", "Bob <(@b.example>", "Bob <>@b.example>", "Bob <=?utf-8?q?a?=@b.example>", "=?utf-8?q?a?=@b.example", "=?utf-8?q?Bob?= <=?utf-8?q?a?=@b.example>",
+            "Bob <a@!b.example>", "Bob <a@b.example@>", "a@b.example:", "Bob <a@(b.example>", "a@(b.example", "Bob <a\u{ff20}b.example>", "a\u{fe6b}b.example"] {
+            let (found, first) = read(field);
+            assert!(!found.is_empty() && found.iter().all(|s| s.ends_with("@b.example")) && first.ends_with("@b.example"), "{field:?}: {found:?} {first:?}");
         }
         // More than one address where one belongs: each is read.
         for field in ["<a@b.example c@d.example>", "<a@b.example, c@d.example>", "a@b.example; c@d.example", "<a@b.example. c@d.example>", "<a@b.example@d.example>"] {

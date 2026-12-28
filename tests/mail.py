@@ -2415,15 +2415,16 @@ def blocking():
                 ("URGENT author 101", [",\r\n ".join([f"a{n}@notspam.test" for n in range(100)] + ["x@spam.test"])]),
                 ("URGENT hundred authors", [",\r\n ".join(f"a{n}@notspam.test" for n in range(101))]),
                 # A From address written so that a simple comparison misses it: too long, with white space, with characters after it.
-                ("Long local part", [f"Spam <{'l' * 243}@spam.test>"]), ("Space before the domain", ["Spam <x@ spam.test>"]),
+                ("Long local part", [f"Spam <{'l' * 300}@spam.test>"]), ("Space before the domain", ["Spam <x@ spam.test>"]),
                 ("Space around the at", ["Carol Example <carol @ example.test>"]), ("Folded address", ["x@\r\n spam.test"]),
                 ("Trailing bracket", ["x@spam.test>"]), ("Trailing semicolon", ["Spam <x@spam.test;>"]), ("Square brackets", ["[x@spam.test]"]),
+                ("Two ats", ["Spam <x@@spam.test>"]), ("No local part", ["Spam <@spam.test>"]),
                 ("Quoted at", ['Fine <"x@spam.test"@notspam.test>'])]
     for subject, senders in arrivals:
         submit_raw(raw_message(subject, senders), "alice@example.test")
     submit_raw(reply_from("Spam <x@spam.test>", "Accepted: blocked planning", "alice@example.test", "blocked-moved@example.test"), "alice@example.test")
     blocked = {"Blocked domain", "Blocked address", "URGENT blocked", "Two authors", "Second From", "Accepted: blocked planning", "URGENT author 101",
-               "Long local part", "Space before the domain", "Space around the at", "Folded address", "Trailing bracket", "Trailing semicolon", "Square brackets"}
+               "Long local part", "Space before the domain", "Space around the at", "Folded address", "Trailing bracket", "Trailing semicolon", "Square brackets", "Two ats", "No local part"}
     kept = {"Quoted at", "URGENT allowed", "Delegate block", "Before the block", "URGENT hundred authors"}
     wait(lambda: on_server("alice", blocked | kept), "the messages at the server")
     settled(account)
