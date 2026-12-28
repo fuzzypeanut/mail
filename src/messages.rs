@@ -1,6 +1,6 @@
 //! Message listing, search, reading, attachments and server-side message operations.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}};
 use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -189,23 +189,105 @@ async fn blocked_by(app: &App, who: &Actor, account: Uuid, raw: &[u8]) -> Result
     Ok(crate::blocking::shown(&lists.blocking(mime::senders(raw).iter().map(String::as_str)), owner == who.id))
 }
 
+/// The most raw content one conversation request reads to compare copies. What is beyond it is not known to be a copy.
+const COMPARED: i64 = 64 * 1024 * 1024;
+/// Digests of messages whose content is cached. A message's content never changes under its ID.
+static DIGESTS: Mutex<BTreeMap<Uuid, Option<[u8; 32]>>> = Mutex::new(BTreeMap::new());
+
+/// What is known of the content of these messages (`mime::digest`). A message whose content is not cached has no entry:
+/// it was not downloaded yet, is large and was never opened, or is older than the retention period.
+async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fault> {
+    let mut found = BTreeMap::new();
+    if ids.is_empty() { return Ok(found) }
+    let cached: Vec<(Uuid, i32)> = sqlx::query_as("SELECT message_id, octet_length(raw) FROM message_body WHERE message_id = ANY($1) ORDER BY 2, 1")
+        .bind(ids).fetch_all(&app.db).await?;
+    let mut left = COMPARED;
+    for (id, size) in cached {
+        let known = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?.get(&id).copied();
+        let digest = match known {
+            Some(digest) => digest,
+            None => {
+                left -= size as i64;
+                if left < 0 { break }
+                let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>("SELECT raw FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await? else { continue };
+                let digest = tokio::task::spawn_blocking(move || mime::digest(&raw)).await.map_err(|_| crate::UNAVAILABLE)?;
+                let mut kept = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?;
+                if kept.len() >= 50_000 { kept.clear() }
+                kept.insert(id, digest);
+                digest
+            }
+        };
+        if let Some(digest) = digest { found.insert(id, digest); }
+    }
+    Ok(found)
+}
+
+/// A message of a conversation, as far as finding its copies needs it.
+struct Copy<'a> { id: Uuid, folder: Uuid, role: Option<&'a str>, message_id: Option<&'a str> }
+
+/// For each message that is shown, the other copies it stands for, by index. Copies are in different folders and have the same
+/// Message-ID and the same content. The sender chooses the Message-ID, the date and the subject, so without the content a
+/// message could hide another one: if it is not known, each is shown. The first message is the opened one and always shown;
+/// otherwise a received copy is preferred to the one in Sent. A message in Trash or Junk does not stand for one elsewhere.
+fn merged(messages: &[Copy<'_>], content: &BTreeMap<Uuid, [u8; 32]>) -> Vec<(usize, Vec<usize>)> {
+    let rank = |index: usize| match messages[index].role {
+        _ if index == 0 => 0,
+        Some("inbox") => 1,
+        None | Some("archive") => 2,
+        Some("sent") => 4,
+        Some("drafts") => 5,
+        _ => 3,
+    };
+    let mut order: Vec<usize> = (0..messages.len()).collect();
+    order.sort_by_key(|index| (rank(*index), *index));
+    let mut shown: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut by_content: BTreeMap<(&str, &[u8; 32]), Vec<usize>> = BTreeMap::new();
+    for index in order {
+        let message = &messages[index];
+        let removed = matches!(message.role, Some("trash" | "junk"));
+        if let (Some(id), Some(digest), false) = (message.message_id, content.get(&message.id), removed) {
+            let same = by_content.entry((id, digest)).or_default();
+            if let Some(place) = same.iter().copied().find(|place| {
+                let (first, copies) = &shown[*place];
+                messages[*first].folder != message.folder && copies.iter().all(|copy| messages[*copy].folder != message.folder)
+            }) {
+                shown[place].1.push(index);
+                continue;
+            }
+            same.push(shown.len());
+        }
+        shown.push((index, Vec::new()));
+    }
+    shown
+}
+
 pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
-    let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {ITEM} FROM message m JOIN folder f ON f.id=m.folder_id"));
+    let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {ITEM}, m.message_id FROM message m JOIN folder f ON f.id=m.folder_id"));
     scope(&mut query, &who);
     query.push(" JOIN message seed ON seed.account_id=m.account_id AND seed.thread_key=m.thread_key WHERE seed.id=").push_bind(target.id)
         .push(" AND (coalesce(f.role,'') NOT IN ('trash','junk') OR m.id=seed.id) AND NOT m.blocked ORDER BY m.id<>seed.id, m.sent_at, m.id LIMIT 200");
-    let mut rows = query.build().fetch_all(&app.db).await?;
+    let rows = query.build().fetch_all(&app.db).await?;
     if rows.is_empty() { return Err(MISSING) }
-    // The same message can appear in several folders (for example Inbox and All Mail); show it once. The opened copy comes
-    // first here, so that it is the one that stays: the reader expands it by its id.
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|row| {
-        let i = item(row);
-        seen.insert(format!("{}|{}|{}", i["sentAt"], i["from"]["address"], i["subject"]))
-    });
-    rows.sort_by_key(|row| (row.get::<chrono::DateTime<chrono::Utc>,_>(7), row.get::<Uuid,_>(0)));
-    ok(json!({"items": rows.iter().map(item).collect::<Vec<_>>()}))
+    // The same message can be in several folders (for example Inbox and Sent, or Inbox and All Mail). It is shown once, and
+    // "copies" names the others, so that an action on the conversation reaches them.
+    let messages: Vec<Copy> = rows.iter().map(|row| Copy { id: row.get(0), folder: row.get(2), role: row.get(16),
+        message_id: row.get::<Option<&str>, _>(18).filter(|id| !id.is_empty()) }).collect();
+    let mut folders: BTreeMap<&str, BTreeSet<Uuid>> = BTreeMap::new();
+    for message in &messages { if let Some(id) = message.message_id { folders.entry(id).or_default().insert(message.folder); } }
+    let candidates: Vec<Uuid> = messages.iter().filter(|m| m.message_id.is_some_and(|id| folders[id].len() > 1)).map(|m| m.id).collect();
+    let content = digests(&app, &candidates).await?;
+    let mut shown = merged(&messages, &content);
+    shown.sort_by_key(|(index, _)| (rows[*index].get::<chrono::DateTime<chrono::Utc>,_>(7), messages[*index].id));
+    ok(json!({"items": shown.iter().map(|(index, copies)| {
+        let mut value = item(&rows[*index]);
+        // Unread or starred in one place is unread or starred here.
+        let all = || std::iter::once(index).chain(copies);
+        value["seen"] = json!(all().all(|i| rows[*i].get::<bool,_>(8)));
+        value["flagged"] = json!(all().any(|i| rows[*i].get::<bool,_>(9)));
+        value["copies"] = json!(copies.iter().map(|i| json!({"id": messages[*i].id, "folderId": messages[*i].folder, "folderRole": messages[*i].role})).collect::<Vec<_>>());
+        value
+    }).collect::<Vec<_>>()}))
 }
 
 #[derive(Deserialize)]
@@ -359,4 +441,34 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&done).execute(&app.db).await?;
     audit(&app.db, &who, "message.delete", None, "success").await?;
     ok(json!({"deleted": done}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_copies_with_the_same_content_in_different_folders_are_shown_once() {
+        let id = Uuid::from_u128;
+        let (inbox, sent, all) = (id(101), id(102), id(103));
+        let copy = |n: u128, folder: Uuid, message_id: &'static str| Copy { id: id(n), folder, message_id: (!message_id.is_empty()).then_some(message_id),
+            role: Some(if folder == inbox { "inbox" } else if folder == sent { "sent" } else { "all" }) };
+        let content = |known: &[(u128, u8)]| known.iter().map(|(n, c)| (id(*n), [*c; 32])).collect::<BTreeMap<_, _>>();
+        let mut opened = copy(1, inbox, "other");
+        opened.role = Some("inbox");
+        // The received copy is preferred to the one in Sent, wherever it stands, and the opened one to both.
+        let note = [opened, copy(2, sent, "note"), copy(3, all, "note"), copy(4, inbox, "note")];
+        let known = content(&[(1, 9), (2, 1), (3, 1), (4, 1)]);
+        assert_eq!(merged(&note, &known), [(0, vec![]), (3, vec![2, 1])]);
+        assert_eq!(merged(&note[1..], &known), [(0, vec![2, 1])]);
+        // Other content under the same Message-ID, unknown content, the same folder and no Message-ID: each is shown.
+        assert_eq!(merged(&note[1..], &content(&[(2, 1), (3, 2), (4, 3)])).len(), 3);
+        assert_eq!(merged(&note[1..], &content(&[(2, 1)])).len(), 3);
+        assert_eq!(merged(&[copy(1, inbox, "a"), copy(2, inbox, "a"), copy(3, sent, "a")], &content(&[(1, 1), (2, 1), (3, 1)])), [(0, vec![2]), (1, vec![])]);
+        let mut deleted = copy(1, all, "a");
+        deleted.role = Some("trash");
+        assert_eq!(merged(&[deleted, copy(2, inbox, "a")], &content(&[(1, 1), (2, 1)])).len(), 2);
+        assert_eq!(merged(&[copy(1, inbox, ""), copy(2, sent, "")], &content(&[(1, 1), (2, 1)])).len(), 2);
+        assert_eq!(merged(&[copy(1, inbox, "a"), copy(2, sent, "b")], &content(&[(1, 1), (2, 1)])).len(), 2);
+    }
 }

@@ -446,6 +446,62 @@ def wait_submission(submission, statuses, seconds=120):
     return wait(lambda: next((s for s in api("GET", "/submissions")["items"] if s["id"] == submission and s["status"] in statuses), None),
                 f"submission {statuses}", seconds)
 
+def conversation_copies(account, note):
+    """Which messages of a conversation are copies of one message. note: the IDs of a note to self in Inbox and in Sent."""
+    def incoming(subject, body, message_id, date, references):
+        smtp_raw = message(subject, body=body, headers={"Date": date, "References": references})
+        smtp_raw.replace_header("Message-ID", message_id)
+        smtp_send("bob", smtp_raw)
+    def in_folder(subject, role, count):
+        target = folder(account, role=role)["id"]
+        found = wait(lambda: (lambda items: items if len(items) == count else None)(
+            [i for i in all_pages({"folder": target}) if i["subject"] == subject]), f"{count} of {subject} in {role}", 120)
+        for item in found:
+            api("GET", "/message", params={"id": item["id"]})
+        return [i["id"] for i in found]
+    def conversation(opened):
+        return api("GET", "/thread", params={"id": opened})["items"]
+    now = email.utils.format_datetime(email.utils.localtime())
+    # Two notifications of the same second, from one sender with one subject, are two messages.
+    root = f"<{uuid4()}@example.test>"
+    for number in (1, 2):
+        incoming("Build finished", f"Build {number} is ready", f"<{uuid4()}@example.test>", now, root)
+    builds = in_folder("Build finished", "inbox", 2)
+    for opened in builds:
+        assert sorted(i["id"] for i in conversation(opened)) == sorted(builds), "a notification of the same second is hidden"
+    print("PASS a conversation shows two notifications of the same second from one sender with one subject")
+    # A forged message copies everything a sender can choose, with the Message-ID, and is in another folder.
+    chosen, root = f"<{uuid4()}@example.test>", f"<{uuid4()}@example.test>"
+    incoming("Bank details", "Pay to account 1", chosen, now, root)
+    first = in_folder("Bank details", "inbox", 1)
+    api("POST", "/messages/move", dict(ids=first, role="archive"))
+    settled(account)
+    first = in_folder("Bank details", "archive", 1)
+    incoming("Bank details", "Pay to account 2", chosen, now, root)
+    second = in_folder("Bank details", "inbox", 1)
+    for opened in first + second:
+        shown = conversation(opened)
+        assert sorted(i["id"] for i in shown) == sorted(first + second), "a message hides another one with other content"
+        assert not any(i["copies"] for i in shown), shown
+    print("PASS a message with the same Message-ID, sender, date and subject but other content does not hide the first one")
+    # The note was not opened, but an answer to it: the received copy is shown, and an action reaches both.
+    note_id = [m for m in server_messages("alice") if m[2]["Subject"] == "Note to self"][0][2]["Message-ID"]
+    incoming("Re: Note to self", "I remember", f"<{uuid4()}@example.test>", now, note_id)
+    answer = in_folder("Re: Note to self", "inbox", 1)[0]
+    shown = conversation(answer)
+    assert {i["id"] for i in shown} == {answer, note["inbox"]}, shown
+    kept = next(i for i in shown if i["id"] == note["inbox"])
+    assert [(c["id"], c["folderRole"]) for c in kept["copies"]] == [(note["sent"], "sent")], kept
+    api("POST", "/messages/flags", dict(ids=[note["inbox"]], seen=True))
+    api("POST", "/messages/flags", dict(ids=[note["sent"]], seen=False))
+    assert next(i for i in conversation(answer) if i["id"] == note["inbox"])["seen"] is False, "an unread copy is not reported"
+    every = [kept["id"]] + [c["id"] for c in kept["copies"]]
+    assert sorted(api("POST", "/messages/move", dict(ids=every, role="trash"))["moved"]) == sorted(every)
+    for box in ("INBOX", "Sent"):
+        assert not [m for m in server_messages("alice", box) if m[2]["Subject"] == "Note to self"], f"a copy of the note stays in {box}"
+    assert [i["id"] for i in conversation(answer)] == [answer]
+    print("PASS a conversation prefers the received copy and names the one in Sent, so that moving to Trash takes both")
+
 def increment1():
     state = load_state()
     account = state["account"]
@@ -553,11 +609,16 @@ def increment1():
     saved = api("PUT", "/draft", dict(to=[dict(address="alice@example.test")], subject="Note to self", html="<p>Remember</p>"),
                 params={"id": own["id"]}, headers={"If-Match": f'"{own["revision"]}"'})
     wait_submission(api("POST", "/send", dict(draft=own["id"], revision=saved["revision"]), expected=202)["id"], {"relayed"})
-    for role in ("inbox", "sent"):
-        opened = wait(lambda: find(account, "Note to self", role), f"the note in {role}", 120)["id"]
+    # Both copies come first, with their content: a check of the only copy there is would pass without merging anything.
+    copies = {role: wait(lambda: find(account, "Note to self", role), f"the note in {role}", 120)["id"] for role in ("inbox", "sent")}
+    for opened in copies.values():
+        api("GET", "/message", params={"id": opened})
+    for role, opened in copies.items():
         shown = api("GET", "/thread", params={"id": opened})["items"]
         assert [i["id"] for i in shown] == [opened], (role, opened, shown)
+        assert [c["id"] for c in shown[0]["copies"]] == [i for i in copies.values() if i != opened], shown
     print("PASS a conversation shows a message that is in two folders once, as the copy that was opened")
+    conversation_copies(account, copies)
     invite = api("GET", "/message", params={"id": find(account, "Invitation: Planning")["id"]})
     assert invite["body"]["invitation"]["summary"] == "Planning" and invite["body"]["invitation"]["organizer"] == "bob@example.test"
     answer = api("POST", "/invitation/respond", dict(message=invite["id"], response="accept"), expected=202)

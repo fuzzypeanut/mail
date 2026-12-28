@@ -146,6 +146,31 @@ try {
   await compose.waitFor({state: 'detached'})
   pass('reply prefilled recipient, subject and quote and sent with Ctrl+Enter')
 
+  // A note to oneself is in Inbox and in Sent, and the conversation shows it once.
+  await tab.getByRole('button', {name: 'New message'}).click()
+  await compose.getByLabel('To', {exact: true}).fill('alice@example.test')
+  await compose.getByPlaceholder('Subject').fill('Browser note to self')
+  await compose.getByText(/^Saved /).waitFor({timeout: 15000})
+  await compose.getByRole('button', {name: 'Send', exact: true}).click()
+  const place = name => tab.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name}).first().click()
+  // The second round finds both copies with their content in Mail.
+  for (const name of [/^Sent/, /^Inbox/, /^Sent/, /^Inbox/]) {
+    await place(name)
+    await (await reveal(tab, 'Browser note to self', 120)).click()
+    await tab.getByRole('heading', {name: 'Browser note to self'}).waitFor()
+    await tab.locator('.mail-reply-bar').waitFor()
+    await tab.locator('.mail-message-meta').first().waitFor()
+  }
+  assert.equal(await tab.locator('.mail-message').count(), 1, 'one message for the two copies')
+  await tab.getByRole('button', {name: 'Move to Trash'}).click()
+  await tab.locator('.mail-toast', {hasText: 'Moved to Trash.'}).waitFor()
+  for (const name of [/^Sent/, /^Inbox/]) {
+    await place(name)
+    await tab.locator('.mail-row').first().waitFor()
+    assert.equal(await row(tab, 'Browser note to self').count(), 0, 'no copy stays behind')
+  }
+  pass('a note to oneself is shown once, and Move to Trash takes the copies in Inbox and in Sent')
+
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()
   await row(tab, target).click()

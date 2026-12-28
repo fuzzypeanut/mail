@@ -8,7 +8,7 @@
   import Reader from './Reader.svelte'
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
-  import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
+  import type {Account, Context, Copy, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
   import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
   import {BlockedSenders} from './blocking'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
@@ -51,7 +51,7 @@
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
   let filtersOpen = $state(false)
   let searchInput = $state<HTMLInputElement>()
-  let dialog = $state<{kind: 'move'; ids: string[]} | {kind: 'snooze'; ids: string[]} | {kind: 'label'; ids: string[]} | {kind: 'folder'; account: string; folder?: Folder; mode: 'create' | 'rename' | 'delete'} | {kind: 'help'} | {kind: 'confirm-delete'; ids: string[]} | {kind: 'resend'; submission: Submission}>()
+  let dialog = $state<{kind: 'move'; ids: string[]; note: string} | {kind: 'snooze'; ids: string[]} | {kind: 'label'; ids: string[]} | {kind: 'folder'; account: string; folder?: Folder; mode: 'create' | 'rename' | 'delete'} | {kind: 'help'} | {kind: 'confirm-delete'; ids: string[]} | {kind: 'resend'; submission: Submission}>()
   let dialogValue = $state('')
   let dialogParent = $state('')
   let contactsLookup = $state(false)
@@ -286,28 +286,34 @@
     } catch (e) { notice(explain(e, 'The messages could not be deleted.')) }
   }
 
-  function trash(ids: string[]) {
-    const inTrash = ids.every(id => items.find(i => i.id === id)?.folderRole === 'trash')
-    if (inTrash) { dialog = {kind: 'confirm-delete', ids}; return }
-    void move(ids, {role: 'trash'}, ids.length === 1 ? 'Moved to Trash.' : `${ids.length} messages moved to Trash.`)
+  /** Says where the copies stay that an action on a conversation does not move. */
+  function staying(copies: Copy[]) {
+    const names = [...new Set(copies.map(c => { const folder = folderById.get(c.folderId); return folder ? (folder.role ? roleNames[folder.role] : folder.name) : '' }).filter(Boolean))]
+    return names.length ? ` The copy in ${names.join(' and in ')} stays there.` : ''
   }
 
-  function action(kind: string, ids: string[]) {
+  function trash(ids: string[], shown = ids.length) {
+    const inTrash = ids.every(id => items.find(i => i.id === id)?.folderRole === 'trash')
+    if (inTrash) { dialog = {kind: 'confirm-delete', ids}; return }
+    void move(ids, {role: 'trash'}, shown === 1 ? 'Moved to Trash.' : `${shown} messages moved to Trash.`)
+  }
+
+  function action(kind: string, ids: string[], about?: {shown: number; elsewhere: Copy[]}) {
     if (!ids.length) return
     // Read-only shared mailboxes cannot be organized.
-    const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? (opened?.id === id ? opened : undefined)
+    const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? opened
       return !item || accountById.get(item.accountId)?.access !== 'read' })
     if (!writable.length) { notice('This shared mailbox is read-only.'); return }
     ids = writable
     switch (kind) {
-      case 'archive': void move(ids, {role: 'archive'}, ids.length === 1 ? 'Archived.' : `${ids.length} messages archived.`); break
-      case 'trash': trash(ids); break
+      case 'archive': void move(ids, {role: 'archive'}, (ids.length === 1 ? 'Archived.' : `${ids.length} messages archived.`) + staying(about?.elsewhere ?? [])); break
+      case 'trash': trash(ids, about?.shown); break
       case 'delete': dialog = {kind: 'confirm-delete', ids}; break
       case 'unread': void flags(ids, {seen: false}); opened = undefined; break
       case 'read': void flags(ids, {seen: true}); break
       case 'star': void flags(ids, {flagged: true}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: true}; break
       case 'unstar': void flags(ids, {flagged: false}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: false}; break
-      case 'move': dialogValue = ''; dialog = {kind: 'move', ids}; break
+      case 'move': dialogValue = ''; dialog = {kind: 'move', ids, note: staying(about?.elsewhere ?? [])}; break
       case 'snooze': dialogValue = ''; dialog = {kind: 'snooze', ids}; break
       case 'label': dialogValue = ''; dialog = {kind: 'label', ids}; break
       case 'inbox': void move(ids, {role: 'inbox'}, 'Moved to Inbox.'); break
@@ -402,7 +408,7 @@
     dialog = undefined
     if (current.kind === 'move') {
       const folder = folderById.get(dialogValue)
-      if (folder) await move(current.ids, {folder: folder.id}, `Moved to ${folder.role ? roleNames[folder.role] : folder.name}.`)
+      if (folder) await move(current.ids, {folder: folder.id}, `Moved to ${folder.role ? roleNames[folder.role] : folder.name}.${current.note}`)
     } else if (current.kind === 'snooze') {
       const until = new Date(dialogValue)
       if (!isNaN(until.getTime())) {
