@@ -50,6 +50,7 @@
     details = {}
     errors = {}
     expanded = new Set([id])
+    const focused = document.activeElement
     void (async () => {
       try {
         const result = await api.get<{items: Summary[]}>('/thread', {id})
@@ -60,7 +61,8 @@
       } catch { if (!stale) thread = [seed] }
       loadingThread = false
       await Promise.all([...expanded].map(detail))
-      heading?.focus()
+      // Loading takes time. A reader who went on in the list, the search field or Compose keeps the focus there.
+      if (document.activeElement === focused || document.activeElement === document.body) heading?.focus()
       const unread = thread.filter(m => !m.seen && expanded.has(m.id)).map(m => m.id)
       if (markRead && unread.length && !stale) {
         try {

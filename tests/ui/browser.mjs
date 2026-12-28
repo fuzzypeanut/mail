@@ -161,6 +161,26 @@ try {
   await row(tab, target).waitFor({state: 'detached'})
   pass('keyboard navigation and archive shortcut')
 
+  // An opened message takes the focus when it is loaded, unless the member has moved on in the meantime.
+  {
+    const [next, slow] = await bulkSubjects()
+    const search = tab.getByRole('searchbox', {name: 'Search mail'})
+    const thread = '**/api/v1/plugins/org.fuzzypeanut.mail/thread?*'
+    let release
+    const held = new Promise(resolve => { release = resolve })
+    await tab.route(thread, async route => { await held; await route.continue() })
+    await row(tab, slow).click()
+    await search.focus()
+    release()
+    await tab.locator('.mail-reader-pane').getByText(slow.replace('Bulk ', 'Bulk body ').replace(/0+(?=\d)/, '')).first().waitFor()
+    await tab.waitForTimeout(500)
+    assert.ok(await search.evaluate(element => element === document.activeElement), 'the search field keeps the focus')
+    await tab.unroute(thread)
+    await row(tab, next).click()
+    await tab.waitForFunction(() => document.activeElement?.id === 'mail-reader-subject')
+  }
+  pass('a loaded message takes the focus only from a member who waits for it')
+
   // Dialogs take the focus, keep Tab inside, close with Escape and give the focus back.
   const help = tab.getByRole('button', {name: 'Keyboard shortcuts', exact: true})
   await help.focus()
