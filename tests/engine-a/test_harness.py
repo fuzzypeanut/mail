@@ -591,6 +591,8 @@ echo passed""" % (docker, probe)
         store = "within dovecot 192.0.2.7 2424"
         for probe, shut, opened in (("within postfix 192.0.2.7 25", "echo PROBE SHUT refused", "echo PROBE OPEN"), ("beside client 192.0.2.7 25", "echo PROBE SHUT", "echo PROBE OPEN"),
                                     ("looks_up postfix mx.peer.test", "echo PROBE SHUT", "echo PROBE OPEN"),
+                                    ("looks_up dovecot mx.peer.test", "printf '1:error:2:BIO routines:BIO_lookup_ex:system lib:a.c:772:Temporary failure in name resolution\\r\\nconnect:errno=11\\r\\nPROBE ENDED\\r\\n'",
+                                     "printf 'connect:errno=111\\r\\nPROBE ENDED\\r\\n'"),
                                     (store, "printf 'connect:errno=111\\r\\nPROBE ENDED\\r\\n'", "printf 'CONNECTED(00000003)\\r\\nPROBE WAITED\\r\\nPROBE ENDED\\r\\n'"),
                                     (store, "printf 'PROBE WAITED\\r\\nPROBE ENDED\\r\\n'", "echo 'CONNECTED(00000003)'")):
             with self.subTest(probe=probe, shut=shut):
@@ -599,10 +601,26 @@ echo passed""" % (docker, probe)
                 self.assertEqual(self.ends(opened, "open_to 'it was not reached' " + probe), (0, "passed"))
                 self.assertEqual(self.ends(shut, "open_to 'it was not reached' " + probe), (7, "FAIL it was not reached"))
 
+    def test_the_probe_itself_is_right_every_time(self):
+        # The bash probe, run here as in a pod: a port that is open is never said to be shut, however fast it answers.
+        script = '. "$1/probes.sh"; for _ in $(seq 400); do bash -c "$by_bash" probe 127.0.0.1 "$2"; done | sort | uniq -c'
+        def said(port):
+            return subprocess.run(["bash", "-c", script, "bash", str(HERE), str(port)], capture_output=True, text=True, timeout=300).stdout.split(maxsplit=1)
+        with socket.create_server(("127.0.0.1", 0), backlog=1024) as listener:
+            port = listener.getsockname()[1]
+            def serve():
+                while True:
+                    try: listener.accept()[0].close()
+                    except OSError: return
+            threading.Thread(target=serve, daemon=True).start()
+            self.assertEqual(said(port), ["400", "PROBE OPEN\n"])
+            listener.shutdown(socket.SHUT_RDWR)
+        self.assertEqual(said(port), ["400", "PROBE SHUT refused\n"])
+
     def test_a_probe_that_did_not_run_in_the_pod_shows_nothing(self):
         for docker in ("echo 'error: unable to upgrade connection' >&2; return 1", "return 124", "return 0", "echo 'command terminated with exit code 137'; return 137",
-                       "echo 'PROBE FAILED OSError(24)'", "echo 'PROBE ENDED'", "echo 'connect:errno=111'"):
-            for probe in ("within postfix 192.0.2.7 25", "within dovecot 192.0.2.7 2424", "beside client 192.0.2.7 25", "looks_up rspamd mx.peer.test"):
+                       "echo 'PROBE FAILED OSError(24)'", "echo 'PROBE ENDED'", "echo 'connect:errno=111'", "echo 'sh: 1: openssl: not found'; echo 'PROBE ENDED'"):
+            for probe in ("within postfix 192.0.2.7 25", "within dovecot 192.0.2.7 2424", "beside client 192.0.2.7 25", "looks_up rspamd mx.peer.test", "looks_up dovecot mx.peer.test"):
                 with self.subTest(docker=docker, probe=probe):
                     code, said = self.ends(docker, "closed_to 'it was reached' " + probe)
                     self.assertEqual((code, said), (7, "FAIL not shown, the probe gave no answer from inside the pod: it was reached"))

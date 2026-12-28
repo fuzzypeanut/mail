@@ -17,11 +17,13 @@ said_by() { # what the probe in the pod printed, as an exit code
   esac
 }
 in_pod() { timeout "$attempt" docker exec "$node" kubectl "$@" 2>/dev/null || true; } # what the pod printed
-# With bash and nothing else: the connection is made by a process of its own, which is ended when it takes too long.
+# With bash and nothing else: the connection is made by a process of its own, which is ended when it takes too long. Its
+# answer comes through a descriptor that stays open when that process has ended (that of a coprocess does not, and an
+# answer that came quickly was lost). Only a read that ran out of time, which bash reports as more than 128, is no answer.
 # shellcheck disable=SC2016
-by_bash='coproc C { if : 3<>"/dev/tcp/$1/$2"; then echo OPEN; else echo SHUT refused; fi; } 2>/dev/null
-pid=$C_PID
-if read -r -t 5 said <&"${C[0]}"; then echo "PROBE $said"; else echo "PROBE SHUT no answer"; fi
+by_bash='exec 4< <(if : 3<>"/dev/tcp/$1/$2"; then echo OPEN; else echo SHUT refused; fi 2>/dev/null); pid=$!
+read -r -t 5 said <&4; ended=$?
+if [ "$ended" = 0 ]; then echo "PROBE $said"; elif [ "$ended" -gt 128 ]; then echo "PROBE SHUT no answer"; else echo "PROBE FAILED read $ended"; fi
 kill "$pid" 2>/dev/null; exit 0'
 # The store's image has a shell without network redirections or a timed read, and nothing else but openssl. Its client
 # says CONNECTED once the TCP connection stands, whatever is said on it afterwards, and connect:errno when it was
@@ -53,7 +55,19 @@ connects() { # namespace, pod, host, port: one TCP connection from inside that p
     *) said_by "$(in_pod -n "$1" exec "$2" -- bash -c "$by_bash" probe "$3" "$4")" ;;
   esac
 }
-looks_up() { # program, name: the pod's own name lookup gives an address. getent says 2 for a name without one.
+# The name lookup of a pod. getent says 2 for a name without an address. The store's image has no getent, so there openssl
+# is asked for a connection to the name: it reports a lookup that failed as such, and anything else came after one that did not.
+looks_up() { # program, name: the pod's own name lookup gives an address
+  local said
+  if [ "$1" = dovecot ]; then
+    # shellcheck disable=SC2016
+    said=$(attempt=60 in_pod -n "$namespace" exec -t mail-engine-a-dovecot-0 -- /bin/sh -c 'openssl s_client -connect "$1:25" </dev/null 2>&1; echo "PROBE ENDED"' probe "$2")
+    case $said in
+      *:BIO_lookup_ex:*connect:errno=*"PROBE ENDED"*) return 1 ;;
+      *CONNECTED* | *connect:errno=*"PROBE ENDED"*) return 0 ;;
+      *) return 2 ;;
+    esac
+  fi
   # shellcheck disable=SC2016
   said_by "$(attempt=60 in_pod -n "$namespace" exec "mail-engine-a-$1-0" -- bash -c 'getent hosts "$1" >/dev/null 2>&1; case $? in 0) echo PROBE OPEN ;; 2) echo PROBE SHUT ;; esac' probe "$2")"
 }
