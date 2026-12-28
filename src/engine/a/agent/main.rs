@@ -65,7 +65,7 @@ struct Program {
     ready: Option<u16>,
     /// What the agent says on that port, for a program whose port takes connections before anything serves them (a
     /// main process binds the socket, and the workers that answer come later): the program is ready once it answers
-    /// with at least one byte. None: taking the connection is enough.
+    /// with its own options, whole (`options_answered`). None: taking the connection is enough.
     asks: Option<&'static [u8]>,
     /// The program's own commands wait before they read a configuration file that was written a moment ago, until it
     /// is two seconds old (the pinned transport: "pausing to let the file cool down", in steps of 300 ms; its checker
@@ -96,11 +96,39 @@ impl Program {
     /// program with nothing to be asked has answered by taking the connection.
     fn answers(&self, stream: &mut TcpStream, within: Duration) -> bool {
         self.asks.is_none_or(|asks| {
-            let _ = stream.set_read_timeout(Some(within));
-            let _ = stream.set_write_timeout(Some(within));
-            stream.write_all(asks).is_ok() && stream.read(&mut [0u8; 64]).is_ok_and(|read| read > 0)
+            let end = Instant::now() + within;
+            stream.set_write_timeout(Some(within)).is_ok() && stream.write_all(asks).is_ok() && options_answered(stream, end)
         })
     }
+}
+
+/// The longest answer to `MILTER_OPTIONS` that is read. The pinned filter's has 13 bytes after its length; the protocol
+/// lets a list of macro names follow, which it does not send.
+const OPTIONS_MOST: usize = 1024;
+/// Whether the other side sends the whole answer to `MILTER_OPTIONS` before `end`: a length, then that many bytes, of
+/// which the first is the same command and the next twelve are version, actions and steps. A part of it, another
+/// command and a connection that ends are no answer. The time is for the answer as a whole, not for each part of it.
+fn options_answered(stream: &mut TcpStream, end: Instant) -> bool {
+    let mut take = |bytes: &mut [u8]| {
+        let mut held = 0;
+        while held < bytes.len() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() { return false }
+            match stream.read(&mut bytes[held..]) {
+                Ok(0) => return false,
+                Ok(read) => held += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    };
+    let mut length = [0; 4];
+    if !take(&mut length) { return false }
+    let length = u32::from_be_bytes(length) as usize;
+    if !(13..=OPTIONS_MOST).contains(&length) { return false }
+    let mut answer = vec![0; length];
+    take(&mut answer) && answer[0] == b'O'
 }
 
 /// `settings`: names of settings whose value is a number, each set on a line of its own that begins with the name
@@ -1790,6 +1818,45 @@ mod tests {
         end(&mut agent);
     }
 
+    /// Review of pull request 91. The answer that makes the filter ready is its whole answer: not the first byte of a
+    /// length, not another command, not a length without its bytes, and not one that comes too slowly.
+    #[test]
+    fn only_the_whole_answer_of_a_program_makes_it_ready() {
+        const ANSWER: &[u8] = &[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0x0f, 0xf0, 0x80];
+        const ASKED: Program = Program { name: "asked", start: &[], checks: &[], reload: None, ready: None, asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
+        // What is answered, in parts with this pause between them, and whether the connection is held open afterwards.
+        let ask = |parts: Vec<Vec<u8>>, pause: u64, open: bool| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+            let address = listener.local_addr().expect("its address");
+            let serving = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("the agent connects");
+                let mut packet = [0u8; 17];
+                stream.read_exact(&mut packet).expect("the agent asks");
+                assert_eq!(packet, MILTER_OPTIONS);
+                for part in parts { if stream.write_all(&part).is_err() { return } std::thread::sleep(Duration::from_millis(pause)); }
+                if open { let _ = stream.read(&mut [0u8; 1]); }
+            });
+            let mut stream = TcpStream::connect(address).expect("connects");
+            let began = Instant::now();
+            let ready = ASKED.answers(&mut stream, Duration::from_millis(400));
+            let took = began.elapsed();
+            drop(stream);
+            serving.join().expect("the port's thread");
+            assert!(took < Duration::from_millis(1500), "the time is not for the whole answer: {took:?}");
+            ready
+        };
+        assert!(ask(vec![ANSWER.to_vec()], 0, true), "the pinned filter's answer");
+        assert!(ask(ANSWER.chunks(5).map(<[u8]>::to_vec).collect(), 5, false), "the same in parts");
+        let mut longer = ANSWER.to_vec(); longer[3] = 17; longer.extend([0; 4]);
+        assert!(ask(vec![longer], 0, true), "with something after the steps");
+        let changed = |at: usize, byte: u8| { let mut answer = ANSWER.to_vec(); answer[at] = byte; answer };
+        for (answer, what) in [(vec![0], "one byte of a length"), (ANSWER[..4].to_vec(), "a length alone"), (ANSWER[..5].to_vec(), "a length and the command"), (ANSWER[..16].to_vec(), "all but one byte"),
+            (changed(4, b'c'), "another command"), (changed(3, 1), "a command without options"), (changed(3, 0), "nothing"), (changed(0, 0xff), "a length beyond the bound"), (Vec::new(), "no byte")] {
+            for open in [false, true] { assert!(!ask(vec![answer.clone()], 0, open), "{what} counted as ready (held open: {open})") }
+        }
+        assert!(!ask(ANSWER.chunks(1).map(<[u8]>::to_vec).collect(), 60, true), "an answer that takes longer than its time counted as ready");
+    }
+
     /// Review of pull request 51. A switch gives a lease from the moment the agent took its connection. One that
     /// waited until that lease was over moves nothing and starts nothing, whether a program runs or not and whether
     /// the link would move or not; and a program is not started when the lease ran out while the agent waited for
@@ -2300,11 +2367,12 @@ mod tests {
         let stopped = stop.clone();
         let thread = std::thread::spawn(move || {
             listener.set_nonblocking(true).expect("non-blocking");
-            // The connections of the time without service are kept open: refused would be another case.
+            // The connections of the time without service get one byte and are kept open: refused would be another case.
             let mut held = Vec::new();
             while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else { std::thread::sleep(Duration::from_millis(5)); continue };
-                if served.load(std::sync::atomic::Ordering::SeqCst) { let _ = stream.write_all(&[0, 0, 0, 1, b'O']); }
+                let whole = served.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(if whole { &[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0x0f, 0xf0, 0x80] } else { &[0] });
                 held.push(stream);
             }
         });

@@ -795,10 +795,11 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         synchronized(&app, account.id).await;
     }
     let before = cache(&db, account.id).await;
-    assert_eq!(before.len(), 3, "{before:?}");
+    // Read, moved, the spam message and the copy in Sent.
+    assert_eq!(before.len(), 4, "{before:?}");
     let held_before = contents(&db, account.id).await;
     let bodies = held_before.iter().filter(|(_, _, _, whole)| whole.is_some()).count();
-    assert!(held_before.len() == 3 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
+    assert!(held_before.len() == 4 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
     keeping.abort();
     let renewed = engine.binding.lease.suspend().expect("a revision was renewed");
     let stopping = Instant::now();
@@ -1629,12 +1630,12 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
 /// E-7. An agent is killed (SIGKILL, with its whole workload) while it stages a revision: it has the request, and is
 /// writing the files or having the program's checkers read them. Each of the three in turn. Nothing of that revision is
 /// in force anywhere afterwards: the workload that comes back holds the revision before, whole, as the other two do,
-/// and Mail puts the new one in force by staging it again. That the kill came in the middle is held by the staging
-/// request, which ends without an answer; one that was answered before the kill came is made again with a new revision.
+/// and Mail puts the new one in force by staging it again. That the kill came in the middle is held twice: the harness
+/// kills when the agent's volume holds the unfinished directory of the revision, which the agent takes away or renames
+/// before it answers, and the staging request ends without an answer.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges() {
-    const ATTEMPTS: u32 = 8;
     let binding = Arc::new(binding());
     let [server, organization, member] = full_lists();
     // With the three lists full there is something to write and to check. Every program's part changes each time.
@@ -1652,20 +1653,19 @@ async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_for
     let (mut step, mut steps) = (0, Vec::new());
     for (part, program) in [("transport", Program::Postfix), ("store", Program::Dovecot), ("filter", Program::Rspamd)] {
         let old = number;
-        let (new, attempt) = 'killed: {
-            for attempt in 1..=ATTEMPTS {
-                step += 1;
-                number += 1;
-                let new = Arc::new(revision(step));
-                assert!(new.hash_of(program) != before.hash_of(program), "a part did not change");
-                let staging = { let (binding, new) = (binding.clone(), new.clone()); tokio::spawn(async move { binding.stage_asked(program, number, &new.hash(), &new).await }) };
-                // The request is with the agent by then: it is one connection to a program that waits for it.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                asked(&format!("kill-{part}")).await;
-                if staging.await.expect("the staging ends").is_none() { break 'killed (new, attempt) }
-            }
-            panic!("{part}: every one of {ATTEMPTS} stagings was over before the kill came")
-        };
+        step += 1;
+        number += 1;
+        let new = Arc::new(revision(step));
+        assert!(new.hash_of(program) != before.hash_of(program), "a part did not change");
+        // The harness watches the agent's volume, says so, and kills when the unfinished revision is there.
+        let armed = PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("armed-{part}"));
+        let _ = std::fs::remove_file(&armed);
+        let killing = tokio::spawn(async move { asked(&format!("kill-staging-{part}")).await });
+        let waited = Instant::now();
+        while !armed.exists() { assert!(waited.elapsed() < Duration::from_secs(60), "{part}: the harness does not watch the volume"); tokio::time::sleep(Duration::from_millis(20)).await; }
+        let answer = binding.stage_asked(program, number, &new.hash(), &new).await;
+        killing.await.expect("the kill is made");
+        assert_eq!(answer, None, "{part}: the staging was answered although its agent was killed in the middle of it");
         let found = answering(&binding).await;
         for (index, state) in found.iter().enumerate() {
             assert!(state.intact && state.current.as_ref().is_some_and(|named| named.revision == old && named.hash == before.hash()) && (!state.running || state.loaded == state.current),
@@ -1675,7 +1675,7 @@ async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_for
         assert_eq!(binding.resume(number, &new).await, Applied::Active, "{part}: Mail did not converge");
         let after = answering(&binding).await;
         assert!(after.iter().all(|state| revision::runs(state, number, &new.hash())), "{part}: {after:?}");
-        steps.push(json!({"killed": part, "whileItStaged": number, "heldAfterTheKill": old, "attempts": attempt, "converged": true}));
+        steps.push(json!({"killed": part, "whileItStaged": number, "heldAfterTheKill": old, "converged": true}));
         before = new;
     }
     result("killed-staging", &json!(steps));
