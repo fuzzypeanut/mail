@@ -3004,13 +3004,15 @@ const RESTORED: [(&str, &str, &str); 2] = [("org-restore-first", "restore.test",
 /// subscriptions, and of each folder the UID validity, the next UID and each message's UID, flags, keywords, date,
 /// size and hash.
 async fn picture(engine: &EngineA, address: &str, secret: &Credential) -> Value {
+    // `* LIST (marks) "." name`: a name may hold spaces, so it is what follows the separator, not the last word.
+    fn named_in(line: &str) -> Option<String> { Some(line.split_once(") ")?.1.trim_end().split_once(' ')?.1.trim_matches('"').to_owned()) }
     let mut imap = signed_in(engine, address, secret).await.expect("the member signs in");
     let (mut named, mut levels) = (Vec::new(), Vec::new());
     for listing in ["LIST", "LSUB"] {
         let (taken, pieces) = imap.command(&format!("{listing} \"\" \"*\"")).await.expect("the store answers");
         assert!(taken, "{listing} was refused");
         let mut names: Vec<String> = pieces.iter().filter_map(|piece| match piece {
-            mailer::Piece::Line(line) => line.strip_prefix(&format!("* {listing} "))?.trim_end().rsplit(' ').next().map(|name| name.trim_matches('"').to_owned()),
+            mailer::Piece::Line(line) => named_in(line.strip_prefix(&format!("* {listing} "))?),
             mailer::Piece::Literal(_) => None,
         }).collect();
         names.sort();
@@ -3021,7 +3023,7 @@ async fn picture(engine: &EngineA, address: &str, secret: &Credential) -> Value 
                 mailer::Piece::Line(line) => {
                     let line = line.trim_end();
                     let marks = line.split(')').next()?.to_ascii_lowercase();
-                    (marks.contains("\\noselect") || marks.contains("\\nonexistent")).then(|| line.rsplit(' ').next().unwrap_or_default().trim_matches('"').to_owned())
+                    (marks.contains("\\noselect") || marks.contains("\\nonexistent")).then(|| named_in(line)).flatten()
                 }
                 mailer::Piece::Literal(_) => None,
             }).collect::<Vec<_>>();

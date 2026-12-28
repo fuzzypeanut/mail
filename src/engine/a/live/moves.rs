@@ -625,8 +625,13 @@ async fn recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_
     tokio::time::sleep(Duration::from_secs(2)).await;
     let source = of(queue(pair.second.clone()).await).remove(0);
     let id = moves.begin("org-carry", "carry.test", SECOND, crate::engine::PRIMARY).await.expect("the move back begins");
-    let mut point = 0;
-    while step_of(&db, id).await != "carrying" {
+    // The points are counted from the start of each step, so that the process dies where the last step begins and
+    // hands nothing over.
+    let (mut point, mut within) = (0, String::new());
+    loop {
+        let step = step_of(&db, id).await;
+        if step == "carrying" { break }
+        if step != within { within = step; point = 0; }
         point += 1;
         assert!(point < 30, "the move does not come to the recipients");
         let dying = Moves::new(&db, &between);
