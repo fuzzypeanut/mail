@@ -672,6 +672,15 @@ Harness only, as before. No verb was added to the agent; hardening.json, the Net
 
 **First-slice steps.** As the section above, with the settings of step 1 now kept across a restart. Step 5 does not pass for the test pattern. Steps 4 and 8 are not closed.
 
+## Hosting: the sender's mailbox and the commit of a withdrawal (PRD 0093, order step 8, piece 8c-31, 2026-12-28)
+
+The two findings of the review of pull request 56 at `0d11766`. The rules and what is left are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-31". Provisional.
+
+- **1. The return of a member's message (P1).** `tests/engine-render.sh`, check "bound", pinned Postfix and Dovecot on a loopback interface, without the filter.
+  - *Before* (the tree of `0d11766` with the new check): the message of the first holder of `olivia@example.test` is held with `"sender": "olivia@example.test"`; after the address went to another organization its return is `status=sent` to the new mailbox's identifier and is stored there.
+  - *After:* the message is held under the first mailbox's identifier, its return is in no mailbox, the return of a member who stays is in that member's mailbox, addressed by the address, and mail between members arrives with `Return-Path` naming the address. The lifetime of a waiting message is set to nothing for this case, which is the one thing changed besides the filter's lines.
+- **2. A request that ends at its commit (P1).** `a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_became_of_it`: Engine A's adapter over stand-ins for the agents, and PostgreSQL. *Before:* "the withdrawal is not owed at the engine when its request ends", `left: 0, right: 1`. *After:* twelve cases; no lease is renewed while another change has the turn, and the recovery confirms the withdrawal, or finds that there is none, with nobody asking. No program runs in this test.
+
 ## Hosting: tenants in the review of pull request 56 (PRD 0093, order step 8, piece 8c-21, 2026-12-27)
 
 Three findings of the review, each checked against the code and real. The rules, what is not closed and five owner questions are in [PRD 0093](prds/Todo/0093-mail-hosting-engines.md), "Piece 8c-21". Provisional. Migration 0018 (`hosting_dkim_grant`). The first finding is closed in the rendered configuration (second version of this piece); the first version's queue-empty barrier is taken out again.
