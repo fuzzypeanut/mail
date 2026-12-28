@@ -6,10 +6,17 @@ if anyof (
  address :matches :domain "from" [
   "*.mail.spammer.test"
  ],
- allof (exists "from", not address :matches :domain "from" "*", header :matches "from" [
+ allof (exists "from", anyof (
+  not address :matches :domain "from" "*",
+  address :contains :domain "from" [" ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "/", ":", ";", "<", "=", ">", "?", "@", "[", "]", "^", "`", "{", "|", "}", "~"],
+  header :matches "from" ["*,*", "*;*", "*<*<*", "*>*@*"],
+  allof (header :matches "from" ["*@*@*"], not header :matches "from" ["*<*"])
+ ), header :matches "from" [
   "*@*mail.spammer.test*"
  ]),
- address :contains :domain "from" ["。", "．", "｡"]
+ address :contains :domain "from" ["。", "．", "｡", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", " ", "　"],
+ header :matches "from" ["*<*@*\\\\*"],
+ allof (header :matches "from" ["*@*\\\\*"], not header :matches "from" ["*<*"])
 ) {
  addflag "$fp_blocked_personal";
 }

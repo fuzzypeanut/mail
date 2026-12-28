@@ -364,11 +364,12 @@ async fn a_withdrawal_that_was_not_confirmed_is_owed_at_the_start_and_asked_agai
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_became_of_it() {
+    let alone = alone().await;
     for kind in ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"] {
         for (step, committed) in [(Step::Committed, true), (Step::CommitLost, true), (Step::Committing, false)] {
             let case = format!("{kind}, {step:?}");
             let (db, sealer, agents) = (database().await, sealer(), Agents::new());
-            let own = organization(&db, "example.test").await;
+            let own = organization_alone(&db, "example.test", &alone).await;
             let engine = Arc::new(agents.engine().confined(&[&own.name]));
             engine.attach(&db);
             let hosting = Hosting::new(&db, Some(&*engine), &sealer);
@@ -448,7 +449,7 @@ async fn a_restored_queue_is_released_as_reviewed_and_recorded_for_the_installat
     } };
     // Queue identifiers of this run only, so that no review is another run's.
     let tag = tag().to_uppercase();
-    let nobodys = [one(&format!("A{tag}"), 1, ""), one(&format!("B{tag}"), 2, &format!("{}@mailbox.invalid", Uuid::new_v4())), one(&format!("C{tag}"), 3, &format!("noah@{}", second.domain))];
+    let nobodys = [one(&format!("A{tag}"), 1, ""), one(&format!("B{tag}"), 2, &format!("{}@sender.mailbox.invalid", Uuid::new_v4())), one(&format!("C{tag}"), 3, &format!("noah@{}", second.domain))];
     agents.hold(&nobodys);
     let listed = engine.restored().await.expect("the list");
     assert!(listed.held.iter().all(|held| held.sender.organization.is_none()), "{:?}", listed.held);
@@ -474,7 +475,7 @@ async fn a_restored_queue_is_released_as_reviewed_and_recorded_for_the_installat
     for organization in [&first, &second] { assert!(concerned(organization.name.clone()).await.is_empty(), "an address alone was taken for a mailbox of {}", organization.name) }
 
     // The removed mailbox's message is its organization's, and an answer that is lost is not a success.
-    let own = [one(&format!("E{tag}"), 5, &format!("{}@mailbox.invalid", removed.0))];
+    let own = [one(&format!("E{tag}"), 5, &format!("{}@sender.mailbox.invalid", removed.0))];
     agents.hold(&own);
     agents.lose_the_next_release();
     let listed = engine.restored().await.expect("the list");
@@ -486,4 +487,49 @@ async fn a_restored_queue_is_released_as_reviewed_and_recorded_for_the_installat
 
     // The record is append-only for the service.
     for change in ["UPDATE hosting_operator_audit SET outcome='success'", "DELETE FROM hosting_operator_audit", "TRUNCATE hosting_operator_audit"] { assert!(sqlx::query(change).execute(&db).await.is_err(), "{change}") }
+    engine.release_engine();
+}
+
+/// The database itself refuses the commit of a withdrawal: the transaction is there in full and the last check of it
+/// fails. The caller is told that it failed, nothing stays owed at the engine, every lease is renewed on, and the
+/// member keeps the access. The same request holds once the database takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_withdrawal_whose_commit_the_database_refuses_leaves_nothing_owed_and_the_member_signs_in() {
+    let alone = alone().await;
+    let owner = PgPoolOptions::new().max_connections(1).connect_with(migration_role()).await.expect("the Mail database as its owner");
+    for kind in ["a credential revoked", "a mailbox disabled", "a domain disabled"] {
+        let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+        let own = organization_alone(&db, "example.test", &alone).await;
+        let engine = Arc::new(agents.engine().confined(&[&own.name]));
+        engine.attach(&db);
+        let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+        let (_, mailbox, issued) = hosted(&hosting, &own, "olivia").await;
+        let user = format!("olivia@{}", own.domain);
+        tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+        until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+        let withdraw = || async { match kind {
+            "a credential revoked" => hosting.credential_revoke(&own.who, mailbox.0, issued.credential.0).await.map(|_| ()),
+            "a mailbox disabled" => hosting.mailbox_disable(&own.who, mailbox.0).await.map(|_| ()),
+            _ => hosting.domain_disable(&own.who, &own.domain).await.map(|_| ()),
+        } };
+
+        // A constraint that is judged at the commit, for this test's organization only.
+        let refusing = format!("refuse_{}", Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!("CREATE FUNCTION {refusing}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the test refuses this commit'; END $$;
+            CREATE CONSTRAINT TRIGGER {refusing} AFTER INSERT ON hosting_intent DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.organization = '{}') EXECUTE FUNCTION {refusing}()", own.name)).execute(&owner).await.expect("the constraint");
+        let refused = withdraw().await;
+        let owed = engine.leases().withdrawals_owed;
+        // Longer than a lease: a renewal that had stopped would have ended the member's access by now.
+        tokio::time::sleep(Duration::from_millis(crate::engine::a::wire::LEASE_MS + 600)).await;
+        let served = renewed(&engine) && agents.signs_in(&user);
+        sqlx::raw_sql(&format!("DROP TRIGGER {refusing} ON hosting_intent; DROP FUNCTION {refusing}()")).execute(&owner).await.expect("the constraint is gone");
+        assert!(refused.is_err(), "{kind}: the commit was not refused");
+        assert_eq!(owed, 0, "{kind}: a withdrawal that is not in Mail's tables is owed at the engine");
+        assert!(served, "{kind}: the member lost the access");
+
+        assert_eq!(withdraw().await, Ok(()), "{kind}: the same request afterwards");
+        assert!(!agents.signs_in(&user) && engine.leases().withdrawals_owed == 0, "{kind}: the member still signs in");
+        engine.release_engine();
+    }
 }

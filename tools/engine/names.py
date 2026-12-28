@@ -5,7 +5,7 @@
 
 What is read: every file of the directories in WHERE and the engine's test runners. What counts as a name:
   - the part after the "@" of an address, when it has a dot: it is under .test (or is the file of such an address's
-    script), or is the renderer's internal domain, or one of the few odd names of the match table (ODD);
+    script), or is one of the renderer's two internal domains, or one of the few odd names of the match table (ODD);
   - any dotted name whose last label is a top-level domain: every two-letter word but the file endings in ENDINGS, and
     the longer ones in LONGER.
 A name that is no mail domain (an image registry, a Kubernetes label) is in ALLOWED with the form it may have there. An
@@ -18,7 +18,7 @@ WHERE = ["tests/engine", "tests/engine-a", "src/engine", "src/hosting", "deploy/
 # Two-letter words that end a file's name or a member's name in these directories, not a domain.
 ENDINGS = {"rs", "sh", "py", "md", "cf", "db", "id", "is", "as", "in", "to", "no", "at", "do", "so", "tx", "my", "me", "it", "ca"}
 LONGER = {"com", "org", "net", "edu", "gov", "info", "biz", "dev", "app", "cloud", "online", "site", "xyz", "tech", "shop", "page"}
-INTERNAL = "mailbox.invalid"
+INTERNAL = {"mailbox.invalid", "sender.mailbox.invalid"}
 # Names the match table of blocked senders needs because they are not under .test: beside a blocked spammer.test, a
 # longer name and a cut-off one, and forms no registry gives out. Lower case; in addresses only.
 ODD = {"spammer.test.example", "spammer.tes", "news.b", "xn--a.b", "xn--a.notb"}
@@ -42,7 +42,7 @@ def found(text, used=None):
     for number, line in enumerate(text.split("\n"), 1):
         for match in ADDRESS.finditer(line):
             name = match[1].lower()
-            if not name.endswith((".test", ".test.sieve")) and name != INTERNAL and name not in ODD: wrong.append((number, match[1]))
+            if not name.endswith((".test", ".test.sieve")) and name not in INTERNAL and name not in ODD: wrong.append((number, match[1]))
         for match in NAME.finditer(line):
             last = match[1].lower()
             if last in LONGER or (len(last) == 2 and last not in ENDINGS):

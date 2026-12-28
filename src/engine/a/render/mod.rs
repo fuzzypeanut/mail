@@ -80,6 +80,11 @@ pub const MESSAGE_BYTES_MOST: u64 = 157_286_400;
 /// 8c-21). The name is reserved (RFC 2606) and resolves nowhere; no listener takes it as a sender or a recipient, no
 /// sign-in knows it, and Mail hosts nothing at or below it.
 pub const INTERNAL_DOMAIN: &str = "mailbox.invalid";
+/// The domain of a mailbox as the sender of a message (piece 8c-31): the same identifier before the @. It is another name
+/// than the one a mailbox is delivered under, because the transport writes the address again for a sender as a message
+/// leaves, and it does that by one table for the sender, the recipient and the headers alike. A recipient never has this
+/// form there. It is below `INTERNAL_DOMAIN`, so whatever closes that closes this.
+pub const SENDER_DOMAIN: &str = "sender.mailbox.invalid";
 
 /// The user and group the Dovecot image runs as and stores mail as (deploy/engine-a/hardening.json).
 pub const STORE_USER: u32 = 1000;
@@ -294,6 +299,8 @@ struct Slot<'a> {
 impl Slot<'_> {
     /// The address the mailbox is delivered under (`INTERNAL_DOMAIN`).
     fn internal(&self) -> String { format!("{}@{INTERNAL_DOMAIN}", self.id.as_hyphenated()) }
+    /// The mailbox as the sender of what it sent (`SENDER_DOMAIN`).
+    fn sender(&self) -> String { format!("{}@{SENDER_DOMAIN}", self.id.as_hyphenated()) }
 }
 /// At or below the domain of the internal addresses.
 fn internal(name: &str) -> bool { name == INTERNAL_DOMAIN || name.strip_suffix(INTERNAL_DOMAIN).is_some_and(|above| above.ends_with('.')) }
