@@ -219,6 +219,9 @@ pub enum Why {
     Fenced,
     /// What is on hold is not what was reviewed: nothing was released.
     NotReviewed,
+    /// The revision closes a domain, and what the transport's deliveries so far left uncertain was not noted yet:
+    /// nothing was switched or started. The agent notes it now, beside its other work, and can be asked again.
+    NotNoted,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }

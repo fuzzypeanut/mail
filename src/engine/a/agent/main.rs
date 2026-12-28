@@ -378,7 +378,9 @@ fn digest_of(directory: &Path) -> Option<String> {
 #[derive(Clone)]
 struct Volume { program: &'static Program, root: PathBuf,
     /// The copies that write into this store now (`copy.rs`).
-    takes: Arc<copy::Takes> }
+    takes: Arc<copy::Takes>,
+    /// What the connections of the transport's agent noted about its queue (`queue.rs`).
+    noting: Arc<queue::Noting> }
 
 struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads: u64,
     /// When the lease is over, on the clock of `monotonic_ms`. 0: there was none yet.
@@ -682,6 +684,8 @@ impl Agent {
     /// nobody saw the program take the revision the link names: the agent looks, and if the program did not take it,
     /// the link goes back to the one before, as the switch would have put it, and nothing runs until that is renewed.
     fn resume(&mut self, current: Named, until: u64) -> Result<(), Why> {
+        let directory = self.directory((current.revision, &current.hash));
+        if self.unnoted(&directory) { return Err(Why::NotNoted) }
         let interrupted = fs::read_to_string(self.root.join(SWITCHING)).ok();
         self.until = until;
         if !self.start() { return Err(Why::Failed) }
@@ -701,7 +705,20 @@ impl Agent {
             }
         }
         self.loaded = Some(current);
+        self.closed_now(&directory);
         Ok(())
+    }
+
+    /// Whether the transport may not run this revision yet: it closes a domain that the program, as it runs now, does
+    /// not, and what the deliveries so far left uncertain was not noted just now. The next attempt could write over it.
+    fn unnoted(&self, directory: &Path) -> bool {
+        if self.program.name != "postfix" { return false }
+        let running = if self.child.is_some() { self.closing(&self.root.join("current")) } else { Some(Default::default()) };
+        !matches!((self.closing(directory), running), (Some(next), Some(running)) if next.is_subset(&running)) && !self.is_noted_lately()
+    }
+    /// The transport runs a revision that closes a domain: a connection notes what was left uncertain up to now.
+    fn closed_now(&self, directory: &Path) {
+        if self.program.name == "postfix" && self.closing(directory).is_none_or(|closing| !closing.is_empty()) { self.noting.again.store(true, Ordering::SeqCst) }
     }
 
     /// The watcher begins to end a program at the moment its lease is over, `over`, and ends everything of it within
@@ -898,6 +915,7 @@ impl Agent {
         let name = PathBuf::from(directory.file_name().ok_or(Why::Malformed)?);
         let named = self.named(name.to_str().ok_or(Why::Malformed)?).filter(|_| revision > 0).ok_or(Why::NotStaged)?;
         if !self.intact(&named) { return Err(Why::HashMismatch) }
+        if self.unnoted(&directory) { return Err(Why::NotNoted) }
         if self.loaded.as_ref() == Some(&named) && self.current().as_ref() == Some(&named) && self.child.is_some() {
             self.until = self.until.max(self.offered);
             self.tell();
@@ -928,12 +946,6 @@ impl Agent {
             };
             log(&format!("revision {revision} is the first in this volume: {} messages that were in the queue of {} before it were put on hold", placed_on_hold(&ran.errors), self.program.name));
         }
-        // Before the transport reads a revision that closes a domain: what its deliveries so far left uncertain is noted.
-        if self.program.name == "postfix" && self.child.is_some() && fs::read_to_string(directory.join("postfix/sender_routes")).is_ok_and(|routes| routes.contains(" retry:")) && self.queued().is_none() {
-            log("what is uncertain in the queue could not be noted");
-            let _ = fs::remove_file(self.root.join(SWITCHING));
-            return Err(Why::Failed)
-        }
         // A mailbox that this revision does not close is written by nobody but its own store from here on. No copy is
         // begun until the link says which mailboxes are closed.
         let volume = self.volume.clone();
@@ -949,6 +961,7 @@ impl Agent {
         if outcome != Err(Why::NotRestored) { let _ = fs::remove_file(self.root.join(SWITCHING)); }
         // The lease is for the revision that was asked for: a program that kept the one before keeps the lease it had.
         if outcome.is_ok() {
+            self.closed_now(&directory);
             // The lease the program had was over before this one could be given (a rollout takes the programs one
             // after the other, and the one before is not renewed meanwhile): the watcher is ending the program, or has.
             // That is no failure of the program. It is ended here, and started again with the revision now in force.
@@ -1318,14 +1331,35 @@ fn asked(agent: &std::sync::mpsc::Sender<Asked>, request: Option<Request>, besid
 /// The answer to one request, with what is done beside the agent done here first.
 fn answered(request: Option<Request>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>, busy: &Arc<std::sync::atomic::AtomicUsize>, began: u64) -> Result<Answer, String> {
     let beside = match &request {
-        Some(Request::Stage { revision, hash, part, files, fence }) => { let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); Some(Beside::Staged(volume.current_fence(*fence).and_then(|_| volume.stage(*revision, hash, part, files)))) }
+        Some(Request::Stage { revision, hash, part, files, fence }) => {
+            let staged = { let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); volume.current_fence(*fence).and_then(|_| volume.stage(*revision, hash, part, files)) };
+            // A revision that closes a domain: the note its switch needs is made now, while the revision before is
+            // still renewed everywhere. If it can not be made, the switch is refused, not the revision.
+            let closes = || !matches!((volume.closing(&volume.directory((*revision, hash))), volume.closing(&volume.root.join("current"))), (Some(next), Some(now)) if next.is_subset(&now));
+            if staged.is_ok() && volume.program.name == "postfix" && closes() { volume.noted_lately(true); }
+            Some(Beside::Staged(staged))
+        }
         // The queue commands are run only beside a transport that runs, and never by another program's agent. A
         // transport that ends meanwhile makes them fail, or leaves a release that was reviewed.
         Some(asks @ (Request::Queue {} | Request::Held {} | Request::Release { .. } | Request::Queued {} | Request::Message { .. } | Request::Hold { .. } | Request::Remove { .. })) if volume.program.name == "postfix" && asked(agent, Some(Request::Report {}), None, began)?.state.running => Queued::work(asks, volume, busy).map(Beside::Queue),
         _ => None,
     };
     let draining = matches!(request, Some(Request::Draining {}));
+    let again = match &request { Some(request @ (Request::Switch { .. } | Request::Renew { .. })) => Some(request.clone()), _ => None };
     let mut answer = asked(agent, request, beside, began)?;
+    // The agent put nothing in force and started nothing, because the note about the queue is missing. It is made here,
+    // where it holds up no renewal, and the agent is asked once more. If that took longer than the lease the request
+    // brings, it is refused all the same, and Mail's next request finds the note. A renewal waits for no other connection.
+    if let Some(request) = again.filter(|_| answer.refused == Some(Why::NotNoted)) {
+        let wait = matches!(request, Request::Switch { .. });
+        if volume.noted_lately(wait) { answer = asked(agent, Some(request), None, began)?; }
+    }
+    // The transport was made to run a revision that closes a domain. What lost its answer between the note before it
+    // and now is noted well before the next attempt; until that is done, every later connection tries it.
+    if volume.noting.again.swap(false, Ordering::SeqCst) {
+        let volume = volume.clone();
+        std::thread::spawn(move || if !volume.note_again() { volume.noting.again.store(true, Ordering::SeqCst) });
+    }
     // After the count and not before it: a delivery from before that lost its answer is noted before another attempt
     // could write over it, also one that ended just now.
     if draining && answer.refused.is_none() && !matches!(Queued::work(&Request::Queued {}, volume, busy), Some(Ok(_))) { answer.refused = Some(Why::Failed); answer.draining = None }
@@ -1415,7 +1449,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION), takes: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION), takes: Default::default(), noting: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let (held, busy) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     agent.begin()?;
@@ -1523,7 +1557,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root, takes: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
+        Agent { volume: Volume { program, root, takes: Default::default(), noting: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
     }
     /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
     fn watched(program: &'static Program) -> Agent {
@@ -1797,6 +1831,103 @@ mod tests {
         assert_eq!(Queued::work(&Request::Report {}, &agent.volume, &busy), None);
         end(&mut agent);
         assert_eq!([&b"postsuper: Placed on hold: 3 messages\n"[..], b"postsuper: Placed on hold: 1 message\n", b"", b"postsuper: warning: x\n"].map(placed_on_hold), [3, 1, 0, 0]);
+    }
+
+    /// Review of pull request 88. The transport closes a domain, or starts with one closed, only when what its last
+    /// attempts left uncertain is noted. Reading that for longer than a lease holds up no renewal and is not lost:
+    /// the next switch finds the note. What can not be read closes nothing.
+    #[test]
+    fn a_domain_is_closed_only_when_what_is_uncertain_was_noted_however_long_that_takes() {
+        let _one = one();
+        static POSTFIX: Program = Program { name: "postfix", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        const OPEN: &str = "a@sender.mailbox.invalid DUNNO\nb@sender.mailbox.invalid DUNNO\n";
+        const CLOSED: &str = "a@sender.mailbox.invalid DUNNO\nb@sender.mailbox.invalid retry:4.2.1 mail waits\n";
+        const LOST: &str = "\n<p@peer.test>: lost\nrecipient=p@peer.test\nreason=lost connection -- message may be sent more than once\n\n";
+        let busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // One request over a connection, with the agent's side here. `meanwhile` runs whenever the agent has nothing to do.
+        let exchange = |agent: &mut Agent, request: Request, meanwhile: &mut dyn FnMut(&mut Agent)| {
+            let (sender, inbox) = std::sync::mpsc::channel::<Asked>();
+            let (volume, busy) = (agent.volume.clone(), busy.clone());
+            let peer = std::thread::spawn(move || answered(Some(request), &volume, &sender, &busy, monotonic_ms()));
+            loop {
+                match inbox.recv_timeout(Duration::from_millis(20)) {
+                    Ok(asked) => { let _ = asked.answer.send(agent.answer_at(asked.request.expect("a request"), asked.beside, asked.began)); }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => meanwhile(agent),
+                    Err(_) => break,
+                }
+            }
+            peer.join().expect("the connection").expect("an answer")
+        };
+        let switch = |revision, byte| Request::Switch { revision, hash: hash(byte), fence: 0 };
+        let nothing = &mut |_: &mut Agent| ();
+        let mut agent = volume_of(&POSTFIX);
+        let deferred = agent.root.join("spool/defer/4");
+        fs::create_dir_all(&deferred).expect("a queue");
+        fs::write(deferred.join("4B1"), LOST).expect("a reason");
+        let noted = |agent: &Agent| fs::read_to_string(agent.root.join("uncertain")).unwrap_or_default();
+        let wanted = format!("4B1 {}\n", sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix("p@peer.test")).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        for (revision, routes) in [(1, OPEN), (2, CLOSED), (3, OPEN)] {
+            let (files, part) = files(&[("main.cf", "a = 1\n"), ("sender_routes", routes)]);
+            agent.stage(revision, &hash(char::from(b'0' + revision as u8)), &part, &files).expect("staged");
+        }
+        // A revision that closes nothing needs no note.
+        assert_eq!(exchange(&mut agent, switch(1, '1'), nothing).refused, None);
+        assert_eq!((agent.reads, noted(&agent)), (1, String::new()));
+
+        // The reasons take longer to read than a lease lasts. The program is renewed all the time and nothing is switched.
+        let slow = std::cell::RefCell::new(Some(queue::READING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())));
+        let (began, mut renewals) = (Instant::now(), 0);
+        let answer = exchange(&mut agent, switch(2, '2'), &mut |agent| {
+            assert_eq!(agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None).refused, None);
+            renewals += 1;
+            if began.elapsed() > Duration::from_millis(wire::LEASE_MS + 500) { slow.borrow_mut().take(); }
+        });
+        assert_eq!((answer.refused, numbers(&answer.state), answer.state.running, agent.reads), (Some(Why::NotInForce), (Some(1), Some(1)), true, 1));
+        assert!(renewals > 20, "the agent was held up: {renewals}");
+        // The note is there, and the next switch does not read the queue again.
+        assert_eq!(noted(&agent), wanted);
+        fs::rename(agent.root.join("spool"), agent.root.join("away")).expect("moved");
+        fs::write(agent.root.join("spool"), "no directory").expect("written");
+        assert_eq!(exchange(&mut agent, switch(2, '2'), nothing).refused, None);
+        assert_eq!((noted(&agent), numbers(&agent.state())), (wanted.clone(), (Some(2), Some(2))));
+        // Right after it the queue is read once more. That fails here, so it stays to be done.
+        let waited = Instant::now();
+        while !agent.noting.again.load(Ordering::SeqCst) { assert!(waited.elapsed() < Duration::from_secs(10), "the queue was not read again"); std::thread::sleep(Duration::from_millis(5)); }
+        // A domain that is closed already needs no other note.
+        assert_eq!(exchange(&mut agent, switch(2, '2'), nothing).refused, None);
+        assert_eq!(exchange(&mut agent, switch(3, '3'), nothing).refused, None);
+
+        // Without a note that can be made, the domain is not closed, and the program goes on as it was.
+        let forget = |agent: &Agent| agent.volume.forget_the_note();
+        forget(&agent);
+        assert_eq!(exchange(&mut agent, switch(2, '2'), nothing).refused, Some(Why::NotNoted));
+        assert_eq!((numbers(&agent.state()), agent.child.is_some()), ((Some(3), Some(3)), true));
+        // The program is down, and the revision in force closes a domain: it is not started without a note.
+        fs::remove_file(agent.root.join("spool")).expect("removed");
+        fs::rename(agent.root.join("away"), agent.root.join("spool")).expect("back");
+        assert_eq!(exchange(&mut agent, switch(2, '2'), nothing).refused, None);
+        stopped(&mut agent);
+        (agent.loaded, agent.until) = (None, 0);
+        fs::rename(agent.root.join("spool"), agent.root.join("away")).expect("moved");
+        fs::write(agent.root.join("spool"), "no directory").expect("written");
+        // The thread that reads the queue after the switch may still be at work with the directory as it was.
+        let waited = Instant::now();
+        while !agent.noting.again.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(1) { std::thread::sleep(Duration::from_millis(5)); }
+        forget(&agent);
+        let renew = || Request::Renew { revision: 2, hash: hash('2') };
+        assert_eq!(exchange(&mut agent, renew(), nothing).refused, Some(Why::NotNoted));
+        assert!(agent.child.is_none(), "the transport was started although nothing is noted");
+        fs::remove_file(agent.root.join("spool")).expect("removed");
+        fs::rename(agent.root.join("away"), agent.root.join("spool")).expect("back");
+        fs::write(deferred.join("4B2"), LOST).expect("a reason");
+        // A renewal does not wait while another connection reads.
+        let reading = queue::READING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        forget(&agent);
+        assert_eq!(exchange(&mut agent, renew(), nothing).refused, Some(Why::NotNoted));
+        drop(reading);
+        assert_eq!(exchange(&mut agent, renew(), nothing).refused, None);
+        assert!(agent.child.is_some() && noted(&agent).contains("4B2 "), "{}", noted(&agent));
+        end(&mut agent);
     }
 
     #[test]
