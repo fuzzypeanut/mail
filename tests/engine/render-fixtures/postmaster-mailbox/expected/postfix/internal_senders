@@ -1,5 +1,5 @@
-0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test
-0a000000-0000-4000-8000-000000000002@mailbox.invalid liam@example.test
-0a000000-0000-4000-8000-000000000003@mailbox.invalid emma@example.test
-0a000000-0000-4000-8000-000000000004@mailbox.invalid postmaster@example.test
-0b000000-0000-4000-8000-000000000001@mailbox.invalid noah@second.test
+0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@example.test
+0a000000-0000-4000-8000-000000000002@sender.mailbox.invalid liam@example.test
+0a000000-0000-4000-8000-000000000003@sender.mailbox.invalid emma@example.test
+0a000000-0000-4000-8000-000000000004@sender.mailbox.invalid postmaster@example.test
+0b000000-0000-4000-8000-000000000001@sender.mailbox.invalid noah@second.test

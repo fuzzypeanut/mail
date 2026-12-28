@@ -978,7 +978,7 @@
    "kind": "unreadable shape",
    "what": "Postfix: the hosted domains no longer only rename",
    "path": "postfix/main.cf",
-   "find": "virtual_alias_domains = texthash:$config_directory/virtual_domains\n",
+   "find": "virtual_alias_domains = sender.mailbox.invalid, texthash:$config_directory/virtual_domains\n",
    "replace": ""
   },
   {
@@ -1012,15 +1012,15 @@
    "kind": "unreadable shape",
    "what": "Postfix: the closed table emptied of its refusal",
    "path": "postfix/closed_addresses",
-   "find": "mailbox.invalid 550 5.1.1 No such address\n",
+   "find": "mailbox.invalid 550 5.1.1 No such address\nsender.mailbox.invalid 550 5.1.1 No such address\n",
    "replace": ""
   },
   {
    "kind": "unreadable shape",
    "what": "Postfix: the closed table defers instead of refusing",
    "path": "postfix/closed_addresses",
-   "find": "mailbox.invalid 550 5.1.1 No such address",
-   "replace": "mailbox.invalid 450 4.2.1 Try again"
+   "find": "\nsender.mailbox.invalid 550 5.1.1 No such address",
+   "replace": "\nsender.mailbox.invalid 450 4.2.1 Try again"
   },
   {
    "kind": "unreadable shape",
@@ -1039,7 +1039,7 @@
    "kind": "unreadable shape",
    "what": "Postfix: a member's message is held under its address",
    "path": "postfix/main.cf",
-   "find": "sender_canonical_maps = texthash:$config_directory/virtual_aliases\n",
+   "find": "sender_canonical_maps = texthash:$config_directory/sender_identities\n",
    "replace": ""
   },
   {
@@ -1051,44 +1051,99 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: the name a mailbox is delivered under in the table that recipients and headers go through",
+   "path": "postfix/internal_senders",
+   "append": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a sender held under the name its mailbox is delivered under",
+   "path": "postfix/sender_identities",
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid",
+   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a sender held as another mailbox",
+   "path": "postfix/sender_identities",
+   "find": "olivia@example.test 0a000000-0000-4000-8000-000000000001@",
+   "replace": "olivia@example.test 0b000000-0000-4000-8000-000000000001@"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a return to a sender reaches another mailbox",
+   "path": "postfix/virtual_aliases",
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid 0a000000-0000-4000-8000-000000000001@mailbox.invalid",
+   "replace": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid 0b000000-0000-4000-8000-000000000001@mailbox.invalid"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the domain of the senders is looked for in the table of hosted domains only",
+   "path": "postfix/main.cf",
+   "find": "virtual_alias_domains = sender.mailbox.invalid, ",
+   "replace": "virtual_alias_domains = "
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a header may name an internal address",
+   "path": "postfix/header_checks",
+   "find": "/^[^@%]*[@%].*m(",
+   "replace": "/^[^@%]*[@%].*n("
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a header may name an internal address by a route",
+   "path": "postfix/header_checks",
+   "find": "d.*!/ REJECT",
+   "replace": "d.*!/ WARN"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a table for the headers of an enclosed message",
+   "path": "postfix/main.cf",
+   "find": "nested_header_checks =\n",
+   "replace": "nested_header_checks = regexp:$config_directory/header_checks\n"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Postfix: a sender leaves as another member's address",
    "path": "postfix/internal_senders",
-   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test",
-   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid liam@example.test"
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@example.test",
+   "replace": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid liam@example.test"
   },
   {
    "kind": "unreadable shape",
    "what": "Postfix: a sender leaves as an address outside",
    "path": "postfix/internal_senders",
-   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test",
-   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@peer.test"
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@example.test",
+   "replace": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@peer.test"
   },
   {
    "kind": "unreadable shape",
    "what": "Postfix: an identifier leaves as it is",
    "path": "postfix/internal_senders",
-   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test\n",
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@example.test\n",
    "replace": ""
   },
   {
    "kind": "unreadable shape",
    "what": "Postfix: mail of a mailbox that is gone goes to other servers",
    "path": "postfix/sender_routes",
-   "find": "@mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n",
+   "find": "@sender.mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n",
    "replace": ""
   },
   {
    "kind": "unreadable shape",
    "what": "Postfix: a sender's mail is routed somewhere else",
    "path": "postfix/sender_routes",
-   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid DUNNO",
-   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid smtp:[collector.peer.test]"
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid DUNNO",
+   "replace": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid smtp:[collector.peer.test]"
   },
   {
    "kind": "unreadable shape",
    "what": "Postfix: a mailbox that is not hosted has a way out",
    "path": "postfix/sender_routes",
-   "append": "0c000000-0000-4000-8000-000000000001@mailbox.invalid DUNNO\n"
+   "append": "0c000000-0000-4000-8000-000000000001@sender.mailbox.invalid DUNNO\n"
   },
   {
    "kind": "unreadable shape",

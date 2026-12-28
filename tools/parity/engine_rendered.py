@@ -30,6 +30,11 @@ INTERNAL_DOMAIN = "mailbox.invalid"
 # What the postmaster of the server's name is renamed to when that name is hosted and has no such mailbox: discarded.
 NOBODY = "discarded@mailbox.invalid"
 INTERNAL = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@mailbox\.invalid"
+# The same mailbox as the sender of what it sent (piece 8c-31): never a name a recipient has.
+SENDER_DOMAIN = "sender.mailbox.invalid"
+SENDER = INTERNAL.replace("@", r"@sender\.")
+# The internal domain in a header, with what Postfix takes out of an address between its signs.
+NAMED = r'([\\"[:space:]]|\(.*\))*'.join(sign if sign != "." else "[.]" for sign in INTERNAL_DOMAIN)
 # The first rules of every list a recipient is judged by: the internal form is nobody's sender and nobody's recipient.
 CLOSED_FIRST = ("check_sender_access texthash:$config_directory/closed_addresses, "
                 "check_recipient_access texthash:$config_directory/closed_addresses, ")
@@ -44,14 +49,16 @@ CLOSED = {
     "postfix variable": {"$config_directory"},
     "dovecot variable": {"%{user | lower}", "%{user}", "%{user | domain}"},
     "rspamd variable": {"$PLUGINSDIR"},
-    # The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
-    "postfix header check": {"/^X-Spam[[:space:]]*:/ IGNORE"},
+    # The three lines of the header table: every copy of the filter's spam header that a sender wrote is taken out, and a
+    # message whose header names an internal address, however it is written, is refused.
+    "postfix header check": ["/^X-Spam[[:space:]]*:/ IGNORE",
+                             f"/^[^@%]*[@%].*{NAMED}/ REJECT 5.7.1 No such address", f"/^.*{NAMED}.*!/ REJECT 5.7.1 No such address"],
     # The two ends the template gives mail for the server itself, with the program of each: a name of the server is
     # refused, and the postmaster of one is discarded with this in the log (PRD 0093, piece 8c-12).
     "postfix own address": {"error:5.1.1 this server has no local mailboxes": "error",
                             "discard:mail for the postmaster of this server has no mailbox yet and is discarded": "discard"},
-    # The one line of the table that closes the internal form of an address to senders and recipients.
-    "postfix closed address": {"mailbox.invalid 550 5.1.1 No such address"},
+    # The two lines of the table that closes the internal form of an address to senders and recipients.
+    "postfix closed address": ["mailbox.invalid 550 5.1.1 No such address", "sender.mailbox.invalid 550 5.1.1 No such address"],
     # Core Sieve (RFC 5228) and the words of the three extensions, with the extension that brings each.
     "sieve word": {"require": None, "if": None, "anyof": None, "allof": None, "not": None, "stop": None, "address": None, "header": None, "exists": None,
                    ":is": None, ":matches": None, ":contains": None, ":all": None, ":domain": None, "fileinto": "fileinto", ":create": "mailbox",
@@ -94,7 +101,7 @@ def secret_value(found, product, name, value, where):
 
 # Postfix parameters whose value is a lookup table, a list of restrictions, or another identifier of the inventory.
 POSTFIX_TABLES = {"virtual_alias_domains": "domains", "virtual_alias_maps": "aliases", "virtual_mailbox_maps": "mailboxes", "smtpd_sender_login_maps": "plain",
-                  "sender_canonical_maps": "aliases", "smtp_generic_maps": "senders", "lmtp_generic_maps": "senders", "sender_dependent_default_transport_maps": "routes"}
+                  "sender_canonical_maps": "identities", "smtp_generic_maps": "senders", "lmtp_generic_maps": "senders", "sender_dependent_default_transport_maps": "routes"}
 # Mail to another server whose sender's mailbox is gone.
 NO_SENDER = "error:5.1.8 the mailbox that sent this message no longer exists"
 POSTFIX_FILTERS = {"smtpd_milters", "non_smtpd_milters"}
@@ -168,8 +175,13 @@ def postfix_value(found, name, value, where, tables):
     elif name in POSTFIX_TABLES:
         if where.startswith("postfix/master.cf"):
             found.error(where, f"{name} is set for one service: what an address is renamed to is the same for all")
+        if name == "virtual_alias_domains":
+            # The hosted domains, and before them the one of the senders, which is never in the table.
+            if not value.startswith(SENDER_DOMAIN + ", "):
+                found.error(where, f"{name} does not begin with the domain of the senders: {value!r}")
+            value = value.removeprefix(SENDER_DOMAIN + ", ")
         named = table(value)
-        if tables.get(named, POSTFIX_TABLES[name]) != POSTFIX_TABLES[name] and POSTFIX_TABLES[name] in ("aliases", "senders", "routes"):
+        if tables.get(named, POSTFIX_TABLES[name]) != POSTFIX_TABLES[name] and POSTFIX_TABLES[name] in ("aliases", "identities", "senders", "routes"):
             found.error(where, f"{name} reads the table {named} as two kinds of table")
         tables[named] = POSTFIX_TABLES[name]
     elif name == "sender_canonical_classes":
@@ -182,6 +194,10 @@ def postfix_value(found, name, value, where, tables):
             found.error(where, f"{name} is not the internal domain the template writes: {value!r}")
     elif name == "header_checks":
         tables[table(value)] = "headers"
+    elif name == "nested_header_checks":
+        # Nothing: the header table is for the message's own headers, never another table for those inside it.
+        if value:
+            found.error(where, f"{name} is not empty: {value!r}")
     elif name == "transport_maps":
         tables[table(value)] = "own"
     elif name == "smtpd_client_event_limit_exceptions":
@@ -300,8 +316,9 @@ def postfix(root, found):
         if required not in parameters:
             found.error("postfix/main.cf", f"does not set {required}")
     hosted, renamed, delivered = set(), {}, set()
-    # What each identifier is written as when a message leaves, the senders that have a way out, and the end of every other.
-    written_as, routed, ended = {}, set(), False
+    # What each address is renamed to as a sender, where a return to that goes, what it is written as when a message leaves,
+    # the senders that have a way out, and the end of every other.
+    sent_as, returned, written_as, routed, ended = {}, {}, {}, set(), False
     # The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
     unowned, discarded, refused = None, False, set()
     for name in names:
@@ -317,12 +334,12 @@ def postfix(root, found):
         if tables[name] == "headers":
             # Patterns, not keys: held to the closed text the template writes, so that no setting can reach them.
             lines = lines_of(root / name, found, where)
-            if not lines or any(line not in CLOSED["postfix header check"] for line in lines):
+            if lines != CLOSED["postfix header check"]:
                 found.error(where, "is not the header table the template writes")
             continue
         if tables[name] == "closed":
             lines = lines_of(root / name, found, where)
-            if sorted(lines) != sorted(CLOSED["postfix closed address"]):
+            if lines != CLOSED["postfix closed address"]:
                 found.error(where, "is not the table that closes the internal form of an address")
             continue
         for number, line in enumerate(lines_of(root / name, found, where), 1):
@@ -355,6 +372,15 @@ def postfix(root, found):
                 good = key.startswith("postmaster@") and key.partition("@")[2] in hosted and unowned is None
                 if good:
                     unowned = key
+            elif kind == "aliases" and re.fullmatch(SENDER, key):
+                # A return to a sender: from the one name of a mailbox to the other.
+                good = re.fullmatch(INTERNAL, value) and key not in returned
+                if good:
+                    returned[key] = value
+            elif kind == "identities":
+                good = re.fullmatch(ADDRESS, key) and not internal(key) and re.fullmatch(SENDER, value) and key not in sent_as
+                if good:
+                    sent_as[key] = value
             elif kind == "aliases":
                 # An address of a hosted domain, renamed to one mailbox's internal address. No other renaming exists:
                 # none to an address outside, none to a second address, none of a whole domain.
@@ -363,15 +389,15 @@ def postfix(root, found):
                 if good:
                     renamed[key] = value
             elif kind == "senders":
-                good = re.fullmatch(INTERNAL, key) and re.fullmatch(ADDRESS, value) and not internal(value) and key not in written_as
+                good = re.fullmatch(SENDER, key) and re.fullmatch(ADDRESS, value) and not internal(value) and key not in written_as
                 if good:
                     written_as[key] = value
-            elif kind == "routes" and key == "@" + INTERNAL_DOMAIN:
+            elif kind == "routes" and key == "@" + SENDER_DOMAIN:
                 found.use("postfix", "daemon-program", "error", f"{where}:{number}")
                 good = value == NO_SENDER and not ended
                 ended = True
             elif kind == "routes":
-                good = re.fullmatch(INTERNAL, key) and value == "DUNNO" and key not in routed
+                good = re.fullmatch(SENDER, key) and value == "DUNNO" and key not in routed
                 if good:
                     routed.add(key)
             elif kind == "mailboxes":
@@ -384,11 +410,18 @@ def postfix(root, found):
                 found.error(f"{where}:{number}", "is not a key and a value of this table")
     if set(renamed.values()) != delivered:
         found.error("postfix", "does not deliver exactly the mailboxes that its addresses are renamed to")
-    # A sender is the mailbox while the transport holds the message and the address outside: exactly the renaming the
-    # other way round, and no way out for the sender of a mailbox that is gone.
-    if written_as != {value: key for key, value in renamed.items()}:
+    # A sender is the mailbox while the transport holds the message and the address outside: the same renaming with the
+    # other domain, back again as the message leaves, a return to the mailbox itself, and no way out for the sender of a
+    # mailbox that is gone. The table that is asked for recipients and headers too holds no name a recipient can have.
+    def sender(name):
+        return name.replace(INTERNAL_DOMAIN, SENDER_DOMAIN)
+    if sent_as != {key: sender(value) for key, value in renamed.items()}:
+        found.error("postfix", "does not hold each sender as the mailbox that its address is renamed to")
+    if returned != {sender(name): name for name in delivered}:
+        found.error("postfix", "does not return a message to the mailbox that sent it")
+    if written_as != {sender(value): key for key, value in renamed.items()}:
         found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it")
-    if not ended or routed != delivered:
+    if not ended or routed != {sender(name) for name in delivered}:
         found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers")
     # Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
     # and not refused at RCPT, mail that a sender addressed to it would be lost without a word.

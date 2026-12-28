@@ -1105,13 +1105,18 @@ async fn a_list_too_large_for_the_engine_is_refused_with_the_limit_and_everythin
     assert_eq!(numbers(hosting.revisions(&first.who).await.unwrap()), (Some(set.revision + 3), None, Some(set.revision + 3)));
 }
 
+/// The way to the Mail database as its owner, the migration role.
+fn migration_role() -> PgConnectOptions {
+    let file = std::env::var("FP_MAIL_TEST_MIGRATION_URL_FILE").expect("FP_MAIL_TEST_MIGRATION_URL_FILE names the migration role's URL file of tests/run.sh");
+    fs::read_to_string(file).expect("the URL file").trim().parse::<PgConnectOptions>().expect("a database URL").ssl_mode(PgSslMode::VerifyFull)
+}
+
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_unchanged() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     // As the migration role, in a schema of its own that is dropped afterwards: the real tables are not touched.
-    let file = std::env::var("FP_MAIL_TEST_MIGRATION_URL_FILE").expect("FP_MAIL_TEST_MIGRATION_URL_FILE names the migration role's URL file of tests/run.sh");
-    let options = fs::read_to_string(file).expect("the URL file").trim().parse::<PgConnectOptions>().expect("a database URL").ssl_mode(PgSslMode::VerifyFull);
+    let options = migration_role();
     let schema = format!("hosting_upgrade_{}", tag());
     let owner = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.expect("the Mail database as its owner");
     sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&owner).await.expect("a schema");
