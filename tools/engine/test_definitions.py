@@ -300,6 +300,16 @@ class Compose(Case):
         change(document)
         return definitions.compose_errors(document, PROFILE) + definitions.static_errors(document)
 
+    def test_a_part_of_another_kind_is_an_error_and_not_a_crash(self):
+        # Review of pull request 40: a list where a mapping belongs lost the report.
+        for part, fragment in (("networks", "the only network must be"), ("volumes", "the volumes must be exactly")):
+            for malformed in (["engine"], [{"engine": {}}], "engine", 5, True, None, [], {"engine": ["internal"]}):
+                def change(document):
+                    document[part] = malformed
+                self.assert_error(self.errors(change), fragment)
+        for malformed in (5, "KILL", {"KILL": None}, [5, "KILL"], [["KILL"]]):
+            self.service("postfix", "adds the capabilities", cap_add=malformed)
+
     def service(self, program, fragment, **changes):
         def change(document):
             for key, value in changes.items():

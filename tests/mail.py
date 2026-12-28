@@ -7,6 +7,7 @@ import email.policy
 import email.utils
 import hashlib
 import imaplib
+import io
 import json
 import os
 from pathlib import Path
@@ -182,10 +183,17 @@ def token(org, who, gateway=WORKSPACE_GATEWAY):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0):  # noqa: PLR0913
+    """One request. With repeat, for a read that a phase polls: asked again when its delegation was over on arrival."""
+    assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
-    all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+    # Authorization takes a delegation for five seconds at most. One whose signing took long is replaced before it is sent.
+    for _ in range(10):
+        asked = int(time.time())
+        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+        if time.time() < asked + 2:
+            break
     if body is not None:
         all_headers["Content-Type"] = "application/json"
     all_headers.update(headers or {})
@@ -197,8 +205,13 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
         answer = error
     with answer:
         text = answer.read()
-        expected_set = expected if isinstance(expected, (tuple, list, set)) else (expected,)
-        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400])
+        expected_set = set(expected) if isinstance(expected, (tuple, list, set)) else {expected}
+        # On a busy machine the delegation can be over before Mail has asked Authorization. Mail's answer does not say whether
+        # that was the reason, so nothing but a read that asked for it is repeated, and only after the refusal of access itself.
+        if repeat and answer.status == 403 and 403 not in expected_set and time.time() >= asked + 5 and json.loads(text).get("code") == "ACCESS_DENIED":
+            print(f"AGAIN {method} {path}: 403 {time.time() - asked:.1f} s after its delegation was issued, for five seconds at most", file=sys.stderr, flush=True)
+            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1)
+        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400], f"{time.time() - asked:.1f} s after its delegation was issued")
         if raw:
             return text
         return json.loads(text) if text else None
@@ -308,7 +321,7 @@ def sync(account, who=alice_actor, org="org-first"):
     api("POST", "/accounts/sync", params={"id": account}, who=who, org=org)
 
 def account_status(account, who=alice_actor, org="org-first"):
-    return next(a for a in api("GET", "/accounts", who=who, org=org)["items"] if a["id"] == account)
+    return next(a for a in api("GET", "/accounts", who=who, org=org, repeat=5)["items"] if a["id"] == account)
 
 def settled(account, who=alice_actor, allow_error=False, org="org-first"):
     """Request a sync and wait until it has finished."""
@@ -445,7 +458,7 @@ def latest_revision(draft):
     return api("GET", "/draft", params={"id": draft})["revision"]
 
 def wait_submission(submission, statuses, seconds=120):
-    return wait(lambda: next((s for s in api("GET", "/submissions")["items"] if s["id"] == submission and s["status"] in statuses), None),
+    return wait(lambda: next((s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == submission and s["status"] in statuses), None),
                 f"submission {statuses}", seconds)
 
 def increment1():
@@ -550,6 +563,16 @@ def increment1():
     forwarded = [p for p in carol[0][2].iter_attachments()]
     assert hashlib.sha256(forwarded[0].get_payload(decode=True)).hexdigest() == state["attachment_sha"]
     print("PASS reply threading headers, reply-all recipient rules and forward with original attachments")
+    # A message to oneself is in Inbox and in Sent. The conversation shows it once, as the copy that was opened.
+    own = api("POST", "/drafts", dict(account=account), expected=201)
+    saved = api("PUT", "/draft", dict(to=[dict(address="alice@example.test")], subject="Note to self", html="<p>Remember</p>"),
+                params={"id": own["id"]}, headers={"If-Match": f'"{own["revision"]}"'})
+    wait_submission(api("POST", "/send", dict(draft=own["id"], revision=saved["revision"]), expected=202)["id"], {"relayed"})
+    for role in ("inbox", "sent"):
+        opened = wait(lambda: find(account, "Note to self", role), f"the note in {role}", 120)["id"]
+        shown = api("GET", "/thread", params={"id": opened})["items"]
+        assert [i["id"] for i in shown] == [opened], (role, opened, shown)
+    print("PASS a conversation shows a message that is in two folders once, as the copy that was opened")
     invite = api("GET", "/message", params={"id": find(account, "Invitation: Planning")["id"]})
     assert invite["body"]["invitation"]["summary"] == "Planning" and invite["body"]["invitation"]["organizer"] == "bob@example.test"
     answer = api("POST", "/invitation/respond", dict(message=invite["id"], response="accept"), expected=202)
@@ -1173,7 +1196,7 @@ def relay_counts(user="grace@example.test"):
         return json.loads(answer.read()).get(user, dict(logins=0, lookups=0))
 
 def submission(identifier):
-    return next(s for s in api("GET", "/submissions")["items"] if s["id"] == identifier)
+    return next(s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == identifier)
 
 def sent_copy(identifier, value, seconds=60):
     return wait(lambda: (lambda s: s if s["sentCopy"] == value else None)(submission(identifier)), f"Sent copy {value}", seconds)
@@ -1305,12 +1328,13 @@ def refuse_grace():
     login = account_status(load_state()["grace"])["username"]
     greenmail("DELETE", f"/api/user/{login}")
 
-def readmit_grace(name):
+def readmit_grace(name, synchronize=True):
     """GreenMail does not take back a deleted login, so the account continues with a new one."""
     login = f"grace.{name}@example.test"
     greenmail("POST", "/api/user", dict(email=login, login=login, password=f"grace-{name}"))
     grace_update(username=login, password=f"grace-{name}", sentCopy="append")
-    settled(load_state()["grace"])
+    if synchronize:
+        settled(load_state()["grace"])
 
 def bodies(subject):
     return [m[2].get_body(preferencelist=("plain", "html")).get_content() for m in received("bob", subject)]
@@ -1450,7 +1474,7 @@ def olivia_sends(subject, seconds=0):
 
 def olivia_submission(identifier, statuses=None, seconds=60):
     def current():
-        found = next((s for s in api("GET", "/submissions", **OLIVIA)["items"] if s["id"] == identifier), None)
+        found = next((s for s in api("GET", "/submissions", repeat=5, **OLIVIA)["items"] if s["id"] == identifier), None)
         return found if found and (not statuses or found["status"] in statuses) else None
     return wait(current, f"submission {statuses}", seconds)
 
@@ -1637,12 +1661,15 @@ def isolation_setup():
 
 def isolation_stalled():
     """R-3 and R-6: a stalled SMTP server, then a stalled IMAP server, do not hold up another server's deliveries."""
-    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "slow15-a") for n in range(1, 6)]
-    wait(lambda: sum("start" in sessions(f"lane{n}@example.test", time.time() - 10) for n in range(1, 6)) >= 4, "the stalled deliveries", 20, 0.2)
+    relay_control("/gate")
+    started = time.time()
+    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "gate-a") for n in range(1, 6)]
+    wait(lambda: sum("held" in sessions(f"lane{n}@example.test", started) for n in range(1, 6)) >= 4, "the stalled deliveries", 60, 0.2)
     for n in range(3):
         healthy = wait_submission(lane_sends("steady", f"Isolation steady {n}"), {"relayed"}, 12)
         assert delay(healthy) < 5, healthy
-    assert not any(submission(i)["status"] == "relayed" for i in slow)
+    assert sum(submission(i)["status"] == "sending" for i in slow) == 4, "the stalled deliveries did not go on all the time"
+    relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
     print("PASS messages on a healthy server were delivered within 5 seconds of being due while another server was stalled")
@@ -1660,29 +1687,39 @@ def isolation_stalled():
 def isolation_refused():
     """PRD 0064 R-3 while every delivery slot is taken by two stalled servers."""
     olivia_access(grant="full")
-    due = time.time() + 20
-    refused = olivia_sends("Isolation refused", 20)["submission"]
+    due = time.time() + 40
+    refused = olivia_sends("Isolation refused", 40)["submission"]
     olivia_access()
-    time.sleep(max(0, due - time.time() - 8))
+    relay_control("/gate")
     started = time.time()
     lanes = [1, 2, 3, 4, 6, 7, 8, 9]
-    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "slow20-a") for n in lanes]
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 20, 0.2)
-    ended = olivia_submission(refused, {"failed"}, 30)
+    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "gate-a") for n in lanes]
+    wait(lambda: all("held" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 40, 0.2)
+    assert time.time() < due, "the message was due before every slot was taken"
+    ended = olivia_submission(refused, {"failed"}, 60)
     assert ended["errorCode"] == "SEND_NOT_PERMITTED" and ended["attempts"] == 0 and delay(ended) < 10, ended
     assert all(submission(i)["status"] == "sending" for i in slow), "the slots were not all taken"
+    relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
 def isolation_limits():
-    """R-4: twelve accounts on three stalled hosts, with two messages each, all due at once."""
+    """R-4: twelve accounts on three stalled hosts, with two messages each. The first ones wait until as many as may run do, and
+    two seconds more for any that may not. Three groups are due five seconds apart, because Mail takes any of the messages
+    that are due together. First two accounts of a host of their own, with room left: their second messages come due while
+    the first ones wait, and only the limit of one for each account holds them back. Then the five of one host, of which
+    four must run at once. Then the five of the other, which take the two places that are left."""
+    relay_control("/gate")
     at = int(time.time()) + 40
     sent = []
     for turn in ("a", "b"):
         for n in range(1, 13):
-            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", f"slow6-{turn}", at=at + (turn == "b")))
+            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", "gate-a" if turn == "a" else "slow6-b", at=at + (turn == "b") + (0 if n > 10 else 5 if n <= 5 else 10)))
     assert time.time() < at, "the messages were not ready in time"
+    wait(lambda: sum(e[2] == "held" and e[0] >= at - 1 and e[1].startswith("lane") for e in relay_control("/events")) >= 8, "eight deliveries at once", 100, 0.2)
+    time.sleep(2)
+    relay_control("/pass")
     for identifier in sent:
         wait_submission(identifier, {"relayed"}, 180)
     log = [e for e in relay_control("/events") if e[0] >= at - 1 and e[1].startswith("lane")]
@@ -1703,10 +1740,12 @@ def isolation_limits():
     print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
 
 def isolation_claims_send():
-    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient."""
-    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "slow5-a"), lost=lane_sends("lane2", "Isolation lost", "slow18-a"),
+    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient: the first until
+    the runner opens the gate, the second for long enough that the worker's renewal finds the loss."""
+    relay_control("/gate")
+    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "gate-a"), lost=lane_sends("lane2", "Isolation lost", "slow40-a"),
                long=lane_sends("lane3", "Isolation long", "slow16-a", "slow16-b")))
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 20, 0.2)
+    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 60, 0.2)
 
 def isolation_claims():
     state = load_state()["claims"]
@@ -1718,11 +1757,13 @@ def isolation_claims():
     print("PASS a worker that lost its claim sent no body and changed nothing; a delivery longer than the claim period was sent once")
 
 def isolation_kill_send():
-    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "slow18-a"), body=lane_sends("lane2", "Isolation killed body", "body18-a")))
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 20, 0.2)
-    time.sleep(2)
+    """The runner kills the worker while the relay holds the first delivery's recipient and the second one's body."""
+    relay_control("/gate")
+    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "gate-a"), body=lane_sends("lane2", "Isolation killed body", "body25-a")))
+    wait(lambda: all("held" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 60, 0.2)
 
 def isolation_killed():
+    relay_control("/pass")
     wait(ready, "Mail")
     state = load_state()["killed"]
     assert wait_submission(state["envelope"], {"relayed"}, 180)["attempts"] == 2
@@ -1738,32 +1779,40 @@ def accepted(account):
     return account_status(account)["status"] in ("connected", "syncing")
 
 def isolation_refused_late():
-    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup."""
+    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup.
+    While a login is held only the new credentials are saved: Mail gives a login 60 seconds, and a synchronization may take
+    longer. That the server itself then refused the old ones is counted by the relay, not concluded from the time."""
     account = load_state()["grace"]
     def holding(login, count):
         wait(lambda: relay_control("/counts").get("held", 0) > count, "a held login", 60, 0.2)
+    def released(login, name, before):
+        relay_control(f"/release/{login}")
+        wait(lambda: relay_control("/counts").get(name, 0) > before.get(name, 0), "the server's refusal of the old credentials", 60, 0.2)
     old = account_status(account)["username"]
-    before = relay_control("/counts").get("held", 0)
+    counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
     identifier = grace_sends("Isolation refused late")
-    holding(old, before)
-    readmit_grace("fence")
-    relay_control(f"/release/{old}")
-    done = wait_submission(identifier, {"relayed"}, 60)
+    holding(old, counts.get("held", 0))
+    readmit_grace("fence", synchronize=False)
+    released(old, "refusedSmtp", counts)
+    # Longer than Mail waits after a failure of another kind, so that such a failure shows its reason here.
+    done = wait_submission(identifier, {"relayed"}, 180)
     assert done["attempts"] == 2 and accepted(account), (done, account_status(account))
+    settled(account)
     sent_copy(identifier, "reconciled", 150)
     old = account_status(account)["username"]
     identifier = grace_sends("Isolation lookup refused late")
     wait_submission(identifier, {"relayed"})
-    before = relay_control("/counts").get("held", 0)
+    counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
-    holding(old, before)
-    readmit_grace("fence2")
-    relay_control(f"/release/{old}")
+    holding(old, counts.get("held", 0))
+    readmit_grace("fence2", synchronize=False)
+    released(old, "refusedImap", counts)
     time.sleep(8)
     assert accepted(account), account_status(account)
+    settled(account)
     print("PASS credentials that were refused after they had been replaced did not mark the account, and the message was sent with the new ones")
 
 def isolation_superseded_send():
@@ -1792,8 +1841,7 @@ def isolation_renew():
 def isolation_outage_send():
     started = time.time()
     save_state(outage=lane_sends("lane4", "Isolation outage", "body12-a"))
-    wait(lambda: "start" in sessions("lane4@example.test", started), "the delivery", 20, 0.2)
-    time.sleep(1)
+    wait(lambda: "held" in sessions("lane4@example.test", started), "the delivery's body", 60, 0.2)
 
 def isolation_outage():
     done = wait_submission(load_state()["outage"], {"relayed", "unknown"}, 60)
@@ -1804,7 +1852,7 @@ def isolation_envelope():
     """R-5: the runner has limited the steps before the body to 15 seconds."""
     wait(ready, "Mail")
     identifier = lane_sends("lane1", "Isolation envelope", *(f"slow6-{c}" for c in "abcde"))
-    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 30)
+    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 60)
     assert ended["errorCode"] == "SERVER_TIMEOUT" and ended["attempts"] == 1 and 60 < -delay(ended) <= 120, ended
     assert not bodies("Isolation envelope")
     api("POST", "/submission/cancel", params={"id": identifier})
@@ -2026,6 +2074,38 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    late_refusals()
+
+def late_refusals():
+    """A 403 that arrives after the delegation was over: one request, unless it is a read that asked to be repeated."""
+    from unittest import mock
+    def asks(method, answers, seconds=6, **more):
+        clock, sent = [1000.0], []
+        def answer(request, **_):
+            sent.append(request.get_method())
+            status, code = answers[min(len(sent), len(answers)) - 1]
+            clock[0] += seconds
+            body = io.BytesIO(json.dumps(dict(code=code)).encode())
+            if status == 200:
+                body.status = 200
+                return body
+            raise HTTPError(request.full_url, status, "", {}, body)
+        with mock.patch.multiple(sys.modules[__name__], urlopen=answer, token=lambda *_: "delegation", time=mock.Mock(time=lambda: clock[0])), \
+             mock.patch.object(ssl, "create_default_context"):
+            try:
+                api(method, "/accounts", **more)
+            except AssertionError:
+                return "failed", len(sent)
+        return "answered", len(sent)
+    denied, good = (403, "ACCESS_DENIED"), (200, "")
+    assert asks("POST", [denied, good], body={}) == ("failed", 1), "a request that changes something was sent again"
+    assert asks("GET", [denied, good]) == ("failed", 1), "a read that did not ask for it was sent again"
+    assert asks("GET", [(403, "SEND_NOT_PERMITTED"), good], repeat=5) == ("failed", 1), "a refusal for another reason was asked again"
+    assert asks("GET", [denied, good], seconds=1, repeat=5) == ("failed", 1), "a refusal while the delegation was good was asked again"
+    assert asks("GET", [denied, good], repeat=5) == ("answered", 2)
+    assert asks("GET", [denied], repeat=5) == ("failed", 6), "a lasting refusal passed"
+    assert asks("POST", [good], repeat=5) == ("failed", 0), "a request that changes something may be repeated"
+    print("PASS a late refusal is asked again only for a read that is polled, and any other request is sent once")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
@@ -2853,6 +2933,9 @@ UNSET = {"revision": 0, "values": {}}
 HOME = "home@private.test"
 olivia, second = dict(who=other_actor), dict(org="org-second")
 
+# How the administrative Gateway asks for the server's values beside an organization's.
+INHERIT = {"X-FP-Include-Inherited": "server"}
+
 def change(path, values, expected=200, **who):
     """Write to a settings level at its current revision, under a new request ID."""
     revision = api("GET", path, **who)["revision"]
@@ -2889,6 +2972,7 @@ def levels():
     organization's settings are its own."""
     for path in (SERVER, ORGANIZATION):
         assert api("GET", path) == UNSET, "a refused write was stored"
+    assert api("GET", ORGANIZATION, headers=INHERIT) == dict(UNSET, inherited={})
     assert api("GET", ORGANIZATION, **second) == UNSET
     # Olivia manages her organization, not the server, and may not diagnose.
     assert api("GET", ORGANIZATION, **olivia) == UNSET
@@ -2957,8 +3041,15 @@ def levels():
     assert api("PUT", SERVER, dict(first, values={BLOCKED: ["other.test"]}), expected=409) == {"code": "REQUEST_ID_REUSED"}
     assert api("PUT", SERVER, dict(first, requestId=str(uuid4())), expected=409) == {"code": "STALE_REVISION"}
     assert api("GET", SERVER) == saved
+    # Olivia may not read the server level. The server's values that affect her organization are shown to her when the
+    # Gateway asks for them, only on the read and only with the organization's permission on the administrative Gateway.
+    assert api("GET", ORGANIZATION, headers=INHERIT, **olivia) == dict(UNSET, inherited=saved["values"])
+    for other_value in ("", "organization", "Server"):
+        assert api("GET", ORGANIZATION, headers={"X-FP-Include-Inherited": other_value}, **olivia) == UNSET
+    api("GET", SERVER, expected=403, headers=INHERIT, **olivia)
+    assert api("GET", ORGANIZATION, expected=403, headers=INHERIT, **workspace)["code"] == "ACCESS_DENIED"
     # The same request ID is a different request on another route and in another organization.
-    own = api("PUT", ORGANIZATION, dict(revision=0, requestId=request, values={BLOCKED: ["orgblock.test", "both.test"]}))
+    own = api("PUT", ORGANIZATION, dict(revision=0, requestId=request, values={BLOCKED: ["orgblock.test", "both.test"]}), headers=INHERIT)
     assert own == {"revision": 1, "values": {BLOCKED: ["orgblock.test", "both.test"]}}, own
     other = api("PUT", ORGANIZATION, dict(revision=0, requestId=request, values={BLOCKED: ["second.test"], DOMAINS: ["example.test", "private.test"]}), **second)
     assert other == {"revision": 1, "values": {BLOCKED: ["second.test"], DOMAINS: ["example.test", "private.test"]}}, other
@@ -3539,6 +3630,16 @@ def gw_document(body, level):
         and 0 <= body["revision"] <= 9007199254740991 and isinstance(body["values"], dict) \
         and all(setting in fields and gw_layer(fields[setting], value) for setting, value in body["values"].items())
 
+def gw_inherited(body):
+    """An organization read that asked for the server's values (managed_reply): a snapshot and, beside it, values of
+    settings declared at both levels that are neither private nor a reference."""
+    fields = {field["id"]: field for field in declared() if {"server", "organization"} <= set(field["levels"])
+              and field.get("private") is not True and "referenceType" not in field}
+    if not isinstance(body, dict) or not isinstance(body.get("inherited"), dict):
+        return False
+    return gw_document({name: value for name, value in body.items() if name != "inherited"}, "organization") \
+        and all(setting in fields and gw_layer(fields[setting], value) for setting, value in body["inherited"].items())
+
 def gw_conflict(body, level):
     if not isinstance(body, dict):
         return False
@@ -3619,8 +3720,18 @@ def levels_conformance():
                 ("organization", api("GET", ORGANIZATION, **second))]
     for level, body in answers:
         assert gw_document(body, level), (level, body)
-    # (D) The inherited server layers are not built: with the header the organization read is the ordinary snapshot.
-    assert api("GET", ORGANIZATION, headers={"X-FP-Include-Inherited": "server"}) == api("GET", ORGANIZATION)
+    # Platform PRD 0066 S-14: asked for, the server's values stand beside the organization's own, and nothing else does.
+    assert not gw_inherited({"revision": 1, "values": {}}) and not gw_inherited({"revision": 1, "values": {}, "inherited": {MARK: True}})
+    assert not gw_inherited({"revision": 1, "values": {}, "inherited": {RETENTION: {"byResource": {}}}})
+    api("GET", SERVER, expected=403, **second)
+    raw = api("GET", ORGANIZATION, headers=INHERIT, raw=True, **second)
+    seen = json.loads(raw)
+    assert gw_inherited(seen) and seen == dict(api("GET", ORGANIZATION, **second), inherited=api("GET", SERVER)["values"]), seen
+    assert set(seen["inherited"]) == {BLOCKED, DOMAINS, RETENTION, NOTIFY}, seen
+    assert b"conform-organization.test" not in raw and b"org-first" not in raw, raw
+    assert gw_document(api("GET", SERVER, headers=INHERIT), "server")
+    print("PASS an organization administrator without the server permission reads the server's four values beside the organization's own,"
+          " in the shape the Gateway passes on, and nothing of another organization")
     print(f"PASS {len(answers)} answers to reads and writes of the server and organization levels are exactly a revision and the values of settings"
           " declared at that level, each in the shape of its rule")
 

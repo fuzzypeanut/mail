@@ -538,12 +538,13 @@ def compose_errors(document, profile):
     services, wanted = document.get("services"), compose(profile, {p: None for p in images.IMAGES})
     if not isinstance(services, dict) or set(services) != set(wanted["services"]):
         return ["the Compose services must be exactly %s, and %s, the install step of the agent" % (", ".join(PROGRAMS), AGENT)]
-    network = (document.get("networks") or {}).get(NETWORK)
-    if (set(document.get("networks") or {}) != {NETWORK} or not isinstance(network, dict) or network.get("internal") is not True
+    networks = document.get("networks")
+    network = networks.get(NETWORK) if isinstance(networks, dict) else None
+    if (not isinstance(networks, dict) or set(networks) != {NETWORK} or not isinstance(network, dict) or network.get("internal") is not True
             or not set(network) <= {"internal", "name", "ipam"} or network.get("ipam") not in (None, {})):
         errors.append("the only network must be %s, internal, with nothing else set" % NETWORK)
-    volumes = document.get("volumes") or {}
-    if set(volumes) != set(wanted["volumes"]) or not all(isinstance(v, dict) and set(v) <= {"name"} for v in volumes.values()):
+    volumes = document.get("volumes")
+    if not isinstance(volumes, dict) or set(volumes) != set(wanted["volumes"]) or not all(isinstance(v, dict) and set(v) <= {"name"} for v in volumes.values()):
         errors.append("the volumes must be exactly %s, each a plain named volume" % ", ".join(sorted(wanted["volumes"])))
     for program in PROGRAMS + (AGENT,):
         service, want = services[program], wanted["services"][program]
@@ -566,8 +567,9 @@ def compose_errors(document, profile):
             error("the root file system is not read-only")
         if service.get("cap_drop") != ["ALL"]:
             error("does not drop every capability")
-        if sorted(service.get("cap_add") or []) != want.get("cap_add", []):
-            error("adds the capabilities %s, the profile allows %s" % (sorted(service.get("cap_add") or []), want.get("cap_add", [])))
+        added = service.get("cap_add") or []
+        if not isinstance(added, list) or sorted(map(str, added)) != want.get("cap_add", []):
+            error("adds the capabilities %s, the profile allows %s" % (sorted(map(str, added)) if isinstance(added, list) else repr(added), want.get("cap_add", [])))
         if service.get("security_opt") != ["no-new-privileges:true"]:
             error("security_opt is not exactly no-new-privileges:true")
         networks = service.get("networks")

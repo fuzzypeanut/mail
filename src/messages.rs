@@ -194,16 +194,18 @@ pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {ITEM} FROM message m JOIN folder f ON f.id=m.folder_id"));
     scope(&mut query, &who);
     query.push(" JOIN message seed ON seed.account_id=m.account_id AND seed.thread_key=m.thread_key WHERE seed.id=").push_bind(target.id)
-        .push(" AND (coalesce(f.role,'') NOT IN ('trash','junk') OR m.id=seed.id) AND NOT m.blocked ORDER BY m.sent_at, m.id LIMIT 200");
-    let rows = query.build().fetch_all(&app.db).await?;
+        .push(" AND (coalesce(f.role,'') NOT IN ('trash','junk') OR m.id=seed.id) AND NOT m.blocked ORDER BY m.id<>seed.id, m.sent_at, m.id LIMIT 200");
+    let mut rows = query.build().fetch_all(&app.db).await?;
     if rows.is_empty() { return Err(MISSING) }
-    // The same message can appear in several folders (for example Inbox and All Mail); show it once.
+    // The same message can appear in several folders (for example Inbox and All Mail); show it once. The opened copy comes
+    // first here, so that it is the one that stays: the reader expands it by its id.
     let mut seen = std::collections::HashSet::new();
-    let items: Vec<Value> = rows.iter().map(item).filter(|i| {
-        let key = format!("{}|{}|{}", i["sentAt"], i["from"]["address"], i["subject"]);
-        seen.insert(key)
-    }).collect();
-    ok(json!({"items": items}))
+    rows.retain(|row| {
+        let i = item(row);
+        seen.insert(format!("{}|{}|{}", i["sentAt"], i["from"]["address"], i["subject"]))
+    });
+    rows.sort_by_key(|row| (row.get::<chrono::DateTime<chrono::Utc>,_>(7), row.get::<Uuid,_>(0)));
+    ok(json!({"items": rows.iter().map(item).collect::<Vec<_>>()}))
 }
 
 #[derive(Deserialize)]
