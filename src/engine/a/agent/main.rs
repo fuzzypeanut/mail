@@ -336,7 +336,8 @@ fn mailboxes_in(root: &Path) -> Option<Vec<String>> {
 }
 
 /// The process ids in the answer of a command that lists processes (`Program::anew`): a header line with a column
-/// `pid`, then one line for each process. None: the answer is not of that form, and nothing is concluded from it.
+/// `pid`, then one line for each process. None: the answer is not of that form, and nothing is concluded from it. A number
+/// that is no positive `pid_t` is not of that form: as a negative one it would name a process group to `kill`.
 fn processes_in(output: &[u8]) -> Option<Vec<u32>> {
     let mut lines = std::str::from_utf8(output).ok()?.lines();
     let header: Vec<&str> = lines.next()?.split('\t').collect();
@@ -345,7 +346,7 @@ fn processes_in(output: &[u8]) -> Option<Vec<u32>> {
     for line in lines {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() != header.len() || fields[column].is_empty() || !fields[column].bytes().all(|b| b.is_ascii_digit()) { return None }
-        found.push(fields[column].parse().ok().filter(|pid| *pid > 1)?);
+        found.push(fields[column].parse().ok().filter(|pid| *pid > 1 && libc::pid_t::try_from(*pid).is_ok())?);
     }
     Some(found)
 }
@@ -2039,7 +2040,9 @@ mod tests {
         let _ = second.kill();
         let _ = second.wait();
         assert_eq!(processes_in(b"name\tpid\tavailable_count\nauth\t16\t999\nauth\t17\t1\n"), Some(vec![16, 17]));
-        for refused in ["", "name\tuser\nauth\t16\n", "name\tpid\nauth\t1\n", "name\tpid\nauth\t-4\n", "name\tpid\nauth\n", "name\tpid\nauth\t16\tmore\n"] { assert_eq!(processes_in(refused.as_bytes()), None, "{refused:?}"); }
+        for refused in ["", "name\tuser\nauth\t16\n", "name\tpid\nauth\t1\n", "name\tpid\nauth\t-4\n", "name\tpid\nauth\n", "name\tpid\nauth\t16\tmore\n",
+            "name\tpid\nauth\t2147483648\n", "name\tpid\nauth\t4294967295\n", "name\tpid\nauth\t4294967296\n"] { assert_eq!(processes_in(refused.as_bytes()), None, "{refused:?}"); }
+        assert_eq!(processes_in(b"name\tpid\nauth\t2147483647\n"), Some(vec![2_147_483_647]));
         end(&mut agent);
     }
 

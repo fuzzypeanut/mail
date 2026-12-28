@@ -283,38 +283,9 @@ filter=$(kube -n "$namespace" get pod mail-engine-a-rspamd-0 -o jsonpath='{.stat
 [[ $transport =~ ^[0-9.]+$ && $store =~ ^[0-9.]+$ && $filter =~ ^[0-9.]+$ ]] || fail "the cluster did not report the pods' addresses"
 
 # ---- Probes. None depends on how fast something answers: a probe that must succeed is repeated until it does, and
-# one that must be refused is repeated until it is, each for a bounded time. A single attempt is cut off after
-# $attempt seconds, from outside the pod, because the images have no common tool for that.
-attempt=6
-connects() { # namespace, pod, host, port: one TCP connection from inside that pod
-  local said
-  case $1/$2 in
-    "$namespace/mail-engine-a-dovecot-0")
-      # The store's image has a shell without network redirections and nothing else but openssl. Its client says
-      # CONNECTED once the TCP connection stands, whatever is said on it afterwards; it gets a terminal so that the
-      # line is written at once and not held back until a TLS handshake that a plain listener never answers.
-      said=$(timeout "$attempt" docker exec "$node" kubectl -n "$1" exec -t "$2" -- /bin/sh -c "openssl s_client -connect $3:$4 </dev/null 2>&1" 2>/dev/null || true)
-      grep -q CONNECTED <<<"$said" ;;
-    "$tests"/*)
-      timeout "$attempt" docker exec "$node" kubectl -n "$1" exec "$2" -- python -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=4).close()' "$3" "$4" >/dev/null 2>&1 ;;
-    *) timeout "$attempt" docker exec "$node" kubectl -n "$1" exec "$2" -- bash -c "exec 3<>/dev/tcp/$3/$4" >/dev/null 2>&1 ;;
-  esac
-}
-open_to() { # what is said on failure, then a probe that must come to succeed
-  local what=$1 i; shift
-  for i in $(seq 60); do "$@" && return 0; sleep 1; done
-  fail "$what"
-}
-closed_to() { # what is said on failure, then a probe that must come to fail
-  local what=$1 i; shift
-  for i in $(seq 30); do "$@" || return 0; sleep 1; done
-  fail "$what"
-}
-within() { connects "$namespace" "mail-engine-a-$1-0" "$2" "$3"; }
-beside() { connects "$tests" "$1" "$2" "$3"; }   # from a test-only pod: peer or client
-looks_up() { # program, name: the pod's own name lookup gives an address
-  timeout 30 docker exec "$node" kubectl -n "$namespace" exec "mail-engine-a-$1-0" -- getent hosts "$2" >/dev/null 2>&1
-}
+# one that must be refused is repeated until the pod itself reports that it was, each for a bounded time.
+# shellcheck source=tests/engine-a/probes.sh
+. "$here/probes.sh"
 
 # ---- No lease, no program (E-29 on K3s). With the shipped chart alone nothing reaches an agent: the chart opens no
 # route to the control port, from Mail or anyone. Each agent runs and listens, and none has started its program: no
@@ -450,7 +421,11 @@ no "the filter reached the synthetic peer" within rspamd "$peer" 25
 no "the transport reached the client's pod" within postfix "$(kube -n "$tests" get pod client -o jsonpath='{.status.podIP}')" 25
 no "the transport reached the test network beyond the resolver" within postfix "$compose_peer" 25
 no "the transport reached the node" within postfix "$node_address" 6443
-no "the transport reached an address outside the test network" within postfix 198.51.100.7 25
+# A listener of this run outside the test network, which a container on an ordinary network reaches before and after.
+beyond=$(ENGINE_A_ID=$id bash "$here/beyond.sh" start)
+no "the transport reached a listener outside the test network" within postfix "${beyond%:*}" "${beyond#*:}"
+no "the client's pod reached a listener outside the test network" beside client "${beyond%:*}" "${beyond#*:}"
+ENGINE_A_ID=$id bash "$here/beyond.sh" stop
 no "the store's pod looked a name up" looks_up dovecot mx.peer.test
 # The agents' control port, opened by the test-only policy to the client's pod alone, in the place of Mail.
 for target in "$transport" "$store" "$filter"; do
