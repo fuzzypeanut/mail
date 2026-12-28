@@ -73,7 +73,7 @@ fn candidates(text: &str, mut with: impl FnMut(&str)) {
             if whole && host.len() <= LONGEST && sender.local.len() <= 256 {
                 let local = sender.local.to_lowercase();
                 with(&format!("{local}@{host}"));
-                if sender.quoted { with(&format!("\"{local}\"@{host}")) }
+                if sender.quoted { with(&format!("\"{}\"@{host}", local.replace('\\', r"\\"))) }
             }
             let mut rest = host.as_str();
             loop {
@@ -267,6 +267,8 @@ mod tests {
             // Characters that nobody sees in the domain, or that look like an @.
             ("spammer.com", "a@spam\u{200c}mer.com"), ("spammer.com", "a@\u{200d}spammer.com"), ("spammer.com", "a@spam\u{202e}mer.com"), ("spammer.com", "a@spammer.com\u{200f}"),
             ("a@spammer.com", "a\u{ff20}spammer.com"), ("spammer.com", "@spammer.com"), ("spammer.com", "a@b c.spammer.com"), ("spammer.com", "\"a\\\"@\"mail.spammer.com"), ("spammer.com", "a@example.com x.spammer.com"), ("spammer.com", "a@@spammer.com"), ("spammer.com", "x:@spammer.com"),
+            // Two backslashes in quotation marks are one, and the entry can be written either way.
+            (r"a\b@spammer.com", r#""a\\b"@spammer.com"#), (r"a\b@spammer.com", r"a\b@spammer.com"), (r#""a\\b"@spammer.com"#, r#""a\\b"@spammer.com"#), ("ab@spammer.com", r#""a\b"@spammer.com"#),
         ] { assert!(blocks(value, sender), "{value} must match {sender}") }
         for (value, sender) in [
             ("spammer.com", "a@notspammer.com"), ("spammer.com", "a@spammer.com.example"), ("spammer.com", "spammer.com@example.com"),
@@ -277,6 +279,7 @@ mod tests {
             ("spammer.com", "\"a@spammer.com\"@example.com"), ("a@spammer.com", "\"a@spammer.com\"@example.com"), ("a@spammer.com", "\"b a\"@spammer.com"),
             ("spammer.com", "a@spammer.computer"), ("spammer.com", "a@not spammer.com"), ("spammer.com", "a\u{ff20}spammer.com@example.com"), ("a@spammer.com", "b.a@spammer.com"),
             ("spammer.com", "a@notspammer\u{3002}com"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
+            ("ab@spammer.com", r#""a\\b"@spammer.com"#), ("ab@spammer.com", r"a\b@spammer.com"), (r"a\b@spammer.com", "ab@spammer.com"), (r"a\b@spammer.com", r#""a\b"@spammer.com"#),
         ] { assert!(!blocks(value, sender), "{value} must not match {sender}") }
     }
 
