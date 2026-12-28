@@ -164,7 +164,8 @@ const QUEUE: &[&str] = &["postqueue", "-c", "/revision/current/postfix", "-j"];
 // queue is put on hold before the transport starts for the first time, and stays there until Mail asks for the
 // release. The queue itself keeps the state: a restart of the agent, the transport or Mail releases nothing.
 const HOLD: &[&str] = &["postsuper", "-c", STAGED, "-h", "ALL"];
-const RELEASE: &[&str] = &["postsuper", "-c", "/revision/current/postfix", "-H", "ALL"];
+/// Releases the messages whose queue identifiers it is given, one a line, and no other.
+const RELEASE: &[&str] = &["postsuper", "-c", "/revision/current/postfix", "-H", "-"];
 /// Where the store keeps the mailboxes: a directory for each organization, in it one for each mailbox.
 const MAILBOXES: &str = "/srv/vmail";
 
@@ -204,17 +205,22 @@ fn fixed(command: &[&str], replace: (&str, &str), silent: bool) -> Option<(bool,
 /// its output.
 struct Ran { code: Option<i32>, complained: bool, output: Vec<u8> }
 
-fn ran(command: &[&str], replace: (&str, &str)) -> Option<Ran> {
+fn ran(command: &[&str], replace: (&str, &str)) -> Option<Ran> { fed(command, replace, None) }
+
+/// `given` is what the command reads on its input: nothing without it.
+fn fed(command: &[&str], replace: (&str, &str), given: Option<String>) -> Option<Ran> {
     let arguments: Vec<String> = command.iter().map(|argument| argument.replace(replace.0, replace.1)).collect();
     let (mut child, _ours) = {
         let mut running = ours();
-        let child = Command::new(&arguments[0]).args(&arguments[1..]).env_clear().env("PATH", PATH).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        let child = Command::new(&arguments[0]).args(&arguments[1..]).env_clear().env("PATH", PATH).stdin(if given.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|error| log(&format!("{} could not be run: {error}", command[0]))).ok()?;
         running.insert(child.id());
         let id = child.id();
         (child, Ours(id))
     };
     let (mut out, mut err) = (child.stdout.take()?, child.stderr.take()?);
+    // Written beside the readers, and closed at the end; a command that does not read it ends by itself or is ended.
+    if let (Some(given), Some(mut input)) = (given, child.stdin.take()) { std::thread::spawn(move || { let _ = input.write_all(given.as_bytes()); }); }
     let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = out.read_to_end(&mut bytes); bytes });
     let errors = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = err.read_to_end(&mut bytes); bytes });
     let end = Instant::now() + Duration::from_secs(60);
@@ -257,6 +263,28 @@ fn held_in(output: &[u8]) -> Option<Vec<wire::Waiting>> {
         held.push(wire::Waiting { message: message["queue_id"].as_str()?.to_owned(), arrived: message["arrival_time"].as_i64()?, sender: message["sender"].as_str()?.to_owned(), recipients });
     }
     Some(held)
+}
+
+/// The queue identifiers to release: every held message, if what is held is what was reviewed. Refused otherwise, and
+/// for an identifier the transport does not write.
+fn releasing(held: &[wire::Waiting], review: &str) -> Result<Vec<String>, Why> {
+    if wire::reviewed(held) != review { return Err(Why::NotReviewed) }
+    if !held.iter().all(|one| wire::is_message(&one.message)) { return Err(Why::Failed) }
+    Ok(held.iter().map(|one| one.message.clone()).collect())
+}
+
+/// What the transport holds back now.
+fn on_hold() -> Result<Vec<wire::Waiting>, Why> { fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).and_then(|(_, output)| held_in(&output)).ok_or(Why::Failed) }
+
+/// Releases what was reviewed and nothing else: what is on hold is read again here, and only its identifiers are given
+/// to the command, so a message that is put on hold meanwhile stays. Done only when none of them is on hold any more;
+/// a failure after the command ran may have released some of them.
+fn release(review: &str) -> Result<(), Why> {
+    let wanted = releasing(&on_hold()?, review)?;
+    if wanted.is_empty() { return Ok(()) }
+    fed(RELEASE, ("", ""), Some(wanted.iter().map(|id| format!("{id}\n")).collect())).filter(|ran| ran.code == Some(0)).ok_or(Why::Failed)?;
+    if on_hold()?.iter().any(|one| wanted.contains(&one.message)) { return Err(Why::Failed) }
+    Ok(())
 }
 
 /// The mailbox directories, as `ORGANIZATION/MAILBOX`, in order. None: the volume could not be read.
@@ -1107,10 +1135,10 @@ impl Agent {
                 fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| queued = Some(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed)
             },
             Request::Held {} => self.transport().and_then(|_| {
-                held = Some(fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).and_then(|(_, output)| held_in(&output)).ok_or(Why::Failed)?);
+                held = Some(on_hold()?);
                 Ok(())
             }),
-            Request::Release {} => self.transport().and_then(|_| fixed(RELEASE, ("", ""), false).filter(|(done, _)| *done).map(|_| ()).ok_or(Why::Failed)),
+            Request::Release { review } => self.transport().and_then(|_| release(&review)),
             Request::Mailboxes {} => if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else { mailboxes_in(Path::new(MAILBOXES)).map(|found| mailboxes = Some(found)).ok_or(Why::Failed) },
         };
         Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued, held, mailboxes }
@@ -1312,8 +1340,8 @@ mod tests {
             assert!(command.iter().all(|argument| !argument.contains('{') || argument.starts_with(STAGED) || *argument == USER), "{command:?}");
         }
         // A request is one of the verbs with exactly its own fields, and nothing else.
-        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"held"}"#, r#"{"verb":"release"}"#, r#"{"verb":"mailboxes"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#, r#"{"verb":"renew","revision":1,"hash":"00"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
-        for request in [r#"{"verb":"report","command":"id"}"#, r#"{"verb":"queue","flush":true}"#, r#"{"verb":"release","message":"-r"}"#, r#"{"verb":"mailboxes","path":"/"}"#, r#"{"verb":"run","command":["id"]}"#, r#"{"verb":"exec"}"#, r#"{"verb":"stage"}"#,
+        for request in [r#"{"verb":"report"}"#, r#"{"verb":"queue"}"#, r#"{"verb":"held"}"#, r#"{"verb":"release","review":"00"}"#, r#"{"verb":"mailboxes"}"#, r#"{"verb":"sessions","user":"olivia@example.test"}"#, r#"{"verb":"renew","revision":1,"hash":"00"}"#] { assert!(wire::request(request.as_bytes()).is_some(), "{request}") }
+        for request in [r#"{"verb":"report","command":"id"}"#, r#"{"verb":"queue","flush":true}"#, r#"{"verb":"release"}"#, r#"{"verb":"release","review":"00","message":"-r"}"#, r#"{"verb":"mailboxes","path":"/"}"#, r#"{"verb":"run","command":["id"]}"#, r#"{"verb":"exec"}"#, r#"{"verb":"stage"}"#,
             r#"{"verb":"switch","revision":1,"hash":"00","force":true}"#, r#"{"verb":"renew"}"#, r#"{"verb":"renew","revision":1,"hash":"00","seconds":600}"#, r#"{"verb":"renew","revision":1,"hash":"00","until":0}"#, r#"{"verb":"Report"}"#, r#"["report"]"#, r#""report""#] { assert!(wire::request(request.as_bytes()).is_none(), "{request}") }
         for user in ["olivia@example.test", "first.last+tag@mail.example.test"] { assert!(wire::is_user(user), "{user}") }
         for user in ["", "olivia", "*@example.test", "-A", "-f@example.test", "olivia@example.test other@example.test", "olivia@example.test\n", "o?ivia@example.test",
@@ -1562,6 +1590,30 @@ mod tests {
 
     /// A program whose commands wait for a file that was just written gets its staged files dated in the past, so
     /// that its checker reads them at once; the files of any other program keep the time they were written.
+    /// The release is of the queue that was reviewed: whatever changed in it since, nothing is released.
+    #[test]
+    fn only_the_held_queue_that_was_reviewed_is_released() {
+        let one = |message: &str, arrived: i64, recipients: &[&str]| wire::Waiting { message: message.into(), arrived, sender: "a@peer.test".into(), recipients: recipients.iter().map(|to| to.to_string()).collect() };
+        let queue = [one("4B1", 7, &["b@peer.test", "c@peer.test"]), one("4C2", 8, &["b@peer.test"])];
+        let review = wire::reviewed(&queue);
+        assert!(wire::is_hash(&review));
+        assert_eq!(releasing(&queue, &review), Ok(vec!["4B1".into(), "4C2".into()]));
+        // The order in which the transport lists them is not a change.
+        assert_eq!(releasing(&[one("4C2", 8, &["b@peer.test"]), one("4B1", 7, &["c@peer.test", "b@peer.test"])], &review), Ok(vec!["4C2".into(), "4B1".into()]));
+        let changed: [Vec<wire::Waiting>; 6] = [
+            vec![], vec![queue[0].clone()], [&queue[..], &[one("4D3", 9, &["b@peer.test"])]].concat(),
+            // The same identifier for another message, one recipient less, and another sender.
+            vec![queue[0].clone(), one("4C2", 9, &["b@peer.test"])], vec![one("4B1", 7, &["b@peer.test"]), queue[1].clone()],
+            vec![queue[0].clone(), wire::Waiting { sender: "z@peer.test".into(), ..queue[1].clone() }]];
+        for now in changed { assert_eq!(releasing(&now, &review), Err(Why::NotReviewed), "{now:?}") }
+        assert_eq!(releasing(&queue, ""), Err(Why::NotReviewed));
+        for id in ["ALL", "all", "", "-", "-r", "4B1\n4C2", "4B1 deferred"] { let queue = [one(id, 7, &["b@peer.test"])]; assert_eq!(releasing(&queue, &wire::reviewed(&queue)), Err(Why::Failed), "{id:?}") }
+        // The command reads what it is given to its end, and is given nothing else.
+        assert_eq!(fed(&["cat"], ("", ""), Some("4B1\n4C2\n".into())).map(|ran| ran.output), Some(b"4B1\n4C2\n".to_vec()));
+        assert_eq!(ran(&["cat"], ("", "")).map(|ran| ran.output), Some(Vec::new()));
+        assert!(!HOLD.is_empty() && !RELEASE.contains(&"ALL"));
+    }
+
     #[test]
     fn the_staged_files_of_a_program_that_waits_for_new_files_are_dated_in_the_past() {
         let _one = one();

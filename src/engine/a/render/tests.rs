@@ -532,6 +532,16 @@ fn a_message_is_bound_to_the_mailbox_it_was_taken_for_and_the_internal_form_is_c
         let mut delivered: Vec<String> = aliases.iter().map(|(_, internal)| format!("{internal} hosted\n")).collect();
         delivered.sort();
         assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), delivered.concat(), "{name}: what is delivered is what an address is renamed to");
+        // A member's message belongs to the mailbox that sent it, by the same renaming, on the envelope only; it leaves
+        // under the address again, and not at all to another server when the mailbox is gone (piece 8c-31).
+        for line in ["sender_canonical_classes = envelope_sender", "sender_canonical_maps = texthash:$config_directory/virtual_aliases", "smtp_generic_maps = texthash:$config_directory/internal_senders",
+            "lmtp_generic_maps = texthash:$config_directory/internal_senders", "sender_dependent_default_transport_maps = texthash:$config_directory/sender_routes"] { assert!(main.lines().any(|found| found == line), "{name}: {line}") }
+        let mut senders: Vec<String> = aliases.iter().map(|(address, internal)| format!("{internal} {address}\n")).collect();
+        senders.sort();
+        assert_eq!(text(&rendered, "postfix/internal_senders"), senders.concat(), "{name}");
+        let mut routes: Vec<String> = aliases.iter().map(|(_, internal)| format!("{internal} DUNNO\n")).collect();
+        routes.sort();
+        assert_eq!(text(&rendered, "postfix/sender_routes"), format!("{}@mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n", routes.concat()), "{name}");
         let users = text(&rendered, "dovecot/users");
         for (address, internal) in &aliases {
             // The mailbox's identifier and nothing of the address.

@@ -7,7 +7,10 @@ It also relays IMAP and counts, by login name, the logins and the Sent-copy look
 which only reconciliation makes), and the number of SMTP connections. GET /counts on port 3080 returns them.
 
 Recipients control delays: "slow8-x@example.test" holds that RCPT command for 8 seconds, and "body8-x@example.test"
-holds the message body. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
+holds the message body. "gate-x@example.test" holds that RCPT command for as long as the gate is closed: GET /gate closes
+it and GET /pass opens it, and the session's event "held" says that the command has arrived and waits. A test that must
+do something while a delivery is under way and before its body uses the gate, because a delay of a fixed length is over
+when the machine is slow. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
 messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
@@ -41,6 +44,8 @@ counts = {}
 events = []
 held = {}
 parked = {}
+passing = asyncio.Event()
+passing.set()
 refusing = set()
 nomove = set()
 revalidate = set()
@@ -102,6 +107,9 @@ async def handle(client_reader, client_writer):
                     note("start")
                 if found := re.search(rb"RCPT TO:<slow(\d+)-", data, re.I):
                     await asyncio.sleep(int(found[1]))
+                if re.search(rb"RCPT TO:<gate-", data, re.I):
+                    note("held")
+                    await passing.wait()
                 if found := re.search(rb"RCPT TO:<body(\d+)-", data, re.I):
                     hold_body = int(found[1])
                 sink = sink or b"RCPT TO:<SINK-" in data.upper()
@@ -254,6 +262,10 @@ async def handle_counts(reader, writer):
         imap_open.clear()
     elif path == b"/imap/resume":
         imap_open.set()
+    elif path == b"/gate":
+        passing.clear()
+    elif path == b"/pass":
+        passing.set()
     elif path.startswith(b"/hold/"):
         held[path[6:].decode()] = asyncio.Event()
     elif path.startswith(b"/release/"):
