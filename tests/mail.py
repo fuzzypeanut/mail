@@ -1658,7 +1658,7 @@ def isolation_stalled():
     for n in range(3):
         healthy = wait_submission(lane_sends("steady", f"Isolation steady {n}"), {"relayed"}, 12)
         assert delay(healthy) < 5, healthy
-    assert not any(submission(i)["status"] == "relayed" for i in slow)
+    assert sum(submission(i)["status"] == "sending" for i in slow) == 4, "the stalled deliveries did not go on all the time"
     relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
@@ -1695,15 +1695,17 @@ def isolation_refused():
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
 def isolation_limits():
-    """R-4: twelve accounts on three stalled hosts, with two messages each. The five of one host are due five seconds before the
-    others, so that four of them must run at once: of messages due together Mail takes any, and eight of twelve can be three,
-    three and two. The first ones wait until as many as may run do, and two seconds more for any that may not."""
+    """R-4: twelve accounts on three stalled hosts, with two messages each. The first ones wait until as many as may run do, and
+    two seconds more for any that may not. Three groups are due five seconds apart, because Mail takes any of the messages
+    that are due together. First two accounts of a host of their own, with room left: their second messages come due while
+    the first ones wait, and only the limit of one for each account holds them back. Then the five of one host, of which
+    four must run at once. Then the five of the other, which take the two places that are left."""
     relay_control("/gate")
     at = int(time.time()) + 40
     sent = []
     for turn in ("a", "b"):
         for n in range(1, 13):
-            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", "gate-a" if turn == "a" else "slow6-b", at=at + (turn == "b") + 5 * (n > 5)))
+            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", "gate-a" if turn == "a" else "slow6-b", at=at + (turn == "b") + (0 if n > 10 else 5 if n <= 5 else 10)))
     assert time.time() < at, "the messages were not ready in time"
     wait(lambda: sum(e[2] == "held" and e[0] >= at - 1 and e[1].startswith("lane") for e in relay_control("/events")) >= 8, "eight deliveries at once", 100, 0.2)
     time.sleep(2)
