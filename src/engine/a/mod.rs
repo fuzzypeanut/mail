@@ -419,7 +419,7 @@ impl EngineA {
         // A domain was closed, moved or opened since the model was read, by this process or by another: what is
         // rendered from it now could open what is closed. The agents refuse it too, by the number it would carry.
         if let (true, Some(db)) = (inner.ready, self.source.get()) {
-            if hosting::fence(db).await.map_err(|_| Refusal::Unavailable)? != inner.model.fence { self.reread(inner) }
+            if hosting::fence_number(db).await.map_err(|_| Refusal::Unavailable)? != inner.model.fence { self.reread(inner) }
         }
         // The revision in force is renewed no more and nothing took its place: an agent answered that it does not
         // hold it (`Lease::lose`). It is taken up like a revision that was left pending: staged again where it is

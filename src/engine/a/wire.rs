@@ -72,8 +72,9 @@ pub enum Request {
     Queue {},
     /// The transport only: the messages on hold, each with the recipients it was not delivered to (E-22).
     Held {},
-    /// The transport only: everything on hold may be delivered. Only an operator's command asks for this.
-    Release {},
+    /// The transport only: the messages on hold may be delivered, if they are still exactly the ones the operator
+    /// reviewed (`reviewed`); otherwise nothing is released. Only an operator's command asks for this.
+    Release { review: String },
     /// The store only: the mailbox directories that are there. Changes nothing.
     Mailboxes {},
     /// The transport only: ends the sessions that were open before the revision in force was read, whose mail was not
@@ -181,6 +182,16 @@ impl Pieces {
 #[serde(deny_unknown_fields)]
 pub struct Waiting { pub message: String, pub arrived: i64, pub sender: String, pub recipients: Vec<String> }
 
+/// What names a held queue as one reviewed it: SHA-256 over every held message with all that `Waiting` says of it, in
+/// the order of the queue identifiers. A message that joins, leaves or changes makes it another one; a queue
+/// identifier that is used again does too, by the time of its message.
+pub fn reviewed(held: &[Waiting]) -> String {
+    let mut held: Vec<Waiting> = held.to_vec();
+    for one in &mut held { one.recipients.sort() }
+    held.sort_by(|a, b| a.message.cmp(&b.message));
+    Sha256::digest(serde_json::to_vec(&held).unwrap_or_default()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Why {
@@ -206,6 +217,8 @@ pub enum Why {
     NotInForce,
     /// The request carries an older number than the agent was given: Mail's tables have changed since it was made.
     Fenced,
+    /// What is on hold is not what was reviewed: nothing was released.
+    NotReviewed,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }

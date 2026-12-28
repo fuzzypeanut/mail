@@ -31,6 +31,13 @@ struct Agent {
     /// What is on the program's other volumes (the mailboxes, the queue): a replaced configuration volume leaves it.
     data: u64,
     asked: Vec<Asked>,
+    /// The transport only: what is on hold, what it becomes just before the next release is answered, and the messages
+    /// that were released.
+    waiting: Vec<wire::Waiting>,
+    meanwhile: Option<Vec<wire::Waiting>>,
+    released: Vec<String>,
+    /// The next release is done and its answer is lost.
+    release_lost: bool,
 }
 
 fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Program::Dovecot => 1, Program::Rspamd => 2 } }
@@ -56,14 +63,17 @@ impl Agent {
             files.iter().any(|(path, bytes)| path.ends_with("passwd") && String::from_utf8_lossy(bytes).lines().any(|line| line.starts_with(&format!("{user}:"))))
         })
     }
-    fn answer(&mut self, program: Program, request: &Request, began: Instant) -> Answer {
+    /// None: it was done, and its answer is lost.
+    fn answer(&mut self, program: Program, request: &Request, began: Instant) -> Option<Answer> {
         self.lapsed(began);
-        let (mut sessions, mut sign_in, mut queued) = (None, None, None);
+        let (mut sessions, mut sign_in, mut queued, mut held, mut mailboxes) = (None, None, None, None, None);
+        let mut lost = false;
+        let transport = |agent: &Agent| if program != Program::Postfix { Err(Why::NotThisProgram) } else if !agent.running { Err(Why::Failed) } else { Ok(()) };
         let (verb, revision) = match request {
             Request::Report {} => ("report", 0), Request::Stage { revision, .. } => ("stage", *revision), Request::Switch { revision, .. } => ("switch", *revision),
             Request::Renew { revision, .. } => ("renew", *revision), Request::Discard { revision, .. } => ("discard", *revision), Request::EndSessions { .. } => ("end-sessions", 0),
             Request::Sessions { .. } => ("sessions", 0), Request::Queue {} => ("queue", 0),
-            Request::Held {} => ("held", 0), Request::Release {} => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0), Request::Fence { fence } => ("fence", *fence),
+            Request::Held {} => ("held", 0), Request::Release { .. } => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0), Request::Fence { fence } => ("fence", *fence),
             Request::Draining {} | Request::Queued {} | Request::Message { .. } | Request::Hold { .. } | Request::Remove { .. } | Request::Deliver { .. }
                 | Request::Contents { .. } | Request::Send { .. } | Request::Take { .. } => ("move", 0),
         };
@@ -101,11 +111,21 @@ impl Agent {
             Request::EndSessions { user } => store(self).map(|_| { self.sessions.remove(user); sessions = Some(0); }),
             Request::Sessions { user } => store(self).map(|_| { sessions = Some(self.sessions.get(user).copied().unwrap_or(0)); sign_in = Some(self.signs_in(user)); }),
             Request::Queue {} => if program != Program::Postfix { Err(Why::NotThisProgram) } else if !self.running { Err(Why::Failed) } else { queued = Some(0); Ok(()) },
-            // No stand-in has a queue or mailbox directories of its own; the live cases show these (tests/engine-a.sh).
+            // The held queue is what a test put there; no stand-in has a mailbox directory. The real ones are the live cases' (tests/engine-a.sh).
+            Request::Held {} => transport(self).map(|_| held = Some(self.waiting.clone())),
+            Request::Release { review } => transport(self).and_then(|_| {
+                if let Some(now) = self.meanwhile.take() { self.waiting = now }
+                if wire::reviewed(&self.waiting) != *review { return Err(Why::NotReviewed) }
+                self.released.extend(self.waiting.drain(..).map(|one| one.message));
+                lost = std::mem::take(&mut self.release_lost);
+                Ok(())
+            }),
+            Request::Mailboxes {} => store(self).map(|_| mailboxes = Some(Vec::new())),
             _ => Err(Why::Failed),
         };
         self.asked.push(Asked { at: began, verb, revision, done: done.is_ok() });
-        Answer { refused: done.err(), sessions, sign_in, queued, ..Answer::of(self.state(program, began)) }
+        if lost { return None }
+        Some(Answer { refused: done.err(), sessions, sign_in, queued, held, mailboxes, ..Answer::of(self.state(program, began)) })
     }
 }
 
@@ -130,6 +150,13 @@ impl Agents {
     /// Something is written to the program's other volumes (a message in a mailbox, a message in the queue).
     pub(crate) fn keep(&self, program: Program) { self.agent(program, |agent| agent.data += 1) }
     pub(crate) fn kept(&self, program: Program) -> u64 { self.agent(program, |agent| agent.data) }
+    /// What the transport holds back, as after a restore.
+    pub(crate) fn hold(&self, waiting: &[wire::Waiting]) { self.agent(Program::Postfix, |agent| agent.waiting = waiting.to_vec()) }
+    /// What is on hold becomes this between Mail's look and the release that follows it.
+    pub(crate) fn hold_meanwhile(&self, waiting: &[wire::Waiting]) { self.agent(Program::Postfix, |agent| agent.meanwhile = Some(waiting.to_vec())) }
+    pub(crate) fn lose_the_next_release(&self) { self.agent(Program::Postfix, |agent| agent.release_lost = true) }
+    /// The messages that were released, in order.
+    pub(crate) fn released(&self) -> Vec<String> { self.agent(Program::Postfix, |agent| agent.released.clone()) }
     /// Sessions of a user are open at the store.
     pub(crate) fn open(&self, user: &str, sessions: u32) { self.agent(Program::Dovecot, |agent| { agent.sessions.insert(user.to_owned(), sessions); }) }
     /// The sessions of a user the store holds. A store that does not run holds none.
@@ -148,7 +175,7 @@ impl StandIn for Agents {
             // As the agent counts: from the connection, which stands when Mail looks once more whether to send.
             let began = Instant::now();
             if !still.is_none_or(|still| still()) { return None }
-            Some(agent.answer(program, request, began))
+            agent.answer(program, request, began)
         })
     }
 }

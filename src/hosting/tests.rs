@@ -1157,7 +1157,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migrations 0016 to 0019 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 to 0020 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -1165,7 +1165,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     let added: Vec<String> = sqlx::query_scalar("SELECT table_name::text FROM information_schema.tables WHERE table_schema=$1 AND table_name<>'_sqlx_migrations'
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_dkim_grant", "hosting_fence", "hosting_intent", "hosting_intent_before", "hosting_move", "hosting_move_recipient", "hosting_organization",
+    assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_dkim_grant", "hosting_fence", "hosting_intent", "hosting_intent_before", "hosting_move", "hosting_move_recipient", "hosting_operator_audit", "hosting_organization",
         "hosting_place", "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
         + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)
@@ -1198,7 +1198,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert!(sqlx::query(grant).bind("org-second").bind(other).bind("example-test-2026").bind(actor).execute(&db).await.is_err(), "one key was granted to two domains");
     assert!(sqlx::query(grant).bind("org-second").bind(domain).bind("second-test-2026").bind(actor).execute(&db).await.is_err(), "a grant names a domain of another organization");
     assert!(sqlx::query(grant).bind("org-first").bind(domain).bind("../key").bind(actor).execute(&db).await.is_err(), "a grant holds something that is no key name");
-    // Migration 0019: one writer for a domain, only the writer is open, and one move of an organization at a time.
+    // Migration 0020: one writer for a domain, only the writer is open, and one move of an organization at a time.
     let place = "INSERT INTO hosting_place (organization,domain_id,installation,writer,open,fence) VALUES ($1,$2,$3,$4,$5,1)";
     sqlx::query(place).bind("org-first").bind(domain).bind("primary").bind(true).bind(true).execute(&db).await.expect("the writer");
     assert!(sqlx::query(place).bind("org-first").bind(domain).bind("second").bind(true).bind(false).execute(&db).await.is_err(), "two writers for one domain");

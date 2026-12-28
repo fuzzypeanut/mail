@@ -614,7 +614,7 @@ async fn recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_
     assert!(sent.len() == 2 && sent[0].0.is_empty() && sent[1].0 == done.unknown[1].to_string(), "{sent:?}");
     assert_eq!(delivery_ids("No answer, dropped").len(), 1);
     let left = queue(pair.first.clone()).await;
-    assert!(left.iter().all(|one| one.sender != ADDRESS && one.recipients.iter().all(|to| !to.address.starts_with(&olivia.mailbox.0.to_string()))), "the source still holds something of the domain: {left:?}");
+    assert!(left.iter().all(|one| !one.sender.starts_with(&olivia.mailbox.0.to_string()) && one.recipients.iter().all(|to| !to.address.starts_with(&olivia.mailbox.0.to_string()))), "the source still holds something of the domain: {left:?}");
 
     // Back again, with one queue identifier for two deliveries.
     const SAME: &str = "The same identifier";

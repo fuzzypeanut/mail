@@ -54,7 +54,7 @@ impl Installations for Between {
         Box::pin(async move {
             let engine = self.at(installation)?;
             let mailboxes = engine.mailboxes_of(moving).await?;
-            Ok(engine.queued().await?.iter().flat_map(|message| outstanding(message, &mailboxes, moving).0).collect())
+            Ok(engine.queued().await?.iter().flat_map(|message| outstanding(message, &mailboxes).0).collect())
         })
     }
     fn carried<'a>(&'a self, from: &'a str, to: &'a str, moving: &'a Moving, waiting: &'a Waiting, delivery: Uuid) -> moves::Answer<'a, Carried> {
@@ -67,7 +67,7 @@ impl Installations for Between {
             let queue = engine.queued().await?;
             // Gone already: nothing is left to do.
             let Some(message) = queue.iter().find(|one| one.message == settled.queue && one.arrived == settled.arrived) else { return Ok(()) };
-            let (ours, others) = outstanding(message, &mailboxes, moving);
+            let (ours, others) = outstanding(message, &mailboxes);
             // Another domain's recipient still waits in the same message, and the transport can not take single
             // recipients out: the message stays as it is until that one is over, and the move goes on afterwards.
             if others > 0 { return Err(Refusal::Deferred) }
@@ -123,6 +123,12 @@ impl EngineA {
         let own = inner.model.organizations.get(&moving.organization).filter(|_| inner.ready).ok_or(Refusal::Unavailable)?;
         Ok(own.mailboxes.iter().filter(|(_, held)| held.address.domain().as_str() == moving.name).map(|(id, held)| (*id, held.address.clone())).collect())
     }
+    /// The mailbox with this identifier and its address, whichever organization's it is.
+    async fn address_of(&self, id: &str) -> Result<Option<(MailboxId, Address)>, Refusal> {
+        let inner = self.inner.lock().await;
+        if !inner.ready { return Err(Refusal::Unavailable) }
+        Ok(inner.model.organizations.values().flat_map(|own| &own.mailboxes).find(|(mailbox, _)| mailbox.0.as_hyphenated().to_string() == id).map(|(mailbox, held)| (*mailbox, held.address.clone())))
+    }
     pub(super) async fn queued(&self) -> Result<Vec<wire::Queued>, Refusal> {
         self.binding.ask(Program::Postfix, &Request::Queued {}, Duration::from_secs(90)).await.filter(|answer| answer.refused.is_none()).and_then(|answer| answer.queue).ok_or(Refusal::Unavailable)
     }
@@ -132,13 +138,12 @@ impl EngineA {
 fn internal(address: &str) -> Option<&str> { address.rsplit_once('@').filter(|(_, domain)| *domain == INTERNAL_DOMAIN).map(|(id, _)| id) }
 
 /// The recipients of a message in the queue that belong to the moved domain, and the number of those that do not: a
-/// mailbox of it, or a recipient elsewhere when one of its members sent the message.
-fn outstanding(message: &wire::Queued, mailboxes: &[(MailboxId, Address)], moving: &Moving) -> (Vec<Waiting>, usize) {
-    let sent = message.sender.rsplit_once('@').is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&moving.name));
-    let (ours, others): (Vec<&wire::Outstanding>, Vec<&wire::Outstanding>) = message.recipients.iter().partition(|recipient| match internal(&recipient.address) {
-        Some(id) => mailboxes.iter().any(|(mailbox, _)| mailbox.0.as_hyphenated().to_string() == id),
-        None => sent,
-    });
+/// mailbox of it, or a recipient elsewhere when one of its members sent the message. The queue names a member who
+/// sent, like one who receives, by the mailbox's identifier (piece 8c-31); a bare address is no member's.
+fn outstanding(message: &wire::Queued, mailboxes: &[(MailboxId, Address)]) -> (Vec<Waiting>, usize) {
+    let moved = |id: &str| mailboxes.iter().any(|(mailbox, _)| mailbox.0.as_hyphenated().to_string() == id);
+    let sent = internal(&message.sender).is_some_and(moved);
+    let (ours, others): (Vec<&wire::Outstanding>, Vec<&wire::Outstanding>) = message.recipients.iter().partition(|recipient| internal(&recipient.address).map_or(sent, moved));
     (ours.into_iter().map(|one| Waiting { queue: message.message.clone(), arrived: message.arrived, recipient: one.address.clone(), certain: one.certain }).collect(), others.len())
 }
 
@@ -205,6 +210,17 @@ async fn carried(from: &EngineA, to: &EngineA, moving: &Moving, waiting: &Waitin
     let sender = match from.queued().await { Ok(queue) => queue.into_iter().find(|one| one.message == waiting.queue && one.arrived == waiting.arrived).map(|one| one.sender), Err(_) => None };
     let content = from.binding.ask(Program::Postfix, &Request::Message { message: waiting.queue.clone() }, Duration::from_secs(90)).await.and_then(|answer| answer.message);
     let (Some(sender), Some(content)) = (sender, content) else { return Ok(Carried::No) };
+    // The sender as the transport writes it on the way out: the address of the mailbox that sent it.
+    let (author, sender) = match internal(&sender) {
+        Some(id) => match from.address_of(id).await? {
+            Some((mailbox, address)) => (Some(mailbox), address.as_str().to_owned()),
+            // The mailbox is gone and its address may be somebody else's. The message names no sender, and what it
+            // was to bring to another server stays here.
+            None if internal(&waiting.recipient).is_some() => (None, String::new()),
+            None => return Ok(Carried::No),
+        },
+        None => (None, sender),
+    };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let Ok(content) = STANDARD.decode(content) else { return Ok(Carried::No) };
     let mut message = format!("{DELIVERY}: {delivery}\r\n").into_bytes();
@@ -215,7 +231,7 @@ async fn carried(from: &EngineA, to: &EngineA, moving: &Moving, waiting: &Waitin
         let Some(answer) = to.binding.ask(Program::Dovecot, &request, Duration::from_secs(240)).await else { return Ok(Carried::Unknown) };
         return Ok(match (answer.refused, answer.delivered) { (Some(_), _) | (None, Some(Delivered::No)) => Carried::No, (None, Some(Delivered::Accepted)) => Carried::Accepted, (None, Some(Delivered::Unknown) | None) => Carried::Unknown })
     }
-    let member = to.mailboxes_of(moving).await?.into_iter().find(|(_, address)| address.as_str().eq_ignore_ascii_case(&sender));
+    let member = to.mailboxes_of(moving).await?.into_iter().find(|(mailbox, _)| Some(*mailbox) == author);
     let (Some((mailbox, address)), Some(keys)) = (member, &to.keys) else { return Ok(Carried::No) };
     let Some(secret) = keys.secret(&moving.organization, mailbox).await else { return Ok(Carried::No) };
     let signed = mailer::SignedIn { tls: &to.binding.mail, server: to.binding.deployment.hostname.as_str(), user: address.as_str(), secret: &secret };
@@ -229,4 +245,26 @@ async fn carried(from: &EngineA, to: &EngineA, moving: &Moving, waiting: &Waitin
         _ if step.sending() => Carried::Unknown,
         _ => Carried::No,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a member of the moved domain sent is found by the mailbox, and an address alone is nobody's.
+    #[test]
+    fn a_message_is_the_moved_domains_by_the_mailbox_that_sent_it() {
+        let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mailboxes = [(MailboxId(own), Address::parse("olivia@moved.test").expect("an address"))];
+        let within = |id: Uuid| format!("{id}@{INTERNAL_DOMAIN}");
+        let count = |sender: &str, recipients: &[String]| {
+            let message = wire::Queued { message: "4B1".into(), on_hold: false, arrived: 1, sender: sender.into(), recipients: recipients.iter().map(|to| wire::Outstanding { address: to.clone(), certain: true }).collect() };
+            let (ours, others) = outstanding(&message, &mailboxes);
+            (ours.len(), others)
+        };
+        let outside = "someone@peer.test".to_owned();
+        assert_eq!(count(&within(own), &[outside.clone(), within(own), within(other)]), (2, 1));
+        assert_eq!(count(&within(other), &[outside.clone(), within(own)]), (1, 1));
+        for sender in ["olivia@moved.test", "peer@peer.test", ""] { assert_eq!(count(sender, &[outside.clone(), within(own)]), (1, 1), "{sender}") }
+    }
 }

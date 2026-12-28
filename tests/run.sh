@@ -198,7 +198,7 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     exit 0
 fi
 # PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
-# double as the engine; and migrations 0016 to 0019 over the schema before them, as the migration role in a schema of its own.
+# double as the engine; and migrations 0016 to 0020 over the schema before them, as the migration role in a schema of its own.
 # The image is the Dockerfile's test target, which holds the compiled tests.
 hosting_tests() {
     docker run --rm --network "$network" -v "$root/client:/fixture:ro" -v "$root/dovecot-exchange:/exchange" -e FP_MAIL_TEST_BUNDLE=/fixture \
@@ -218,7 +218,7 @@ chmod 0777 "$root/dovecot-exchange"
 # The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
 # accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
 docker stop "$project-mail" >/dev/null
-hosting_ran 43 hosting -- --ignored --skip pinned_dovecot --skip over_http
+hosting_ran 45 hosting -- --ignored --skip pinned_dovecot --skip over_http
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
 engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
@@ -235,7 +235,7 @@ for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_orga
     if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
 done
 [ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
-echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0019 over the earlier schema; the runtime role can not change the hosting schema'
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0020 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1
@@ -773,10 +773,17 @@ sleep 6
 expect 'the refusal once it can be audited' "$(submission_row 'Authority scheduled' "status || ' ' || error_code")" 'failed SEND_NOT_PERMITTED'
 echo 'PASS a refusal and its audit entry are recorded together or not at all'
 run_phase authority_revoked
+# The delivery is held at the relay, before its body, until the gate is opened: so the authorization is expired while
+# the delivery is under way whatever the time this takes, and not within the seconds of a fixed delay (which a slow
+# machine outlasts: the message then goes out before the expiry, rightly, and this check fails without a fault).
 run_phase authority_expiring
-as_owner <<'SQL'
+expect 'the delivery that is held while its authorization expires' "$(as_owner <<'SQL'
 UPDATE actor_access x SET authorized_at=clock_timestamp() - interval '31 days' FROM submission s WHERE s.subject='Authority expiring' AND x.actor=s.actor;
+SELECT status || ' ' || phase || ' ' || (SELECT count(*) FROM actor_access x WHERE x.actor=s.actor AND x.authorized_at < clock_timestamp() - interval '30 days')
+    FROM submission s WHERE s.subject='Authority expiring';
 SQL
+)" 'sending connecting 1'
+run_phase authority_passed
 sleep 12
 expect 'a message whose authorization expired during its delivery' "$(submission_row 'Authority expiring' "status || ' ' || attempts || ' ' || phase")" 'queued 0 none'
 run_phase authority_resumed
