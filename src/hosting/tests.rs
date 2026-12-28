@@ -3225,11 +3225,15 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     assert_eq!(hosting.mailbox_restore(&who, mailbox).await, Err(because(Refusal::Unavailable)));
     hosting.breaking(None);
     double.arrange(crate::engine::double::Condition::Unreachable, true);
+    assert_eq!(code(&route(ROUTES[0], Some(as_olivia()), mailbox).await), refused(503, "HOSTING_CHANGE_WAITS"), "connected while the restoration waits");
+    // The first request that finds the restoration marks it as one the engine may have heard of (`asking`). That is a mark
+    // on the older change; the disabling itself writes nothing, which a request after it shows whole.
     let before = snapshot(&db, "org-first").await;
     let waits = route(ROUTES[1], Some(as_olivia()), mailbox).await;
     assert_eq!(code(&waits), refused(503, "HOSTING_CHANGE_WAITS"));
     assert!(waits.1["message"].as_str().is_some_and(|message| message.contains("was not disabled") && message.contains("revoke its credential")), "{waits:?}");
     assert_eq!(snapshot(&db, "org-first").await, before, "a disabling that waits wrote something");
+    assert!(!hosting.mailboxes(&who).await.unwrap().iter().find(|held| held.id.0 == mailbox).expect("the mailbox").disabled);
     let revoked = route(ROUTES[3], Some(as_olivia()), mailbox).await;
     assert_eq!((revoked.0, &revoked.1["confirmed"]), (200, &json!(false)), "{revoked:?}");
     assert_eq!(state().await, ("disabled".to_owned(), Some(client::CREDENTIAL_REVOKED.to_owned())));

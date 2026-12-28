@@ -47,7 +47,14 @@ The admission check admits the agent image only as the install step, by the repo
 
 Restore Mail's database, the queue volume and the mailbox volume of one backup. Leave the three revision volumes empty:
 Mail makes the revision from its database, and an empty revision volume is what tells the transport's agent to put the
-restored queue on hold. A backup cannot know what was delivered after it was taken, so nothing in it is sent by itself.
+restored queue on hold. A backup cannot know what was delivered after it was taken, so nothing in that queue is sent by
+itself. The agent's log says how many messages it put on hold.
+
+**The hold is of the transport's queue only.** Mail sends what its restored database lists as queued or scheduled, as
+soon as it runs and the time has come. That includes messages that were sent after the backup was taken: their recipients
+get them a second time. Mail has no switch that prevents this, and `engine-restored` does not list these messages. A
+backup taken while nothing was queued or scheduled has none.
+
 With Mail running, in its container or with its configuration mounted:
 
 1. `fp-mail engine-restored` prints, as JSON, the held messages with the recipients still outstanding, and the

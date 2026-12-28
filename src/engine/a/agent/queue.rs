@@ -25,6 +25,9 @@ const MESSAGE_BYTES_MOST: usize = 60 * 1024 * 1024;
 
 fn hash(recipient: &str) -> String { sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(recipient)).iter().map(|byte| format!("{byte:02x}")).collect() }
 type Noted = BTreeSet<(String, String)>;
+/// Held from before the queue is read until the notes are written: a connection and the agent both do this, and a list
+/// from before another one's notes would drop them.
+static NOTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Volume {
     fn noted(&self) -> Option<Noted> {
@@ -55,6 +58,7 @@ impl Volume {
             }
             Ok(())
         }
+        let _one = NOTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut found = Vec::new();
         match ids(Path::new(ACTIVE), &mut found) { Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false, _ => {} }
         if found.is_empty() { return true }
@@ -63,6 +67,7 @@ impl Volume {
 
     /// Everything in the queue, with what is uncertain noted first.
     pub fn queued(&self) -> Option<Vec<wire::Queued>> {
+        let _one = NOTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let output = fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done)?.1;
         let mut found = queued_in(&output)?;
         let there: BTreeSet<&str> = found.iter().map(|one| one.message.as_str()).collect();
