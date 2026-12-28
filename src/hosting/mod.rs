@@ -244,6 +244,7 @@ impl Kind {
 /// `Admitted` proof, which is why a replay may ask the engine in that administrator's name (`Checked::replayed`).
 ///
 /// `desired` is the content hash of the organization's tables as the change left them, the one its revision records.
+#[derive(Clone)]
 pub struct Intent { organization: String, id: Uuid, revision: i64, kind: Kind, target: Uuid, actor: Uuid, desired: Vec<u8> }
 impl Intent {
     pub fn organization(&self) -> &str { &self.organization }
@@ -412,6 +413,32 @@ async fn access(db: &mut sqlx::PgConnection, organization: &str, operation: &str
     })
 }
 
+/// A withdrawal of access that is owed at the engine and whose end Mail has not recorded.
+struct Fence { intent: Intent, access: Access }
+/// Every fence of this process. A request sets one BEFORE it commits its withdrawal, so nothing that ends the request
+/// (the client goes away, the answer to the commit is lost) comes between the commit and the engine's hold. Only two
+/// things take a fence away: the withdrawal is settled (`Hosting::settle`), or Mail has read, after the request's
+/// transaction was over, that no withdrawal is pending (`Hosting::doubted`). Until then the engine lets nothing run
+/// on: what became of a commit is unknown to the safe side. Provisional, like `SETTLING`: one Mail service drives one engine.
+static FENCES: std::sync::Mutex<Vec<Fence>> = std::sync::Mutex::new(Vec::new());
+fn fences() -> std::sync::MutexGuard<'static, Vec<Fence>> { FENCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
+/// The withdrawal is owed at the engine from here on. Said again for the same intent, it changes nothing.
+fn fence(engine: &dyn Engine, who: &Checked, intent: &Intent, access: &Access) {
+    let mut fences = fences();
+    if !fences.iter().any(|fence| fence.intent.id == intent.id) { fences.push(Fence { intent: intent.clone(), access: access.clone() }) }
+    engine.withdrawal_owed(who, access.of());
+}
+/// The withdrawal of this intent is owed no longer. The engine knows a withdrawal by what it takes away, so it is told
+/// only when no other withdrawal of the same access is fenced. Both under one lock: a fence set meanwhile stays.
+fn unfence(engine: &dyn Engine, who: &Checked, intent: &Intent, access: &Access) {
+    let mut fences = fences();
+    fences.retain(|fence| fence.intent.id != intent.id);
+    if !fences.iter().any(|fence| fence.intent.organization == intent.organization && fence.access == *access) { engine.withdrawal_settled(who, access.of()) }
+}
+/// Wakes the recovery when a request that withdraws access ends before it has the engine's answer, dropped or failed.
+struct Unanswered(bool);
+impl Drop for Unanswered { fn drop(&mut self) { if self.0 { RECOVER.notify_one() } } }
+
 /// Whether the organization has a pending change of this mailbox or domain that is not a credential's revocation: a
 /// withdrawal of access to it is then ordered after that change (`Hosting::open_withdrawal`).
 async fn depends(db: &mut sqlx::PgConnection, organization: &str, mailbox: Option<Uuid>, domain: Option<&Domain>) -> Result<bool, sqlx::Error> {
@@ -449,7 +476,12 @@ pub fn recover(app: std::sync::Arc<App>) -> tokio::task::JoinHandle<()> {
 /// Where a test stops the layer, as a crash or a failed commit would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Step { IntentCommit = 1, AfterIntent = 2, AfterEngine = 3, AcknowledgementCommit = 4 }
+pub enum Step { IntentCommit = 1, AfterIntent = 2, AfterEngine = 3, AcknowledgementCommit = 4,
+    /// The request of a withdrawal of access stands still, for a test that drops it there: before its commit, and
+    /// between the commit and everything after it.
+    Committing = 5, Committed = 6,
+    /// The commit of a withdrawal of access is made and its answer is lost.
+    CommitLost = 7 }
 
 /// The hosting state of Mail and the engine the operator selected.
 pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer, #[cfg(test)] breaks: std::sync::atomic::AtomicU8 }
@@ -817,6 +849,49 @@ impl<'a> Hosting<'a> {
         Ok(())
     }
 
+    /// For tests: a request stands still at this step until it is dropped.
+    async fn halted(&self, step: Step) {
+        #[cfg(test)]
+        if self.breaks.load(std::sync::atomic::Ordering::SeqCst) == step as u8 { std::future::pending::<()>().await }
+        let _ = step;
+    }
+    /// The commit of a withdrawal of access: owed at the engine first, then committed. The caller holds `Unanswered`,
+    /// so a request that is dropped anywhere in here wakes the recovery. A commit without an answer may have been made:
+    /// the withdrawal stays owed until Mail has read what became of it, here if the database answers now, or in the
+    /// recovery.
+    async fn committed(&self, who: &Checked, tx: Transaction<'static, Postgres>, intent: &Intent, access: &Access) -> Result<(), Refused> {
+        let engine = self.engine()?;
+        fence(engine, who, intent, access);
+        self.halted(Step::Committing).await;
+        let made = match tx.commit().await { Ok(()) => { self.halted(Step::Committed).await; self.reached(Step::CommitLost) } Err(error) => Err(error.into()) };
+        if made.is_err() { let _ = self.doubted(engine, intent, access).await; }
+        made
+    }
+
+    /// What became of a withdrawal that is owed at the engine: with no pending intent of it in Mail's tables it was
+    /// never committed, or is settled, and is owed no longer. A pending one stays owed until it is settled. The
+    /// organization's row is locked first, which the withdrawal's own transaction holds until it is over: what is read
+    /// then is final. Without an answer in time nothing changes.
+    async fn doubted(&self, engine: &dyn Engine, intent: &Intent, access: &Access) -> Result<(), Refused> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+        sqlx::query("SELECT FROM hosting_organization WHERE organization=$1 FOR UPDATE").bind(&intent.organization).execute(&mut *tx).await?;
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND id=$2 AND state='pending')")
+            .bind(&intent.organization).bind(intent.id).fetch_one(&mut *tx).await?;
+        if !pending { unfence(engine, &Checked::replayed(intent), intent, access) }
+        tx.rollback().await?;
+        Ok(())
+    }
+    /// `doubted` for every fence (or those of one organization). One that can not be read keeps the engine held, and
+    /// is the result; the others are gone through all the same.
+    async fn doubts(&self, only: Option<&str>) -> Result<(), Refused> {
+        let engine = self.engine()?;
+        let owed: Vec<(Intent, Access)> = fences().iter().filter(|fence| only.is_none_or(|only| fence.intent.organization == only)).map(|fence| (fence.intent.clone(), fence.access.clone())).collect();
+        let mut failed = None;
+        for (intent, access) in owed { if let Err(refused) = self.doubted(engine, &intent, &access).await { failed.get_or_insert(refused); } }
+        failed.map_or(Ok(()), Err)
+    }
+
     /// The selected engine. Asked first by every operation, before input is read or the database is reached.
     fn engine(&self) -> Result<&'a dyn Engine, Refused> { self.engine.ok_or(Refused::NoEngine) }
 
@@ -876,12 +951,13 @@ impl<'a> Hosting<'a> {
 
     /// Commits what a change wrote, then asks the engine and records its answer.
     async fn told(&self, mut open: Open<'a>, intent: Intent, secret: Option<&Credential>) -> Result<Changed, Refused> {
-        // What a change that takes access away withdraws is read with the change, before the commit: between the
-        // commit and the engine's hold nothing is waited for.
+        // What a change that takes access away withdraws is read with the change, before the commit, and is owed at the
+        // engine before the commit (`committed`): nothing can end this request between the two.
         let withdrawn = access(&mut open.tx, &intent.organization, intent.kind.action(), intent.target).await?;
         let who = open.checked;
         self.reached(Step::IntentCommit)?;
-        open.tx.commit().await?;
+        let mut unanswered = Unanswered(withdrawn.is_some());
+        match &withdrawn { Some(access) => self.committed(who, open.tx, &intent, access).await?, None => open.tx.commit().await? }
         self.reached(Step::AfterIntent)?;
         let settled = match &withdrawn {
             Some(access) => self.withdrawing(who, &intent, access).await?,
@@ -891,6 +967,7 @@ impl<'a> Hosting<'a> {
                 settled?
             }
         };
+        unanswered.0 = false;
         let revision = number(intent.revision);
         match settled {
             Settled::Active => Ok(Changed { revision, state: RevisionState::Active }),
@@ -899,14 +976,14 @@ impl<'a> Hosting<'a> {
         }
     }
 
-    /// A withdrawal of access whose intent a request just committed, under that request's proof. The engine is told at
-    /// once that it is owed, before the turn is waited for: an engine that lets its programs run only while Mail
+    /// A withdrawal of access whose intent a request just committed, under that request's proof. It is owed at the
+    /// engine already, from before the commit (`committed`), and here for one that an earlier request committed: an engine that lets its programs run only while Mail
     /// renews their leases renews none from here on, whatever holds the turn and for however long. Then the
     /// withdrawal is asked for before every other change that waits. It is owed no longer only when Mail's record of
     /// it is settled (`settle`); left unconfirmed, the recovery is woken to ask again.
     async fn withdrawing(&self, who: &Checked, intent: &Intent, access: &Access) -> Result<Settled, Refused> {
         who.admits(Scope::Organization(&intent.organization))?;
-        self.engine()?.withdrawal_owed(who, access.of());
+        fence(self.engine()?, who, intent, access);
         let settled = { let _turn = SETTLING.first().await; self.settle(intent, None, true).await };
         self.followed(&intent.organization).await;
         if !matches!(settled, Ok(Settled::Active | Settled::Refused(_))) { RECOVER.notify_one() }
@@ -931,10 +1008,13 @@ impl<'a> Hosting<'a> {
         failed.map_or(Ok(()), Err)
     }
 
-    /// One pass of the recovery: the withdrawals of access that are not confirmed first, then the reconciler.
+    /// One pass of the recovery: what became of withdrawals whose requests ended at their commit, the withdrawals of access that are not confirmed first, then the reconciler.
     pub async fn recovered(&self) -> Result<Reconciled, Refused> { self.recovered_of(None).await }
     async fn recovered_of(&self, only: Option<&str>) -> Result<Reconciled, Refused> {
-        let first = self.withdrawals(only).await;
+        // What became of a withdrawal whose request ended at its commit is read first: it is one of the pending ones
+        // asked for next, or it was never made and is owed no longer.
+        let doubts = self.doubts(only).await;
+        let first = doubts.and(self.withdrawals(only).await);
         let rest = self.reconciling(only, only.is_none()).await;
         first.and(rest)
     }
@@ -1035,7 +1115,7 @@ impl<'a> Hosting<'a> {
             true => { let mut db = self.db.acquire().await?; access(&mut db, &intent.organization, intent.kind.action(), intent.target).await? }
             false => None,
         };
-        if let Some(access) = &withdrawn { engine.withdrawal_owed(&checked, access.of()) }
+        if let Some(access) = &withdrawn { fence(engine, &checked, intent, access) }
         let settled = self.asking(engine, &checked, intent, secret, direct).await;
         if let Some(access) = &withdrawn {
             let over = match &settled {
@@ -1046,7 +1126,7 @@ impl<'a> Hosting<'a> {
                     .fetch_optional(self.db).await.ok().flatten().unwrap_or(false),
                 Err(_) => false,
             };
-            if over { engine.withdrawal_settled(&checked, access.of()) }
+            if over { unfence(engine, &checked, intent, access) }
         }
         settled
     }
@@ -1922,6 +2002,8 @@ impl<'a> Hosting<'a> {
         let (organization, recorded, done) = found.ok_or(Refusal::NotFound)?;
         open.checked.admits(Scope::Organization(&organization))?;
         if done { return Err(Refusal::Conflict.into()) }
+        let access = Access::Credential(mailbox, credential);
+        let mut unanswered = Unanswered(true);
         let intent = match recorded {
             None => {
                 sqlx::query("UPDATE hosted_credential SET revoked_at=clock_timestamp(), revoked_by=$4, revoked_revision=0 WHERE organization=$1 AND mailbox_id=$2 AND id=$3")
@@ -1930,7 +2012,7 @@ impl<'a> Hosting<'a> {
                 sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(open.checked.organization()).bind(credential).bind(intent.revision)
                     .execute(&mut *open.tx).await?;
                 self.reached(Step::IntentCommit)?;
-                open.tx.commit().await?;
+                self.committed(proof, open.tx, &intent, &access).await?;
                 self.reached(Step::AfterIntent)?;
                 intent
             }
@@ -1941,8 +2023,9 @@ impl<'a> Hosting<'a> {
                 intent_of(row)?
             }
         };
-        // Owed at the engine from here, before the turn is waited for, and asked before every change that waits.
-        let settled = self.withdrawing(proof, &intent, &Access::Credential(mailbox, credential)).await?;
+        // Owed at the engine already, before the turn is waited for, and asked before every change that waits.
+        let settled = self.withdrawing(proof, &intent, &access).await?;
+        unanswered.0 = false;
         Ok(Revoked { confirmed: settled == Settled::Active, revision: number(intent.revision) })
     }
 

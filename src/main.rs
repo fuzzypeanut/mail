@@ -319,7 +319,10 @@ async fn main() -> Result<()> {
     // beside the service, with its configuration; neither starts a server, renews a lease or changes a revision.
     match std::env::args().nth(1).as_deref() {
         Some(command @ ("engine-restored" | "engine-release")) => {
-            println!("{}", serde_json::to_string_pretty(&selected.restored(command == "engine-release").await?)?);
+            let review = std::env::args().nth(2);
+            // The release is of a list the operator read, never of whatever is on hold: it needs that list's name.
+            if command == "engine-release" && review.is_none() { anyhow::bail!("engine-release needs the \"review\" that engine-restored printed") }
+            println!("{}", serde_json::to_string_pretty(&selected.restored(review.as_deref().filter(|_| command == "engine-release")).await?)?);
             return Ok(());
         }
         _ => {}

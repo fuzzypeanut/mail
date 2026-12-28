@@ -93,7 +93,10 @@ def secret_value(found, product, name, value, where):
 
 
 # Postfix parameters whose value is a lookup table, a list of restrictions, or another identifier of the inventory.
-POSTFIX_TABLES = {"virtual_alias_domains": "domains", "virtual_alias_maps": "aliases", "virtual_mailbox_maps": "mailboxes", "smtpd_sender_login_maps": "plain"}
+POSTFIX_TABLES = {"virtual_alias_domains": "domains", "virtual_alias_maps": "aliases", "virtual_mailbox_maps": "mailboxes", "smtpd_sender_login_maps": "plain",
+                  "sender_canonical_maps": "aliases", "smtp_generic_maps": "senders", "lmtp_generic_maps": "senders", "sender_dependent_default_transport_maps": "routes"}
+# Mail to another server whose sender's mailbox is gone.
+NO_SENDER = "error:5.1.8 the mailbox that sent this message no longer exists"
 POSTFIX_FILTERS = {"smtpd_milters", "non_smtpd_milters"}
 # Dovecot settings whose value names identifiers of the inventory, with their kind.
 DOVECOT_VALUES = {"passdb_driver": "passdb-driver", "userdb_driver": "userdb-driver", "mail_driver": "mail-storage-driver",
@@ -165,7 +168,14 @@ def postfix_value(found, name, value, where, tables):
     elif name in POSTFIX_TABLES:
         if where.startswith("postfix/master.cf"):
             found.error(where, f"{name} is set for one service: what an address is renamed to is the same for all")
-        tables[table(value)] = POSTFIX_TABLES[name]
+        named = table(value)
+        if tables.get(named, POSTFIX_TABLES[name]) != POSTFIX_TABLES[name] and POSTFIX_TABLES[name] in ("aliases", "senders", "routes"):
+            found.error(where, f"{name} reads the table {named} as two kinds of table")
+        tables[named] = POSTFIX_TABLES[name]
+    elif name == "sender_canonical_classes":
+        # The envelope only: what a member wrote in the message is not rewritten.
+        if value != "envelope_sender":
+            found.error(where, f"{name} is not the envelope sender alone: {value!r}")
     elif name == "virtual_mailbox_domains":
         # Fixed text: the one domain that is delivered to the store is the internal one, which Mail never hosts.
         if value != INTERNAL_DOMAIN:
@@ -285,10 +295,13 @@ def postfix(root, found):
     if "local_transport" in parameters and "error" not in services:
         found.error("postfix/master.cf", "has no service error, which local_transport refuses through")
     # A message is bound to its mailbox (piece 8c-21): every part of the renaming is there, or nothing may be staged.
-    for required in ("virtual_alias_domains", "virtual_alias_maps", "virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_recipient_restrictions"):
+    for required in ("virtual_alias_domains", "virtual_alias_maps", "virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_recipient_restrictions",
+                     "sender_canonical_classes", "sender_canonical_maps", "smtp_generic_maps", "lmtp_generic_maps", "sender_dependent_default_transport_maps"):
         if required not in parameters:
             found.error("postfix/main.cf", f"does not set {required}")
     hosted, renamed, delivered = set(), {}, set()
+    # What each identifier is written as when a message leaves, the senders that have a way out, and the end of every other.
+    written_as, routed, ended = {}, set(), False
     # The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
     unowned, discarded, refused = None, False, set()
     for name in names:
@@ -349,6 +362,18 @@ def postfix(root, found):
                         and value not in renamed.values())
                 if good:
                     renamed[key] = value
+            elif kind == "senders":
+                good = re.fullmatch(INTERNAL, key) and re.fullmatch(ADDRESS, value) and not internal(value) and key not in written_as
+                if good:
+                    written_as[key] = value
+            elif kind == "routes" and key == "@" + INTERNAL_DOMAIN:
+                found.use("postfix", "daemon-program", "error", f"{where}:{number}")
+                good = value == NO_SENDER and not ended
+                ended = True
+            elif kind == "routes":
+                good = re.fullmatch(INTERNAL, key) and value == "DUNNO" and key not in routed
+                if good:
+                    routed.add(key)
             elif kind == "mailboxes":
                 good = re.fullmatch(INTERNAL, key) and value == "hosted" and key not in delivered
                 if good:
@@ -359,6 +384,12 @@ def postfix(root, found):
                 found.error(f"{where}:{number}", "is not a key and a value of this table")
     if set(renamed.values()) != delivered:
         found.error("postfix", "does not deliver exactly the mailboxes that its addresses are renamed to")
+    # A sender is the mailbox while the transport holds the message and the address outside: exactly the renaming the
+    # other way round, and no way out for the sender of a mailbox that is gone.
+    if written_as != {value: key for key, value in renamed.items()}:
+        found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it")
+    if not ended or routed != delivered:
+        found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers")
     # Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
     # and not refused at RCPT, mail that a sender addressed to it would be lost without a word.
     if (unowned is not None) != discarded or unowned is not None and (unowned not in refused or unowned in renamed):
