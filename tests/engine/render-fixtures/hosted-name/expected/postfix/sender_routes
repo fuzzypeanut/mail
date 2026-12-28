@@ -1,0 +1,5 @@
+0a000000-0000-4000-8000-000000000001@mailbox.invalid DUNNO
+0a000000-0000-4000-8000-000000000002@mailbox.invalid DUNNO
+0a000000-0000-4000-8000-000000000003@mailbox.invalid DUNNO
+0b000000-0000-4000-8000-000000000001@mailbox.invalid DUNNO
+@mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists

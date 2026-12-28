@@ -25,13 +25,20 @@
 //!   and goes back to its sender, whoever holds the address by then. A recipient of a hosted domain that was not
 //!   rewritten has no delivery at all: Postfix returns it ("User unknown in virtual alias table"). Seen with the
 //!   pinned programs; tests/engine-render.sh repeats it.
+//! - So is a member's own message, to the mailbox that signed in (piece 8c-31). `sender_canonical_maps` renames the
+//!   envelope sender the same way as the message is taken, so what the transport has to say of the message later
+//!   (a return) is for that mailbox or nobody, whoever holds the address by then. The header is not touched. On
+//!   its way out, to another server and to the store, the identifier is written as the address again
+//!   (`internal_senders`). A message whose mailbox is gone has no address any more: it is not sent to another
+//!   server under an address that may be somebody else's by then (`sender_routes`), and its return is refused by the
+//!   store. The sender another server claims for its own message is renamed too when it is a hosted address, so its
+//!   return is for whoever held the address when it was taken.
 //! - The internal form is closed to everyone outside: `closed_addresses` refuses it as a sender and as a recipient,
 //!   first of all rules, on both listeners, and no sign-in is made of it.
 //! - A closed domain (`DomainState::Closed`, a domain that is moved) has no writer here. Besides the deferral at RCPT,
 //!   each of its mailboxes has a line in `own_addresses` that keeps in the queue what was taken before
-//!   (`transport_maps` is asked before the delivery to the store), and `moved_senders` keeps in the queue what its
-//!   members submitted before (`sender_dependent_default_transport_maps`, asked for a recipient outside). Without a
-//!   closed domain neither is written.
+//!   (`transport_maps` is asked before the delivery to the store), and its line in `sender_routes` keeps in the queue
+//!   what its member submitted before (asked for a recipient outside).
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
@@ -54,6 +61,8 @@ pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this serv
 /// Where what waits for or from a closed domain goes: nowhere. It stays in the queue, deferred, with this in the log.
 pub(super) const MOVING: &str = "retry:4.2.1 mail of this domain waits while the domain is moved";
 
+/// What becomes of mail to another server when the mailbox that sent it is gone.
+pub(super) const NO_SENDER: &str = "error:5.1.8 the mailbox that sent this message no longer exists";
 /// What the postmaster of the server's own name is renamed to when that name is a hosted domain and has no such mailbox.
 /// It has no form of an identifier, so no mailbox can have it, and `closed_addresses` refuses it like every other.
 pub(super) const NOBODY: &str = "discarded";
@@ -114,6 +123,14 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         // message is taken, and an address that names no mailbox is refused, at RCPT and at delivery alike.
         ("virtual_alias_domains", "texthash:$config_directory/virtual_domains".to_owned()),
         ("virtual_alias_maps", "texthash:$config_directory/virtual_aliases".to_owned()),
+        // The same for the sender on the envelope, and only there: a member's message belongs to the mailbox that sent it.
+        ("sender_canonical_classes", "envelope_sender".to_owned()),
+        ("sender_canonical_maps", "texthash:$config_directory/virtual_aliases".to_owned()),
+        // As a message leaves, for another server or for the store, the identifier is the address again.
+        ("smtp_generic_maps", "texthash:$config_directory/internal_senders".to_owned()),
+        ("lmtp_generic_maps", "texthash:$config_directory/internal_senders".to_owned()),
+        // A sender's mailbox that is gone has no address to send under: asked at every attempt.
+        ("sender_dependent_default_transport_maps", "texthash:$config_directory/sender_routes".to_owned()),
         // What is delivered: the mailboxes by their identifiers, in the one domain that is nobody's.
         ("virtual_mailbox_domains", INTERNAL_DOMAIN.to_owned()),
         ("virtual_mailbox_maps", "texthash:$config_directory/virtual_mailboxes".to_owned()),
@@ -171,12 +188,6 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         main.push_str(&value);
         main.push('\n');
     }
-    if !plan.closed.is_empty() {
-        main.push_str("sender_dependent_default_transport_maps = texthash:$config_directory/moved_senders\n");
-        let mut senders = String::new();
-        for domain in &plan.closed { senders.push_str(&format!("@{} {MOVING}\n", bare(domain)?)) }
-        tree.put(Program::Postfix, "moved_senders", senders)?;
-    }
     tree.put(Program::Postfix, "main.cf", main)?;
 
     let mut master = format!("{} inet n - n - - smtpd\n{} inet n - n - - smtpd\n", ports::INBOUND, ports::SUBMISSION);
@@ -189,6 +200,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     tree.put(Program::Postfix, "header_checks", format!("/^{SPAM_HEADER}[[:space:]]*:/ IGNORE\n"))?;
 
     let (mut domains, mut aliases, mut mailboxes, mut logins, mut deferred) = (String::new(), String::new(), Vec::new(), String::new(), String::new());
+    let (mut senders, mut routes) = (Vec::new(), Vec::new());
     for domain in &plan.domains { domains.push_str(&format!("{} hosted\n", bare(domain)?)) }
     for domain in &plan.held { deferred.push_str(&format!("{} 450 4.2.1 Mail for this domain is deferred\n", bare(domain)?)) }
     for slot in &plan.slots {
@@ -196,6 +208,8 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         let internal = slot.internal();
         aliases.push_str(&format!("{address} {}\n", bare(&internal)?));
         mailboxes.push(format!("{internal} hosted\n"));
+        senders.push(format!("{internal} {address}\n"));
+        routes.push(format!("{internal} {}\n", if slot.closed { MOVING } else { "DUNNO" }));
         if slot.held { deferred.push_str(&format!("{address} 450 4.2.1 Mail for this mailbox is deferred\n")) }
         // A mailbox sends from its own address only, and only while it may sign in.
         if slot.credential.is_some() { logins.push_str(&format!("{address} {address}\n")) }
@@ -221,6 +235,10 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     mailboxes.sort_unstable();
     tree.put(Program::Postfix, "virtual_aliases", aliases)?;
     tree.put(Program::Postfix, "virtual_mailboxes", mailboxes.concat())?;
+    senders.sort_unstable();
+    tree.put(Program::Postfix, "internal_senders", senders.concat())?;
+    routes.sort_unstable();
+    tree.put(Program::Postfix, "sender_routes", format!("{}@{INTERNAL_DOMAIN} {NO_SENDER}\n", routes.concat()))?;
     tree.put(Program::Postfix, "closed_addresses", format!("{INTERNAL_DOMAIN} {CLOSED}\n"))?;
     tree.put(Program::Postfix, "sender_logins", logins)?;
     tree.put(Program::Postfix, "held_recipients", deferred)

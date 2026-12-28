@@ -498,12 +498,12 @@ noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@ex
     // A closed domain: as a disabled one, and what waits in the queue for its mailboxes and from its members stays there.
     let (open, moving) = (render(&fixture("two-organizations")).unwrap(), render(&fixture("moving")).unwrap());
     let changed: Vec<&str> = moving.files().iter().filter(|(path, bytes)| open.files().get(*path) != Some(*bytes)).map(|(path, _)| path.as_str()).collect();
-    assert_eq!(changed, ["dovecot/closed", "dovecot/passwd", "postfix/held_recipients", "postfix/main.cf", "postfix/moved_senders", "postfix/own_addresses", "postfix/sender_logins"]);
+    assert_eq!(changed, ["dovecot/closed", "dovecot/passwd", "postfix/held_recipients", "postfix/own_addresses", "postfix/sender_logins", "postfix/sender_routes"]);
     let noah = "0b000000-0000-4000-8000-000000000001";
     assert_eq!(text(&moving, "dovecot/closed"), format!("{noah}\n"));
     assert_eq!(text(&moving, "dovecot/users"), text(&open, "dovecot/users"), "the store still knows a mailbox that is copied");
     assert!(!text(&moving, "dovecot/passwd").contains("@second.test:") && text(&moving, "dovecot/passwd").contains("@example.test:"));
-    assert_eq!(text(&moving, "postfix/moved_senders"), "@second.test retry:4.2.1 mail of this domain waits while the domain is moved\n");
+    assert_eq!(text(&moving, "postfix/sender_routes"), text(&open, "postfix/sender_routes").replace(&format!("{noah}@mailbox.invalid DUNNO"), &format!("{noah}@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved")));
     assert!(text(&moving, "postfix/own_addresses").contains(&format!("{noah}@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved\n")));
     assert!(text(&moving, "postfix/held_recipients").contains("second.test 450 4.2.1 Mail for this domain is deferred\n"));
 
@@ -544,6 +544,20 @@ fn a_message_is_bound_to_the_mailbox_it_was_taken_for_and_the_internal_form_is_c
         let mut delivered: Vec<String> = aliases.iter().map(|(_, internal)| format!("{internal} hosted\n")).collect();
         delivered.sort();
         assert_eq!(text(&rendered, "postfix/virtual_mailboxes"), delivered.concat(), "{name}: what is delivered is what an address is renamed to");
+        // A member's message belongs to the mailbox that sent it, by the same renaming, on the envelope only; it leaves
+        // under the address again, and not at all to another server when the mailbox is gone (piece 8c-31).
+        for line in ["sender_canonical_classes = envelope_sender", "sender_canonical_maps = texthash:$config_directory/virtual_aliases", "smtp_generic_maps = texthash:$config_directory/internal_senders",
+            "lmtp_generic_maps = texthash:$config_directory/internal_senders", "sender_dependent_default_transport_maps = texthash:$config_directory/sender_routes"] { assert!(main.lines().any(|found| found == line), "{name}: {line}") }
+        let mut senders: Vec<String> = aliases.iter().map(|(address, internal)| format!("{internal} {address}\n")).collect();
+        senders.sort();
+        assert_eq!(text(&rendered, "postfix/internal_senders"), senders.concat(), "{name}");
+        let mut routes: Vec<String> = aliases.iter().map(|(address, internal)| {
+            // The members of a closed domain: what they submitted waits, as what waits for them does.
+            let closed = name == "moving" && address.ends_with("@second.test");
+            format!("{internal} {}\n", if closed { "retry:4.2.1 mail of this domain waits while the domain is moved" } else { "DUNNO" })
+        }).collect();
+        routes.sort();
+        assert_eq!(text(&rendered, "postfix/sender_routes"), format!("{}@mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n", routes.concat()), "{name}");
         let users = text(&rendered, "dovecot/users");
         for (address, internal) in &aliases {
             // The mailbox's identifier and nothing of the address.

@@ -3174,7 +3174,7 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     // The peer would take the two now, the transport is asked to try again, and it is killed once: nothing leaves.
     asked("peer-accepts-later").await;
     let listed = engine.restored().await.expect("Mail lists what is held");
-    let outstanding = |found: &restored::Restored, sender: &str, wanted: &[&str]| found.held.iter().filter(|one| one.sender == sender && {
+    let outstanding = |found: &restored::Restored, sender: &str, wanted: &[&str]| found.held.iter().filter(|one| one.sender.address == sender && {
         let mut to: Vec<&str> = one.recipients.iter().map(|to| to.address.as_str()).collect();
         to.sort();
         to == wanted
@@ -3197,9 +3197,15 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     assert!(!listed.in_mail_only.iter().any(|one| RESTORED.iter().any(|(_, _, address)| one.address == *address)), "{:?}", listed.in_mail_only);
     assert!(!listed.at_the_store_only.is_empty() && !listed.at_the_store_only.iter().any(|one| RESTORED.iter().any(|(organization, _, _)| one.directory.starts_with(&format!("{organization}/")))), "{:?}", listed.at_the_store_only);
 
-    assert_eq!(engine.release_held().await.expect("the operator releases the queue").held, listed.held);
+    // A release of another list than the one on hold releases nothing.
+    assert_eq!(engine.release_held(&"0".repeat(64)).await.err(), Some(restored::NotReleased::Changed));
+    assert_eq!(engine.binding.ask(Program::Postfix, &Request::Release { review: "0".repeat(64) }, Duration::from_secs(20)).await.and_then(|answer| answer.refused), Some(wire::Why::NotReviewed), "the agent releases what nobody reviewed");
+    assert_eq!(engine.restored().await.expect("Mail lists what is held").held, listed.held, "a refused release changed the queue");
+    assert_eq!(engine.release_held(&listed.review).await.expect("the operator releases the queue").held, listed.held);
     assert!(engine.restored().await.expect("Mail lists what is held").held.is_empty());
-    assert!(engine.release_held().await.expect("a second release has nothing to release").held.is_empty());
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(restored::NotReleased::Changed), "a second release of the same list");
+    let recorded: Vec<(String, i64)> = sqlx::query_as("SELECT outcome, messages FROM hosting_operator_audit WHERE review=$1 ORDER BY id").bind(&listed.review).fetch_all(&db).await.expect("the installation's audit");
+    assert_eq!(recorded, [("intent".to_owned(), listed.held.len() as i64), ("success".to_owned(), listed.held.len() as i64)]);
     for (organization, _, _) in RESTORED {
         let recorded: Vec<String> = sqlx::query_scalar("SELECT outcome FROM mail_audit WHERE organization=$1 AND action='hosting.queue.release' ORDER BY id").bind(organization).fetch_all(&db).await.expect("the audit");
         assert_eq!(recorded, ["intent", "success"], "{organization}");

@@ -1,5 +1,5 @@
 //! Moving a hosted domain between two installations without losing mail (PRD 0093, "Moving between engines"; E-25,
-//! E-30 to E-33, migration 0019). First between two installations of Engine A.
+//! E-30 to E-33, migration 0020). First between two installations of Engine A.
 //!
 //! - **One writer.** `hosting_place` names the installation that writes a domain and whether it is open; the schema
 //!   allows one writer, and nothing but the writer to be open. The number of `hosting_fence` rises in the transaction

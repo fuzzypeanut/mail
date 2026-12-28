@@ -310,8 +310,6 @@ struct Plan<'a> {
     domains: Vec<&'a str>,
     /// Disabled and closed domains.
     held: Vec<&'a str>,
-    /// Closed domains.
-    closed: Vec<&'a str>,
     /// Active domains with a key, and the key's name.
     signing: Vec<(&'a str, &'a str)>,
     slots: Vec<Slot<'a>>,
@@ -349,7 +347,7 @@ fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
     if Domain::parse(deployment.hostname.as_str()).is_err() || internal(deployment.hostname.as_str()) { return Err(RenderError::Invalid("host")) }
     for host in [&deployment.transport, &deployment.store, &deployment.filter] { Host::parse(host.as_str())?; }
     Limits::new(settings.limits.0)?;
-    let mut plan = Plan { settings, domains: Vec::new(), held: Vec::new(), closed: Vec::new(), signing: Vec::new(), slots: Vec::new(), blocked: entries(&settings.blocked, SHARED_ENTRIES)?, organizations: Vec::new() };
+    let mut plan = Plan { settings, domains: Vec::new(), held: Vec::new(), signing: Vec::new(), slots: Vec::new(), blocked: entries(&settings.blocked, SHARED_ENTRIES)?, organizations: Vec::new() };
     let mut organizations: Vec<&Organization> = settings.organizations.iter().collect();
     organizations.sort_by(|a, b| a.id.cmp(&b.id));
     let (mut claimed, mut addresses, mut identifiers): (Vec<(usize, &Domain)>, BTreeSet<&str>, BTreeSet<Uuid>) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
@@ -365,7 +363,6 @@ fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
             claimed.push((index, domain));
             if hosted.state != DomainState::Unverified { plan.domains.push(domain.as_str()) }
             if matches!(hosted.state, DomainState::Disabled | DomainState::Closed) { plan.held.push(domain.as_str()) }
-            if hosted.state == DomainState::Closed { plan.closed.push(domain.as_str()) }
             if let (DomainState::Active, Some(key)) = (hosted.state, &hosted.dkim) {
                 if KeyReference::parse(&key.0).is_err() { return Err(RenderError::Invalid("key reference")) }
                 plan.signing.push((domain.as_str(), key.0.as_str()));
@@ -389,7 +386,6 @@ fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
     }
     plan.domains.sort_unstable();
     plan.held.sort_unstable();
-    plan.closed.sort_unstable();
     plan.signing.sort_unstable();
     plan.slots.sort_by(|a, b| a.address.cmp(b.address));
     Ok(plan)

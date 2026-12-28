@@ -54,11 +54,20 @@ impl Selected {
     /// Mail's database is the authority for what an engine hosts. Engine A is configured from it.
     pub fn attach(&self, db: &sqlx::PgPool) { if let Some(engine) = &self.engine_a { engine.attach(db) } }
     /// The operator's two commands after a restore (PRD 0093, E-22; `a::restored`), once `attach` was called: what the
-    /// transport holds back and the mailboxes that only one side has, and with `release` the release of what is held.
-    pub async fn restored(&self, release: bool) -> anyhow::Result<serde_json::Value> {
+    /// transport holds back and the mailboxes that only one side has, and with the `review` that names what was listed the
+    /// release of exactly that.
+    pub async fn restored(&self, review: Option<&str>) -> anyhow::Result<serde_json::Value> {
         let Some(engine) = &self.engine_a else { anyhow::bail!("Engine A is not the selected mail engine") };
-        let found = if release { engine.release_held().await } else { engine.restored().await };
-        Ok(serde_json::to_value(found.map_err(|_| anyhow::anyhow!("the mail engine or Mail's database did not answer; ask again"))?)?)
+        let unavailable = "the mail engine or Mail's database did not answer; ask again";
+        let found = match review {
+            None => engine.restored().await.map_err(|_| anyhow::anyhow!(unavailable))?,
+            Some(review) => engine.release_held(review).await.map_err(|why| anyhow::anyhow!(match why {
+                a::restored::NotReleased::Changed => "what is on hold is not what was reviewed; nothing was released. Review it again with engine-restored",
+                a::restored::NotReleased::Unavailable => unavailable,
+                a::restored::NotReleased::Unknown => "the release was asked for and its result is not known; engine-restored lists what is still on hold",
+            }))?,
+        };
+        Ok(serde_json::to_value(found)?)
     }
     /// With Engine A selected, and only then: Mail keeps looking whether the engine runs what its tables say, and puts
     /// that in force when it does not. The programs of Engine A run under leases that only Mail renews (E-29), so
@@ -338,7 +347,7 @@ pub type Asked<'a, T> = Pin<Box<dyn Future<Output = Result<T, Refusal>> + Send +
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withdrawal<'a> { Credential(MailboxId, CredentialId), Mailbox(MailboxId), Domain(&'a Domain) }
 
-/// The installation of a domain that never moved (migration 0019).
+/// The installation of a domain that never moved (migration 0020).
 pub const PRIMARY: &str = "primary";
 
 /// What Mail asks of an engine: the twelve operations, in the order of the PRD's table.

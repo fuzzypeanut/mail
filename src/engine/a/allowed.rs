@@ -126,7 +126,7 @@ fn variables(value: &str, sign: char, first: impl Fn(char) -> bool, rest: impl F
 
 /// What a file beside main.cf and master.cf is: a table of keys and values, a table of keys and replies, or the header table.
 #[derive(Clone, Copy, PartialEq)]
-enum Table { Plain, Access, Headers, Domains, Aliases, Mailboxes, Closed, Own, Moved }
+enum Table { Plain, Access, Headers, Domains, Aliases, Mailboxes, Closed, Own, Senders, Routes }
 
 /// The two ends the template gives mail for the server itself, with the program of each (src/engine/a/render/postfix.rs).
 const NO_LOCAL: (&str, &str) = ("error:5.1.1 this server has no local mailboxes", "error");
@@ -134,6 +134,8 @@ const DISCARDED: (&str, &str) = ("discard:mail for the postmaster of this server
 /// The end of what waits for a mailbox or from a sender of a closed domain: it stays in the queue. The service is
 /// `retry`, whose program is the one of `error`.
 const MOVING: (&str, &str) = ("retry:4.2.1 mail of this domain waits while the domain is moved", "retry");
+/// Mail to another server whose sender's mailbox is gone, and the program of that end.
+const NO_SENDER: (&str, &str) = ("error:5.1.8 the mailbox that sent this message no longer exists", "error");
 /// What the postmaster of the server's name is renamed to when that name is hosted and has no such mailbox: no mailbox, and discarded.
 const NOBODY: &str = "discarded@mailbox.invalid";
 
@@ -158,6 +160,7 @@ const HEADER_CHECK: &str = "/^X-Spam[[:space:]]*:/ IGNORE";
 fn table_of(parameter: &str) -> Option<Table> {
     Some(match parameter {
         "virtual_alias_domains" => Table::Domains, "virtual_alias_maps" => Table::Aliases, "virtual_mailbox_maps" => Table::Mailboxes, "smtpd_sender_login_maps" => Table::Plain,
+        "sender_canonical_maps" => Table::Aliases, "smtp_generic_maps" | "lmtp_generic_maps" => Table::Senders, "sender_dependent_default_transport_maps" => Table::Routes,
         _ => return None,
     })
 }
@@ -172,7 +175,7 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
                 found.uses("postfix", "lookup-table-type", kind, place);
                 // The closed table is never also a table of deferrals.
                 let access = match access { Table::Access if file == "closed_addresses" => Table::Closed, other => other };
-                if tables.insert(file.to_owned(), access).is_some_and(|before| before != access) && [Table::Access, Table::Closed].contains(&access) {
+                if tables.insert(file.to_owned(), access).is_some_and(|before| before != access) && [Table::Access, Table::Closed, Table::Aliases, Table::Senders, Table::Routes].contains(&access) {
                     found.error(place, format!("{name} reads the table {file} as two kinds of table"));
                 }
             }
@@ -187,12 +190,13 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
     } else if name == "virtual_mailbox_domains" {
         // Fixed text: the one domain that is delivered to the store is the internal one, which Mail never hosts.
         if value != INTERNAL_DOMAIN { found.error(place, format!("{name} is not the internal domain the template writes: {value:?}")); }
+    } else if name == "sender_canonical_classes" {
+        // The envelope only: what a member wrote in the message is not rewritten.
+        if value != "envelope_sender" { found.error(place, format!("{name} is not the envelope sender alone: {value:?}")); }
     } else if name == "header_checks" {
         table(found, value, Table::Headers);
     } else if name == "transport_maps" {
         table(found, value, Table::Own);
-    } else if name == "sender_dependent_default_transport_maps" {
-        table(found, value, Table::Moved);
     } else if name == "smtpd_client_event_limit_exceptions" {
         // Nothing, or the one address of Mail's own client: never a network, a name, a table or a variable.
         let one = value.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).map_or_else(|| value.parse::<std::net::Ipv4Addr>().is_ok(), |inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
@@ -275,15 +279,18 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> (BTreeMap<String
     if !services.contains("lmtp") { found.error("postfix/master.cf", "has no service lmtp, which virtual_transport delivers through".into()); }
     if parameters.contains("local_transport") && !services.contains(NO_LOCAL.1) { found.error("postfix/master.cf", "has no service error, which local_transport refuses through".into()); }
     // A message is bound to its mailbox (piece 8c-21): every part of the renaming is there, or nothing may be staged.
-    for required in ["virtual_alias_domains", "virtual_alias_maps", "virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_recipient_restrictions"] {
+    for required in ["virtual_alias_domains", "virtual_alias_maps", "virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_recipient_restrictions",
+        "sender_canonical_classes", "sender_canonical_maps", "smtp_generic_maps", "lmtp_generic_maps", "sender_dependent_default_transport_maps"] {
         if !parameters.contains(required) { found.error("postfix/main.cf", format!("does not set {required}")); }
     }
     let hosted: BTreeSet<&str> = files.iter().filter(|(file, _)| tables.get(**file) == Some(&Table::Domains))
         .flat_map(|(_, bytes)| std::str::from_utf8(bytes).unwrap_or("").split('\n')).filter(|line| !line.is_empty()).map(|line| line.split(' ').next().unwrap_or("")).collect();
     let (mut renamed, mut delivered): (BTreeMap<String, String>, BTreeSet<String>) = Default::default();
+    // What each identifier is written as when a message leaves, the senders that have a way out, and the end of every other.
+    let (mut written_as, mut routed, mut ended): (BTreeMap<String, String>, BTreeSet<String>, bool) = Default::default();
     // The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
     // The senders and the mailboxes of closed domains, whose mail stays in the queue, and the domains deferred at RCPT.
-    let (mut senders, mut waiting, mut deferred): (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
+    let (mut kept, mut waiting, mut deferred): (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
     let (mut unowned, mut discarded, mut refused): (Option<String>, bool, BTreeSet<String>) = Default::default();
     for (file, bytes) in files.iter().filter(|(file, _)| !["main.cf", "master.cf"].contains(*file)) {
         let place = format!("postfix/{file}");
@@ -300,16 +307,6 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> (BTreeMap<String
         }
         for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
             let (left, value) = line.split_once(' ').unwrap_or((line, ""));
-            if table == Table::Moved {
-                // One hosted domain, and the one end that keeps its members' mail in the queue: never a way out.
-                let place = format!("{place}:{}", number + 1);
-                let sender = left.strip_prefix('@').filter(|name| domain(name) && hosted.contains(name));
-                match sender.filter(|name| value == MOVING.0 && senders.insert((*name).to_owned())) {
-                    Some(_) => { found.uses("postfix", "daemon-program", NO_LOCAL.1, &place); if !services.contains(MOVING.1) { found.error(&place, "has no service retry in master.cf".into()); } }
-                    None => found.error(&place, "is not a line of the table of the senders whose mail waits".into()),
-                }
-                continue
-            }
             if table == Table::Own {
                 // A name of the server is refused and the postmaster of one is discarded: two fixed texts and no other end.
                 let place = format!("{place}:{}", number + 1);
@@ -355,6 +352,17 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> (BTreeMap<String
                     if good { renamed.insert(left.to_owned(), value.to_owned()); }
                     good
                 }
+                Table::Senders => internal_address(left) && address(value) && !internal(value) && written_as.insert(left.to_owned(), value.to_owned()).is_none(),
+                Table::Routes if left.strip_prefix('@') == Some(INTERNAL_DOMAIN) => {
+                    found.uses("postfix", "daemon-program", NO_SENDER.1, &format!("{place}:{}", number + 1));
+                    value == NO_SENDER.0 && !std::mem::replace(&mut ended, true)
+                }
+                // The mailbox of a closed domain: what its member submitted stays in the queue, and goes nowhere else.
+                Table::Routes if value == MOVING.0 => {
+                    found.uses("postfix", "daemon-program", NO_LOCAL.1, &format!("{place}:{}", number + 1));
+                    services.contains(MOVING.1) && internal_address(left) && kept.insert(left[..36].to_owned()) && routed.insert(left.to_owned())
+                }
+                Table::Routes => internal_address(left) && value == "DUNNO" && routed.insert(left.to_owned()),
                 Table::Mailboxes => internal_address(left) && value == "hosted" && delivered.insert(left.to_owned()),
                 _ => key(left) && key(value) && !internal(left) && !internal(value),
             };
@@ -362,10 +370,16 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> (BTreeMap<String
         }
     }
     if renamed.values().cloned().collect::<BTreeSet<String>>() != delivered { found.error("postfix", "does not deliver exactly the mailboxes that its addresses are renamed to".into()); }
-    // A closed domain is closed in every way or in none: what is deferred at RCPT, what waits for its mailboxes and
-    // what waits from its senders name the same domains.
-    let closed: BTreeSet<String> = renamed.iter().filter(|(address, _)| address.split_once('@').is_some_and(|(_, domain)| senders.contains(domain))).map(|(_, to)| to[..36].to_owned()).collect();
-    if waiting != closed || !senders.is_subset(&deferred) { found.error("postfix", "does not keep in the queue exactly the mail of the domains that are closed".into()); }
+    // A sender is the mailbox while the transport holds the message and the address outside: exactly the renaming the
+    // other way round, and no way out for the sender of a mailbox that is gone.
+    if written_as != renamed.iter().map(|(address, internal)| (internal.clone(), address.clone())).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it".into()); }
+    if !ended || routed != delivered { found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers".into()); }
+    // A closed domain is closed in every way or in none: its mailboxes are the ones whose mail waits, all of them, what
+    // their members submitted waits too, and the domain is deferred at RCPT.
+    let of = |address: &str| address.split_once('@').map(|(_, domain)| domain.to_owned()).unwrap_or_default();
+    let closed: BTreeSet<String> = renamed.iter().filter(|(_, to)| waiting.contains(&to[..36])).map(|(address, _)| of(address)).collect();
+    let within: BTreeSet<String> = renamed.iter().filter(|(address, _)| closed.contains(&of(address))).map(|(_, to)| to[..36].to_owned()).collect();
+    if waiting != within || kept != waiting || !closed.is_subset(&deferred) { found.error("postfix", "does not keep in the queue exactly the mail of the domains that are closed".into()); }
     // Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
     // and not refused at RCPT, mail that a sender addressed to it would be lost without a word.
     if unowned.is_some() != discarded || unowned.is_some_and(|address| !refused.contains(&address) || renamed.contains_key(&address)) {
