@@ -121,18 +121,25 @@ def ask_runner(what, wait=240):
 def submit(user, sender, rcpt, subject, written_from=None):
     """A signed-in submission. Returns the reply code of each stage. written_from is the From header field as the
     member writes it, where it is not the envelope sender."""
-    c = Smtp(SUBMISSION); out = {}
+    return submit_all(user, [(sender, rcpt, subject, written_from)])[0]
+
+
+def submit_all(user, messages):
+    """The same for several messages in one session: the transport takes only so many sign-ins a minute from one address."""
+    c = Smtp(SUBMISSION); first, every = {}, []
     try:
-        c.hello("client.test"); out["starttls"] = c.starttls()[0]; c.cmd("EHLO client.test")
-        out["tls"] = c.s.version() if out["starttls"] == 220 else None
-        out["sign_in"] = c.auth_plain(user[0], user[1])[0]
-        out["mail"] = c.cmd(f"MAIL FROM:<{sender}>")[0]
-        out["rcpt"] = c.cmd(f"RCPT TO:<{rcpt}>")[0]
-        if out["rcpt"] == 250 and c.cmd("DATA")[0] == 354:
-            text = message(sender, rcpt, subject)
-            if written_from is not None: text = text.replace(f"From: <{sender}>\r\n", f"From: {written_from}\r\n", 1)
-            c.raw(text); out["end_of_data"], out["said"] = c.reply()[:2]
-        return out
+        c.hello("client.test"); first["starttls"] = c.starttls()[0]; c.cmd("EHLO client.test")
+        first["tls"] = c.s.version() if first["starttls"] == 220 else None
+        first["sign_in"] = c.auth_plain(user[0], user[1])[0]
+        for sender, rcpt, subject, written_from in messages:
+            out = dict(first); every.append(out)
+            out["mail"] = c.cmd(f"MAIL FROM:<{sender}>")[0]
+            out["rcpt"] = c.cmd(f"RCPT TO:<{rcpt}>")[0]
+            if out["rcpt"] == 250 and c.cmd("DATA")[0] == 354:
+                text = message(sender, rcpt, subject)
+                if written_from is not None: text = text.replace(f"From: <{sender}>\r\n", f"From: {written_from}\r\n", 1)
+                c.raw(text); out["end_of_data"], out["said"] = c.reply()[:2]
+        return every
     finally:
         c.close()
 
@@ -200,9 +207,13 @@ def written_from():
     cases += [(user, written, False) for user, written in (
         (OLIVIA, f"<{coworker}>"), (OLIVIA, f"<{OLIVIA[0]}>, <{coworker}>"), (OLIVIA, f"<{coworker}>, <{OLIVIA[0]}>"), (OLIVIA, f"<{OLIVIA[0]}>\r\nFrom: <{coworker}>"),
         (OLIVIA, f"<{NOAH[0]}>"), (OLIVIA, f"<ceo@{OUTSIDE}>"), (NOAH, f"<{OLIVIA[0]}>"), (NOAH, f"<{NOAH[0]}>, <{OLIVIA[0]}>"), (NOAH, f'"{NOAH[0]}" <{OLIVIA[0]}>'))]
-    for number, (user, written, own) in enumerate(cases):
-        subject = f"smoke-from-{number}-{TAG}"
-        sent = submit(user, user[0], f"sender@{PEER}", subject, written_from=written)
+    subjects = [f"smoke-from-{number}-{TAG}" for number in range(len(cases))]
+    answers = {}
+    for member in (OLIVIA, NOAH):
+        own = [(subject, written) for subject, (user, written, _) in zip(subjects, cases) if user == member]
+        answers.update(zip((subject for subject, _ in own), submit_all(member, [(member[0], f"sender@{PEER}", subject, written) for subject, written in own])))
+    for subject, (user, written, own) in zip(subjects, cases):
+        sent = answers[subject]
         what = f"{user[0]} writes {written!r}"
         expect(sent.get("sign_in") == 235 and sent.get("rcpt") == 250, f"{what}: the message was not taken as far as its content: {sent}")
         if own:
