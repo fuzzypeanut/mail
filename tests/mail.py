@@ -548,6 +548,16 @@ def increment1():
     forwarded = [p for p in carol[0][2].iter_attachments()]
     assert hashlib.sha256(forwarded[0].get_payload(decode=True)).hexdigest() == state["attachment_sha"]
     print("PASS reply threading headers, reply-all recipient rules and forward with original attachments")
+    # A message to oneself is in Inbox and in Sent. The conversation shows it once, as the copy that was opened.
+    own = api("POST", "/drafts", dict(account=account), expected=201)
+    saved = api("PUT", "/draft", dict(to=[dict(address="alice@example.test")], subject="Note to self", html="<p>Remember</p>"),
+                params={"id": own["id"]}, headers={"If-Match": f'"{own["revision"]}"'})
+    wait_submission(api("POST", "/send", dict(draft=own["id"], revision=saved["revision"]), expected=202)["id"], {"relayed"})
+    for role in ("inbox", "sent"):
+        opened = wait(lambda: find(account, "Note to self", role), f"the note in {role}", 120)["id"]
+        shown = api("GET", "/thread", params={"id": opened})["items"]
+        assert [i["id"] for i in shown] == [opened], (role, opened, shown)
+    print("PASS a conversation shows a message that is in two folders once, as the copy that was opened")
     invite = api("GET", "/message", params={"id": find(account, "Invitation: Planning")["id"]})
     assert invite["body"]["invitation"]["summary"] == "Planning" and invite["body"]["invitation"]["organizer"] == "bob@example.test"
     answer = api("POST", "/invitation/respond", dict(message=invite["id"], response="accept"), expected=202)
