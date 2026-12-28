@@ -159,6 +159,32 @@ try {
   await row(tab, target).waitFor({state: 'detached'})
   pass('keyboard navigation and archive shortcut')
 
+  // Dialogs take the focus, keep Tab inside, close with Escape and give the focus back.
+  const help = tab.getByRole('button', {name: 'Keyboard shortcuts', exact: true})
+  await help.focus()
+  await tab.keyboard.press('Enter')
+  const helpDialog = tab.getByRole('dialog', {name: 'Keyboard shortcuts'})
+  await helpDialog.waitFor()
+  const inside = () => helpDialog.evaluate(element => element.contains(document.activeElement))
+  for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab']) {
+    assert.ok(await inside(), 'the dialog holds the focus')
+    await tab.keyboard.press(key)
+  }
+  assert.ok(await inside(), 'the dialog keeps the focus')
+  await tab.keyboard.press('Escape')
+  await helpDialog.waitFor({state: 'detached'})
+  assert.ok(await help.evaluate(element => element === document.activeElement), 'the focus returned')
+  const size = await tab.locator('.mail-star').first().boundingBox()
+  assert.ok(size.width >= 24 && size.height >= 24, 'the star is a 24-pixel target')
+  const star = row(tab, (await bulkSubjects())[0]).locator('.mail-star')
+  for (const pressed of ['true', 'false']) {
+    await star.focus()
+    await tab.keyboard.press('Space')
+    await row(tab, (await bulkSubjects())[0]).locator(`.mail-star[aria-pressed=${pressed}]`).waitFor()
+  }
+  assert.equal(await tab.getByRole('grid', {name: 'Messages'}).getByRole('row').first().getByRole('gridcell').count(), 3)
+  pass('dialog focus, pointer target size and controls inside a message row')
+
   const chosen = (await bulkSubjects()).slice(0, 3)
   for (const subject of chosen) await row(tab, subject).locator('input[type=checkbox]').check()
   await tab.getByText('3 selected').waitFor()

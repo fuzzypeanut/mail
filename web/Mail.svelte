@@ -11,6 +11,7 @@
   import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
   import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
   import {BlockedSenders} from './blocking'
+  import {modal} from './modal'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -36,6 +37,14 @@
   // Failed submissions that were not sent again because their draft was edited since.
   let changedDrafts = $state<string[]>([])
   let composeId = $state<string>()
+  // Closing the message window gives the focus back to the control that opened it.
+  $effect.pre(() => {
+    if (!composeId) return
+    const opener = document.activeElement
+    return () => void tick().then(() => {
+      if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected) opener.focus()
+    })
+  })
   let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
   let navOpen = $state(false)
@@ -764,7 +773,7 @@
 
   {#if dialog}
     <div class="mail-dialog-backdrop" role="presentation" onclick={event => { if (event.target === event.currentTarget) dialog = undefined }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="mail-dialog-title" class="mail-dialog-frame">
+      <div role="dialog" aria-modal="true" aria-labelledby="mail-dialog-title" class="mail-dialog-frame" use:modal={() => dialog = undefined}>
       <form class="mail-dialog" onsubmit={runDialog}>
         {#if dialog.kind === 'move'}
           {@const source = items.find(i => dialog?.kind === 'move' && dialog.ids.includes(i.id))?.accountId ?? opened?.accountId}
