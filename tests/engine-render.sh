@@ -120,7 +120,7 @@ for tree in "${trees[@]}"; do
       taken "X-Spam-Status: Yes" ""; taken "Subject: X-Spam: Yes" ""; taken "XX-Spam: Yes" ""; taken "From: <x-spam@example.test>" ""
       # A header that names an internal address is refused, and one that only looks like it is not (piece 8c-31).
       closed="REJECT 5.7.1 No such address"
-      taken "From: <a@mailbox.invalid>" "$closed"; taken "Reply-To: a@SENDER.Mailbox.Invalid" "$closed"; taken "From: <a@sender.mail(b)box.invalid>" "$closed"
+      taken "From: <a@mailbox.invalid>" "$closed"; taken "Reply-To: a@SENDER.Mailbox.Invalid" "$closed"; taken "From: <a@sender.(b)mailbox.invalid>" "$closed"
       taken "From: <a%sender.mailbox.invalid>" "$closed"; taken "From: <sender.mailbox.invalid!a>" "$closed"
       taken "From: <a@mailbox.test>" ""; taken "Subject: the name mailbox.invalid is reserved" ""; taken "From: <mailbox.invalid@example.test>" ""
       lines=$((lines + 1))

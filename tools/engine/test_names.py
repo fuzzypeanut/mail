@@ -13,9 +13,10 @@ class Names(unittest.TestCase):
 
     def test_an_address_under_no_known_top_level_domain_is_found_too(self):
         self.assertEqual(names.found("a\nolivia@mail.internal-name"), [(2, "mail.internal-name")])
+        self.assertEqual(names.found("0a@other.mailbox.invalid"), [(1, "other.mailbox.invalid")])
 
     def test_what_is_reserved_or_no_domain_passes(self):
-        for text in ("olivia@example.test", "mail.example.test", "0a@mailbox.invalid", "main.cf", "render.rs", "kubernetes.io/metadata.name", "docker.io/library/registry", "192.0.2.25"):
+        for text in ("olivia@example.test", "mail.example.test", "0a@mailbox.invalid", "0a@sender.mailbox.invalid", "main.cf", "render.rs", "kubernetes.io/metadata.name", "docker.io/library/registry", "192.0.2.25"):
             with self.subTest(text=text): self.assertEqual(names.found(text), [])
 
     def test_an_allowed_form_is_allowed_only_as_that_form(self):
