@@ -29,7 +29,7 @@ from urllib.parse import unquote
 
 PROGRAMS = ("rspamd", "dovecot", "postfix")
 LOGINS = ("alice", "bob", "carol", "dave", "erin", "grace", "perf")
-RECIPIENTS = ("slow5-a", *("slow6-" + c for c in "abcde"), "slow8-a", "slow15-a", "slow16-a", "slow16-b", "slow18-a", "slow20-a", "body12-a", "body18-a")
+RECIPIENTS = ("slow5-a", *("slow6-" + c for c in "abcde"), "slow8-a", "slow15-a", "slow16-a", "slow16-b", "slow18-a", "slow20-a", "slow40-a", "body12-a", "body18-a", "body25-a", "gate-a")
 
 
 def credential(secret):
