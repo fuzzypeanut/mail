@@ -82,7 +82,8 @@ const COMPARED: [&str; 16] = ["from", "sender", "reply-to", "to", "cc", "subject
 /// A digest of what a message says, equal for the copies of one message in different folders. It is taken from the parts as
 /// they are read for showing them, so two messages that show something else have another digest. A copy in Sent lacks the
 /// fields that servers add on delivery and has its own multipart boundaries, so neither counts, nor do line endings and
-/// empty lines at the end of a part. None if the message is damaged: then what it says is not certain enough to compare.
+/// empty lines at the end of the text that is shown. Of everything else, such as an attachment, every decoded byte counts.
+/// None if the message is damaged: then what it says is not certain enough to compare.
 pub fn digest(raw: &[u8]) -> Option<[u8; 32]> {
     use sha2::Digest;
     let message = parse(raw)?;
@@ -112,6 +113,10 @@ pub fn digest(raw: &[u8]) -> Option<[u8; 32]> {
             add(b'v', &value);
         }
         if part.is_multipart() { continue }
+        if !(part.is_text() && (part.in_text_body() || part.in_html_body()) && part.message().id() == message.root().id()) {
+            if part.is_message() { add(b'm', part.raw_body()) } else { add(b'a', &part.decoded()) }
+            continue;
+        }
         let mut empty = 0u64;
         for line in part.raw_body().split(|b| *b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -410,6 +415,21 @@ mod tests {
                       format!("Reply-To: x@evil.example\r\n{sent}"), format!("From: x@evil.example\r\n{sent}"), sent.replace("text/plain", "text/html")] {
             assert_ne!(digest(other.as_bytes()), Some(own), "{other}");
         }
+        // In an attachment every byte counts, also a line ending or an empty line at its end, in whatever way it is encoded.
+        let attached = |kind: &str, encoding: &str, bytes: &str| format!("Message-ID: <n@one.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nHello\r\n--b\r\nContent-Type: {kind}\r\nContent-Disposition: attachment; filename=a\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{bytes}\r\n--b--\r\n");
+        for kind in ["application/octet-stream", "text/plain", "text/csv", "message/rfc822"] {
+            for encoding in ["7bit", "binary"] {
+                let all: Vec<_> = ["x: 1\n\na\nb", "x: 1\n\na\r\nb", "x: 1\n\na\nb\n", "x: 1\n\na\nb\r", "x: 1\n\na\nb\r\n", "x: 1\n\na\nb\n\n"].iter()
+                    .map(|bytes| digest(attached(kind, encoding, bytes).as_bytes())).collect();
+                assert!(all.iter().flatten().count() == all.len() && (1..all.len()).all(|n| !all[..n].contains(&all[n])), "{kind} {encoding}");
+            }
+        }
+        let encoded = |bytes: &str| digest(attached("application/octet-stream", "base64", bytes).as_bytes()).unwrap();
+        // a, a LF, a CR and a CR LF; the last one twice, with the text of the encoding broken in another place.
+        let all = [encoded("YQ=="), encoded("YQo="), encoded("YQ0="), encoded("YQ0K")];
+        assert!((1..4).all(|n| !all[..n].contains(&all[n])));
+        assert_eq!(encoded("YQ\r\n0K\r\n"), all[3]);
         // A boundary longer than the standard allows is not looked for: with this one, that took more than ten seconds.
         for length in [70, 71, 1_000_000, 2_000_000] {
             let boundary = "a".repeat(length);

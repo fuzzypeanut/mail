@@ -243,7 +243,8 @@
   // The conversation shows a message once that is in several folders. Moving to Trash, read state, labels and
   // removing a star reach every copy. Snoozing and starring list a message under Snoozed or Starred, where one copy is enough:
   // they act on the copy in Inbox, or else on the shown one. Archiving and moving act on the shown one, so that a folder does
-  // not get the message twice; the notice names where the others stay.
+  // not get the message twice, and the service leaves it where it is if another copy is in the destination already; the notice
+  // names where the others stay.
   function every(message: Summary) { return [message.id, ...(message.copies ?? []).map(c => c.id)] }
   const shown = $derived(thread.length ? thread : [seed])
   const ids = $derived(shown.map(m => m.id))

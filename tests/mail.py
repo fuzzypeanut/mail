@@ -483,6 +483,58 @@ def conversation_copies(account, note):
         shown = conversation(opened)
         assert sorted(i["id"] for i in shown) == sorted(first + second), "a message hides another one with other content"
         assert not any(i["copies"] for i in shown), shown
+    # It is no copy, so it can join the first one in Archive.
+    assert api("POST", "/messages/move", dict(ids=second, role="archive")) == {"moved": second, "present": []}
+    settled(account)
+    in_folder("Bank details", "archive", 2)
+    # A message that has a copy in the destination stays where it is. Another copy, in Sent, does not matter.
+    subject = "In three folders"
+    incoming(subject, "One message", f"<{uuid4()}@example.test>", now, f"<{uuid4()}@example.test>")
+    here = in_folder(subject, "inbox", 1)
+    raw = [m for m in server_messages("alice") if m[2]["Subject"] == subject][0][3]
+    def appended(box):
+        connection = imap_login("alice")
+        assert connection.append(box, None, None, raw)[0] == "OK"
+        connection.logout()
+        settled(account)
+    at_server = lambda box: len([m for m in server_messages("alice", box) if m[2]["Subject"] == subject])
+    appended("Sent")
+    sent = in_folder(subject, "sent", 1)
+    boxes = {role: folder(account, role=role)["id"] for role in ("inbox", "archive", "sent", "trash")}
+    assert api("POST", "/messages/move", dict(ids=here, folder=boxes["sent"])) == {"moved": [], "present": here}
+    assert api("POST", "/messages/move", dict(ids=sent, role="inbox")) == {"moved": [], "present": sent}
+    assert (at_server("INBOX"), at_server("Sent")) == (1, 1)
+    assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": here, "present": []}
+    settled(account)
+    archived = in_folder(subject, "archive", 1)
+    assert (at_server("INBOX"), at_server("Archive"), at_server("Sent")) == (0, 1, 1)
+    appended("INBOX")
+    here = in_folder(subject, "inbox", 1)
+    [kept] = conversation(here[0])
+    assert kept["id"] == here[0] and {(c["id"], c["folderRole"]) for c in kept["copies"]} == {(archived[0], "archive"), (sent[0], "sent")}, kept
+    for target in (dict(role="archive"), dict(folder=boxes["archive"])):
+        assert api("POST", "/messages/move", dict(ids=here, **target)) == {"moved": [], "present": here}
+    assert (at_server("INBOX"), at_server("Archive"), at_server("Sent")) == (1, 1, 1)
+    # To Trash go all of them, also one after the other.
+    for copy in (here, archived, sent):
+        assert api("POST", "/messages/move", dict(ids=copy, role="trash")) == {"moved": copy, "present": []}
+        settled(account)
+    assert (at_server("INBOX"), at_server("Archive"), at_server("Sent"), at_server("Trash")) == (0, 0, 0, 3)
+    print("PASS a message with a copy in the destination was not moved there a second time, from Inbox to Archive and to Sent and back; to Trash went every copy")
+    # The conversation is limited to 200 messages. The opened one is always among them, also as the last of 201.
+    connection = imap_login("alice")
+    connection.create("Long conversation")
+    root, start = f"<{uuid4()}@example.test>", time.time() - 86400
+    for n in range(201):
+        entry = message(f"Long {n:03d}", headers={"Date": email.utils.formatdate(start + n), "References": root})
+        assert connection.append("Long conversation", None, None, entry.as_bytes())[0] == "OK"
+    connection.logout()
+    settled(account)
+    box = folder(account, name="Long conversation")["id"]
+    entries = wait(lambda: (lambda found: found if len(found) == 201 else None)({i["subject"]: i["id"] for i in all_pages({"folder": box})}), "the long conversation", 120)
+    for last, others in (("Long 200", range(199)), ("Long 000", range(1, 200))):
+        assert sorted(i["subject"] for i in conversation(entries[last])) == sorted([last] + [f"Long {n:03d}" for n in others]), last
+    print("PASS a conversation of 201 messages shows 200 of them, and the opened one is among them, first or last")
     print("PASS a message with the same Message-ID, sender, date and subject but other content does not hide the first one")
     # The note was not opened, but an answer to it: the received copy is shown, and an action reaches both.
     note_id = [m for m in server_messages("alice") if m[2]["Subject"] == "Note to self"][0][2]["Message-ID"]

@@ -387,6 +387,22 @@ pub async fn flags(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
 #[serde(deny_unknown_fields)]
 pub struct Move { ids: Vec<Uuid>, folder: Option<Uuid>, role: Option<String> }
 
+/// Of the messages to move, those with a copy in the destination already: moving them there would make two of it. A copy is
+/// what a conversation shows once: the same Message-ID and the same content, if both are known. Trash and Junk take every
+/// message, because it is to leave the place where it is.
+async fn present(app: &App, movable: &[Located], targets: &BTreeMap<Uuid, String>) -> Result<BTreeSet<Uuid>, Fault> {
+    let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT m.id, c.id FROM message m
+        JOIN unnest($2::uuid[], $3::text[]) AS target(account_id, name) ON target.account_id=m.account_id
+        JOIN folder f ON f.account_id=m.account_id AND f.name=target.name AND coalesce(f.role,'') NOT IN ('trash','junk')
+        JOIN message c ON c.account_id=m.account_id AND c.message_id=m.message_id AND c.folder_id=f.id AND NOT c.blocked
+        WHERE m.id = ANY($1) AND m.message_id<>''")
+        .bind(movable.iter().map(|l| l.id).collect::<Vec<_>>()).bind(targets.keys().copied().collect::<Vec<_>>()).bind(targets.values().cloned().collect::<Vec<_>>())
+        .fetch_all(&app.db).await?;
+    let ids: BTreeSet<Uuid> = pairs.iter().flat_map(|(message, copy)| [*message, *copy]).collect();
+    let content = digests(app, &ids.into_iter().collect::<Vec<_>>()).await?;
+    Ok(pairs.iter().filter(|(message, copy)| content.get(message).is_some_and(|digest| content.get(copy) == Some(digest))).map(|(message, _)| *message).collect())
+}
+
 pub async fn move_messages(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Move = body(&headers, &bytes)?;
@@ -422,9 +438,11 @@ pub async fn move_messages(State(app): State<Arc<App>>, headers: HeaderMap, byte
     if movable.iter().any(|l| !targets.contains_key(&l.account_id)) || (movable.is_empty() && targets.is_empty()) {
         return Err(Fault(StatusCode::BAD_REQUEST, "NO_DESTINATION", "This account has no matching folder."));
     }
+    let present = present(&app, &movable, &targets).await?;
+    let movable: Vec<Located> = movable.into_iter().filter(|l| !present.contains(&l.id)).collect();
     let done = per_folder(&app, &who, &movable, Operation::Move(&targets)).await?;
     sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&done).execute(&app.db).await?;
-    ok(json!({"moved": done}))
+    ok(json!({"moved": done, "present": present}))
 }
 
 #[derive(Deserialize)]

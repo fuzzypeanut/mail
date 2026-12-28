@@ -178,6 +178,41 @@ try {
   await starred.first().waitFor()
   assert.equal(await starred.count(), 1, 'the note is under Starred once')
   await (await starredFromSent('Remove star')).waitFor({state: 'detached'})
+  // A star on the other copy only: the conversation shows it, whichever copy is opened, and the first click removes it.
+  for (const [starredIn, openedIn] of [[/^Sent/, /^Inbox/], [/^Inbox/, /^Sent/]]) {
+    await place(starredIn)
+    const saved = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+    await (await reveal(tab, 'Browser note to self')).getByRole('button', {name: 'Star', exact: true}).click()
+    await saved
+    await place(openedIn)
+    const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
+    await (await reveal(tab, 'Browser note to self')).click()
+    await loaded
+    const actions = tab.getByRole('toolbar', {name: 'Conversation actions'})
+    const removed = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
+    await actions.getByRole('button', {name: 'Remove star', exact: true}).click()
+    const request = (await removed).postDataJSON()
+    assert.ok(request.flagged === false && request.ids.length === 2, 'the star is removed from both copies')
+    assert.ok((await (await removed).response()).ok())
+    await actions.getByRole('button', {name: 'Star', exact: true}).waitFor()
+    await place(starredIn)
+    await (await reveal(tab, 'Browser note to self')).getByRole('button', {name: 'Star', exact: true}).waitFor()
+  }
+  pass('a star on the copy in Sent or in Inbox is shown and removed from the conversation of the other copy')
+  // The copy in Sent is there already: moving the one in Inbox to Sent leaves it where it is, and says so.
+  await place(/^Inbox/)
+  await (await reveal(tab, 'Browser note to self')).click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Move to folder'}).click()
+  await tab.getByRole('dialog').getByLabel('Folder').selectOption({label: 'Sent'})
+  await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click()
+  await tab.locator('.mail-toast', {hasText: 'Already in Sent. The message you chose stays where it is.'}).waitFor()
+  for (const name of [/^Sent/, /^Inbox/]) {
+    await place(name)
+    await reveal(tab, 'Browser note to self')
+    assert.equal(await tab.locator('.mail-row', {hasText: 'Browser note to self'}).count(), 1, 'one copy in each folder')
+  }
+  pass('a message is not moved to a folder that has a copy of it')
   // Snoozed from Sent, the copy in Inbox waits, and only that one.
   await place(/^Sent/)
   await (await reveal(tab, 'Browser note to self')).click()

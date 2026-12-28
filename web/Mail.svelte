@@ -270,9 +270,14 @@
   async function move(ids: string[], target: {role?: Role; folder?: string}, message: string) {
     if (!ids.length) return
     try {
-      const result = await api.send<{moved: string[]}>('POST', '/messages/move', {ids, ...target})
-      removeFromList(result.moved)
-      notice(result.moved.length < ids.length ? `${message} Some messages were not moved.` : message)
+      // "present" are messages with a copy in the destination already. They stay, so that it does not get them twice.
+      const {moved, present} = await api.send<{moved: string[]; present: string[]}>('POST', '/messages/move', {ids, ...target})
+      removeFromList(moved)
+      const folder = target.folder ? folderById.get(target.folder) : undefined
+      const place = target.role ? roleNames[target.role] : folder?.role ? roleNames[folder.role] : folder?.name
+      notice(present.length === ids.length ? `Already in ${place}. ${ids.length === 1 ? 'The message you chose stays' : 'The messages you chose stay'} where ${ids.length === 1 ? 'it is' : 'they are'}.`
+        : present.length ? `${moved.length} of ${ids.length} messages moved. ${present.length} already in ${place} stayed where ${present.length === 1 ? 'it was' : 'they were'}.`
+        : moved.length < ids.length ? `${message} Some messages were not moved.` : message)
       void refreshAccounts()
     } catch (e) { notice(explain(e, 'The messages could not be moved.')) }
   }
