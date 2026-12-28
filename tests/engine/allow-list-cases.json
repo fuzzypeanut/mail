@@ -1037,6 +1037,61 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: a member's message is held under its address",
+   "path": "postfix/main.cf",
+   "find": "sender_canonical_maps = texthash:$config_directory/virtual_aliases\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the header of a message is renamed too",
+   "path": "postfix/main.cf",
+   "find": "sender_canonical_classes = envelope_sender",
+   "replace": "sender_canonical_classes = envelope_sender, header_sender"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a sender leaves as another member's address",
+   "path": "postfix/internal_senders",
+   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test",
+   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid liam@example.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a sender leaves as an address outside",
+   "path": "postfix/internal_senders",
+   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test",
+   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@peer.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: an identifier leaves as it is",
+   "path": "postfix/internal_senders",
+   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid olivia@example.test\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: mail of a mailbox that is gone goes to other servers",
+   "path": "postfix/sender_routes",
+   "find": "@mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a sender's mail is routed somewhere else",
+   "path": "postfix/sender_routes",
+   "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid DUNNO",
+   "replace": "0a000000-0000-4000-8000-000000000001@mailbox.invalid smtp:[collector.peer.test]"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a mailbox that is not hosted has a way out",
+   "path": "postfix/sender_routes",
+   "append": "0c000000-0000-4000-8000-000000000001@mailbox.invalid DUNNO\n"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Dovecot: a mailbox's internal address opens another mailbox's directory",
    "path": "dovecot/users",
    "find": "0a000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::",
