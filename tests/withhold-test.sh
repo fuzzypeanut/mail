@@ -18,6 +18,8 @@ plain() { store; printf 'installed\n\n  %s\n\nIf it expires\n' "$token"; echo pr
 link() { store; printf 'Open\n\n  https://fp-admin.localhost:8444/#invitation=%s\n\nIf it expires\n' "$token"; }
 decorated() { store; printf 'code: %s.\n"%s"\nx%sx\n\033[1m%s\033[0m\nIf it expires\n' "$token" "$token" "$token" "$token"; }
 repeated() { store; printf '%s %s%s\n%s\nIf it expires\n' "$token" "$token" "$token" "$token"; printf '%s\n' "$token" >&2; }
+wrapped() { store; printf 'code: %s\r\n    %s.\nIf it expires\n' "${token:0:20}" "${token:20}"; }
+wrapped_failing() { wrapped; return 3; }
 failing() { decorated; echo 'If it expires'; return 3; }
 early() { printf 'code: %s.\nx%sx\nIf it expires\n' "$token" "$token"; printf '%s\n' "$token" >&2; return 3; }
 silent() { printf 'code: %s.\nIf it expires\n' "$token"; }
@@ -29,15 +31,17 @@ expect() {
     rm -f "$invitation"
     run_withheld "$work/raw" "$3" >"$work/out" 2>"$work/err" || status=$?
     [[ $status == "$1" ]] || { echo "$3: status $status instead of $1" >&2; exit 1; }
-    if grep -qaF -e "$token" "$work/out" "$work/err"; then echo "$3: the invitation was printed" >&2; exit 1; fi
+    if cat "$work/out" "$work/err" | tr -d '[:space:]' | grep -caF -e "$token" >/dev/null; then echo "$3: the invitation was printed" >&2; exit 1; fi
     if [[ $2 == printed ]]; then grep -q 'If it expires' "$work/out"; grep -qF '[withheld]' "$work/out"
     else ! grep -q 'If it expires' "$work/out" "$work/err" || { echo "$3: the output was printed" >&2; exit 1; }; [[ -s "$work/err" ]]; fi
-    grep -qaF -e "$token" "$work/raw"
+    tr -d '[:space:]' <"$work/raw" | grep -caF -e "$token" >/dev/null
     [[ $(stat -c %a "$work/raw") == 600 ]]
 }
 for command in plain link decorated repeated; do expect 0 printed "$command"; done
 expect 3 printed failing
 expect 3 printed early
+expect 1 withheld wrapped
+expect 3 withheld wrapped_failing
 expect 1 withheld silent
 expect 1 withheld strange
 # As the drivers call it: errexit stops them at a failed installation.

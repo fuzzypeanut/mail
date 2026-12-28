@@ -21,6 +21,11 @@ withhold() {
     # The expression goes through a file descriptor: a command line shows in the process list.
     (umask 077; LC_ALL=C sed -E -f <(printf '%s\n' "$script" 's/(#invitation=)[A-Za-z0-9_-]+/\1[withheld]/g') -- "$file" >"$file.cleaned") || return 1
     LC_ALL=C grep -qa "${search[@]}" -- "$file.cleaned" || shown=$?
+    if [[ $shown == 1 && -n "${secret:-}" ]]; then
+        # The above works line by line. An invitation that is wrapped over lines is not replaced, so nothing is printed.
+        shown=0
+        LC_ALL=C tr -d '[:space:]' <"$file.cleaned" | LC_ALL=C grep -qa "${search[@]}" || shown=$?
+    fi
     [[ $shown == 1 ]] || { echo 'The cleaned output shows the invitation, or could not be checked; it is withheld.' >&2; return 1; }
     cat -- "$file.cleaned"
 }
