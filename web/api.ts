@@ -25,6 +25,7 @@ const messages: Record<string, string> = {
   HOSTED_MAILBOX_REMOVED: 'Your administrator has removed this mailbox.',
   HOSTED_CHANGE_PENDING: 'This mailbox is being set up. It will connect by itself in a moment.',
   HOSTED_CREDENTIAL_REVOKED: 'Access to this mailbox was withdrawn. Ask your administrator to connect it again.',
+  HOSTING_CHANGE_WAITS: 'An earlier change of mail hosting is not finished. Nothing was changed. Try again shortly.',
   PASSWORD_REQUIRED: 'Enter the password to change mail servers.',
   LIMIT_CONFLICT: 'Your administrator allows a shorter time for downloaded content.',
   MESSAGE_GONE: 'This message is no longer on the server.',
