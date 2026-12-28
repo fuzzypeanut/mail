@@ -11,7 +11,10 @@
 #                        claims. (The container started again in the same pod is shown by the cases of revise.py; after
 #                        a few kills the kubelet would wait minutes before it starts one again.)
 #   kill-staging-PART    the same, at a moment in which the agent holds a revision that it has not staged yet
-#   partition-, heal-PART  the node's end of the pod's one network link is taken down, and up again
+#   partition-, heal-PART  the node's end of the pod's one network link is taken down, and up again. The node answers
+#                        for the pod's address meanwhile that it can not be reached: on Compose the name of a workload
+#                        off the network is gone and a delivery is put off at once, and a connection that only waits
+#                        here would be made after all when the link is back
 #   hang-, unhang-PART   SIGSTOP and SIGCONT to the agent alone
 #   backup-all           the three StatefulSets have no pod while the volumes of their claims are read, and Mail's database
 #   flush-transport, peer-accepts-later  as on Compose
@@ -81,14 +84,17 @@ filled() { # a new pod of each, which runs
   for program in postfix dovecot rspamd; do replaced "$program" none || return 1; done
   returned
 }
-link() { # program, up or down: the node's end of the link of that pod
+link() { # program, up or down: the node's end of the link of that pod, and what the node says of its address
+  local address
+  address=$(kube -n "$namespace" get pod "mail-engine-a-$1-0" -o jsonpath='{.status.podIP}') && [[ $address =~ ^[0-9.]+$ ]] || return 1
   docker exec "$node" sh -c '
+case $1 in down) ip route add unreachable "$2/32" ;; up) ip route del unreachable "$2/32" ;; esac || exit 1
 [ "$(cat "/proc/$0/comm")" = fp-mail-engine- ] || { echo "process $0 is no agent"; exit 1; }
 index=$(cat "/proc/$0/root/sys/class/net/eth0/iflink") || exit 1
 for found in /sys/class/net/*; do
   if [ "$(cat "$found/ifindex")" = "$index" ]; then ip link set "${found##*/}" "$1" && echo "the link ${found##*/} of process $0 is $1"; exit; fi
 done
-echo "the node has no link with the index $index"; exit 1' "$(cut -d' ' -f1 "$state/k3s-run/tasks/$1")" "$2"
+echo "the node has no link with the index $index"; exit 1' "$(cut -d' ' -f1 "$state/k3s-run/tasks/$1")" "$2" "$address"
 }
 agent_signal() { # program, signal: to its agent, and to nothing else that may have the number by now
   docker exec "$node" sh -c '[ "$(cat "/proc/$0/comm")" = fp-mail-engine- ] && kill "-$1" "$0"' "$(cut -d' ' -f1 "$state/k3s-run/tasks/$1")" "$2"
