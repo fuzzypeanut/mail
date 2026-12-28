@@ -5,7 +5,9 @@ address the three containers of that check share. Prints what the transport answ
   RCPT address code    for each recipient
   DATA code            when a recipient was taken
 
-  python -I bound.py PORT SENDER SUBJECT RECIPIENT... [--auth USER PASSWORD]
+  python -I bound.py PORT SENDER SUBJECT RECIPIENT... [--told] [--auth USER PASSWORD]
+
+--told asks for a report of a delivery that succeeded (NOTIFY=SUCCESS).
 
 Exit 0 when the session could be held, whatever was answered; 3 when the transport could not be reached.
 Standard library only. Synthetic names under .test."""
@@ -19,6 +21,8 @@ def main(argv):
     if "--auth" in argv:
         at = argv.index("--auth")
         auth, argv = argv[at + 1:at + 3], argv[:at]
+    told = ["NOTIFY=SUCCESS"] if "--told" in argv else []
+    argv = [word for word in argv if word != "--told"]
     port, sender, subject, recipients = int(argv[1]), argv[2], argv[3], argv[4:]
     try:
         session = smtplib.SMTP("127.0.0.1", port, local_hostname="mx.peer.test", timeout=30)
@@ -41,7 +45,7 @@ def main(argv):
         session.mail(sender)
         taken = False
         for recipient in recipients:
-            code = session.rcpt(recipient)[0]
+            code = session.rcpt(recipient, told)[0]
             taken = taken or code == 250
             print(f"RCPT {recipient} {code}")
         if taken:

@@ -18,7 +18,7 @@ use tokio_rustls::client::TlsStream;
 use tokio::net::TcpStream;
 use uuid::Uuid;
 use crate::{engine::{Address, MailboxId, Refusal}, hosting::moves::{self, Carried, Contents, Installations, Moving, Settled, Standing, Waiting}, net::Provider};
-use super::{EngineA, mailer, render::{INTERNAL_DOMAIN, Program, ports}, revision, wire::{self, Delivered, Piece, Pieces, Request}};
+use super::{EngineA, mailer, render::{INTERNAL_DOMAIN, Program, SENDER_DOMAIN, ports}, revision, wire::{self, Delivered, Piece, Pieces, Request}};
 
 /// The header that carries a delivery ID with a message that is handed over.
 pub const DELIVERY: &str = "X-FP-Delivery-ID";
@@ -137,12 +137,16 @@ impl EngineA {
 /// The mailbox an internal address names.
 fn internal(address: &str) -> Option<&str> { address.rsplit_once('@').filter(|(_, domain)| *domain == INTERNAL_DOMAIN).map(|(id, _)| id) }
 
+/// The mailbox that sent a message, by the name the queue has for it as a sender. A message that an older configuration
+/// took names it as it names a recipient.
+fn sending(address: &str) -> Option<&str> { address.rsplit_once('@').filter(|(_, domain)| [SENDER_DOMAIN, INTERNAL_DOMAIN].contains(domain)).map(|(id, _)| id) }
+
 /// The recipients of a message in the queue that belong to the moved domain, and the number of those that do not: a
 /// mailbox of it, or a recipient elsewhere when one of its members sent the message. The queue names a member who
 /// sent, like one who receives, by the mailbox's identifier (piece 8c-31); a bare address is no member's.
 fn outstanding(message: &wire::Queued, mailboxes: &[(MailboxId, Address)]) -> (Vec<Waiting>, usize) {
     let moved = |id: &str| mailboxes.iter().any(|(mailbox, _)| mailbox.0.as_hyphenated().to_string() == id);
-    let sent = internal(&message.sender).is_some_and(moved);
+    let sent = sending(&message.sender).is_some_and(moved);
     let (ours, others): (Vec<&wire::Outstanding>, Vec<&wire::Outstanding>) = message.recipients.iter().partition(|recipient| internal(&recipient.address).map_or(sent, moved));
     (ours.into_iter().map(|one| Waiting { queue: message.message.clone(), arrived: message.arrived, recipient: one.address.clone(), certain: one.certain }).collect(), others.len())
 }
@@ -211,7 +215,7 @@ async fn carried(from: &EngineA, to: &EngineA, moving: &Moving, waiting: &Waitin
     let content = from.binding.ask(Program::Postfix, &Request::Message { message: waiting.queue.clone() }, Duration::from_secs(90)).await.and_then(|answer| answer.message);
     let (Some(sender), Some(content)) = (sender, content) else { return Ok(Carried::No) };
     // The sender as the transport writes it on the way out: the address of the mailbox that sent it.
-    let (author, sender) = match internal(&sender) {
+    let (author, sender) = match sending(&sender) {
         Some(id) => match from.address_of(id).await? {
             Some((mailbox, address)) => (Some(mailbox), address.as_str().to_owned()),
             // The mailbox is gone and its address may be somebody else's. The message names no sender, and what it
@@ -257,6 +261,7 @@ mod tests {
         let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
         let mailboxes = [(MailboxId(own), Address::parse("olivia@moved.test").expect("an address"))];
         let within = |id: Uuid| format!("{id}@{INTERNAL_DOMAIN}");
+        let by = |id: Uuid| format!("{id}@{SENDER_DOMAIN}");
         let count = |sender: &str, recipients: &[String]| {
             let message = wire::Queued { message: "4B1".into(), on_hold: false, arrived: 1, sender: sender.into(), recipients: recipients.iter().map(|to| wire::Outstanding { address: to.clone(), certain: true }).collect() };
             let (ours, others) = outstanding(&message, &mailboxes);
@@ -265,6 +270,9 @@ mod tests {
         let outside = "someone@peer.test".to_owned();
         assert_eq!(count(&within(own), &[outside.clone(), within(own), within(other)]), (2, 1));
         assert_eq!(count(&within(other), &[outside.clone(), within(own)]), (1, 1));
+        assert_eq!(count(&by(own), &[outside.clone(), within(own), within(other)]), (2, 1));
+        assert_eq!(count(&by(other), &[outside.clone(), within(own)]), (1, 1));
+        assert_eq!((sending(&by(own)), internal(&by(own))), (Some(&own.to_string()[..]), None), "the name of a sender is not a recipient's");
         for sender in ["olivia@moved.test", "peer@peer.test", ""] { assert_eq!(count(sender, &[outside.clone(), within(own)]), (1, 1), "{sender}") }
     }
 }
