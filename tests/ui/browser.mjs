@@ -162,6 +162,22 @@ try {
     await tab.locator('.mail-message-meta').first().waitFor()
   }
   assert.equal(await tab.locator('.mail-message').count(), 1, 'one message for the two copies')
+  // Starred from Sent, the copy in Inbox gets the star, so that Starred lists the note once.
+  const starredFromSent = async button => {
+    await place(/^Sent/)
+    await (await reveal(tab, 'Browser note to self')).click()
+    await tab.locator('.mail-reply-bar').waitFor()
+    const saved = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+    await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: button, exact: true}).click()
+    await saved
+    await place(/^Starred/)
+    await tab.getByRole('heading', {name: 'Starred'}).waitFor()
+    return tab.locator('.mail-row', {hasText: 'Browser note to self'})
+  }
+  const starred = await starredFromSent('Star')
+  await starred.first().waitFor()
+  assert.equal(await starred.count(), 1, 'the note is under Starred once')
+  await (await starredFromSent('Remove star')).waitFor({state: 'detached'})
   // Snoozed from Sent, the copy in Inbox waits, and only that one.
   await place(/^Sent/)
   await (await reveal(tab, 'Browser note to self')).click()
@@ -185,7 +201,7 @@ try {
     await tab.locator('.mail-row').first().waitFor()
     assert.equal(await row(tab, 'Browser note to self').count(), 0, 'no copy stays behind')
   }
-  pass('a note to oneself is shown once, Snooze takes the copy in Inbox only, and Move to Trash takes the copies in Inbox and in Sent')
+  pass('a note to oneself is shown once, Star and Snooze take the copy in Inbox only, and Move to Trash takes the copies in Inbox and in Sent')
 
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()
