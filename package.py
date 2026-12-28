@@ -61,9 +61,11 @@ def setting(name, title, description, kind, levels=("personal",), **more):
 
 every_level = ("server", "organization", "personal")
 settings = [
-    setting("blocked-senders", "Blocked senders", "Addresses and domains whose new mail is moved to Junk. The lists of all levels add together.",
+    setting("blocked-senders", "Blocked senders", "Addresses and domains whose new mail is moved to Junk. The lists of all levels add together. "
+            "The server and organization lists apply only to mailboxes in the mail domains: if no mail domain is set, they have no effect.",
             "list", every_level, rule="merge"),
-    setting("domains", "Mail domains", "The domains whose mailboxes the server and organization blocked senders apply to.",
+    setting("domains", "Mail domains", "The domains whose mailboxes the server and organization blocked senders apply to. "
+            "If no mail domain is set at either level, those lists have no effect.",
             "list", ("server", "organization"), rule="merge"),
     setting("retention-days", "Days to keep downloaded content",
             "The most days Mail keeps downloaded message content for each account. Mail never removes it from the mail server.",
