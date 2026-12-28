@@ -220,10 +220,12 @@ def fetched_messages(connection, uids):
     messages = []
     for uid in uids:
         _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
-        if not fetched or not isinstance(fetched[0], tuple):
+        # A flag change that the server reported during the SEARCH comes first, as bytes and not as a tuple: imaplib
+        # keeps every untagged FETCH response until the next FETCH command.
+        answer = next((part for part in fetched if isinstance(part, tuple)), None)
+        if answer is None:
             continue
-        raw = fetched[0][1]
-        flags = fetched[0][0].decode()
+        flags, raw = answer[0].decode(), answer[1]
         messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
     return messages
 
@@ -2016,6 +2018,14 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    # A flag that changes before the UID SEARCH: its untagged response, bytes, comes before the message in the next FETCH.
+    class Flagged:
+        def uid(self, command, uid, *_):
+            assert command == "FETCH"
+            return "OK", [b"1 (FLAGS (\\Flagged))", (b"1 (UID %s FLAGS (\\Flagged) BODY[] {22}" % uid, b"Subject: Flagged\r\n\r\n"), b")"]
+    kept = fetched_messages(Flagged(), [b"1"])
+    assert [(uid, flags.count("Flagged"), message["Subject"]) for uid, flags, message, _ in kept] == [("1", 1, "Flagged")], kept
+    print("PASS a message whose flags changed before the search is listed with its content")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
