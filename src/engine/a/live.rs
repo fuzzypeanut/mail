@@ -795,10 +795,11 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         synchronized(&app, account.id).await;
     }
     let before = cache(&db, account.id).await;
-    assert_eq!(before.len(), 3, "{before:?}");
+    // Read, moved, the spam message and the copy in Sent.
+    assert_eq!(before.len(), 4, "{before:?}");
     let held_before = contents(&db, account.id).await;
     let bodies = held_before.iter().filter(|(_, _, _, whole)| whole.is_some()).count();
-    assert!(held_before.len() == 3 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
+    assert!(held_before.len() == 4 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
     keeping.abort();
     let renewed = engine.binding.lease.suspend().expect("a revision was renewed");
     let stopping = Instant::now();
