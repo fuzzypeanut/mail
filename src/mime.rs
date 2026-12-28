@@ -75,8 +75,8 @@ pub fn senders(raw: &[u8]) -> Vec<String> {
     parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
 }
 
-/// The longest From field, or author in it, that is kept or read again as it is when no address was found in it. No honest
-/// one is that long, and reading takes time.
+/// How much of a From field is read again as it is when no address was found in it, and the longest author without an
+/// address that is kept. No honest one is that long, and reading takes time.
 const REREAD: usize = 64 * 1024;
 
 /// An @, or a character that is shown as one.
@@ -110,7 +110,11 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             if here.iter().any(|(_, text)| text.contains('@') && addresses(text).iter().all(|s| s.local.is_empty())) { std::mem::swap(&mut here, &mut again) }
             here.append(&mut again);
         }
-        if raw.len() <= REREAD && raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
+        if raw.contains(is_at) && !readable(&here) {
+            let mut text = relaxed.unwrap_or_else(|| raw.into_owned()).trim_start().to_owned();
+            text.truncate(text.floor_char_boundary(REREAD));
+            here.push((String::new(), text));
+        }
         if guarded.is_some() {
             for (name, text) in &mut here { for (angle, stand) in ANGLES { *name = name.replace(stand, &angle.to_string()); *text = text.replace(stand, &angle.to_string()) } }
         }
@@ -609,6 +613,14 @@ mod tests {
         // The @ in the quotation marks is not the one that counts, wherever the field is folded.
         for field in ["\"a@b.example\"@\r\n d.example", "\"a@b.example\"@(c)d.example", "<\"a@b.example\"@\r\n d.example>", "Ann <\"a@b.example\" @ d.example>", "\"a@b.example\"\r\n @d.example (c)"] {
             assert_eq!(read(field), (vec!["\"a@b.example\"@d.example".to_owned()], "\"a@b.example\"@d.example".to_owned()), "{field:?}");
+        }
+        // A > in a quoted local part doesn't end the address, whichever of the two domains is the sender's.
+        assert_eq!(read("Bank <\"help@bank.example>\"@d.example>"), (vec!["\"help@bank.example>\"@d.example".to_owned()], "\"help@bank.example>\"@d.example".to_owned()));
+        assert_eq!(read("<\"<a@d.example>\" (c) @\r\n b.example>").0, ["\"<a@d.example>\"@b.example"]);
+        assert_eq!(summarize(b"From: \"Ann <a@b.example>\" <c@d.example>\r\n\r\n").from, Mailbox { name: "Ann <a@b.example>".into(), address: "c@d.example".into() });
+        // Of a long field without an address, the start is read.
+        for field in [format!("a@b.example:{}", " ".repeat(66_000)), format!("{}a@b.example:{}", " ".repeat(66_000), "x".repeat(66_000))] {
+            assert_eq!(read(&field).0, ["a@b.example"], "{}", field.len());
         }
         // More than one address where one belongs: each is read.
         for field in ["<a@b.example c@d.example>", "<a@b.example, c@d.example>", "a@b.example; c@d.example", "<a@b.example. c@d.example>", "<a@b.example@d.example>"] {
