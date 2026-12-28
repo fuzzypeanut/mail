@@ -294,6 +294,13 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/main.cf", lambda t: t.replace("regexp:$config_directory/header_checks", "pcre:$config_directory/header_checks"),
                             "postfix:lookup-table-type:pcre, " + outside)
         self.assert_refused("postfix/main.cf", lambda t: t.replace("nested_header_checks =\n", "nested_header_checks = regexp:$config_directory/header_checks\n"), "nested_header_checks is not empty")
+        self.assert_refused("postfix/main.cf", "body_checks = regexp:$config_directory/return_checks\n", "set for other mail than the transport's own notices")
+        self.assert_refused("postfix/return_checks", lambda t: "", "is not the table that takes the identifiers out")
+        self.assert_refused("postfix/store_replies", lambda t: t.replace("mailbox$", "$"), "is not the table that takes the identifiers out")
+        for name in ("bounce", "defer", "trace"):
+            self.assert_refused("postfix/master.cf", lambda t, name=name: t.replace(f"{name} unix - - n - 0 bounce\n  -o {{ internal_mail_filter_classes = bounce }}\n", f"{name} unix - - n - 0 bounce\n"),
+                                f"own notices at the service {name}")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { non_smtpd_milters = }\n", ""), "own notices at the service returns")
         # The last of two lines would win in the program, so one identifier is never set twice.
         self.assert_refused("postfix/main.cf", "smtpd_tls_auth_only = no\n", "sets smtpd_tls_auth_only a second time")
         self.assert_refused("postfix/master.cf", "smtp unix - - n - - smtp\n", "service smtp is there a second time")

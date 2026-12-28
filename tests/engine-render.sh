@@ -374,6 +374,8 @@ held() {
 # The text of the stored messages with this subject.
 stored() { docker run --rm --network none --user 1000:1000 --read-only -v "$run-mail:/srv/vmail:ro" "$python" sh -c 'cat $(grep -rl -F -x -- "Subject: $0" /srv/vmail | grep -E "/(new|cur)/")' "$1" | tr -d '\r'; }
 queue() { docker exec "$run-postfix" postqueue -c /revision/current/postfix -j; }
+# What reads a log below reads all of it (no "grep -q"): one that stops at its line ends the program before it, and with
+# "pipefail" the line then counts as not there.
 transport_log() { docker logs "$run-postfix" 2>&1; }
 answer() { # answer TEXT STEP WANTED WHAT: the session has the line "STEP WANTED"
   grep -q -x -F -- "$2 $3" <<<"$1" || { echo "$1" >&2; transport_log | tail -20 >&2; fail "bound: $4 (wanted \"$2 $3\")"; }
@@ -450,10 +452,13 @@ grep -q -x 'ENCLOSED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a m
 out=$(bound 2587 noah@second.test bound-told liam@example.test --told --auth noah@second.test synthetic-credential-noah)
 answer "$out" DATA 250 "a member's message with a request for a report was not taken"
 report='Successful Mail Delivery Report'
+identifier='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 for _ in $(seq 40); do [ -n "$(held "$report")" ] && break; sleep 0.5; done
 [ "$(held "$report")" = "org-second/${noah%@*}/mail/new" ] || { transport_log | tail -20 >&2; fail "bound: the report of a delivery is not in the mailbox of the member who asked for it, and nowhere else: $(held "$report" | tr '\n' ' ')"; }
 told_of=$(stored "$report")
 if grep -q -F "${liam%@*}" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names another organization's mailbox by its identifier"; fi
+if grep -q -E "$identifier" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names a mailbox by its identifier"; fi
+grep -q -x 'X-Postfix-Sender: rfc822; mailbox@sender.mailbox.invalid' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery is not written anew where it named the sender's mailbox"; }
 grep -q -x 'Final-Recipient: rfc822; liam@example.test' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery does not name the recipient by the address"; }
 
 # Two members send to another server, which is not found here, so both messages wait: one of the first holder of
@@ -475,11 +480,11 @@ docker rm -f "$run-dovecot" >/dev/null
 # First a delivery that begins now and names its recipient after the address has changed hands: something takes the
 # transport's one connection and passes it on to the store once that is back.
 docker run -d "${shared[@]}" --name "$run-slow" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine/bound_slow.py:/bound_slow.py:ro" "$python" python -I -B /bound_slow.py >/dev/null
-for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -q -x LISTENING && break; sleep 0.25; done
+for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -x LISTENING >/dev/null && break; sleep 0.25; done
 out=$(bound 2525 billing@peer.test bound-open-delivery olivia@example.test)
 answer "$out" DATA 250 "the transport did not take mail while a delivery was slow"
-for _ in $(seq 60); do docker logs "$run-slow" 2>&1 | grep -q -x ACCEPTED && break; sleep 0.25; done
-docker logs "$run-slow" 2>&1 | grep -q -x ACCEPTED || { transport_log | tail -20 >&2; fail "bound: the transport did not begin the delivery that was to stay open"; }
+for _ in $(seq 60); do docker logs "$run-slow" 2>&1 | grep -x ACCEPTED >/dev/null && break; sleep 0.25; done
+docker logs "$run-slow" 2>&1 | grep -x ACCEPTED >/dev/null || { transport_log | tail -20 >&2; fail "bound: the transport did not begin the delivery that was to stay open"; }
 out=$(bound 2525 billing@peer.test bound-first-holder olivia@example.test)
 answer "$out" DATA 250 "the transport did not take mail while the store was away"
 out=$(bound 2525 ghost@example.test bound-first-holder-ghost olivia@example.test)
@@ -497,20 +502,41 @@ docker exec "$run-postfix" sh -euc '
   rm -rf /revision/current/postfix && cp -r /bound/second/postfix /revision/current/postfix && chmod -R go-w /revision/current/postfix
   postfix -c /revision/current/postfix reload >/dev/null 2>&1'
 store_up
-returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <$old> User doesn")" = 3 ]; }
+returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <mailbox@mailbox.invalid> User doesn")" = 3 ]; }
 for i in $(seq 120); do
   returned && break
   if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; fi
   sleep 0.5
 done
 returned || { transport_log | tail -30 >&2; queue >&2; docker logs "$run-slow" >&2; fail "bound: the three messages taken for the removed mailbox were not returned on the store's refusal of its identifier"; }
-docker logs "$run-slow" 2>&1 | grep -q -F -x "> RCPT TO:<$old>" || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
+docker logs "$run-slow" 2>&1 | grep -F -x "> RCPT TO:<$old>" >/dev/null || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
+# Two of the three came from another server, which is not found here, so their returns wait. An outsider reads in them that
+# olivia@example.test could not be reached, and no mailbox's identifier (piece 8d-6). Every folded line goes on from a header.
+notices() { docker exec "$run-postfix" sh -c 'for file in $(find /var/spool/postfix/incoming /var/spool/postfix/active /var/spool/postfix/deferred -type f); do postcat -c /revision/current/postfix -h -b "$file" 2>/dev/null | grep -q -x "To: billing@peer.test" && postcat -c /revision/current/postfix -h -b "$file"; done; true'; }
+# The queue manager was started again while the first of them was being delivered and passes it over until it looks once
+# more, so it is asked to. It moves a file as it tries again: the reading that is judged is one that found both.
+for i in $(seq 120); do
+  outside=$(notices); [ "$(grep -c -x 'To: billing@peer.test' <<<"$outside")" = 2 ] && break
+  if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr IDFA >/dev/null 2>&1 || true; fi
+  sleep 0.5
+done
+[ "$(grep -c -x 'Final-Recipient: rfc822; mailbox@mailbox.invalid' <<<"$outside")" = 2 ] && [ "$(grep -c -x 'Original-Recipient: rfc822;olivia@example.test' <<<"$outside")" = 2 ] \
+  || { echo "$outside" >&2; fail "bound: the returns to the outsider do not name the address and hide the mailbox"; }
+if grep -q -E "$identifier" <<<"$outside"; then echo "$outside" >&2; fail "bound: a return to an outsider names a mailbox by its identifier"; fi
+reports=$(docker run --rm -i --network none "$python" python -I -c '
+import email, sys
+for text in sys.stdin.read().split("Received: by mail.example.test")[1:]:
+    text = email.message_from_string("Received: by mail.example.test" + text)
+    part = [part for part in text.walk() if part.get_content_type() == "message/delivery-status"][0]
+    fields = part.get_payload()[1]
+    print(fields["Status"], " ".join(fields["Diagnostic-Code"].split()), len(fields.defects) + len(fields.get_payload() or ""))' <<<"$outside")
+[ "$(grep -c -x "5.1.1 smtp; 550 5.1.1 <mailbox@mailbox.invalid> User doesn't exist: mailbox@mailbox.invalid 0" <<<"$reports")" = 2 ] || { echo "$reports" >&2; echo "$outside" >&2; fail "bound: a program can not read the return to the outsider"; }
 # A hosted address that was not renamed (the sender of the second message, to which its return is addressed) has no
 # delivery at all: the transport returns it itself and the store is not asked.
-unrenamed() { transport_log | grep -F 'to=<ghost@example.test>' | grep -q 'status=bounced (User unknown in virtual alias table)'; }
+unrenamed() { transport_log | grep -F 'to=<ghost@example.test>' | grep 'status=bounced (User unknown in virtual alias table)' >/dev/null; }
 for _ in $(seq 40); do unrenamed && break; sleep 0.5; done
 unrenamed || { transport_log | tail -30 >&2; fail "bound: a recipient of a hosted domain that names no mailbox was not returned by the transport itself"; }
-if transport_log | grep -F 'to=<ghost@example.test>' | grep -q 'relay=dovecot'; then fail "bound: the store was asked for a recipient by its address"; fi
+if transport_log | grep -F 'to=<ghost@example.test>' | grep 'relay=dovecot' >/dev/null; then fail "bound: the store was asked for a recipient by its address"; fi
 
 # The two messages to another server come back now: the transport gives them up at its next attempt (the days it would
 # wait are the one thing changed). What tells of the first is for the mailbox that signed in, which is gone, so nobody
@@ -552,7 +578,7 @@ out=$(bound 2525 victim@peer.test bound-postmaster postmaster postmaster@example
 answer "$out" "RCPT postmaster" 250 "postmaster without a domain was not taken"
 answer "$out" "RCPT postmaster@example.test" 550 "the postmaster of a hosted domain, which is no mailbox, was taken"
 answer "$out" DATA 250 "the message to postmaster was not taken"
-nobody() { transport_log | grep -F 'to=<discarded@mailbox.invalid>, orig_to=<postmaster>, relay=none' | grep -q 'status=sent (mail for the postmaster of this server has no mailbox yet and is discarded)'; }
+nobody() { transport_log | grep -F 'to=<discarded@mailbox.invalid>, orig_to=<postmaster>, relay=none' | grep 'status=sent (mail for the postmaster of this server has no mailbox yet and is discarded)' >/dev/null; }
 for _ in $(seq 40); do nobody && break; sleep 0.5; done
 nobody || { transport_log | tail -20 >&2; fail "bound: mail for the postmaster of a hosted server name was not discarded with its line in the log"; }
 sleep 2
