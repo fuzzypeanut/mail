@@ -275,6 +275,7 @@ EOF
     docker image rm "$built_agent:build" >/dev/null 2>&1 || true
     docker volume ls -q --filter "name=^${id}_" | while read -r v; do docker volume rm "$v" >/dev/null 2>&1 || true; done
     docker network rm "$net" >/dev/null 2>&1 || true
+    docker network rm "${id}_beyond" >/dev/null 2>&1 || true    # that of beyond.sh
     docker network rm "${id}_outside" >/dev/null 2>&1 || true   # the outside vantage point of reach.sh, if a run was cut off there
     docker image rm "$built:build" >/dev/null 2>&1 || true
     ;;

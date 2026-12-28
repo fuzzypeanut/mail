@@ -108,6 +108,11 @@ to 8 minutes more and had not run when this was written):
   capabilities in force, read-only root, no gain of privilege, seccomp, limits, mounts) equals
   [hardening.json](../../deploy/engine-a/hardening.json).
 - SIGKILL of all three workloads, start through the same checks, mail is delivered again.
+- **A listener outside** ([beyond.sh](beyond.sh), the case `a-listener-outside-is-not-reached`): a listener of the run on the host, at the
+  address of an ordinary network made for it, is reached by a container on that network before and after, and not from the
+  test network; on K3s not from the transport's pod nor the client's.
+- **Closed ports on K3s** ([probes.sh](probes.sh)): a port counts as closed only when the pod itself reports that it asked and
+  was refused or had no answer. A `kubectl exec` that fails or is cut off fails the leg.
 - **Isolation** (`harness.sh isolation`): every container is on the internal network only, none publishes a port,
   and the resolver's query log holds only names of the synthetic zones, apart from the run's own probe and, with `--helm`, the names of test-network and pod addresses that the transport's pod asks for; the resolver refuses all of these.
 - **The agents' control link** (`harness.sh control`, [control.py](control.py), without Mail's code): each agent

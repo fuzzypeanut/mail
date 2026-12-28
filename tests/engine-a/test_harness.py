@@ -3,7 +3,7 @@ signer the peer uses, the reading of a revision directory and of the filter's lo
 and judgement (E-20: a published port fails it). Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
 usage: python -I -B test_harness.py
 """
-import base64, contextlib, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, unittest
+import base64, contextlib, io, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools/engine"))
@@ -561,6 +561,51 @@ class Reach(unittest.TestCase):
                 f.write("# a comment line, as the generated file has them\n" + json.dumps(changed)); f.flush()
                 with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
                     reach.static([f.name])
+
+    def test_only_no_route_or_no_answer_shows_that_nothing_leaves(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+            self.assertEqual(reach.leaves("127.0.0.1", port), "reached")
+        self.assertTrue(reach.leaves("127.0.0.1", port).startswith("inconclusive: ConnectionRefusedError"))
+        self.assertEqual(reach.leaves("198.51.100.7", 25), "ENETUNREACH")   # these tests run in a container without a network
+
+
+class Probes(unittest.TestCase):
+    """The probes of the Helm leg (probes.sh): only what the pod itself reports shows that a port is closed. A kubectl exec
+    that fails or is cut off shows nothing, and fails the leg (reviews of pull requests 45 and 56)."""
+    def ends(self, docker, probe):
+        script = """set -euo pipefail
+. "$1/probes.sh"
+node=node namespace=engine tests=tests attempt=1
+sleep() { :; }
+fail() { echo "FAIL $*"; exit 7; }
+docker() { %s; }
+export -f docker
+timeout() { shift; "$@"; }
+%s
+echo passed""" % (docker, probe)
+        done = subprocess.run(["bash", "-c", script, "bash", str(HERE)], capture_output=True, text=True, timeout=60)
+        return done.returncode, done.stdout.strip()
+
+    def test_a_closed_port_is_what_the_pod_reports(self):
+        store = "within dovecot 192.0.2.7 2424"
+        for probe, shut, opened in (("within postfix 192.0.2.7 25", "echo PROBE SHUT refused", "echo PROBE OPEN"), ("beside client 192.0.2.7 25", "echo PROBE SHUT", "echo PROBE OPEN"),
+                                    ("looks_up postfix mx.peer.test", "echo PROBE SHUT", "echo PROBE OPEN"),
+                                    (store, "printf 'connect:errno=111\\r\\nPROBE ENDED\\r\\n'", "printf 'CONNECTED(00000003)\\r\\nPROBE WAITED\\r\\nPROBE ENDED\\r\\n'"),
+                                    (store, "printf 'PROBE WAITED\\r\\nPROBE ENDED\\r\\n'", "echo 'CONNECTED(00000003)'")):
+            with self.subTest(probe=probe, shut=shut):
+                self.assertEqual(self.ends(shut, "closed_to 'it was reached' " + probe), (0, "passed"))
+                self.assertEqual(self.ends(opened, "closed_to 'it was reached' " + probe), (7, "FAIL it was reached"))
+                self.assertEqual(self.ends(opened, "open_to 'it was not reached' " + probe), (0, "passed"))
+                self.assertEqual(self.ends(shut, "open_to 'it was not reached' " + probe), (7, "FAIL it was not reached"))
+
+    def test_a_probe_that_did_not_run_in_the_pod_shows_nothing(self):
+        for docker in ("echo 'error: unable to upgrade connection' >&2; return 1", "return 124", "return 0", "echo 'command terminated with exit code 137'; return 137",
+                       "echo 'PROBE FAILED OSError(24)'", "echo 'PROBE ENDED'", "echo 'connect:errno=111'"):
+            for probe in ("within postfix 192.0.2.7 25", "within dovecot 192.0.2.7 2424", "beside client 192.0.2.7 25", "looks_up rspamd mx.peer.test"):
+                with self.subTest(docker=docker, probe=probe):
+                    code, said = self.ends(docker, "closed_to 'it was reached' " + probe)
+                    self.assertEqual((code, said), (7, "FAIL not shown, the probe gave no answer from inside the pod: it was reached"))
 
 
 if __name__ == "__main__":
