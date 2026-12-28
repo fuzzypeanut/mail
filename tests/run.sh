@@ -323,6 +323,7 @@ run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/po
 run_phase levels_withdrawn
 run_authority install-policy mail-test org-first "$((revision + 2))" /fixture/policy-org-first-settings
 run_phase levels_cleared
+run_phase levels_applied
 # A synchronization decides about new mail on one consistent view of the levels. It is held between its reads while a
 # sender is unblocked at the server and then, in a second transaction, the mailbox's domain is added by the organization.
 # Nothing here depends on timing: each step waits for the lock state that the step before it produces.

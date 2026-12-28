@@ -4086,6 +4086,48 @@ def levels_cleared():
     assert values[RETENTION]["byResource"][state["home"]] is None and values[RETENTION]["byResource"][state["account"]]["max"] is None, values
     print("PASS null cleared every setting of the server and of both organizations, and only the member's own choices remained")
 
+def levels_applied():
+    """0066 S-10: a changed setting applies to new requests and new background work within five seconds, at every level.
+    Each round names a new sender, so what an earlier round left can't pass for the change of this one."""
+    account, limit = load_state()["account"], 5
+    change(ORGANIZATION, {DOMAINS: ["example.test"]}, **olivia)
+    levels = [("server", SERVER, {}), ("organization", ORGANIZATION, olivia), ("personal", MINE, {})]
+    earlier = {path: api("GET", path, **who)["values"].get(BLOCKED) for _, path, who in levels}
+    requests, steps = {}, {}
+    for level, path, who in levels:
+        sender, subject = f"{level}applied.test", f"Applied {level}"
+        entry = {"value": sender, "source": level}
+        # The message is at the mail server before the change, and Mail has not seen it yet: after the synchronization that
+        # ends here the next one is due in a minute.
+        settled(account)
+        submit_raw(raw_message(subject, [f"Sender <a@{sender}>"]), "alice@example.test")
+        wait(lambda: on_server("alice", {subject}), "the message at the server", interval=0.2)
+        assert entry not in effective(BLOCKED) and find(account, subject) is None, "Mail took the message before the change"
+        started = time.monotonic()
+        change(path, {BLOCKED: (earlier[path] or []) + [sender]}, **who)
+        assert entry in effective(BLOCKED), f"the first request after the change did not use it ({level})"
+        requests[level] = time.monotonic() - started
+        # The next step of the background work. Mail decides once about a message, so one that used the old lists would
+        # leave it in Inbox for good.
+        sync(account)
+        wait(lambda: on_server("alice", {subject}, "Junk"), f"a synchronization that uses the change ({level})", 60, interval=0.1)
+        steps[level] = time.monotonic() - started
+        # Removed again: for the next request and for the next mail.
+        started = time.monotonic()
+        change(path, {BLOCKED: earlier[path]}, **who)
+        assert entry not in effective(BLOCKED), f"the first request after the removal still used the entry ({level})"
+        requests[f"{level}, removed"] = time.monotonic() - started
+        submit_raw(raw_message(f"{subject} no more", [f"Sender <a@{sender}>"]), "alice@example.test")
+        wait(lambda: find(account, f"{subject} no more") or settled(account) and None, "mail from a sender who is no longer blocked", 120)
+        assert f"{subject} no more" in folder_subjects("alice")
+    print("     seconds from the start of the change:", {k: round(v, 2) for k, v in (requests | {f"{k}, synchronization": v for k, v in steps.items()}).items()})
+    assert max(requests.values()) < limit, requests
+    # This time includes the synchronization itself and the move at the mail server.
+    assert max(steps.values()) < limit, steps
+    assert change(ORGANIZATION, {DOMAINS: None}, **olivia)["values"] == {} and api("GET", SERVER)["values"] == {}
+    print("PASS a sender blocked at the server, by the organization or by the member applied to the next request and to the next synchronization"
+          " within five seconds, and so did the removal to the next request (0066 S-10)")
+
 
 # ---- PRD 0067 B-9 and B-10: the administrator's check of a sender, and the member's view of who looked ----
 
@@ -4298,6 +4340,7 @@ phases = dict(harness=harness, levels_lookup_unreadable=levels_lookup_unreadable
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
               levels_lookup=levels_lookup, levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
-              levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
+              levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared,
+              levels_applied=levels_applied)
 if __name__ == "__main__":
     phases[sys.argv[1]]()
