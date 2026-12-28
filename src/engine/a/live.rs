@@ -3759,9 +3759,11 @@ fn a_member_can_block_every_entry_of_the_match_table() {
 async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailbox() {
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     let table: Vec<Value> = serde_json::from_str(include_str!("../../../tests/engine/render-fixtures/blocked-matching/cases.json")).expect("the match table");
-    let mut left_out = Vec::new();
+    let (mut left_out, mut headers) = (Vec::new(), 0);
     let mut messages: Vec<(String, String, bool, bool)> = Vec::new(); // entry, From field, blocked by Mail, filed by the engine
     for case in &table {
+        // What a sender can write in the From header that is no address stays with the check against the pinned store too.
+        if case.get("header").is_some() { headers += 1; continue }
         let stored = crate::blocking::entry(case["entry"].as_str().expect("an entry")).expect("an entry as Mail stores it");
         let sender = case["sender"].as_str().expect("a sender");
         // The filter looks the sender's domain up, and the test resolver serves names under .test alone. The table's
@@ -3806,8 +3808,9 @@ async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_m
             differences += usize::from(files != blocked);
         }
     }
-    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "sendersOutsideTheTestZones": &left_out, "twoFromAddresses": 3, "wrong": wrong}));
+    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "sendersOutsideTheTestZones": &left_out, "headersLeftToThePinnedStoresCheck": headers, "twoFromAddresses": 3, "wrong": wrong}));
     assert_eq!(left_out, ["a@spammer.test.example", "a@spammer.tes", "a@spammer.test.example."]);
+    assert_eq!(sent.len() + left_out.len() + headers, table.len() + 3, "a case of the table was not judged");
     assert!(wrong.is_empty(), "the hosted mailbox does not answer as the match table says: {wrong:#?}");
 }
 
