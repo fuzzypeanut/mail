@@ -1629,8 +1629,9 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
 /// E-7. An agent is killed (SIGKILL, with its whole workload) while it stages a revision: it has the request, and is
 /// writing the files or having the program's checkers read them. Each of the three in turn. Nothing of that revision is
 /// in force anywhere afterwards: the workload that comes back holds the revision before, whole, as the other two do,
-/// and Mail puts the new one in force by staging it again. That the kill came in the middle is held by the staging
-/// request, which ends without an answer; one that was answered before the kill came is made again with a new revision.
+/// and Mail puts the new one in force by staging it again. The harness takes a moment to kill, longer than a staging can
+/// take, so one revision after the other is staged until the kill comes. That it came in the middle is held by the staging
+/// request, which was sent on a standing connection and ends without an answer.
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges() {
@@ -1654,17 +1655,22 @@ async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_for
         let old = number;
         let (new, attempt) = 'killed: {
             for attempt in 1..=ATTEMPTS {
-                step += 1;
-                number += 1;
-                let new = Arc::new(revision(step));
-                assert!(new.hash_of(program) != before.hash_of(program), "a part did not change");
-                let staging = { let (binding, new) = (binding.clone(), new.clone()); tokio::spawn(async move { binding.stage_asked(program, number, &new.hash(), &new).await }) };
-                // The request is with the agent by then: it is one connection to a program that waits for it.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                asked(&format!("kill-{part}")).await;
-                if staging.await.expect("the staging ends").is_none() { break 'killed (new, attempt) }
+                let killing = { let kill = format!("kill-{part}"); tokio::spawn(async move { asked(&kill).await }) };
+                let mut cut = None;
+                while cut.is_none() && !killing.is_finished() {
+                    step += 1;
+                    number += 1;
+                    let new = Arc::new(revision(step));
+                    assert!(new.hash_of(program) != before.hash_of(program), "a part did not change");
+                    let sent = AtomicBool::new(false);
+                    let answer = binding.stage_sent(program, number, &new.hash(), &new, &|| { sent.store(true, Ordering::SeqCst); true }).await;
+                    if answer.is_none() && sent.load(Ordering::SeqCst) { cut = Some(new) }
+                    else if answer.is_none() { break }   // the kill came between two stagings
+                }
+                killing.await.expect("the kill");
+                if let Some(new) = cut { break 'killed (new, attempt) }
             }
-            panic!("{part}: every one of {ATTEMPTS} stagings was over before the kill came")
+            panic!("{part}: {ATTEMPTS} times the kill came between two stagings")
         };
         let found = answering(&binding).await;
         for (index, state) in found.iter().enumerate() {
