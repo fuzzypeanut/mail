@@ -303,9 +303,10 @@ mod tests {
             }))
     }
 
-    /// Reading more forms of an address must not lose one: whatever was blocked before is blocked.
+    /// Reading more forms of an address must not lose one that was blocked before. This holds for the forms generated here;
+    /// VERIFICATION.md names others that are missed.
     #[test]
-    fn every_sender_that_was_blocked_before_is_blocked() {
+    fn generated_senders_that_were_blocked_before_are_blocked() {
         let names = ["", "Bob ", "\"Bob\" ", "=?utf-8?q?Bob?= ", "\"b@example.com\" ", "Bob, ", "(c) ", "Team: ", "a@example.com, ", "a@example.com ", "\"open ", "(open "];
         let opens = ["", "<", "<<", "<("];
         let locals = ["a", "", "a@", "a@ ", "@", "a@b", "x:", ":", "[]", "\"\"", "\"a b\"", "\"a@b.example\"", "\"a\\\"", "=?utf-8?q?a?=", "=?utf-8?q?a=40b?=", "é", "a(c)", "(", ")", ">", "'", "a,", "a;", "a b", ".", "\\",
@@ -325,6 +326,33 @@ mod tests {
         } } } } } }
         println!("MEASURE {before} generated senders were blocked before, {} of them are not now", lost.len());
         assert!(before > 50_000 && lost.is_empty(), "{before} {} {:#?}", lost.len(), lost.iter().step_by(lost.len() / 60 + 1).collect::<Vec<_>>());
+    }
+
+    /// The other direction, which matters more: a valid address at another domain never matches, whatever its quoted local
+    /// part, its comments and its name say. Not among them is a > in the quoted local part, at which the parser cuts the
+    /// address (a known limit, VERIFICATION.md).
+    #[test]
+    fn generated_valid_senders_at_another_domain_are_not_blocked() {
+        let names = ["", "Bob ", "\"a@spammer.com\" ", "\"<a@spammer.com>\" ", "\"a@spammer.com, b\" ", "=?utf-8?q?a=40spammer.com?= ", "(a@spammer.com) ", "b@example.com, "];
+        let locals = ["\"a@spammer.com\"", "\"a@spammer.com \"", "\" @spammer.com\"", "\"a @spammer.com\"", "\"b,a@spammer.com\"", "\"b;a@spammer.com\"", "\"<a@spammer.com\"",
+            "\"\\\"a@spammer.com\"", "\"\\\"a@spammer.com\\\"\"", "\"x:a@spammer.com\"", "\"@@spammer.com\"", "\"@\"", "\"(a@spammer.com\"", "\"a\u{ff20}spammer.com\"", "a\u{ff20}spammer.com", "a", "spammer.com", "\"a b\""];
+        let ats = ["@", " @", "@ ", "@\r\n ", "\r\n @", " @\r\n\t", "@(c)", "(c)@", "@(c) ", " (c) @ (c) ", "@(a@spammer.com)", "(a@spammer.com)@", "@\r\n (a@spammer.com)\r\n "];
+        let hosts = ["example.com", "example.com.", "spammer.com.example.com", "notspammer.com", "x\u{3002}example.com"];
+        let ends = ["", " ", " (c)", " (a@spammer.com)", ", b@example.com", ", \"a@spammer.com\"@example.com"];
+        let lists = Lists::new(vec!["spammer.com".into()], vec![], vec!["a@spammer.com".into()]);
+        let (mut count, mut wrong) = (0, Vec::new());
+        for name in names { for local in locals { for at in ats { for host in hosts { for end in ends { for angle in [false, true] {
+            // A name needs the angle brackets.
+            if !angle && !matches!(name, "" | "(a@spammer.com) " | "b@example.com, ") { continue }
+            let address = if angle { format!("<{local}{at}{host}>") } else { format!("{local}{at}{host}") };
+            let raw = format!("From: {name}{address}{end}\r\nTo: d@example.com\r\n\r\n");
+            count += 1;
+            let found = crate::mime::senders(raw.as_bytes());
+            let stored = crate::mime::summarize(raw.as_bytes()).from.address;
+            if !lists.blocking(found.iter().map(String::as_str)).is_empty() || !lists.blocking([stored.as_str()]).is_empty() { wrong.push(format!("{raw:?} {found:?} {stored:?}")) }
+        } } } } } }
+        println!("MEASURE {count} generated valid senders at another domain, {} of them are blocked", wrong.len());
+        assert!(count > 50_000 && wrong.is_empty(), "{count} {} {:#?}", wrong.len(), wrong.iter().step_by(wrong.len() / 40 + 1).collect::<Vec<_>>());
     }
 
     #[test]

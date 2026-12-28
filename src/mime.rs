@@ -75,13 +75,17 @@ pub fn senders(raw: &[u8]) -> Vec<String> {
     parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
 }
 
+/// The longest From field, or author in it, that is kept or read again as it is when no address was found in it. No honest
+/// one is that long, and reading takes time.
+const REREAD: usize = 64 * 1024;
+
 /// An @, or a character that is shown as one.
 fn is_at(c: char) -> bool { matches!(c, '@' | '\u{ff20}' | '\u{fe6b}') }
 
 /// Name and address text of every author. The parser reads each field as it is and, if it has comments or white space
 /// around an @, once more without them: a@, folded before the domain, is otherwise an address without a domain. An author
 /// with no address, whose name holds an @, is that name: a client shows it as the sender. A name beside an address is
-/// only a name, whatever it says. No text with an @ is dropped: if a field gives no address, the field itself is one more.
+/// only a name, whatever it says. If a field gives no address, the field itself is one more author.
 fn authors(message: &Message<'_>) -> Vec<(String, String)> {
     fn read(list: Option<mail_parser::AddressList<'_>>) -> Vec<(String, String)> {
         list.map(|list| list.mailboxes().filter_map(|m| {
@@ -101,7 +105,7 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             if here.iter().any(|(_, text)| text.contains('@') && addresses(text).iter().all(|s| s.local.is_empty())) { std::mem::swap(&mut here, &mut again) }
             here.append(&mut again);
         }
-        if raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
+        if raw.len() <= REREAD && raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
         found.append(&mut here);
     }
     // Each once. A domain alone says nothing more than an address in it.
@@ -111,7 +115,7 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
     found.retain(|(_, text)| {
         let read = &read[at];
         at += 1;
-        if read.is_empty() { return unread.insert(text.clone()) }
+        if read.is_empty() { return text.len() <= REREAD && unread.insert(text.clone()) }
         !read.iter().all(|s| s.local.is_empty() && whole.contains(s.host.as_str())) && seen.insert(read.clone())
     });
     found
@@ -183,16 +187,17 @@ fn in_host(c: char) -> bool { c.is_ascii_alphanumeric() || matches!(c, '-' | '_'
 /// only with the length of the text. If it has no @, a character that is shown as one is read as one, and if every @ is
 /// in a quoted string, the quotation marks are ordinary characters.
 pub fn addresses(text: &str) -> Vec<Sender> {
-    let found = read_addresses(text, true);
-    if found.is_empty() && text.contains('"') { read_addresses(text, false) } else { found }
+    let (found, outside) = read_addresses(text, true);
+    if outside || !text.contains('@') { found } else { read_addresses(text, false).0 }
 }
 
-fn read_addresses(text: &str, quotes: bool) -> Vec<Sender> {
+/// The addresses, and whether an @ stands outside a quoted string.
+fn read_addresses(text: &str, quotes: bool) -> (Vec<Sender>, bool) {
     let real = text.contains('@');
     let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).map(|c| if !real && is_at(c) { '@' } else { c }).collect();
     // The words, each a list of (character, inside a quoted string), and which of them start after a comma or semicolon.
     let mut words: Vec<Vec<(char, bool)>> = vec![Vec::new()];
-    let mut starts = std::collections::HashSet::new();
+    let mut starts: Vec<usize> = Vec::new();
     let (mut at, mut quotes, mut host) = (0, quotes, false);
     while let Some(&c) = text.get(at) {
         let word = words.last_mut().expect("a word");
@@ -213,9 +218,14 @@ fn read_addresses(text: &str, quotes: bool) -> Vec<Sender> {
             if !joined { words.push(Vec::new()); host = false }
             continue;
         }
-        if matches!(c, ',' | ';') { starts.insert(words.len()); words.push(Vec::new()); host = false } else { word.push((c, false)); host |= c == '@' }
+        if matches!(c, ',' | ';') {
+            if !word.is_empty() { words.push(Vec::new()) }
+            starts.push(words.len() - 1);
+            host = false;
+        } else { word.push((c, false)); host |= c == '@' }
         at += 1;
     }
+    let outside = words.iter().any(|word| word.contains(&('@', false)));
     let mut found = Vec::new();
     for (index, word) in words.iter().enumerate() {
         let parts: Vec<&[(char, bool)]> = word.split(|c| *c == ('@', false)).collect();
@@ -223,14 +233,14 @@ fn read_addresses(text: &str, quotes: bool) -> Vec<Sender> {
         found.extend(parts.windows(2).enumerate().filter_map(|(at, pair)| {
             // White space can't be in a domain either: the words that follow, up to the next address, are part of what was written.
             let rest: String = if at + 2 < parts.len() { String::new() } else {
-                words[index + 1..].iter().enumerate().take_while(|(n, word)| !starts.contains(&(index + 1 + n)) && !word.contains(&('@', false)))
+                words[index + 1..].iter().enumerate().take_while(|(n, word)| starts.binary_search(&(index + 1 + n)).is_err() && !word.contains(&('@', false)))
                     .flat_map(|(_, word)| std::iter::once(' ').chain(word.iter().map(|c| c.0))).collect()
             };
             sender(pair[0], pair[1], &rest)
             .filter(|s| !s.local.is_empty() || at + 2 == parts.len() || !pair[1].contains(&(':', false)))
         }));
     }
-    found
+    (found, outside)
 }
 
 fn sender(local: &[(char, bool)], host: &[(char, bool)], rest: &str) -> Option<Sender> {
@@ -555,6 +565,10 @@ mod tests {
             let (found, first) = read(field);
             assert!(!found.is_empty() && found.iter().all(|s| s.ends_with("@b.example")) && first.ends_with("@b.example"), "{field:?}: {found:?} {first:?}");
         }
+        // The @ in the quotation marks is not the one that counts, wherever the field is folded.
+        for field in ["\"a@b.example\"@\r\n d.example", "\"a@b.example\"@(c)d.example", "<\"a@b.example\"@\r\n d.example>", "Ann <\"a@b.example\" @ d.example>", "\"a@b.example\"\r\n @d.example (c)"] {
+            assert_eq!(read(field), (vec!["\"a@b.example\"@d.example".to_owned()], "\"a@b.example\"@d.example".to_owned()), "{field:?}");
+        }
         // More than one address where one belongs: each is read.
         for field in ["<a@b.example c@d.example>", "<a@b.example, c@d.example>", "a@b.example; c@d.example", "<a@b.example. c@d.example>", "<a@b.example@d.example>"] {
             let (found, first) = read(field);
@@ -587,6 +601,12 @@ mod tests {
                 assert!(lists.blocking(found.iter().map(String::as_str)).is_empty(), "{unit:?}");
                 summarize(raw.as_bytes());
             }
+        }
+        for (unit, length) in [(";", 1_000_000), (";", 4_000_000), ("x;", 4_000_000)] {
+            let raw = format!("From: <a@{}\r\n\r\n", unit.repeat(length / unit.len()));
+            let one = std::time::Instant::now();
+            senders(raw.as_bytes());
+            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", one.elapsed());
         }
         println!("MEASURE 68 From fields of 200 kB took {:?}", started.elapsed());
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
