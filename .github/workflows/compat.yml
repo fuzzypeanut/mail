@@ -47,11 +47,35 @@ jobs:
           path: ${{ runner.temp }}/mail-evidence
           if-no-files-found: ignore
 
+  # PRD 0067 on an installation of the pinned platform, through its Gateways and Shells. The weekly run against the latest
+  # platform leaves it out: it installs the pinned one.
+  installed:
+    if: github.event_name == 'merge_group' || github.event_name == 'push'
+    runs-on: ubuntu-24.04  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Settings pages, diagnosis and the check of a sender on an installed platform
+        env:
+          FP_EVIDENCE: ${{ runner.temp }}/installed-evidence
+        run: |
+          # Reclaim only the unused Android SDK and .NET on this disposable runner.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          bash tests/installed.sh
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installed-screenshots
+          path: ${{ runner.temp }}/installed-evidence
+          if-no-files-found: ignore
+
   # The required check. On a pull request, the suites are left to the merge queue and may be skipped; in the queue every
   # job must pass.
   compat-required:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    needs: [compat]
+    needs: [compat, installed]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

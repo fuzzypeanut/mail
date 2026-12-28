@@ -36,19 +36,47 @@ pub fn entry(value: &str) -> Option<String> {
     }
 }
 
-/// The entries that would block a sender: the address, its domain and every parent domain.
-fn candidates(address: &str) -> Vec<String> {
-    let Some((local, host)) = address.trim().rsplit_once('@') else { return Vec::new() };
+/// The longest name an entry can have, and how much of a longer one is looked at: its end, where the parent domains are.
+const LONGEST: usize = 253;
+const TAIL: usize = 1024;
+
+/// A sender's domain in the form of an entry, or the end of one that is too long to be a domain (false).
+fn ascii(host: &str) -> Option<(String, bool)> {
+    // Characters that IDNA drops. Without them the end of the name can't be pushed out of the part that is looked at.
+    let host: Vec<char> = host.chars().filter(|c| !matches!(c, '\u{ad}' | '\u{34f}' | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{2060}' | '\u{2064}' | '\u{feff}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')).collect();
+    const DOTS: [char; 4] = ['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
+    let (host, whole) = if host.len() <= TAIL { (host.iter().collect::<String>(), true) } else {
+        let tail = &host[host.len() - TAIL..];
+        (tail[tail.iter().position(|c| DOTS.contains(c))? + 1..].iter().collect(), false)
+    };
     // A sender can write anything in From. If the domain as a whole is not valid, its labels are converted one by one, so
     // that an invalid name below a blocked domain still belongs to it.
-    let host = idna::domain_to_ascii(host).unwrap_or_else(|_| host.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+    let host = idna::domain_to_ascii(&host).unwrap_or_else(|_| host.split(DOTS)
         .map(|label| idna::domain_to_ascii(label).unwrap_or_else(|_| label.to_lowercase())).collect::<Vec<_>>().join("."));
-    let host = host.trim_end_matches('.').to_owned();
-    let mut found = vec![format!("{}@{host}", local.to_lowercase())];
-    let mut rest = host.as_str();
-    loop {
-        found.push(rest.to_owned());
-        match rest.split_once('.') { Some((_, parent)) => rest = parent, None => return found }
+    // IDNA also maps full-width forms of characters that can't be in a domain.
+    Some((host.trim_end_matches(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric()).to_owned(), whole))
+}
+
+/// Calls `with` with every entry that would block a sender: for each address in the text (`mime::addresses`), the address,
+/// its domain and every parent domain. Nothing is collected, because a sender decides how many there are.
+fn candidates(text: &str, mut with: impl FnMut(&str)) {
+    for sender in crate::mime::addresses(text) {
+        let trimmed = sender.host.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let hosts = [Some(sender.host.as_str()), (trimmed != sender.host).then_some(trimmed), sender.written.as_deref()];
+        for (host, whole) in hosts.into_iter().flatten().filter_map(ascii) {
+            // An entry's local part has at most 64 bytes in lower case.
+            if whole && host.len() <= LONGEST && sender.local.len() <= 256 {
+                let local = sender.local.to_lowercase();
+                with(&format!("{local}@{host}"));
+                if sender.quoted { with(&format!("\"{local}\"@{host}")) }
+            }
+            let mut rest = host.as_str();
+            loop {
+                if rest.len() <= LONGEST && !rest.is_empty() { with(rest) }
+                match rest.split_once('.') { Some((_, parent)) => rest = parent, None => break }
+            }
+        }
     }
 }
 
@@ -65,7 +93,9 @@ pub async fn personal<'e>(db: impl sqlx::PgExecutor<'e>, organization: &str, mem
 /// Whether a mailbox address is in one of the mail domains: the domain itself or a name below it, as for an entry (B-1).
 pub fn in_domains<'a>(domains: impl IntoIterator<Item = &'a String>, address: &str) -> bool {
     let domains: BTreeSet<&str> = domains.into_iter().map(String::as_str).collect();
-    candidates(address).iter().skip(1).any(|name| domains.contains(name.as_str()))
+    let mut found = false;
+    candidates(address, |name| found |= domains.contains(name));
+    found
 }
 
 /// The stored lists of every level that apply to the mailbox `address`, which `owner` owns in `organization`. In a shared
@@ -140,13 +170,12 @@ impl Lists {
 
     /// Every entry that blocks one of the From addresses, with its level. All levels add together.
     pub fn blocking<'a>(&self, from: impl IntoIterator<Item = &'a str>) -> Vec<(Level, String)> {
-        let mut found = Vec::new();
-        for candidate in from.into_iter().flat_map(candidates).collect::<BTreeSet<_>>() {
-            for (level, list) in [(Level::Server, &self.server), (Level::Organization, &self.organization), (Level::Personal, &self.personal)] {
-                if list.contains(&candidate) { found.push((level, candidate.clone())) }
-            }
+        let levels = [(Level::Server, &self.server), (Level::Organization, &self.organization), (Level::Personal, &self.personal)];
+        let mut matched = BTreeSet::new();
+        for text in from {
+            candidates(text, |candidate| if levels.iter().any(|(_, list)| list.contains(candidate)) { matched.insert(candidate.to_owned()); });
         }
-        found
+        matched.into_iter().flat_map(|entry| levels.iter().filter(|(_, list)| list.contains(&entry)).map(|(level, _)| (*level, entry.clone())).collect::<Vec<_>>()).collect()
     }
 }
 
@@ -226,14 +255,32 @@ mod tests {
             // Every full stop that IDNA knows, also as the root dot, in the sender and in the entry.
             ("spammer.com", "a@spammer.com\u{3002}"), ("spammer.com", "a@mail\u{ff0e}spammer\u{ff61}com\u{ff0e}"), ("spammer.com\u{3002}", "a@spammer.com"),
             ("bücher.example", "a@xn--a.bücher.example"), ("bücher.example", "a@xn--a\u{3002}BÜCHER.example\u{3002}"), ("xn--bcher-kva.example", "a@xn--a.xn--bcher-kva.example"),
+            // White space, and characters that can't be in a domain.
+            ("spammer.com", "a @ spammer.com"), ("spammer.com", "a@ spammer.com"), ("a@spammer.com", "a @spammer.com"), ("spammer.com", "a@spammer . com"),
+            ("spammer.com", "a@spammer.com>"), ("spammer.com", "a@spammer.com;"), ("a@spammer.com", "[a@spammer.com]"), ("spammer.com", "a@spammer.com> x"),
+            ("spammer.com", "a@spammer.com\u{bb}"), ("spammer.com", "a@spammer.com\u{ff1e}"), ("spammer.com", "a@bad!name.spammer.com"), ("spammer.com", "a@spam\u{ad}mer.com"),
+            ("a@spammer.com", "\"a\"@spammer.com"), ("\"a\"@spammer.com", "\"a\"@spammer.com"), ("spammer.com", "a@spammer.com b@example.com"),
         ] { assert!(blocks(value, sender), "{value} must match {sender}") }
         for (value, sender) in [
             ("spammer.com", "a@notspammer.com"), ("spammer.com", "a@spammer.com.example"), ("spammer.com", "spammer.com@example.com"),
             ("spammer.com", "a@spammer.co"), ("mail.spammer.com", "a@spammer.com"), ("bad@example.com", "worse@example.com"),
             ("bad@example.com", "bad@mail.example.com"), ("bad@example.com", "notbad@example.com"), ("bad@example.com", "bad+tag@example.com"),
             ("bücher.example", "a@bucher.example"), ("bücher.example", "a@xn--a.notbücher.example"), ("spammer.com", "a@xn--a.spammer.com\u{3002}example"),
+            // An @ or a name in a quoted local part belongs to somebody at another domain.
+            ("spammer.com", "\"a@spammer.com\"@example.com"), ("a@spammer.com", "\"a@spammer.com\"@example.com"), ("a@spammer.com", "\"b a\"@spammer.com"),
+            ("spammer.com", "a@spammer.computer"), ("spammer.com", "a@not spammer.com"), ("a@spammer.com", "b.a@spammer.com"),
             ("spammer.com", "a@notspammer\u{3002}com"), ("spammer.com", "spammer.com"), ("spammer.com", ""), ("spammer.com", "a@"),
         ] { assert!(!blocks(value, sender), "{value} must not match {sender}") }
+    }
+
+    #[test]
+    fn no_length_hides_a_blocked_domain() {
+        let long = |n: usize, unit: &str| unit.repeat(n);
+        for sender in [format!("{}@spammer.com", long(5_000, "l")), format!("a@{}spammer.com", long(5_000, "x.")), format!("a@spam{}mer.com", long(5_000, "\u{ad}")),
+            format!("a@{}.spammer.com", long(5_000, "x")), format!("a@{}spammer.com", long(5_000, "é."))] {
+            assert!(blocks("spammer.com", &sender), "{}", sender.len());
+        }
+        assert!(!blocks("spammer.com", &format!("a@{}notspammer.com", long(5_000, "x."))));
     }
 
     #[test]

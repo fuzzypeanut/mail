@@ -49,7 +49,10 @@ pub fn summarize(raw: &[u8]) -> Summary {
         return Summary { message_id: None, in_reply_to: None, refs: Vec::new(), subject: String::new(), from: Mailbox::default(),
             recipients: json!({"to":[],"cc":[]}), sent_at: None, has_attachments: false };
     };
-    let from = mailboxes(message.from()).into_iter().next().unwrap_or_default();
+    // The first author with an address as blocking and rules read it, else whatever stands first.
+    let authors = authors(message);
+    let from = authors.iter().find_map(|(name, text)| first_address(text).map(|address| Mailbox { name: clean_line(name, 200), address }))
+        .or_else(|| authors.first().map(|(name, text)| Mailbox { name: clean_line(name, 200), address: clean_line(text, 254) })).unwrap_or_default();
     let refs: Vec<String> = message.references().map(|list| list.iter().map(bracketed).filter(|s| !s.is_empty()).take(50).collect()).unwrap_or_default();
     let has_attachments = message.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart")
         && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("mixed")));
@@ -65,13 +68,161 @@ pub fn summarize(raw: &[u8]) -> Summary {
     }
 }
 
-/// Every address in every From field of a header block (or full message). A message can name several authors, and
-/// blocking (PRD 0067 B-2) must see all of them, so there is no cap: the header block itself is bounded by the fetch.
+/// The text of every author in every From field of a header block (or full message), each to be read with `addresses`. A
+/// message can name several authors, and blocking (PRD 0067 B-2) must see all of them, so there is no cap, and none is
+/// shortened: the header block itself is bounded by the fetch.
 pub fn senders(raw: &[u8]) -> Vec<String> {
-    let Some(message) = parser().parse_headers(raw) else { return Vec::new() };
-    message.headers().all(mail_parser::HeaderName::From).filter_map(|header| header.value().as_address())
-        .flat_map(|list| list.mailboxes().filter_map(|m| m.address().map(|a| clean_line(a, 254))).collect::<Vec<_>>())
-        .filter(|a| !a.is_empty()).collect()
+    parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
+}
+
+/// Name and address text of every author. The parser reads each field as it is and, if it has comments or white space
+/// around an @, once more without them: a@, folded before the domain, is otherwise an address without a domain. An author
+/// with no address, whose name holds an @, is that name: a client shows it as the sender. A name beside an address is
+/// only a name, whatever it says.
+fn authors(message: &Message<'_>) -> Vec<(String, String)> {
+    fn read(message: &Message<'_>) -> Vec<(String, String)> {
+        message.headers().all(mail_parser::HeaderName::From).filter_map(|header| header.value().as_address())
+            .flat_map(|list| list.mailboxes().filter_map(|m| {
+                let name = m.name().unwrap_or_default();
+                let text = m.address().filter(|a| !a.trim().is_empty()).or_else(|| name.contains('@').then_some(name))?;
+                Some((name.to_owned(), text.to_owned()))
+            }).collect::<Vec<_>>()).collect()
+    }
+    let mut found = read(message);
+    let relaxed: String = message.headers().all(mail_parser::HeaderName::From)
+        .filter_map(|header| relaxed(&String::from_utf8_lossy(header.raw_value()))).map(|value| format!("From: {value}\r\n")).collect();
+    if !relaxed.is_empty() && let Some(message) = parser().parse_headers(format!("{relaxed}\r\n").as_bytes()) {
+        let mut again = read(&message);
+        if found.iter().any(|(_, text)| text.contains('@') && addresses(text).is_empty()) { std::mem::swap(&mut found, &mut again) }
+        found.append(&mut again);
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(_, text)| {
+        let read = addresses(text);
+        if read.is_empty() { !text.contains('@') } else { seen.insert(read) }
+    });
+    found
+}
+
+/// The end of the quoted string or comment that starts at `start`, after its closing character. None if it is not closed.
+fn closed(text: &[char], start: usize) -> Option<usize> {
+    let comment = text[start] == '(';
+    let (mut depth, mut at) = (1usize, start + 1);
+    while let Some(&c) = text.get(at) {
+        match c {
+            '\\' => at += 1,
+            '(' if comment => depth += 1,
+            ')' if comment => { depth -= 1; if depth == 0 { return Some(at + 1) } }
+            '"' if !comment => return Some(at + 1),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// A From field without its comments and without white space around an @, both outside quoted strings. None if it has
+/// neither. A quoted string or comment that is not closed is ordinary text, and is looked for only once.
+fn relaxed(value: &str) -> Option<String> {
+    let text: Vec<char> = value.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    let (mut out, mut space, mut changed, mut at) = (String::new(), false, false, 0);
+    let (mut quotes, mut comments) = (true, true);
+    while let Some(&c) = text.get(at) {
+        let end = match c {
+            '"' if quotes => { let end = closed(&text, at); quotes = end.is_some(); end }
+            '(' if comments => { let end = closed(&text, at); comments = end.is_some(); end }
+            _ => None,
+        };
+        if c.is_whitespace() || (c == '(' && end.is_some()) {
+            (space, changed) = (true, changed || c == '(');
+        } else {
+            if std::mem::take(&mut space) {
+                if c == '@' || out.ends_with('@') { changed = true } else { out.push(' ') }
+            }
+            out.extend(text[at..end.unwrap_or(at + 1)].iter().filter(|c| !matches!(c, '\r' | '\n')));
+        }
+        at = end.unwrap_or(at + 1);
+    }
+    changed.then_some(out)
+}
+
+/// An address as blocking, rules and the check of a sender compare it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Sender {
+    /// Without quotation marks if they were not needed, and without what can stand before an address, such as < or mailto:.
+    pub local: String,
+    pub quoted: bool,
+    /// Up to the first character that can't be in a domain.
+    pub host: String,
+    /// The host as written, if `host` is only the start of it: an invalid name below a blocked domain is still below it.
+    pub written: Option<String>,
+}
+
+fn in_host(c: char) -> bool { c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') || (!c.is_ascii() && !c.is_whitespace()) }
+
+/// The addresses in the text of one author (or in what an administrator entered). Usually one. A sender can write
+/// anything, so this reads what a person would see: white space around the @ and around the dots of the domain does not
+/// count, and more than one address in the text are all read. An @ in a quoted string separates nothing. The work grows
+/// only with the length of the text.
+pub fn addresses(text: &str) -> Vec<Sender> {
+    let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    // The words, each a list of (character, inside a quoted string).
+    let mut words: Vec<Vec<(char, bool)>> = vec![Vec::new()];
+    let (mut at, mut quotes, mut host) = (0, true, false);
+    while let Some(&c) = text.get(at) {
+        let word = words.last_mut().expect("a word");
+        if c == '"' && quotes {
+            if let Some(end) = closed(&text, at) {
+                word.extend(text[at..end].iter().map(|c| (*c, true)));
+                at = end;
+                continue;
+            }
+            quotes = false;
+        }
+        if c.is_whitespace() {
+            while text.get(at).is_some_and(|c| c.is_whitespace()) { at += 1 }
+            let last = word.last().copied();
+            let next = text.get(at).copied();
+            let joined = last == Some(('@', false)) || next == Some('@') || (host && (last == Some(('.', false)) || next == Some('.'))
+                && !text[at..].iter().take_while(|c| !c.is_whitespace()).any(|c| *c == '@'));
+            if !joined { words.push(Vec::new()); host = false }
+            continue;
+        }
+        if matches!(c, ',' | ';') { words.push(Vec::new()); host = false } else { word.push((c, false)); host |= c == '@' }
+        at += 1;
+    }
+    let mut found = Vec::new();
+    for word in words {
+        let parts: Vec<&[(char, bool)]> = word.split(|c| *c == ('@', false)).collect();
+        found.extend(parts.windows(2).filter_map(|pair| sender(pair[0], pair[1])));
+    }
+    found
+}
+
+fn sender(local: &[(char, bool)], host: &[(char, bool)]) -> Option<Sender> {
+    let local = &local[local.iter().rposition(|c| *c == (':', false)).map_or(0, |at| at + 1)..];
+    let mut local = &local[local.iter().position(|c| c.1 || !matches!(c.0, '<' | '>' | '(' | ')' | '[' | ']' | '"'))?..];
+    let host: String = host.iter().map(|c| c.0).skip_while(|c| !in_host(*c) || *c == '.').collect();
+    let end = host.find(|c| !in_host(c)).unwrap_or(host.len());
+    if host[end..].starts_with('\'') && let [('\'', false), rest @ ..] = local && !rest.is_empty() { local = rest }
+    let name = host[..end].trim_end_matches('.');
+    if name.is_empty() { return None }
+    let mut text: String = local.iter().map(|c| c.0).collect();
+    let mut quoted = false;
+    if local.iter().all(|c| c.1) && let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let inner = inner.replace('\\', "");
+        if !inner.is_empty() && !inner.contains(|c: char| c.is_whitespace() || matches!(c, '@' | '"')) { (text, quoted) = (inner, true) }
+    }
+    Some(Sender { local: text, quoted, host: name.to_owned(), written: (end < host.len()).then(|| host.clone()) })
+}
+
+/// The first address in the text of an author, as it is stored, shown and compared by rules, in at most 254 characters.
+/// If it is longer, the local part is shortened and never the domain, which is what a rule or a person looks for.
+pub fn first_address(text: &str) -> Option<String> {
+    let first = addresses(text).into_iter().next()?;
+    let host = clean_line(&first.host, 252);
+    let local = clean_line(&first.local, 253 - host.chars().count());
+    Some(format!("{local}@{host}"))
 }
 
 /// Thread key from the root of the reference chain within an account.
@@ -348,6 +499,55 @@ mod tests {
             ["a@one.example", "b@two.example", "c@three.example"]);
         assert_eq!(senders(b"From: Team: x@group.example;\r\n\r\n"), ["x@group.example"]);
         assert!(senders(b"Subject: none\r\n\r\n").is_empty());
+        // What a hostile sender writes: the addresses read from the field, and the one that is stored, shown and compared.
+        let read = |field: &str| {
+            let raw = format!("From: {field}\r\nTo: d@four.example\r\n\r\n");
+            let found: Vec<String> = senders(raw.as_bytes()).iter().flat_map(|text| addresses(text)).map(|s| format!("{}@{}", s.local, s.host)).collect();
+            (found, summarize(raw.as_bytes()).from.address)
+        };
+        for field in ["a@b.example", "<a @ b.example>", "<a@ b.example>", "<a @b.example>", "a @ b.example", "a@\r\n b.example", "a\r\n\t@b.example", "A <a@\r\n b.example>",
+            "Ann Other a@\r\n b.example", "a@b . example", "<a@b. example>", "a@b.example>", "<a@b.example;>", "<a@b.example.>", "[a@b.example]", "<a@[b.example]>", "<<a@b.example>>",
+            "<a@\"b.example\">", "'a@b.example'", "<a@b.example\u{a0}>", "<a@\u{a0}b.example>", "<a@b.example", "a@(c)b.example", "a(c)@b.example", "a@b.example (Ann)", "<a@b(c).example>",
+            "\"a\"@b.example", "<\"a\"@b.example>", "mailto:a@b.example", "<mailto:a@b.example>", "<@relay.example:a@b.example>", "<a@b.ex\u{0}ample>", "Ann, a@b.example",
+            // The only address is in the name, which is what a client shows.
+            "\"a@b.example\"", "=?utf-8?q?a=40b.example?=", "<=?utf-8?q?a=40b.example?=>", "\"open <a@b.example>", "(open <a@b.example>"] {
+            assert_eq!(read(field), (vec!["a@b.example".to_owned()], "a@b.example".to_owned()), "{field:?}");
+        }
+        // More than one address where one belongs: each is read.
+        for field in ["<a@b.example c@d.example>", "<a@b.example, c@d.example>", "a@b.example; c@d.example", "<a@b.example. c@d.example>", "<a@b.example@d.example>"] {
+            let (found, first) = read(field);
+            assert!(found.len() == 2 && found[1].ends_with("@d.example") && first == "a@b.example", "{field:?}: {found:?}");
+        }
+        // Only the address counts if there is one: not a name, a comment or an @ in a quoted local part.
+        for field in ["\"a@b.example\" <c@d.example>", "=?utf-8?q?a=40b.example?= <c@d.example>", "a@b.example <c@d.example>", "c@d.example (a@b.example)", "(a@b.example) c@d.example"] {
+            assert_eq!(read(field).0, ["c@d.example"], "{field:?}");
+        }
+        assert_eq!(read("<\"a@b.example\"@d.example>").0, ["\"a@b.example\"@d.example"]);
+        assert_eq!(read("<\"a @b.example\"@d.example>").0, ["\"a @b.example\"@d.example"]);
+        // Nothing of a long address is lost for blocking, and what is stored keeps the domain.
+        for length in [243, 253, 5000] {
+            let (found, first) = read(&format!("<{}@b.example>", "l".repeat(length)));
+            assert_eq!(found, [format!("{}@b.example", "l".repeat(length))]);
+            assert!(first.ends_with("l@b.example") && first.len() <= 254, "{first}");
+        }
+        // A field with many authors, the first of them without an address, has the first address.
+        assert_eq!(summarize(b"From: Nobody, Ann <a@b.example>\r\n\r\n").from, Mailbox { name: "Ann".into(), address: "a@b.example".into() });
+        assert_eq!(summarize(b"From: root\r\n\r\n").from.address, "");
+    }
+    #[test]
+    fn a_hostile_from_field_takes_time_in_proportion_to_its_length() {
+        let started = std::time::Instant::now();
+        for unit in ["a@b.example,", "\"", "(", "\\\"", "a ", " . ", "a@b . ", "@", "<", "a.", "a@", "(\"", "\"a\"@", "a@b.example ", ":", "\u{ad}", "'"] {
+            for start in ["", "a@", "\"", "<a@"] {
+                let raw = format!("From: {start}{}.example\r\n\r\n", unit.repeat(200_000 / unit.len()));
+                let found = senders(raw.as_bytes());
+                let lists = crate::blocking::Lists::new(vec!["blocked.example".into()], vec![], vec![]);
+                assert!(lists.blocking(found.iter().map(String::as_str)).is_empty(), "{unit:?}");
+                summarize(raw.as_bytes());
+            }
+        }
+        println!("MEASURE 68 From fields of 200 kB took {:?}", started.elapsed());
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
         // The only blocked author may come after a hundred others, in one folded field or in a later field.
         let many = (0..100).map(|n| format!("a{n}@allowed.example")).collect::<Vec<_>>().join(",\r\n ");
         for raw in [format!("From: {many},\r\n x@spam.example\r\nSender: s@allowed.example\r\n\r\n"),

@@ -69,13 +69,22 @@ YAML
 cd "$platform"
 # shellcheck source=/dev/null
 source tools/installer/components.sh
+# Without BuildKit, a build fails if another run on this host removes an image that it takes from the cache. Then try again.
+image() {
+    local tag=$1 attempt
+    shift
+    for attempt in 1 2 3 4; do
+        if docker build -q -t "$tag" "$@" >/dev/null; then built+=("$tag"); return; fi
+        echo "NOTE building $tag failed (attempt $attempt)"
+    done
+    return 1
+}
 build() {
     local tag=$1 dockerfile=$2 context=$3
     shift 3
     docker image inspect "$tag" >/dev/null 2>&1 && return
     awk '{print} /^FROM .* AS .*$/ {print "ENV CARGO_BUILD_JOBS=4"}' "$dockerfile" >"$work/Dockerfile"
-    docker build -q "$@" -f "$work/Dockerfile" -t "$tag" "$context" >/dev/null
-    built+=("$tag")
+    image "$tag" "$@" -f "$work/Dockerfile" "$context"
 }
 auth=$(component_source fp-auth)
 build "fuzzypeanut-fp-auth:$FP_SUITE_TAG" "$auth/Dockerfile" "$auth"
@@ -85,9 +94,8 @@ done
 build "fuzzypeanut-registry:$FP_SUITE_TAG" components/registry/Dockerfile .
 build "fuzzypeanut-shell:$FP_SUITE_TAG" components/shell/Dockerfile . --build-arg "FP_GATEWAY_IMAGE=fuzzypeanut-gateway:$FP_SUITE_TAG"
 build "$browser_image" components/shell/tests/Dockerfile components/shell
-docker build -q -t "fuzzypeanut-mail:$FP_SUITE_TAG" "$mail" >/dev/null
-docker build -q -t "fuzzypeanut-mail-web:$FP_SUITE_TAG" -f "$mail/Web.Dockerfile" "$mail" >/dev/null
-built+=("fuzzypeanut-mail:$FP_SUITE_TAG" "fuzzypeanut-mail-web:$FP_SUITE_TAG")
+image "fuzzypeanut-mail:$FP_SUITE_TAG" "$mail"
+image "fuzzypeanut-mail-web:$FP_SUITE_TAG" -f "$mail/Web.Dockerfile" "$mail"
 echo "PASS built the platform at $commit and Mail from this checkout"
 
 step "Installation"
@@ -168,5 +176,7 @@ for _ in $(seq 60); do
     sleep 1
 done
 recorded 'after Audit was stopped'
+browser again
+recorded 'after Audit ran again'
 browser seen
 printf '\nMail and the platform at %s passed the installed settings check.\n' "$commit"

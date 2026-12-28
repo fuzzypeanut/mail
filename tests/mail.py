@@ -2413,12 +2413,18 @@ def blocking():
                 ("Second From", ["Bob Example <bob@example.test>", "Spam <y@spam.test>"]),
                 ("URGENT allowed", ["Not spam <x@notspam.test>"]), ("Delegate block", ["Erin Example <erin@example.test>"]),
                 ("URGENT author 101", [",\r\n ".join([f"a{n}@notspam.test" for n in range(100)] + ["x@spam.test"])]),
-                ("URGENT hundred authors", [",\r\n ".join(f"a{n}@notspam.test" for n in range(101))])]
+                ("URGENT hundred authors", [",\r\n ".join(f"a{n}@notspam.test" for n in range(101))]),
+                # A From address written so that a simple comparison misses it: too long, with white space, with characters after it.
+                ("Long local part", [f"Spam <{'l' * 243}@spam.test>"]), ("Space before the domain", ["Spam <x@ spam.test>"]),
+                ("Space around the at", ["Carol Example <carol @ example.test>"]), ("Folded address", ["x@\r\n spam.test"]),
+                ("Trailing bracket", ["x@spam.test>"]), ("Trailing semicolon", ["Spam <x@spam.test;>"]), ("Square brackets", ["[x@spam.test]"]),
+                ("Quoted at", ['Fine <"x@spam.test"@notspam.test>'])]
     for subject, senders in arrivals:
         submit_raw(raw_message(subject, senders), "alice@example.test")
     submit_raw(reply_from("Spam <x@spam.test>", "Accepted: blocked planning", "alice@example.test", "blocked-moved@example.test"), "alice@example.test")
-    blocked = {"Blocked domain", "Blocked address", "URGENT blocked", "Two authors", "Second From", "Accepted: blocked planning", "URGENT author 101"}
-    kept = {"URGENT allowed", "Delegate block", "Before the block", "URGENT hundred authors"}
+    blocked = {"Blocked domain", "Blocked address", "URGENT blocked", "Two authors", "Second From", "Accepted: blocked planning", "URGENT author 101",
+               "Long local part", "Space before the domain", "Space around the at", "Folded address", "Trailing bracket", "Trailing semicolon", "Square brackets"}
+    kept = {"Quoted at", "URGENT allowed", "Delegate block", "Before the block", "URGENT hundred authors"}
     wait(lambda: on_server("alice", blocked | kept), "the messages at the server")
     settled(account)
     settled(account)
@@ -2433,7 +2439,8 @@ def blocking():
     assert not blocked & {i["subject"] for i in all_pages({"view": "inbox"})}
     assert "blocked-moved@example.test" not in reply_uids()
     print("PASS new Inbox mail with any From on the owner's list moved to a newly created Junk before rules, rules ran only on other mail,"
-          " a delegate's list did not apply, and a blocked meeting reply did not reach Calendar")
+          " a delegate's list did not apply, and a blocked meeting reply did not reach Calendar; so did seven whose From address was too long,"
+          " had white space or had characters after it, and not one with the blocked address in a quoted local part")
 
     # B-6: removing an entry moves nothing back, and later mail from that sender arrives.
     removed = api("PUT", "/settings/personal", dict(revision=saved["revision"], requestId=str(uuid4()), values={BLOCKED: ["spam.test"]}))
@@ -4138,14 +4145,16 @@ def levels_lookup():
     alice_is, bob_is, invoice = ("from", "is", "alice@example.test"), ("from", "is", "bob@example.test"), ("subject", "contains", "invoice")
     move, elsewhere = dict(folder=target["id"]), dict(folder=other["id"])
     rules(("Rule A", "any", [alice_is, invoice], move))
+    long = "l" * 243 + "@serverblock.test"
     for subject, sender in (("SYNTHETIC-LOOKUP-SUBJECT invoice", "Alice <alice@example.test>"), ("SYNTHETIC-LOOKUP-SUBJECT pest", "Pest <pest@lookup.test>"),
-                            ("SYNTHETIC-LOOKUP-SUBJECT server", "Server <a@serverblock.test>")):
+                            ("SYNTHETIC-LOOKUP-SUBJECT server", "Server <a@serverblock.test>"), ("SYNTHETIC-LOOKUP-SUBJECT spaced", "<alice @ example.test>"),
+                            ("SYNTHETIC-LOOKUP-SUBJECT long", f"<{long}>")):
         submit_raw(raw_message(subject, [sender], to=inside), inside)
     def arrived():
         settled(box, other_actor)
         junk = folder(box, role="junk", **olivia)
-        return junk and {m["subject"] for m in all_pages({"folder": target["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT invoice"} and \
-            {m["subject"] for m in all_pages({"folder": junk["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT pest", "SYNTHETIC-LOOKUP-SUBJECT server"}
+        return junk and {m["subject"] for m in all_pages({"folder": target["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT invoice", "SYNTHETIC-LOOKUP-SUBJECT spaced"} and \
+            {m["subject"] for m in all_pages({"folder": junk["id"]}, **olivia)} == {"SYNTHETIC-LOOKUP-SUBJECT pest", "SYNTHETIC-LOOKUP-SUBJECT server", "SYNTHETIC-LOOKUP-SUBJECT long"}
     wait(arrived, "live mail to follow the rule and the blocked senders", 180)
 
     # Each matching entry with its level and when it was added.
@@ -4155,6 +4164,8 @@ def levels_lookup():
     answer = blocked(inside, "a@mail.serverblock.test")
     assert names(answer) == [("server", "serverblock.test"), ("personal", "serverblock.test")], answer
     assert when(answer[0]) < started <= when(answer[1]) + 5, answer
+    # The check and live mail read an address alike: this one is in Junk too.
+    assert names(blocked(inside, long)) == [("server", "serverblock.test"), ("personal", "serverblock.test")]
     assert names(blocked(inside, "b@orgblock.test")) == [("organization", "orgblock.test")]
     assert names(blocked(inside, "c@both.test")) == [("server", "both.test")]
     # B-4: in the member's private mailbox the lists above do not apply, and the answer does not name them.

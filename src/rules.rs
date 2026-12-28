@@ -160,7 +160,7 @@ fn decide(stored: Value, facts: &Facts, folders: &BTreeMap<Uuid, String>) -> Val
 
 /// What an administrator entered about a sender, in lower case as live mail compares it. Nothing else is known.
 fn entered(address: &str, name: Option<&str>) -> Facts {
-    Facts { from_name: name.map(str::to_lowercase), from_address: Some(address.to_lowercase()), subject: None, recipients: None }
+    Facts { from_name: name.map(str::to_lowercase), from_address: Some(crate::mime::first_address(address).unwrap_or_else(|| address.to_owned()).to_lowercase()), subject: None, recipients: None }
 }
 
 fn answer(moves: &Moves, folders: &BTreeMap<Uuid, String>) -> Value {
@@ -522,6 +522,10 @@ mod tests {
     fn the_answer_names_the_rule_the_folder_and_what_is_missing() {
         let folders: BTreeMap<Uuid, String> = [(FOLDERS[0], "Clients/Alice".to_owned())].into();
         let exists = |folder: Uuid| folders.contains_key(&folder);
+        // As live mail stores the first author's address.
+        for written in ["<alice@example.test>", "alice@example.test;", "\"alice\"@example.test"] {
+            assert_eq!(super::entered(written, None).from_address.as_deref(), Some("alice@example.test"));
+        }
         let facts = super::entered("Alice@Example.TEST", Some("Alice"));
         assert_eq!(answer(&moves(&[rule("a", "any", &[ALICE, INVOICE], Some(0), false)], &facts, exists), &folders),
             json!({"moves": "yes", "rules": ["a"], "folder": "Clients/Alice"}));

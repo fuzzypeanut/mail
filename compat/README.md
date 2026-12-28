@@ -18,9 +18,12 @@ builds the platform's Authorization, and runs:
 - `performance`: Dovecot with 10,200 messages and 20 accounts, and Chromium frame timing while scrolling
   (`FP_TEST_SUITE=performance tests/run.sh`).
 
-CI runs all three in the merge queue and on every push to `main`, on AMD64; ARM64 is
+Beside them, `bash tests/installed.sh` installs the pinned platform with its own installer and Mail from the checkout, and
+checks the settings pages, diagnosis and the check of a sender through its Gateways and Shells (PRD 0067).
+
+CI runs all four in the merge queue and on every push to `main`, on AMD64; ARM64 is
 [paused until stable 1.0](https://github.com/fuzzypeanut/fuzzypeanut/issues/246) and ran natively before that. `bash tests/compat.sh latest` does the
-same against the newest platform (its latest release tag, or `main` until the platform publishes releases);
+same for the three suites against the newest platform (its latest release tag, or `main` until the platform publishes releases);
 CI runs it weekly so a platform change that breaks Mail is reported before a release depends on it.
 
 Until the platform publishes signed releases (PRD 0040), Authorization and the deployment fixtures are built

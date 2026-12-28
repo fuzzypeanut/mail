@@ -7,7 +7,8 @@
 //             refused are refused
 //   denied    the same administrator without platform.settings.diagnose (tests/installed.sh withdrew it)
 //   outage    the permission is back and Audit is stopped: nothing is answered
-//   seen      Audit runs again: the member sees every view, in the account and in Mail
+//   again     Audit runs again: the next check is answered and recorded
+//   seen      the member sees every view, in the account and in Mail
 // /state/answered counts the views that were answered; tests/installed.sh compares it with Audit's own records.
 import assert from 'node:assert/strict'
 import {createHmac, randomUUID} from 'node:crypto'
@@ -292,7 +293,7 @@ try {
       ['a member without the permission, a diagnosis', 403, await ask('member', 'GET', diagnosisOf(member))],
       ['a member without the permission, a check', 403, await ask('member', 'POST', senderCheck(member), good)],
       ['an account that is no member', 403, await ask('admin', 'POST', senderCheck(randomUUID()), good)],
-      ['another organization', 403, await ask('admin', 'POST', senderCheck(member), good, {org: 'elsewhere'})],
+      ['an organization that does not exist', 403, await ask('admin', 'POST', senderCheck(member), good, {org: 'elsewhere'})],
       ['the workspace origin', 404, await ask('admin', 'POST', senderCheck(member), good, {at: origin})],
       ['a setting without a check', 403, await ask('admin', 'POST', `${diagnosisOf(member)}/${setting('domains')}`, good)],
       ['a private setting', 403, await ask('admin', 'POST', `${diagnosisOf(member)}/${setting('signatures')}`, good)],
@@ -306,7 +307,7 @@ try {
     const direct = await contexts.member.request.post(`${origin}/api/v1/plugins/${mail}/settings/diagnosis/${member}/test/${setting('blocked-senders')}`,
       {data: good, headers: {Origin: origin, 'X-FP-Organization': organization, 'Idempotency-Key': randomUUID()}})
     assert.ok([403, 404].includes(direct.status()), `Mail's own route through the workspace Gateway: ${direct.status()}`)
-    pass('ten requests without the permission, for no member, from another organization or origin, for a setting without a check or with other inputs were refused without an answer, and so was the member on the workspace origin')
+    pass('ten requests without the permission, for no member, from an unknown organization or another origin, for a setting without a check or with other inputs were refused without an answer, and so was the member on the workspace origin')
   }
 
   if (phase === 'denied' || phase === 'outage') {
@@ -328,6 +329,15 @@ try {
     }
     pass(phase === 'denied' ? 'without platform.settings.diagnose the Shell offers no Member settings, and a diagnosis and a check were refused'
       : 'with Audit stopped neither a diagnosis nor a check was answered, for a known or an unknown mailbox')
+  }
+
+  if (phase === 'again') {
+    await open('admin')
+    const got = await ask('admin', 'POST', senderCheck(member), inputs('a@server.test'))
+    assert.equal(got.status, 200, got.text)
+    assert.match(JSON.parse(got.text).result, /^This sender is blocked/)
+    answered++
+    pass('with Audit running again the next check of a sender was answered')
   }
 
   if (phase === 'seen') {
