@@ -110,7 +110,7 @@ struck() { # part: until the node's loop has killed its agent
 command_of_mail() { # restored or release: the binary's own output, kept for the case to compare
   # A release is of the list that engine-restored printed, by the name it printed for it.
   local review=
-  [ "$1" != release ] || { review=$(sed -n 's/^  "review": "\([0-9a-f]\{64\}\)",$/\1/p' "$live_out/command-restored.json") && [ -n "$review" ] || return 1; }
+  [ "$1" != release ] || { review=$(sed -n 's/^  "review": "\([0-9a-f]\{64\}\)",\{0,1\}$/\1/p' "$live_out/command-restored.json") && [ -n "$review" ] || { echo "engine-restored printed no review"; return 1; }; }
   kube -n "$tests" exec mail -- /mail-bin/fp-mail "engine-$1" ${review:+"$review"} >"$state/out/command-$1.json" && mv "$state/out/command-$1.json" "$live_out/command-$1.json"
 }
 answer() { # one request, in a subshell: every step must succeed ("set -e" does not hold here)
