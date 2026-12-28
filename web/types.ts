@@ -19,7 +19,7 @@ export type Account = {
   id: string; revision: number; displayName: string; email: string; provider: string; imap: Endpoint; smtp: Endpoint
   username: string; sentCopy: 'append' | 'server'; status: AccountStatus; statusCode: string | null; lastSyncAt: string | null
   keywordsSupported: boolean; syncPending: boolean; hasCredential: boolean; retentionDays: number | null
-  access: 'owner' | 'full' | 'read'; shared: boolean; send?: boolean
+  access: 'owner' | 'full' | 'read'; shared: boolean; send?: boolean; paused?: boolean
 }
 export type Role = 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash' | 'all' | 'flagged'
 export type Folder = {

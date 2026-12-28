@@ -95,7 +95,9 @@ pub async fn providers(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply
 
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    let statement = format!("SELECT {COLUMNS}, {} AS level, {} AS can_send FROM account a WHERE {} ORDER BY a.actor<>$2, a.created_at, a.id",
+    let statement = format!("SELECT {COLUMNS}, {} AS level, {} AS can_send,
+            NOT EXISTS (SELECT FROM actor_access x WHERE x.organization=a.organization AND x.actor=a.actor AND x.denied_at IS NULL
+                AND x.authorized_at > clock_timestamp() - interval '30 days') AS paused FROM account a WHERE {} ORDER BY a.actor<>$2, a.created_at, a.id",
         crate::access::level_sql("a", "$2", "$3"), crate::access::send_sql("a", "$1", "$2"),
         crate::access::predicate("a", "$1", "$2", "$3", crate::access::Level::Read));
     let rows = sqlx::query(&statement).bind(&who.organization).bind(who.id).bind(&who.groups).fetch_all(&app.db).await?;
@@ -106,6 +108,8 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
         let level = match row.get::<String, _>("level").as_str() { "owner" => crate::access::Level::Owner, "full" => crate::access::Level::Full, _ => crate::access::Level::Read };
         let mut item = account.json_for(level);
         item["send"] = json!(row.get::<bool, _>("can_send"));
+        // Synchronization and sending stand still because the owner may not use Mail or has not for 30 days. Not why.
+        item["paused"] = json!(row.get::<bool, _>("paused"));
         items.push(item);
     }
     // The member's own canonical account ID, which an owner can use to share a mailbox with them.

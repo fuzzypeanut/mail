@@ -17,6 +17,7 @@ mod rules;
 mod scheduling;
 mod secret;
 mod send;
+mod background;
 mod settings;
 mod smtp;
 mod sync;
@@ -27,7 +28,7 @@ use axum::{Json, Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, S
     response::{IntoResponse, Response}, routing::{get, post}};
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use fuzzypeanut_sdk::{Client, ResourceReference};
+use fuzzypeanut_sdk::{ApplicationAccess, Client, ResourceReference, application_access};
 use ring::signature::Ed25519KeyPair;
 use rustls::{RootCertStore, ServerConfig, pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier};
@@ -57,7 +58,8 @@ pub struct App {
     pub db: PgPool,
     authorization: Client,
     principal: String,
-    readiness: Ed25519KeyPair,
+    readiness: Arc<Ed25519KeyPair>,
+    access: ApplicationAccess,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
     pub sync_slots: Arc<tokio::sync::Semaphore>,
@@ -107,6 +109,7 @@ impl Fault {
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
+            Access => DENIED,
         }
     }
 }
@@ -169,7 +172,8 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
     }
 }
 
-/// Background work requires authorization evidence from the last 30 days and no later denial.
+/// Background work requires a request of the member's from the last 30 days and no later denial. This is the outer limit:
+/// `background` also asks the platform before the work and before each of its lasting effects.
 pub const BACKGROUND_AUTHORIZED: &str = "EXISTS (SELECT FROM actor_access x WHERE x.organization=account.organization
     AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - interval '30 days')";
 
@@ -195,9 +199,9 @@ pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -
     serde_json::from_slice(bytes).map_err(|_| INVALID)
 }
 
-async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
-    sqlx::query("SELECT id FROM account LIMIT 0").execute(&app.db).await?;
-    Ok(StatusCode::NO_CONTENT)
+/// Ready while the database answers. Paused background work is reported, but does not make Mail unhealthy.
+async fn health(State(app): State<Arc<App>>) -> Result<Json<Value>, Fault> {
+    Ok(Json(json!({"background": background::state(&app).await?})))
 }
 
 #[derive(Deserialize)]
@@ -205,7 +209,7 @@ async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
 struct Challenge { challenge: Uuid }
 
 async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>) -> Result<Json<Value>, Fault> {
-    health(State(app.clone())).await?;
+    let _ = health(State(app.clone())).await?;
     let now = chrono::Utc::now().timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
@@ -239,6 +243,11 @@ async fn main() -> Result<()> {
     ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
     let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
         .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
+    let readiness_key = Arc::new(readiness_key);
+    let signer = readiness_key.clone();
+    let access = ApplicationAccess::new(config.workload_identity.clone(),
+        application_access::Route { action: ACTION.into(), route_id: "mailbox".into(), capability_version: "1.0.0".into() },
+        move |message| signer.sign(message).as_ref().to_vec());
     // Fail closed: without the approved destinations and sealing key Mail does not start.
     let policy = net::Policy::load(&fs::read(DESTINATIONS).context("approved mail destinations unavailable")?)?;
     let sealer = secret::Sealer::new(&fs::read(CREDENTIAL_KEY).context("mail credential key unavailable")?)?;
@@ -249,7 +258,7 @@ async fn main() -> Result<()> {
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, policy, sealer,
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, policy, sealer,
         sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(),
     });
     sync::spawn(app.clone());

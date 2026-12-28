@@ -119,7 +119,8 @@ SQL
     fixture relay_state || true
 }
 on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
-run_phase() { fixture "$1" || { on_failure; exit 1; }; }
+run_phase() { fixture "$@" || { on_failure; exit 1; }; }
+expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; exit 1; }; }
 
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
 start_host() {
@@ -193,6 +194,12 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+if [ "${FP_TEST_SUITE:-api}" = access ]; then
+    run_phase setup
+    base_policy=policy-org-first
+    . "$tests/background-access.sh"
+    exit 0
+fi
 run_phase harness
 run_phase setup
 run_phase increment1
@@ -231,7 +238,6 @@ docker restart "$project-mail" >/dev/null
 run_phase scheduling_persisted
 run_phase credentials
 # PRD 0067: personal blocked senders. The relay refuses Junk for one mailbox, then cuts a connection after a COPY.
-expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; exit 1; }; }
 # junk_inbox COLUMNS CONDITION: Inbox messages of the mailbox whose Junk the relay controls.
 junk_inbox() { as_owner <<SQL
 SELECT $1 FROM message m JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id
@@ -747,6 +753,7 @@ SQL
         "$(submission_row 'Authority waiting' "status || ' ' || attempts" | grep -c '^queued 0$')" 1
     run_phase authority_renewed
 done
+. "$tests/background-access.sh"
 # PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
 # A synchronization that is running when Mail is killed keeps its account for up to two minutes, or for as long as a test
 # says. The checks of deliveries are not about that, so the claims of a Mail that no longer runs are dropped.

@@ -69,6 +69,8 @@ pub enum Failure {
     Protocol,
     Authentication,
     Timeout,
+    /// The platform does not confirm that the member may use Mail (PRD 0098). Says nothing about the server.
+    Access,
 }
 
 impl Failure {
@@ -81,6 +83,7 @@ impl Failure {
             Failure::Protocol => "PROTOCOL_ERROR",
             Failure::Authentication => "AUTHENTICATION_FAILED",
             Failure::Timeout => "SERVER_TIMEOUT",
+            Failure::Access => "ACCESS_DENIED",
         }
     }
 }

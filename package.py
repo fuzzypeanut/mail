@@ -90,7 +90,7 @@ manifest = {
     "license": "Apache-2.0",
     "category": "application",
     "platform": ">=1.0.0 <2.0.0",
-    "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
+    "sdks": {"rust": ">=0.1.2 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
     "dependencies": [],
     "capabilities": {"provided": [{
         # Scheduling delivery for a same-organization Calendar (prds/mail-calendar-delivery.md).
