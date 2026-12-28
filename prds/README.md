@@ -4,8 +4,6 @@ Product requirements for Mail. They were moved here from the [platform repositor
 
 ## Open
 
-- [0067 Mail: settings levels and blocked senders](Todo/0067-mail-settings-and-blocked-senders.md), after [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
-
 ### Hosting engines (proposed)
 
 - [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. The owner approved the direction and its 18 decisions on 2026-12-23. Implementation has not started. The platform index entry and the other platform edits are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
@@ -49,6 +47,7 @@ Product requirements for Mail. They were moved here from the [platform repositor
 - [0063 Mail: retrying a failed send keeps draft edits](Done/0063-mail-retry-preserves-drafts.md)
 - [0064 Mail: consistent send authority](Done/0064-mail-send-authority.md)
 - [0065 Mail: isolate slow deliveries](Done/0065-mail-delivery-isolation.md)
+- [0067 Mail: settings levels and blocked senders](Done/0067-mail-settings-and-blocked-senders.md)
 
 ## Conventions
 

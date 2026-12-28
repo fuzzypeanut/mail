@@ -167,7 +167,6 @@ pub fn shown(found: &[(Level, String)], owner: bool) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    /// B-8: the answer names levels; of the entries it holds only the owner's own.
     #[test]
     fn an_entry_without_a_stored_time_is_still_reported() {
         let at = chrono::DateTime::UNIX_EPOCH;
@@ -176,6 +175,7 @@ mod tests {
             [(Level::Server, "a.test".into(), None), (Level::Personal, "a.test".into(), Some(at)), (Level::Personal, "b.test".into(), None)]);
     }
 
+    /// B-8: the answer names levels; of the entries it holds only the owner's own.
     #[test]
     fn a_reader_is_told_the_levels_and_only_the_owners_own_entries() {
         let lists = Lists::new(vec!["server.example".into(), "both.example".into()], vec!["organization.example".into(), "both.example".into()],
