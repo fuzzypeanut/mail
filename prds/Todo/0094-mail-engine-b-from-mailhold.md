@@ -2,6 +2,30 @@
 
 Status: **Owner decision of 2026-12-25 recorded: Engine B starts from the Mailhold source instead of from an empty tree. Nothing is imported, implemented or verified by this PRD.** The evidence below is an audit of one snapshot of Mailhold. The gates of [0093](0093-mail-hosting-engines.md) and of [0072](0072-mail-baseline-and-parity-contract.md) to [0092](0092-mail-production-qualification-and-parity-closure.md) are unchanged. Everything outside the "Decision" section is *proposed* until the owner confirms it. This PRD approves no dependency, licence exception, listener or release. The platform index entry for 0094 is still to be added (see "Changes this needs elsewhere"). H-3 has a first implementation, which contains no Mailhold code and is not closed (see "H-3: state").
 
+## State on 2026-12-26
+
+Still nothing of Mailhold is in this repository. What exists, and what each gate of "Before any source import" stands at:
+
+| Item | State |
+| --- | --- |
+| The snapshot | Unchanged. The owner's source directory was read, not changed, on 2026-12-26: 70 files, 31,733 lines in `src/`, and the digest of "The audited snapshot" below. [parity/mailhold-snapshot.json](../../parity/mailhold-snapshot.json) now records the SHA-256 of each of the 70 files, so that an import can be compared file by file without the directory. |
+| Gate 1, owner sign-off and provenance (H-1) | **Not met.** Only the owner can meet it. |
+| Gate 2, an explicit licence grant (H-1) | **Not met.** Only the owner can meet it. |
+| Gate 3, Maildir against 0072 D-2 | Open ("Open for the owner", 2). It holds back the store only, not the quarantine. |
+| Gate 4, platform pull request 179 | **Met**: merged on the platform's main on 2026-12-26 (commit `dd8feed`), which has no `components/mail`. |
+| H-2's check | Exists before the import: `bash tests/mailhold.sh` (CI job `parity`, which checks out the whole history). Today it checks that the record is consistent and is the one this PRD names, that no file outside `engine-b/` names that directory, and that no commit in the history of HEAD touches it. Once `engine-b/` exists it also requires: `engine-b/quarantine/` and nothing beside it; every audited file with its recorded hash, apart from the listed differences (`src/ui/` removed; `Cargo.toml` and `Cargo.lock` changed for the window's crates, the pins and the licence line); no other file; and gates 1, 2 and 4 recorded as met in the record. On every commit of the history that touches `engine-b/`, whether or not the directory still exists, it requires an author who is not an agent and the sign-off of a person, and that the directory as that commit had it passes the same checks against that commit's record. So an import by an agent, or before the owner's grant, fails CI, and still fails after it is removed again. The test exercises a permitted import, and each refusal, on synthetic repositories that it makes. Not checked: that no image, package or release contains the quarantine (H-2's last part), which needs the artifacts. |
+| H-3 | [Pull request 38](https://github.com/fuzzypeanut/mail/pull/38), open. |
+| Licence point 3 (`acceptable()`) | Fixed: `tools/licenses.py` reads brackets, `AND`, `OR` and `WITH` by their precedence, and an expression it can not read is not acceptable. The inventory of the 392 packages is unchanged. |
+
+*Provisional (2026-12-26), each the more restrictive reading:*
+
+1. The check treats the three identities `noreply@anthropic.com`, `Claude` and `Codex` as agents (the record's `agents`). A commit that touches `engine-b/` needs an author who is none of them and at least one sign-off that is none of them.
+2. The quarantine may differ from the audited snapshot only in the paths the record lists. A further difference is a change to the record, with its reason, in the same pull request.
+3. `engine-b/` without `engine-b/quarantine/` fails, and so does anything in `engine-b/` beside the quarantine: code enters only through the quarantine (H-9). `engine-b/src/`, its `Cargo.toml` and its `Cargo.lock` ("Where") are refused until the check of a promotion (H-9) is written and admits them.
+4. No file outside `engine-b/`, except documents and the check itself, may contain its name. This is stricter than "no build, image or release includes it" and can be narrowed when the quarantine's own CI job is written. One narrowing exists: in two self-tests of the transcript suite (`test_compare.py`, `test_hardening.py`) `"engine-b"` in quotes is the name of a made-up conformance target, not a path, and is allowed there; the path form with a slash is refused in them too. The list is closed and a self-test holds it.
+5. Engine B does not yet take part in the contract fixtures of the engine interface (0093 E-2): there is no Engine B code to run them against, and none is written here in Mailhold's place.
+6. The history counts. A commit that held `engine-b/` is judged against the record of its own commit, and this PRD must go on naming the digest of that record. An import that failed the checks stays a failure after it is removed; it leaves the history only by not being merged. Each commit of an import must pass by itself, so the record and the import arrive in the same commit.
+
 ## Decision
 
 Owner decision, 2026-12-25: Mailhold is the starting point of Engine B.

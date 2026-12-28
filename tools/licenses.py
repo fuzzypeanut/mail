@@ -19,13 +19,60 @@ ACCEPTED = {
 
 
 def acceptable(expression: str) -> bool:
-    """True if some OR-alternative consists only of accepted licenses."""
-    expression = expression.replace("/", " OR ").replace("(", " ").replace(")", " ")
-    for alternative in re.split(r"\s+OR\s+", expression.strip()):
-        parts = [part.strip() for part in re.split(r"\s+AND\s+", alternative) if part.strip()]
-        if parts and all(part in ACCEPTED for part in parts):
-            return True
-    return False
+    """True if the expression can be met with accepted licenses only.
+
+    An SPDX expression: AND binds tighter than OR, brackets group, and "X WITH exception" is one license. A "/" between
+    two licenses is the older way to write OR. `A OR B` is acceptable if one side is, `A AND B` only if both are.
+    An expression that can not be read (an empty one, a missing operand, an open bracket) is not acceptable.
+    """
+    tokens = re.findall(r"[()]|[^\s()]+", expression.replace("/", " OR "))
+    position = 0
+
+    def peek():
+        return tokens[position] if position < len(tokens) else None
+
+    def take():
+        nonlocal position
+        position += 1
+        return tokens[position - 1]
+
+    def term():
+        if peek() == "(":
+            take()
+            inner = either()
+            if peek() != ")":
+                raise ValueError("an open bracket")
+            take()
+            return inner
+        if peek() in (None, ")", "AND", "OR", "WITH"):
+            raise ValueError("a license is missing")
+        name = take()
+        if peek() == "WITH":
+            take()
+            if peek() in (None, "(", ")", "AND", "OR", "WITH"):
+                raise ValueError("an exception is missing")
+            name = f"{name} WITH {take()}"
+        return name in ACCEPTED
+
+    def both():
+        result = term()
+        while peek() == "AND":
+            take()
+            result = term() and result
+        return result
+
+    def either():
+        result = both()
+        while peek() == "OR":
+            take()
+            result = both() or result
+        return result
+
+    try:
+        result = either()
+    except ValueError:
+        return False
+    return result and position == len(tokens)
 
 
 def cargo(metadata: dict):
