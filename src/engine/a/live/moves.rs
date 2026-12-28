@@ -343,6 +343,38 @@ async fn verified(known: &Known, outside: &Outside, at: usize, address: &str, se
     assert!(relayed.values().all(|count| *count == 1), "the peer received a submission more than once: {relayed:?}");
     json!({"messages": known.taken.len(), "unsure": known.unsure.len(), "kept": known.kept.len(), "expunged": known.expunged.len(), "folders": known.folders.len(), "sent": known.sent.len(), "made": known.made, "refused": known.refused})
 }
+/// The operator's word on each recipient whose state is unknown after a move to the second installation: dropped when
+/// the message arrived, under the delivery ID it was carried with or before the hold, and sent when an accepted message is missing.
+async fn decided(db: &PgPool, pair: &Pair, organization: &str, unknown: &[Uuid], traffic: &Traffic, address: &str, secret: &Credential) -> Vec<&'static str> {
+    let mut decisions = Vec::new();
+    if unknown.is_empty() { return decisions }
+    let between = pair.between();
+    let moves = Moves::new(db, &between);
+    for id in unknown {
+        let accepted = { let known = traffic.known.lock().expect("notes"); (known.taken.clone(), known.sent.clone()) };
+        let mut imap = signed_in(&pair.second, address, secret).await.expect("the member signs in at the target");
+        // What was accepted a moment ago is still on its way: only what stays missing is.
+        let waited = Instant::now();
+        let missing = loop {
+            let inbox: BTreeSet<String> = listed(&mut imap, "INBOX").await.into_iter().map(|(_, subject, _)| subject).collect();
+            let relayed = received("Sent ");
+            let missing: Vec<String> = accepted.0.iter().filter(|subject| !inbox.contains(*subject)).chain(accepted.1.iter().filter(|subject| !relayed.contains_key(*subject))).cloned().collect();
+            if missing.is_empty() || waited.elapsed() > Duration::from_secs(20) { break missing }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        assert!(missing.len() <= unknown.len() - decisions.len(), "accepted messages are missing that the move does not report: {missing:?}, unknown {unknown:?}");
+        let (searched, pieces) = imap.command(&format!("UID SEARCH HEADER {} {id}", crate::engine::a::moving::DELIVERY)).await.expect("the store answers");
+        assert!(searched);
+        let filed = pieces.iter().any(|piece| matches!(piece, mailer::Piece::Line(line) if line.strip_prefix("* SEARCH").is_some_and(|rest| !rest.trim().is_empty())));
+        let relayed = received("Sent ").keys().any(|subject| delivery_ids(subject).iter().any(|(delivery, _)| *delivery == id.to_string()));
+        let (decision, word) = if filed || relayed || missing.is_empty() { (Decision::Drop, "drop") } else { (Decision::Send, "send") };
+        eprintln!("{id} is unknown; missing: {missing:?}; arrived under its delivery ID: {}; the operator says {word}", filed || relayed);
+        let after = moves.resolve(organization, *id, decision).await.expect("the operator decides");
+        assert!(!after.unknown.contains(id), "{after:?}");
+        decisions.push(word);
+    }
+    decisions
+}
 /// How often the installation that lets people write changed. Two that both did would change with every other write.
 fn turns(known: &Known) -> Vec<usize> {
     let mut writes = known.writes.clone();
@@ -393,11 +425,16 @@ async fn a_domain_moves_and_moves_back_with_mail_arriving_a_member_at_work_and_m
     drop(pair);
 
     let (there, died, id) = moved(&db, &keys, "org-move", "move.test", (crate::engine::PRIMARY, SECOND), true).await;
-    assert_eq!((there.step, there.unknown.len()), (MoveStep::Done, 0), "{there:?}");
+    assert_eq!(there.step, MoveStep::Done, "{there:?}");
     // The three moments E-32 names, among the kills: before the switch, in its transaction, and right after it.
     let at = |before: &str, after: &str| died.iter().filter(|(was, is)| was == before && is == after).count();
     assert!(at("reconciling", "reconciling") >= 4 && at("reconciling", "opening") >= 1 && at("opening", "opening") >= 2 && at("copying", "copying") >= 2 && at("holding", "holding") >= 2, "{died:?}");
     let pair = Pair::start(&db, &keys).await;
+    // What waited at the hold is handed over one recipient at a time, and where Mail died nobody knows whether the
+    // one under way was taken. It is not sent again by itself; the operator, who looks, decides.
+    let died_carrying = died.iter().filter(|(was, _)| was == "carrying").count();
+    assert!(there.unknown.len() <= died_carrying, "more is unknown than was under way when Mail died: {there:?} {died:?}");
+    let decided = decided(&db, &pair, "org-move", &there.unknown, &traffic, ADDRESS, &olivia.secret).await;
     traffic.more(30).await;
     // What was there before the move has its folder, UID, date and bytes.
     let after = picture(&pair.second, ADDRESS, &olivia.secret).await;
@@ -430,7 +467,7 @@ async fn a_domain_moves_and_moves_back_with_mail_arriving_a_member_at_work_and_m
     let mut imap = signed_in(&pair.first, ADDRESS, &olivia.secret).await.expect("the member signs in");
     assert_eq!(listed(&mut imap, "INBOX").await.iter().filter(|(_, subject, _)| subject == "The same twice").count(), 2);
     drop(imap);
-    result("move", &json!({"kills": died, "heldMs": {"withKills": there.held, "undisturbed": back.held}, "carried": [there.carried, back.carried], "seen": seen, "move": id}));
+    result("move", &json!({"kills": died, "heldMs": {"withKills": there.held, "undisturbed": back.held}, "carried": [there.carried, back.carried], "unknownAfterTheKills": decided, "seen": seen, "move": id}));
 }
 
 /// The two installations, with somebody who changes one thing in the target's store between the last copy and the
@@ -552,6 +589,8 @@ async fn recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_
     let queue = |engine: Arc<EngineA>| async move { engine.queued().await.expect("the transport's queue") };
 
     let submitted = async |at: usize, to: &[&str], subject: &str| assert_eq!(outside.submitted(at, ADDRESS, &olivia.secret, to, &letter(ADDRESS, subject)).await, Some(true), "{subject}");
+    // What another case left in the queue is not this one's.
+    let earlier: HashSet<String> = queue(pair.first.clone()).await.into_iter().map(|one| one.message).collect();
     submitted(0, &["first@peer.test", "carry-second@peer.test", "carry-third@peer.test"], "Three ways").await;
     submitted(0, &["silent-one@peer.test"], "No answer, dropped").await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -563,7 +602,7 @@ async fn recipients_outstanding_at_the_hold_are_delivered_once_and_an_uncertain_
     let mixed = mailer::send(&outside.hosts[0].0, render::ports::INBOUND, None, PEER, Some("peer@peer.test"), &recipients, &letter("peer@peer.test", "For two domains")).await.expect("the transport is reached");
     assert!(mixed.data.is_some_and(|reply| reply.positive()));
     until("the transport did not give up on the store for now", 90, async || {
-        let held = queue(pair.first.clone()).await;
+        let held: Vec<_> = queue(pair.first.clone()).await.into_iter().filter(|one| !earlier.contains(&one.message)).collect();
         held.iter().filter(|one| one.sender == "peer@peer.test" && one.recipients.iter().all(|to| to.certain)).count() == 3
             && held.iter().flat_map(|one| &one.recipients).filter(|to| !to.certain).count() == 2
     }).await;
