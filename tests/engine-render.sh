@@ -127,6 +127,8 @@ for tree in "${trees[@]}"; do
       # No right to relay, whatever the fixture: the values as the program expands them.
       same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
       same mydestination ""; same relay_domains ""; same smtpd_relay_restrictions reject_unauth_destination
+      # The refusal covers the headers this Postfix rewrites. It would rewrite the ones it drops too if it kept them.
+      same message_drop_headers "bcc, content-length, resent-bcc, return-path"
       same smtpd_tls_auth_only yes; same milter_default_action tempfail; same smtpd_sasl_auth_enable no
       # Nothing for the server itself: the local class is refused, and no line of the table of its own names gives
       # mail a program that sends or delivers (PRD 0093 E-18, piece 8c-12).
@@ -430,6 +432,20 @@ forged=$(docker run --rm "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/test
   || { echo "$forged" >&2; fail "bound: the messages with an internal address in a header could not be sent"; }
 grep -q -x 'REFUSED \([0-9]*\) of \1' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message whose header names a mailbox by an internal address was taken"; }
 [ -z "$(held bound-forged)" ] || fail "bound: a message with an internal address in a header was stored"
+# The list of the refused headers is right for the pinned transport only. So every word of its own programs is sent as a
+# header with an internal sender: each arrives as it was written, but for the ones the transport drops. A header that a
+# later version rewrites fails here, and one that is listed and gone from the programs as well.
+docker exec "$run-postfix" sh -c "grep -rahoE '[A-Za-z][A-Za-z0-9-]+' /usr/lib/postfix | sort -u" >"$bd/words"
+[ "$(docker exec "$run-postfix" postmap -c /revision/current/postfix -q "${liam%@*}@sender.mailbox.invalid" texthash:/revision/current/postfix/internal_senders)" = liam@example.test ] || fail "bound: the sweep's sender is not one the transport rewrites"
+swept=$(docker run --rm -i "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine/bound_headers.py:/bound_headers.py:ro" "$python" python -I -B /bound_headers.py --sweep "${liam%@*}" liam@example.test <"$bd/words") \
+  || { echo "$swept" | tail -5 >&2; fail "bound: the words of the transport could not be sent as headers"; }
+messages=$(sed -n 's/^MESSAGES //p' <<<"$swept")
+for _ in $(seq 60); do [ "$(held bound-swept | wc -l)" = "$messages" ] && break; sleep 0.5; done
+[ "$(held bound-swept | wc -l)" = "$messages" ] || fail "bound: of $messages messages with the words of the transport $(held bound-swept | wc -l) arrived"
+sed -n 's/^SWEPT //p' <<<"$swept" | LC_ALL=C sort >"$bd/sent"
+stored bound-swept | sed -n "s/^\([A-Za-z0-9-]*\): <${liam%@*}@sender\.mailbox\.invalid>$/\1/p" | tr 'A-Z' 'a-z' | LC_ALL=C sort -u >"$bd/kept"
+[ "$(LC_ALL=C comm -23 "$bd/sent" "$bd/kept" | tr '\n' ' ')" = "bcc content-length resent-bcc return-path " ] \
+  || { LC_ALL=C comm -23 "$bd/sent" "$bd/kept" >&2; fail "bound: the transport rewrites or drops other headers than the ones Mail knows"; }
 grep -q -x 'MENTIONED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message that names an internal address in its subject, a reference and a file's name was not taken"; }
 for _ in $(seq 40); do [ -n "$(held "bound-mentioned <${liam%@*}@sender.mailbox.invalid>")" ] && break; sleep 0.5; done
 [ "$(stored "bound-mentioned <${liam%@*}@sender.mailbox.invalid>" | grep -c -F "<${liam%@*}@sender.mailbox.invalid>")" = 3 ] || fail "bound: an internal address in a subject or a reference was changed on its way"

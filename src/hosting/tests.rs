@@ -3218,6 +3218,27 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
     assert_eq!(route(ROUTES[0], Some(as_olivia()), mailbox).await.0, 201, "connected again");
     assert_eq!(state().await, ("connected".to_owned(), None));
 
+    // An older change of the mailbox (a restoration) is committed and the engine is away: the mailbox is not disabled
+    // again, nothing is written, and the answer names the way out. That way is open: the access is revoked at once.
+    assert_eq!(route(ROUTES[1], Some(as_olivia()), mailbox).await.0, 200);
+    hosting.breaking(Some(Step::AfterIntent));
+    assert_eq!(hosting.mailbox_restore(&who, mailbox).await, Err(because(Refusal::Unavailable)));
+    hosting.breaking(None);
+    double.arrange(crate::engine::double::Condition::Unreachable, true);
+    let before = snapshot(&db, "org-first").await;
+    let waits = route(ROUTES[1], Some(as_olivia()), mailbox).await;
+    assert_eq!(code(&waits), refused(503, "HOSTING_CHANGE_WAITS"));
+    assert!(waits.1["message"].as_str().is_some_and(|message| message.contains("was not disabled") && message.contains("revoke its credential")), "{waits:?}");
+    assert_eq!(snapshot(&db, "org-first").await, before, "a disabling that waits wrote something");
+    let revoked = route(ROUTES[3], Some(as_olivia()), mailbox).await;
+    assert_eq!((revoked.0, &revoked.1["confirmed"]), (200, &json!(false)), "{revoked:?}");
+    assert_eq!(state().await, ("disabled".to_owned(), Some(client::CREDENTIAL_REVOKED.to_owned())));
+    double.arrange(crate::engine::double::Condition::Unreachable, false);
+    let revoked = route(ROUTES[3], Some(as_olivia()), mailbox).await;
+    assert_eq!((revoked.0, &revoked.1["confirmed"]), (200, &json!(true)), "asked again: {revoked:?}");
+    assert_eq!(route(ROUTES[0], Some(as_olivia()), mailbox).await.0, 201, "connected again after the way out");
+    assert_eq!(state().await, ("connected".to_owned(), None));
+
     // Each change is in the audit under the administrator Authorization admitted, with the mailbox and no content.
     let records: Vec<(Uuid, String)> = sqlx::query_as("SELECT actor, action FROM mail_audit WHERE organization='org-first' AND target=$1 ORDER BY id").bind(mailbox).fetch_all(&db).await.unwrap();
     assert!(records.iter().all(|record| record.0 == olivia), "{records:?}");
