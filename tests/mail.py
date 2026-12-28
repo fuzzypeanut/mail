@@ -2020,15 +2020,19 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    # A refused FETCH can still carry a message: the server refuses after it sent one.
     class Refusing:
+        def __init__(self, *parts):
+            self.parts = list(parts)
         def uid(self, *_):
-            return "NO", [b"not now"]
-    try:
-        fetched_messages(Refusing(), [b"1"])
-    except AssertionError:
-        print("PASS a refused FETCH stops the test instead of looking like a message that is not there")
-    else:
-        raise AssertionError("a refused FETCH was taken for a missing message")
+            return "NO", self.parts
+    for parts, taken in (((b"not now",), "a missing message"), (((b"1 (UID 1 FLAGS () BODY[] {22}", b"Subject: Refused\r\n\r\n"), b")"), "an answer")):
+        try:
+            fetched_messages(Refusing(*parts), [b"1"])
+        except AssertionError:
+            continue
+        raise AssertionError(f"a refused FETCH was taken for {taken}")
+    print("PASS a refused FETCH stops the test, with a message in its answer and without one")
     # A flag that changes before the UID SEARCH: its untagged response, bytes, comes before the message in the next FETCH.
     class Flagged:
         def uid(self, command, uid, *_):
