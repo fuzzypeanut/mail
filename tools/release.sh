@@ -129,25 +129,42 @@ exceptions() {
 image() {
     [[ $# == 2 && ( "$1" == amd64 || "$1" == arm64 ) ]] || fail 'Usage: release.sh image amd64|arm64 OUT'
     exceptions
-    local arch=$1 out builder revision layout
+    local arch=$1 out revision layout platform source license_tools
     mkdir -p "$2"
     out=$(realpath "$2")
     revision=$(git rev-parse HEAD)
     export SOURCE_DATE_EPOCH
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
     say "Building linux/$arch from $revision"
-    # The notice bundle is what the image carries under /usr/share/licenses (Dockerfile), attached as a referrer.
-    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf "$out/$arch.notices.tar" \
-        LICENSE NOTICE THIRD_PARTY_LICENSES.md
+    # The license texts of every crate in the binary, from the pinned platform's generator (platform PRD 0061, N-1 to
+    # N-5), which refuses a crate without one. The image carries them and the same bundle is attached as a referrer.
+    # The frontend module carries its own (web/notices.mjs).
+    work=$(mktemp -d)
     builder=fp-release-$$
+    trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT
+    source=$work/source/components/mail
+    mkdir -p "$source"
+    git archive "$revision" | tar -xf - -C "$source"
+    platform=$(field compat/suite.json platform commit)
+    [[ "$platform" =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid platform commit'
+    git init -q "$work/platform"
+    git -C "$work/platform" fetch -q --depth 1 https://github.com/fuzzypeanut/fuzzypeanut "$platform"
+    license_tools=$work/platform-tools
+    mkdir "$license_tools"
+    git -C "$work/platform" archive FETCH_HEAD tools/distribution/notices.sh tools/distribution/notices | tar -xf - -C "$license_tools"
+    cp "$source/LICENSE" "$source/NOTICE" "$work/source/"
+    bash "$license_tools/tools/distribution/notices.sh" "$work/source" mail "$arch" "$work/notices"
+    cp "$source/THIRD_PARTY_LICENSES.md" "$work/notices/"
+    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf "$out/$arch.notices.tar" \
+        -C "$work/notices" .
+    printf '\nCOPY --from=fp-notices / /usr/share/licenses/fuzzypeanut/mail/\n' >>"$source/Dockerfile"
     docker buildx create --name "$builder" --driver docker-container >/dev/null
-    # shellcheck disable=SC2064
-    trap "docker buildx rm '$builder' >/dev/null 2>&1 || true" EXIT
     docker buildx build --builder "$builder" --platform "linux/$arch" --provenance=mode=max --sbom=true \
         --label "org.opencontainers.image.revision=$revision" \
         --label org.opencontainers.image.licenses=Apache-2.0 \
         ${GITHUB_REPOSITORY:+--label "org.opencontainers.image.source=${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY"} \
-        --output "type=oci,dest=$out/$arch.oci.tar,rewrite-timestamp=true" --target runtime -f Dockerfile .
+        --build-context "fp-notices=$work/notices" \
+        --output "type=oci,dest=$out/$arch.oci.tar,rewrite-timestamp=true" --target runtime -f "$source/Dockerfile" "$source"
     say "Scanning linux/$arch (HIGH and CRITICAL fail the release, except tools/trivy-exceptions.txt)"
     layout=$(mktemp -d)
     tar -xf "$out/$arch.oci.tar" -C "$layout"
