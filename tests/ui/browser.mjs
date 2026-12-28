@@ -154,6 +154,8 @@ try {
   await tab.keyboard.press('j')
   await tab.keyboard.press('k')
   assert.equal(await tab.locator('.mail-row.active .mail-row-subject').innerText().then(t => t.replace(/^Unread\.\s*/, '').trim()), target)
+  // The opened row is the current one. It is not selected for bulk actions.
+  assert.deepEqual(await row(tab, target).evaluate(element => [element.ariaCurrent, element.ariaSelected]), ['true', 'false'])
   await tab.keyboard.press('e')
   await tab.locator('.mail-toast', {hasText: 'Archived.'}).waitFor()
   await row(tab, target).waitFor({state: 'detached'})
@@ -212,6 +214,8 @@ try {
   const chosen = (await bulkSubjects()).slice(0, 3)
   for (const subject of chosen) await row(tab, subject).locator('input[type=checkbox]').check()
   await tab.getByText('3 selected').waitFor()
+  assert.equal(await tab.locator('.mail-row[aria-selected=true]').count(), 3, 'only the chosen rows are selected')
+  for (const subject of chosen) assert.equal(await row(tab, subject).getAttribute('aria-selected'), 'true')
   await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Star'}).click()
   for (const subject of chosen) await row(tab, subject).locator('.mail-star.on').waitFor()
   pass('bulk selection and bulk star')
@@ -394,6 +398,23 @@ try {
   await outgoing.getByLabel('To', {exact: true}).fill('bob@example.test')
   await outgoing.getByLabel('To', {exact: true}).press('Enter')
   await outgoing.getByText(/^Saved /).waitFor({timeout: 15000})
+  // The draft could be sent now. The shortcut for that does nothing while the picker is open.
+  await outgoing.getByRole('button', {name: 'Attach from Files'}).click()
+  await office.waitForFunction(() => document.querySelector('.mail-files-picker')?.contains(document.activeElement))
+  const sends = []
+  const noteSend = request => { if (new URL(request.url()).pathname.endsWith('/send')) sends.push(request.url()) }
+  office.on('request', noteSend)
+  for (const keys of ['Control+Enter', 'Meta+Enter']) {
+    await office.keyboard.press(keys)
+    await office.waitForTimeout(1500)
+    assert.deepEqual(sends, [], `${keys} in the picker sends nothing`)
+    assert.ok(await picker.isVisible() && await outgoing.isVisible(), `the picker and Compose stay open after ${keys}`)
+  }
+  assert.ok(!(await api('/submissions')).items.some(s => s.subject === 'Files attachments'), 'no submission exists')
+  office.off('request', noteSend)
+  await office.keyboard.press('Escape')
+  await picker.waitFor({state: 'detached'})
+  pass('Ctrl+Enter and Meta+Enter in the Files picker send nothing and leave the picker open')
   // Delivery reliability: Mail accepts the message but the answer is lost on the way back (as a Gateway failure
   // would). Compose must recognize the accepted submission rather than report a failure that invites a resend.
   const sendRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/send'

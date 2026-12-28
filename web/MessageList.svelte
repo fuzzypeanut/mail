@@ -72,7 +72,8 @@
     {#each visible as item, offset (item.id)}
       {@const index = first + offset}
       <div id={`mail-row-${item.id}`} class="mail-row" class:unread={!item.seen} class:active={item.id === active}
-        class:checked={selection.has(item.id)} role="row" aria-selected={selection.has(item.id) || item.id === active}
+        class:checked={selection.has(item.id)} role="row" aria-selected={selection.has(item.id)}
+        aria-current={item.id === active ? 'true' : undefined}
         aria-rowindex={index + 1} style:transform={`translateY(${index * ROW}px)`}
         onclick={event => click(event, item)} onkeydown={() => {}} tabindex="-1">
         <!-- A grid, because a row holds controls of its own and an option of a list box may not. -->

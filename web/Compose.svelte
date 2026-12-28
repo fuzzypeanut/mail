@@ -311,7 +311,8 @@
     return date
   }
   function keydown(event: KeyboardEvent) {
-    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void send() }
+    // The keys of the Files picker arrive here too. The draft under it is not sent, and no button of the picker is pressed.
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (!picking) void send() }
     if (event.key === 'Escape' && !confirmDiscard && !scheduleOpen) { event.preventDefault(); void close() }
   }
   const status = $derived(saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes'
