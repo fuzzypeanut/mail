@@ -236,14 +236,18 @@
     const targets = [...value.matchAll(/<([^>]+)>/g)].map(m => m[1])
     return targets.find(t => t.startsWith('https://')) ?? targets.find(t => t.startsWith('mailto:')) ?? null
   }
-  // The conversation shows a message once that is in several folders. Moving to Trash, read state, stars, labels and snoozing
-  // reach every copy. Archiving and moving act on the shown one, so that a folder does not get the message twice; the notice
+  // The conversation shows a message once that is in several folders. Moving to Trash, read state, stars and labels
+  // reach every copy. Snoozing takes a message out of the Inbox for a time, so it acts on the copy there, or else on the shown one. Archiving and moving act on the shown one, so that a folder does not get the message twice; the notice
   // names where the others stay.
   function every(message: Summary) { return [message.id, ...(message.copies ?? []).map(c => c.id)] }
   const shown = $derived(thread.length ? thread : [seed])
   const ids = $derived(shown.map(m => m.id))
   const all = $derived(shown.flatMap(every))
   const opened = $derived(every(shown.find(m => m.id === seed.id) ?? seed))
+  const waiting = $derived.by(() => {
+    const message = shown.find(m => m.id === seed.id) ?? seed
+    return message.folderRole === 'inbox' ? [message.id] : [(message.copies ?? []).find(c => c.folderRole === 'inbox')?.id ?? message.id]
+  })
   const about = $derived({shown: shown.length, elsewhere: shown.flatMap(m => m.copies ?? [])})
   const last = $derived(thread.at(-1) ?? seed)
 </script>
@@ -255,7 +259,7 @@
     <button type="button" class="mail-icon-button" aria-label="Move to Trash" title="Delete (#)" onclick={() => onaction('trash', all, about)}><Icon name="trash" /></button>
     <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark unread (u)" onclick={() => onaction('unread', all)}><Icon name="mail" /></button>
     <button type="button" class="mail-icon-button" aria-label="Move to folder" title="Move (v)" onclick={() => onaction('move', ids, about)}><Icon name="move" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Snooze" title="Snooze (b)" onclick={() => onaction('snooze', opened)}><Icon name="clock" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Snooze" title="Snooze (b)" onclick={() => onaction('snooze', waiting)}><Icon name="clock" /></button>
     <button type="button" class="mail-icon-button" aria-label="Labels" title="Labels (l)" onclick={() => onaction('label', all)}><Icon name="label" /></button>
     <span class="mail-grow"></span>
     <button type="button" class="mail-icon-button" aria-label={seed.flagged ? 'Remove star' : 'Star'} aria-pressed={seed.flagged}

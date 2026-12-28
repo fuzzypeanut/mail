@@ -162,6 +162,22 @@ try {
     await tab.locator('.mail-message-meta').first().waitFor()
   }
   assert.equal(await tab.locator('.mail-message').count(), 1, 'one message for the two copies')
+  // Snoozed from Sent, the copy in Inbox waits, and only that one.
+  await place(/^Sent/)
+  await (await reveal(tab, 'Browser note to self')).click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Snooze'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Tomorrow'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Snooze', exact: true}).click()
+  await tab.locator('.mail-toast', {hasText: 'Snoozed until'}).waitFor()
+  await place(/^Inbox/)
+  await tab.locator('.mail-row').first().waitFor()
+  assert.equal(await row(tab, 'Browser note to self').count(), 0, 'the copy in Inbox is snoozed')
+  await place(/^Snoozed/)
+  await row(tab, 'Browser note to self').waitFor()
+  assert.equal(await tab.locator('.mail-row', {hasText: 'Browser note to self'}).count(), 1, 'the copy in Sent is not snoozed')
+  await row(tab, 'Browser note to self').click()
+  await tab.locator('.mail-reply-bar').waitFor()
   await tab.getByRole('button', {name: 'Move to Trash'}).click()
   await tab.locator('.mail-toast', {hasText: 'Moved to Trash.'}).waitFor()
   for (const name of [/^Sent/, /^Inbox/]) {
@@ -169,7 +185,7 @@ try {
     await tab.locator('.mail-row').first().waitFor()
     assert.equal(await row(tab, 'Browser note to self').count(), 0, 'no copy stays behind')
   }
-  pass('a note to oneself is shown once, and Move to Trash takes the copies in Inbox and in Sent')
+  pass('a note to oneself is shown once, Snooze takes the copy in Inbox only, and Move to Trash takes the copies in Inbox and in Sent')
 
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()

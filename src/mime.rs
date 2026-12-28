@@ -101,7 +101,9 @@ pub fn digest(raw: &[u8]) -> Option<[u8; 32]> {
             fields.sort_by(|a, b| a.0.cmp(&b.0));
         }
         for (name, mut value) in fields {
-            if let Some(boundary) = part.boundary().filter(|b| !b.is_empty() && name == "content-type") {
+            // A boundary has at most 70 characters (RFC 2046, section 5.1.1). A longer one counts as written: looking for it would
+            // take time in proportion to both lengths.
+            if let Some(boundary) = part.boundary().filter(|b| (1..=70).contains(&b.len()) && name == "content-type") {
                 // Only if there is no doubt which text the boundary is; otherwise it counts as written.
                 let places: Vec<usize> = value.windows(boundary.len()).enumerate().filter(|(_, w)| *w == boundary.as_bytes()).map(|(at, _)| at).take(2).collect();
                 if let [at] = places[..] { value.splice(at..at + boundary.len(), *b"\0"); }
@@ -407,6 +409,16 @@ mod tests {
                       sent.replace("To: a@", "To: c@"), sent.replace("From: A", "From: B"), sent.replace("Subject: Note", "Subject: Other"),
                       format!("Reply-To: x@evil.example\r\n{sent}"), format!("From: x@evil.example\r\n{sent}"), sent.replace("text/plain", "text/html")] {
             assert_ne!(digest(other.as_bytes()), Some(own), "{other}");
+        }
+        // A boundary longer than the standard allows is not looked for: with this one, that took more than ten seconds.
+        for length in [70, 71, 1_000_000, 2_000_000] {
+            let boundary = "a".repeat(length);
+            let raw = format!("Message-ID: <n@one.example>\r\nContent-Type: multipart/mixed; x=\"{}b\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n\r\nHello\r\n--{boundary}--\r\n",
+                "a".repeat(length.saturating_sub(1)));
+            let started = std::time::Instant::now();
+            digest(raw.as_bytes());
+            println!("MEASURE a digest with a boundary of {length} characters took {:?}", started.elapsed());
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "{length}: {:?}", started.elapsed());
         }
         // Text that reads as a delimiter with one boundary only.
         let hidden = |b: &str| mixed(b, "Hello\r\n--two\r\n\r\nHidden", "a.pdf");
