@@ -47,6 +47,9 @@ chosen=(--set engine=a --set addresses.dovecot=10.43.24.24 --set addresses.rspam
 
 tool test_images.py
 echo "PASS image lock self-tests: a tag, a digest or a repository that is not in the lock, a version that differs from the baseline, a changed source file of the agent, and the agent image anywhere but in the install step, are refused"
+# E-24: the conformance harness against a target that is deliberately different. It listens on the loopback interface only.
+docker run --rm --network none --user "$user" -v "$PWD:/mail:ro" "$python" python -I -B /mail/tests/engine/conformance/test_conformance.py
+echo "PASS conformance harness self-test: a deliberately different second target fails the transcripts it differs in, an approved difference is reported with the decision it cites, and an approval without a decision, for something else, or for a difference that is not there is refused (PRD 0093 E-24)"
 tool test_definitions.py
 echo "PASS definition self-tests: every departure from the hardening profile, every opening for the agent beyond the closed set, and an image changed without the lock, are refused"
 

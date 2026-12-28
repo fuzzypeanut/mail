@@ -85,6 +85,9 @@ to 8 minutes more and had not run when this was written):
   of the queue, no program that sends, delivers or writes a notice. On the revision as it was rendered before this
   test it failed (mail for the server itself was taken, mail for `postmaster` left for the server's own name); the
   renderer was changed, and PRD 0093, piece 8c-12, says what was run outside the harness before and after.
+- **The conformance transcripts** ([tests/engine/conformance](../engine/conformance/conformance.py), E-24): the exchanges
+  a native part will be held to, run against Engine A twice; each status must be the recorded one and the repetition
+  must give the same. The comparison with a target that differs is the self-test in `bash tests/engine.sh`.
 - **Sign-ins that fail** ([signin.py](signin.py), piece 8c-18, E-21 and E-15; written on 2026-12-26 and **not yet run in
   the harness**; Compose leg, about two minutes): from the client's one address, a guesser is slowed by the store,
   more with each guess; the next sign-in from the address waits (the store's protection is in force); it is the

@@ -226,6 +226,20 @@ bash "$harness" relayed open-relay-victim
 left=$(bash "$harness" settle) || fail "the transport still holds $left messages after the open-relay transcript"
 [ "$(bash "$harness" queued outside.test)" = 0 ] || fail "a message for another domain is queued after the open-relay transcript"
 echo "PASS the open-relay transcript on Compose: $(grep -c '^REFUSED' "$work/state/out/relay.txt") attempts, each refused with a permanent error and its reply recorded, and the queue is empty afterwards (E-18)"
+# E-24: the transcripts that a native part will be held to (tests/engine/conformance), against Engine A, whose behaviour
+# is the expected one. Asked twice, and the second time stands for the second target here: each status must be the one
+# recorded, and the repetition must give the same. One guess at a sign-in is among them, which the programs count by
+# address, so each run has an address that no other client of the harness gets.
+for name in engine-a engine-a-again; do
+  [ $name = engine-a ] && address=192.0.2.60 || address=192.0.2.61
+  docker run --rm --name "$id-conformance" --network "${id}_engine" --ip "$address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+    -v "$PWD/tests/engine/conformance:/conformance:ro" -v "$work/state/target.env:/target.env:ro" -v "$accounts:/accounts.txt:ro" -v "$work/state/out:/out" "$python" \
+    python -I -B /conformance/conformance.py run /conformance/transcripts.json /target.env /accounts.txt "$name" "/out/conformance-$name.json"
+done
+docker run --rm --network none --user "$user" -v "$PWD:/mail:ro" -v "$work/state/out:/out:ro" "$python" sh -c 'exec python -I -B /mail/tests/engine/conformance/conformance.py judge \
+  /mail/tests/engine/conformance/transcripts.json /mail/tests/engine/conformance/differences.json /mail/prds/*/0093-mail-hosting-engines.md /out/conformance-engine-a.json /out/conformance-engine-a-again.json' \
+  || fail "Engine A does not behave as the conformance transcripts record"
+echo "PASS Engine A gives every status the conformance transcripts record, and the same again when it is asked again (E-24)"
 # Piece 8c-18 (E-21, E-15): what refused sign-ins cost the next sign-in from the same address (tests/engine-a/signin.py):
 # the store slows a guesser, a member of the other organization behind the same address is slowed with it and never
 # refused, and that ends with one sign-in that is taken. About two minutes. On Compose only: it is the behaviour of
