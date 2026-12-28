@@ -126,7 +126,7 @@ fn variables(value: &str, sign: char, first: impl Fn(char) -> bool, rest: impl F
 
 /// What a file beside main.cf and master.cf is: a table of keys and values, a table of keys and replies, or the header table.
 #[derive(Clone, Copy, PartialEq)]
-enum Table { Plain, Access, Headers, Domains, Aliases, Mailboxes, Closed, Own, Senders, Routes }
+enum Table { Plain, Access, Headers, Domains, Aliases, Mailboxes, Closed, Own, Identities, Senders, Routes }
 
 /// The two ends the template gives mail for the server itself, with the program of each (src/engine/a/render/postfix.rs).
 const NO_LOCAL: (&str, &str) = ("error:5.1.1 this server has no local mailboxes", "error");
@@ -140,24 +140,35 @@ const NOBODY: &str = "discarded@mailbox.invalid";
 const INTERNAL_DOMAIN: &str = super::render::INTERNAL_DOMAIN;
 /// The first rules of every list a recipient is judged by: the internal form is nobody's sender and nobody's recipient.
 const CLOSED_FIRST: &str = "check_sender_access texthash:$config_directory/closed_addresses, check_recipient_access texthash:$config_directory/closed_addresses, ";
-/// The one line of the table that closes the internal form of an address.
-const CLOSED_ADDRESS: &str = "mailbox.invalid 550 5.1.1 No such address";
+/// The two lines of the table that closes the internal form of an address.
+const CLOSED_ADDRESSES: [&str; 2] = ["mailbox.invalid 550 5.1.1 No such address", "sender.mailbox.invalid 550 5.1.1 No such address"];
 /// A mailbox's internal address: a hyphenated identifier in lower case at the internal domain.
-fn internal_address(text: &str) -> bool {
-    text.strip_suffix(INTERNAL_DOMAIN).and_then(|rest| rest.strip_suffix('@')).is_some_and(|id| id.len() == 36
+fn internal_address(text: &str) -> bool { identifier_at(text, INTERNAL_DOMAIN) }
+/// The domain of a mailbox as a sender, and an address there.
+const SENDER_DOMAIN: &str = super::render::SENDER_DOMAIN;
+fn sender_address(text: &str) -> bool { identifier_at(text, SENDER_DOMAIN) }
+fn identifier_at(text: &str, domain: &str) -> bool {
+    text.strip_suffix(domain).and_then(|rest| rest.strip_suffix('@')).is_some_and(|id| id.len() == 36
         && id.char_indices().all(|(at, c)| if [8, 13, 18, 23].contains(&at) { c == '-' } else { digit(c) || ('a'..='f').contains(&c) }))
 }
 /// At or below the internal domain, or an address there.
 fn internal(name: &str) -> bool { name == INTERNAL_DOMAIN || name.strip_suffix(INTERNAL_DOMAIN).is_some_and(|rest| rest.ends_with(['.', '@'])) }
 
-/// The one line of the header table: every copy of the filter's spam header that a sender wrote is taken out.
+/// The first line of the header table: every copy of the filter's spam header that a sender wrote is taken out. The two
+/// after it refuse a message whose header names an internal address; they are written out here, not taken from the renderer.
 const HEADER_CHECK: &str = "/^X-Spam[[:space:]]*:/ IGNORE";
+fn header_closed() -> [String; 2] {
+    let signs: Vec<String> = INTERNAL_DOMAIN.chars().map(|sign| if sign == '.' { "[.]".into() } else { sign.to_string() }).collect();
+    let headers = "Apparently-To|Cc|Disposition-Notification-To|Errors-To|From|Mail-Followup-To|Reply-To|Resent-(Cc|From|Reply-To|Sender|To)|Return-Receipt-To|Sender|To";
+    let name = signs.join(r#"([\\"[:space:]]|\(.*\))*"#);
+    [format!("/^({headers})[[:space:]]*:[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^({headers})[[:space:]]*:.*{name}.*!/ REJECT 5.7.1 No such address")]
+}
 
 /// The kind of table a parameter of main.cf names.
 fn table_of(parameter: &str) -> Option<Table> {
     Some(match parameter {
         "virtual_alias_domains" => Table::Domains, "virtual_alias_maps" => Table::Aliases, "virtual_mailbox_maps" => Table::Mailboxes, "smtpd_sender_login_maps" => Table::Plain,
-        "sender_canonical_maps" => Table::Aliases, "smtp_generic_maps" | "lmtp_generic_maps" => Table::Senders, "sender_dependent_default_transport_maps" => Table::Routes,
+        "sender_canonical_maps" => Table::Identities, "smtp_generic_maps" | "lmtp_generic_maps" => Table::Senders, "sender_dependent_default_transport_maps" => Table::Routes,
         _ => return None,
     })
 }
@@ -172,7 +183,7 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
                 found.uses("postfix", "lookup-table-type", kind, place);
                 // The closed table is never also a table of deferrals.
                 let access = match access { Table::Access if file == "closed_addresses" => Table::Closed, other => other };
-                if tables.insert(file.to_owned(), access).is_some_and(|before| before != access) && [Table::Access, Table::Closed, Table::Aliases, Table::Senders, Table::Routes].contains(&access) {
+                if tables.insert(file.to_owned(), access).is_some_and(|before| before != access) && [Table::Access, Table::Closed, Table::Aliases, Table::Identities, Table::Senders, Table::Routes].contains(&access) {
                     found.error(place, format!("{name} reads the table {file} as two kinds of table"));
                 }
             }
@@ -183,6 +194,10 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
     if secret(found, "postfix", name, value, place) {
     } else if let Some(kind) = table_of(name) {
         if place.starts_with("postfix/master.cf") { found.error(place, format!("{name} is set for one service: what an address is renamed to is the same for all")); }
+        // The hosted domains, and before them the one of the senders, which is never in the table.
+        let value = if name == "virtual_alias_domains" {
+            value.strip_prefix(SENDER_DOMAIN).and_then(|rest| rest.strip_prefix(", ")).unwrap_or_else(|| { found.error(place, format!("{name} does not begin with the domain of the senders: {value:?}")); value })
+        } else { value };
         table(found, value, kind);
     } else if name == "virtual_mailbox_domains" {
         // Fixed text: the one domain that is delivered to the store is the internal one, which Mail never hosts.
@@ -192,6 +207,9 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
         if value != "envelope_sender" { found.error(place, format!("{name} is not the envelope sender alone: {value:?}")); }
     } else if name == "header_checks" {
         table(found, value, Table::Headers);
+    } else if name == "nested_header_checks" {
+        // Nothing: the header table is for the message's own headers, never another table for those inside it.
+        if !value.is_empty() { found.error(place, format!("{name} is not empty: {value:?}")); }
     } else if name == "transport_maps" {
         table(found, value, Table::Own);
     } else if name == "smtpd_client_event_limit_exceptions" {
@@ -283,8 +301,8 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
     let hosted: BTreeSet<&str> = files.iter().filter(|(file, _)| tables.get(**file) == Some(&Table::Domains))
         .flat_map(|(_, bytes)| std::str::from_utf8(bytes).unwrap_or("").split('\n')).filter(|line| !line.is_empty()).map(|line| line.split(' ').next().unwrap_or("")).collect();
     let (mut renamed, mut delivered): (BTreeMap<String, String>, BTreeSet<String>) = Default::default();
-    // What each identifier is written as when a message leaves, the senders that have a way out, and the end of every other.
-    let (mut written_as, mut routed, mut ended): (BTreeMap<String, String>, BTreeSet<String>, bool) = Default::default();
+    // What each address is renamed to as a sender, where a return to that goes, what it is written as when a message leaves, the senders that have a way out, and the end of every other.
+    let (mut sent_as, mut returned, mut written_as, mut routed, mut ended): (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>, BTreeSet<String>, bool) = Default::default();
     // The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
     let (mut unowned, mut discarded, mut refused): (Option<String>, bool, BTreeSet<String>) = Default::default();
     for (file, bytes) in files.iter().filter(|(file, _)| !["main.cf", "master.cf"].contains(*file)) {
@@ -293,11 +311,12 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
         if table == Table::Headers {
             // Patterns, not keys: held to the closed text the template writes, so that no setting can reach them.
             let written = lines(bytes, found, &place);
-            if written.is_empty() || written.iter().any(|line| *line != HEADER_CHECK) { found.error(&place, "is not the header table the template writes".into()); }
+            let [address, route] = header_closed();
+            if written != [HEADER_CHECK, address.as_str(), route.as_str()] { found.error(&place, "is not the header table the template writes".into()); }
             continue
         }
         if table == Table::Closed {
-            if lines(bytes, found, &place) != [CLOSED_ADDRESS] { found.error(&place, "is not the table that closes the internal form of an address".into()); }
+            if lines(bytes, found, &place) != CLOSED_ADDRESSES { found.error(&place, "is not the table that closes the internal form of an address".into()); }
             continue
         }
         for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
@@ -328,7 +347,7 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
             };
             let good = match table {
                 Table::Access => {
-                    if Some(value) == CLOSED_ADDRESS.split_once(' ').map(|(_, reply)| reply) { refused.insert(left.to_owned()); }
+                    if Some(value) == CLOSED_ADDRESSES[0].split_once(' ').map(|(_, reply)| reply) { refused.insert(left.to_owned()); }
                     key(left) && reply() && !internal(left)
                 }
                 Table::Domains => domain(left) && value == "hosted" && !internal(left),
@@ -338,6 +357,9 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
                     if good { unowned = Some(left.to_owned()); }
                     good
                 }
+                // A return to a sender: from the one name of a mailbox to the other.
+                Table::Aliases if sender_address(left) => internal_address(value) && returned.insert(left.to_owned(), value.to_owned()).is_none(),
+                Table::Identities => address(left) && !internal(left) && sender_address(value) && sent_as.insert(left.to_owned(), value.to_owned()).is_none(),
                 // An address of a hosted domain, renamed to one mailbox's internal address. No other renaming exists:
                 // none to an address outside, none to a second address, none of a whole domain.
                 Table::Aliases => {
@@ -345,12 +367,12 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
                     if good { renamed.insert(left.to_owned(), value.to_owned()); }
                     good
                 }
-                Table::Senders => internal_address(left) && address(value) && !internal(value) && written_as.insert(left.to_owned(), value.to_owned()).is_none(),
-                Table::Routes if left.strip_prefix('@') == Some(INTERNAL_DOMAIN) => {
+                Table::Senders => sender_address(left) && address(value) && !internal(value) && written_as.insert(left.to_owned(), value.to_owned()).is_none(),
+                Table::Routes if left.strip_prefix('@') == Some(SENDER_DOMAIN) => {
                     found.uses("postfix", "daemon-program", NO_SENDER.1, &format!("{place}:{}", number + 1));
                     value == NO_SENDER.0 && !std::mem::replace(&mut ended, true)
                 }
-                Table::Routes => internal_address(left) && value == "DUNNO" && routed.insert(left.to_owned()),
+                Table::Routes => sender_address(left) && value == "DUNNO" && routed.insert(left.to_owned()),
                 Table::Mailboxes => internal_address(left) && value == "hosted" && delivered.insert(left.to_owned()),
                 _ => key(left) && key(value) && !internal(left) && !internal(value),
             };
@@ -358,10 +380,14 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
         }
     }
     if renamed.values().cloned().collect::<BTreeSet<String>>() != delivered { found.error("postfix", "does not deliver exactly the mailboxes that its addresses are renamed to".into()); }
-    // A sender is the mailbox while the transport holds the message and the address outside: exactly the renaming the
-    // other way round, and no way out for the sender of a mailbox that is gone.
-    if written_as != renamed.iter().map(|(address, internal)| (internal.clone(), address.clone())).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it".into()); }
-    if !ended || routed != delivered { found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers".into()); }
+    // A sender is the mailbox while the transport holds the message and the address outside: the same renaming with the
+    // other domain, back again as the message leaves, a return to the mailbox itself, and no way out for the sender of a
+    // mailbox that is gone. The table that is asked for recipients and headers too holds no name a recipient can have.
+    let sender = |internal: &String| internal.replace(INTERNAL_DOMAIN, SENDER_DOMAIN);
+    if sent_as != renamed.iter().map(|(address, internal)| (address.clone(), sender(internal))).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not hold each sender as the mailbox that its address is renamed to".into()); }
+    if returned != delivered.iter().map(|internal| (sender(internal), internal.clone())).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not return a message to the mailbox that sent it".into()); }
+    if written_as != renamed.iter().map(|(address, internal)| (sender(internal), address.clone())).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it".into()); }
+    if !ended || routed != delivered.iter().map(sender).collect::<BTreeSet<String>>() { found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers".into()); }
     // Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
     // and not refused at RCPT, mail that a sender addressed to it would be lost without a word.
     if unowned.is_some() != discarded || unowned.is_some_and(|address| !refused.contains(&address) || renamed.contains_key(&address)) {
