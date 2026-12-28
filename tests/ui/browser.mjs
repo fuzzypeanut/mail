@@ -203,6 +203,29 @@ try {
   }
   pass('a note to oneself is shown once, Star and Snooze take the copy in Inbox only, and Move to Trash takes the copies in Inbox and in Sent')
 
+  // The star of the opened message, set and removed without leaving it. The conversation isn't loaded again for it.
+  await tab.getByRole('button', {name: /Inbox/}).first().click()
+  const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
+  await (await reveal(tab, 'Rich newsletter')).click()
+  await loaded
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.locator('.mail-message-meta').first().waitFor()
+  let reloads = 0
+  const count = request => { if (request.url().includes('/thread?')) reloads++ }
+  tab.on('request', count)
+  const bar = tab.getByRole('toolbar', {name: 'Conversation actions'})
+  for (const [button, next, flagged] of [['Star', 'Remove star', true], ['Remove star', 'Star', false]]) {
+    const saved = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
+    await bar.getByRole('button', {name: button, exact: true}).click()
+    assert.equal((await saved).postDataJSON().flagged, flagged)
+    assert.ok((await (await saved).response()).ok())
+    await tab.waitForTimeout(1000)
+    assert.equal(await bar.getByRole('button', {name: next, exact: true}).count(), 1, `the button says "${next}" after "${button}"`)
+  }
+  tab.off('request', count)
+  assert.equal(reloads, 0, 'the conversation was not loaded again for a star')
+  pass('the star of the opened message was set and removed without leaving it')
+
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()
   await row(tab, target).click()

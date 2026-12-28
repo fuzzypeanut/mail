@@ -43,8 +43,11 @@
     } catch (e) { errors = {...errors, [id]: explain(e, 'This message could not be loaded.')} }
   }
 
+  // The opened message is replaced when its star changes. Only another message loads another conversation: a reload would
+  // bring back the state from before the change is saved.
+  const seedId = $derived(seed.id)
   $effect(() => {
-    const id = seed.id
+    const id = seedId
     let stale = false
     loadingThread = true
     thread = []
@@ -253,7 +256,8 @@
   // In the conversation, a message has a star if any copy has one.
   const flagged = $derived((shown.find(m => m.id === seed.id) ?? seed).flagged)
   function mark(on: boolean) { thread = thread.map(m => m.id === seed.id ? {...m, flagged: on} : m) }
-  $effect(() => { const on = seed.flagged; untrack(() => mark(on)) })
+  const seedFlagged = $derived(seed.flagged)
+  $effect(() => { const on = seedFlagged; untrack(() => mark(on)) })
   function star() {
     const on = !flagged
     onaction(on ? 'star' : 'unstar', on ? listed : opened)
