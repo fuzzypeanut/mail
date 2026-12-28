@@ -78,7 +78,7 @@ for cache in homes[0].rglob("dovecot.index.cache"): cache.unlink()' "$item" "$ma
   esac
 }
 renumber() { # the queue file of a deferred message gets another identifier: OLD-NEW, in the first installation
-  docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true --read-only -v "${id}_postfix-queue:/volume" "$python" python -I -c '
+  docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add CHOWN --security-opt no-new-privileges:true --read-only -v "${id}_postfix-queue:/volume" "$python" python -I -c '
 import pathlib, re, sys
 old, new = sys.argv[1].split("-")
 assert re.fullmatch("[0-9A-F]+", old) and re.fullmatch("[0-9A-F]+", new)
