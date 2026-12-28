@@ -54,6 +54,9 @@ pub const MAX_ENTRIES: usize = 10_000;
 /// The longest entry before normalization: a 64-character local part, `@` and a 253-character domain, with some room.
 const MAX_ENTRY: usize = 320;
 const MAX_REVISION: i64 = 9_007_199_254_740_991;
+/// The administrative Gateway asks for the server's values beside an organization's with this header, whose only value is
+/// `server` (settings v1, "Inherited server values").
+const INHERITED: &str = "x-fp-include-inherited";
 /// Request IDs are scoped by route as well as by organization and member.
 const PERSONAL: &str = "personal";
 
@@ -365,12 +368,24 @@ fn challenge(secret: Uuid, who: &Actor, revision: i64, values: &Map<String, Valu
     Sha256::digest(bound.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The organization's snapshot with the server's values that apply to it, beside its own (platform PRD 0066 S-14). Every
+/// setting that the server level stores is also declared at the organization level, is not private and is no reference, so
+/// all of them belong here. Not the server's revision, and nothing of another organization.
+fn with_inherited(organization: &Stored, server: &Stored) -> Value {
+    let mut view = organization.snapshot();
+    view["inherited"] = server.snapshot()["values"].take();
+    view
+}
+
 async fn read_upper(app: &App, headers: &HeaderMap, level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
+    let asked = level == Upper::Organization && headers.get(INHERITED).is_some_and(|value| value == "server");
+    // One view of both levels: the values shown together were in effect together.
     let mut tx = consistent(&app.db).await?;
     let current = stored(&mut tx, level, level.scope(&who), "").await?;
+    let server = if asked { Some(stored(&mut tx, Upper::Server, "", "").await?) } else { None };
     tx.commit().await?;
-    ok(current.snapshot())
+    ok(server.map_or_else(|| current.snapshot(), |server| with_inherited(&current, &server)))
 }
 
 pub async fn server(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply { read_upper(&app, &headers, Upper::Server).await }
@@ -953,6 +968,16 @@ mod tests {
         assert_eq!(Stored::default().snapshot(), json!({"revision": 0, "values": {}}));
         assert_eq!(level(Some(&[]), Some(&["example.test"]), Some(30), Some((false, true))).snapshot(), json!({"revision": 1, "values": {
             BLOCKED_SENDERS: [], DOMAINS: ["example.test"], RETENTION: {"max": 30}, NOTIFICATIONS: {"value": false, "locked": true}}}));
+    }
+
+    #[test]
+    fn the_inherited_values_are_the_servers_values_without_its_revision() {
+        let server = Stored { revision: 7, ..level(Some(&["server.test"]), Some(&["example.test"]), Some(30), Some((false, true))) };
+        let organization = level(Some(&["organization.test"]), None, None, None);
+        assert_eq!(with_inherited(&organization, &server), json!({"revision": 1, "values": {BLOCKED_SENDERS: ["organization.test"]}, "inherited": {
+            BLOCKED_SENDERS: ["server.test"], DOMAINS: ["example.test"], RETENTION: {"max": 30}, NOTIFICATIONS: {"value": false, "locked": true}}}));
+        // An empty map says that the server has set nothing.
+        assert_eq!(with_inherited(&organization, &Stored::default())["inherited"], json!({}));
     }
 
     #[test]
