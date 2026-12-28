@@ -420,6 +420,52 @@ async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_be
     }
 }
 
+/// A disabling that depends on an older change of the same mailbox or domain, while another change has the turn at the
+/// engine: the request is answered within its bound as deferred, and it wrote nothing, asked the engine nothing and
+/// left nothing owed. With the turn free the same request holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_disabling_ordered_behind_an_older_change_is_deferred_with_nothing_written_while_the_turn_is_held() {
+    let alone = alone().await;
+    for kind in ["a mailbox disabled", "a domain disabled"] {
+        let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+        let own = organization_alone(&db, "example.test", &alone).await;
+        let engine = Arc::new(agents.engine().confined(&[&own.name]));
+        engine.attach(&db);
+        let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+        let (_, mailbox, _) = hosted(&hosting, &own, "olivia").await;
+        let user = format!("olivia@{}", own.domain);
+        tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+        until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+        let disable = || async { if kind == "a mailbox disabled" { hosting.mailbox_disable(&own.who, mailbox.0).await } else { hosting.domain_disable(&own.who, &own.domain).await } };
+        // The older change of the same mailbox (a restoration) or domain (its key), which Mail committed and did not tell.
+        let older = if kind == "a mailbox disabled" {
+            assert_eq!(disable().await.map(|changed| changed.state), Ok(RevisionState::Active), "{kind}");
+            hosting.breaking(Some(Step::AfterIntent));
+            hosting.mailbox_restore(&own.who, mailbox.0).await
+        } else {
+            hosting.breaking(Some(Step::AfterIntent));
+            hosting.dkim_set(&own.who, &own.domain, None).await
+        };
+        assert_eq!(older, Err(because(Refusal::Unavailable)), "{kind}");
+        hosting.breaking(None);
+
+        let turn = SETTLING.lock().await;
+        let before = (snapshot(&db, &own.name).await, engine.leases().revision);
+        let began = Instant::now();
+        assert_eq!(disable().await, Err(because(Refusal::Deferred)), "{kind}: the answer while another change has the turn");
+        assert!(began.elapsed() >= ORDERED_WAIT && began.elapsed() < ORDERED_WAIT + Duration::from_secs(3), "{kind}: answered after {:?}", began.elapsed());
+        assert_eq!((snapshot(&db, &own.name).await, engine.leases().revision), before, "{kind}: the deferred request wrote something or changed the engine");
+        assert_eq!(engine.leases().withdrawals_owed, 0, "{kind}: the deferred request left a withdrawal owed");
+        drop(turn);
+
+        assert_eq!(disable().await.map(|changed| changed.state), Ok(RevisionState::Active), "{kind}: the same request with the turn free");
+        assert!(!agents.signs_in(&user), "{kind}: the member still signs in");
+        assert!(intents(&db, &own.name).await.iter().all(|intent| intent.2 != "pending"), "{kind}");
+        engine.release_engine();
+    }
+}
+
 /// The database itself refuses the commit of a withdrawal: the transaction is there in full and the last check of it
 /// fails. The caller is told that it failed, nothing stays owed at the engine, every lease is renewed on, and the
 /// member keeps the access. The same request holds once the database takes it.
