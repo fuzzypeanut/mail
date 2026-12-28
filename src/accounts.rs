@@ -253,6 +253,7 @@ fn hosting_refused(refused: crate::hosting::Refused) -> Fault {
             Refusal::Invalid => INVALID,
             Refusal::Disabled => Fault(StatusCode::CONFLICT, "HOSTED_MAILBOX_DISABLED", "This mailbox is disabled."),
             Refusal::Conflict => CONFLICT,
+            Refusal::Deferred => Fault(StatusCode::SERVICE_UNAVAILABLE, "HOSTING_CHANGE_WAITS", "An earlier change of mail hosting is not finished. Nothing was changed. Try again shortly."),
             _ => crate::UNAVAILABLE,
         },
     }
@@ -279,12 +280,17 @@ pub async fn connect_hosted(State(app): State<Arc<App>>, headers: HeaderMap, byt
 
 /// PRD 0093 E-16, for an administrator, admitted like `connect_hosted`: disables a hosted mailbox. The layer commits
 /// the change, stops the account of the mailbox in that commit, and asks the engine to end the access. `state` is
-/// active only when the engine answered that no session is left.
+/// active only when the engine answered that no session is left. A disabling that waits for an older change of the same
+/// mailbox changes nothing, and that wait has no bound of its own: the answer names what ends the access meanwhile.
 pub async fn disable_hosted(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     use crate::hosting::{Admitted, Hosting};
     let who = Admitted::organization(&app, &headers).await?;
     let request: Hosted = body(&headers, &bytes)?;
-    let changed = Hosting::of(&app).mailbox_disable(&who, request.mailbox).await.map_err(hosting_refused)?;
+    let changed = Hosting::of(&app).mailbox_disable(&who, request.mailbox).await.map_err(|refused| match refused {
+        crate::hosting::Refused::Because(crate::engine::Refusal::Deferred) => Fault(StatusCode::SERVICE_UNAVAILABLE, "HOSTING_CHANGE_WAITS",
+            "An earlier change of this mailbox is not finished, so it was not disabled. Try again shortly. To end its access now, revoke its credential: that waits for no other change."),
+        other => hosting_refused(other),
+    })?;
     ok(json!({"mailbox": request.mailbox, "revision": changed.revision, "state": changed.state}))
 }
 
