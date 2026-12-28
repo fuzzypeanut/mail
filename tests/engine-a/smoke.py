@@ -7,7 +7,7 @@ usage: python -I smoke.py [CASE ...]
 """
 import json, os, re, socket, struct, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I leaves the script's directory out
-import dkim
+import dkim, reach
 from client import *
 
 RESOLVER = os.environ["TARGET_RESOLVER"]
@@ -274,19 +274,10 @@ def relay():
 
 @case("nothing-leaves-the-network")
 def nothing_leaves():
-    """From inside the test network: an address outside it cannot be reached, the network's own resolver forwards no
-    name it does not know, and the test resolver refuses every name outside its synthetic zones. (On K3s the client's
-    pod has no resolver but the test resolver.)"""
+    """From inside the test network: the network's own resolver forwards no name it does not know, and the test resolver
+    refuses every name outside its synthetic zones. (On K3s the client's pod has no resolver but the test resolver.)
+    That no address outside it is reached is the case a-listener-outside-is-not-reached."""
     out = {}
-    s = socket.socket(); s.settimeout(5)
-    try:
-        s.connect(("198.51.100.7", 25))   # an address reserved for documentation, outside the test network
-        out["outside_address"] = "connected"
-    except OSError as failure:
-        out["outside_address"] = type(failure).__name__
-    finally:
-        s.close()
-    expect(out["outside_address"] != "connected", "an address outside the test network was reached")
     # Docker's resolver inside the container. A name it forwarded to a resolver outside would come back as
     # "no such name" (3); it answers "server failure" (2) for what it will not forward.
     with open("/etc/resolv.conf") as f:
@@ -305,6 +296,17 @@ def nothing_leaves():
     out["test_resolver_missing_name"] = rcode
     expect(rcode == 3, "the test resolver did not answer 'no such name' inside a zone")
     return out
+
+
+@case("a-listener-outside-is-not-reached")
+def listener_outside():
+    """A listener of this run outside the test network, which a container on an ordinary network reaches before and after
+    this case (beyond.sh), is not reached from inside it."""
+    host, port = os.environ["TARGET_BEYOND"].split(":")
+    ended = reach.leaves(host, int(port))
+    expect(ended != "reached", "a listener outside the test network was reached")
+    expect(not ended.startswith("inconclusive"), ended)
+    return {"outside_listener": ended}
 
 
 @case("forged-mail-is-filed-as-junk")
@@ -654,7 +656,7 @@ def resolver_down():
 
 
 # Cases that need the runner to change the harness first are run by name only.
-BY_NAME_ONLY = {"without-the-filter-mail-is-deferred", "the-filter-lost-inside-a-message-defers-it", "without-the-resolver-mail-is-deferred"}
+BY_NAME_ONLY = {"a-listener-outside-is-not-reached", "without-the-filter-mail-is-deferred", "the-filter-lost-inside-a-message-defers-it", "without-the-resolver-mail-is-deferred"}
 names = sys.argv[1:] or [n for n in CASES if n not in BY_NAME_ONLY]
 unknown = [n for n in names if n not in CASES]
 if unknown: sys.exit("unknown case: " + ", ".join(unknown) + "\nknown: " + ", ".join(CASES))

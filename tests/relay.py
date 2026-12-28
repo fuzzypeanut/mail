@@ -8,13 +8,16 @@ which only reconciliation makes), and the number of SMTP connections. GET /count
 
 Recipients control delays: "slow8-x@example.test" holds that RCPT command for 8 seconds, and "body8-x@example.test"
 holds the message body. "gate-x@example.test" holds that RCPT command for as long as the gate is closed: GET /gate closes
-it and GET /pass opens it, and the session's event "held" says that the command has arrived and waits. A test that must
+it and GET /pass opens it, and the session's event "held" says that the command, or the body of "body8-", has arrived and
+waits. A test that must
 do something while a delivery is under way and before its body uses the gate, because a delay of a fixed length is over
 when the machine is slow. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
 messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
-before the server sees them, and /release/LOGIN ends that. /refuse/LOGIN ends it too, but the relay itself refuses the
+before the server sees them, and /release/LOGIN ends that. The mail server ends a session that says nothing for 30 seconds,
+so a login that waits has no session there: the relay opens a new one when the wait is over, and counts["refusedSmtp"] and
+counts["refusedImap"] count the logins that the server then refused. /refuse/LOGIN ends the wait too, but the relay itself refuses the
 SMTP logins that were waiting. GET /imap/nomove/LOGIN hides the MOVE capability from that user's later IMAP sessions
 until /imap/move/LOGIN, and
 /imap/holdcopy/LOGIN holds their next UID COPY before the server sees it until /imap/releasecopy/LOGIN; the commands
@@ -68,6 +71,34 @@ async def wait_for_release(login):
         counts["held"] = counts.get("held", 0) + 1
         await held[login].wait()
 
+async def connect(port, client_hello=b""):
+    """A session with the mail server, with its greeting read. `client_hello` is said, and its reply read, for a client that has
+    said it on another session."""
+    _, upstream_tls = contexts()
+    reader, writer = await asyncio.open_connection("mail", port, ssl=upstream_tls, server_hostname="mail")
+    await reader.readline()
+    if client_hello:
+        writer.write(client_hello)
+        while (await reader.readline())[3:4] == b"-":
+            pass
+    return reader, writer
+
+def refusal(data, waited):
+    """Counts the server's refusal of a login that had waited here."""
+    if waited["login"]:
+        if refused := re.match(rb"(535 )|\S+ (?:NO|BAD) ", data):
+            name = "refusedSmtp" if refused[1] else "refusedImap"
+            counts[name] = counts.get(name, 0) + 1
+        waited["login"] = False
+    return data
+
+async def waiting(server_reader, server_writer, until):
+    """Waits for `until` before a command goes on, and meanwhile speaks to the mail server, which ends a quiet session."""
+    until = asyncio.ensure_future(until)
+    while not (await asyncio.wait([until], timeout=10))[0]:
+        server_writer.write(b"NOOP\r\n")
+        await server_reader.readline()
+
 async def pipe_server_to_client(reader, writer, gate, rewrite=lambda data: data):
     while data := await reader.read(65536):
         if gate.is_set():
@@ -80,6 +111,7 @@ async def handle(client_reader, client_writer):
     _, upstream_tls = contexts()
     server_reader, server_writer = await asyncio.open_connection("mail", 3465, ssl=upstream_tls, server_hostname="mail")
     gate = asyncio.Event()
+    waited = {"login": False}
     downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate))
     in_data = False
     tail = b""
@@ -89,12 +121,24 @@ async def handle(client_reader, client_writer):
             events_of.append(event)
             events.append([time.time(), sender, event])
     events_of = []
+    async def held_back(until):
+        nonlocal downstream
+        downstream.cancel()
+        await asyncio.wait([downstream])
+        await waiting(server_reader, server_writer, until)
+        downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate))
     try:
         while data := await client_reader.read(65536):
             if not in_data:
                 if found := re.match(rb"AUTH PLAIN (\S+)", data, re.I):
                     login = base64.b64decode(found[1]).split(b"\0")[1].decode()
-                    await wait_for_release(login)
+                    if login in held:
+                        downstream.cancel()
+                        server_writer.transport.abort()
+                        await wait_for_release(login)
+                        server_reader, server_writer = await connect(3465, b"EHLO relay\r\n")
+                        waited["login"] = True
+                        downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate, lambda data: refusal(data, waited)))
                     if login in refusing:
                         refusing.discard(login)
                         client_writer.write(b"535 5.7.8 Refused\r\n")
@@ -104,16 +148,17 @@ async def handle(client_reader, client_writer):
                     sender = found[1].decode()
                     note("start")
                 if found := re.search(rb"RCPT TO:<slow(\d+)-", data, re.I):
-                    await asyncio.sleep(int(found[1]))
+                    await held_back(asyncio.sleep(int(found[1])))
                 if re.search(rb"RCPT TO:<gate-", data, re.I):
                     note("held")
-                    await passing.wait()
+                    await held_back(passing.wait())
                 if found := re.search(rb"RCPT TO:<body(\d+)-", data, re.I):
                     hold_body = int(found[1])
                 sink = sink or b"RCPT TO:<SINK-" in data.upper()
                 if data.upper().startswith(b"QUIT"):
                     note("end")
             elif hold_body:
+                note("held")
                 await asyncio.sleep(hold_body)
                 hold_body = 0
             if in_data and b"\r\n.\r\n" in tail[-4:] + data:
@@ -170,10 +215,14 @@ async def handle_imap(client_reader, client_writer):
                 counts[user]["revalidated"] = counts[user].get("revalidated", 0) + 1
                 data = data.replace(found[0], b"[UIDVALIDITY %d]" % (int(found[1]) + 1000))
             return data
-        downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event(), rewrite))
+        waited = {"login": False}
+        def pipe():
+            task = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, asyncio.Event(), lambda data: rewrite(refusal(data, waited))))
+            task.add_done_callback(lambda ended: ended.cancelled() or client_writer.close())
+            return task
         # When the server has ended the connection, for example after LOGOUT, the client's side ends too. Otherwise the
         # client waits for the end until its own time limit, and every synchronization through the relay lasts that long.
-        downstream.add_done_callback(lambda _: client_writer.close())
+        downstream = pipe()
         user, partial = None, b""
         while data := await client_reader.read(65536):
             # Only complete lines go on to the server: a client may send a command in several pieces, such as its tag
@@ -217,7 +266,14 @@ async def handle_imap(client_reader, client_writer):
                     counts.setdefault(user, dict(logins=0, lookups=0))["logins"] += 1
                     session["nomove"] = user in nomove
                     session["nouidplus"] = user in no_uidplus
-                    await wait_for_release(user)
+                    if user in held:
+                        downstream.cancel()
+                        server_writer.transport.abort()
+                        await wait_for_release(user)
+                        server_reader, server_writer = await connect(3993)
+                        writers.append(server_writer)
+                        waited["login"] = True
+                        downstream = pipe()
                     if not imap_open.is_set():
                         counts["stalled"] = counts.get("stalled", 0) + 1
                         await imap_open.wait()

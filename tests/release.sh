@@ -47,31 +47,10 @@ for version in 1.0.0 0.3.0 1.0.0-rc.1 1.0.0-dev.1 2.0.0-dev.1; do
 done
 echo 'PASS the AMD64 scope is refused for a version that is not a pre-1.0 development release'
 
-# The real release (a v* tag) against the rehearsal. `publishable` is the publish job's first step, before any key or
-# registry credential exists, and stage repeats the check before it looks for a key: FP_RELEASE_KEYS names nothing here.
+# stage checks the version before it looks for a key: FP_RELEASE_KEYS names nothing here.
 export FP_RELEASE_KEYS=$work/no-keys
 rehearsal='is a rehearsal version'
-# tag STATUS EXPECTED [NAME=VALUE...] -- TAG: publishable must end with STATUS and print EXPECTED.
-tag() {
-    local wanted=$1 expected=$2 status=0 settings=()
-    shift 2
-    while [[ "$1" != -- ]]; do settings+=("$1"); shift; done
-    env "${settings[@]}" bash tools/release.sh publishable "$2" >"$work/log" 2>&1 || status=$?
-    { [[ $wanted == 0 ]] && [[ $status == 0 && "$(cat "$work/log")" == "$expected" ]]; } ||
-        { [[ $wanted != 0 ]] && [[ $status != 0 ]] && grep -qF -- "$expected" "$work/log"; } ||
-        { cat "$work/log"; echo "FAIL publishable $2 (${settings[*]}): expected status $wanted and '$expected'"; exit 1; }
-}
 loopback=(FP_RELEASE_REHEARSAL=1 FP_PLAIN_HTTP=1 FP_PUSH_REPOSITORY=localhost:1/fuzzypeanut/mail)
-tag 1 "$rehearsal" FP_RELEASE_ARCHITECTURES=amd64 -- v1.0.0-dryrun.7
-tag 1 "$rehearsal" -- v1.0.0-dryrun.7
-tag 1 "$rehearsal" FP_RELEASE_ARCHITECTURES=amd64 -- v0.3.0-dryrun.7
-tag 1 'a rehearsal publishes nothing' FP_RELEASE_ARCHITECTURES=amd64 "${loopback[@]}" -- v1.0.0-dryrun.7
-tag 1 'a rehearsal publishes nothing' FP_RELEASE_ARCHITECTURES=amd64 FP_RELEASE_REHEARSAL=1 -- v0.3.0-dev.7
-tag 1 'not a pre-1.0 development release' FP_RELEASE_ARCHITECTURES=amd64 -- v1.0.0
-tag 1 'Usage: release.sh publishable TAG' FP_RELEASE_ARCHITECTURES=amd64 -- 0.3.0-dev.7
-tag 0 0.3.0-dev.7 FP_RELEASE_ARCHITECTURES=amd64 -- v0.3.0-dev.7
-tag 0 1.0.0 -- v1.0.0
-echo 'PASS the tag v1.0.0-dryrun.7 is not publishable; v0.3.0-dev.7 is, with the AMD64 scope'
 refused "$rehearsal" FP_RELEASE_ARCHITECTURES=amd64 -- stage "$work/amd64" 1.0.0-dryrun.7 1
 refused "$rehearsal" -- stage "$work/both" 1.0.0-dryrun.7 1
 refused "$rehearsal" FP_RELEASE_ARCHITECTURES=amd64 -- stage "$work/amd64" 1.0.1-dryrun.1 1
@@ -87,10 +66,14 @@ refused 'FP_RELEASE_KEYS has no publisher.key' FP_RELEASE_ARCHITECTURES=amd64 --
 refused 'FP_RELEASE_KEYS has no publisher.key' FP_RELEASE_ARCHITECTURES=amd64 "${loopback[@]}" -- stage "$work/amd64" 1.0.0-dryrun.7 1
 refused 'not a pre-1.0 development release' FP_RELEASE_ARCHITECTURES=amd64 "${loopback[@]}" -- stage "$work/amd64" 0.3.0-dev.7 1
 echo 'PASS stage accepts 0.3.0-dev.7 for a release and 1.0.0-dryrun.7 only in the loopback rehearsal'
+refused 'This repository publishes nothing' FP_RELEASE_KEYS="$work/keys" FP_RELEASE_ARCHITECTURES=amd64 -- stage "$work/amd64" 0.3.0-dev.7 1
+refused 'This repository publishes nothing' FP_RELEASE_KEYS="$work/keys" FP_RELEASE_ARCHITECTURES=amd64 \
+    FP_PUSH_REPOSITORY=ghcr.io/fuzzypeanut/mail -- stage "$work/amd64" 0.3.0-dev.7 1
+echo 'PASS stage pushes only to a registry on localhost'
 
 # The hosting engine gate (PRD 0093 E-26, E-34). The engine image lock holds test-built entries and the licence review
 # is not approved, so the gate is closed: a release goes on only while no release file, installation document or
-# release output names an image of a hosting engine. publishable and stage ask before a key is read.
+# release output names an image of a hosting engine. stage asks before a key is read.
 bash tools/release.sh engine-gate >"$work/log" 2>&1 || { cat "$work/log"; echo 'FAIL the engine gate refuses the repository as it is'; exit 1; }
 grep -q '^==> GATE closed: no release may carry Engine A' "$work/log" || { cat "$work/log"; echo 'FAIL the engine gate is not closed'; exit 1; }
 mkdir -p "$work/output/package"
@@ -150,11 +133,11 @@ with tarfile.open("/out/amd64.oci.tar", "w") as archive:
     echo '{}' >"$1/amd64.vulnerabilities.json"
     tar -cf "$1/amd64.notices.tar" -C "$1" amd64.vulnerabilities.json
 }
-# staged DIRECTORY: release.sh stage on that image, for a registry that does not exist. Nothing may be asked of it.
+# staged DIRECTORY: release.sh stage on that image, for a registry on localhost that does not run. Nothing may be asked of it.
 staged() {
     rm -rf "$work/staged"; status=0
     mkdir -p "$work/gate-keys"; echo 'placeholder, not a key' | tee "$work/gate-keys/publisher.key" >"$work/gate-keys/index.key"
-    FP_RELEASE_KEYS=$work/gate-keys FP_RELEASE_ARCHITECTURES=amd64 FP_PUSH_REPOSITORY=registry.invalid/mail \
+    FP_RELEASE_KEYS=$work/gate-keys FP_RELEASE_ARCHITECTURES=amd64 FP_PUSH_REPOSITORY=localhost:1/fuzzypeanut/mail \
         bash tools/release.sh stage "$1" 0.0.1-dev.1 1 "$work/staged" >"$work/log" 2>&1 || status=$?
 }
 not_copied() {
@@ -192,22 +175,22 @@ blob=$(ls "$work/layout/blobs/sha256" | head -1); echo changed >>"$work/layout/b
 gate_refused 'does not have the digest it is named by' bash tools/release.sh engine-gate "$work/layout"
 echo 'PASS stage reads the assembled image by its content before anything is copied: an engine image named in a file of a gzip or plain layer, and a layer that cannot be unpacked, stop it with nothing asked of a registry; an image that names none passes the gate; a reference in an attached report or notice archive and a blob that is not what its name says are refused'
 # A copy of what the gate reads, in which an installation document, the workflow or the packager names an engine image
-# or builds the agent's stage: the first step of a real release and stage both stop there. No key exists here.
+# or builds the agent's stage: the gate alone and stage both stop there. No key exists here.
 copy() {
     rm -rf "$work/tree" && mkdir -p "$work/tree/prds" "$work/tree/src/bin" "$work/tree/src/engine/a/agent"
-    cp -r tools parity deploy compat .github .claude "$work/tree/"
+    cp -r tools parity deploy compat .github "$work/tree/"
     cp README.md CONTRIBUTING.md SECURITY.md LICENSE NOTICE THIRD_PARTY_LICENSES.md package.py Dockerfile Web.Dockerfile Cargo.toml Cargo.lock ./*.openapi.json "$work/tree/"
     cp prds/0093-engine-a-licence-review.md "$work/tree/prds/"
     cp src/bin/fp-mail-engine-agent.rs "$work/tree/src/bin/"; cp src/engine/a/wire.rs "$work/tree/src/engine/a/"; cp src/engine/a/agent/main.rs "$work/tree/src/engine/a/agent/"
     rm -rf "$work/tree/tools/engine/__pycache__"
 }
 copy
-FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7 >"$work/log" 2>&1 && [[ "$(cat "$work/log")" == 0.3.0-dev.7 ]] ||
-    { cat "$work/log"; echo 'FAIL the unchanged copy is not publishable'; exit 1; }
+bash "$work/tree/tools/release.sh" engine-gate >"$work/log" 2>&1 ||
+    { cat "$work/log"; echo 'FAIL the gate refuses the unchanged copy'; exit 1; }
 while IFS='|' read -r file text message; do
     copy
     printf '%s\n' "$text" >>"$work/tree/$file"
-    gate_refused "$message" env FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7
+    gate_refused "$message" bash "$work/tree/tools/release.sh" engine-gate
     gate_refused "$message" env FP_RELEASE_ARCHITECTURES=amd64 FP_RELEASE_KEYS="$work/no-keys" bash "$work/tree/tools/release.sh" stage "$work/amd64" 0.3.0-dev.7 1 "$work/gated"
     [[ ! -e "$work/gated" ]] || { echo 'FAIL a release refused by the engine gate wrote output'; exit 1; }
 done <<CASES
@@ -220,8 +203,8 @@ tools/release.sh|# docker pull registry.example.test/${engine_image%%:*}|tools/r
 CASES
 copy
 rm "$work/tree/SECURITY.md"
-gate_refused 'SECURITY.md is not there to be read' env FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7
+gate_refused 'SECURITY.md is not there to be read' bash "$work/tree/tools/release.sh" engine-gate
 copy
 sed -i 's/This directory is not an installation instruction and is part of no release\./Install Engine A as follows./' "$work/tree/deploy/engine-a/README.md"
-gate_refused 'does not say' env FP_RELEASE_ARCHITECTURES=amd64 bash "$work/tree/tools/release.sh" publishable v0.3.0-dev.7
-echo 'PASS while the engine gate is closed a release is refused at its first step, before any key, when an installation document, the packager, the workflow or the release script names an engine image, the engine definitions or the agent stage, when a release file is missing, and when the engine document no longer says that it is no installation instruction (PRD 0093 E-26, E-34)'
+gate_refused 'does not say' bash "$work/tree/tools/release.sh" engine-gate
+echo 'PASS while the engine gate is closed stage is refused before any key, and the gate alone refuses, when an installation document, the packager, the workflow or the release script names an engine image, the engine definitions or the agent stage, when a release file is missing, and when the engine document no longer says that it is no installation instruction (PRD 0093 E-26, E-34)'
