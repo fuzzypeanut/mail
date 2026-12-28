@@ -155,9 +155,12 @@ cp "$state/secrets/control-ca/ca.pem" "$state/k3s-run/keys/control-ca/"
 cp "$accounts" "$state/k3s-run/accounts.txt"
 cp "$senders" "$state/k3s-run/senders.txt"
 note "HOST before the K3s node starts: $(host_state)"
+# K3s runs its cloud controller in the server's process and stops the whole server when that controller fails. On a
+# hosted runner it asked for a ConfigMap before the role that lets it had been written, and the node stopped seconds
+# after it was ready. Nothing here uses it.
 docker run -d --privileged --name "$node" --network "$net" --ip "$node_address" --tmpfs /run --tmpfs /var/run \
   -v "$state/k3s/registries.yaml:/etc/rancher/k3s/registries.yaml:ro" "${mounts[@]}" -v "$here:/engine-test/harness:ro" -v "$state/k3s-run:/engine-test/run" "$k3s_image" server \
-  --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage ${ENGINE_A_K3S_KUBELET:+"--kubelet-arg=$ENGINE_A_K3S_KUBELET"} \
+  --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage --disable-cloud-controller ${ENGINE_A_K3S_KUBELET:+"--kubelet-arg=$ENGINE_A_K3S_KUBELET"} \
   --node-ip "$node_address" --advertise-address "$node_address" --flannel-iface eth0 --pause-image "$pause" >/dev/null
 for _ in $(seq 90); do
   node_runs || fail "the K3s node's container stopped before the node was ready"
