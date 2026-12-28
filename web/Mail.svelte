@@ -243,8 +243,8 @@
   } : undefined)
 
   // ---- Message operations ----
-  async function flags(ids: string[], change: Record<string, unknown>, message?: string) {
-    if (!ids.length) return
+  async function flags(ids: string[], change: Record<string, unknown>, message?: string): Promise<boolean> {
+    if (!ids.length) return true
     const before = items
     items = items.map(i => ids.includes(i.id) ? {...i, ...('seen' in change ? {seen: change.seen as boolean} : {}),
       ...('flagged' in change ? {flagged: change.flagged as boolean} : {})} : i)
@@ -253,7 +253,17 @@
       if (message) notice(message)
       void refreshAccounts()
       if ('snoozeUntil' in change || 'addLabel' in change || 'removeLabel' in change) void refreshList()
-    } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')) }
+      return true
+    } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')); return false }
+  }
+
+  /** Star or unstar messages. If that cannot be saved, the opened message goes back to what it was. */
+  async function star(ids: string[], on: boolean): Promise<boolean> {
+    const before = opened && ids.includes(opened.id) ? opened : undefined
+    if (before) opened = {...before, flagged: on}
+    const saved = await flags(ids, {flagged: on})
+    if (!saved && before && opened?.id === before.id) opened = {...opened, flagged: before.flagged}
+    return saved
   }
 
   function removeFromList(ids: string[]) {
@@ -303,7 +313,7 @@
     void move(ids, {role: 'trash'}, shown === 1 ? 'Moved to Trash.' : `${shown} messages moved to Trash.`)
   }
 
-  function action(kind: string, ids: string[], about?: {shown: number; elsewhere: Copy[]}) {
+  function action(kind: string, ids: string[], about?: {shown: number; elsewhere: Copy[]}): void | Promise<boolean> {
     if (!ids.length) return
     // Read-only shared mailboxes cannot be organized.
     const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? opened
@@ -316,8 +326,8 @@
       case 'delete': dialog = {kind: 'confirm-delete', ids}; break
       case 'unread': void flags(ids, {seen: false}); opened = undefined; break
       case 'read': void flags(ids, {seen: true}); break
-      case 'star': void flags(ids, {flagged: true}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: true}; break
-      case 'unstar': void flags(ids, {flagged: false}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: false}; break
+      case 'star': return star(ids, true)
+      case 'unstar': return star(ids, false)
       case 'move': dialogValue = ''; dialog = {kind: 'move', ids, note: staying(about?.elsewhere ?? [])}; break
       case 'snooze': dialogValue = ''; dialog = {kind: 'snooze', ids}; break
       case 'label': dialogValue = ''; dialog = {kind: 'label', ids}; break

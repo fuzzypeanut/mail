@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {untrack} from 'svelte'
+  import {tick, untrack} from 'svelte'
   import Icon from './Icon.svelte'
   import MessageBody from './MessageBody.svelte'
   import FilesPicker, {type Destination} from './FilesPicker.svelte'
@@ -17,7 +17,7 @@
     onentry: (entry: string) => void
     onread: (ids: string[]) => void
     onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
-    onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[], about?: {shown: number; elsewhere: Copy[]}) => void
+    onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[], about?: {shown: number; elsewhere: Copy[]}) => void | Promise<boolean>
     onback: () => void; onmailto: (address: string) => void; onnotice: (text: string) => void
   } = $props()
 
@@ -59,6 +59,7 @@
         const result = await api.get<{items: Summary[]}>('/thread', {id})
         if (stale) return
         thread = result.items
+        starLoaded()
         // Expand the opened message and any unread messages in the conversation.
         expanded = new Set([id, ...result.items.filter(m => !m.seen).map(m => m.id)])
       } catch { if (!stale) thread = [seed] }
@@ -256,13 +257,35 @@
   })
   // In the conversation, a message has a star if any copy has one.
   const flagged = $derived((shown.find(m => m.id === seed.id) ?? seed).flagged)
-  function mark(on: boolean) { thread = thread.map(m => m.id === seed.id ? {...m, flagged: on} : m) }
+  function mark(on: boolean) { changed = on; thread = thread.map(m => m.id === seed.id ? {...m, flagged: on} : m) }
+  // What was chosen here, which counts more than an answer that was asked for before it, and what the server has: a star
+  // that could not be saved goes back to that.
+  let changed: boolean | undefined
+  let saved = false, savedTurn = 0, turns = 0, pending = 0
   const seedFlagged = $derived(seed.flagged)
-  $effect(() => { const on = seedFlagged; untrack(() => mark(on)) })
-  function star() {
-    const on = !flagged
-    onaction(on ? 'star' : 'unstar', on ? listed : opened)
+  let known = untrack(() => seed.flagged)
+  // Changed with the keyboard, or put back after an error there.
+  $effect(() => { const on = seedFlagged; if (on !== known) { known = on; if (!pending) untrack(() => mark(on)) } })
+  async function setStar(on: boolean) {
+    const turn = ++turns
+    if (!pending++) saved = flagged
+    const result = onaction(on ? 'star' : 'unstar', on ? listed : opened)
     mark(on)
+    if (await result && turn > savedTurn) { saved = on; savedTurn = turn }
+    await tick()
+    if (--pending || flagged === saved) return
+    mark(saved)
+    if (!savedTurn) changed = undefined
+  }
+  function star() { void setStar(!flagged) }
+  /** The conversation has arrived: keep a star that was changed while it was loading. */
+  function starLoaded() {
+    if (changed === undefined) return
+    const on = changed
+    if (!savedTurn) saved = flagged
+    mark(on)
+    // The other copies were not known yet when the star was removed.
+    if (!on && opened.length > 1) void setStar(false)
   }
   const about = $derived({shown: shown.length, elsewhere: shown.flatMap(m => m.copies ?? [])})
   const last = $derived(thread.at(-1) ?? seed)

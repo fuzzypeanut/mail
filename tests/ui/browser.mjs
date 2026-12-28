@@ -178,6 +178,22 @@ try {
   await starred.first().waitFor()
   assert.equal(await starred.count(), 1, 'the note is under Starred once')
   await (await starredFromSent('Remove star')).waitFor({state: 'detached'})
+  const bar = tab.getByRole('toolbar', {name: 'Conversation actions'})
+  const threads = '**/api/v1/plugins/org.fuzzypeanut.mail/thread?*', flagging = '**/api/v1/plugins/org.fuzzypeanut.mail/messages/flags'
+  const nextFlags = () => tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.request().postDataJSON().flagged !== undefined)
+  // A change that is not saved goes back, in the reader and in the list, with a notice.
+  const unsaved = async () => {
+    await tab.route(flagging, route => route.request().postDataJSON().flagged === undefined ? route.continue() : route.fulfill({status: 503, body: ''}))
+    const failed = nextFlags()
+    const button = bar.locator('button[aria-pressed]'), before = await button.getAttribute('aria-label')
+    await button.click()
+    assert.equal((await failed).status(), 503)
+    await tab.locator('.mail-toast', {hasText: 'The change could not be saved on the server.'}).waitFor()
+    await bar.getByRole('button', {name: before, exact: true}).waitFor()
+    await tab.waitForTimeout(500)
+    assert.equal(await button.getAttribute('aria-label'), before, 'a star that was not saved goes back')
+    await tab.unroute(flagging)
+  }
   // A star on the other copy only: the conversation shows it, whichever copy is opened, and the first click removes it.
   for (const [starredIn, openedIn] of [[/^Sent/, /^Inbox/], [/^Inbox/, /^Sent/]]) {
     await place(starredIn)
@@ -188,7 +204,9 @@ try {
     const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
     await (await reveal(tab, 'Browser note to self')).click()
     await loaded
-    const actions = tab.getByRole('toolbar', {name: 'Conversation actions'})
+    const actions = bar
+    await actions.getByRole('button', {name: 'Remove star', exact: true}).waitFor()
+    await unsaved()
     const removed = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
     await actions.getByRole('button', {name: 'Remove star', exact: true}).click()
     const request = (await removed).postDataJSON()
@@ -248,7 +266,6 @@ try {
   let reloads = 0
   const count = request => { if (request.url().includes('/thread?')) reloads++ }
   tab.on('request', count)
-  const bar = tab.getByRole('toolbar', {name: 'Conversation actions'})
   for (const [button, next, flagged] of [['Star', 'Remove star', true], ['Remove star', 'Star', false]]) {
     const saved = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
     await bar.getByRole('button', {name: button, exact: true}).click()
@@ -260,6 +277,32 @@ try {
   tab.off('request', count)
   assert.equal(reloads, 0, 'the conversation was not loaded again for a star')
   pass('the star of the opened message was set and removed without leaving it')
+  // Set while the conversation is still loading: the older answer does not take it back.
+  await tab.getByRole('button', {name: /Inbox/}).first().click()
+  let answer
+  const answered = new Promise(resolve => { answer = resolve })
+  await tab.route(threads, async route => { const response = await route.fetch(); await answered; await route.fulfill({response}) })
+  const asked = tab.waitForRequest(request => request.url().includes('/thread?'))
+  await (await reveal(tab, 'Rich newsletter')).click()
+  await asked
+  await tab.waitForTimeout(1000)
+  const early = nextFlags()
+  await bar.getByRole('button', {name: 'Star', exact: true}).click()
+  assert.ok((await early).ok())
+  const late = tab.waitForResponse(response => response.url().includes('/thread?'))
+  answer()
+  await late
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.waitForTimeout(1000)
+  assert.equal(await bar.getByRole('button', {name: 'Remove star', exact: true}).count(), 1, 'a star set during loading is still shown')
+  await tab.unroute(threads)
+  await unsaved()
+  const taken = nextFlags()
+  await bar.getByRole('button', {name: 'Remove star', exact: true}).click()
+  assert.ok((await taken).ok())
+  await unsaved()
+  await (await reveal(tab, 'Rich newsletter')).getByRole('button', {name: 'Star', exact: true}).waitFor()
+  pass('a star set while the conversation loads stays, and one that could not be saved goes back')
 
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()

@@ -439,7 +439,12 @@ pub async fn move_messages(State(app): State<Arc<App>>, headers: HeaderMap, byte
         return Err(Fault(StatusCode::BAD_REQUEST, "NO_DESTINATION", "This account has no matching folder."));
     }
     let present = present(&app, &movable, &targets).await?;
-    let movable: Vec<Located> = movable.into_iter().filter(|l| !present.contains(&l.id)).collect();
+    let (staying, movable): (Vec<Located>, Vec<Located>) = movable.into_iter().partition(|l| present.contains(&l.id));
+    if !staying.is_empty() {
+        // The copy in the destination can be gone from the server already. Look at once, so that it does not stand in the way for long.
+        sqlx::query("UPDATE account SET sync_requested=true WHERE id = ANY($1)").bind(staying.iter().map(|l| l.account_id).collect::<Vec<_>>()).execute(&app.db).await?;
+        app.wake.notify_waiters();
+    }
     let done = per_folder(&app, &who, &movable, Operation::Move(&targets)).await?;
     sqlx::query("DELETE FROM message WHERE id = ANY($1)").bind(&done).execute(&app.db).await?;
     ok(json!({"moved": done, "present": present}))

@@ -515,6 +515,22 @@ def conversation_copies(account, note):
     for target in (dict(role="archive"), dict(folder=boxes["archive"])):
         assert api("POST", "/messages/move", dict(ids=here, **target)) == {"moved": [], "present": here}
     assert (at_server("INBOX"), at_server("Archive"), at_server("Sent")) == (1, 1, 1)
+    # The copy in Archive is gone from the server, and Mail does not know it yet. The refused move makes it look at once, not at the
+    # next regular time, a minute after the last one.
+    settled(account)
+    connection = imap_login("alice")
+    connection.select("Archive")
+    for uid in connection.uid("SEARCH", "SUBJECT", f'"{subject}"')[1][0].split():
+        connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+    connection.expunge()
+    connection.logout()
+    assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": [], "present": here}
+    wait(lambda: not [i for i in all_pages({"folder": boxes["archive"]}) if i["subject"] == subject], "the synchronization after a refused move", 30)
+    assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": here, "present": []}
+    settled(account)
+    archived = in_folder(subject, "archive", 1)
+    appended("INBOX")
+    here = in_folder(subject, "inbox", 1)
     # To Trash go all of them, also one after the other.
     for copy in (here, archived, sent):
         assert api("POST", "/messages/move", dict(ids=copy, role="trash")) == {"moved": copy, "present": []}
