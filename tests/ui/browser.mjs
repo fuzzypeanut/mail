@@ -183,12 +183,15 @@ try {
   const nextFlags = () => tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.request().postDataJSON().flagged !== undefined)
   // A change that is not saved goes back, in the reader and in the list, with a notice.
   const unsaved = async () => {
+    const notice = tab.locator('.mail-toast', {hasText: 'The change could not be saved on the server.'})
+    // The notice of an earlier failure goes first, so that this one has to show its own.
+    await notice.waitFor({state: 'detached'})
     await tab.route(flagging, route => route.request().postDataJSON().flagged === undefined ? route.continue() : route.fulfill({status: 503, body: ''}))
     const failed = nextFlags()
     const button = bar.locator('button[aria-pressed]'), before = await button.getAttribute('aria-label')
     await button.click()
     assert.equal((await failed).status(), 503)
-    await tab.locator('.mail-toast', {hasText: 'The change could not be saved on the server.'}).waitFor()
+    await notice.waitFor()
     await bar.getByRole('button', {name: before, exact: true}).waitFor()
     await tab.waitForTimeout(500)
     assert.equal(await button.getAttribute('aria-label'), before, 'a star that was not saved goes back')
