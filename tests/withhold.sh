@@ -4,7 +4,9 @@
 #
 #   run_withheld RAW COMMAND... runs COMMAND with its whole output in the private file RAW, then prints it without the
 #                               invitation. Returns COMMAND's status, or 1 if the output could not be cleaned or if a
-#                               successful COMMAND left no invitation to look for.
+#                               successful COMMAND left no invitation to look for. After FP_WITHHOLD_SECONDS (default
+#                               3600) it stops COMMAND, prints what there is and returns 124: a CI job that reaches its
+#                               own limit is ended at once and would leave no trace of a COMMAND that hangs.
 #   withhold FILE               prints FILE without the invitation, or fails and prints nothing of it
 withhold() {
     local file=$1 invitation=$FP_HOME/runtime/credentials/enrollment-invitation secret script shown=0
@@ -30,12 +32,27 @@ withhold() {
     cat -- "$file.cleaned"
 }
 run_withheld() {
-    local raw=$1 status=0
+    local raw=$1 status=0 limit=${FP_WITHHOLD_SECONDS:-3600} started=$SECONDS command
     shift
     echo 'The output follows when the command has ended.'
     rm -f -- "$raw"
     (umask 077; : >"$raw") || return 1
-    ("$@") >"$raw" 2>&1 || status=$?
+    # Job control gives COMMAND, which may be a function, a process group of its own, so that all of it can be stopped.
+    set -m
+    ("$@") >"$raw" 2>&1 &
+    command=$!
+    set +m
+    while kill -0 "$command" 2>/dev/null && (( SECONDS - started < limit )); do sleep 0.2; done
+    if kill -0 "$command" 2>/dev/null; then
+        echo "The command did not end within $limit seconds; it is stopped." >&2
+        kill -TERM -- "-$command" 2>/dev/null || true
+        for _ in $(seq 1 50); do kill -0 -- "-$command" 2>/dev/null || break; sleep 0.2; done
+        kill -KILL -- "-$command" 2>/dev/null || true
+        wait "$command" 2>/dev/null || true
+        status=124
+    else
+        wait "$command" || status=$?
+    fi
     if [[ $status == 0 && ! -s "$FP_HOME/runtime/credentials/enrollment-invitation" ]]; then
         echo 'There is no invitation to look for in the output; it is withheld.' >&2
         return 1

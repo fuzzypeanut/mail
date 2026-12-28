@@ -23,6 +23,9 @@ wrapped_failing() { wrapped; return 3; }
 failing() { decorated; echo 'If it expires'; return 3; }
 early() { printf 'code: %s.\nx%sx\nIf it expires\n' "$token" "$token"; printf '%s\n' "$token" >&2; return 3; }
 silent() { printf 'code: %s.\nIf it expires\n' "$token"; }
+# Hang with a child process, before and after there is an invitation; the second one also ignores the request to stop.
+hanging() { decorated; echo $BASHPID >"$work/pid"; sleep 300; echo never; }
+hanging_early() { printf 'code: %s.\nIf it expires\n' "$token"; echo $BASHPID >"$work/pid"; trap '' TERM; sleep 300; echo never; }
 strange() { printf 'two\nlines %s' "$token" >"$invitation"; printf 'code: %s.\nIf it expires\n' "$token"; }
 
 # expect STATUS PRINTED COMMAND: PRINTED says whether the cleaned output must be there.
@@ -44,9 +47,15 @@ expect 1 withheld wrapped
 expect 3 withheld wrapped_failing
 expect 1 withheld silent
 expect 1 withheld strange
+for command in hanging hanging_early; do
+    FP_WITHHOLD_SECONDS=2 expect 124 printed "$command"
+    ! grep -q never "$work/raw" || { echo "$command: the command went on" >&2; exit 1; }
+    ! kill -0 -- "-$(<"$work/pid")" 2>/dev/null || { echo "$command: a process is still running" >&2; exit 1; }
+    grep -q 'did not end within 2 seconds' "$work/err"
+done
 # As the drivers call it: errexit stops them at a failed installation.
 if bash -c 'set -euo pipefail; source ./withhold.sh; run_withheld "$1" false; echo continued' _ "$work/raw" >"$work/out" 2>&1; then
     echo 'a failed installation went on' >&2; exit 1
 fi
 ! grep -q continued "$work/out" || { echo 'a failed installation went on' >&2; exit 1; }
-echo 'PASS an invitation is removed from the output before anything is printed, and a failed command still fails'
+echo 'PASS an invitation is removed from the output before anything is printed, a failed command still fails and one that hangs is stopped'
