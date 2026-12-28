@@ -74,12 +74,21 @@ class Engine:
         self.link = self.revise.Link(keys, PROGRAMS)
         self.settings, self.work = json.loads(pathlib.Path(settings).read_text()), pathlib.Path(work)
         self.number, self.lock, self.secrets = 0, threading.Lock(), {}
+        self.torn = None   # why it is not known what the programs run, once a switch did not reach all of them
 
     def mailboxes(self):
         return [mailbox for organization in self.settings["organizations"] for mailbox in organization["mailboxes"]]
 
+    def whole(self):
+        """The settings are those in force in all three programs. After a switch that did not reach all of them nobody can say
+        so of the old settings or the new, and nothing is answered any more: the run is over (review of pull request 93)."""
+        if self.torn:
+            raise RuntimeError("the programs do not run one revision: " + self.torn)
+
     def put(self, settings):
-        """These settings in force in all three programs, or an error and the settings of before."""
+        """These settings in force in all three programs, or an error. If no program was asked to switch, the settings of
+        before are in force; if one was, see whole."""
+        self.whole()
         began, number = time.monotonic(), self.number + 1
         directory = self.work / ("revision-%d" % number)
         render(settings, directory)
@@ -91,12 +100,14 @@ class Engine:
             answer = self.link.ask(program, {"verb": "stage", "revision": number, "hash": name, "part": self.revise.digest(parts[program]), "files": files})
             if self.revise.said(answer) != "done":
                 raise RuntimeError("%s did not stage revision %d: %s" % (program, number, self.revise.said(answer)))
+        self.torn = "revision %d was not put in force everywhere" % number
         for program in PROGRAMS:
             answer = self.link.ask(program, {"verb": "switch", "revision": number, "hash": name})
             state = answer and answer["state"]
             if self.revise.said(answer) != "done" or not state["current"] or state["current"]["hash"] != name:
-                raise RuntimeError("%s did not put revision %d in force: %s" % (program, number, self.revise.said(answer)))
-        self.settings = settings
+                self.torn = "%s did not put revision %d in force: %s" % (program, number, self.revise.said(answer))
+                raise RuntimeError(self.torn)
+        self.settings, self.torn = settings, None
         print("PROVIDER revision %d in force in %.1f s" % (number, time.monotonic() - began), flush=True)
 
     def change(self, change):
@@ -141,6 +152,7 @@ def interface(engine):
         def handled(self, work):
             try:
                 with engine.lock:
+                    engine.whole()
                     self.answer(200, work())
             except Exception as error:   # reported to the suite, which fails, and kept in this container's log
                 print("PROVIDER FAIL %s %s: %s" % (self.command, self.path, error), flush=True)
@@ -157,7 +169,7 @@ def interface(engine):
 
         def do_DELETE(self):
             address = unquote(self.path.rpartition("/")[2])
-            if address not in [m["address"] for m in engine.mailboxes()]:
+            if not engine.torn and address not in [m["address"] for m in engine.mailboxes()]:
                 return self.answer(404, {"message": "no such mailbox"})
             self.handled(lambda: engine.remove(address) or {"removed": address})
 

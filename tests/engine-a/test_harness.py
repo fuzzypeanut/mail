@@ -3,11 +3,12 @@ signer the peer uses, the reading of a revision directory and of the filter's lo
 and judgement (E-20: a published port fails it). Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
 usage: python -I -B test_harness.py
 """
-import base64, contextlib, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, unittest
+import base64, contextlib, http.client, http.server, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, types, unittest
+from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools/engine"))
-import definitions, dkim, dns, reach, revise, tool
+import definitions, dkim, dns, provider, reach, revise, tool
 
 ZONE = {"zones": ["example.test", "peer.test", "unreachable.test"], "failing": ["unreachable.test"], "records": {
     "unreachable.test": {"TXT": ["v=spf1 -all"]},
@@ -583,6 +584,61 @@ class Reach(unittest.TestCase):
                 f.write("# a comment line, as the generated file has them\n" + json.dumps(changed)); f.flush()
                 with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
                     reach.static([f.name])
+
+
+class Provider(unittest.TestCase):
+    """Engine A as the provider of the service suite (provider.py): a switch that did not reach every program."""
+    def engine(self, refuses):
+        engine = provider.Engine.__new__(provider.Engine)
+        asked = []
+        def ask(program, request):
+            asked.append((program, request["verb"], request["revision"]))
+            if (program, request["verb"]) == refuses.get("at"): return refuses["answer"]
+            if refuses.get("raises") == (program, request["verb"]): raise ConnectionError("the agent went away")
+            return {"refused": None, "state": {"current": {"hash": request["hash"]}}}
+        engine.revise = types.SimpleNamespace(read=lambda directory: {program: [("file", b"")] for program in provider.PROGRAMS}, whole=lambda parts: "whole", digest=lambda part: "part",
+                                              said=lambda answer: "done" if answer and not answer["refused"] else "refused")
+        engine.link, engine.work, engine.number, engine.lock, engine.secrets, engine.torn = types.SimpleNamespace(ask=ask), pathlib.Path("/tmp"), 0, threading.Lock(), {}, None
+        engine.settings = {"organizations": [{"domains": [{"domain": "example.test"}], "mailboxes": []}]}
+        return engine, asked
+
+    def asks(self, engine, method, path, body=None):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), provider.interface(engine))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            connection.request(method, path, json.dumps(body) if body else None)
+            answer = connection.getresponse()
+            return answer.status, json.loads(answer.read())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_switch_that_did_not_reach_every_program_ends_the_run(self):
+        grace = {"email": "grace@example.test", "login": "grace@example.test", "password": "synthetic"}
+        second = provider.PROGRAMS[1]
+        with mock.patch.object(provider, "render"), mock.patch.object(provider, "credential", return_value="hash"), contextlib.redirect_stdout(io.StringIO()):
+            for refuses in ({"at": (second, "switch"), "answer": {"refused": "failed", "state": {"current": None}}}, {"at": (second, "switch"), "answer": None},
+                            {"at": (second, "switch"), "answer": {"refused": None, "state": {"current": {"hash": "another"}}}}, {"raises": (second, "switch")}):
+                with self.subTest(refuses=refuses):
+                    engine, asked = self.engine(refuses)
+                    self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 503)
+                    self.assertEqual([a for a in asked if a[1] == "switch"], [(provider.PROGRAMS[0], "switch", 1), (second, "switch", 1)])
+                    refuses.clear()   # the program would answer again, but nobody knows what the first one runs meanwhile
+                    before = list(asked)
+                    for request in (("GET", "/api/user"), ("POST", "/api/user", grace), ("DELETE", "/api/user/grace@example.test")):
+                        status, said = self.asks(engine, *request)
+                        self.assertEqual(status, 503, request)
+                        self.assertIn("do not run one revision", said["message"])
+                    self.assertEqual(asked, before)
+            # A revision that was not staged everywhere was switched nowhere: the settings of before are in force.
+            refuses = {"at": (second, "stage"), "answer": {"refused": "failed", "state": {"current": None}}}
+            engine, asked = self.engine(refuses)
+            self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 503)
+            self.assertEqual(self.asks(engine, "GET", "/api/user"), (200, []))
+            refuses.clear()
+            self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 200)
+            self.assertEqual(self.asks(engine, "GET", "/api/user"), (200, [{"email": "grace@example.test", "login": "grace@example.test"}]))
 
 
 if __name__ == "__main__":
