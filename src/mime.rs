@@ -100,7 +100,7 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
         let mut raw = String::from_utf8_lossy(header.raw_value());
         let mut here = read(header.value().as_address());
         let guarded = guarded(&raw);
-        if let Some(value) = &guarded && let Some(message) = parser().parse_headers(format!("From: {}\r\n\r\n", value.trim()).as_bytes()) {
+        if let Some((value, _)) = &guarded && let Some(message) = parser().parse_headers(format!("From: {}\r\n\r\n", value.trim()).as_bytes()) {
             here = read(message.from());
             raw = value.clone().into();
         }
@@ -115,8 +115,8 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             text.truncate(text.floor_char_boundary(REREAD));
             here.push((String::new(), text));
         }
-        if guarded.is_some() {
-            for (name, text) in &mut here { for (angle, stand) in ANGLES { *name = name.replace(stand, &angle.to_string()); *text = text.replace(stand, &angle.to_string()) } }
+        if let Some((_, angles)) = guarded {
+            for (name, text) in &mut here { for (angle, stand) in angles { *name = name.replace(stand, &angle.to_string()); *text = text.replace(stand, &angle.to_string()) } }
         }
         found.append(&mut here);
     }
@@ -178,13 +178,16 @@ fn relaxed(value: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// Stand for < and > in a quoted local part while the parser reads the field.
-const ANGLES: [(char, char); 2] = [('<', '\u{f8f0}'), ('>', '\u{f8f1}')];
-
 /// A From field with < and > replaced in every quoted string that is a local part. The parser ends an address at the first
-/// >, also in a quoted string, and what is left can look like somebody else's address. None if there is nothing to replace.
-fn guarded(value: &str) -> Option<String> {
-    if !value.contains('"') || ANGLES.iter().any(|(_, stand)| value.contains(*stand)) { return None }
+/// >, also in a quoted string, and what is left can look like somebody else's address. With it, the two characters that stand
+/// for < and >: the first ones for private use that the field doesn't hold, so that nothing a sender writes is taken for
+/// them. None if there is nothing to replace.
+fn guarded(value: &str) -> Option<(String, [(char, char); 2])> {
+    if !value.contains('"') || !value.contains(['<', '>']) { return None }
+    let private = |c: &char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
+    let used: std::collections::HashSet<char> = value.chars().filter(private).collect();
+    let mut free = ('\u{e000}'..='\u{f8ff}').chain('\u{f0000}'..='\u{ffffd}').chain('\u{100000}'..='\u{10fffd}').filter(|c| !used.contains(c));
+    let angles = [('<', free.next()?), ('>', free.next()?)];
     let mut text: Vec<char> = value.chars().collect();
     let (mut at, mut quotes, mut comments, mut changed) = (0, true, true, false);
     // The quoted string that an @ would make a local part: only white space and comments came after it.
@@ -200,7 +203,7 @@ fn guarded(value: &str) -> Option<String> {
             ('(', Some(_)) => {}
             ('@', _) => if let Some((from, to)) = last.take() {
                 for c in &mut text[from..to] {
-                    if let Some((_, stand)) = ANGLES.iter().find(|(angle, _)| angle == c) { (*c, changed) = (*stand, true) }
+                    if let Some((_, stand)) = angles.iter().find(|(angle, _)| angle == c) { (*c, changed) = (*stand, true) }
                 }
             },
             _ if c.is_whitespace() => {}
@@ -208,7 +211,7 @@ fn guarded(value: &str) -> Option<String> {
         }
         at = end.unwrap_or(at + 1);
     }
-    changed.then(|| text.into_iter().collect())
+    changed.then(|| (text.into_iter().collect(), angles))
 }
 
 /// An address as blocking, rules and the check of a sender compare it.
@@ -617,6 +620,13 @@ mod tests {
         // A > in a quoted local part doesn't end the address, whichever of the two domains is the sender's.
         assert_eq!(read("Bank <\"help@bank.example>\"@d.example>"), (vec!["\"help@bank.example>\"@d.example".to_owned()], "\"help@bank.example>\"@d.example".to_owned()));
         assert_eq!(read("<\"<a@d.example>\" (c) @\r\n b.example>").0, ["\"<a@d.example>\"@b.example"]);
+        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < and > meanwhile.
+        for private in ["\u{e000}", "\u{e000}\u{e001}", "\u{f8f0}", "\u{f8f1}", &('\u{e000}'..='\u{f8ff}').collect::<String>()] {
+            let field = format!("Bank{private} <\"help@bank.example>\"@d.example>");
+            assert_eq!(read(&field).0, ["\"help@bank.example>\"@d.example"], "{private:?}");
+            assert_eq!(summarize(format!("From: {field}\r\n\r\n").as_bytes()).from.name, clean_line(&format!("Bank{private}"), 200));
+            assert_eq!(read(&format!("<\"<a@d.example>\"@b.example> ({private})")).0, ["\"<a@d.example>\"@b.example"], "{private:?}");
+        }
         assert_eq!(summarize(b"From: \"Ann <a@b.example>\" <c@d.example>\r\n\r\n").from, Mailbox { name: "Ann <a@b.example>".into(), address: "c@d.example".into() });
         // Of a long field without an address, the start is read.
         for field in [format!("a@b.example:{}", " ".repeat(66_000)), format!("{}a@b.example:{}", " ".repeat(66_000), "x".repeat(66_000))] {
