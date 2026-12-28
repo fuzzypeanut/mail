@@ -62,8 +62,9 @@ pub enum Request {
     Queue {},
     /// The transport only: the messages on hold, each with the recipients it was not delivered to (E-22).
     Held {},
-    /// The transport only: everything on hold may be delivered. Only an operator's command asks for this.
-    Release {},
+    /// The transport only: the messages on hold may be delivered, if they are still exactly the ones the operator
+    /// reviewed (`reviewed`); otherwise nothing is released. Only an operator's command asks for this.
+    Release { review: String },
     /// The store only: the mailbox directories that are there. Changes nothing.
     Mailboxes {},
 }
@@ -73,6 +74,19 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Waiting { pub message: String, pub arrived: i64, pub sender: String, pub recipients: Vec<String> }
+
+/// What names a held queue as one reviewed it: SHA-256 over every held message with all that `Waiting` says of it, in
+/// the order of the queue identifiers. A message that joins, leaves or changes makes it another one; a queue
+/// identifier that is used again does too, by the time of its message.
+pub fn reviewed(held: &[Waiting]) -> String {
+    let mut held: Vec<Waiting> = held.to_vec();
+    for one in &mut held { one.recipients.sort() }
+    held.sort_by(|a, b| a.message.cmp(&b.message));
+    Sha256::digest(serde_json::to_vec(&held).unwrap_or_default()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A queue identifier as the transport writes one, and never the word that means every message.
+pub fn is_message(id: &str) -> bool { (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()) && !id.eq_ignore_ascii_case("all") }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -97,6 +111,8 @@ pub enum Why {
     NotRestored,
     /// A renewal names a revision that is not the one in force here, or came too late to be one.
     NotInForce,
+    /// What is on hold is not what was reviewed: nothing was released.
+    NotReviewed,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }

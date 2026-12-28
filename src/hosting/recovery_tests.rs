@@ -418,3 +418,72 @@ async fn a_withdrawal_interrupted_at_its_commit_is_owed_until_mail_knows_what_be
         }
     }
 }
+
+/// The review of pull request 84. A restored queue is released only as it was reviewed, and never without a record of
+/// the installation's: also when no sender and no recipient is anybody Mail knows. An organization is recorded for its
+/// mailboxes, a removed one included, and never for an address that the queue names without a mailbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_restored_queue_is_released_as_reviewed_and_recorded_for_the_installation() {
+    use crate::engine::a::{restored::NotReleased, wire::Waiting};
+    let (db, sealer, agents) = (database().await, sealer(), Agents::new());
+    let (first, second) = (organization(&db, "example.test").await, organization(&db, "example.test").await);
+    let engine = Arc::new(agents.engine().confined(&[&first.name, &second.name]));
+    engine.attach(&db);
+    let hosting = Hosting::new(&db, Some(&*engine), &sealer);
+    let (_, removed, issued) = hosted(&hosting, &first, "olivia").await;
+    let _ = hosted(&hosting, &second, "noah").await;
+    assert_eq!(hosting.credential_revoke(&first.who, removed.0, issued.credential.0).await.map(|revoked| revoked.confirmed), Ok(true));
+    hosting.mailbox_remove(&first.who, removed.0).await.expect("the mailbox is removed");
+    tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+    until("every lease is renewed", Duration::from_secs(15), || renewed(&engine)).await;
+
+    let one = |message: &str, arrived: i64, sender: &str| Waiting { message: message.into(), arrived, sender: sender.into(), recipients: vec!["someone@peer.test".into()] };
+    let installation = |review: String| { let db = db.clone(); async move {
+        sqlx::query_as::<_, (Uuid, i64, String)>("SELECT operation, messages, outcome FROM hosting_operator_audit WHERE review=$1 ORDER BY id").bind(review).fetch_all(&db).await.expect("the installation's audit")
+    } };
+    let outcomes = |found: &[(Uuid, i64, String)]| found.iter().map(|(_, messages, outcome)| (*messages, outcome.clone())).collect::<Vec<_>>();
+    let concerned = |name: String| { let db = db.clone(); async move {
+        sqlx::query_as::<_, (Option<Uuid>, String)>("SELECT target, outcome FROM mail_audit WHERE organization=$1 AND action='hosting.queue.release' ORDER BY id").bind(name).fetch_all(&db).await.expect("the organization's audit")
+    } };
+    // Queue identifiers of this run only, so that no review is another run's.
+    let tag = tag().to_uppercase();
+    let nobodys = [one(&format!("A{tag}"), 1, ""), one(&format!("B{tag}"), 2, &format!("{}@mailbox.invalid", Uuid::new_v4())), one(&format!("C{tag}"), 3, &format!("noah@{}", second.domain))];
+    agents.hold(&nobodys);
+    let listed = engine.restored().await.expect("the list");
+    assert!(listed.held.iter().all(|held| held.sender.organization.is_none()), "{:?}", listed.held);
+
+    // Something else is on hold than what was reviewed: seen by Mail, or only by the agent when it is asked.
+    let more = [&nobodys[..], &[one(&format!("D{tag}"), 4, "")]].concat();
+    agents.hold(&more);
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Changed));
+    assert!(installation(listed.review.clone()).await.is_empty(), "a release that was never asked for is recorded as one");
+    agents.hold(&nobodys);
+    agents.hold_meanwhile(&more);
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Changed), "the queue changed between the list and the release");
+    assert!(agents.released().is_empty(), "a message nobody reviewed was released: {:?}", agents.released());
+    assert_eq!(outcomes(&installation(listed.review.clone()).await), [(3, "intent".to_owned()), (3, "refused".to_owned())]);
+
+    // Two operators release the same list at once: one release.
+    agents.hold(&nobodys);
+    let (one_of, other) = tokio::join!(engine.release_held(&listed.review), engine.release_held(&listed.review));
+    assert!(one_of.is_ok() != other.is_ok() && [one_of.err(), other.err()].contains(&Some(NotReleased::Changed)));
+    assert_eq!(agents.released(), nobodys.iter().map(|held| held.message.clone()).collect::<Vec<_>>());
+    let recorded = installation(listed.review.clone()).await;
+    assert_eq!(recorded.iter().filter(|(_, _, outcome)| outcome == "success").count(), 1, "{recorded:?}");
+    for organization in [&first, &second] { assert!(concerned(organization.name.clone()).await.is_empty(), "an address alone was taken for a mailbox of {}", organization.name) }
+
+    // The removed mailbox's message is its organization's, and an answer that is lost is not a success.
+    let own = [one(&format!("E{tag}"), 5, &format!("{}@mailbox.invalid", removed.0))];
+    agents.hold(&own);
+    agents.lose_the_next_release();
+    let listed = engine.restored().await.expect("the list");
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Unknown));
+    let recorded = installation(listed.review.clone()).await;
+    assert_eq!(outcomes(&recorded), [(1, "intent".to_owned()), (1, "unknown".to_owned())]);
+    assert_eq!(concerned(first.name.clone()).await, [(Some(recorded[0].0), "intent".to_owned()), (Some(recorded[0].0), "unknown".to_owned())]);
+    assert!(concerned(second.name.clone()).await.is_empty());
+
+    // The record is append-only for the service.
+    for change in ["UPDATE hosting_operator_audit SET outcome='success'", "DELETE FROM hosting_operator_audit", "TRUNCATE hosting_operator_audit"] { assert!(sqlx::query(change).execute(&db).await.is_err(), "{change}") }
+}
