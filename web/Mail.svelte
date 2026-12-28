@@ -11,7 +11,7 @@
   import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
   import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
   import {BlockedSenders} from './blocking'
-  import {modal} from './modal'
+  import {modal, restore, returnsFocus} from './modal'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -41,9 +41,7 @@
   $effect.pre(() => {
     if (!composeId) return
     const opener = document.activeElement
-    return () => void tick().then(() => {
-      if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected) opener.focus()
-    })
+    return () => void tick().then(() => restore(opener))
   })
   let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
@@ -649,7 +647,7 @@
           indeterminate={selection.size > 0 && selection.size < items.length} onchange={event => selectAll(event.currentTarget.checked)} />
       {/if}
       {#if selection.size}
-        <div class="mail-bulk" role="toolbar" aria-label="Selected messages">
+        <div class="mail-bulk" role="toolbar" aria-label="Selected messages" use:returnsFocus>
           <span class="mail-muted">{selection.size} selected</span>
           <button type="button" class="mail-icon-button" aria-label="Mark as read" title="Mark as read" onclick={() => action('read', selectedIds)}><Icon name="open" /></button>
           <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark as unread" onclick={() => action('unread', selectedIds)}><Icon name="mail" /></button>

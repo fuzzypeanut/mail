@@ -193,6 +193,20 @@ try {
   await tab.keyboard.press('Space')
   await clicked.locator('.mail-row-main').click({modifiers: ['Control']})
   await tab.getByText('1 selected').waitFor({state: 'detached'})
+  // The toolbar goes away when its work is done. The focus then goes to the list, not to the page.
+  const listFocused = () => tab.waitForFunction(() => document.activeElement?.matches('.mail-list'), null, {timeout: 5000})
+  for (const button of ['Archive', 'Move to folder']) {
+    const [subject] = await bulkSubjects()
+    await row(tab, subject).locator('input[type=checkbox]').check()
+    await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: button, exact: true}).press('Enter')
+    if (button === 'Move to folder') {
+      const chooser = tab.getByRole('dialog', {name: 'Move to folder'})
+      await chooser.getByLabel('Folder').selectOption({label: 'Archive'})
+      await chooser.locator('button[type=submit]').press('Enter')
+    }
+    await row(tab, subject).waitFor({state: 'detached'})
+    await listFocused()
+  }
   pass('dialog focus, pointer target size and controls inside a message row')
 
   const chosen = (await bulkSubjects()).slice(0, 3)
@@ -320,6 +334,18 @@ try {
   await outgoing.getByText(/^Saved /).waitFor({timeout: 15000})
   await outgoing.getByRole('button', {name: 'Attach from Files'}).click()
   let picker = office.getByRole('dialog', {name: 'Attach from Files'})
+  // The picker lies over Compose. It keeps the focus, and Escape closes only the picker.
+  const inPicker = () => picker.evaluate(element => element.contains(document.activeElement))
+  await office.waitForFunction(() => document.querySelector('.mail-files-picker')?.contains(document.activeElement))
+  await office.keyboard.press('Shift+Tab')
+  assert.ok(await inPicker(), 'Shift+Tab stays in the picker')
+  await office.keyboard.press('Tab')
+  assert.ok(await inPicker(), 'Tab stays in the picker')
+  await office.keyboard.press('Escape')
+  await picker.waitFor({state: 'detached'})
+  assert.ok(await outgoing.isVisible(), 'Compose stays open')
+  assert.ok(await outgoing.getByRole('button', {name: 'Attach from Files'}).evaluate(element => element === document.activeElement), 'the focus returned')
+  await outgoing.getByRole('button', {name: 'Attach from Files'}).click()
   await picker.locator('label', {hasText: 'huge.iso'}).getByText(/too large to attach/).waitFor()
   assert.ok(await picker.locator('label', {hasText: 'huge.iso'}).getByRole('checkbox').isDisabled(), 'oversized file cannot be chosen')
   await picker.locator('label', {hasText: 'big.bin'}).getByRole('checkbox').check()

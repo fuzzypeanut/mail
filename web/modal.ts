@@ -1,3 +1,13 @@
+/** When a control disappears with the focus, its opener takes the focus, or the message list when the opener is gone too. */
+export function restore(opener?: Element | null) {
+  if (document.activeElement !== document.body) return
+  if (opener instanceof HTMLElement && opener.isConnected) opener.focus()
+  if (document.activeElement === document.body) document.querySelector<HTMLElement>('.mail-list')?.focus({preventScroll: true})
+}
+/** For a group of controls that disappears when its work is done, such as the toolbar of the selected messages. */
+export function returnsFocus(_: HTMLElement) {
+  return {destroy: () => queueMicrotask(() => restore())}
+}
 /** A modal frame takes the focus, keeps Tab inside, closes with Escape and gives the focus back to the control that opened it. */
 export function modal(frame: HTMLElement, onclose: () => void) {
   const opener = document.activeElement
@@ -6,6 +16,8 @@ export function modal(frame: HTMLElement, onclose: () => void) {
   function keydown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
       event.preventDefault()
+      // The window below, such as Compose, closes with Escape too.
+      event.stopPropagation()
       onclose()
     }
     if (event.key !== 'Tab') return
@@ -16,13 +28,17 @@ export function modal(frame: HTMLElement, onclose: () => void) {
       to.focus()
     }
   }
+  // Opening a folder in the file picker replaces the button that had the focus.
+  const changes = new MutationObserver(() => { if (document.activeElement === document.body) frame.focus() })
   frame.tabIndex = -1
   frame.addEventListener('keydown', keydown)
+  changes.observe(frame, {childList: true, subtree: true})
   queueMicrotask(() => { if (!frame.contains(document.activeElement)) (stops()[0] ?? frame).focus() })
   return {
     destroy() {
+      changes.disconnect()
       frame.removeEventListener('keydown', keydown)
-      queueMicrotask(() => { if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected) opener.focus() })
+      queueMicrotask(() => restore(opener))
     }
   }
 }
