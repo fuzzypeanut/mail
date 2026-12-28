@@ -1119,7 +1119,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=18).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
+    assert_eq!(versions, (1..=19).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0015");
 
