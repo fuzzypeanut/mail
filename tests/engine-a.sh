@@ -79,7 +79,7 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 client() { # a file of tests/engine-a with its arguments, in a client container on the test network
-  docker run --rm --name "$id-client${CLIENT_NAME:-}" --network "${id}_engine" ${CLIENT_IP:+--ip "$CLIENT_IP"} ${CLIENT_LIMIT:+-e "TARGET_AUTH_LIMIT=$CLIENT_LIMIT"} --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
+  docker run --rm --name "$id-client${CLIENT_NAME:-}" --network "${id}_engine" ${CLIENT_IP:+--ip "$CLIENT_IP"} ${CLIENT_LIMIT:+-e "TARGET_AUTH_LIMIT=$CLIENT_LIMIT"} ${BEYOND:+-e "TARGET_BEYOND=$BEYOND"} --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
     --read-only --tmpfs /tmp:size=16m --env-file "$work/state/target.env" -v "$PWD/tests/engine-a:/harness:ro" -v "$accounts:/accounts.txt:ro" -v "$senders:/senders.txt:ro" \
     -v "$ENGINE_A_REVISION/dovecot/users:/users.txt:ro" \
     -v "$work/state/peer:/peer" -v "$work/state/out:/out" "$python" python -I -B "/harness/$1" "${@:2}"
@@ -173,6 +173,9 @@ bash "$harness" up
 echo "PASS the three Engine A workloads run from the generated Compose definition, after admission and the hardening check, with the Postfix image built from the pinned inputs, pushed to the registry inside the test network and recorded for this run"
 if [ -z "$only" ]; then   # the cases on Compose, to the matching "fi" (not indented, see above)
 smoke
+beyond=$(bash tests/engine-a/beyond.sh start)
+BEYOND=$beyond smoke a-listener-outside-is-not-reached
+bash tests/engine-a/beyond.sh stop
 # What the filter decided, from its own log: the cause of the filing, and that the signed message was checked and
 # not merely unseen (owner decision 12; the score table is in PRD 0093, order step 8).
 bash "$harness" verdict "$(cat "$work/state/out/subject-forged.txt")" R_SPF_FAIL DMARC_POLICY_REJECT | tee "$work/state/out/verdicts.txt" | grep -q ': add header, ' \

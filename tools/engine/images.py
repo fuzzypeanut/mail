@@ -80,7 +80,7 @@ NOT_APPROVED = "Nothing here is approved"
 # these; the release itself adds what it produced (tools/release.sh). A file that is missing fails the gate.
 RELEASE_FILES = ("README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "compat/README.md",
                  "package.py", "Dockerfile", "Web.Dockerfile", "tools/release.sh", "tools/release.py", ".github/workflows/release.yml",
-                 ".claude/skills/release/SKILL.md", "mail.openapi.json", "mail-scheduling.openapi.json",
+                 "mail.openapi.json", "mail-scheduling.openapi.json",
                  "contact-suggestions.openapi.json", "files-resources.openapi.json", "office-resources.openapi.json")
 # The one document that names the engine images besides the generated definitions. While the gate is closed it must
 # say this, in these words, so that it cannot be read as an installation instruction.
