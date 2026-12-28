@@ -1269,7 +1269,8 @@ try {
     })
     const saved = () => watch.locator('.mail-toast', {hasText: 'Settings saved.'})
     const save = async () => {
-      await saved().waitFor({state: 'hidden', timeout: 15000})
+      // Two saves shortly before this leave two notices.
+      await saved().last().waitFor({state: 'hidden', timeout: 15000})
       answers.length = 0
       await watch.getByRole('button', {name: 'Save settings'}).click()
       await watch.getByRole('button', {name: 'Save settings'}).and(watch.locator(':enabled')).waitFor()
