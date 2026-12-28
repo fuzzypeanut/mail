@@ -183,6 +183,16 @@ try {
     await row(tab, (await bulkSubjects())[0]).locator(`.mail-star[aria-pressed=${pressed}]`).waitFor()
   }
   assert.equal(await tab.getByRole('grid', {name: 'Messages'}).getByRole('row').first().getByRole('gridcell').count(), 3)
+  // A click with Ctrl selects a row and leaves the focus on it. The keys of the list still work there.
+  const clicked = row(tab, (await bulkSubjects())[0])
+  await clicked.locator('.mail-row-main').click({modifiers: ['Control']})
+  await tab.getByText('1 selected').waitFor()
+  await tab.keyboard.press('ArrowDown')
+  await tab.keyboard.press('Space')
+  await tab.getByText('2 selected').waitFor()
+  await tab.keyboard.press('Space')
+  await clicked.locator('.mail-row-main').click({modifiers: ['Control']})
+  await tab.getByText('1 selected').waitFor({state: 'detached'})
   pass('dialog focus, pointer target size and controls inside a message row')
 
   const chosen = (await bulkSubjects()).slice(0, 3)

@@ -42,7 +42,7 @@
   function keydown(event: KeyboardEvent) {
     if (!items.length) return
     // The checkbox and the star of a row answer these keys themselves.
-    if (event.target !== viewport && (event.key === ' ' || event.key === 'Enter')) return
+    if ((event.key === ' ' || event.key === 'Enter') && (event.target as Element).closest('button, input')) return
     const index = activeIndex < 0 ? 0 : activeIndex
     const move = (to: number) => {
       event.preventDefault()
