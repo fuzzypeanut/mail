@@ -898,6 +898,16 @@ impl<'a> Hosting<'a> {
     /// Begins a change. `ordered`: the change waits for the organization's earlier changes to reach the engine, so the
     /// engine hears them in the order of their revisions. A revocation does not wait.
     async fn open(&self, who: &'a Admitted, ordered: bool) -> Result<Open<'a>, Refused> { self.opening(who, ordered, None).await }
+    /// Tells the engine the organization's earlier changes, before a question whose answer depends on them. Deferred if one
+    /// still waits. A revocation is not one of them, as in `opening`. Nothing is locked: `opening` looks again.
+    async fn told_first(&self, who: &'a Admitted) -> Result<(), Refused> {
+        let waiting = || sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM hosting_intent WHERE organization=$1 AND state='pending' AND operation<>$2)")
+            .bind(who.proof.organization()).bind(Kind::CredentialRevoke.action()).fetch_one(self.db);
+        if !waiting().await? { return Ok(()) }
+        let _ = self.replay(who.proof.organization()).await;
+        if waiting().await? { return Err(Refusal::Deferred.into()) }
+        Ok(())
+    }
     /// `within`: the turn to tell the earlier changes is waited for no longer than this; then the change is deferred
     /// with nothing written.
     async fn opening(&self, who: &'a Admitted, ordered: bool, within: Option<std::time::Duration>) -> Result<Open<'a>, Refused> {

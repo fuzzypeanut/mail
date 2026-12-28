@@ -129,6 +129,9 @@ impl<'a> Hosting<'a> {
     pub async fn account_connect(&self, who: &'a Admitted, mailbox: Uuid, policy: &Policy) -> Result<Connected, NotConnected> {
         let engine = self.engine()?;
         who.proof.admits(who.proof.scope())?;
+        // An older change is told first: with a restoration that the engine has not heard of, it would refuse as disabled
+        // what Mail's tables say is not, on every attempt. If it can not be told now, that is the answer.
+        self.told_first(who).await?;
         // Where the engine serves the mailbox, and whether the operator approved that destination. Asked before
         // anything is opened: no transaction is held across the question.
         let access = engine.imap_access(&who.proof, MailboxId(mailbox)).await?;

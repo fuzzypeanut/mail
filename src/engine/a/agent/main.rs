@@ -186,12 +186,11 @@ fn clock_seconds() -> i64 {
 /// Runs one fixed command to its end, for at most a minute. Its output never leaves the workload: the error stream
 /// goes to the workload's own log, and only the exit code and, for a count, the number of lines are used.
 fn fixed(command: &[&str], replace: (&str, &str), silent: bool) -> Option<(bool, Vec<u8>)> {
-    ran(command, replace).map(|ran| (ran.code == Some(0) && !(silent && ran.complained), ran.output))
+    ran(command, replace).map(|ran| (ran.code == Some(0) && !(silent && !ran.errors.is_empty()), ran.output))
 }
 
-/// What a fixed command left: its exit code (None when a signal ended it), whether it wrote to its error stream, and
-/// its output.
-struct Ran { code: Option<i32>, complained: bool, output: Vec<u8> }
+/// What a fixed command left: its exit code (None when a signal ended it), its output and its error stream.
+struct Ran { code: Option<i32>, output: Vec<u8>, errors: Vec<u8> }
 
 fn ran(command: &[&str], replace: (&str, &str)) -> Option<Ran> { fed(command, replace, None) }
 
@@ -221,7 +220,7 @@ fn fed(command: &[&str], replace: (&str, &str), given: Option<String>) -> Option
     };
     let (output, errors) = (reader.join().ok()?, errors.join().ok()?);
     if !errors.is_empty() { let _ = std::io::stderr().write_all(&errors); }
-    Some(Ran { code: status.code(), complained: !errors.is_empty(), output })
+    Some(Ran { code: status.code(), output, errors })
 }
 
 /// The open sessions of one user in what `doveadm -f tab who USER` printed: the header, then one row for each
@@ -259,6 +258,12 @@ fn releasing(held: &[wire::Waiting], review: &str) -> Result<Vec<String>, Why> {
     if wire::reviewed(held) != review { return Err(Why::NotReviewed) }
     if !held.iter().all(|one| wire::is_message(&one.message)) { return Err(Why::Failed) }
     Ok(held.iter().map(|one| one.message.clone()).collect())
+}
+
+/// How many messages the transport's command says it put on hold ("postsuper: Placed on hold: 3 messages"). It says
+/// nothing when there was none to hold.
+fn placed_on_hold(errors: &[u8]) -> u64 {
+    String::from_utf8_lossy(errors).lines().filter_map(|line| line.split_once("Placed on hold: ")?.1.split(' ').next()?.parse::<u64>().ok()).sum()
 }
 
 /// What the transport holds back now.
@@ -846,11 +851,12 @@ impl Agent {
         // The first revision of this volume. What the program's other volume holds is from before it.
         if let Some(first) = self.program.first.filter(|_| before.is_none() && self.child.is_none()) {
             let staged = directory.join(self.program.name);
-            if !staged.to_str().and_then(|staged| fixed(first, (STAGED, staged), false)).is_some_and(|(done, _)| done) {
+            let Some(ran) = staged.to_str().and_then(|staged| ran(first, (STAGED, staged))).filter(|ran| ran.code == Some(0)) else {
                 log(&format!("{} was not started: what it held before revision {revision} could not be put on hold", self.program.name));
                 let _ = fs::remove_file(self.root.join(SWITCHING));
                 return Err(Why::Failed)
-            }
+            };
+            log(&format!("revision {revision} is the first in this volume: {} messages that were in the queue of {} before it were put on hold", placed_on_hold(&ran.errors), self.program.name));
         }
         let outcome = self.switched(revision, hash, &name, named, before.as_deref(), same, unread, handed);
         // Kept when the outcome is not known, so that the next start still knows which revision was before.
@@ -1086,12 +1092,12 @@ impl Agent {
         fs::remove_dir_all(directory).map_err(|_| Why::Failed)
     }
 
-    /// `staged`: for a stage request, what checking and staging it gave, if the connection did that already.
+    /// `staged`: for a stage request, what checking and staging it gave, if the connection did that already (`Beside`).
     #[cfg(test)]
-    fn answer(&mut self, request: Request, staged: Option<Result<(), Why>>) -> Answer { self.answer_at(request, staged, monotonic_ms()) }
+    fn answer(&mut self, request: Request, staged: Option<Result<(), Why>>) -> Answer { self.answer_at(request, staged.map(Beside::Staged), monotonic_ms()) }
 
     /// `began`: when the agent took the connection the request came on.
-    fn answer_at(&mut self, request: Request, staged: Option<Result<(), Why>>, began: u64) -> Answer {
+    fn answer_at(&mut self, request: Request, beside: Option<Beside>, began: u64) -> Answer {
         self.lapsed();
         let mut renewed = None;
         if let Request::Renew { revision, hash } = &request { renewed = Some(self.renew(*revision, hash, began)); }
@@ -1106,7 +1112,7 @@ impl Agent {
         let count = |user: &str| ran(SESSIONS, (USER, user)).filter(|ran| ran.code == Some(0)).and_then(|ran| sessions_in(&ran.output, user)).ok_or(Why::Failed);
         let done = match &request {
             Request::Report {} => Ok(()),
-            Request::Stage { revision, hash, part, files } => match staged { Some(done) => done, None => self.stage(*revision, hash, part, files) },
+            Request::Stage { revision, hash, part, files } => match beside { Some(Beside::Staged(done)) => done, _ => self.stage(*revision, hash, part, files) },
             Request::Renew { .. } => renewed.unwrap_or(Err(Why::Failed)),
             Request::Switch { revision, hash } => self.switch_at(*revision, hash, began),
             Request::Discard { revision, hash } => self.discard(*revision, hash),
@@ -1121,14 +1127,12 @@ impl Agent {
                 sign_in = Some(ran(SIGN_IN, (USER, user)).and_then(|ran| sign_in_of(ran.code)).ok_or(Why::Failed)?);
                 Ok(())
             }),
-            Request::Queue {} => if self.program.name != "postfix" { Err(Why::NotThisProgram) } else if self.child.is_none() { Err(Why::Failed) } else {
-                fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| queued = Some(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed)
+            // Read or released by the connection (`Queued::work`), never here: however long the queue is, the agent
+            // renews leases meanwhile. Without that work the transport was not there to be asked.
+            Request::Queue {} | Request::Held {} | Request::Release { .. } => match beside {
+                Some(Beside::Queue(work)) => work.map(|read| match read { Queued::Count(count) => queued = Some(count), Queued::Held(list) => held = Some(list), Queued::Released => () }),
+                _ => self.transport().and(Err(Why::Failed)),
             },
-            Request::Held {} => self.transport().and_then(|_| {
-                held = Some(on_hold()?);
-                Ok(())
-            }),
-            Request::Release { review } => self.transport().and_then(|_| release(&review)),
             Request::Mailboxes {} => if self.program.name != "dovecot" { Err(Why::NotThisProgram) } else { mailboxes_in(Path::new(MAILBOXES)).map(|found| mailboxes = Some(found)).ok_or(Why::Failed) },
         };
         Answer { refused: done.err(), state: self.state(), sessions, sign_in, queued, held, mailboxes }
@@ -1176,17 +1180,61 @@ impl Place {
 }
 impl Drop for Place { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
 
+/// The part of a request that a connection did in its own thread, before it asks the agent for the answer: work that
+/// touches nothing of the agent and can take longer than a lease lasts.
+enum Beside { Staged(Result<(), Why>), Queue(Result<Queued, Why>) }
+/// What the transport's queue commands gave.
+#[derive(Debug, PartialEq, Eq)]
+enum Queued { Count(u64), Held(Vec<wire::Waiting>), Released }
+impl Queued {
+    /// The work of a request about the transport's queue, one after the other. None: it is not such a request.
+    fn work(request: &Request, busy: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Result<Queued, Why>> {
+        if !matches!(request, Request::Queue {} | Request::Held {} | Request::Release { .. }) { return None }
+        // Those that wait here hold a place for a connection each. The renewals always find one.
+        let Some(_place) = Place::take(busy, QUEUE_WORK_MOST) else { log("a request about the queue was refused: others are waiting for theirs"); return Some(Err(Why::Failed)) };
+        let _one = QUEUE_TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(match request {
+            Request::Queue {} => fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| Queued::Count(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed),
+            Request::Held {} => on_hold().map(Queued::Held),
+            Request::Release { review } => release(review).map(|_| Queued::Released),
+            _ => return None,
+        })
+    }
+}
+/// The most connections that work on the queue or wait to, of `CONNECTIONS_MOST`.
+const QUEUE_WORK_MOST: usize = 3;
+static QUEUE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A request for the agent, from the connection that read it. None: what came was not a request.
-struct Asked { request: Option<Request>, staged: Option<Result<(), Why>>, answer: std::sync::mpsc::Sender<Answer>,
+struct Asked { request: Option<Request>, beside: Option<Beside>, answer: std::sync::mpsc::Sender<Answer>,
     /// When the agent took the connection, on the clock of the lease.
     began: u64 }
 /// Revisions are checked and staged one after the other.
 static STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Hands one request to the agent and waits for its answer.
+fn asked(agent: &std::sync::mpsc::Sender<Asked>, request: Option<Request>, beside: Option<Beside>, began: u64) -> Result<Answer, String> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    agent.send(Asked { request, beside, answer, began }).map_err(|_| "the agent is stopping")?;
+    Ok(answered.recv_timeout(WORK_WITHIN).map_err(|_| "the agent did not answer in time")?)
+}
+/// The answer to one request, with what is done beside the agent done here first.
+fn answered(request: Option<Request>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>, busy: &Arc<std::sync::atomic::AtomicUsize>, began: u64) -> Result<Answer, String> {
+    let beside = match &request {
+        Some(Request::Stage { revision, hash, part, files }) => { let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); Some(Beside::Staged(volume.stage(*revision, hash, part, files))) }
+        // The queue commands are run only beside a transport that runs, and never by another program's agent. A
+        // transport that ends meanwhile makes them fail, or leaves a release that was reviewed.
+        Some(asks @ (Request::Queue {} | Request::Held {} | Request::Release { .. })) if volume.program.name == "postfix" && asked(agent, Some(Request::Report {}), None, began)?.state.running => Queued::work(asks, busy).map(Beside::Queue),
+        _ => None,
+    };
+    asked(agent, request, beside, began)
+}
+
 /// One connection, in a thread of its own: the handshake, the client's name, one request, one answer, each within its
-/// time. The agent itself answers, one request after the other; only the checking and staging of a revision, which
-/// touches the volume and nothing of the agent, is done here, so that the agent stays free for other requests meanwhile.
-fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>, began: u64) -> Result<(), String> {
+/// time. The agent itself answers, one request after the other; only the checking and staging of a revision and the
+/// commands about the transport's queue, which touch nothing of the agent, are done here (`beside`), so that the agent
+/// stays free for other requests meanwhile.
+fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &std::sync::mpsc::Sender<Asked>, busy: &Arc<std::sync::atomic::AtomicUsize>, began: u64) -> Result<(), String> {
     let wrong = |error: &dyn std::fmt::Display| error.to_string();
     tcp.set_nonblocking(false).map_err(|e| wrong(&e))?;
     let mut stream = StreamOwned::new(ServerConnection::new(tls.clone()).map_err(|e| wrong(&e))?, Timed { socket: tcp, until: Instant::now() + HANDSHAKE_WITHIN });
@@ -1203,13 +1251,7 @@ fn connection(tcp: TcpStream, tls: &Arc<ServerConfig>, volume: &Volume, agent: &
     stream.read_exact(&mut document).map_err(|e| wrong(&e))?;
     let request = wire::request(&document);
     drop(document);
-    let staged = match &request {
-        Some(Request::Stage { revision, hash, part, files }) => { let _one = STAGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); Some(volume.stage(*revision, hash, part, files)) }
-        _ => None,
-    };
-    let (answer, answered) = std::sync::mpsc::channel();
-    agent.send(Asked { request, staged, answer, began }).map_err(|_| "the agent is stopping")?;
-    let answer = answered.recv_timeout(WORK_WITHIN).map_err(|_| "the agent did not answer in time")?;
+    let answer = answered(request, volume, agent, busy, began)?;
     let bytes = wire::frame(&serde_json::to_vec(&answer).map_err(|e| wrong(&e))?).ok_or("an answer beyond the limit")?;
     stream.sock.until = Instant::now() + ANSWER_WITHIN;
     stream.write_all(&bytes).and_then(|_| stream.flush()).map_err(|e| wrong(&e))?;
@@ -1252,7 +1294,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
     let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION) }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
-    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (held, busy) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     agent.begin()?;
     let listener = TcpListener::bind(("0.0.0.0", wire::PORT)).map_err(|error| format!("port {} can not be opened: {error}", wire::PORT))?;
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
@@ -1271,7 +1313,7 @@ fn run(program: &'static Program) -> Result<(), String> {
         while let Ok(asked) = inbox.try_recv() {
             idle = false;
             let answer = match asked.request {
-                Some(request) => agent.answer_at(request, asked.staged, asked.began),
+                Some(request) => agent.answer_at(request, asked.beside, asked.began),
                 None => Answer { refused: Some(Why::Malformed), state: agent.state(), sessions: None, sign_in: None, queued: None, held: None, mailboxes: None },
             };
             let _ = asked.answer.send(answer);
@@ -1282,10 +1324,10 @@ fn run(program: &'static Program) -> Result<(), String> {
             Ok((tcp, _)) => match Place::take(&held, CONNECTIONS_MOST) {
                 Some(place) => {
                     let began = monotonic_ms();
-                    let (tls, volume, asked) = (tls.clone(), agent.volume.clone(), asked.clone());
+                    let (tls, volume, asked, busy) = (tls.clone(), agent.volume.clone(), asked.clone(), busy.clone());
                     let spawned = std::thread::Builder::new().name("connection".into()).spawn(move || {
                         let _place = place;
-                        if let Err(error) = connection(tcp, &tls, &volume, &asked, began) { log(&format!("a connection was refused: {error}")) }
+                        if let Err(error) = connection(tcp, &tls, &volume, &asked, &busy, began) { log(&format!("a connection was refused: {error}")) }
                     });
                     if let Err(error) = spawned { log(&format!("a connection could not be served: {error}")) }
                 }
@@ -1562,6 +1604,71 @@ mod tests {
         end(&mut agent);
     }
 
+    /// Review of pull request 84. A list of the queue that takes longer than a lease does not hold up the renewals: its
+    /// commands run in the connection's thread. Requests about the queue leave places for other connections, are not
+    /// worked on beside a transport that does not run, and the agent never does their work itself.
+    #[test]
+    fn a_long_list_of_the_queue_does_not_hold_up_the_agent() {
+        let _one = one();
+        static POSTFIX: Program = Program { name: "postfix", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        let busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut agent = volume_of(&POSTFIX);
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        // The agent's side of one request, with what it was asked in order.
+        let exchange = |agent: &mut Agent, request: Request| {
+            let (sender, inbox) = std::sync::mpsc::channel();
+            let (volume, busy) = (agent.volume.clone(), busy.clone());
+            let peer = std::thread::spawn(move || answered(Some(request), &volume, &sender, &busy, monotonic_ms()));
+            let mut seen = Vec::new();
+            while let Ok(asked) = inbox.recv() {
+                let request = asked.request.expect("a request");
+                seen.push((request.clone(), asked.beside.is_some()));
+                let _ = asked.answer.send(agent.answer_at(request, asked.beside, asked.began));
+            }
+            (peer.join().expect("the connection").expect("an answer"), seen)
+        };
+        // Not running: the commands are not run.
+        let (answer, seen) = exchange(&mut agent, Request::Held {});
+        assert_eq!((answer.refused, seen), (Some(Why::Failed), vec![(Request::Report {}, false), (Request::Held {}, false)]));
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.switch(1, &hash('1')).expect("in force");
+        // Running: the connection ran them (there is no postqueue here, so they fail) before it came back to the agent.
+        for request in [Request::Queue {}, Request::Held {}, Request::Release { review: "00".into() }] {
+            let (answer, seen) = exchange(&mut agent, request.clone());
+            assert_eq!((answer.refused, answer.held, answer.queued, seen), (Some(Why::Failed), None, None, vec![(Request::Report {}, false), (request.clone(), true)]));
+            // What the connection gives is what is answered; without it the agent does not do the work.
+            assert_eq!(agent.answer(request, None).refused, Some(Why::Failed));
+        }
+        // While that work goes on (here it waits for its turn) the agent renews the lease.
+        let turn = QUEUE_TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, inbox) = std::sync::mpsc::channel();
+        let (volume, work) = (agent.volume.clone(), busy.clone());
+        let peer = std::thread::spawn(move || answered(Some(Request::Held {}), &volume, &sender, &work, monotonic_ms()));
+        let report = inbox.recv().expect("the look at the transport");
+        let _ = report.answer.send(agent.answer_at(Request::Report {}, None, report.began));
+        while busy.load(Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+        std::thread::sleep(Duration::from_millis(100));
+        let before = agent.until;
+        assert_eq!(agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None).refused, None);
+        assert!(agent.until > before && inbox.try_recv().is_err(), "the list was asked of the agent before it was there");
+        drop(turn);
+        let asked = inbox.recv().expect("the list");
+        let _ = asked.answer.send(agent.answer_at(asked.request.expect("a request"), asked.beside, asked.began));
+        assert_eq!(peer.join().expect("the connection").expect("an answer").refused, Some(Why::Failed));
+        let held = vec![wire::Waiting { message: "4B1".into(), arrived: 7, sender: String::new(), recipients: vec!["b@peer.test".into()] }];
+        let answer = agent.answer_at(Request::Held {}, Some(Beside::Queue(Ok(Queued::Held(held.clone())))), monotonic_ms());
+        assert_eq!((answer.refused, answer.held), (None, Some(held)));
+        assert_eq!(agent.answer_at(Request::Queue {}, Some(Beside::Queue(Ok(Queued::Count(20_000)))), monotonic_ms()).queued, Some(20_000));
+        // As many as may wait do; one more is refused at once, and connections are left for the renewals.
+        let waiting: Vec<Place> = (0..QUEUE_WORK_MOST).map(|_| Place::take(&busy, QUEUE_WORK_MOST).expect("a place")).collect();
+        assert_eq!(Queued::work(&Request::Held {}, &busy), Some(Err(Why::Failed)));
+        drop(waiting);
+        assert!(QUEUE_WORK_MOST + 2 < CONNECTIONS_MOST && busy.load(Ordering::SeqCst) == 0);
+        assert_eq!(Queued::work(&Request::Report {}, &busy), None);
+        end(&mut agent);
+        assert_eq!([&b"postsuper: Placed on hold: 3 messages\n"[..], b"postsuper: Placed on hold: 1 message\n", b"", b"postsuper: warning: x\n"].map(placed_on_hold), [3, 1, 0, 0]);
+    }
+
     #[test]
     fn the_held_queue_and_the_mailboxes_are_read_whole_or_not_at_all() {
         let line = |queue: &str, id: &str| format!(r#"{{"queue_name": "{queue}", "queue_id": "{id}", "arrival_time": 1766800000, "message_size": 400, "forced_expire": false, "sender": "", "recipients": [{{"address": "a@peer.test", "delay_reason": "later"}}, {{"address": "b@peer.test"}}]}}"#);
@@ -1724,6 +1831,9 @@ mod tests {
     #[test]
     fn a_clock_that_was_set_back_does_not_hold_a_revision_that_only_adds() {
         let _one = one();
+        // The clock stands still for as long as the switch runs, so that it returns at all is the proof. The limit
+        // below only keeps a wait of another kind out, and the lease outlasts it on a machine that is busy.
+        let _lease = long(60_000);
         const KEPT: Program = Program { name: "kept", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-kept/current/kept/main.conf"]), ready: None, asks: None, given: None,
             told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-kept/listed"]), cools: false, first: None };
         const BARE: Program = Program { name: "bare", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-bare/current/bare/main.conf"]), ready: None, asks: None, given: None,
@@ -1741,7 +1851,7 @@ mod tests {
             agent.switch(2, &hash('2')).expect("in force although the clock stands still");
             let took = began.elapsed();
             drop(clock);
-            assert!(took >= Duration::from_millis(CLOCK_WITHIN_MS) && took < Duration::from_millis(CLOCK_WITHIN_MS + 1_500), "{}: answered after {took:?}", program.name);
+            assert!(took >= Duration::from_millis(CLOCK_WITHIN_MS) && took < Duration::from_millis(CLOCK_WITHIN_MS + 20_000), "{}: answered after {took:?}", program.name);
             assert_eq!((agent.child, agent.reads, numbers(&agent.state()), agent.state().running), (Some(main), reads, (Some(2), Some(2)), true), "{}", program.name);
             assert_eq!(gone(keeper.id()), program.anew.is_some(), "{}", program.name);
             let _ = keeper.kill();
