@@ -17,7 +17,7 @@ listeners of the revision under test, the engine's internal links (2424, 12345, 
 (2610), every port a container of the run declares, and every host port Docker says a container of the run is
 bound to. IPv4 only, like the rest of the harness.
 """
-import concurrent.futures, fcntl, json, pathlib, socket, struct, sys
+import concurrent.futures, errno, fcntl, json, pathlib, socket, struct, sys
 
 STANDARD = [25, 465, 587, 2525, 110, 995, 143, 993, 4190]
 ENGINE = [2424, 12345, 11332, 2610, 2587, 10993]
@@ -54,6 +54,18 @@ def connects(target, timeout=3.0):
         return None
     finally:
         s.close()
+
+def leaves(host, port):
+    """How a connection to a listener that is known to be there ends (beyond.sh). Only that there is no route to it, or no
+    answer from it, shows that this network does not lead there; whatever else goes wrong shows nothing, and is said."""
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+        return "reached"
+    except TimeoutError:
+        return "no answer"
+    except OSError as failure:
+        if failure.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH): return errno.errorcode[failure.errno]
+        return "inconclusive: %r" % failure
 
 def probe():
     asked = [tuple(t) for t in json.load(sys.stdin)["targets"]]
