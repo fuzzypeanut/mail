@@ -38,8 +38,9 @@ async fn database() -> PgPool {
     db
 }
 fn checked(organization: &str) -> Checked { Checked::synthetic(organization, Uuid::new_v4()) }
-fn message(from: &str, subject: &str) -> Vec<u8> {
-    format!("From: {from}\r\nTo: undisclosed-recipients:;\r\nSubject: {subject}\r\nMessage-ID: <{}@live.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n", Uuid::new_v4()).into_bytes()
+fn message(from: &str, subject: &str) -> Vec<u8> { message_as(Uuid::new_v4(), from, subject) }
+fn message_as(id: Uuid, from: &str, subject: &str) -> Vec<u8> {
+    format!("From: {from}\r\nTo: undisclosed-recipients:;\r\nSubject: {subject}\r\nMessage-ID: <{id}@live.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA synthetic message.\r\n").into_bytes()
 }
 async fn signed_in(engine: &EngineA, user: &str, secret: &Credential) -> Option<mailer::Imap> {
     match engine.sign_in(user, secret).await { Ok(imap) => Some(imap), Err(Refusal::Disabled) => None, Err(refusal) => panic!("the store could not be asked: {refusal:?}") }
@@ -3419,7 +3420,7 @@ fn mail_probe(engine: &Arc<EngineA>, sender: &str, recipient: &str) -> MailProbe
             let (engine, sender, recipient, noted) = (engine.clone(), sender.clone(), recipient.clone(), noted.clone());
             attempts.push(tokio::spawn(async move {
                 let (began, token) = (wall(), Uuid::new_v4());
-                let mail = message(&sender, &format!("Probe {number} of {sender}"));
+                let mail = message_as(token, &sender, &format!("Probe {number} of {sender}")); // so the logs name it by its token
                 let came = match tokio::time::timeout(Duration::from_secs(30), engine.hand_over_as(token, None, Some(&sender), &[recipient], &mail)).await {
                     Ok(Ok((_, receipt))) => match receipt.recipients[0].outcome { Accepted::Accepted => Came::Taken, Accepted::Refused => Came::Refused, Accepted::Deferred => Came::Deferred },
                     Ok(Err(Refusal::Deferred)) => Came::Deferred,
@@ -3509,6 +3510,23 @@ async fn probe_mailbox(engine: &EngineA, organization: &str, domain: &str, addre
         assert_eq!(change.expect("the change is made").state, RevisionState::Active);
     }
     mailbox
+}
+/// The tokens of what is in no folder, for the harness: when the run fails it prints the logs' lines about them.
+fn missing(tokens: &[Uuid]) {
+    let left = PathBuf::from(variable("FP_ENGINE_A_OUT")).join("missing.txt");
+    if tokens.is_empty() { let _ = std::fs::remove_file(left); return }
+    std::fs::write(left, tokens.iter().map(|token| format!("{token}\n")).collect::<String>()).expect("the tokens are left");
+}
+/// What the transport holds of a sender, as it says it itself: for each message its queue ID, the queue, when it took
+/// it and why it waits. None: the transport could not be asked.
+async fn held_of(sender: &str) -> Option<Vec<String>> {
+    let listed = PathBuf::from(variable("FP_ENGINE_A_OUT")).join("queue.jsonl");
+    let _ = std::fs::remove_file(&listed);
+    asked("show-queue").await;
+    let text = std::fs::read_to_string(&listed).ok()?;
+    let entries: Vec<Value> = text.lines().filter(|line| !line.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>().ok()?;
+    Some(entries.iter().filter(|entry| entry["sender"] == sender)
+        .map(|entry| format!("{} in the queue {} since {}: {}", entry["queue_id"], entry["queue_name"], entry["arrival_time"], entry["recipients"])).collect())
 }
 type Changing = Pin<Box<dyn Future<Output = Result<Change, Refusal>> + Send>>;
 /// What the probe calls a setting: the spam sensitivity, or the blocked senders of a level.
@@ -3645,7 +3663,37 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     // Of each message the transport took: when its hand-over began, when the transport acknowledged it, its token.
     let taken: Vec<(f64, f64, Uuid)> = seen.iter().filter(|(_, _, came, _)| *came == Came::Taken).map(|(began, answered, _, token)| (*began, *answered, *token)).collect();
     let wanted: Vec<Uuid> = taken.iter().map(|(_, _, token)| *token).collect();
-    where_filed(engine, address, secret, &wanted, Duration::from_secs(240)).await;
+    // A delivery that the store put off for a moment is tried again by the transport after 5 to 10 minutes only: not
+    // before 300 seconds are over, and it looks through its queue every 300 seconds (Postfix's own values). That is
+    // longer than this case waits. So for what is in neither folder after a minute the transport is asked first what
+    // it holds, and is then made to try its whole queue again at once, up to three times. What comes then was held, and is
+    // counted. How long the transport would have taken by itself is not measured: the time printed is the one until it
+    // came after all, and one longer than the transport's own next attempt fails. A message that does not come at all fails
+    // below. The tokens of what is missing are left for the harness, which prints the logs' lines about them.
+    const OWN_NEXT_ATTEMPT: f64 = 600.0;
+    let absent = |found: &BTreeMap<String, (usize, usize)>| taken.iter().filter(|(_, _, token)| !found.contains_key(&token.to_string())).copied().collect::<Vec<(f64, f64, Uuid)>>();
+    let mut open = absent(&where_filed(engine, address, secret, &wanted, Duration::from_secs(60)).await);
+    let mut held_until_asked: Vec<i64> = Vec::new();
+    missing(&open.iter().map(|(_, _, token)| *token).collect::<Vec<Uuid>>());
+    if !open.is_empty() {
+        let handed: Vec<String> = open.iter().map(|(began, _, token)| format!("{token} at {:.0} ms", (began - requested) * 1000.0)).collect();
+        eprintln!("{case}: {} messages are in neither folder a minute after the probe, handed over after the request (at {requested:.3}): {handed:?}. The transport says that it holds, of this sender: {:?}", open.len(), held_of(sender).await);
+        // The time counts from the hand-over, or after a stopped rollout from the moment every program ran again.
+        let whole_again = healed.zip(in_force_after).map_or(0.0, |(back, after)| back + after);
+        for _ in 0..3 {
+            asked("flush-transport").await;
+            let still = absent(&where_filed(engine, address, secret, &wanted, Duration::from_secs(60)).await);
+            let now = wall();
+            for (began, _, token) in open.iter().filter(|(_, _, token)| !still.iter().any(|(_, _, other)| other == token)) {
+                let (waited, since) = if *began < whole_again { (now - whole_again, "every program ran again") } else { (now - began, "its hand-over") };
+                eprintln!("{case}: the message {token} came once the transport was made to try again, at most {waited:.1} s after {since}");
+                assert!(waited <= OWN_NEXT_ATTEMPT, "{case}: the message {token} came {waited:.1} s after {since}, later than the transport's own next attempt");
+                held_until_asked.push((waited * 1000.0).round() as i64);
+            }
+            open = still;
+            if open.is_empty() { break }
+        }
+    }
     // And again after five quiet seconds, which is what is judged: a second copy, or a message whose answer was
     // lost, can come after the last one that was waited for.
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3679,7 +3727,21 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     assert!(late.is_none(), "{case}: mail of the sender that the transport took {:.2} s after the request is in the inbox", late.unwrap_or(requested) - requested);
     assert!(!unanswered_in_the_inbox.iter().any(|began| *began > requested + BOUND), "{case}: mail of the sender that was handed over after the bound, and that the transport did not answer for, is in the inbox");
     assert_eq!(refused_and_filed, 0, "{case}: {refused_and_filed} messages that the transport refused or deferred are in a folder although nobody sent them again");
-    assert_eq!(nowhere, 0, "{case}: {nowhere} messages that the transport took are in neither folder");
+    if nowhere > 0 {
+        let tokens: Vec<Uuid> = taken.iter().filter(|(_, token)| place(token) == (0, 0)).map(|(_, token)| *token).collect();
+        missing(&tokens);
+        let (held, unanswered) = (held_of(sender).await, seen.iter().filter(|(_, _, came, _)| *came == Came::Unanswered).count());
+        eprintln!("{case}: in neither folder: {tokens:?}. The transport says that it holds, of this sender: {held:?}");
+        // For the words only: one may have been filed between the look at the folders and the question to the transport.
+        let since = where_filed(engine, address, secret, &tokens, Duration::from_secs(10)).await;
+        let came = tokens.iter().filter(|token| since.contains_key(&token.to_string())).count();
+        let what = match held {
+            None => "late or LOST, because the transport did not say what it holds".to_owned(),
+            Some(held) if held.len() + came >= nowhere => format!("by their number still in the queue or filed since: {held:?}"),
+            Some(held) => format!("at least {} LOST, because the transport holds only these of the sender: {held:?}", nowhere - held.len() - came),
+        };
+        panic!("{case}: {nowhere} messages that the transport took are in neither folder, although it was made to try again: {tokens:?}; filed since: {came}; without an answer to Mail, and perhaps in the queue too: {unanswered}; {what}");
+    }
     assert_eq!(in_both, 0, "{case}: {in_both} messages are in the inbox and in Junk, filed under both values of the setting");
     let asked_late = seen.iter().filter(|(at, _, _, _)| *at > requested + BOUND && *at <= window).count();
     assert!(asked_late > 0, "{case}: nothing was asked later than 5 seconds after the request");
@@ -3693,7 +3755,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         "firstInJunkMsAfterTheRequest": first_in_junk.map(|at| ms(at - requested)), "inForceMs": in_force_after.map(ms),
         "beforeTheRequest": got(0.0, requested), "withinTheBound": got(requested, requested + BOUND), "fromTheBoundToTenSeconds": got(requested + BOUND, window), "afterwards": got(window, end),
         "programsFromTheRequestToTheEnd": programs, "aProgramWasStoppedOrSilent": outage, "aProgramWasStoppedOrSilentInTheTenSeconds": outage_in_the_window,
-        "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice, "inTheInboxWithoutAnAnswer": unanswered_in_the_inbox.len(),
+        "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice, "heldUntilTheTransportWasMadeToTryAgainAtMostMs": held_until_asked, "inTheInboxWithoutAnAnswer": unanswered_in_the_inbox.len(),
         "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "handOversUnavailableAfterwards": unavailable.len(), "unavailableHandOversTookMs": unavailable,
         "firstHandOverTakenMsAfterInForceWasReported": first_taken,
         "takenByTheTransportWhileTheRolloutWasPartial": healed.map(|back| taken.iter().filter(|(at, _)| *at > requested && *at <= back).count()), "ofThoseInNoFolder": nowhere})
