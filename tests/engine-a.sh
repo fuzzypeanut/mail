@@ -345,6 +345,7 @@ mkdir -p "$work/state/out/live"
 requests=$!
 (for _ in $(seq 50); do kicked docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA 9>/dev/null || fail "the running transport did not take a request"; done) >"$work/kicked.txt" 2>&1 \
   || { cat "$work/kicked.txt" >&2; exit 1; }
+! grep -q '^KICKED AGAIN after exit code 1 ' "$work/kicked.txt" || { cat "$work/kicked.txt" >&2; fail "the running transport had no socket for a request"; }
 echo "PASS the running transport took 50 of 50 requests to try its queue again; $(grep -c '^KICKED AGAIN after exit code 141' "$work/kicked.txt" || true) times the queue manager had closed the connection before postkick was done, and the request was made again"
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
