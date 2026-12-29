@@ -109,15 +109,17 @@ async fn leased(engine: &EngineA) -> Leased {
 }
 impl Leased {
     /// Right after the confirmation: no program was stopped for its lease since the request, and the confirmation
-    /// came before the lease that ran at the request was over. Both are added to what the case reports.
-    async fn kept(&self, engine: &EngineA, case: &str, asked: Instant, confirmed: Duration, seen: &mut Value) {
+    /// came before the lease that ran at the request was over. Both are added to what the case reports. The answer is
+    /// for the case to fail on after it has checked the bound of E-29, which holds whatever became of a lease.
+    async fn kept(&self, engine: &EngineA, case: &str, asked: Instant, confirmed: Duration, seen: &mut Value) -> Result<(), String> {
         let after = lapses(&engine.binding).await;
         let during: Vec<u64> = after.iter().zip(self.lapses).map(|(after, before)| after.saturating_sub(before)).collect();
         let left = self.ends.saturating_duration_since(asked);
         seen["lapsesFromTheRequestToTheConfirmation"] = json!({"transport": during[0], "store": during[1], "filter": during[2]});
         seen["leaseLeftAtTheRequestMs"] = json!(left.as_millis() as u64);
-        assert_eq!(during, [0, 0, 0], "{case}: a program was stopped because its lease was over while the withdrawal was put in force (transport, store, filter): {seen}");
-        assert!(confirmed < left, "{case}: Mail had the confirmation after {confirmed:?}, and the lease that ran at the request had {left:?} left: {seen}");
+        if during != [0, 0, 0] { return Err(format!("{case}: a program was stopped because its lease was over while the withdrawal was put in force (transport, store, filter): {seen}")) }
+        if confirmed >= left { return Err(format!("{case}: Mail had the confirmation after {confirmed:?}, and the lease that ran at the request had {left:?} left: {seen}")) }
+        Ok(())
     }
 }
 /// Every token in the two folders a delivery can be filed in, with its folder.
@@ -1269,8 +1271,9 @@ async fn revocation_ends_an_open_session_within_the_bound() {
         }
         let confirmed = start.elapsed();
         let mut kept = json!({});
-        leases.kept(&engine, case, start, confirmed, &mut kept).await;
+        let lease = leases.kept(&engine, case, start, confirmed, &mut kept).await;
         let mut seen = watched.held(case, start, confirmed).await;
+        lease.unwrap_or_else(|why| panic!("{why}"));
         for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
         seen["workingSessions"] = json!({"fetchesOfTheWholeMailbox": worked[0].load(Ordering::SeqCst), "messagesAppendedAndAcknowledged": worked[1].load(Ordering::SeqCst)});
         assert!(signed_in(&engine, address, &secret).await.is_none(), "{case}: a new sign-in was taken");
@@ -1338,9 +1341,10 @@ async fn a_stalled_receive_and_submit_do_not_delay_a_revocation() {
     let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     let confirmed = asked.elapsed();
     let mut kept = json!({});
-    leases.kept(&engine, "a receive and a submit stalled", asked, confirmed, &mut kept).await;
+    let lease = leases.kept(&engine, "a receive and a submit stalled", asked, confirmed, &mut kept).await;
     assert!(!receiving.is_finished() && !submitting.is_finished(), "the stalled sessions ended before the revocation was measured");
     let mut seen = watched.held("a receive and a submit stalled", asked, confirmed).await;
+    lease.unwrap_or_else(|why| panic!("{why}"));
     for (name, value) in kept.as_object().expect("an object") { seen[name.as_str()] = value.clone(); }
     seen["stalledSessions"] = json!(accepted.load(Ordering::SeqCst));
     seen["confirmed"] = json!(revoked.confirmed);
@@ -2121,8 +2125,9 @@ async fn a_revocation_takes_its_turn_from_a_change_that_is_being_staged() {
     let revoked = hosting.credential_revoke(&who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
     let confirmed = asked.elapsed();
     let mut kept = json!({});
-    leases.kept(&engine, "another change being staged", asked, confirmed, &mut kept).await;
+    let lease = leases.kept(&engine, "another change being staged", asked, confirmed, &mut kept).await;
     let mut seen = watched.held("another change being staged", asked, confirmed).await;
+    lease.unwrap_or_else(|why| panic!("{why}"));
     let gave_way = changing.await.expect("the change ends");
     engine.stall(Duration::ZERO);
     let again = engine.spam_sensitivity_set(&ServerChecked::synthetic(Uuid::new_v4()), Sensitivity::Low).await;
@@ -3897,8 +3902,9 @@ async fn a_revocation_is_not_held_up_by_a_slow_settings_update_that_has_mails_tu
     let confirmed = asked.elapsed();
     let owed = owing.await.expect("the withdrawal is owed");
     let mut kept = json!({});
-    leases.kept(&engine, "a slow settings update has the turn", asked, confirmed, &mut kept).await;
+    let lease = leases.kept(&engine, "a slow settings update has the turn", asked, confirmed, &mut kept).await;
     let mut seen = watched.held("a slow settings update has the turn", asked, confirmed).await;
+    lease.unwrap_or_else(|why| panic!("{why}"));
     let gave_way = changing.await.expect("the change ends");
     engine.stall(Duration::ZERO);
     // Asked again, as the recovery asks: the change that gave way is made.

@@ -95,7 +95,16 @@ struct Program {
     given: Option<Given>,
 }
 
+/// The transport's lookup tables. Its checkers do not open them: `postconf` reads `main.cf` and `master.cf`, and
+/// `postfix check` asks `postconf`, looks at the owners and modes of its directories and goes through the whole queue.
+/// Shown on the pinned version: with every table replaced by random bytes, and with no table there at all, all three
+/// answer as they did before. A file that is not named here counts as read, so a new one is checked until it is listed.
+const POSTFIX_TABLES: &[&str] = &["closed_addresses", "header_checks", "held_recipients", "internal_senders", "own_addresses", "return_checks", "sender_identities", "sender_logins",
+    "sender_routes", "store_replies", "virtual_aliases", "virtual_domains", "virtual_mailboxes"];
+
 impl Program {
+    /// The files of its part that its checkers do not read (`Volume::stage`).
+    fn unread(&self) -> &'static [&'static str] { if self.name == "postfix" { POSTFIX_TABLES } else { &[] } }
     /// Whether the program answers what the agent asks on a connection its port took, within the time given. A
     /// program with nothing to be asked has answered by taking the connection.
     fn answers(&self, stream: &mut TcpStream, within: Duration) -> bool {
@@ -433,7 +442,9 @@ struct Volume { program: &'static Program, root: PathBuf,
     /// The copies that write into this store now (`copy.rs`).
     takes: Arc<copy::Takes>,
     /// What the connections of the transport's agent noted about its queue (`queue.rs`).
-    noting: Arc<queue::Noting> }
+    noting: Arc<queue::Noting>,
+    /// The digest of the files the program's checkers read, as they last accepted them in the life of this agent.
+    accepted: Arc<std::sync::Mutex<Option<String>>> }
 
 struct Agent { volume: Volume, child: Option<u32>, loaded: Option<Named>, reads: u64,
     /// When the lease is over, on the clock of `monotonic_ms`. 0: there was none yet.
@@ -725,13 +736,21 @@ impl Volume {
         })();
         let checked = written.map_err(|error| { log(&format!("revision {revision} could not be written: {error}")); Why::Failed }).and_then(|_| {
             let staged = incoming.join(self.program.name);
-            for check in self.program.checks {
+            // The checkers are fixed programs of this image. Given the bytes they accepted before, they accept them
+            // again, so they are run only when a file they read is another one. The transport's checker took 0.6 to
+            // 1.1 seconds of the lease from every withdrawal of access, which changes tables only (PRD 0093, piece
+            // 8c-34), and longer the more mail is queued. An agent that was started again checks once.
+            let read = wire::digest(decoded.iter().filter(|(path, _)| !self.program.unread().contains(*path)).map(|(path, bytes)| (*path, bytes.as_slice())));
+            let mut accepted = self.accepted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let checks = if accepted.as_ref() == Some(&read) { &[] } else { self.program.checks };
+            for check in checks {
                 match fixed(check.command, (STAGED, staged.to_str().ok_or(Why::Failed)?), check.silent) {
                     Some((true, _)) => {}
                     Some((false, _)) => { log(&format!("{} refused revision {revision}", check.command[0])); return Err(Why::CheckRefused) }
                     None => return Err(Why::Failed),
                 }
             }
+            *accepted = Some(read);
             fs::rename(&incoming, &end).and_then(|_| fs::File::open(self.revisions())?.sync_all()).map_err(|_| Why::Failed)
         });
         if checked.is_err() { let _ = fs::remove_dir_all(&incoming); }
@@ -1608,7 +1627,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     let watch = watch()?;
     let tls = tls()?;
     unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t); libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t); }
-    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION), takes: Default::default(), noting: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
+    let mut agent = Agent { volume: Volume { program, root: PathBuf::from(REVISION), takes: Default::default(), noting: Default::default(), accepted: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: Some(watch), alone: false };
     let (asked, inbox) = std::sync::mpsc::channel::<Asked>();
     let (held, busy) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     agent.begin()?;
@@ -1712,7 +1731,7 @@ mod tests {
         let root = PathBuf::from(format!("/tmp/fp-agent-test-{}", program.name));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("revisions")).expect("a volume");
-        Agent { volume: Volume { program, root, takes: Default::default(), noting: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
+        Agent { volume: Volume { program, root, takes: Default::default(), noting: Default::default(), accepted: Default::default() }, child: None, loaded: None, reads: 0, until: 0, lapses: 0, read_at: 0, offered: 0, started: 0, listens: false, clear: 0, watch: None, alone: false }
     }
     /// An agent with a watcher, here a thread of the test: what `watch` starts as a process.
     fn watched(program: &'static Program) -> Agent {
@@ -2486,6 +2505,40 @@ mod tests {
         agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
         assert_eq!((agent.child.is_some(), agent.reads, numbers(&agent.state())), (true, 2, (Some(2), Some(2))));
         end(&mut agent);
+    }
+
+    /// The checkers run for each revision that changes a file they read, and for no other: one that changes a table of
+    /// the transport is staged without them. What they refused is never taken as accepted, and an agent that was
+    /// started again knows of nothing accepted.
+    #[test]
+    fn checkers_run_again_only_for_what_they_read() {
+        let _one = one();
+        // Counts its runs, and refuses a main.cf that says so.
+        static POSTFIX: Program = Program { name: "postfix", start: &["sleep", "600"], checks: &[Fixed { command: &["sh", "-c", "echo run >> /tmp/fp-agent-test-postfix/runs; ! grep -q refused \"$1/main.cf\"", "sh", STAGED], silent: true }],
+            reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        static OTHER: Program = Program { name: "other", start: &["sleep", "600"], checks: &[Fixed { command: &["sh", "-c", "echo run >> /tmp/fp-agent-test-other/runs"], silent: true }],
+            reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        let runs = |agent: &Agent| fs::read_to_string(agent.root.join("runs")).unwrap_or_default().lines().count();
+        let staged = |agent: &Agent, revision: u64, content: &[(&str, &str)]| { let (next, part) = files(content); (agent.stage(revision, &hash('1'), &part, &next), runs(agent)) };
+        let agent = volume_of(&POSTFIX);
+        let main = ("main.cf", "a = 1\n");
+        assert_eq!(staged(&agent, 1, &[main, ("sender_logins", "olivia\n")]), (Ok(()), 1), "the first revision is checked");
+        assert_eq!(staged(&agent, 2, &[main, ("sender_logins", "")]), (Ok(()), 1), "a table is another one");
+        assert_eq!(staged(&agent, 3, &[main]), (Ok(()), 1), "a table is gone");
+        assert_eq!(staged(&agent, 4, &[main, ("another_file", "x\n")]), (Ok(()), 2), "a file that is not known to be unread");
+        assert_eq!(staged(&agent, 5, &[("main.cf", "refused\n")]), (Err(Why::CheckRefused), 3));
+        assert_eq!(staged(&agent, 6, &[("main.cf", "refused\n")]), (Err(Why::CheckRefused), 4), "refused once is not accepted later");
+        assert!(!agent.directory((6, &hash('1'))).exists(), "a refused revision is not staged");
+        assert_eq!(staged(&agent, 7, &[main]), (Ok(()), 5), "not the files that were accepted last");
+        let again = Volume { program: &POSTFIX, root: agent.root.clone(), takes: Default::default(), noting: Default::default(), accepted: Default::default() };
+        let (next, part) = files(&[main]);
+        assert_eq!((again.stage(8, &hash('1'), &part, &next), runs(&agent)), (Ok(()), 6), "an agent that was started again");
+        // No other program has a file that its checkers are known not to read.
+        let agent = volume_of(&OTHER);
+        assert_eq!(staged(&agent, 1, &[("sender_logins", "olivia\n")]), (Ok(()), 1));
+        assert_eq!(staged(&agent, 2, &[("sender_logins", "")]), (Ok(()), 2));
+        assert_eq!(staged(&agent, 3, &[("sender_logins", "")]), (Ok(()), 2), "the same part");
+        assert!(PROGRAMS.iter().all(|program| program.name == "postfix" || program.unread().is_empty()));
     }
 
     /// Review of pull request 55. A revision that only adds to files read at each use is answered in the second after
