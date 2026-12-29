@@ -532,6 +532,7 @@
     if (account.paused) return 'Paused. If this lasts, ask your administrator.'
     if (account.status === 'credentials') return 'Password needed'
     if (account.status === 'error') return codeText(account.statusCode)
+    if (account.status === 'disabled') return account.statusCode ? codeText(account.statusCode) : 'Disabled'
     if (account.syncPending || account.status === 'syncing') return 'Updating…'
     return account.lastSyncAt ? `Updated ${shortDate(account.lastSyncAt)}` : 'Waiting to update'
   }
@@ -690,7 +691,7 @@
               <strong>{submission.subject || '(no subject)'}</strong>
               <span class="mail-muted">{accountById.get(submission.accountId)?.email} · {submission.recipients} {submission.recipients === 1 ? 'recipient' : 'recipients'}</span>
               <span class="mail-outbox-status">{submissionText[submission.status]}{submission.status === 'scheduled' ? ` for ${longDate(submission.notBefore)}` : ''}
-                {#if submission.errorCode && submission.status !== 'relayed'} — {codeText(submission.errorCode)}{/if}
+                {#if submission.errorCode && submission.status !== 'relayed'} — {codeText(submission.errorCode)}{submission.errorCode === 'SERVER_UNAVAILABLE' && submission.status === 'queued' ? ' Mail will try again by itself.' : ''}{/if}
                 {#if submission.status === 'relayed' && submission.sentCopy === 'reconciled'} · Saved in Sent{/if}</span>
               {#if submission.status === 'failed' && changedDrafts.includes(submission.id)}
                 <span class="mail-outbox-note" role="alert">{codeText('DRAFT_CHANGED')}</span>

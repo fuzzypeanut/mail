@@ -90,6 +90,10 @@ Required test cases. The administrator enters `alice@example.test` and the name 
 
 Every case also checks that the raw response contains no subject, recipient or other message data, with matching messages present in the mailbox.
 
+## B-1 on a hosted mailbox
+
+On a mailbox that Engine A hosts ([0093](0093-mail-hosting-engines.md), E-13) the store's script does the matching, not `src/blocking.rs`. [The match table](../../tests/engine/render-fixtures/blocked-matching/cases.json) gives both the same cases. Where they differ, the case names the difference and its disposition against B-1: which side is right and why it stands. All are provisional and wait for the owner (0093, Order, step 8, "Second review of the renderer").
+
 ## Out of scope
 
 - Refusing, bouncing or deleting messages.

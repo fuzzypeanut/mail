@@ -1,0 +1,25 @@
+{
+ "version": 1,
+ "transcripts": [
+  {"id": "receive-announces", "what": "What the listener for other servers offers: TLS, and no sign-in.", "listener": "receive", "steps": [
+   {"expect": "220"}, {"send": "EHLO client.peer.test", "expect": "250", "keep": "announced"}, {"send": "AUTH PLAIN {plain}", "expect": "503"}, {"tls": true, "expect": "220"},
+   {"send": "EHLO client.peer.test", "expect": "250", "keep": "announced"}, {"send": "QUIT", "expect": "221"}]},
+  {"id": "receive-recipients", "what": "A hosted mailbox is taken, one that does not exist and one elsewhere are refused in the session.", "listener": "receive", "steps": [
+   {"expect": "220"}, {"send": "EHLO client.peer.test", "expect": "250"}, {"send": "MAIL FROM:<peer@peer.test>", "expect": "250"}, {"send": "RCPT TO:<{member}>", "expect": "250"},
+   {"send": "RCPT TO:<nobody-here@{domain}>", "expect": "550"}, {"send": "RCPT TO:<somebody@outside.test>", "expect": "554"}, {"send": "RSET", "expect": "250"}, {"send": "QUIT", "expect": "221"}]},
+  {"id": "submission-needs-tls-and-a-sign-in", "what": "Nothing is offered or taken before TLS, nothing is taken before a sign-in, and a wrong password is refused.", "listener": "submission", "steps": [
+   {"expect": "220"}, {"send": "EHLO client.example.test", "expect": "250", "keep": "announced"}, {"send": "MAIL FROM:<{member}>", "expect": "530"}, {"tls": true, "expect": "220"},
+   {"send": "EHLO client.example.test", "expect": "250", "keep": "announced"}, {"send": "MAIL FROM:<{member}>", "expect": "250"}, {"send": "RCPT TO:<peer@peer.test>", "expect": "554"}, {"send": "RSET", "expect": "250"},
+   {"send": "AUTH PLAIN {wrong}", "expect": "535"}, {"send": "QUIT", "expect": "221"}]},
+  {"id": "submission-own-address", "what": "A signed-in member sends from the address the member owns, and from no other.", "listener": "submission", "steps": [
+   {"expect": "220"}, {"send": "EHLO client.example.test", "expect": "250"}, {"tls": true, "expect": "220"}, {"send": "EHLO client.example.test", "expect": "250"}, {"send": "AUTH PLAIN {plain}", "expect": "235"},
+   {"send": "MAIL FROM:<{member}>", "expect": "250"}, {"send": "RCPT TO:<peer@peer.test>", "expect": "250"}, {"send": "RSET", "expect": "250"},
+   {"send": "MAIL FROM:<somebody-else@{domain}>", "expect": "250"}, {"send": "RCPT TO:<peer@peer.test>", "expect": "553"}, {"send": "QUIT", "expect": "221"}]},
+  {"id": "imap-session", "what": "A member signs in, makes a folder, keeps a message in it, marks and removes it.", "listener": "imap", "steps": [
+   {"expect": "OK"}, {"send": "CAPABILITY", "expect": "OK", "keep": "announced"}, {"send": "SELECT INBOX", "expect": "BAD"}, {"send": "LOGIN \"{member}\" \"{secret}\"", "expect": "OK"},
+   {"send": "CAPABILITY", "expect": "OK", "keep": "announced"}, {"send": "CREATE \"Conformance\"", "expect": "OK"}, {"send": "SELECT \"Conformance\"", "expect": "OK", "keep": "untagged"},
+   {"send": "APPEND \"Conformance\" (\\Seen) {23+}\nSubject: kept\n\nBody\n", "expect": "OK"}, {"send": "UID FETCH 1:* (FLAGS)", "expect": "OK", "keep": "untagged"},
+   {"send": "UID STORE 1:* +FLAGS (\\Deleted $Kept)", "expect": "OK", "keep": "untagged"}, {"send": "EXPUNGE", "expect": "OK", "keep": "untagged"}, {"send": "NONSENSE", "expect": "BAD"},
+   {"send": "UNSELECT", "expect": "OK"}, {"send": "DELETE \"Conformance\"", "expect": "OK"}, {"send": "LOGOUT", "expect": "OK"}]}
+ ]
+}

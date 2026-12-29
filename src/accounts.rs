@@ -70,6 +70,7 @@ pub async fn owned(app: &App, who: &Actor, id: Uuid) -> Result<Account, Fault> {
 }
 
 pub async fn connect_imap(app: &App, account: &Account) -> Result<imap::Connection, Failure> {
+    if account.status == "disabled" { return Err(Failure::Disabled) }
     let credential = account.sealed_credential.as_ref()
         .and_then(|sealed| app.sealer.open(sealed, &account.organization, account.actor, account.id))
         .ok_or(Failure::Authentication)?;
@@ -77,6 +78,7 @@ pub async fn connect_imap(app: &App, account: &Account) -> Result<imap::Connecti
 }
 
 pub async fn connect_smtp(app: &App, account: &Account) -> Result<lettre::transport::smtp::client::AsyncSmtpConnection, Failure> {
+    if account.status == "disabled" { return Err(Failure::Disabled) }
     let credential = account.sealed_credential.as_ref()
         .and_then(|sealed| app.sealer.open(sealed, &account.organization, account.actor, account.id))
         .ok_or(Failure::Authentication)?;
@@ -242,6 +244,85 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Hosted { mailbox: Uuid }
+
+/// Why the hosting layer did nothing, as an answer. Another organization's mailbox is not found, like one that
+/// does not exist; no engine selected is the same answer for every request.
+fn hosting_refused(refused: crate::hosting::Refused) -> Fault {
+    use crate::{engine::Refusal, hosting::Refused};
+    match refused {
+        Refused::NoEngine => Fault(StatusCode::NOT_FOUND, "HOSTING_NOT_ENABLED", "This installation hosts no mail."),
+        Refused::Because(refusal) | Refused::Denied(refusal) => match refusal {
+            Refusal::NotFound => MISSING,
+            Refusal::Invalid => INVALID,
+            Refusal::Disabled => Fault(StatusCode::CONFLICT, "HOSTED_MAILBOX_DISABLED", "This mailbox is disabled."),
+            Refusal::Conflict => CONFLICT,
+            Refusal::Deferred => Fault(StatusCode::SERVICE_UNAVAILABLE, "HOSTING_CHANGE_WAITS", "An earlier change of mail hosting is not finished. Nothing was changed. Try again shortly."),
+            _ => crate::UNAVAILABLE,
+        },
+    }
+}
+
+/// PRD 0093 E-11: connects Mail's own client to a hosted mailbox, for the member the mailbox belongs to. The
+/// request is an administrator's: Authorization is asked for the permission to manage the organization's hosting,
+/// for this request, before the body is read. The mailbox is looked up in the organization of that decision only,
+/// so another organization's mailbox is not found, like one that does not exist. The answer holds no secret.
+pub async fn connect_hosted(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    use crate::hosting::{Admitted, Hosting, client::NotConnected};
+    let who = Admitted::organization(&app, &headers).await?;
+    let request: Hosted = body(&headers, &bytes)?;
+    match Hosting::of(&app).account_connect(&who, request.mailbox, &app.policy).await {
+        Ok(connected) => {
+            app.wake.notify_waiters();
+            Ok((StatusCode::CREATED, Json(json!({"account": connected.account, "member": connected.member, "revision": connected.change.revision,
+                "state": connected.change.state}))).into_response())
+        }
+        Err(NotConnected::NotApproved) => Err(Fault::server(Failure::Policy)),
+        Err(NotConnected::Refused(crate::hosting::Refused::Because(crate::engine::Refusal::Deferred))) => Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "HOSTING_CHANGE_WAITS",
+            "An earlier change of mail hosting is not finished, so the mailbox was not connected. It is finished when the mail engine can be reached. Try again then.")),
+        Err(NotConnected::Refused(refused)) => Err(hosting_refused(refused)),
+    }
+}
+
+/// PRD 0093 E-16, for an administrator, admitted like `connect_hosted`: disables a hosted mailbox. The layer commits
+/// the change, stops the account of the mailbox in that commit, and asks the engine to end the access. `state` is
+/// active only when the engine answered that no session is left. A disabling that waits for an older change of the same
+/// mailbox changes nothing, and that wait has no bound of its own: the answer names what ends the access meanwhile.
+pub async fn disable_hosted(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    use crate::hosting::{Admitted, Hosting};
+    let who = Admitted::organization(&app, &headers).await?;
+    let request: Hosted = body(&headers, &bytes)?;
+    let changed = Hosting::of(&app).mailbox_disable(&who, request.mailbox).await.map_err(|refused| match refused {
+        crate::hosting::Refused::Because(crate::engine::Refusal::Deferred) => Fault(StatusCode::SERVICE_UNAVAILABLE, "HOSTING_CHANGE_WAITS",
+            "An earlier change of this mailbox is not finished, so it was not disabled. Try again shortly. To end its access now, revoke its credential: that waits for no other change."),
+        other => hosting_refused(other),
+    })?;
+    ok(json!({"mailbox": request.mailbox, "revision": changed.revision, "state": changed.state}))
+}
+
+/// Restores a disabled hosted mailbox, for an administrator. Its account synchronizes again by itself.
+pub async fn restore_hosted(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    use crate::hosting::{Admitted, Hosting};
+    let who = Admitted::organization(&app, &headers).await?;
+    let request: Hosted = body(&headers, &bytes)?;
+    let changed = Hosting::of(&app).mailbox_restore(&who, request.mailbox).await.map_err(hosting_refused)?;
+    app.wake.notify_waiters();
+    ok(json!({"mailbox": request.mailbox, "revision": changed.revision, "state": changed.state}))
+}
+
+/// Revokes the credential of a hosted mailbox, for an administrator. Mail refuses the credential and stops the
+/// account from the commit of the revocation; `confirmed` says whether the engine confirmed that sign-in is refused
+/// and no session is left. Asking again asks the engine again, until it is confirmed.
+pub async fn revoke_hosted(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    use crate::hosting::{Admitted, Hosting};
+    let who = Admitted::organization(&app, &headers).await?;
+    let request: Hosted = body(&headers, &bytes)?;
+    let revoked = Hosting::of(&app).access_revoke(&who, request.mailbox).await.map_err(hosting_refused)?;
+    ok(json!({"mailbox": request.mailbox, "revision": revoked.revision, "confirmed": revoked.confirmed}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target { id: Uuid }
 
 pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
@@ -252,6 +333,12 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let current = owned(&app, &who, target.id).await?;
     if current.revision != revision { return Err(STALE) }
     if checked.email != current.email { return Err(INVALID) }
+    // The account of a hosted mailbox is connected by the hosting layer: its servers are the operator's and nobody
+    // types its secret. The member changes the name, the Sent copy and the retention only.
+    if crate::hosting::client::hosted(&app.db, &current.organization, current.actor, current.id).await?
+        && (settings.password.is_some() || checked.imap != current.imap() || checked.smtp != current.smtp() || checked.username != current.username || checked.provider != current.provider) {
+        return Err(Fault(StatusCode::CONFLICT, "HOSTED_ACCOUNT", "This mailbox is hosted here. Its connection is managed by your administrator."));
+    }
     // A choice stored before a lower limit was set stays stored and is clamped when it is used; only a new choice is refused.
     // Here only to save a connection test: the check that counts is made with the write.
     if checked.retention_days != current.retention_days {

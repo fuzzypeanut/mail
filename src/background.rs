@@ -4,11 +4,59 @@
 //! its explicit "no" is recorded as a denial. Without an answer Mail stops too, but records nothing about the member.
 //! Nothing is lost in either case: accounts, the cache and waiting messages stay for when access returns.
 
-use std::{collections::BTreeMap, time::Duration};
-use fuzzypeanut_sdk::Access;
+use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};
+use ring::signature::Ed25519KeyPair;
+use fuzzypeanut_sdk::{Access, ApplicationAccess, Client, application_access::{Health, Route}};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use crate::{App, BACKGROUND_AUTHORIZED, net::Failure};
+use crate::{ACTION, App, BACKGROUND_AUTHORIZED, net::Failure};
+
+/// What tests/run.sh looks for in the program of the image, and must not find there.
+#[cfg(test)]
+const EVERYONE_MAY_USE_MAIL: &str = "TEST BUILD ONLY: everyone may use Mail";
+
+/// Who says whether a member may use Mail now: the platform. The other one exists only in the test build (`cfg(test)`), for
+/// tests without an Authorization service. No setting selects it, and tests/run.sh checks that the image does not contain it.
+pub enum Platform {
+    Asked(ApplicationAccess),
+    #[cfg(test)]
+    AllowsEveryone,
+}
+
+impl Platform {
+    /// Asks as this workload, with its own key.
+    pub fn new(principal: &str, key: Arc<Ed25519KeyPair>) -> Platform {
+        Platform::Asked(ApplicationAccess::new(principal, Route { action: ACTION.into(), route_id: "mailbox".into(), capability_version: "1.0.0".into() },
+            move |message| key.sign(message).as_ref().to_vec()))
+    }
+
+    async fn check(&self, client: &Client, organization: &str, members: &[&str]) -> HashMap<String, Access> {
+        match self {
+            Platform::Asked(access) => access.check(client, organization, members).await,
+            #[cfg(test)]
+            Platform::AllowsEveryone => {
+                std::hint::black_box(EVERYONE_MAY_USE_MAIL);
+                members.iter().map(|id| ((*id).to_owned(), Access::Allowed)).collect()
+            }
+        }
+    }
+
+    async fn lost(&self, client: &Client, organization: &str, member: &str) {
+        match self {
+            Platform::Asked(access) => access.lost(client, organization, member).await,
+            #[cfg(test)]
+            Platform::AllowsEveryone => std::future::pending().await,
+        }
+    }
+
+    async fn health(&self) -> Health {
+        match self {
+            Platform::Asked(access) => access.health().await,
+            #[cfg(test)]
+            Platform::AllowsEveryone => Health::default(),
+        }
+    }
+}
 
 /// Members by organization and account: two SQL arrays of the same length.
 #[derive(Default)]

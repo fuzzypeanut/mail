@@ -3,7 +3,9 @@ mod accounts;
 mod blocking;
 mod content;
 mod drafts;
+mod engine;
 mod groups;
+mod hosting;
 mod sharing_directory;
 mod folders;
 mod imap;
@@ -28,7 +30,7 @@ use axum::{Json, Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, S
     response::{IntoResponse, Response}, routing::{get, post}};
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use fuzzypeanut_sdk::{ApplicationAccess, Client, ResourceReference, application_access};
+use fuzzypeanut_sdk::{Client, ResourceReference};
 use ring::signature::Ed25519KeyPair;
 use rustls::{RootCertStore, ServerConfig, pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier};
@@ -59,12 +61,15 @@ pub struct App {
     authorization: Client,
     principal: String,
     readiness: Arc<Ed25519KeyPair>,
-    access: ApplicationAccess,
+    access: background::Platform,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
     pub sync_slots: Arc<tokio::sync::Semaphore>,
     pub wake: tokio::sync::Notify,
     pub sending: send::Limits,
+    /// The hosting engine the operator selected (PRD 0093). None is the default: Mail then starts no engine workload and
+    /// opens no mail listener, and `hosting`, the only code that asks an engine, refuses everything. No route calls it.
+    pub engine: Option<Arc<dyn engine::Engine>>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +115,8 @@ impl Fault {
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
             Access => DENIED,
+            Unavailable => Fault(StatusCode::BAD_GATEWAY, "SERVER_UNAVAILABLE", "The mail server is not available at the moment."),
+            Disabled => Fault(StatusCode::CONFLICT, "ACCOUNT_DISABLED", "This mailbox is disabled."),
         }
     }
 }
@@ -172,8 +179,10 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
     }
 }
 
-/// Background work requires a request of the member's from the last 30 days and no later denial. This is the outer limit:
-/// `background` also asks the platform before the work and before each of its lasting effects.
+/// Background work requires authorization evidence and no later denial. The evidence is the last request of the member
+/// that the Authorization authority allowed (`actor`). This is the outer limit: `background` also asks the platform before
+/// the work and before each of its lasting effects, so work ends within 5 seconds of a withdrawal (PRD 0098). The evidence
+/// counts for 30 days, for the account of a hosted mailbox too (PRD 0093 E-16, amended).
 pub const BACKGROUND_AUTHORIZED: &str = "EXISTS (SELECT FROM actor_access x WHERE x.organization=account.organization
     AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - interval '30 days')";
 
@@ -196,6 +205,8 @@ pub fn if_match(headers: &HeaderMap) -> Result<i64, Fault> {
 
 pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, Fault> {
     if !single(headers, "content-type").is_some_and(|v| v.split(';').next() == Some("application/json")) { return Err(INVALID) }
+    // Every request is an object. Without this a list of the fields' values in their order would be read as one.
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') { return Err(INVALID) }
     serde_json::from_slice(bytes).map_err(|_| INVALID)
 }
 
@@ -223,50 +234,16 @@ async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>
 
 fn route(path: &str) -> String { format!("{PREFIX}{path}") }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
-    if std::env::args().nth(1).as_deref() == Some("migrate") {
-        let path = std::env::var("FP_DATABASE_URL_FILE")?;
-        let options = fs::read_to_string(path)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
-        let db = PgPoolOptions::new().max_connections(2).connect_with(options).await?;
-        sqlx::migrate!().run(&db).await?;
-        return Ok(());
-    }
-    let bundle = Path::new(BUNDLE);
-    let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
-    let ca_path = bundle.join("gateway-ca.crt");
-    let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
-    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
-    let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
-        .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
-    ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
-    let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
-        .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
-    let readiness_key = Arc::new(readiness_key);
-    let signer = readiness_key.clone();
-    let access = ApplicationAccess::new(config.workload_identity.clone(),
-        application_access::Route { action: ACTION.into(), route_id: "mailbox".into(), capability_version: "1.0.0".into() },
-        move |message| signer.sign(message).as_ref().to_vec());
-    // Fail closed: without the approved destinations and sealing key Mail does not start.
-    let policy = net::Policy::load(&fs::read(DESTINATIONS).context("approved mail destinations unavailable")?)?;
-    let sealer = secret::Sealer::new(&fs::read(CREDENTIAL_KEY).context("mail credential key unavailable")?)?;
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
-    let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-    let certs = CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
-    let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
-    let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, policy, sealer,
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(),
-    });
-    sync::spawn(app.clone());
-    send::spawn(app.clone());
-    let router = Router::new()
+/// Every route of the service. Apart from `main` only tests build it, on a loopback listener of their own.
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
         .route(&route("/providers"), get(accounts::providers))
         .route(&route("/accounts"), get(accounts::list).post(accounts::create).put(accounts::update).delete(accounts::remove))
         .route(&route("/accounts/test"), post(accounts::test))
+        .route(&route("/accounts/hosted"), post(accounts::connect_hosted))
+        .route(&route("/accounts/hosted/disable"), post(accounts::disable_hosted))
+        .route(&route("/accounts/hosted/restore"), post(accounts::restore_hosted))
+        .route(&route("/accounts/hosted/revoke"), post(accounts::revoke_hosted))
         .route(&route("/accounts/sync"), post(accounts::sync_now))
         .route(&route("/accounts/access"), get(accounts::sharing).put(accounts::share).delete(accounts::revoke))
         .route(&route("/accounts/access/recipients"),
@@ -318,7 +295,72 @@ async fn main() -> Result<()> {
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(1024 * 1024))
-        .with_state(app);
+        .with_state(app)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        let path = std::env::var("FP_DATABASE_URL_FILE")?;
+        let options = fs::read_to_string(path)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
+        let db = PgPoolOptions::new().max_connections(2).connect_with(options).await?;
+        sqlx::migrate!().run(&db).await?;
+        return Ok(());
+    }
+    // Fail closed: a selection Mail does not understand stops it before it connects to anything.
+    let selected = engine::selected()?;
+    let bundle = Path::new(BUNDLE);
+    let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
+    let ca_path = bundle.join("gateway-ca.crt");
+    let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
+    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    selected.attach(&db);
+    // PRD 0093, E-22: after a restore the operator lists what the engine holds back, and releases it. Both commands run
+    // beside the service, with its configuration; neither starts a server, renews a lease or changes a revision.
+    match std::env::args().nth(1).as_deref() {
+        Some(command @ ("engine-restored" | "engine-release")) => {
+            let review = std::env::args().nth(2);
+            // The release is of a list the operator read, never of whatever is on hold: it needs that list's name.
+            if command == "engine-release" && review.is_none() { anyhow::bail!("engine-release needs the \"review\" that engine-restored printed") }
+            println!("{}", serde_json::to_string_pretty(&selected.restored(review.as_deref().filter(|_| command == "engine-release")).await?)?);
+            return Ok(());
+        }
+        _ => {}
+    }
+    selected.keep();
+    let engine = selected.engine.clone();
+    let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
+        .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
+    ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
+    let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
+        .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
+    // Fail closed: without the approved destinations and sealing key Mail does not start.
+    let policy = net::Policy::load(&fs::read(DESTINATIONS).context("approved mail destinations unavailable")?)?;
+    let sealer = secret::Sealer::new(&fs::read(CREDENTIAL_KEY).context("mail credential key unavailable")?)?;
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
+    let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certs = CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
+    let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
+    let readiness_key = Arc::new(readiness_key);
+    let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
+    let app = Arc::new(App {
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, policy, sealer,
+        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
+    });
+    sync::spawn(app.clone());
+    send::spawn(app.clone());
+    // PRD 0093: with an engine selected, what Mail committed and the engine was not told, or did not acknowledge,
+    // before the last stop is replayed now. Without one this does nothing: no engine is the default.
+    // And not once: the recovery runs for as long as the service does. It asks first for every withdrawal of access
+    // that the engine has not confirmed, then reconciles, and tries again by itself after a pause that grows to a
+    // bound, so an engine that could not be reached at the start is asked again without anybody's request. What is
+    // left unsettled, and an engine that refuses a change it had acknowledged, are written where the workers write
+    // their failures.
+    if app.engine.is_some() { hosting::recover(app.clone()); }
+    let router = router(app);
     axum_server::bind_rustls(SocketAddr::from(([0, 0, 0, 0], 8080)), RustlsConfig::from_config(Arc::new(tls)))
         .serve(router.into_make_service()).await?;
     Ok(())

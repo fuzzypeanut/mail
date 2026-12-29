@@ -7,6 +7,7 @@ import email.policy
 import email.utils
 import hashlib
 import imaplib
+import io
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,21 @@ CA = "/mailserver/ca.crt"
 PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin", "grace", "perf", "crash", "junk")}
 # Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
 LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
+
+# What the suite runs against: "greenmail", or "engine-a", the pinned programs of PRD 0093 behind tests/engine-a/provider.py.
+PROVIDER = os.environ.get("FP_TEST_PROVIDER", "greenmail")
+
+def greenmail_only(case):
+    """Whether to run a case that needs GreenMail itself. With Engine A it is left out, and only if it is listed with its
+    reason in tests/engine-a/greenmail-only.txt. The runner fails when a listed case was not met (tests/run.sh)."""
+    if PROVIDER == "greenmail":
+        return True
+    listed = [line.split()[0] for line in Path("/tests/engine-a/greenmail-only.txt").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    assert case in listed, f"{case} is not on the list of cases for GreenMail only"
+    with (root / "greenmail-only-met").open("a") as met:
+        met.write(case + "\n")
+    print(f"GREENMAIL-ONLY {case}: not run with {PROVIDER} (tests/engine-a/greenmail-only.txt)")
+    return False
 
 def write(name, value):
     (root / name).write_text(value if isinstance(value, str) else json.dumps(value))
@@ -162,7 +178,9 @@ WORKSPACE_GATEWAY, ADMINISTRATIVE_GATEWAY = "fixture-gateway", "fixture-admin-ga
 
 def gateway_of(path):
     """The Gateway through which a request for this path of Mail comes in an installation."""
-    administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization"))
+    # The routes under /accounts/hosted are decided by the organization's settings permission (PRD 0093 E-11), which
+    # counts only on a delegation of the administrative Gateway.
+    administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization")) or path.startswith("/accounts/hosted")
     return ADMINISTRATIVE_GATEWAY if administrative or path.startswith("/settings/diagnosis/") else WORKSPACE_GATEWAY
 
 def token(org, who, gateway=WORKSPACE_GATEWAY):
@@ -180,10 +198,17 @@ def token(org, who, gateway=WORKSPACE_GATEWAY):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0):  # noqa: PLR0913
+    """One request. With repeat, for a read that a phase polls: asked again when its delegation was over on arrival."""
+    assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
-    all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+    # Authorization takes a delegation for five seconds at most. One whose signing took long is replaced before it is sent.
+    for _ in range(10):
+        asked = int(time.time())
+        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+        if time.time() < asked + 2:
+            break
     if body is not None:
         all_headers["Content-Type"] = "application/json"
     all_headers.update(headers or {})
@@ -195,8 +220,13 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
         answer = error
     with answer:
         text = answer.read()
-        expected_set = expected if isinstance(expected, (tuple, list, set)) else (expected,)
-        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400])
+        expected_set = set(expected) if isinstance(expected, (tuple, list, set)) else {expected}
+        # On a busy machine the delegation can be over before Mail has asked Authorization. Mail's answer does not say whether
+        # that was the reason, so nothing but a read that asked for it is repeated, and only after the refusal of access itself.
+        if repeat and answer.status == 403 and 403 not in expected_set and time.time() >= asked + 5 and json.loads(text).get("code") == "ACCESS_DENIED":
+            print(f"AGAIN {method} {path}: 403 {time.time() - asked:.1f} s after its delegation was issued, for five seconds at most", file=sys.stderr, flush=True)
+            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1)
+        assert answer.status in expected_set, (method, path, answer.status, expected, text[:400], f"{time.time() - asked:.1f} s after its delegation was issued")
         if raw:
             return text
         return json.loads(text) if text else None
@@ -306,7 +336,7 @@ def sync(account, who=alice_actor, org="org-first"):
     api("POST", "/accounts/sync", params={"id": account}, who=who, org=org)
 
 def account_status(account, who=alice_actor, org="org-first"):
-    return next(a for a in api("GET", "/accounts", who=who, org=org)["items"] if a["id"] == account)
+    return next(a for a in api("GET", "/accounts", who=who, org=org, repeat=5)["items"] if a["id"] == account)
 
 def settled(account, who=alice_actor, allow_error=False, org="org-first"):
     """Request a sync and wait until it has finished."""
@@ -388,10 +418,10 @@ def setup():
     assert not denied["passed"] and {s["code"] for s in denied["steps"]} == {"DESTINATION_NOT_APPROVED"}, denied
     assert api("POST", "/accounts", custom, expected=422)["steps"][0]["code"] == "DESTINATION_NOT_APPROVED"
     print("PASS private destinations are denied for user-entered hosts before any credential is sent")
-    for provider, code in (("plaintext", "TLS_FAILED"), ("imposter", "TLS_FAILED"), ("untrusted", "TLS_FAILED")):
+    for provider, code in (*([("plaintext", "TLS_FAILED")] if greenmail_only("server-without-starttls") else []), ("imposter", "TLS_FAILED"), ("untrusted", "TLS_FAILED")):
         result = api("POST", "/accounts/test", dict(ACCOUNT, provider=provider))
         assert not result["passed"] and {s["code"] for s in result["steps"]} == {code}, (provider, result)
-    print("PASS missing STARTTLS, certificate name mismatch and untrusted certificates fail without downgrade")
+    print(f"PASS {'missing STARTTLS, ' if PROVIDER == 'greenmail' else ''}certificate name mismatch and untrusted certificates fail without downgrade")
     wrong = api("POST", "/accounts/test", dict(ACCOUNT, password="wrong"))
     assert not wrong["passed"] and wrong["steps"][0]["code"] == "AUTHENTICATION_FAILED", wrong
     assert api("POST", "/accounts", dict(ACCOUNT, password="wrong"), expected=422)["code"] == "CONNECTION_TEST_FAILED"
@@ -403,9 +433,13 @@ def setup():
     api("POST", "/accounts", ACCOUNT, expected=409)
     account = created["id"]
     save_state(account=account)
+    missing = greenmail_only("creates-standard-folders")
     for name in ("Sent", "Drafts", "Archive", "Trash"):
-        api("POST", "/folders", dict(account=account, name=name))
-    print("PASS account created with sealed credentials and standard folders created on the server")
+        if missing or name == "Archive":
+            api("POST", "/folders", dict(account=account, name=name))
+        else:
+            assert api("POST", "/folders", dict(account=account, name=name), expected=409)["code"] == "FOLDER_NOT_CREATED", name
+    print("PASS account created with sealed credentials and the standard folders the server did not have created there")
     seed_messages()
     settled(account)
     inbox = folder(account, role="inbox")
@@ -443,7 +477,7 @@ def latest_revision(draft):
     return api("GET", "/draft", params={"id": draft})["revision"]
 
 def wait_submission(submission, statuses, seconds=120):
-    return wait(lambda: next((s for s in api("GET", "/submissions")["items"] if s["id"] == submission and s["status"] in statuses), None),
+    return wait(lambda: next((s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == submission and s["status"] in statuses), None),
                 f"submission {statuses}", seconds)
 
 def increment1():
@@ -909,12 +943,19 @@ def greenmail(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     request = Request("http://mail:8080" + path, method=method, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urlopen(request, timeout=10) as answer:
+        # A change of Engine A's mailboxes is a revision that three programs check and take.
+        with urlopen(request, timeout=10 if PROVIDER == "greenmail" else 60) as answer:
             return answer.read()
     except HTTPError as error:
         # GreenMail 2.1.8 can fail while writing a response after applying a change; callers verify state.
-        assert error.code == 500 and method != "GET", error
+        assert PROVIDER == "greenmail" and error.code == 500 and method != "GET", (error, error.read())
         return None
+
+def new_login(name, how="renewed"):
+    """The login of example.test that goes on for NAME after its own was deleted. GreenMail does not take a deleted login
+    back, so there it is another one. Engine A takes the address back, as a new and empty mailbox with a new credential, and
+    lets nobody sign in, or send, as another address than the mailbox's own."""
+    return f"{name}.{how}@example.test" if PROVIDER == "greenmail" else f"{name}@example.test"
 
 # ---- Capability org.fuzzypeanut.mail.scheduling 1.0.0 (prds/mail-calendar-delivery.md) ----
 
@@ -1121,9 +1162,9 @@ def scheduling_failed():
     assert failed["submission"]["errorCode"] == "AUTHENTICATION_FAILED" and failed["submission"]["attempts"] == 1, failed
     time.sleep(4)
     assert api("POST", "/scheduling/messages", request, expected=200)["submission"]["status"] == "failed"
-    greenmail("POST", "/api/user", dict(email="frank.renewed@example.test", login="frank.renewed@example.test", password="frank-renewed"))
+    greenmail("POST", "/api/user", dict(email=new_login("frank"), login=new_login("frank"), password="frank-renewed"))
     current = account_status(frank)
-    api("PUT", "/accounts", dict(displayName="Frank Example", email="frank@example.test", provider="fixture", username="frank.renewed@example.test",
+    api("PUT", "/accounts", dict(displayName="Frank Example", email="frank@example.test", provider="fixture", username=new_login("frank"),
         password="frank-renewed"), params={"id": frank}, headers={"If-Match": f'"{current["revision"]}"'})
     again = api("POST", "/scheduling/message/resubmit", {}, params={"operation": request["operationId"]}, expected=202)
     assert again["submission"]["status"] == "queued" and again["submission"]["id"] == failed["submission"]["id"]
@@ -1162,12 +1203,12 @@ def credentials():
     rejected = api("PUT", "/accounts", dict(update, password="still-wrong"), params={"id": erin}, headers={"If-Match": f'"{current["revision"]}"'}, expected=422)
     assert rejected["steps"][0]["code"] == "AUTHENTICATION_FAILED" and account_status(erin)["status"] == "credentials"
     # GreenMail cannot recreate a deleted user whose mailboxes were selected, so renewal uses a new login.
-    greenmail("POST", "/api/user", dict(email="erin.renewed@example.test", login="erin.renewed@example.test", password="erin-renewed"))
-    assert [u for u in json.loads(greenmail("GET", "/api/user")) if u.get("login") == "erin.renewed@example.test"]
-    api("PUT", "/accounts", dict(update, username="erin.renewed@example.test", password="erin-renewed"), params={"id": erin},
+    greenmail("POST", "/api/user", dict(email=new_login("erin"), login=new_login("erin"), password="erin-renewed"))
+    assert [u for u in json.loads(greenmail("GET", "/api/user")) if u.get("login") == new_login("erin")]
+    api("PUT", "/accounts", dict(update, username=new_login("erin"), password="erin-renewed"), params={"id": erin},
         headers={"If-Match": f'"{current["revision"]}"'})
     status = settled(erin)
-    assert status["status"] == "connected" and status["username"] == "erin.renewed@example.test", status
+    assert status["status"] == "connected" and status["username"] == new_login("erin"), status
     print("PASS expired credentials reported, server changes require the password, and a renewed password reconnects")
 
 # ---- PRD 0062: bounded Sent-copy reconciliation ----
@@ -1181,7 +1222,7 @@ def relay_counts(user="grace@example.test"):
         return json.loads(answer.read()).get(user, dict(logins=0, lookups=0))
 
 def submission(identifier):
-    return next(s for s in api("GET", "/submissions")["items"] if s["id"] == identifier)
+    return next(s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == identifier)
 
 def sent_copy(identifier, value, seconds=60):
     return wait(lambda: (lambda s: s if s["sentCopy"] == value else None)(submission(identifier)), f"Sent copy {value}", seconds)
@@ -1199,15 +1240,17 @@ def reconcile_folderless():
     """R-5: an ambiguous send from an account without a Sent folder has no copy to look for. Its resend does."""
     save_state(grace=api("POST", "/accounts", dict(GRACE, password=PASSWORDS["grace"], sentCopy="append"), expected=201)["id"])
     settled(load_state()["grace"])
-    assert folder(load_state()["grace"], role="sent") is None
+    folderless = greenmail_only("mailbox-without-sent")
+    assert (folder(load_state()["grace"], role="sent") is None) == folderless
     identifier = grace_sends("Folderless")
     wait_submission(identifier, {"unknown"})
-    sent_copy(identifier, "not-applicable")
+    if folderless:
+        sent_copy(identifier, "not-applicable")
     api("POST", "/submission/retry", dict(confirmPossibleDuplicate=True), params={"id": identifier})
     assert sent_copy(identifier, "reconciled")["status"] == "relayed"
     assert len([m for m in server_messages("grace", "Sent") if m[2]["Subject"] == "Folderless"]) == 1
     save_state(reconciled=identifier)
-    print("PASS resending a message that had no Sent folder creates the folder, appends one copy and confirms it")
+    print(f"PASS resending a message{' that had no Sent folder creates the folder,' if folderless else ''} appends one copy and confirms it")
 
 def reconcile_unknown():
     """The relay has restarted, so it cuts this submission after DATA."""
@@ -1281,8 +1324,8 @@ def reconcile_refused():
     time.sleep(20)
     assert relay_counts() == before, (before, relay_counts())
     assert submission(identifier)["sentCopy"] == "pending"
-    greenmail("POST", "/api/user", dict(email="grace.renewed@example.test", login="grace.renewed@example.test", password="grace-renewed"))
-    grace_update(username="grace.renewed@example.test", password="grace-renewed", sentCopy="append")
+    greenmail("POST", "/api/user", dict(email=new_login("grace"), login=new_login("grace"), password="grace-renewed"))
+    grace_update(username=new_login("grace"), password="grace-renewed", sentCopy="append")
     sent_copy(identifier, "reconciled", 150)  # the new login has no Sent folder until the next synchronization
     print("PASS refused credentials stopped every login for the account; renewed credentials resumed the search and kept a Sent copy")
 
@@ -1313,12 +1356,13 @@ def refuse_grace():
     login = account_status(load_state()["grace"])["username"]
     greenmail("DELETE", f"/api/user/{login}")
 
-def readmit_grace(name):
+def readmit_grace(name, synchronize=True):
     """GreenMail does not take back a deleted login, so the account continues with a new one."""
-    login = f"grace.{name}@example.test"
+    login = new_login("grace", name)
     greenmail("POST", "/api/user", dict(email=login, login=login, password=f"grace-{name}"))
     grace_update(username=login, password=f"grace-{name}", sentCopy="append")
-    settled(load_state()["grace"])
+    if synchronize:
+        settled(load_state()["grace"])
 
 def bodies(subject):
     return [m[2].get_body(preferencelist=("plain", "html")).get_content() for m in received("bob", subject)]
@@ -1403,8 +1447,9 @@ def retry_found():
     wait_submission(identifier, {"unknown"})
     assert read_draft(draft["id"])["state"] == "submitted"
     wait(lambda: received("bob", "Retry found"), "the ambiguous delivery")
-    PASSWORDS["grace.again"] = "grace-again"
-    connection = imap_login("grace.again")
+    user = new_login("grace", "again").split("@")[0]
+    PASSWORDS[user] = "grace-again"
+    connection = imap_login(user)
     if folder(load_state()["grace"], role="sent") is None:
         api("POST", "/folders", dict(account=load_state()["grace"], name="Sent"))
     sent = folder(load_state()["grace"], role="sent")["name"]
@@ -1458,7 +1503,7 @@ def olivia_sends(subject, seconds=0):
 
 def olivia_submission(identifier, statuses=None, seconds=60):
     def current():
-        found = next((s for s in api("GET", "/submissions", **OLIVIA)["items"] if s["id"] == identifier), None)
+        found = next((s for s in api("GET", "/submissions", repeat=5, **OLIVIA)["items"] if s["id"] == identifier), None)
         return found if found and (not statuses or found["status"] in statuses) else None
     return wait(current, f"submission {statuses}", seconds)
 
@@ -1537,6 +1582,14 @@ def ready():
         return api("GET", "/providers")
     except (URLError, ConnectionError, AssertionError, OSError):
         return None
+
+def answering():
+    """The service was started again: it answers within a minute, or the suite stops here."""
+    for _ in range(60):
+        if ready() is not None:
+            return
+        time.sleep(1)
+    raise AssertionError("the service did not answer within 60 seconds of its start")
 
 def relay_control(path):
     with urlopen("http://relay:3080" + path, timeout=10) as answer:
@@ -1684,15 +1737,31 @@ def background_last():
 
 def background_received():
     reason = sys.argv[2]
-    subjects = ["Access held"] if reason == "held" else [f"Access {reason} {n:02d}" for n in range(30)]
+    subjects = [f"Access {reason}"] if reason in ("held", "cut") else [f"Access {reason} {n:02d}" for n in range(30)]
     found = [m[2]["Subject"] for m in server_messages("bob")]
     assert all(found.count(subject) == 1 for subject in subjects), found
     # The member sees no trace of the pause once it is over, and neither does the health data.
     assert not any(a.get("paused") for a in api("GET", "/accounts")["items"])
 
+def background_cut():
+    """A delivery whose connection ends while it is held at its first recipient, as the mail server ends a silent one."""
+    relay_control("/gate")
+    started = time.time()
+    access_sends("Access cut", "gate-a")
+    wait(lambda: "held" in sessions(ACCESS["send"], started), "the delivery to be held at its first recipient", 60, 0.2)
+    relay_control("/drop")
+    wait(lambda: next(s for s in api("GET", "/submissions")["items"] if s["subject"] == "Access cut")["status"] == "queued", "the failed attempt", 60, 0.5)
+    assert "body" not in sessions(ACCESS["send"], started) and not received("bob", "Access cut")
+
+def background_hosted():
+    for subject in ("Access away", "Access withdrawn"):
+        access_sends(subject, later=True)
+
+def background_hosted_received():
+    assert len(received("bob", "Access away")) == 1 and not received("bob", "Access withdrawn")
+
 def background_held():
     relay_control("/gate")
-    relay_control("/imap/stall")
     started = time.time()
     access_sends("Access held", "gate-a")
     save_state(accessHeld=started)
@@ -1755,12 +1824,15 @@ def isolation_setup():
 
 def isolation_stalled():
     """R-3 and R-6: a stalled SMTP server, then a stalled IMAP server, do not hold up another server's deliveries."""
-    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "slow15-a") for n in range(1, 6)]
-    wait(lambda: sum("start" in sessions(f"lane{n}@example.test", time.time() - 10) for n in range(1, 6)) >= 4, "the stalled deliveries", 20, 0.2)
+    relay_control("/gate")
+    started = time.time()
+    slow = [lane_sends(f"lane{n}", f"Isolation stalled {n}", "gate-a") for n in range(1, 6)]
+    wait(lambda: sum("held" in sessions(f"lane{n}@example.test", started) for n in range(1, 6)) >= 4, "the stalled deliveries", 60, 0.2)
     for n in range(3):
         healthy = wait_submission(lane_sends("steady", f"Isolation steady {n}"), {"relayed"}, 12)
         assert delay(healthy) < 5, healthy
-    assert not any(submission(i)["status"] == "relayed" for i in slow)
+    assert sum(submission(i)["status"] == "sending" for i in slow) == 4, "the stalled deliveries did not go on all the time"
+    relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
     print("PASS messages on a healthy server were delivered within 5 seconds of being due while another server was stalled")
@@ -1778,29 +1850,47 @@ def isolation_stalled():
 def isolation_refused():
     """PRD 0064 R-3 while every delivery slot is taken by two stalled servers."""
     olivia_access(grant="full")
-    due = time.time() + 20
-    refused = olivia_sends("Isolation refused", 20)["submission"]
+    due = time.time() + 40
+    refused = olivia_sends("Isolation refused", 40)["submission"]
     olivia_access()
-    time.sleep(max(0, due - time.time() - 8))
+    relay_control("/gate")
     started = time.time()
     lanes = [1, 2, 3, 4, 6, 7, 8, 9]
-    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "slow20-a") for n in lanes]
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 20, 0.2)
-    ended = olivia_submission(refused, {"failed"}, 30)
+    slow = [lane_sends(f"lane{n}", f"Isolation full {n}", "gate-a") for n in lanes]
+    wait(lambda: all("held" in sessions(f"lane{n}@example.test", started) for n in lanes), "eight stalled deliveries", 40, 0.2)
+    assert time.time() < due, "the message was due before every slot was taken"
+    ended = olivia_submission(refused, {"failed"}, 60)
     assert ended["errorCode"] == "SEND_NOT_PERMITTED" and ended["attempts"] == 0 and delay(ended) < 10, ended
     assert all(submission(i)["status"] == "sending" for i in slow), "the slots were not all taken"
+    relay_control("/pass")
     for identifier in slow:
         wait_submission(identifier, {"relayed"})
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
+def taken_at(message):
+    """When Engine A's transport took the message, in seconds, from the line it writes into it. The place in the mailbox does not
+    say it: the store can give messages that were delivered at the same moment their UIDs later, after those of mail that
+    came seconds afterwards (seen on 2026-12-27). The messages of one account here are at least six seconds apart."""
+    lines = [r for r in message.get_all("Received") if "with ESMTPSA" in r]
+    assert len(lines) == 1, message.get_all("Received")
+    return email.utils.parsedate_to_datetime(lines[0].rsplit(";", 1)[1].strip()).timestamp()
+
 def isolation_limits():
-    """R-4: twelve accounts on three stalled hosts, with two messages each, all due at once."""
+    """R-4: twelve accounts on three stalled hosts, with two messages each. The first ones wait until as many as may run do, and
+    two seconds more for any that may not. Three groups are due five seconds apart, because Mail takes any of the messages
+    that are due together. First two accounts of a host of their own, with room left: their second messages come due while
+    the first ones wait, and only the limit of one for each account holds them back. Then the five of one host, of which
+    four must run at once. Then the five of the other, which take the two places that are left."""
+    relay_control("/gate")
     at = int(time.time()) + 40
     sent = []
     for turn in ("a", "b"):
         for n in range(1, 13):
-            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", f"slow6-{turn}", at=at + (turn == "b")))
+            sent.append(lane_sends(f"lane{n}", f"Isolation limit {n}{turn}", "gate-a" if turn == "a" else "slow6-b", at=at + (turn == "b") + (0 if n > 10 else 5 if n <= 5 else 10)))
     assert time.time() < at, "the messages were not ready in time"
+    wait(lambda: sum(e[2] == "held" and e[0] >= at - 1 and e[1].startswith("lane") for e in relay_control("/events")) >= 8, "eight deliveries at once", 100, 0.2)
+    time.sleep(2)
+    relay_control("/pass")
     for identifier in sent:
         wait_submission(identifier, {"relayed"}, 180)
     log = [e for e in relay_control("/events") if e[0] >= at - 1 and e[1].startswith("lane")]
@@ -1816,15 +1906,17 @@ def isolation_limits():
             hosts[host(s)] = hosts.get(host(s), 0) + n
         peaks = dict(total=max(peaks["total"], sum(running.values())), host=max(peaks["host"], *hosts.values()), account=max(peaks["account"], *running.values()))
     assert peaks == dict(total=8, host=4, account=1), peaks
-    by_subject = {m[2]["Subject"]: i for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
+    by_subject = {m[2]["Subject"]: i if PROVIDER == "greenmail" else taken_at(m[2]) for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
     assert len(by_subject) == 24 and all(by_subject[f"Isolation limit {n}a"] < by_subject[f"Isolation limit {n}b"] for n in range(1, 13)), by_subject
     print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
 
 def isolation_claims_send():
-    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient."""
-    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "slow5-a"), lost=lane_sends("lane2", "Isolation lost", "slow18-a"),
+    """R-1 and R-2: the runner takes the claims of the first two away while the relay holds their recipient: the first until
+    the runner opens the gate, the second for long enough that the worker's renewal finds the loss."""
+    relay_control("/gate")
+    save_state(claims=dict(started=time.time(), guard=lane_sends("lane1", "Isolation guard", "gate-a"), lost=lane_sends("lane2", "Isolation lost", "slow40-a"),
                long=lane_sends("lane3", "Isolation long", "slow16-a", "slow16-b")))
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 20, 0.2)
+    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["claims"]["started"]) for n in (1, 2, 3)), "the deliveries", 60, 0.2)
 
 def isolation_claims():
     state = load_state()["claims"]
@@ -1836,11 +1928,13 @@ def isolation_claims():
     print("PASS a worker that lost its claim sent no body and changed nothing; a delivery longer than the claim period was sent once")
 
 def isolation_kill_send():
-    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "slow18-a"), body=lane_sends("lane2", "Isolation killed body", "body18-a")))
-    wait(lambda: all("start" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 20, 0.2)
-    time.sleep(2)
+    """The runner kills the worker while the relay holds the first delivery's recipient and the second one's body."""
+    relay_control("/gate")
+    save_state(killed=dict(started=time.time(), envelope=lane_sends("lane1", "Isolation killed envelope", "gate-a"), body=lane_sends("lane2", "Isolation killed body", "body25-a")))
+    wait(lambda: all("held" in sessions(f"lane{n}@example.test", load_state()["killed"]["started"]) for n in (1, 2)), "the deliveries", 60, 0.2)
 
 def isolation_killed():
+    relay_control("/pass")
     wait(ready, "Mail")
     state = load_state()["killed"]
     assert wait_submission(state["envelope"], {"relayed"}, 180)["attempts"] == 2
@@ -1856,32 +1950,44 @@ def accepted(account):
     return account_status(account)["status"] in ("connected", "syncing")
 
 def isolation_refused_late():
-    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup."""
+    """The server refuses the old credentials after new ones were saved: during a delivery, then during a Sent-copy lookup.
+    While a login is held only the new credentials are saved: Mail gives a login 60 seconds, and a synchronization may take
+    longer. That the server itself then refused the old ones is counted by the relay, not concluded from the time."""
     account = load_state()["grace"]
     def holding(login, count):
         wait(lambda: relay_control("/counts").get("held", 0) > count, "a held login", 60, 0.2)
+    def released(login, name, before):
+        relay_control(f"/release/{login}")
+        wait(lambda: relay_control("/counts").get(name, 0) > before.get(name, 0), "the server's refusal of the old credentials", 60, 0.2)
     old = account_status(account)["username"]
-    before = relay_control("/counts").get("held", 0)
+    counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
     identifier = grace_sends("Isolation refused late")
-    holding(old, before)
-    readmit_grace("fence")
-    relay_control(f"/release/{old}")
-    done = wait_submission(identifier, {"relayed"}, 60)
+    holding(old, counts.get("held", 0))
+    if new_login("grace", "fence") == old:
+        relay_control(f"/pass/{old}")  # The new credentials are for the same login: only what waits already is held.
+    readmit_grace("fence", synchronize=False)
+    released(old, "refusedSmtp", counts)
+    # Longer than Mail waits after a failure of another kind, so that such a failure shows its reason here.
+    done = wait_submission(identifier, {"relayed"}, 180)
     assert done["attempts"] == 2 and accepted(account), (done, account_status(account))
+    settled(account)
     sent_copy(identifier, "reconciled", 150)
     old = account_status(account)["username"]
     identifier = grace_sends("Isolation lookup refused late")
     wait_submission(identifier, {"relayed"})
-    before = relay_control("/counts").get("held", 0)
+    counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
-    holding(old, before)
-    readmit_grace("fence2")
-    relay_control(f"/release/{old}")
+    holding(old, counts.get("held", 0))
+    if new_login("grace", "fence2") == old:
+        relay_control(f"/pass/{old}")
+    readmit_grace("fence2", synchronize=False)
+    released(old, "refusedImap", counts)
     time.sleep(8)
     assert accepted(account), account_status(account)
+    settled(account)
     print("PASS credentials that were refused after they had been replaced did not mark the account, and the message was sent with the new ones")
 
 def isolation_superseded_send():
@@ -1910,8 +2016,7 @@ def isolation_renew():
 def isolation_outage_send():
     started = time.time()
     save_state(outage=lane_sends("lane4", "Isolation outage", "body12-a"))
-    wait(lambda: "start" in sessions("lane4@example.test", started), "the delivery", 20, 0.2)
-    time.sleep(1)
+    wait(lambda: "held" in sessions("lane4@example.test", started), "the delivery's body", 60, 0.2)
 
 def isolation_outage():
     done = wait_submission(load_state()["outage"], {"relayed", "unknown"}, 60)
@@ -1922,7 +2027,7 @@ def isolation_envelope():
     """R-5: the runner has limited the steps before the body to 15 seconds."""
     wait(ready, "Mail")
     identifier = lane_sends("lane1", "Isolation envelope", *(f"slow6-{c}" for c in "abcde"))
-    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 30)
+    ended = wait(lambda: (lambda s: s if s["status"] == "queued" and s["errorCode"] else None)(submission(identifier)), "the end of the attempt", 60)
     assert ended["errorCode"] == "SERVER_TIMEOUT" and ended["attempts"] == 1 and 60 < -delay(ended) <= 120, ended
     assert not bodies("Isolation envelope")
     api("POST", "/submission/cancel", params={"id": identifier})
@@ -2144,6 +2249,38 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    late_refusals()
+
+def late_refusals():
+    """A 403 that arrives after the delegation was over: one request, unless it is a read that asked to be repeated."""
+    from unittest import mock
+    def asks(method, answers, seconds=6, **more):
+        clock, sent = [1000.0], []
+        def answer(request, **_):
+            sent.append(request.get_method())
+            status, code = answers[min(len(sent), len(answers)) - 1]
+            clock[0] += seconds
+            body = io.BytesIO(json.dumps(dict(code=code)).encode())
+            if status == 200:
+                body.status = 200
+                return body
+            raise HTTPError(request.full_url, status, "", {}, body)
+        with mock.patch.multiple(sys.modules[__name__], urlopen=answer, token=lambda *_: "delegation", time=mock.Mock(time=lambda: clock[0])), \
+             mock.patch.object(ssl, "create_default_context"):
+            try:
+                api(method, "/accounts", **more)
+            except AssertionError:
+                return "failed", len(sent)
+        return "answered", len(sent)
+    denied, good = (403, "ACCESS_DENIED"), (200, "")
+    assert asks("POST", [denied, good], body={}) == ("failed", 1), "a request that changes something was sent again"
+    assert asks("GET", [denied, good]) == ("failed", 1), "a read that did not ask for it was sent again"
+    assert asks("GET", [(403, "SEND_NOT_PERMITTED"), good], repeat=5) == ("failed", 1), "a refusal for another reason was asked again"
+    assert asks("GET", [denied, good], seconds=1, repeat=5) == ("failed", 1), "a refusal while the delegation was good was asked again"
+    assert asks("GET", [denied, good], repeat=5) == ("answered", 2)
+    assert asks("GET", [denied], repeat=5) == ("failed", 6), "a lasting refusal passed"
+    assert asks("POST", [good], repeat=5) == ("failed", 0), "a request that changes something may be repeated"
+    print("PASS a late refusal is asked again only for a read that is polled, and any other request is sent once")
 
 def withdrawn():
     api("GET", "/accounts", expected=403)
@@ -2464,6 +2601,12 @@ def raw_message(subject, senders, to="alice@example.test", body="Hello"):
 
 def submit_raw(raw, to):
     """Submit as Bob with an explicit envelope, whatever the From fields say."""
+    if PROVIDER == "engine-a":
+        # A member may write only the mailbox's own address in From (PRD 0093, 8d-1), and this is mail from other people:
+        # it comes in where another server hands it over.
+        with smtplib.SMTP("mail", 3025, timeout=30) as smtp:
+            smtp.sendmail("fixture@peer.test", [to], raw)
+        return
     with smtplib.SMTP_SSL("mail", 3465, context=server_tls(), timeout=30) as smtp:
         smtp.login("bob@example.test", PASSWORDS["bob"])
         smtp.sendmail("bob@example.test", [to], raw)
@@ -2494,6 +2637,10 @@ def folder_subjects(user, folder="INBOX"):
 
 def on_server(user, subjects, folder="INBOX"):
     return set(subjects) <= set(folder_subjects(user, folder) or ())
+
+def untouched_junk(user):
+    """Nothing was moved to Junk; and it was not created either, where the server does not give a mailbox one."""
+    return folder_subjects(user, "Junk") is None if greenmail_only("creates-junk") else folder_subjects(user, "Junk") == []
 
 def reply_uids():
     return {i["uid"] for i in api("GET", "/scheduling/replies", params={"limit": 100})["items"]}
@@ -2648,7 +2795,7 @@ def blocking_refused():
     wait(lambda: "control-pending@example.test" in reply_uids() or settled(account) and None, "the control reply", 120)
     settled(account)
     assert relay_control("/counts")["junk@example.test"].get("refused", 0) >= 2, relay_control("/counts")["junk@example.test"]
-    assert folder_subjects("junk", "Junk") is None and blocked <= set(folder_subjects("junk"))
+    assert untouched_junk("junk") and blocked <= set(folder_subjects("junk"))
     assert account_status(account)["status"] == "connected"
     listed = {i["subject"] for i in all_pages({"view": "inbox"})}
     assert "Accepted: control planning" in listed and not blocked & listed, listed
@@ -2843,7 +2990,7 @@ def blocking_lost_send():
     wait(lambda: on_server("crash", {"Blocked claim lost"}), "the message at the server")
 
 def blocking_lost():
-    assert folder_subjects("crash", "Junk") is None, "a synchronization without its claim created Junk"
+    assert untouched_junk("crash"), "a synchronization without its claim created Junk, or moved mail there"
     assert "Blocked claim lost" in folder_subjects("crash"), "a synchronization without its claim moved blocked mail"
 
 def blocking_taken_over():
@@ -2996,6 +3143,12 @@ def levels_refused():
         for path in (SERVER, ORGANIZATION):
             api("PUT", path, dict(revision=0, requestId=str(uuid4()), values={BLOCKED: ["refused.test"]}), expected=403, **who)
     assert api("GET", "/settings/personal")["values"] == {BLOCKED: ["spam.test"]}
+    # PRD 0093 E-11: connecting Mail's client to a hosted mailbox is an administrator's request. A member of Mail is
+    # refused before the body is read, whatever it holds.
+    for who in ({}, olivia, second):
+        for asked in (dict(mailbox=str(uuid4())), dict(mailbox="none"), {}):
+            assert api("POST", "/accounts/hosted", asked, expected=403, **who)["code"] == "ACCESS_DENIED"
+    print("PASS PRD 0093 E-11: without the permission to manage the organization's hosting, a member of Mail connects no hosted mailbox")
     print("PASS without a settings permission a member of Mail reads and writes neither the server's nor the organization's settings"
           " and diagnoses nobody, while their own settings stay available")
 
@@ -3008,6 +3161,17 @@ def levels():
     assert api("GET", ORGANIZATION, **second) == UNSET
     # Olivia manages her organization, not the server, and may not diagnose.
     assert api("GET", ORGANIZATION, **olivia) == UNSET
+    # PRD 0093 E-11: with the permission, and no engine selected (the default): Mail hosts no mail, says the same for
+    # every mailbox, and no account appears. A request it can not read is refused as one.
+    held = [sorted(item["id"] for item in api("GET", "/accounts", **who)["items"]) for who in ({}, olivia, second)]
+    for who in ({}, olivia, second):
+        for _ in range(2):
+            assert api("POST", "/accounts/hosted", dict(mailbox=str(uuid4())), expected=404, **who)["code"] == "HOSTING_NOT_ENABLED"
+        for asked in (dict(mailbox="none"), dict(mailbox=str(uuid4()), member=alice_actor), {}):
+            assert api("POST", "/accounts/hosted", asked, expected=400, **who)["code"] == "INVALID_REQUEST"
+    assert held == [sorted(item["id"] for item in api("GET", "/accounts", **who)["items"]) for who in ({}, olivia, second)]
+    print("PASS PRD 0093 E-11: an administrator who asks to connect a hosted mailbox is told that Mail hosts none, with no engine selected,"
+          " and no account is made")
     api("GET", SERVER, expected=403, **olivia)
     api("PUT", SERVER, dict(revision=0, requestId=str(uuid4()), values={BLOCKED: []}), expected=403, **olivia)
     api("GET", diagnosis_of(alice_actor), expected=403, **olivia)
@@ -3030,11 +3194,13 @@ def levels():
         assert api("GET", path) == UNSET, "a write through the workspace Gateway was stored"
     asked = dict(mailbox="alice@example.test", sender="a@spam.test")
     assert api("POST", diagnosis_of(alice_actor) + "/sender", asked, expected=403, **workspace)["code"] == "ACCESS_DENIED"
+    for hosted in ("/accounts/hosted", "/accounts/hosted/disable", "/accounts/hosted/restore", "/accounts/hosted/revoke"):
+        assert api("POST", hosted, dict(mailbox=str(uuid4())), expected=403, **workspace)["code"] == "ACCESS_DENIED"
     # (That the administrative Gateway's delegation opens a diagnosis and the check is shown by levels_diagnosis and
     # levels_lookup, which count their audit records.)
     for path in ("/settings/personal", "/settings/effective", "/settings/viewed"):
         assert api("GET", path, **workspace) == api("GET", path, gateway=ADMINISTRATIVE_GATEWAY)
-    print("PASS the server's and the organization's settings, a diagnosis and the check of a sender are refused to their own"
+    print("PASS the server's and the organization's settings, a diagnosis, the check of a sender and the four routes for a hosted mailbox are refused to their own"
           " administrator through the workspace Gateway and nothing is stored; the member's own settings answer through either")
 
     for path in (SERVER, ORGANIZATION):
@@ -4345,7 +4511,7 @@ def levels_lookup():
         revision = [a for a in api("GET", "/accounts", **olivia)["items"] if a["id"] == mailbox][0]["revision"]
         api("DELETE", "/accounts", params={"id": mailbox}, headers={"If-Match": f'"{revision}"'}, **olivia)
 
-phases = dict(harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+phases = dict(answering=answering, harness=harness, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,
@@ -4357,7 +4523,8 @@ phases = dict(harness=harness, sharing=sharing, automation=automation, productiv
               authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_passed=authority_passed, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
               background_policies=background_policies, background_setup=background_setup, background_sends=background_sends, background_last=background_last,
-              background_stall=background_stall, background_crowd=background_crowd, background_crowd_ids=background_crowd_ids, background_healthy=background_healthy,
+              background_stall=background_stall, background_cut=background_cut, background_hosted=background_hosted,
+              background_hosted_received=background_hosted_received, background_crowd=background_crowd, background_crowd_ids=background_crowd_ids, background_healthy=background_healthy,
               background_health=background_health, background_late=background_late, background_late_choice=background_late_choice,
               background_received=background_received, background_held=background_held, background_not_sent=background_not_sent, background_resume=background_resume,
               background_account_withdraw=background_account_withdraw, background_account_restore=background_account_restore, background_remove=background_remove,

@@ -1,0 +1,8 @@
+# The cases of Mail's service suite (tests/mail.py) that run against GreenMail only and are left out when the suite runs
+# with Engine A as the provider (PRD 0093, E-11; bash tests/compat.sh pinned hosted): the name of the case, then the reason.
+# A case can be left out only if it is here (greenmail_only in tests/mail.py), and the run fails when one that is here was
+# not met. Everything else of the suite must pass.
+server-without-starttls   A provider whose listeners offer no STARTTLS must be refused. Engine A has none: its IMAP is inside TLS only, and its SMTP listeners offer STARTTLS.
+creates-standard-folders  Mail creates Sent, Drafts and Trash on a server that lacks them. Engine A gives every mailbox these; the Archive folder, which it does not give, is created there by the same case.
+creates-junk              Mail creates Junk only when it moves mail there. Engine A gives every mailbox Junk; what is left of the assertion, that nothing was moved there, is made.
+mailbox-without-sent      A message whose outcome is unknown, from an account without a Sent folder, has no copy to look for. Engine A gives every mailbox Sent; that the resent message leaves one confirmed copy there is shown.

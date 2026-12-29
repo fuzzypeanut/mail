@@ -356,7 +356,7 @@ async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
             SELECT id, not_before, host, row_number() OVER (PARTITION BY host ORDER BY not_before, id) AS place FROM (
                 SELECT DISTINCT ON (s.account_id) s.id, s.account_id, s.not_before, lower(account.smtp_host) AS host
                 FROM submission s JOIN account ON account.id=s.account_id
-                WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {sendable} AND {evidence} AND {permitted}
+                WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND account.status <> 'disabled' AND {sendable} AND {evidence} AND {permitted}
                 ORDER BY s.account_id, s.not_before, s.created_at, s.id) first
             WHERE NOT EXISTS (SELECT FROM submission b WHERE b.account_id=first.account_id AND b.status='sending')) candidate
             WHERE place + (SELECT count(*) FROM submission b JOIN account a ON a.id=b.account_id

@@ -66,10 +66,12 @@ docker logs "$project-mail" 2>&1 | grep -q 'mail background access: .*1 member' 
 echo 'PASS every withdrawal stops sending and synchronization within 5 seconds on two replicas, loses no message, is logged without names, and ends when access returns'
 
 # A slow SMTP server holds a delivery at its first recipient, and a slow IMAP server a synchronization, while access ends.
-run_phase background_held
+# The synchronization first: a server ends an SMTP connection that is held for too long, and then the attempt counts.
+fixture background_stall
 sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.test'"
 for _ in $(seq 1 60); do [ "$(mailbox 'sync_claim IS NOT NULL')" != t ] || break; sleep .2; done
 expect 'the held synchronization' "$(mailbox 'sync_claim IS NOT NULL')" t
+run_phase background_held
 access_policy grant
 run_phase authority_passed
 sleep 10
@@ -83,6 +85,15 @@ soon
 until_relayed 'Access held' 60
 run_phase background_received held
 echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body and the synchronization at once'
+
+# The other way in which a held delivery ends: its connection is lost. Then the attempt counts, and the message waits as after
+# any failed connection. Put back for want of an answer, it has 0 attempts (above).
+run_phase background_cut
+expect 'a delivery whose connection ended while it was held' "$(sql "SELECT status, attempts, phase, put_back, error_code FROM submission WHERE subject='Access cut'")" 'queued|1|none|0|RECIPIENT_REJECTED'
+sql "UPDATE submission SET not_before=clock_timestamp() WHERE subject='Access cut'"
+until_relayed 'Access cut' 60
+run_phase background_received cut
+echo 'PASS a delivery that loses its connection while it is held counts as an attempt and is sent once by the next one'
 
 # The same for a synchronization while Authorization hangs: it ends with the last "yes", not with the open question. An account
 # that is given back is due again at once, so next_sync_at says when that was.
@@ -178,6 +189,39 @@ expect 'the messages for the server whose places are taken' "$(sql "SELECT count
 sql "DELETE FROM submission WHERE subject='Crowd'; DELETE FROM actor_access x USING account a WHERE a.email='crowd@example.test' AND x.actor=a.actor; DELETE FROM account WHERE email='crowd@example.test'"
 access_policy current
 echo "PASS with 200 allowed members waiting longer, a requested synchronization ran after at most $((200 - untouched)) others and a message for a healthy server was sent"
+
+# PRD 0093, E-16 (amended): a hosted mailbox works on while its owner is away, for as long as access is confirmed.
+run_phase background_hosted
+as_owner >/dev/null <<'SQL'
+INSERT INTO hosting_organization (organization) VALUES ('org-first') ON CONFLICT DO NOTHING;
+INSERT INTO hosted_domain (organization, id, name) VALUES ('org-first', '7b0a3f0e-5f0c-4a53-9a39-0f6c0f0d0098', 'access-hosted.test');
+INSERT INTO hosted_mailbox (organization, id, domain_id, local_part, account)
+    SELECT organization, id, '7b0a3f0e-5f0c-4a53-9a39-0f6c0f0d0098', 'access', actor FROM account WHERE email='access-send@example.test';
+SQL
+away() { sql "UPDATE actor_access SET authorized_at=clock_timestamp() - interval '20 minutes' WHERE actor='$alice'"; }
+due_now() { sql "UPDATE submission SET not_before=clock_timestamp() WHERE subject='$1'"; }
+away
+due_now 'Access away'
+until_relayed 'Access away' 60
+expect 'the absence of the owner of a hosted mailbox' "$(member "authorized_at < clock_timestamp() - interval '15 minutes'")" t
+# Without an answer it does not leave either.
+docker pause "$project-authorization" >/dev/null
+sleep 5
+due_now 'Access withdrawn'
+sleep 12
+expect 'a scheduled message of a hosted mailbox while Authorization does not answer' "$(waiting 'Access withdrawn') $(member 'denied_at IS NULL')" '1 t'
+access_policy grant
+docker unpause "$project-authorization" >/dev/null
+for _ in $(seq 1 60); do [ "$(member 'denied_at IS NOT NULL')" != t ] || break; sleep .5; done
+sleep 6
+expect 'a scheduled message of a hosted mailbox whose owner lost access' "$(waiting 'Access withdrawn')" 1
+run_phase background_hosted_received
+expect 'the denial of the owner of a hosted mailbox' "$(member 'denied_at IS NOT NULL')" t
+sql "DELETE FROM hosted_mailbox WHERE local_part='access' AND organization='org-first'; DELETE FROM hosted_domain WHERE name='access-hosted.test'"
+access_policy current
+soon
+until_relayed 'Access withdrawn' 60
+echo 'PASS a scheduled message of a hosted mailbox leaves while its owner has been away for 20 minutes, and not without an answer from Authorization or after access is withdrawn'
 
 # D-6: a day without access after a message was due. One message is an hour short of that.
 run_phase background_late

@@ -1,0 +1,49 @@
+{
+ "tests/engine.sh": {
+  "reason": "substitutions that admission must refuse on Compose and Helm (PRD 0093 E-3)",
+  "references": [
+   "docker.io/dovecot/dovecot",
+   "docker.io/dovecot/dovecot:2.4.5",
+   "docker.io/dovecot/dovecot@",
+   "registry.example.test/dovecot/dovecot@"
+  ]
+ },
+ "tests/engine-a.sh": {
+  "reason": "substitutions that the harness must refuse before any workload starts (PRD 0093 E-3)",
+  "references": [
+   "docker.io/dovecot/dovecot@",
+   "docker.io/rspamd/rspamd:4.3.4"
+  ]
+ },
+ "tools/engine/test_definitions.py": {
+  "reason": "a definition changed without the lock, which the checks must refuse",
+  "references": [
+   "docker.io/dovecot/dovecot:2.4.5",
+   "docker.io/dovecot/dovecot@"
+  ]
+ },
+ "tools/engine/test_images.py": {
+  "reason": "references and lock entries that the checks must refuse, and how a reference is read",
+  "references": [
+   "docker.io/dovecot/dovecot",
+   "docker.io/dovecot/dovecot:2.4.5",
+   "docker.io/dovecot/dovecot:latest",
+   "docker.io/dovecot/dovecot@",
+   "docker.io/dovecot/dovecot@sha256:x",
+   "docker.io/rspamd/rspamd@",
+   "dovecot/dovecot",
+   "dovecot/dovecot:2.4.5@",
+   "registry.example.test/dovecot/dovecot",
+   "registry.example.test/rspamd/rspamd",
+   "rspamd/rspamd",
+   "rspamd/rspamd:4.3.4",
+   "rspamd/rspamd:4.3.5@"
+  ]
+ },
+ "tests/run.sh": {
+  "reason": "not an engine: the synthetic mail provider that the external-account suites sign in to, an older Dovecot that Mail only connects to as a client (the compatibility suite, which PRD 0093 leaves unchanged)",
+  "references": [
+   "dovecot/dovecot@sha256:3fe299453447826694a42f7bb04b8ea12bc36bbc353fac154df05a0e7d6eaf48"
+  ]
+ }
+}
