@@ -96,6 +96,34 @@ echo "PASS six mailboxes on a server that hangs take two places at most: another
 while ((SECONDS - begun < 30)); do [ "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" != t ] || break; sleep .5; done
 expect "the return of another member's snoozed message within 30 seconds" "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" t
 echo "PASS 250 snoozed messages that can not be returned do not hold up another member's: it returned after $((SECONDS - begun)) s"
+# Thirty sent messages in those mailboxes have waited for a day for the search for their Sent copy, one of the other member
+# for a minute.
+as_owner >/dev/null <<'SQL'
+INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, status, sent_copy, reconcile_next)
+    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Limits copy', email, '{bob@example.test}', 'relayed', 'pending', clock_timestamp() - interval '1 day'
+    FROM account, generate_series(1, 5) WHERE email LIKE 'limits-hanging%';
+SQL
+copies() { echo "SELECT $1 FROM submission s JOIN account a ON a.id=s.account_id WHERE s.subject='Limits copy' AND a.email LIKE 'limits-$2%'" | as_owner; }
+for _ in $(seq 1 100); do [ "$(copies 'count(s.claim)' hanging)" = 0 ] || break; sleep .2; done
+[ "$(copies 'count(s.claim)' hanging)" -ge 1 ] || { echo 'FAIL no Sent copy is looked for on the hanging server, so this shows nothing'; on_failure; exit 1; }
+begun=$SECONDS
+as_owner >/dev/null <<'SQL'
+INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, status, sent_copy, reconcile_next)
+    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Limits copy', email, '{bob@example.test}', 'relayed', 'pending', clock_timestamp() - interval '1 minute'
+    FROM account WHERE email='limits-neighbour@example.test';
+SQL
+for _ in $(seq 1 75); do [ "$(copies 's.reconcile_next > s.created_at' neighbour)" != t ] || break; sleep .2; done
+expect "the search for another member's Sent copy within 15 seconds, beside thirty on a server that hangs" "$(copies 's.reconcile_next > s.created_at' neighbour)" t
+[ "$(copies 'count(s.claim)' hanging)" -le 2 ] || { echo "FAIL $(copies 'count(s.claim)' hanging) Sent copies of one member are looked for at a time"; on_failure; exit 1; }
+echo "PASS thirty searches for Sent copies on a server that hangs do not hold up another member's: it was made after $((SECONDS - begun)) s"
+for _ in $(seq 1 180); do [ "$(copies 'count(*) FILTER (WHERE s.reconcile_failures > 0)' hanging)" = 0 ] || break; sleep .5; done
+sleep 1
+expect 'the messages of a mailbox that wait after one failed connection' "$(as_owner <<'SQL'
+SELECT string_agg(DISTINCT waiting::text, ' ') FROM (SELECT count(*) FILTER (WHERE reconcile_failures=1 AND reconcile_next > clock_timestamp()) AS waiting
+    FROM submission WHERE subject='Limits copy' GROUP BY account_id HAVING max(reconcile_failures) > 0) mailbox;
+SQL
+)" 5
+echo 'PASS after one failed connection the other searches of the mailbox wait as well'
 limits share_remove
 
 # What one member stores. The rows are put in directly, as an earlier version could have left them.

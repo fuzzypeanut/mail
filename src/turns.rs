@@ -1,4 +1,5 @@
-//! Whose mailbox is synchronized next. Few run at a time, and no member and no mail server gets all of the places.
+//! Whose mailbox is synchronized next, and in whose the Sent copies are looked for. Few run at a time, and no member and no
+//! mail server gets all of the places.
 
 use std::{collections::HashSet, sync::{Arc, Mutex, MutexGuard, PoisonError}};
 use uuid::Uuid;
