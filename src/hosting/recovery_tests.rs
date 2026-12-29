@@ -71,6 +71,42 @@ fn the_recovery_waits_longer_each_time_up_to_a_bound() {
     assert!(PAUSES.first <= PAUSES.most && PAUSES.most <= Duration::from_secs(60));
 }
 
+/// The adapter reads Mail's tables again while the removal of a domain is committed and not settled, because the number
+/// of `hosting_fence` rose before it was asked (a move did that), or at Mail's start. The reading names the removal
+/// as one the engine may have, so it must not hold the domain. Until 2026-12-29 it held it: the removal was answered as
+/// done, the domain stayed in what the engine is configured from, and it could not be added again.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_domain_whose_removal_is_read_again_with_the_tables_is_gone_hosting() {
+    let (db, sealer) = (database().await, sealer());
+    let agents = Agents::new();
+    let first = organization(&db, "example.test").await;
+    let engine = agents.engine().confined(&[&first.name]);
+    engine.attach(&db);
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    // A test of a move can raise the number too. Then a change stays pending, and the reconciler finishes it.
+    let settled = async |what: &str| {
+        let began = Instant::now();
+        loop {
+            let states = intents(&db, &first.name).await;
+            assert!(states.iter().all(|(_, _, state, ..)| state != "refused"), "{what}: {states:?}");
+            if states.iter().all(|(_, _, state, ..)| state == "acknowledged") { return }
+            assert!(began.elapsed() < Duration::from_secs(30), "{what}: not settled: {states:?}");
+            let _ = hosting.reconcile_of(&first.name).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    hosting.domain_add(&first.who, &first.domain).await.expect("a domain");
+    settled("added").await;
+    hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.expect("a verified domain");
+    settled("verified").await;
+    sqlx::query("UPDATE hosting_fence SET fence=fence+1").execute(&db).await.expect("the number is raised");
+    hosting.domain_remove(&first.who, &first.domain).await.expect("a removed domain");
+    settled("removed").await;
+    hosting.domain_add(&first.who, &first.domain).await.expect("the domain can be added again");
+    settled("added again").await;
+}
+
 /// A move raises the number of `hosting_fence` while the adapter is in the middle of an organization's change: it has
 /// found that the change is new, and has not made it yet. The adapter then reads Mail's tables again, which hold the
 /// change already. It must not do so before the change is made: until 2026-12-29 it did, and answered the change with

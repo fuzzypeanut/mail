@@ -2182,7 +2182,7 @@ pub async fn held(db: &PgPool, asked: bool, installation: &str) -> Result<HeldAl
     // A revocation is not among them: the mailbox's `revoking` says it, and it is asked for as often as needed.
     let unsettled: Vec<IntentRow> = sqlx::query_as(&format!("SELECT {INTENT} FROM hosting_intent WHERE state='pending' AND operation<>$1 ORDER BY 1,3"))
         .bind(Kind::CredentialRevoke.action()).fetch_all(&mut *tx).await?;
-    // A domain whose removal is not settled is still the engine's.
+    // A domain whose removal is not settled is still the engine's, unless the removal is part of this reading (below).
     let domains: Vec<(String, Uuid, String, String, bool, Option<String>)> = sqlx::query_as("SELECT organization,id,name,verification,disabled,dkim_key FROM hosted_domain
         WHERE removed_at IS NULL OR id IN (SELECT target FROM hosting_intent WHERE state='pending' AND operation=$1) ORDER BY organization,name")
         .bind(Kind::DomainRemove.action()).fetch_all(&mut *tx).await?;
@@ -2231,6 +2231,9 @@ pub async fn held(db: &PgPool, asked: bool, installation: &str) -> Result<HeldAl
         let Some(closed) = closed_here(id) else { continue };
         // Added and not told: the engine has no such domain.
         if unsettled_of(Kind::DomainAdd, &organization, id).is_some() { continue }
+        // The removal the engine was asked for is resumed below, as one it has: the domain is not here then. With both,
+        // the removal would be answered as done and the domain would stay.
+        if intents.iter().any(|intent| !left_out(intent) && intent.kind == Kind::DomainRemove && intent.organization == organization && intent.target == id) { continue }
         let verified = verification == "verified" && unsettled_of(Kind::DomainVerify, &organization, id).is_none();
         // The name before an unsettled change of the key, and never a name that is not granted to this domain.
         let key = match unsettled_of(Kind::DkimSet, &organization, id) { Some(intent) => before(intent).into_iter().next(), None => key };
