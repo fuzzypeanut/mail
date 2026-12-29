@@ -484,6 +484,130 @@ def wait_submission(submission, statuses, seconds=120):
     return wait(lambda: next((s for s in api("GET", "/submissions", repeat=5)["items"] if s["id"] == submission and s["status"] in statuses), None),
                 f"submission {statuses}", seconds)
 
+def conversation_copies(account, note):
+    """Which messages of a conversation are copies of one message. note: the IDs of a note to self in Inbox and in Sent."""
+    def incoming(subject, body, message_id, date, references):
+        smtp_raw = message(subject, body=body, headers={"Date": date, "References": references})
+        smtp_raw.replace_header("Message-ID", message_id)
+        smtp_send("bob", smtp_raw)
+    def in_folder(subject, role, count):
+        target = folder(account, role=role)["id"]
+        found = wait(lambda: (lambda items: items if len(items) == count else None)(
+            [i for i in all_pages({"folder": target}) if i["subject"] == subject]), f"{count} of {subject} in {role}", 120)
+        for item in found:
+            api("GET", "/message", params={"id": item["id"]})
+        return [i["id"] for i in found]
+    def conversation(opened):
+        return api("GET", "/thread", params={"id": opened})["items"]
+    now = email.utils.format_datetime(email.utils.localtime())
+    # Two notifications of the same second, from one sender with one subject, are two messages.
+    root = f"<{uuid4()}@example.test>"
+    for number in (1, 2):
+        incoming("Build finished", f"Build {number} is ready", f"<{uuid4()}@example.test>", now, root)
+    builds = in_folder("Build finished", "inbox", 2)
+    for opened in builds:
+        assert sorted(i["id"] for i in conversation(opened)) == sorted(builds), "a notification of the same second is hidden"
+    print("PASS a conversation shows two notifications of the same second from one sender with one subject")
+    # A forged message copies everything a sender can choose, with the Message-ID, and is in another folder.
+    chosen, root = f"<{uuid4()}@example.test>", f"<{uuid4()}@example.test>"
+    incoming("Bank details", "Pay to account 1", chosen, now, root)
+    first = in_folder("Bank details", "inbox", 1)
+    api("POST", "/messages/move", dict(ids=first, role="archive"))
+    settled(account)
+    first = in_folder("Bank details", "archive", 1)
+    incoming("Bank details", "Pay to account 2", chosen, now, root)
+    second = in_folder("Bank details", "inbox", 1)
+    for opened in first + second:
+        shown = conversation(opened)
+        assert sorted(i["id"] for i in shown) == sorted(first + second), "a message hides another one with other content"
+        assert not any(i["copies"] for i in shown), shown
+    # It is no copy, so it can join the first one in Archive.
+    assert api("POST", "/messages/move", dict(ids=second, role="archive")) == {"moved": second, "present": []}
+    settled(account)
+    in_folder("Bank details", "archive", 2)
+    # A message that has a copy in the destination stays where it is. Another copy, in Sent, does not matter.
+    subject = "In three folders"
+    incoming(subject, "One message", f"<{uuid4()}@example.test>", now, f"<{uuid4()}@example.test>")
+    here = in_folder(subject, "inbox", 1)
+    raw = [m for m in server_messages("alice") if m[2]["Subject"] == subject][0][3]
+    def appended(box):
+        connection = imap_login("alice")
+        assert connection.append(box, None, None, raw)[0] == "OK"
+        connection.logout()
+        settled(account)
+    at_server = lambda box: len([m for m in server_messages("alice", box) if m[2]["Subject"] == subject])
+    appended("Sent")
+    sent = in_folder(subject, "sent", 1)
+    boxes = {role: folder(account, role=role)["id"] for role in ("inbox", "archive", "sent", "trash")}
+    assert api("POST", "/messages/move", dict(ids=here, folder=boxes["sent"])) == {"moved": [], "present": here}
+    assert api("POST", "/messages/move", dict(ids=sent, role="inbox")) == {"moved": [], "present": sent}
+    assert (at_server("INBOX"), at_server("Sent")) == (1, 1)
+    assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": here, "present": []}
+    settled(account)
+    archived = in_folder(subject, "archive", 1)
+    assert (at_server("INBOX"), at_server("Archive"), at_server("Sent")) == (0, 1, 1)
+    appended("INBOX")
+    here = in_folder(subject, "inbox", 1)
+    [kept] = conversation(here[0])
+    assert kept["id"] == here[0] and {(c["id"], c["folderRole"]) for c in kept["copies"]} == {(archived[0], "archive"), (sent[0], "sent")}, kept
+    for target in (dict(role="archive"), dict(folder=boxes["archive"])):
+        assert api("POST", "/messages/move", dict(ids=here, **target)) == {"moved": [], "present": here}
+    assert (at_server("INBOX"), at_server("Archive"), at_server("Sent")) == (1, 1, 1)
+    # The copy in Archive is gone from the server, and Mail does not know it yet. The refused move makes it look at once, not at the
+    # next regular time, a minute after the last one.
+    settled(account)
+    connection = imap_login("alice")
+    connection.select("Archive")
+    for uid in connection.uid("SEARCH", "SUBJECT", f'"{subject}"')[1][0].split():
+        connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+    connection.expunge()
+    connection.logout()
+    assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": [], "present": here}
+    wait(lambda: not [i for i in all_pages({"folder": boxes["archive"]}) if i["subject"] == subject], "the synchronization after a refused move", 30)
+    assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": here, "present": []}
+    settled(account)
+    archived = in_folder(subject, "archive", 1)
+    appended("INBOX")
+    here = in_folder(subject, "inbox", 1)
+    # To Trash go all of them, also one after the other.
+    for copy in (here, archived, sent):
+        assert api("POST", "/messages/move", dict(ids=copy, role="trash")) == {"moved": copy, "present": []}
+        settled(account)
+    assert (at_server("INBOX"), at_server("Archive"), at_server("Sent"), at_server("Trash")) == (0, 0, 0, 3)
+    print("PASS a message with a copy in the destination was not moved there a second time, from Inbox to Archive and to Sent and back; to Trash went every copy")
+    # The conversation is limited to 200 messages. The opened one is always among them, also as the last of 201.
+    connection = imap_login("alice")
+    connection.create("Long conversation")
+    root, start = f"<{uuid4()}@example.test>", time.time() - 86400
+    for n in range(201):
+        entry = message(f"Long {n:03d}", headers={"Date": email.utils.formatdate(start + n), "References": root})
+        assert connection.append("Long conversation", None, None, entry.as_bytes())[0] == "OK"
+    connection.logout()
+    settled(account)
+    box = folder(account, name="Long conversation")["id"]
+    entries = wait(lambda: (lambda found: found if len(found) == 201 else None)({i["subject"]: i["id"] for i in all_pages({"folder": box})}), "the long conversation", 120)
+    for last, others in (("Long 200", range(199)), ("Long 000", range(1, 200))):
+        assert sorted(i["subject"] for i in conversation(entries[last])) == sorted([last] + [f"Long {n:03d}" for n in others]), last
+    print("PASS a conversation of 201 messages shows 200 of them, and the opened one is among them, first or last")
+    print("PASS a message with the same Message-ID, sender, date and subject but other content does not hide the first one")
+    # The note was not opened, but an answer to it: the received copy is shown, and an action reaches both.
+    note_id = [m for m in server_messages("alice") if m[2]["Subject"] == "Note to self"][0][2]["Message-ID"]
+    incoming("Re: Note to self", "I remember", f"<{uuid4()}@example.test>", now, note_id)
+    answer = in_folder("Re: Note to self", "inbox", 1)[0]
+    shown = conversation(answer)
+    assert {i["id"] for i in shown} == {answer, note["inbox"]}, shown
+    kept = next(i for i in shown if i["id"] == note["inbox"])
+    assert [(c["id"], c["folderRole"]) for c in kept["copies"]] == [(note["sent"], "sent")], kept
+    api("POST", "/messages/flags", dict(ids=[note["inbox"]], seen=True))
+    api("POST", "/messages/flags", dict(ids=[note["sent"]], seen=False))
+    assert next(i for i in conversation(answer) if i["id"] == note["inbox"])["seen"] is False, "an unread copy is not reported"
+    every = [kept["id"]] + [c["id"] for c in kept["copies"]]
+    assert sorted(api("POST", "/messages/move", dict(ids=every, role="trash"))["moved"]) == sorted(every)
+    for box in ("INBOX", "Sent"):
+        assert not [m for m in server_messages("alice", box) if m[2]["Subject"] == "Note to self"], f"a copy of the note stays in {box}"
+    assert [i["id"] for i in conversation(answer)] == [answer]
+    print("PASS a conversation prefers the received copy and names the one in Sent, so that moving to Trash takes both")
+
 def increment1():
     state = load_state()
     account = state["account"]
@@ -591,11 +715,16 @@ def increment1():
     saved = api("PUT", "/draft", dict(to=[dict(address="alice@example.test")], subject="Note to self", html="<p>Remember</p>"),
                 params={"id": own["id"]}, headers={"If-Match": f'"{own["revision"]}"'})
     wait_submission(api("POST", "/send", dict(draft=own["id"], revision=saved["revision"]), expected=202)["id"], {"relayed"})
-    for role in ("inbox", "sent"):
-        opened = wait(lambda: find(account, "Note to self", role), f"the note in {role}", 120)["id"]
+    # Both copies come first, with their content: a check of the only copy there is would pass without merging anything.
+    copies = {role: wait(lambda: find(account, "Note to self", role), f"the note in {role}", 120)["id"] for role in ("inbox", "sent")}
+    for opened in copies.values():
+        api("GET", "/message", params={"id": opened})
+    for role, opened in copies.items():
         shown = api("GET", "/thread", params={"id": opened})["items"]
         assert [i["id"] for i in shown] == [opened], (role, opened, shown)
+        assert [c["id"] for c in shown[0]["copies"]] == [i for i in copies.values() if i != opened], shown
     print("PASS a conversation shows a message that is in two folders once, as the copy that was opened")
+    conversation_copies(account, copies)
     invite = api("GET", "/message", params={"id": find(account, "Invitation: Planning")["id"]})
     assert invite["body"]["invitation"]["summary"] == "Planning" and invite["body"]["invitation"]["organizer"] == "bob@example.test"
     answer = api("POST", "/invitation/respond", dict(message=invite["id"], response="accept"), expected=202)

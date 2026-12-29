@@ -11,6 +11,7 @@
   import {onMount} from 'svelte'
   import Icon from './Icon.svelte'
   import {size} from './api'
+  import {modal} from './modal'
   import {Files, Office, OFFICE, transferError, type Listing, type Resource} from './files'
   import type {Context} from './types'
 
@@ -110,7 +111,7 @@
 </script>
 
 <div class="mail-dialog-backdrop mail-files-backdrop" role="presentation" onclick={event => { if (event.target === event.currentTarget) onclose() }}>
-  <div role="dialog" aria-modal="true" aria-labelledby="mail-files-title" class="mail-dialog-frame">
+  <div role="dialog" aria-modal="true" aria-labelledby="mail-files-title" class="mail-dialog-frame" use:modal={onclose}>
     <div class="mail-dialog mail-files-picker">
       <h2 id="mail-files-title">{title}</h2>
       <div class="mail-choice-row" role="tablist" aria-label="Locations">

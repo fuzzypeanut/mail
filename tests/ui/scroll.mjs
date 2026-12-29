@@ -37,11 +37,11 @@ try {
         last = now
         const rows = list.querySelectorAll('.mail-row')
         maxRows = Math.max(maxRows, rows.length)
-        const tail = rows[rows.length - 1]
-        const setsize = Number(tail?.getAttribute('aria-setsize') ?? -1)
-        const position = Number(tail?.getAttribute('aria-posinset') ?? 0)
+        // The grid gives its number of rows once all are loaded (-1 before), and each row its place.
+        const total = Number(list.getAttribute('aria-rowcount') ?? -1)
+        const position = Number(rows[rows.length - 1]?.getAttribute('aria-rowindex') ?? 0)
         const atEnd = list.scrollTop + list.clientHeight >= list.scrollHeight - 1
-        if (atEnd && setsize > 0 && position === setsize) { resolve({complete: true, total: setsize}); return }
+        if (atEnd && total > 0 && position === total) { resolve({complete: true, total}); return }
         if (atEnd) waiting++
         if (now - started > seconds * 1000) { resolve({complete: false, total: position}); return }
         list.scrollTop += step
