@@ -3977,10 +3977,10 @@
     }
    }
   },
-  "/api/v1/plugins/org.fuzzypeanut.mail/settings/diagnosis/{member}/sender": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/diagnosis/{member}/test/{setting}": {
    "post": {
-    "operationId": "checkSenderForMember",
-    "summary": "PRD 0067 B-9, Mail's own route: where mail from a sender to one of the member's own mailboxes goes. Needs platform.settings.diagnose, checked like a diagnosis on every request and before the body is read; every refusal is the same. Names each matching blocked entry with its level and when it was added; if none matches, says whether the mailbox's rules move the message. It reads no message and returns no subject, recipient or message. 404 if the member owns no mailbox with that address in the delegated organization. Each authorized lookup, also that one, is audited without the mailbox or the sender, and the member can see it (settings/viewed).",
+    "operationId": "runDiagnosticTest",
+    "summary": "PRD 0067 B-9, the diagnostic test that the blocked senders declare (settings v1): where new mail from a sender to one of the member's own mailboxes goes. Needs platform.settings.diagnose, checked like a diagnosis on every request and before the body is read; every refusal is the same. Names each matching blocked entry with its level and when it was added; if none matches, says whether the mailbox's rules move the message, with the rule's name and the folder. It reads no message and returns no subject, recipient or message, and does not repeat what was asked. A mailbox the member does not own is an ordinary answer.",
     "security": [
      {
       "platformDelegation": []
@@ -3996,6 +3996,15 @@
        "format": "uuid",
        "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
       }
+     },
+     {
+      "name": "setting",
+      "in": "path",
+      "required": true,
+      "description": "The setting that declares the test. Any other is 404, after the permission check.",
+      "schema": {
+       "const": "org.fuzzypeanut.mail.blocked-senders"
+      }
      }
     ],
     "requestBody": {
@@ -4006,24 +4015,35 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-         "mailbox",
-         "sender"
+         "inputs"
         ],
         "properties": {
-         "mailbox": {
-          "type": "string",
-          "maxLength": 254,
-          "description": "The address of a mailbox that the member owns in the delegated organization"
-         },
-         "sender": {
-          "type": "string",
-          "maxLength": 320,
-          "description": "The address shown in From"
-         },
-         "senderName": {
-          "type": "string",
-          "maxLength": 200,
-          "description": "The sender's display name. Without it a rule on the sender's name can't be decided."
+         "inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "mailbox",
+           "sender"
+          ],
+          "properties": {
+           "mailbox": {
+            "type": "string",
+            "maxLength": 254,
+            "description": "The address of a mailbox that the member owns in the delegated organization",
+            "minLength": 1
+           },
+           "sender": {
+            "type": "string",
+            "maxLength": 320,
+            "description": "The address shown in From",
+            "minLength": 1
+           },
+           "sender-name": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "The sender's display name. Without it a rule on the sender's name can't be decided."
+           }
+          }
          }
         }
        }
@@ -4032,147 +4052,55 @@
     },
     "responses": {
      "200": {
-      "description": "The answer",
+      "description": "The answer, also when the member owns no such mailbox",
       "content": {
        "application/json": {
         "schema": {
          "type": "object",
          "additionalProperties": false,
          "required": [
-          "blocked",
-          "rules"
+          "result",
+          "details"
          ],
          "properties": {
-          "blocked": {
+          "result": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 500,
+           "description": "One line of plain text"
+          },
+          "details": {
            "type": "array",
-           "maxItems": 30000,
+           "maxItems": 100,
            "items": {
             "type": "object",
             "additionalProperties": false,
             "required": [
-             "entry",
-             "level",
-             "addedAt"
+             "text"
             ],
             "properties": {
-             "entry": {
-              "type": "string"
+             "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000,
+              "description": "One line of plain text"
              },
-             "level": {
+             "source": {
               "enum": [
                "server",
                "organization",
                "personal"
-              ]
+              ],
+              "description": "The level of a blocked entry"
              },
-             "addedAt": {
+             "since": {
               "type": "string",
-              "format": "date-time"
+              "format": "date-time",
+              "pattern": "Z$",
+              "description": "When the entry was added, in UTC"
              }
             }
            }
-          },
-          "rules": {
-           "oneOf": [
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked"
-             ],
-             "description": "A blocked sender: rules do not run on its mail.",
-             "properties": {
-              "checked": {
-               "const": false
-              }
-             }
-            },
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked",
-              "moves",
-              "rules",
-              "folder"
-             ],
-             "properties": {
-              "checked": {
-               "const": true
-              },
-              "moves": {
-               "const": "yes"
-              },
-              "rules": {
-               "type": "array",
-               "minItems": 1,
-               "maxItems": 100,
-               "items": {
-                "type": "string"
-               },
-               "description": "The name of the rule that moves the message. With several, one of them does, in this order, and each moves it to the same folder."
-              },
-              "folder": {
-               "type": [
-                "string",
-                "null"
-               ],
-               "description": "The folder's path on the mail server"
-              }
-             }
-            },
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked",
-              "moves"
-             ],
-             "properties": {
-              "checked": {
-               "const": true
-              },
-              "moves": {
-               "const": "no"
-              }
-             }
-            },
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked",
-              "moves",
-              "rule",
-              "missing"
-             ],
-             "properties": {
-              "checked": {
-               "const": true
-              },
-              "moves": {
-               "const": "unknown"
-              },
-              "rule": {
-               "type": "string",
-               "description": "The name of the first rule the answer depends on"
-              },
-              "missing": {
-               "type": "array",
-               "minItems": 1,
-               "uniqueItems": true,
-               "items": {
-                "enum": [
-                 "sender name",
-                 "sender address",
-                 "subject",
-                 "recipient"
-                ]
-               }
-              }
-             }
-            }
-           ]
           }
          }
         }

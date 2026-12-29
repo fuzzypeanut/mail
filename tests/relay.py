@@ -16,7 +16,7 @@ messages do not fill the mail server. GET /events lists [seconds, sender, event]
 when the complete body has arrived, and "end" at QUIT or a lost connection. GET /taken lists [seconds, sender, recipients] for
 each complete body, in the order in which they arrived here. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
-before the server sees them, and /release/LOGIN ends that. /pass/LOGIN lets that user's later logins
+before the server sees them (counts["heldSmtp"] and counts["heldImap"] count these), and /release/LOGIN ends that. /pass/LOGIN lets that user's later logins
 through while those that already wait go on waiting for /release/LOGIN. The mail server ends a session that says nothing for 30 seconds,
 so a login that waits has no session there: the relay opens a new one when the wait is over, and counts["refusedSmtp"] and
 counts["refusedImap"] count the logins that the server then refused. /refuse/LOGIN ends the wait too, but the relay itself refuses the
@@ -70,9 +70,9 @@ def contexts():
     client = ssl.create_default_context(cafile="/certs/ca.crt")
     return server, client
 
-async def wait_for_release(login):
+async def wait_for_release(login, name):
     if login in held:
-        counts["held"] = counts.get("held", 0) + 1
+        counts[name] = counts.get(name, 0) + 1
         await held[login].wait()
 
 async def connect(port, client_hello=b""):
@@ -139,7 +139,7 @@ async def handle(client_reader, client_writer):
                     if login in held:
                         downstream.cancel()
                         server_writer.transport.abort()
-                        await wait_for_release(login)
+                        await wait_for_release(login, "heldSmtp")
                         server_reader, server_writer = await connect(3465, b"EHLO relay\r\n")
                         waited["login"] = True
                         downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate, lambda data: refusal(data, waited)))
@@ -276,7 +276,7 @@ async def handle_imap(client_reader, client_writer):
                     if user in held:
                         downstream.cancel()
                         server_writer.transport.abort()
-                        await wait_for_release(user)
+                        await wait_for_release(user, "heldImap")
                         server_reader, server_writer = await connect(3993)
                         writers.append(server_writer)
                         waited["login"] = True

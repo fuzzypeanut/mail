@@ -440,6 +440,6 @@ The [catalog crosswalk](mail-native-parity-catalog.md) expands named upstream co
 - R4: [Rspamd configuration](https://docs.rspamd.com/configuration/)
 - R5: [Rspamd releases (4.3.4 reference)](https://github.com/rspamd/rspamd/releases/tag/4.3.4)
 - F1: [Platform settings levels](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
-- F2: [Existing Mail block settings](Todo/0067-mail-settings-and-blocked-senders.md)
+- F2: [Existing Mail block settings](Done/0067-mail-settings-and-blocked-senders.md)
 - F3: [Mail hosting charter (platform)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0058-integrated-mail-hosting.md)
 - F4: [ADR 009 provider boundary](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/infrastructure-providers.md)
