@@ -3,11 +3,12 @@
 use std::{collections::HashSet, future::Future, time::Duration};
 use async_imap::{Client, types::{Fetch, Flag, NameAttribute}};
 use futures::TryStreamExt;
-use tokio::{net::TcpStream, time::timeout};
+use std::{pin::Pin, task::{Context, Poll, ready}};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::TcpStream, time::timeout};
 use tokio_rustls::client::TlsStream;
 use crate::{net::{self, Endpoint, Failure, Policy, Security}, secret::Credential};
 
-pub type Session = async_imap::Session<TlsStream<TcpStream>>;
+pub type Session = async_imap::Session<Parts<TlsStream<TcpStream>>>;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Login<'a> {
@@ -24,10 +25,15 @@ pub struct Connection {
     pub uidplus: bool,
 }
 
-async fn within<T, E: std::fmt::Display>(future: impl Future<Output = Result<T, E>>) -> Result<T, Failure> {
+async fn within<T>(future: impl Future<Output = Result<T, async_imap::error::Error>>) -> Result<T, Failure> {
+    use async_imap::error::Error;
     timeout(COMMAND_TIMEOUT, future).await.map_err(|_| Failure::Timeout)?.map_err(|error| {
-        // Server responses can include mailbox names but never credentials, which are only sent at login.
-        eprintln!("mail imap command failed: {}", error.to_string().chars().take(300).collect::<String>());
+        match error {
+            // Server responses can include mailbox names but never credentials, which are only sent at login.
+            Error::No(_) | Error::Bad(_) => eprintln!("mail imap command failed: {}", error.to_string().chars().take(300).collect::<String>()),
+            // The text of another error can have the answer in it, which can be a message.
+            _ => eprintln!("mail imap command failed: the connection ended or the answer could not be read"),
+        }
         Failure::Protocol
     })
 }
@@ -48,7 +54,7 @@ pub async fn connect(policy: &Policy, login: Login<'_>) -> Result<Connection, Fa
             net::tls(client.into_inner(), &login.endpoint.host, tls).await?
         }
     };
-    let mut client = Client::new(stream);
+    let mut client = Client::new(Parts::new(stream));
     if login.endpoint.security == Security::Tls {
         timeout(net::CONNECT_TIMEOUT, client.read_response()).await.map_err(|_| Failure::Timeout)?
             .map_err(|_| Failure::Protocol)?.ok_or(Failure::Protocol)?;
@@ -66,6 +72,77 @@ pub async fn connect(policy: &Policy, login: Login<'_>) -> Result<Connection, Fa
         uidplus: capabilities.has_str("UIDPLUS"),
         session,
     })
+}
+
+/// Some servers leave out the space between the name of a part of a message and its content: `BODY[]<0>{12}` instead of
+/// `BODY[]<0> {12}`. The parser insists on it, so it is put in while a message is fetched in parts. Everything else passes
+/// as it is, and so does all content.
+#[derive(Debug)]
+pub struct Parts<S> {
+    stream: S,
+    on: bool,
+    /// Bytes of a literal that are still to come.
+    literal: usize,
+    /// The size of a literal, as far as it was read.
+    size: Option<usize>,
+    quoted: bool,
+    last: u8,
+    /// What was read and is not passed on yet.
+    ready: Vec<u8>,
+}
+
+impl<S> Parts<S> {
+    fn new(stream: S) -> Parts<S> { Parts { stream, on: false, literal: 0, size: None, quoted: false, last: 0, ready: Vec::new() } }
+
+    /// From now on, or until now. Only between two commands.
+    pub fn expected(&mut self, on: bool) { self.on = on }
+
+    fn pass(&mut self, byte: u8) {
+        if self.literal > 0 { self.literal -= 1; self.ready.push(byte); return }
+        if !self.quoted && self.last == b'>' && matches!(byte, b'{' | b'"') { self.ready.push(b' ') }
+        self.ready.push(byte);
+        match byte {
+            b'{' if !self.quoted => self.size = Some(0),
+            b'0'..=b'9' => self.size = self.size.and_then(|size| size.checked_mul(10)?.checked_add((byte - b'0').into())),
+            b'}' | b'\r' => {}
+            b'\n' => { self.literal = self.size.take().filter(|_| self.last == b'\r').unwrap_or(0); self.quoted = false }
+            _ => { self.size = None; if byte == b'"' && !(self.quoted && self.last == b'\\') { self.quoted = !self.quoted } }
+        }
+        // An escaped backslash escapes nothing.
+        self.last = if byte == b'\\' && self.last == b'\\' { 0 } else { byte };
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Parts<S> {
+    fn poll_read(mut self: Pin<&mut Self>, context: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.ready.is_empty() {
+            if !this.on { return Pin::new(&mut this.stream).poll_read(context, buffer) }
+            if this.literal > 0 {
+                let count = this.literal.min(buffer.remaining());
+                let mut content = ReadBuf::new(buffer.initialize_unfilled_to(count));
+                ready!(Pin::new(&mut this.stream).poll_read(context, &mut content))?;
+                let count = content.filled().len();
+                buffer.advance(count);
+                this.literal -= count;
+                return Poll::Ready(Ok(()));
+            }
+            let mut some = [0; 512];
+            let mut some = ReadBuf::new(&mut some);
+            ready!(Pin::new(&mut this.stream).poll_read(context, &mut some))?;
+            for byte in some.filled() { this.pass(*byte) }
+        }
+        let count = this.ready.len().min(buffer.remaining());
+        buffer.put_slice(&this.ready[..count]);
+        this.ready.drain(..count);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Parts<S> {
+    fn poll_write(mut self: Pin<&mut Self>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<std::io::Result<usize>> { Pin::new(&mut self.stream).poll_write(context, bytes) }
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> { Pin::new(&mut self.stream).poll_flush(context) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> { Pin::new(&mut self.stream).poll_shutdown(context) }
 }
 
 pub struct RemoteFolder {
@@ -349,6 +426,26 @@ pub fn encode_utf7(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_space_before_a_part_is_put_in_and_content_stays_as_it_is() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let content = "]<0>{5}\r\n BODY[]<0>\"x\" \\\" \r\n";
+        let answer = |space: &str| format!("* 1 FETCH (UID 1 BODY[]<0>{space}{{{}}}\r\n{content})\r\n* 1 FETCH (FLAGS (\\Seen))\r\n\
+            * 2 FETCH (BODY[]<9>{space}\"a>\\\\\" UID 2)\r\n* 3 FETCH (BODY[]<9> \"b>\\\">{{1}}\" UID 3)\r\nA1 OK {{2}} done\r\n", content.len());
+        for (on, sent, expected) in [(true, answer(""), answer(" ")), (true, answer(" "), answer(" ")), (false, answer(""), answer(""))] {
+            for step in [1, 2, 3, 7, 1000] {
+                let (server, client) = tokio::io::duplex(step);
+                let mut client = Parts::new(client);
+                client.expected(on);
+                let sending = sent.clone();
+                tokio::spawn(async move { let mut server = server; server.write_all(sending.as_bytes()).await });
+                let (mut read, mut some) = (Vec::new(), vec![0; step + 1]);
+                loop { match client.read(&mut some).await.unwrap() { 0 => break, count => read.extend_from_slice(&some[..count]) } }
+                assert_eq!(String::from_utf8(read).unwrap(), expected, "{step}");
+            }
+        }
+    }
     #[test]
     fn utf7_round_trip() {
         for name in ["INBOX", "Entwürfe", "日本語/Sub", "A&B", "Ünïcødé & more"] {

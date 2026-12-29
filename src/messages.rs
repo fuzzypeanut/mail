@@ -150,7 +150,7 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fau
     let in_parts = size > sync::BODY_CACHE_LIMIT;
     let mut raw = download(app, &account, &located, size as usize, in_parts).await;
     if in_parts && size as usize <= WHOLE && matches!(raw, Err(Failure::Protocol)) {
-        // Some servers write the answer with a part so that it can't be read. In one piece it takes three times the size.
+        // For a server that writes the answer with a part so that it can't be read. In one piece it takes three times the size.
         drop(space);
         space = content::reading(who.id, size as usize * 3 / 2).await?;
         raw = download(app, &account, &located, size as usize, false).await;
@@ -190,6 +190,7 @@ async fn whole(connection: &mut imap::Connection, uid: u32, size: usize, in_part
         let raw = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
         return if raw.is_some_and(|raw| raw.len() > most(size)) { Err(Failure::Protocol) } else { Ok(raw.map(<[u8]>::to_vec)) };
     }
+    connection.session.as_mut().expected(true);
     let mut raw = Vec::with_capacity(size);
     loop {
         let fetched = imap::fetch(connection, &[uid], &format!("(UID BODY.PEEK[]<{}.{CHUNK}>)", raw.len())).await?;
