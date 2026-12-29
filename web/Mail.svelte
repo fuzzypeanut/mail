@@ -228,8 +228,18 @@
   function orTell(work: Promise<unknown>, text: string) {
     return work.catch(e => { refused(e); if (failure(e).status !== 403) notice(explain(e, text)) })
   }
-  function check(ids: string[]) {
-    return orTell(Promise.all(ids.map(id => api.send('POST', `/accounts/sync?id=${id}`))).then(refreshAll), 'Mail could not check for new messages. Try again.')
+  /** Each mailbox is checked by itself. Only those that failed are named; a failed refresh is left to the next poll. */
+  async function check(ids: string[]) {
+    const results = await Promise.allSettled(ids.map(id => api.send('POST', `/accounts/sync?id=${id}`)))
+    const failed = ids.flatMap((id, i) => { const result = results[i]; return result.status === 'rejected' ? [{email: accountById.get(id)?.email, reason: result.reason}] : [] })
+    await refreshAll()
+    // Access to Mail itself has ended: the refresh has said so.
+    if (!failed.length || (loadError && failed.some(f => failure(f.reason).status === 403))) return
+    if (failed.length < ids.length) notice(`Mail could not check ${failed.map(f => f.email).join(', ')} for new messages. Try again.`)
+    else {
+      const text = 'Mail could not check for new messages. Try again.', reason = failed[0].reason
+      notice(failure(reason).status === 403 ? text : explain(reason, text))
+    }
   }
 
   onMount(() => {
@@ -469,7 +479,7 @@
           changedDrafts = [...changedDrafts, submission.id]
         }
       }
-      await refreshOutbox()
+      await quietly(refreshOutbox())
     } catch (e) { notice(explain(e)) }
   }
 
@@ -485,8 +495,8 @@
     } else if (current.kind === 'snooze') {
       const until = new Date(dialogValue)
       if (!isNaN(until.getTime())) {
-        await flags(current.ids, {snoozeUntil: until.toISOString()}, `Snoozed until ${longDate(until.toISOString())}.`)
-        if (view.kind === 'unified' && view.name === 'inbox' || currentFolder?.role === 'inbox') removeFromList(current.ids)
+        const snoozed = await flags(current.ids, {snoozeUntil: until.toISOString()}, `Snoozed until ${longDate(until.toISOString())}.`)
+        if (snoozed && (view.kind === 'unified' && view.name === 'inbox' || currentFolder?.role === 'inbox')) removeFromList(current.ids)
       }
     } else if (current.kind === 'label') {
       const label = dialogValue.trim()
@@ -500,7 +510,7 @@
           if (view.kind === 'folder' && view.folder === current.folder.id) await select({kind: 'unified', name: 'inbox'})
         }
         notice(current.mode === 'create' ? 'Folder created.' : current.mode === 'rename' ? 'Folder renamed.' : 'Folder deleted.')
-        await refreshAccounts()
+        await quietly(refreshAccounts())
       } catch (e) { notice(explain(e, 'The folder could not be changed.')) }
     } else if (current.kind === 'confirm-delete') {
       await destroy(current.ids)

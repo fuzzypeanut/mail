@@ -98,9 +98,11 @@
     error = ''
     try {
       const result = await api.send<{account: string}>('POST', '/accounts/join', {code: joinCode.trim(), label: joinName.trim()})
-      const accounts = await api.get<{items: Account[]}>('/accounts')
-      const joined = accounts.items.find(a => a.id === result.account)
+      // The code is used now. If the mailbox can't be read yet, the next poll shows it.
+      const accounts = await api.get<{items: Account[]}>('/accounts').catch(() => undefined)
+      const joined = accounts?.items.find(a => a.id === result.account)
       if (joined) ondone(joined)
+      else { notice?.('The mailbox was added. It appears here in a moment.'); onclose() }
     } catch (e) { error = explain(e, 'This invitation code is not valid or has expired.') }
   }
   async function leave() {

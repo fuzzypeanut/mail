@@ -1871,6 +1871,112 @@ try {
     }
     pass('requests that were refused or cut after a star, on opening a message, Drafts and the Outbox and on Check for new mail raised no page error; a refusal was shown and the rest worked on')
 
+    // A change that was made is not reported as failed when only the refresh after it fails.
+    const answered = (method, path) => tab.waitForResponse(response => response.request().method() === method && new URL(response.url()).pathname.endsWith('/org.fuzzypeanut.mail' + path))
+    const lost = request => tab.waitForEvent('requestfailed', failed => new URL(failed.url()).pathname.endsWith('/org.fuzzypeanut.mail' + request))
+    const json = body => ({status: 200, contentType: 'application/json', body: JSON.stringify(body)})
+    const told = async (text, never) => {
+      await toast(text).last().waitFor()
+      await tab.waitForTimeout(500)
+      assert.equal(await tab.getByText(never).count(), 0, `"${text}" is not followed by "${never}"`)
+      assert.equal(failures.length, before, `${text}: no page error`)
+    }
+    // Lets the change through (or answers it) and cuts every later read of `read`.
+    const cutAfter = async (change, read, answer, act) => {
+      let made = false
+      const handler = async route => {
+        const asked = new URL(route.request().url()).pathname.split('/org.fuzzypeanut.mail')[1], method = route.request().method()
+        if (method === 'POST' && asked === change) { made = true; return answer ? route.fulfill(json(answer)) : route.continue() }
+        return made && method === 'GET' && asked === read ? route.abort('failed') : route.continue()
+      }
+      await tab.route(mail + '/**', handler)
+      const gone = lost(read)
+      await act()
+      await gone
+      return () => tab.unroute(mail + '/**', handler)
+    }
+    let restoreRoute = await cutAfter('/folders', '/accounts', undefined, async () => {
+      await nav.getByRole('button', {name: 'New folder'}).first().click()
+      await tab.getByRole('dialog').getByLabel('Name').fill('Refresh cut')
+      await tab.getByRole('dialog').getByRole('button', {name: 'Create'}).click()
+    })
+    await told('Folder created.', 'The folder could not be changed.')
+    await restoreRoute()
+
+    const outbox = nav.getByRole('button', {name: /^Outbox/}).first()
+    const account = (await tab.evaluate(async () => (await (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/accounts', {headers: {'X-FP-Organization': 'org-first'}})).json()).items))[0]
+    const now = new Date().toISOString()
+    const failedSubmission = {id: '00000000-0000-4000-8000-000000000001', accountId: account.id, draftId: null, subject: 'Sent again', status: 'failed',
+      sentCopy: 'none', errorCode: 'CONNECTION_FAILED', notBefore: now, attempts: 1, createdAt: now, updatedAt: now, recipients: 1}
+    const listing = route => route.fulfill(json({items: [failedSubmission]}))
+    await tab.route(mail + '/submissions', listing)
+    await outbox.click()
+    await tab.getByRole('button', {name: 'Try again', exact: true}).waitFor()
+    await tab.unroute(mail + '/submissions', listing)
+    restoreRoute = await cutAfter('/submission/retry', '/submissions', {}, () => tab.getByRole('button', {name: 'Try again', exact: true}).click())
+    await told('Sending again', 'Something went wrong.')
+    await restoreRoute()
+
+    await nav.getByRole('button', {name: 'Add account'}).click()
+    restoreRoute = await cutAfter('/accounts/join', '/accounts', {account: account.id}, async () => {
+      await tab.getByRole('button', {name: 'Have an invitation code?'}).click()
+      await tab.getByLabel('Invitation code').fill('used-by-now')
+      await tab.getByLabel('Invitation code').press('Enter')
+    })
+    await told('The mailbox was added.', 'This invitation code is not valid')
+    await restoreRoute()
+    await nav.getByRole('button', {name: /^(All inboxes|Inbox)/}).first().click()
+
+    // A snooze that was not saved leaves the message in the list.
+    await reveal(tab, 'Plain hello')
+    const unsaved = route => route.abort('failed')
+    await open()
+    await tab.locator('.mail-message-actions').first().waitFor()
+    await tab.waitForTimeout(500)
+    await tab.route(mail + '/messages/flags', unsaved)
+    await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Snooze'}).click()
+    await tab.getByRole('dialog').getByRole('button', {name: 'Tomorrow'}).click()
+    await tab.getByRole('dialog').getByRole('button', {name: 'Snooze', exact: true}).click()
+    await toast('The change could not be saved').last().waitFor()
+    assert.equal(await row(tab, 'Plain hello').count(), 1, 'the message stays in the list')
+    await tab.unroute(mail + '/messages/flags', unsaved)
+
+    // Two mailboxes, of which one can't be checked: the other is, the list is refreshed, and only the one is named.
+    const second = {...account, id: '00000000-0000-4000-8000-000000000002', email: 'second@example.test'}
+    const both = async route => {
+      const response = await route.fetch(), body = await response.json()
+      await route.fulfill({response, json: {...body, items: [...body.items, second]}})
+    }
+    await tab.route(mail + '/accounts', both)
+    await nav.getByText('second@example.test').first().waitFor({timeout: 60000})
+    let synced = 0
+    const oneFails = route => { if (route.request().url().includes(second.id)) return route.abort('failed'); synced++; return route.continue() }
+    await tab.route(mail + '/accounts/sync?*', oneFails)
+    const refreshed = answered('GET', '/messages')
+    await check.click()
+    await toast('Mail could not check second@example.test for new messages.').waitFor()
+    await refreshed
+    assert.equal(synced, 1, 'the other mailbox was checked')
+    assert.equal(await toast(account.email).count() + await toast('Mail could not check for new messages.').count(), 0, 'only the mailbox that failed is named')
+    await tab.unroute(mail + '/accounts/sync?*', oneFails)
+    // Accepted, and the refresh after it cut: nothing is said, the next poll shows what came.
+    const quiet = () => tab.locator('.mail-toast').count().then(count => count === 0)
+    await wait(quiet, 30)
+    const accepts = route => route.fulfill(json({}))
+    await tab.route(mail + '/accounts/sync?*', accepts)
+    await tab.unroute(mail + '/accounts', both)
+    await tab.route(mail + '/accounts', unsaved)
+    const gone = lost('/accounts')
+    await check.click()
+    await gone
+    await tab.waitForTimeout(500)
+    assert.ok(await quiet(), 'nothing is said')
+    await tab.unroute(mail + '/accounts', unsaved)
+    await tab.unroute(mail + '/accounts/sync?*', accepts)
+    await nav.getByText('second@example.test').first().waitFor({state: 'detached', timeout: 60000})
+    assert.equal(failures.length, before, 'no page error')
+    pass('a change that was made is not reported as failed when the refresh after it is cut, a snooze that was not saved keeps the message, and Check for new mail names only the mailbox that failed')
+
     // The same for a draft that was changed in another window.
     await tab.getByRole('button', {name: 'New message'}).click()
     const editor = tab.locator('.mail-compose')
