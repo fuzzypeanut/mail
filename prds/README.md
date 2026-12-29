@@ -5,6 +5,7 @@ Product requirements for Mail. They were moved here from the [platform repositor
 ## Open
 
 - [0067 Mail: settings levels and blocked senders](Todo/0067-mail-settings-and-blocked-senders.md), after [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
+- [0099 Mail as the application messaging gateway](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0099-mail-plugin-routing.md) (proposed, for after 1.0.0). The PRD is in the platform repository, because it needs platform contracts. Mail's part is the routes, the delivery to applications, the sending capability and the administration page.
 
 ### Hosting engines (proposed)
 
