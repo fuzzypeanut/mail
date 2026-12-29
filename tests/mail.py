@@ -112,7 +112,8 @@ def prepare():
     (root / "sharing-cursor.key").write_bytes(os.urandom(32))
     write("sharing-admission.json", [dict(issuer=WORKLOAD, route=resource(org), action=action, resourceType="mailbox", groupIds=["mail-team"])
                                      for org in ("org-first", "org-second")])
-    write("identity-names.json", {alice_actor: "Alice Example", other_actor: "Olivia Other"})
+    # Every member has a name, as in Identity. The platform denies background work for an account that Identity does not know.
+    write("identity-names.json", {alice_actor: "Alice Example", other_actor: "Olivia Other", **{who: f"Load {n:02d}" for n, who in enumerate(LOAD_ACTORS)}})
     write("ceiling", {"allow": [action, *SETTINGS.values()]})
     # PRD 0067: Alice administers the server (org-first is the installation's administrative organization) and both
     # organizations, and may diagnose; Olivia administers only org-first. The withdrawn policy keeps both as members of Mail.
