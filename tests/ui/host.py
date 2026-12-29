@@ -7,6 +7,7 @@ import http.server
 import json
 import ssl
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -167,7 +168,7 @@ FPDOC = "application/vnd.fuzzypeanut.document+json"
 
 class DocumentsFixture:
     def __init__(self):
-        self.documents = {"doc-1": "Quarterly plan", "doc-2": "Board minutes", "doc-bad": "Damaged export"}
+        self.documents = {"doc-1": "Quarterly plan", "doc-2": "Board minutes", "doc-bad": "Damaged export", "doc-rich": "Discussed table"}
         self.exports = {}
 
     def handle(self, method, path, query, body):
@@ -192,6 +193,9 @@ class DocumentsFixture:
                 return 404, {"code": "NOT_FOUND"}
             if request["contentType"] != FPDOC:
                 return 415, {"code": "UNSUPPORTED_FORMAT"}
+            # Spreadsheets and Presentations refuse a copy that would lose content.
+            if request["id"] == "doc-rich":
+                return 409, {"code": "EXPORT_UNSUPPORTED", "message": "Provider text"}
             data = pattern(5_000_000, request["id"] + request["contentType"])
             digest = hashlib.sha256(b"tampered" if request["id"] == "doc-bad" else data).hexdigest()
             id_ = str(uuid.uuid4())
@@ -256,13 +260,19 @@ class Host(http.server.BaseHTTPRequestHandler):
         # gets the delegation of the administrative Gateway, every other the workspace Gateway's (mail.gateway_of). In an
         # installation the module is served by the workspace Gateway only; see VERIFICATION.md, "The administrative Gateway".
         path = self.path.removeprefix("/api/v1/plugins/org.fuzzypeanut.mail")
-        headers = {"Authorization": "Bearer " + mail.token("org-first", mail.alice_actor, mail.gateway_of(path))}
+        context = tls()
+        # Authorization takes a delegation for five seconds at most. As in mail.api, one whose signing took long is replaced.
+        for _ in range(10):
+            asked = int(time.time())
+            headers = {"Authorization": "Bearer " + mail.token("org-first", mail.alice_actor, mail.gateway_of(path))}
+            if time.time() < asked + 2:
+                break
         for name in ("Content-Type", "If-Match"):
             if self.headers.get(name):
                 headers[name] = self.headers[name]
         target = "https://client:8080" + self.path
         try:
-            answer = urlopen(Request(target, method=self.command, headers=headers, data=body), context=tls(), timeout=120)
+            answer = urlopen(Request(target, method=self.command, headers=headers, data=body), context=context, timeout=120)
         except HTTPError as error:
             answer = error
         with answer:

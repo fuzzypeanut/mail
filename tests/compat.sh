@@ -25,7 +25,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fp-mail-compat.XXXXXXXX")
 tag="fp-mail-compat-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 built=()
 cleanup() {
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work" 2>/dev/null || docker run --rm --network none -v "$work:/work" --entrypoint sh "$rust" -c 'rm -rf /work/* /work/.[!.]*' || true
     rm -rf -- "$work" 2>/dev/null || true
 }

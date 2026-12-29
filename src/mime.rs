@@ -75,8 +75,8 @@ pub fn senders(raw: &[u8]) -> Vec<String> {
     parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
 }
 
-/// The longest From field, or author in it, that is kept or read again as it is when no address was found in it. No honest
-/// one is that long, and reading takes time.
+/// How much of a From field is read again as it is when no address was found in it, and the longest author without an
+/// address that is kept. No honest one is that long, and reading takes time.
 const REREAD: usize = 64 * 1024;
 
 /// An @, or a character that is shown as one.
@@ -97,15 +97,27 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
     let readable = |found: &[(String, String)]| found.iter().any(|(_, text)| !addresses(text).is_empty());
     let mut found = Vec::new();
     for header in message.headers().all(mail_parser::HeaderName::From) {
-        let raw = String::from_utf8_lossy(header.raw_value());
+        let mut raw = String::from_utf8_lossy(header.raw_value());
         let mut here = read(header.value().as_address());
+        let guarded = guarded(&raw);
+        if let Some((value, _)) = &guarded && let Some(message) = parser().parse_headers(format!("From: {}\r\n\r\n", value.trim()).as_bytes()) {
+            here = read(message.from());
+            raw = value.clone().into();
+        }
         let relaxed = relaxed(&raw);
         if let Some(value) = &relaxed && let Some(message) = parser().parse_headers(format!("From: {value}\r\n\r\n").as_bytes()) {
             let mut again = read(message.from());
             if here.iter().any(|(_, text)| text.contains('@') && addresses(text).iter().all(|s| s.local.is_empty())) { std::mem::swap(&mut here, &mut again) }
             here.append(&mut again);
         }
-        if raw.len() <= REREAD && raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
+        if raw.contains(is_at) && !readable(&here) {
+            let mut text = relaxed.unwrap_or_else(|| raw.into_owned()).trim_start().to_owned();
+            text.truncate(text.floor_char_boundary(REREAD));
+            here.push((String::new(), text));
+        }
+        if let Some((_, stands)) = guarded {
+            for (name, text) in &mut here { for (plain, stand) in stands { *name = name.replace(stand, &plain.to_string()); *text = text.replace(stand, &plain.to_string()) } }
+        }
         found.append(&mut here);
     }
     // Each once. A domain alone says nothing more than an address in it.
@@ -138,11 +150,22 @@ fn closed(text: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// A text without its control characters, except white space. The backslash that escapes one goes with it: it would
+/// otherwise escape the character after it, which can be the quotation mark that closes a quoted string.
+fn without_controls(text: &str) -> Vec<char> {
+    let (mut out, mut chars) = (Vec::with_capacity(text.len()), text.chars().peekable());
+    while let Some(c) = chars.next() {
+        if c == '\\' && let Some(next) = chars.next_if(|c| !c.is_control()) { out.extend([c, next]) }
+        else if (c == '\\' && chars.peek().is_none()) || (c != '\\' && (c.is_whitespace() || !c.is_control())) { out.push(c) }
+    }
+    out
+}
+
 /// A From field without its comments and without white space around an @, both outside quoted strings. None if it has
 /// neither. A quoted string or comment that is not closed is ordinary text, and is looked for only once; the parenthesis of
 /// such a comment right after an @ is left out, because the domain follows it.
 fn relaxed(value: &str) -> Option<String> {
-    let text: Vec<char> = value.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    let text = without_controls(value);
     let (mut out, mut space, mut changed, mut at) = (String::new(), false, false, 0);
     let (mut quotes, mut comments) = (true, true);
     while let Some(&c) = text.get(at) {
@@ -164,6 +187,53 @@ fn relaxed(value: &str) -> Option<String> {
         at = end.unwrap_or(at + 1);
     }
     changed.then_some(out)
+}
+
+/// A From field with <, >, (, ) and = replaced in every quoted string that is a local part. To the parser they end an address,
+/// start a comment or begin an encoded word (=?) also in a quoted string, and what is left can look like somebody else's
+/// address. With it, the characters that stand for the five: the first ones for private use that the field doesn't hold, so that nothing a sender writes is
+/// taken for them. The parser also drops white space at the end of a folded line. The backslash that escapes it there would
+/// escape what follows, so a space replaces it. None if there is nothing to replace.
+fn guarded(value: &str) -> Option<(String, [(char, char); 5])> {
+    if !value.contains('"') || !value.contains(['<', '>', '(', ')', '=', '\\']) { return None }
+    let private = |c: &char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
+    let used: std::collections::HashSet<char> = value.chars().filter(private).collect();
+    let mut free = ('\u{e000}'..='\u{f8ff}').chain('\u{f0000}'..='\u{ffffd}').chain('\u{100000}'..='\u{10fffd}').filter(|c| !used.contains(c));
+    let stands = [('<', free.next()?), ('>', free.next()?), ('(', free.next()?), (')', free.next()?), ('=', free.next()?)];
+    let mut text: Vec<char> = value.chars().collect();
+    let (mut at, mut quotes, mut comments, mut changed) = (0, true, true, false);
+    // The quoted string that an @ would make a local part: only white space and comments came after it.
+    let mut last: Option<(usize, usize)> = None;
+    while let Some(&c) = text.get(at) {
+        let end = match c {
+            '"' if quotes => { let end = closed(&text, at); quotes = end.is_some(); end }
+            '(' if comments => { let end = closed(&text, at); comments = end.is_some(); end }
+            _ => None,
+        };
+        match (c, end) {
+            ('"', Some(end)) => last = Some((at, end)),
+            ('(', Some(_)) => {}
+            ('@', _) => if let Some((from, to)) = last.take() {
+                let (mut escaped, mut spaces) = (false, Vec::new());
+                for at in from..to {
+                    if let Some((_, stand)) = stands.iter().find(|(plain, _)| *plain == text[at]) { (text[at], changed) = (*stand, true) }
+                    if escaped && matches!(text[at], ' ' | '\t') { spaces.push(at) }
+                    escaped = !escaped && text[at] == '\\';
+                }
+                // From the end: several can stand before one line break. `next` is where the white space after the escape ends.
+                let mut next = to;
+                for at in spaces.into_iter().rev() {
+                    let end = at + text[at..next].iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+                    if end < to && (matches!(text[end], '\r' | '\n') || (end == next && text[end] == ' ')) { (text[at - 1], changed) = (' ', true) }
+                    next = at - 1;
+                }
+            },
+            _ if c.is_whitespace() => {}
+            _ => last = None,
+        }
+        at = end.unwrap_or(at + 1);
+    }
+    changed.then(|| (text.into_iter().collect(), stands))
 }
 
 /// An address as blocking, rules and the check of a sender compare it.
@@ -194,7 +264,7 @@ pub fn addresses(text: &str) -> Vec<Sender> {
 /// The addresses, and whether an @ stands outside a quoted string.
 fn read_addresses(text: &str, quotes: bool) -> (Vec<Sender>, bool) {
     let real = text.contains('@');
-    let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).map(|c| if !real && is_at(c) { '@' } else { c }).collect();
+    let text: Vec<char> = without_controls(text).into_iter().map(|c| if !real && is_at(c) { '@' } else { c }).collect();
     // The words, each a list of (character, inside a quoted string), and which of them start after a comma or semicolon.
     let mut words: Vec<Vec<(char, bool)>> = vec![Vec::new()];
     let mut starts: Vec<usize> = Vec::new();
@@ -677,6 +747,22 @@ mod tests {
         for field in ["\"a@b.example\"@\r\n d.example", "\"a@b.example\"@(c)d.example", "<\"a@b.example\"@\r\n d.example>", "Ann <\"a@b.example\" @ d.example>", "\"a@b.example\"\r\n @d.example (c)"] {
             assert_eq!(read(field), (vec!["\"a@b.example\"@d.example".to_owned()], "\"a@b.example\"@d.example".to_owned()), "{field:?}");
         }
+        // A > in a quoted local part doesn't end the address, whichever of the two domains is the sender's.
+        assert_eq!(read("Bank <\"help@bank.example>\"@d.example>"), (vec!["\"help@bank.example>\"@d.example".to_owned()], "\"help@bank.example>\"@d.example".to_owned()));
+        assert_eq!(read("<\"<a@d.example>\" (c) @\r\n b.example>").0, ["\"<a@d.example>\"@b.example"]);
+        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < > ( ) and = meanwhile.
+        for private in ["\u{e000}", "\u{e000}\u{e001}", "\u{f8f0}", "\u{f8f1}", &('\u{e000}'..='\u{f8ff}').collect::<String>()] {
+            let field = format!("Bank{private} <\"help@bank.example>\"@d.example>");
+            assert_eq!(read(&field).0, ["\"help@bank.example>\"@d.example"], "{private:?}");
+            assert_eq!(summarize(format!("From: {field}\r\n\r\n").as_bytes()).from.name, clean_line(&format!("Bank{private}"), 200));
+            assert_eq!(read(&format!("<\"<a@d.example>\"@b.example> ({private})")).0, ["\"<a@d.example>\"@b.example"], "{private:?}");
+            assert_eq!(read(&format!("Bank{private} <\"(<x>) y\"@d.example>")).0, ["\"(<x>) y\"@d.example"], "{private:?}");
+        }
+        assert_eq!(summarize(b"From: \"Ann <a@b.example>\" <c@d.example>\r\n\r\n").from, Mailbox { name: "Ann <a@b.example>".into(), address: "c@d.example".into() });
+        // Of a long field without an address, the start is read.
+        for field in [format!("a@b.example:{}", " ".repeat(66_000)), format!("{}a@b.example:{}", " ".repeat(66_000), "x".repeat(66_000))] {
+            assert_eq!(read(&field).0, ["a@b.example"], "{}", field.len());
+        }
         // An escape stands for the character after it: two backslashes for one, which is part of the address.
         for (field, address) in [(r#""a\\b"@d.example"#, r"a\b@d.example"), (r#"Ann <"a\\b"@d.example>"#, r"a\b@d.example"), (r#""a\\\\b"@d.example"#, r"a\\b@d.example"),
             (r#""a\b"@d.example"#, "ab@d.example"), ("ab@d.example", "ab@d.example"), (r#""a\\\b"@d.example"#, r"a\b@d.example"), (r#""\\"@d.example"#, r"\@d.example")] {
@@ -708,7 +794,12 @@ mod tests {
     }
     #[test]
     fn a_hostile_from_field_takes_time_in_proportion_to_its_length() {
-        let started = std::time::Instant::now();
+        // The time this thread had a processor: how long it waited for one says nothing about the reader.
+        let used = || {
+            let text = std::fs::read_to_string("/proc/thread-self/schedstat").expect("the kernel counts a thread's time");
+            std::time::Duration::from_nanos(text.split(' ').next().and_then(|n| n.parse().ok()).expect("nanoseconds"))
+        };
+        let started = used();
         for unit in ["a@b.example,", "\"", "(", "\\\"", "a ", " . ", "a@b . ", "@", "<", "a.", "a@", "(\"", "\"a\"@", "a@b.example ", ":", "\u{ad}", "'"] {
             for start in ["", "a@", "\"", "<a@"] {
                 let raw = format!("From: {start}{}.example\r\n\r\n", unit.repeat(200_000 / unit.len()));
@@ -720,12 +811,13 @@ mod tests {
         }
         for (unit, length) in [(";", 1_000_000), (";", 4_000_000), ("x;", 4_000_000)] {
             let raw = format!("From: <a@{}\r\n\r\n", unit.repeat(length / unit.len()));
-            let one = std::time::Instant::now();
+            let one = used();
             senders(raw.as_bytes());
-            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", one.elapsed());
+            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", used() - one);
         }
-        println!("MEASURE 68 From fields of 200 kB took {:?}", started.elapsed());
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+        let took = used() - started;
+        println!("MEASURE 68 From fields of 200 kB took {took:?}");
+        assert!(took > std::time::Duration::ZERO && took < std::time::Duration::from_secs(60), "{took:?}");
         // The only blocked author may come after a hundred others, in one folded field or in a later field.
         let many = (0..100).map(|n| format!("a{n}@allowed.example")).collect::<Vec<_>>().join(",\r\n ");
         for raw in [format!("From: {many},\r\n x@spam.example\r\nSender: s@allowed.example\r\n\r\n"),

@@ -9,5 +9,8 @@ x@fine.test
 x@lookup.test
 x@notlookup.test
 x@racex.test
+x@serverapplied.test
+x@organizationapplied.test
+x@personalapplied.test
 x@second.test
 x@b.test

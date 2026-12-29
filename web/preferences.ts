@@ -3,12 +3,12 @@ import type {Api} from './api'
 export type Signature = {id: string; name: string; text: string}
 export type Template = {id: string; name: string; subject: string; html: string}
 export type Preferences = {
-  markRead: boolean; advanceAfterAction: boolean; undoSeconds: number; defaultAccount: string | null
+  markRead: boolean; advanceAfterAction: boolean; undoSeconds: number; keyboardShortcuts: boolean; defaultAccount: string | null
   // The member's own choice. null while they have made none: then the organization's or the server's value applies.
   notifications: boolean | null
   signatures: Signature[]; accountSignatures: Record<string, string>; templates: Template[]
 }
-export const defaults: Preferences = {markRead: true, advanceAfterAction: true, undoSeconds: 10, notifications: null, defaultAccount: null,
+export const defaults: Preferences = {markRead: true, advanceAfterAction: true, undoSeconds: 10, keyboardShortcuts: true, notifications: null, defaultAccount: null,
   signatures: [], accountSignatures: {}, templates: []}
 
 // What applies to the member, beside the stored document and never sent back with it: the effective value, the level it
