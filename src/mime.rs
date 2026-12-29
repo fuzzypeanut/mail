@@ -407,10 +407,10 @@ pub fn safe_filename(name: &str) -> String {
     if trimmed.is_empty() { "attachment".into() } else { trimmed }
 }
 
-pub fn attachment_bytes(message: &Message<'_>, index: usize) -> Option<(Attachment, Vec<u8>)> {
+pub fn attachment_bytes<'a>(message: &'a Message<'_>, index: usize) -> Option<(Attachment, Cow<'a, [u8]>)> {
     let info = attachments(message).into_iter().nth(index)?;
     let part = message.attachments().nth(index)?;
-    let bytes = if part.is_message() { part.nested().map(|m| m.raw().to_vec()).unwrap_or_else(|| part.decoded().into_owned()) } else { part.decoded().into_owned() };
+    let bytes = match part.nested().filter(|_| part.is_message()) { Some(nested) => Cow::Owned(nested.raw().to_vec()), None => part.decoded() };
     Some((info, bytes))
 }
 

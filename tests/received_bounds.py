@@ -1,4 +1,4 @@
-"""Messages whose values the database or the cleaner can not take (tests/received-bounds.sh)."""
+"""Messages whose values the database or the cleaner can not take, and large messages (tests/received-bounds.sh)."""
 import base64
 import concurrent.futures
 import random
@@ -94,4 +94,55 @@ def costly():
         print(f"MEASURED four costly messages at once: {time.time() - started:.1f} s, the slowest answer to another request {slowest:.2f} s")
     assert "<b>Cell</b>" in read("Received layout")["html"]
 
-{f.__name__: f for f in (values, costly)}[sys.argv[1]]()
+def large():
+    """Two messages of almost 50 MiB in a mailbox of Dovecot."""
+    connection = dovecot_login("load00@example.test")
+    line = base64.b64encode(random.Random(3).randbytes(57)).decode() + "\r\n"
+    for n in range(2):
+        raw = (header(f"Received large {n}", f"Message-ID: <large{n}@example.test>", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=b")
+               + "\r\n--b\r\nContent-Type: text/plain\r\n\r\nLarge\r\n--b\r\nContent-Type: application/octet-stream; name=a.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+               + line * (LARGE // len(line)) + "--b--\r\n")
+        assert connection.append("INBOX", None, None, raw.encode())[0] == "OK"
+    connection.logout()
+    account = api("POST", "/accounts", dict(displayName="Large", email="load00@example.test", provider="dovecot", username="load00@example.test",
+                  password="perf-secret", sentCopy="server"), expected=201)["id"]
+    settled(account)
+    save_state(large_read=sorted(m["id"] for m in listed(account)))
+    assert len(load_state()["large_read"]) == 2
+
+def read(times):
+    wait(ready, "Mail")
+    ids = load_state()["large_read"]
+    again = []
+    def ask(path, params):
+        # A request that finds no room within 20 seconds is refused, and a client asks again. How long the others take depends
+        # on the machine.
+        while True:
+            answer = api("GET", path, params=params, expected={200, 503})
+            if "code" not in answer:
+                return answer
+            assert answer["code"] == "MAIL_UNAVAILABLE" and time.time() < started + 240, answer
+            again.append(path)
+    def message(n):
+        return ask("/message", {"id": ids[n % 2]})["body"]["text"].strip() == "Large"
+    def part(n):
+        answer = ask("/attachment", {"message": ids[n % 2], "index": 0, "offset": 2 * 1024 * 1024 * n})
+        return len(base64.b64decode(answer["data"])) == 2 * 1024 * 1024
+    started = time.time()
+    with concurrent.futures.ThreadPoolExecutor(times) as pool:
+        assert all(pool.map(lambda n: (message if n % 2 == 0 else part)(n // 2), range(times)))
+    print(f"MEASURED {times} readers at once: {time.time() - started:.1f} s, {len(again)} requests refused for want of room and asked again")
+
+def read_one():
+    read(1)
+
+def read_many():
+    read(8)
+
+def read_while_sending():
+    """The eight messages of the largest size that the phase 'largest' of mail.py queued leave while eight readers ask."""
+    wait(ready, "Mail")
+    time.sleep(max(0, load_state()["large_due"] + 1 - time.time()))
+    read(8)
+
+{f.__name__: f for f in (values, costly, large, read_one, read_many, read_while_sending)}[sys.argv[1]]()

@@ -84,11 +84,11 @@ A claim on a submission has a token (migration `0010`). Renewing it, starting th
 | Claim | 2 minutes, renewed every 40 seconds; 6 minutes once the body starts |
 | All steps before the body | 5 minutes |
 | Message body | 5 minutes, as before |
-| Content in memory | 96 MiB per replica |
+| Content in memory | 64 MiB per replica for what is on its way out; 136 MiB for reading messages and putting them together |
 
 - **After a crash:** a delivery that was before its body is tried again within 2 minutes. One that was in its body keeps its claim for 6 minutes and then becomes `unknown`. Until then its account sends nothing else, because Mail can't tell whether the server is still receiving that message.
 - **Loops:** a free slot is filled without waiting for other deliveries. Refusals (PRD 0064) and expired claims are handled every 2 seconds, also when every slot is taken. Sent-copy lookups have their own loop.
-- **Memory:** content is read and written in parts of 1 MiB, and large messages are put together one at a time. Read whole, eight messages of the largest size took Mail to 421 MB. Before this change, queueing a single one ended Mail in CI, in its 256 MiB container.
+- **Memory:** content is read and written in parts of 1 MiB, and a request reserves the memory for a message before it reads it or puts it together (`src/content.rs`). It waits up to 20 seconds for its turn. Read whole, eight messages of the largest size took Mail to 421 MB. Before this change, queueing a single one ended Mail in CI, in its 256 MiB container.
 
 **Tests.** `tests/run.sh` holds recipients, message bodies and IMAP logins at the test relay, which records when each delivery starts and ends. It takes claims away, kills the worker in both phases, and runs two replicas on 200 messages with one killed part-way. Two variables, `FP_MAIL_TEST_CLAIM_SECONDS` and `FP_MAIL_TEST_ENVELOPE_SECONDS`, shorten the limits for these checks; they can't lengthen them. The performance suite sends eight messages of the largest size with Mail limited to 256 MiB.
 

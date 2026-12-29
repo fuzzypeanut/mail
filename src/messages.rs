@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
-use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, imap, mime, ok, sync};
+use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw}, imap, mime, ok, sync};
 
 const PAGE: i64 = 100;
 pub const CHUNK: usize = 2 * 1024 * 1024;
@@ -132,30 +132,53 @@ pub async fn locate(app: &App, who: &Actor, ids: &[Uuid], need: Level) -> Result
     Ok(sqlx::query_as(&statement).bind(ids).bind(&who.organization).bind(who.id).bind(&who.groups).fetch_all(&app.db).await?)
 }
 
-/// Return the raw message, fetching it from the server on demand when it is not cached.
-pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Vec<u8>), Fault> {
+/// Return the raw message, fetching it from the server on demand when it is not cached. The memory for it is reserved until
+/// it is dropped.
+pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fault> {
     let located = locate(app, who, &[id], Level::Read).await?.pop().ok_or(MISSING)?;
-    if let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>("SELECT raw FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await? {
-        return Ok((located, raw));
+    let stored: Option<i32> = sqlx::query_scalar("SELECT octet_length(raw) FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await?;
+    let size = stored.unwrap_or(located.size);
+    // A size that the server gave wrongly as negative or too large.
+    if !(0..=mime::MAX_MESSAGE_BYTES as i32).contains(&size) { return Err(TOO_LARGE) }
+    let space = content::reading(size as usize).await?;
+    if stored.is_some() && let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? {
+        return Ok((located, Raw::new(raw, space)));
     }
-    if located.size as usize > mime::MAX_MESSAGE_BYTES { return Err(TOO_LARGE) }
     let account = access::account(app, who, located.account_id, Level::Read).await?;
     let mut connection = accounts::connect_imap(app, &account).await.map_err(Fault::server)?;
     let result = async {
         let selected = imap::select(&mut connection, &located.folder).await?;
         if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
-        let fetched = imap::fetch(&mut connection, &[located.uid as u32], "(UID BODY.PEEK[])").await?;
-        Ok(fetched.iter().find(|f| f.uid == Some(located.uid as u32)).and_then(|f| f.body()).map(<[u8]>::to_vec))
+        whole(&mut connection, located.uid as u32, size as usize).await
     }.await;
     imap::logout(connection).await;
     let raw = result.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
-    if raw.len() > mime::MAX_MESSAGE_BYTES { return Err(TOO_LARGE) }
     // A message that the database can't keep is shown all the same.
     match sync::store_body(app.db.begin().await?, id, &raw).await {
         Err(error) if sync::refuses(&error) => eprintln!("mail: the content of a message could not be stored"),
         stored => stored?,
     }
-    Ok((located, raw))
+    Ok((located, Raw::new(raw, space)))
+}
+
+/// Fetch a message, a large one in parts, so that it is held only once. The size is the server's, for which the memory is reserved. Some
+/// servers name it a little too small; a message that is much larger than that is refused.
+async fn whole(connection: &mut imap::Connection, uid: u32, size: usize) -> Result<Option<Vec<u8>>, crate::net::Failure> {
+    let most = size + size / 4 + CHUNK;
+    if size <= sync::BODY_CACHE_LIMIT as usize {
+        let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
+        let raw = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
+        return if raw.is_some_and(|raw| raw.len() > most) { Err(crate::net::Failure::Protocol) } else { Ok(raw.map(<[u8]>::to_vec)) };
+    }
+    let mut raw = Vec::with_capacity(size);
+    loop {
+        let fetched = imap::fetch(connection, &[uid], &format!("(UID BODY.PEEK[]<{}.{CHUNK}>)", raw.len())).await?;
+        let Some(part) = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()) else { return Ok((!raw.is_empty()).then_some(raw)) };
+        if raw.len() + part.len() > most { return Err(crate::net::Failure::Protocol) }
+        raw.extend_from_slice(part);
+        // A server that sends the whole message all the same has sent everything.
+        if part.len() != CHUNK { return Ok(Some(raw)) }
+    }
 }
 
 #[derive(Deserialize)]
@@ -216,7 +239,9 @@ async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fa
             None => {
                 left -= size as i64;
                 if left < 0 { break }
-                let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>("SELECT raw FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await? else { continue };
+                let space = content::reading(size as usize).await?;
+                let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? else { continue };
+                let raw = Raw::new(raw, space);
                 let digest = crate::html::apart(move || mime::digest(&raw)).await?;
                 let mut kept = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?;
                 if kept.len() >= 50_000 { kept.clear() }

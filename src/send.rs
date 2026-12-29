@@ -20,9 +20,7 @@ const MAX_ATTEMPTS: i32 = 8;
 const DELIVERIES: usize = 8;
 const PER_HOST: i64 = 4;
 /// Message content held by all deliveries of this process together, in KiB.
-const CONTENT_KIB: u32 = 96 * 1024;
-/// A message with more than this in attachments is large.
-const LARGE: i64 = 2 * 1024 * 1024;
+const CONTENT_KIB: u32 = 64 * 1024;
 /// The claim's lifetime once the body may be on its way: longer than `smtp::BODY_LIMIT`.
 const BODY_CLAIM: i64 = 6 * 60;
 
@@ -33,14 +31,19 @@ pub struct Limits {
     /// All steps before the message body.
     envelope: Duration,
     content: Arc<tokio::sync::Semaphore>,
-    assembly: tokio::sync::Semaphore,
 }
 impl Limits {
     pub fn from_env() -> Limits {
         let limit = |name, most: u64| Duration::from_secs(std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(most).clamp(3, most));
         Limits { claim: limit("FP_MAIL_TEST_CLAIM_SECONDS", 120), envelope: limit("FP_MAIL_TEST_ENVELOPE_SECONDS", 300),
-            content: Arc::new(tokio::sync::Semaphore::new(CONTENT_KIB as usize)),
-            assembly: tokio::sync::Semaphore::new(1) }
+            content: Arc::new(tokio::sync::Semaphore::new(CONTENT_KIB as usize)) }
+    }
+}
+
+impl Limits {
+    /// Wait for room for content of this size among all that is on its way out: deliveries and copies for Sent.
+    async fn room(&self, size: i32) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.content.acquire_many((size.max(0) as u32).div_ceil(1024).clamp(1, CONTENT_KIB)).await.ok()
     }
 }
 
@@ -86,10 +89,10 @@ const SUBMISSION: &str = "id,account_id,draft_id,subject,status,sent_copy,error_
 pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Send = body(&headers, &bytes)?;
-    // Large messages are put together one at a time, because each needs a good part of Mail's memory.
+    // A large message needs a good part of Mail's memory while it is put together: its attachments, and the message itself.
     let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(a.size),0)::int8 FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
         WHERE d.id=$1 AND d.organization=$2 AND d.actor=$3").bind(request.draft).bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
-    let _space = if size > LARGE { app.sending.assembly.acquire().await.ok() } else { None };
+    let _space = content::reading((size.max(0) as usize).saturating_mul(5) / 4).await?;
     let mut tx = app.db.begin().await?;
     let draft = drafts::owned(&mut *tx, &who, request.draft, true).await?;
     let existing = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE account_id=$1 AND message_id=$2 AND status NOT IN ('cancelled','failed')"))
@@ -495,7 +498,7 @@ async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
     let size: Option<i32> = sqlx::query_scalar("SELECT octet_length(raw) FROM submission WHERE id=$1").bind(job.id).fetch_one(&app.db).await?;
     let Some(size) = size else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     // Wait until the content fits in memory next to that of the other deliveries, then load it.
-    let _space = app.sending.content.acquire_many((size as u32).div_ceil(1024).clamp(1, CONTENT_KIB)).await;
+    let _space = app.sending.room(size).await;
     let Some(raw) = content::read(&mut *app.db.acquire().await?, "submission", "raw", job.id).await? else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     let deadline = tokio::time::Instant::now() + app.sending.envelope;
     if let Err(end) = authority(app, job, account.actor).await? { return Ok(end) }
@@ -669,7 +672,11 @@ async fn reconcile_one(app: &App, account: &accounts::Account, submission: Uuid,
         if found { return Ok(Some("reconciled")) }
         // Ambiguous submissions are only looked up; appending could claim a delivery that never happened. The copy is
         // loaded only when it is needed, one at a time.
+        let mut _space = None;
         let copy = if relayed && sent_copy == "pending" && account.sent_copy == "append" {
+            let size: Option<i32> = sqlx::query_scalar("SELECT octet_length(copy) FROM submission WHERE id=$1").bind(submission)
+                .fetch_one(&app.db).await.map_err(|_| Failure::Protocol)?;
+            _space = app.sending.room(size.unwrap_or(0)).await;
             let mut db = app.db.acquire().await.map_err(|_| Failure::Protocol)?;
             content::read(&mut db, "submission", "copy", submission).await.map_err(|_| Failure::Protocol)?
         } else { None };

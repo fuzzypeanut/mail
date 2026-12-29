@@ -1,5 +1,5 @@
-# Sourced by run.sh: messages that a server gives Mail in a form that the database or the cleaner can not take. One such
-# message keeps no other one from arriving.
+# Sourced by run.sh: messages that a server gives Mail in a form that the database or the cleaner can not take, and how much
+# memory reading large messages takes. One such message keeps no other one from arriving, and Mail stays within its memory.
 received() {
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$root/mailserver:/mailserver:ro" \
         -v "$tests:/tests:ro" -e FP_PROJECT="$project" -e FP_TEST_PROVIDER="$provider" "$python" python -B /tests/received_bounds.py "$@" || { on_failure; exit 1; }
@@ -16,3 +16,24 @@ as_owner >/dev/null <<<'ALTER TABLE message DROP CONSTRAINT test_header, DROP CO
 echo 'PASS messages with values that the database refuses are stored without them or set aside, and every other message arrives'
 received costly
 echo 'PASS costly markup is shown as text, and Mail answers others meanwhile'
+
+docker run -d --name "$project-dovecot" --network "$network" --network-alias dovecot --memory 512m --cpus 1 \
+    -e USER_PASSWORD=perf-secret -v "$root/mailserver/dovecot.crt:/etc/dovecot/ssl/tls.crt:ro" \
+    -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" "$dovecot" >/dev/null
+received large
+peak() {
+    local id path
+    id=$(docker inspect -f '{{.Id}}' "$project-mail")
+    path=$(find /sys/fs/cgroup -type d -name "*$id*" 2>/dev/null | head -1)
+    echo $(($(cat "$path/memory.peak") / 1048576))
+}
+for kind in one many while_sending; do
+    # Restarted, so that the peak is that of the reading.
+    [ "$kind" != while_sending ] || run_phase largest
+    docker restart "$project-mail" >/dev/null
+    received "read_$kind"
+    [ "$kind" != while_sending ] || run_phase largest_due
+    echo "MEASURE Mail's peak memory while large messages were read ($kind): $(peak) MiB of 256"
+done
+[ "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$project-mail")" = 'false 0 true' ] || { echo 'FAIL Mail ran out of memory'; exit 1; }
+echo 'PASS eight readers of messages of almost 50 MiB at the same time are answered, also while eight of the largest messages are sent, within the memory of Mail'

@@ -409,8 +409,7 @@ async fn apply_flags(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fet
 pub async fn store_body(mut tx: sqlx::Transaction<'static, sqlx::Postgres>, message: Uuid, raw: &[u8]) -> Result<(), sqlx::Error> {
     let (text, has_attachments) = mime::index_text(raw);
     let preview = mime::preview(&text);
-    sqlx::query("INSERT INTO message_body (message_id,raw) VALUES ($1,$2) ON CONFLICT (message_id) DO UPDATE SET raw=excluded.raw, cached_at=clock_timestamp()")
-        .bind(message).bind(raw).execute(&mut *tx).await?;
+    crate::content::write_message(&mut *tx, message, raw).await?;
     sqlx::query(&format!("UPDATE message SET body_state='cached', body_text=$2, preview=$3, has_attachments=$4,
         search={SEARCH} || setweight(to_tsvector('simple', $2),'C') WHERE id=$1"))
         .bind(message).bind(text).bind(preview).bind(has_attachments).execute(&mut *tx).await?;
