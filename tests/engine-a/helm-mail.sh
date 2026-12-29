@@ -128,7 +128,7 @@ answer() { # one request, in a subshell: every step must succeed ("set -e" does 
     backup-all) emptied && h backup-files "${id}_k3s-" && filled ;;
     put-off) put_off kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j ;;
     show-queue) kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j >"$live_out/queue.jsonl" || { rm -f "$live_out/queue.jsonl"; return 1; } ;;
-    flush-transport) kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA ;;
+    flush-transport) kicked kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA ;;
     peer-accepts-later) touch "$state/k3s-run/peer/accepts-later" ;;
     command-*) command_of_mail "${1#command-}" ;;
     *) echo "unknown request"; return 1 ;;
