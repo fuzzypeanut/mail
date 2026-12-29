@@ -3,11 +3,13 @@
   import {shortDate} from './api'
   import type {Summary} from './types'
 
-  let {items, active, selection, hasMore, loading, showAccount, accountLabel, emptyText, letters, onopen, onloadmore, ontoggle, onrange, onactive, onstar}: {
+  let {items, active, selection, hasMore, loading, showAccount, accountLabel, emptyText, letters, waiting, onopen, onloadmore, ontoggle, onrange, onactive, onstar}: {
     items: Summary[]; active?: string; selection: Set<string>; hasMore: boolean; loading: boolean; showAccount: boolean
     accountLabel: (id: string) => string; emptyText: string
     /** False while single letters are not for the list: the member turned them off, or pressed g and Mail waits for the next key. */
     letters: boolean
+    /** True while a message window is on its way: what the member types is meant for it. */
+    waiting: boolean
     onopen: (item: Summary) => void; onloadmore: () => void; ontoggle: (id: string) => void
     onrange: (from: string, to: string) => void; onactive: (id: string) => void; onstar: (item: Summary) => void
   } = $props()
@@ -42,6 +44,7 @@
     onopen(item)
   }
   function keydown(event: KeyboardEvent) {
+    if (waiting && event.key !== 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) { event.preventDefault(); return }
     if (!items.length) return
     // The checkbox and the star of a row answer these keys themselves.
     if ((event.key === ' ' || event.key === 'Enter') && (event.target as Element).closest('button, input')) return

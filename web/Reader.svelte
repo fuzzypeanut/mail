@@ -9,7 +9,7 @@
   import {asked, BlockedFull, type BlockedSenders, domainEntry, senderEntry} from './blocking'
   import BlockConfirm from './BlockConfirm.svelte'
 
-  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, current, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
+  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, current, letters, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
     api: Api; context: Context; filesBound?: boolean; canSend: (account: string) => boolean; seed: Summary; markRead: boolean
     // Whether the member's own blocked senders apply to this mailbox: they own it (PRD 0067 B-5).
     canBlock: (account: string) => boolean; blocked: BlockedSenders
@@ -17,6 +17,8 @@
     onentry: (entry: string) => void
     // Whether the list still stands on this message.
     current: boolean
+    // Whether the shortcuts of a single key work, so that the tooltips may name them.
+    letters: boolean
     onread: (ids: string[]) => void
     onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
     onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[], about?: {shown: number; elsewhere: Copy[]}) => void | Promise<boolean>
@@ -298,12 +300,12 @@
 <article class="mail-reader" aria-labelledby="mail-reader-subject">
   <div class="mail-reader-bar" role="toolbar" aria-label="Conversation actions">
     <button type="button" class="mail-icon-button mail-only-narrow" aria-label="Back to messages" onclick={onback}><Icon name="back" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Archive" title="Archive (e)" onclick={() => onaction('archive', ids, about)}><Icon name="archive" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Move to Trash" title="Delete (#)" onclick={() => onaction('trash', all, about)}><Icon name="trash" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark unread (u)" onclick={() => onaction('unread', all)}><Icon name="mail" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Move to folder" title="Move (v)" onclick={() => onaction('move', ids, about)}><Icon name="move" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Snooze" title="Snooze (b)" onclick={() => onaction('snooze', listed)}><Icon name="clock" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Labels" title="Labels (l)" onclick={() => onaction('label', all)}><Icon name="label" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Archive" title={letters ? 'Archive (e)' : 'Archive'} onclick={() => onaction('archive', ids, about)}><Icon name="archive" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Move to Trash" title={letters ? 'Delete (#)' : 'Delete'} onclick={() => onaction('trash', all, about)}><Icon name="trash" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Mark as unread" title={letters ? 'Mark unread (u)' : 'Mark unread'} onclick={() => onaction('unread', all)}><Icon name="mail" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Move to folder" title={letters ? 'Move (v)' : 'Move'} onclick={() => onaction('move', ids, about)}><Icon name="move" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Snooze" title={letters ? 'Snooze (b)' : 'Snooze'} onclick={() => onaction('snooze', listed)}><Icon name="clock" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Labels" title={letters ? 'Labels (l)' : 'Labels'} onclick={() => onaction('label', all)}><Icon name="label" /></button>
     <span class="mail-grow"></span>
     <button type="button" class="mail-icon-button" aria-label={flagged ? 'Remove star' : 'Star'} aria-pressed={flagged} onclick={star}><Icon name="star" /></button>
   </div>

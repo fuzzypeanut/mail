@@ -73,6 +73,16 @@
   const prefs = $derived(current.value)
   // The shortcuts of a single key (WCAG 2.1.4). Until the member's choice is known they do nothing.
   const letters = $derived(current !== unloaded && prefs.keyboardShortcuts)
+  let prefsFailed = $state(false)
+  // Read again when the member comes back to this tab: they may have changed the settings in another one.
+  async function refreshPreferences() {
+    try {
+      const latest = await store.load()
+      if (current === unloaded || latest.revision > current.revision) current = latest
+      prefsFailed = false
+    } catch (error) { prefsFailed = current === unloaded; throw error }
+  }
+  function visible() { if (document.visibilityState === 'visible') void refreshPreferences().catch(() => undefined) }
   // The effective new-mail notifications: the member's choice, or what the organization or the server set.
   const notify = $derived(current.notifications)
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
@@ -205,6 +215,7 @@
   async function refreshAll() {
     try {
       await refreshAccounts()
+      if (current === unloaded) void refreshPreferences().catch(() => undefined)
       await Promise.all([refreshList(), refreshOutbox(), view.kind === 'drafts' ? refreshDrafts() : Promise.resolve()])
       loadError = ''
     } catch (e) {
@@ -221,7 +232,7 @@
     void (async () => {
       try {
         await (initialAccounts = refreshAccounts())
-        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => current = value)])
+        await Promise.all([refreshOutbox(), refreshDrafts(), refreshPreferences()])
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
@@ -366,10 +377,11 @@
   // ---- Compose ----
   type Start = {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string}
   // While the message window is on its way, what the member types is meant for it and not for the messages.
-  let starting = 0
+  let starting = $state(false)
   async function compose(options: Start = {}) {
-    starting++
-    try { await start(options) } finally { starting-- }
+    if (starting) return
+    starting = true
+    try { await start(options) } finally { starting = false }
   }
   async function start(options: Start) {
     // Before the account list arrives, "no accounts" is unknown: wait rather than offer to connect a mailbox.
@@ -604,6 +616,7 @@
 </script>
 
 <svelte:window onkeydown={shortcuts} />
+<svelte:document onvisibilitychange={visible} />
 
 <div class="mail-app" bind:this={root} class:reading={!!opened} class:nav-open={navOpen} style:--mail-list-width={`${listWidth}px`}>
   <nav class="mail-nav" aria-label="Mailboxes">
@@ -780,7 +793,7 @@
       {/if}
       <MessageList {items} active={active} {selection} hasMore={!!cursor} loading={listLoading} showAccount={accounts.length > 1 && view.kind !== 'folder'}
         {accountLabel} emptyText={view.kind === 'search' ? 'No messages match this search.' : accounts.some(a => a.syncPending) ? 'Checking for mail…' : 'No messages here.'}
-        letters={letters && !goPrefix} onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
+        letters={letters && !goPrefix} waiting={starting} onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
         onstar={item => action(item.flagged ? 'unstar' : 'star', [item.id])} />
     {/if}
   </section>
@@ -801,12 +814,12 @@
       {/key}
     {:else if sheet?.kind === 'settings'}
       {#key sheet.entry}
-        <Settings {api} {accounts} {folders} {current} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+        <Settings {api} {accounts} {folders} {current} failed={prefsFailed} onretry={refreshPreferences} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
       {/key}
     {:else if opened}
       {#key opened.id}
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened}
-          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} markRead={prefs.markRead}
+          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} {letters} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
           onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void refreshAccounts() }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />
@@ -873,12 +886,14 @@
             Sending again could deliver a duplicate.</p>
         {:else if dialog.kind === 'help'}
           <h2 id="mail-dialog-title">Keyboard shortcuts</h2>
-          {#if !letters}<p>Shortcuts of a single key are off. You can turn them on in Mail settings.</p>{/if}
+          {#if prefsFailed}<p role="status">Your settings could not be loaded. Until they are, shortcuts of a single key do nothing.</p>
+          {:else if current === unloaded}<p role="status">Your settings are still loading. Until then, shortcuts of a single key do nothing.</p>
+          {:else if !letters}<p>Shortcuts of a single key are off. You can turn them on in Mail settings.</p>{/if}
           <dl class="mail-shortcuts">
             {#each [...letters ? [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
               ['s', 'Star'], ['u', 'Mark unread'], ['Shift+I', 'Mark read'], ['r', 'Reply'], ['a', 'Reply all'], ['f', 'Forward'], ['v', 'Move'],
               ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox']] : [],
-              ['Enter', 'Open'], ['Delete', 'Move to Trash'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
+              ['↑ / ↓', 'Previous / next message'], ['Enter', 'Open'], ['Space', 'Select'], ['Delete', 'Move to Trash'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
               <dt><kbd>{key}</kbd></dt><dd>{text}</dd>
             {/each}
           </dl>
