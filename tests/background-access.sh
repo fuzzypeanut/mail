@@ -336,18 +336,24 @@ echo 'PASS a denial recorded while late messages are returned stays, and the req
 
 # R-6: nobody looks for a Sent copy while access is withdrawn. After more than a week the search starts anew, and one failed
 # connection does not end it or delete the content. This mailbox is the one whose Sent copies Mail stores itself.
+# When access returns, the searches for all messages sent before start as well. Each would hang on the paused server, one
+# after the other, before this one has its turn. So another replica has claimed them until this is over.
 access_policy grant
 denied 'a week has passed'
+elsewhere=$(cat /proc/sys/kernel/random/uuid)
 docker pause "$project-server" >/dev/null
 sql "UPDATE submission SET sent_copy='pending', copy='\\x00', reconcile_since=clock_timestamp() - interval '8 days', reconcile_next=clock_timestamp() - interval '8 days',
-    reconcile_failures=0, claim=NULL, lease_until=NULL WHERE subject='Access healthy'"
+    reconcile_failures=0, claim=NULL, lease_until=NULL WHERE subject='Access healthy';
+    UPDATE submission SET claim='$elsewhere', lease_until=clock_timestamp() + interval '1 hour'
+    WHERE status IN ('relayed','unknown') AND sent_copy IN ('pending','appended') AND subject<>'Access healthy'"
 access_policy current
 soon
 search() { sql "SELECT sent_copy, copy IS NOT NULL, reconcile_since > clock_timestamp() - interval '10 minutes', reconcile_failures FROM submission WHERE subject='Access healthy'"; }
 for _ in $(seq 1 60); do case "$(search)" in pending*'|0') sleep 3 ;; *) break ;; esac; done
 expect 'the search for a Sent copy after a week without access and one failed connection' "$(search)" 'pending|t|t|1'
 docker unpause "$project-server" >/dev/null
-sql "UPDATE submission SET sent_copy='reconciled', copy=NULL WHERE subject='Access healthy'"
+sql "UPDATE submission SET sent_copy='reconciled', copy=NULL WHERE subject='Access healthy';
+    UPDATE submission SET claim=NULL, lease_until=NULL WHERE claim='$elsewhere'"
 echo 'PASS the search for a Sent copy starts anew when access returns after more than a week, and keeps the message'
 
 run_phase background_remove
