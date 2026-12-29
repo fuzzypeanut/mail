@@ -13,7 +13,8 @@ waits. A test that must
 do something while a delivery is under way and before its body uses the gate, because a delay of a fixed length is over
 when the machine is slow. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
 messages do not fill the mail server. GET /events lists [seconds, sender, event] for each SMTP session: "start" at MAIL FROM, "body"
-when the complete body has arrived, and "end" at QUIT or a lost connection. GET /imap/stall makes every IMAP connection
+when the complete body has arrived, and "end" at QUIT or a lost connection. GET /taken lists [seconds, sender, recipients] for
+each complete body, in the order in which they arrived here. GET /imap/stall makes every IMAP connection
 hang after its login, and /imap/resume ends that. GET /hold/LOGIN keeps the logins of one user waiting at SMTP and IMAP
 before the server sees them, and /release/LOGIN ends that. /pass/LOGIN lets that user's later logins
 through while those that already wait go on waiting for /release/LOGIN. The mail server ends a session that says nothing for 30 seconds,
@@ -45,6 +46,7 @@ import time
 state = {"cut": False}
 counts = {}
 events = []
+taken = []
 held = {}
 parked = {}
 passing = asyncio.Event()
@@ -117,7 +119,7 @@ async def handle(client_reader, client_writer):
     downstream = asyncio.create_task(pipe_server_to_client(server_reader, client_writer, gate))
     in_data = False
     tail = b""
-    sender, hold_body, sink = None, 0, False
+    sender, recipients, hold_body, sink = None, [], 0, False
     def note(event):
         if sender and not (event == "end" and events_of[-1:] == ["end"]):
             events_of.append(event)
@@ -148,7 +150,9 @@ async def handle(client_reader, client_writer):
                         continue
                 if found := re.search(rb"MAIL FROM:<([^>]+)>", data, re.I):
                     sender = found[1].decode()
+                    recipients = []
                     note("start")
+                recipients += [r.decode() for r in re.findall(rb"RCPT TO:<([^>]+)>", data, re.I)]
                 if found := re.search(rb"RCPT TO:<slow(\d+)-", data, re.I):
                     await held_back(asyncio.sleep(int(found[1])))
                 if re.search(rb"RCPT TO:<gate-", data, re.I):
@@ -165,6 +169,7 @@ async def handle(client_reader, client_writer):
                 hold_body = 0
             if in_data and b"\r\n.\r\n" in tail[-4:] + data:
                 note("body")
+                taken.append([time.time(), sender, recipients])
                 in_data = False
                 ended = True
             else:
@@ -362,7 +367,7 @@ async def handle_counts(reader, writer):
     elif path.startswith(b"/refuse/"):
         refusing.add(path[8:].decode())
         held.pop(path[8:].decode()).set()
-    body = json.dumps(events if path == b"/events" else counts).encode()
+    body = json.dumps(events if path == b"/events" else taken if path == b"/taken" else counts).encode()
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     await writer.drain()
     writer.close()
