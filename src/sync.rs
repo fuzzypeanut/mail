@@ -71,17 +71,7 @@ const SNOOZE_TIME: Duration = Duration::from_secs(120);
 
 pub fn spawn(app: Arc<App>) {
     let snoozing = app.clone();
-    tokio::spawn(async move {
-        loop {
-            match return_snoozed(&snoozing).await {
-                // More may be due than one round takes.
-                Ok(returned) if returned > 0 => continue,
-                Ok(_) => {}
-                Err(error) => eprintln!("mail snooze: {error}"),
-            }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    });
+    tokio::spawn(return_snoozed(snoozing));
     tokio::spawn(async move {
         let mut housekeeping = tokio::time::Instant::now();
         let mut report = background::Report::default();
@@ -574,18 +564,46 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
 const RETURNING: &str = "m.snoozed_until <= clock_timestamp() AND (m.snooze_retry_at IS NULL OR m.snooze_retry_at <= clock_timestamp()) AND account.status <> 'disabled'";
 
 /// Snoozed messages whose time has come return to the Inbox as unread on the server. A few accounts of different members at
-/// a time, whoever has waited longest first. The number of messages that returned.
-async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<usize> {
+/// a time, whoever has waited longest first. Each has its own place until it is done: a slow server keeps nobody else's.
+async fn return_snoozed(app: Arc<App>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut members: HashMap<tokio::task::Id, (String, Uuid)> = HashMap::new();
+    loop {
+        match snoozed(&app, &members.values().cloned().collect::<Vec<_>>()).await {
+            Ok(accounts) => for (organization, actor, account) in accounts {
+                let app = app.clone();
+                let task = tasks.spawn(async move { return_snoozed_of(&app, account).await.unwrap_or_else(|error| { eprintln!("mail snooze: {error}"); 0 }) });
+                members.insert(task.id(), (organization, actor));
+            },
+            Err(error) => eprintln!("mail snooze: {error}"),
+        }
+        let pause = tokio::time::sleep(Duration::from_secs(15));
+        tokio::pin!(pause);
+        loop {
+            let (id, returned) = tokio::select! {
+                _ = &mut pause => break,
+                Some(ended) = tasks.join_next_with_id() => ended.unwrap_or_else(|error| (error.id(), 0)),
+            };
+            members.remove(&id);
+            // More may be due than one account's turn takes. Where nothing returned, looking again at once would not help.
+            if returned > 0 { break }
+        }
+    }
+}
+
+/// The accounts whose snoozed messages return next: organization, member and account. None of the members who have a place.
+async fn snoozed(app: &App, busy: &[(String, Uuid)]) -> anyhow::Result<Vec<(String, Uuid, Uuid)>> {
+    let free = SNOOZE_ACCOUNTS - busy.len() as i64;
+    if free <= 0 { return Ok(Vec::new()) }
     let members = background::admit(app, &format!("SELECT account.organization, account.actor, m.snoozed_until AS at FROM message m JOIN account ON account.id=m.account_id WHERE {RETURNING}")).await?;
-    if members.actors.is_empty() { return Ok(0) }
-    let accounts: Vec<Uuid> = sqlx::query_scalar(&format!("SELECT account_id FROM (SELECT DISTINCT ON (account.organization, account.actor) m.account_id, m.snoozed_until
-            FROM message m JOIN account ON account.id=m.account_id WHERE {RETURNING} AND {BACKGROUND_AUTHORIZED} AND {}
-            ORDER BY account.organization, account.actor, m.snoozed_until) first ORDER BY snoozed_until LIMIT {SNOOZE_ACCOUNTS}",
-        background::among("account.organization", "account.actor", 1))).bind(&members.organizations).bind(&members.actors).fetch_all(&app.db).await?;
-    let returned = futures::future::join_all(accounts.into_iter().map(|account| async move {
-        return_snoozed_of(app, account).await.unwrap_or_else(|error| { eprintln!("mail snooze: {error}"); 0 })
-    })).await;
-    Ok(returned.into_iter().sum())
+    if members.actors.is_empty() { return Ok(Vec::new()) }
+    let (organizations, actors): (Vec<&str>, Vec<Uuid>) = busy.iter().map(|(organization, actor)| (organization.as_str(), *actor)).unzip();
+    Ok(sqlx::query_as(&format!("SELECT organization, actor, account_id FROM (
+            SELECT DISTINCT ON (account.organization, account.actor) account.organization, account.actor, m.account_id, m.snoozed_until
+            FROM message m JOIN account ON account.id=m.account_id WHERE {RETURNING} AND {BACKGROUND_AUTHORIZED} AND {} AND NOT {}
+            ORDER BY account.organization, account.actor, m.snoozed_until) first ORDER BY snoozed_until LIMIT $5",
+        background::among("account.organization", "account.actor", 1), background::among("account.organization", "account.actor", 3)))
+        .bind(&members.organizations).bind(&members.actors).bind(organizations).bind(actors).bind(free).fetch_all(&app.db).await?)
 }
 
 async fn return_snoozed_of(app: &App, account: Uuid) -> Result<usize, sqlx::Error> {

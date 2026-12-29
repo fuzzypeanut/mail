@@ -85,8 +85,8 @@ for _ in $(seq 1 75); do [ "$(neighbour 'a.last_sync_at IS NOT NULL')" != t ] ||
 expect "the synchronization of another member's mailbox within 15 seconds, beside six that hang" "$(neighbour 'a.last_sync_at IS NOT NULL')" t
 [ "$(count_hanging)" -le 2 ] || { echo "FAIL $(count_hanging) mailboxes of one member are synchronized at a time"; on_failure; exit 1; }
 echo "PASS six mailboxes on a server that hangs take two places at most: another member's was synchronized after $((SECONDS - begun)) s"
-while ((SECONDS - begun < 45)); do [ "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" != t ] || break; sleep .5; done
-expect "the return of another member's snoozed message within 45 seconds" "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" t
+while ((SECONDS - begun < 30)); do [ "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" != t ] || break; sleep .5; done
+expect "the return of another member's snoozed message within 30 seconds" "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" t
 echo "PASS 250 snoozed messages that can not be returned do not hold up another member's: it returned after $((SECONDS - begun)) s"
 limits share_remove
 
