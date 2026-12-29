@@ -13,7 +13,7 @@
     api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications
     // The preferences could not be loaded, and how to try that again.
     failed: boolean; onretry: () => Promise<void>
-    onchange: (next: Preferences, baseline: Loaded) => Promise<Loaded>; onclose: () => void
+    onchange: (next: Preferences, baseline: Loaded) => Promise<{stored: Loaded; overtaken: boolean}>; onclose: () => void
     notice: (text: string) => void
     // The member's own blocked senders, and the entry to show when the reader's link opened the settings.
     blocked: BlockedSenders; entry?: string
@@ -115,7 +115,13 @@
   async function save() {
     saving = true
     error = ''
-    try { loaded(await onchange($state.snapshot(draft), baseline)); notice('Settings saved.') }
+    // The button is disabled while saving, which can take the focus from it.
+    const focused = document.activeElement
+    try {
+      const {stored, overtaken} = await onchange($state.snapshot(draft), baseline)
+      loaded(stored)
+      notice(overtaken ? 'Settings saved, and changed again somewhere else since. The form shows the latest settings.' : 'Settings saved.')
+    }
     catch (e) {
       if (e instanceof PreferenceConflict) {
         // Nothing was saved. The form now shows what is stored, and the member decides again.
@@ -124,6 +130,8 @@
       } else error = explain(e, 'Settings could not be saved.')
     }
     finally { saving = false }
+    await tick()
+    if (document.activeElement === document.body && focused instanceof HTMLElement) focused.focus()
   }
   function addSignature() {
     draft.signatures = [...draft.signatures, {id: crypto.randomUUID(), name: `Signature ${draft.signatures.length + 1}`, text: ''}]

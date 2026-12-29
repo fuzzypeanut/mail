@@ -623,7 +623,10 @@
   // `baseline` is what the settings form was loaded with, document and revision. A conflict brings the latest stored
   // preferences with it. Any other failure changes nothing here or in the form.
   async function updatePrefs(next: Preferences, baseline: Loaded) {
-    try { return newest(await store.save(next, baseline)) }
+    try {
+      const saved = await store.save(next, baseline), stored = newest(saved)
+      return {stored, overtaken: stored.revision > saved.revision}
+    }
     catch (error) { if (error instanceof PreferenceConflict) newest(error.latest); throw error }
   }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
@@ -937,7 +940,7 @@
   {/if}
 
   <div class="mail-toasts" aria-live="polite">
-    {#if slow}<div class="mail-toast" role="status">Opening the message…</div>{/if}
+    {#if slow}<div class="mail-toast">Opening the message…</div>{/if}
     {#each notices as item (item.id)}
       <div class="mail-toast">{item.text}
         {#if item.action}<button type="button" class="mail-link-button" onclick={() => { item.action?.run(); notices = notices.filter(n => n.id !== item.id) }}>{item.action.label}</button>{/if}
