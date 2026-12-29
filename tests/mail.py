@@ -1954,8 +1954,10 @@ def isolation_refused_late():
     While a login is held only the new credentials are saved: Mail gives a login 60 seconds, and a synchronization may take
     longer. That the server itself then refused the old ones is counted by the relay, not concluded from the time."""
     account = load_state()["grace"]
-    def holding(login, count):
-        wait(lambda: relay_control("/counts").get("held", 0) > count, "a held login", 60, 0.2)
+    # A synchronization of the account can sign in first. Only the login that is waited for counts: SMTP for the delivery,
+    # IMAP for the lookup.
+    def holding(name, before):
+        wait(lambda: relay_control("/counts").get(name, 0) > before.get(name, 0), f"a held login ({name})", 60, 0.2)
     def released(login, name, before):
         relay_control(f"/release/{login}")
         wait(lambda: relay_control("/counts").get(name, 0) > before.get(name, 0), "the server's refusal of the old credentials", 60, 0.2)
@@ -1964,7 +1966,7 @@ def isolation_refused_late():
     relay_control(f"/hold/{old}")
     refuse_grace()
     identifier = grace_sends("Isolation refused late")
-    holding(old, counts.get("held", 0))
+    holding("heldSmtp", counts)
     if new_login("grace", "fence") == old:
         relay_control(f"/pass/{old}")  # The new credentials are for the same login: only what waits already is held.
     readmit_grace("fence", synchronize=False)
@@ -1980,7 +1982,7 @@ def isolation_refused_late():
     counts = relay_control("/counts")
     relay_control(f"/hold/{old}")
     refuse_grace()
-    holding(old, counts.get("held", 0))
+    holding("heldImap", counts)
     if new_login("grace", "fence2") == old:
         relay_control(f"/pass/{old}")
     readmit_grace("fence2", synchronize=False)
@@ -1993,11 +1995,11 @@ def isolation_refused_late():
 def isolation_superseded_send():
     """The relay holds this delivery's login. The credentials stay valid and unchanged throughout."""
     login = account_status(load_state()["grace"])["username"]
-    before = relay_control("/counts").get("held", 0)
+    before = relay_control("/counts").get("heldSmtp", 0)
     relay_control(f"/hold/{login}")
     started = time.time()
     save_state(superseded=dict(login=login, started=started, submission=grace_sends("Isolation superseded")))
-    wait(lambda: relay_control("/counts").get("held", 0) > before and submission(load_state()["superseded"]["submission"])["status"] == "sending",
+    wait(lambda: relay_control("/counts").get("heldSmtp", 0) > before and submission(load_state()["superseded"]["submission"])["status"] == "sending",
          "the held login", 20, 0.2)
 
 def isolation_superseded_refuse():
@@ -2075,10 +2077,10 @@ def sync_crash_start():
     save_state(crash=account)
     settled(account)
     smtp_send("bob", message("Sync after a crash", to=("crash",)))
-    before = relay_control("/counts").get("held", 0)
+    before = relay_control("/counts").get("heldImap", 0)
     relay_control("/hold/crash@example.test")
     sync(account)
-    wait(lambda: relay_control("/counts").get("held", 0) > before, "a held login", 30, 0.2)
+    wait(lambda: relay_control("/counts").get("heldImap", 0) > before, "a held login", 30, 0.2)
 
 def sync_crashed():
     relay_control("/release/crash@example.test")
