@@ -257,6 +257,22 @@ to the client's pod alone, in the place of Mail, and [control.py](control.py) ru
 **Not on K3s:** the other live cases (a revocation, a rollout that Mail cuts short and the probe of a setting during
 one, the contract fixtures, the burst cases), slow renewals, `--measure`, more than one node, IPv6.
 
+## The provider of Mail's service suite
+
+`bash tests/compat.sh pinned hosted` runs `tests/run.sh` and `tests/mail.py` with this harness in place of GreenMail
+(PRD 0093, E-11). [provider.py](provider.py) is the host `mail` of the suite: it is on the suite's network and on the
+harness's, there with the address the revision names for Mail's own client. IMAP is passed through to the store byte for
+byte, so Mail's TLS session is with Dovecot (`ENGINE_A_TLS` gives the engine a certificate of the suite's authority). For
+SMTP it ends the TLS session and opens one to the submission listener with STARTTLS. Adding or removing a login is a
+revision: Mail's renderer writes it, the agents check, stage and switch it. The keeper renews the leases.
+
+- No Mail in the suite has Engine A selected, and the accounts are made with an address and a secret, as for any other
+  provider, not through `POST /accounts/hosted`: the hosted mailboxes are used from outside. The product's path is in the live cases.
+- [greenmail-only.txt](greenmail-only.txt) lists the cases that are left out, with reasons. A case can be left out only if
+  it is there, and the run fails when one that is there was not met.
+- Mail that the suite sends in another person's name comes in through the listener for other servers: a member may not
+  write another From address (PRD 0093, piece 8d-1). A login that comes back after its removal has the same address, as a new mailbox.
+
 ## Another settings fixture or revision
 
 `ENGINE_A_FIXTURE=NAME` renders `tests/engine/render-fixtures/NAME`, which must have an `accounts.txt` (address,

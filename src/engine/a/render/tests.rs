@@ -904,12 +904,28 @@ fn the_store_runs_without_a_capability_by_starting_three_services_through_the_lo
 #[test]
 #[ignore = "writes a revision directory for the Engine A harness; needs MAIL_RENDER_OUT"]
 fn write_a_fixture_revision() {
-    use std::os::unix::fs::PermissionsExt;
     let out = PathBuf::from(std::env::var("MAIL_RENDER_OUT").expect("MAIL_RENDER_OUT names the directory to write"));
     let name = std::env::var("MAIL_RENDER_FIXTURE").unwrap_or_else(|_| "two-organizations".to_owned());
     assert!(names().contains(&name), "{name} is not a settings fixture");
     assert!(!out.exists() || fs::read_dir(&out).expect("a directory").next().is_none(), "{} is not empty", out.display());
-    let rendered = render(&fixture(&name)).expect("the fixture renders");
+    write_tree(&render(&fixture(&name)).expect("the fixture renders"), &out);
+    println!("WROTE {name} to {}", out.display());
+}
+
+/// Not a check: the entry point tests/engine-a/provider.py uses while Mail's service suite runs with Engine A as the
+/// provider (PRD 0093, E-11). The settings come from a file in the form of a fixture's settings.json.
+///   MAIL_RENDER_SETTINGS=FILE MAIL_RENDER_OUT=DIRECTORY
+#[test]
+#[ignore = "writes a revision directory for the service suite with Engine A; needs MAIL_RENDER_SETTINGS and MAIL_RENDER_OUT"]
+fn write_a_settings_revision() {
+    let named = |name: &str| PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set")));
+    let settings = typed(serde_json::from_slice(&fs::read(named("MAIL_RENDER_SETTINGS")).expect("the settings file")).expect("settings")).expect("typed settings");
+    write_tree(&render(&settings).expect("the settings render"), &named("MAIL_RENDER_OUT"));
+}
+
+/// A revision as a directory, with the modes of `staging` and its hash beside it.
+fn write_tree(rendered: &Revision, out: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("a mode is set");
     for program in Program::ALL {
         for (path, bytes) in rendered.of(program) {
@@ -918,12 +934,11 @@ fn write_a_fixture_revision() {
             fs::write(&file, bytes).expect("a file is written");
             mode(&file, staging::file_mode(program));
             let mut directory = file.parent();
-            while let Some(found) = directory.filter(|found| found.starts_with(&out) && *found != out) {
+            while let Some(found) = directory.filter(|found| found.starts_with(out) && *found != out) {
                 mode(found, staging::DIRECTORY_MODE);
                 directory = found.parent();
             }
         }
     }
     fs::write(out.join("revision.sha256"), format!("{}\n", rendered.hash())).expect("the hash is written");
-    println!("WROTE {name} revision {} to {}", rendered.hash(), out.display());
 }
