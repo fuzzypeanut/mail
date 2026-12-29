@@ -57,7 +57,7 @@ def route(organization, action):
 def trust(service, principal, public, scope):
     secure(root / service / f"{principal}.pub", public)
     entries = json.loads((root / service / "trust.json").read_text())
-    entries[principal] = {"public_key_file": f"/run/fp/{principal}.pub", "scopes": [scope]}
+    entries[principal] = {"public_key_file": f"/run/fp/{principal}.pub", "scopes": scope.split()}
     secure(root / service / "trust.json", entries)
 
 
@@ -140,7 +140,7 @@ elif command == "directory":
         sharing.append(dict(issuer=principal, route=route(organization, action), action=action, resourceType=resource_type, groupIds=[group]))
         if not any(c["organizationId"] == organization and c["action"] == action for c in checks):
             checks.append(dict(organizationId=organization, action=action, resource=route(organization, action), groupIds=[group]))
-        trust("authorization", principal, (operator / f"{principal}.pub").read_text(), "authorization:sharing-directory")
+        trust("authorization", principal, (operator / f"{principal}.pub").read_text(), "authorization:sharing-directory authorization:application-access")
     secure(root / "authorization" / "sharing-admission.json", sharing)
     secure(root / "authorization" / "group-admission.json", checks)
 elif command == "policy":

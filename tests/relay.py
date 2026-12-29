@@ -8,7 +8,7 @@ which only reconciliation makes), and the number of SMTP connections. GET /count
 
 Recipients control delays: "slow8-x@example.test" holds that RCPT command for 8 seconds, and "body8-x@example.test"
 holds the message body. "gate-x@example.test" holds that RCPT command for as long as the gate is closed: GET /gate closes
-it and GET /pass opens it, and the session's event "held" says that the command, or the body of "body8-", has arrived and
+it, GET /pass opens it and GET /drop ends the connection that waits, and the session's event "held" says that the command, or the body of "body8-", has arrived and
 waits. A test that must
 do something while a delivery is under way and before its body uses the gate, because a delay of a fixed length is over
 when the machine is slow. A message to "sink-x@example.test" is accepted by the relay itself and dropped, so that large
@@ -158,6 +158,8 @@ async def handle(client_reader, client_writer):
                 if re.search(rb"RCPT TO:<gate-", data, re.I):
                     note("held")
                     await held_back(passing.wait())
+                    if state.pop("drop", False):
+                        break
                 if found := re.search(rb"RCPT TO:<body(\d+)-", data, re.I):
                     hold_body = int(found[1])
                 sink = sink or b"RCPT TO:<SINK-" in data.upper()
@@ -326,6 +328,9 @@ async def handle_counts(reader, writer):
     elif path == b"/gate":
         passing.clear()
     elif path == b"/pass":
+        passing.set()
+    elif path == b"/drop":
+        state["drop"] = True
         passing.set()
     elif path.startswith(b"/hold/"):
         held[path[6:].decode()] = asyncio.Event()

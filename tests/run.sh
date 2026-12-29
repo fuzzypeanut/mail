@@ -158,7 +158,8 @@ SQL
 }
 on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true
     [ "$provider" != engine-a ] || engine logs 200 || true; }
-run_phase() { fixture "$1" || { on_failure; exit 1; }; }
+run_phase() { fixture "$@" || { on_failure; exit 1; }; }
+expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; on_failure; exit 1; }; }
 
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
 start_host() {
@@ -232,8 +233,14 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+if [ "${FP_TEST_SUITE:-api}" = access ]; then
+    run_phase setup
+    base_policy=policy-org-first
+    . "$tests/background-access.sh"
+    exit 0
+fi
 # PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
-# double as the engine; and migrations 0016 to 0020 over the schema before them, as the migration role in a schema of its own.
+# double as the engine; and migrations 0016 to 0021 over the schema before them, as the migration role in a schema of its own.
 # The image is the Dockerfile's test target, which holds the compiled tests.
 hosting_tests() {
     docker run --rm --network "$network" -v "$root/client:/fixture:ro" -v "$root/dovecot-exchange:/exchange" -e FP_MAIL_TEST_BUNDLE=/fixture \
@@ -264,13 +271,23 @@ docker run --rm --network none --entrypoint /bin/sh -v "$root/dovecot-exchange:/
 hosting_ran 1 hosting::tests::pinned_dovecot_wrote_a_hash_that_this_layer_accepts -- --ignored --exact
 docker start "$project-mail" >/dev/null
 run_phase answering
+# PRD 0098: only the test build has the answer that everyone may use Mail (src/background.rs). The tests hold its mark, which
+# shows that the search finds it; the program of the image does not.
+everyone='TEST BUILD ONLY: everyone may use Mail'
+docker run --rm --network none "$FP_TEST_MAIL_UNIT_IMAGE" sh -ec 'find target -type f -executable -name "fp_mail-*" -exec grep -qaF "$1" {} \; -print | grep -q .' sh "$everyone" \
+    || { echo 'FAIL the test build does not hold the mark of the answer that everyone may use Mail'; exit 1; }
+docker cp -q "$project-mail:/usr/local/bin/fp-mail" "$root/fp-mail"
+grep -qaF 'mail background access' "$root/fp-mail" || { echo 'FAIL the program of the image could not be read'; exit 1; }
+! grep -qaF "$everyone" "$root/fp-mail" || { echo 'FAIL the program of the image can let everyone use Mail without asking the platform'; exit 1; }
+rm -f "$root/fp-mail"
+echo 'PASS PRD 0098: the program of the image does not contain the test answer that everyone may use Mail'
 echo "PASS PRD 0093: the pinned Dovecot ($engine_dovecot) verifies an Argon2id hash of the hosting layer for its secret and for no other, and the layer verifies a hash that Dovecot made"
 for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_organization_domain_id_fkey' 'ALTER TABLE hosted_domain DROP CONSTRAINT hosted_domain_pkey' \
     'DROP TABLE hosted_delivery' 'DROP TABLE hosting_intent' 'DROP TABLE hosting_server_intent' 'DROP TABLE hosting_server_intent_before' 'DROP INDEX hosting_place_writer' 'DROP TABLE hosting_move' 'ALTER TABLE hosting_server_revision DROP COLUMN engine_hash' 'ALTER TABLE hosting_revision ADD COLUMN extra integer' 'ALTER TABLE mail_audit DROP COLUMN revision'; do
     if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
 done
 [ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
-echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0020 over the earlier schema; the runtime role can not change the hosting schema'
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0021 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1
@@ -309,7 +326,6 @@ docker restart "$project-mail" >/dev/null
 run_phase scheduling_persisted
 run_phase credentials
 # PRD 0067: personal blocked senders. The relay refuses Junk for one mailbox, then cuts a connection after a COPY.
-expect() { [ "$2" = "$3" ] || { echo "FAIL $1: expected '$3', found '$2'"; exit 1; }; }
 # junk_inbox COLUMNS CONDITION: Inbox messages of the mailbox whose Junk the relay controls.
 junk_inbox() { as_owner <<SQL
 SELECT $1 FROM message m JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id
@@ -807,23 +823,35 @@ UPDATE draft SET state='submitted' WHERE subject='Authority scheduled';
 SQL
 docker start "$project-mail" >/dev/null
 run_phase authority_stuck
-# A refusal and its audit entry are recorded together.
+# A refusal and its audit entry are recorded together, in one transaction (since PRD 0098). While the entry can't be written
+# every attempt is undone as a whole: the message waits as before, its draft stays closed, and the worker tries again. The
+# sequence counts the attempts, because a number that was taken from it stays taken when the transaction is undone.
+refusals() { as_owner <<'SQL'
+SELECT count(*) FROM mail_audit WHERE action='submission.outcome' AND outcome='failed' AND target=(SELECT id FROM submission WHERE subject='Authority scheduled');
+SQL
+}
+refusal() { submission_row 'Authority scheduled' "concat_ws(' ', status, coalesce(error_code,'none'), attempts, (SELECT state FROM draft WHERE id=draft_id))"; }
+audited=$(refusals)
 as_owner <<'SQL'
-CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+CREATE SEQUENCE refused_audit;
+CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM nextval('refused_audit'); RAISE EXCEPTION 'injected failure'; END $$;
 CREATE TRIGGER refuse_audit BEFORE INSERT ON mail_audit FOR EACH ROW WHEN (NEW.outcome='failed') EXECUTE FUNCTION refuse_audit();
 UPDATE account SET shared='none' WHERE email='grace@example.test';
 DELETE FROM account_grant WHERE account_id=(SELECT id FROM account WHERE email='grace@example.test');
-UPDATE submission SET status='queued', error_code=NULL WHERE subject='Authority scheduled';
+UPDATE draft SET state='submitted' WHERE id=(SELECT draft_id FROM submission WHERE subject='Authority scheduled');
+UPDATE submission SET status='queued', error_code=NULL, attempts=0 WHERE subject='Authority scheduled';
 SQL
-sleep 6
-expect 'a refusal that cannot be audited' "$(submission_row 'Authority scheduled' status)" sending
+tried() { echo 'SELECT is_called AND last_value >= 2 FROM refused_audit' | as_owner; }
+for _ in $(seq 1 60); do [ "$(tried)" != t ] || break; sleep .5; done
+expect 'a refusal that cannot be audited' "$(refusal), $(refusals) entries" "queued none 0 submitted, $audited entries"
+expect 'that the worker tried the refusal more than once' "$(tried)" t
 as_owner <<'SQL'
 DROP TRIGGER refuse_audit ON mail_audit;
 DROP FUNCTION refuse_audit();
-UPDATE submission SET lease_until=clock_timestamp() WHERE subject='Authority scheduled';
+DROP SEQUENCE refused_audit;
 SQL
-sleep 6
-expect 'the refusal once it can be audited' "$(submission_row 'Authority scheduled' "status || ' ' || error_code")" 'failed SEND_NOT_PERMITTED'
+for _ in $(seq 1 60); do [ "$(submission_row 'Authority scheduled' status)" != failed ] || break; sleep .5; done
+expect 'the refusal once it can be audited' "$(refusal), $(refusals) entries" "failed SEND_NOT_PERMITTED 0 editing, $((audited + 1)) entries"
 echo 'PASS a refusal and its audit entry are recorded together or not at all'
 run_phase authority_revoked
 # The delivery is held at the relay, before its body, until the gate is opened: so the authorization is expired while
@@ -851,6 +879,7 @@ SQL
         "$(submission_row 'Authority waiting' "status || ' ' || attempts" | grep -c '^queued 0$')" 1
     run_phase authority_renewed
 done
+. "$tests/background-access.sh"
 # PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
 # A synchronization that is running when Mail is killed keeps its account for up to two minutes, or for as long as a test
 # says. The checks of deliveries are not about that, so the claims of a Mail that no longer runs are dropped.
@@ -1086,6 +1115,8 @@ run_phase restarted
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn
+# Mail has just started, so a synchronization can be running. It may finish within the promised five seconds.
+sleep 5
 before=$(as_owner <<'SQL'
 UPDATE account SET sync_requested=true, next_sync_at=clock_timestamp() WHERE email='alice@example.test';
 SELECT coalesce(last_sync_at::text,'none') FROM account WHERE email='alice@example.test';

@@ -19,6 +19,7 @@ mod rules;
 mod scheduling;
 mod secret;
 mod send;
+mod background;
 mod settings;
 mod smtp;
 mod sync;
@@ -59,7 +60,10 @@ pub struct App {
     pub db: PgPool,
     authorization: Client,
     principal: String,
-    readiness: Ed25519KeyPair,
+    readiness: Arc<Ed25519KeyPair>,
+    access: background::Platform,
+    paused: background::Paused,
+    returning: background::Returning,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
     pub sync_slots: Arc<tokio::sync::Semaphore>,
@@ -112,6 +116,7 @@ impl Fault {
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
+            Access => DENIED,
             Unavailable => Fault(StatusCode::BAD_GATEWAY, "SERVER_UNAVAILABLE", "The mail server is not available at the moment."),
             Disabled => Fault(StatusCode::CONFLICT, "ACCOUNT_DISABLED", "This mailbox is disabled."),
         }
@@ -149,7 +154,7 @@ pub fn route_resource(organization: &str) -> ResourceReference {
     }
 }
 
-pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+pub async fn actor(app: &Arc<App>, headers: &HeaderMap) -> Result<Actor, Fault> {
     let token = bearer(headers)?;
     let claims = claimed(token)?;
     let resource = route_resource(&claims.organization_id);
@@ -158,16 +163,24 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
         Ok(true) => {
             let mut who = Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() };
             who.groups = groups::current(app, &who, &resource, token).await?;
-            // Background work on behalf of this actor relies on recent authorization evidence.
-            sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
-                ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at, denied_at=NULL
-                WHERE actor_access.authorized_at < clock_timestamp() - interval '1 minute' OR actor_access.denied_at IS NOT NULL")
-                .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+            // Background work on behalf of this actor relies on recent authorization evidence, renewed once a minute.
+            let known: Option<(bool, bool, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT denied_at IS NOT NULL OR authorized_at <= clock_timestamp() - interval '30 days',
+                    authorized_at < clock_timestamp() - interval '1 minute', clock_timestamp() FROM actor_access WHERE organization=$1 AND actor=$2")
+                .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
+            match known {
+                Some((true, _, now)) => background::requested(app, &who.organization, who.id, now).await,
+                Some((false, false, _)) => {}
+                _ => {
+                    sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
+                        ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at")
+                        .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+                }
+            }
             Ok(who)
         }
         Ok(false) => {
             // A validly signed proof without permission withdraws background authority immediately.
-            sqlx::query("UPDATE actor_access SET denied_at=clock_timestamp() WHERE organization=$1 AND actor=$2")
+            sqlx::query("UPDATE actor_access SET denied_at=coalesce(denied_at, clock_timestamp()), checked_at=clock_timestamp() WHERE organization=$1 AND actor=$2")
                 .bind(&claims.organization_id).bind(claims.sub).execute(&app.db).await?;
             Err(DENIED)
         }
@@ -177,14 +190,11 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
 }
 
 /// Background work requires authorization evidence and no later denial. The evidence is the last request of the member
-/// that the Authorization authority allowed (`actor`); Mail has no other way to learn that a member may still use it
-/// (the platform offers an application neither a question about a member nor a notice of a disabled account). For an
-/// account at a provider of the member the evidence counts for 30 days. For the account of a hosted mailbox it counts
-/// for 15 minutes (PRD 0093 E-16, provisional): Mail's work on a mailbox this deployment hosts stops that long after
-/// the member's last allowed request at the latest, and starts again with the next one.
+/// that the Authorization authority allowed (`actor`). This is the outer limit: `background` also asks the platform before
+/// the work and before each of its lasting effects, so work ends within 5 seconds of a withdrawal (PRD 0098). The evidence
+/// counts for 30 days, for the account of a hosted mailbox too (PRD 0093 E-16, amended).
 pub const BACKGROUND_AUTHORIZED: &str = "EXISTS (SELECT FROM actor_access x WHERE x.organization=account.organization
-    AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - CASE WHEN EXISTS (SELECT FROM hosted_mailbox h
-        WHERE h.organization=account.organization AND h.id=account.id AND h.account=account.actor) THEN interval '15 minutes' ELSE interval '30 days' END)";
+    AND x.actor=account.actor AND x.denied_at IS NULL AND x.authorized_at > clock_timestamp() - interval '30 days')";
 
 pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str, target: Option<Uuid>, outcome: &str) -> Result<(), Fault> {
     sqlx::query("INSERT INTO mail_audit (organization,actor,action,target,outcome) VALUES ($1,$2,$3,$4,$5)")
@@ -210,9 +220,10 @@ pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -
     serde_json::from_slice(bytes).map_err(|_| INVALID)
 }
 
-async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
+/// Ready while the database answers. Paused background work is reported, but does not make Mail unhealthy.
+async fn health(State(app): State<Arc<App>>) -> Result<Json<Value>, Fault> {
     sqlx::query("SELECT id FROM account LIMIT 0").execute(&app.db).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(json!({"background": background::state(&app).await})))
 }
 
 #[derive(Deserialize)]
@@ -220,7 +231,7 @@ async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
 struct Challenge { challenge: Uuid }
 
 async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>) -> Result<Json<Value>, Fault> {
-    health(State(app.clone())).await?;
+    let _ = health(State(app.clone())).await?;
     let now = chrono::Utc::now().timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
@@ -344,8 +355,10 @@ async fn main() -> Result<()> {
     let certs = CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
+    let readiness_key = Arc::new(readiness_key);
+    let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, policy, sealer,
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), returning: Default::default(), policy, sealer,
         sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());

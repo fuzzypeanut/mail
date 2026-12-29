@@ -690,13 +690,16 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     }
 
     // Mail as it runs, without its listener: the operator's destinations, the sealing key, the workers. Authorization
-    // is named and never asked, because no route is called.
+    // is named and never asked: no route is called, and to the workers everyone may use Mail.
     let readiness = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a key of the run");
     let app = Arc::new(crate::App {
         db: db.clone(),
         authorization: fuzzypeanut_sdk::Client::new("https://authorization.invalid/", authority.as_bytes()).expect("a client that is never used"),
         principal: "fp.workload.mail-live-case".into(),
-        readiness: ring::signature::Ed25519KeyPair::from_pkcs8(readiness.as_ref()).expect("the key"),
+        readiness: Arc::new(ring::signature::Ed25519KeyPair::from_pkcs8(readiness.as_ref()).expect("the key")),
+        access: crate::background::Platform::AllowsEveryone,
+        paused: Default::default(),
+        returning: Default::default(),
         policy: approved,
         sealer: Sealer::new(&[7; 32]).expect("a key"),
         sync_slots: Arc::new(tokio::sync::Semaphore::new(4)),
