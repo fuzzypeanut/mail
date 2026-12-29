@@ -142,8 +142,21 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             Some((name.to_owned(), text.to_owned()))
         }).take(headers::AUTHORS).collect()).unwrap_or_default()
     }
-    if !headers::authors_fit(message) { return read(message.from()) }
     let readable = |found: &[(String, String)]| found.iter().any(|(_, text)| !addresses(text).is_empty());
+    if !headers::authors_fit(message) {
+        // Over the limits: the first authors of every field, and the start of a field that gives no address.
+        let mut found = Vec::new();
+        for header in message.headers().all(mail_parser::HeaderName::From) {
+            let mut here = read(header.value().as_address());
+            let raw = header.raw_value().trim_ascii_start();
+            let raw = String::from_utf8_lossy(&raw[..raw.len().min(REREAD)]);
+            if raw.contains(is_at) && !readable(&here) { here.push((String::new(), raw[..raw.floor_char_boundary(REREAD)].to_owned())) }
+            found.append(&mut here);
+            if found.len() >= headers::AUTHORS { break }
+        }
+        found.truncate(headers::AUTHORS);
+        return found;
+    }
     let mut found = Vec::new();
     for header in message.headers().all(mail_parser::HeaderName::From) {
         let mut raw = String::from_utf8_lossy(header.raw_value());
