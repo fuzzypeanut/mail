@@ -535,8 +535,9 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
                 // A message of an earlier validity epoch is left as it is: the folder's next synchronization removes it.
                 let current: Vec<_> = batch.iter().filter(|(_, _, v, _)| *v == selected.uidvalidity as i64).collect();
                 let uids: Vec<u32> = current.iter().map(|(_, uid, _, _)| *uid).collect();
-                // One byte more than the limit tells a message that is larger, whatever size the server reported.
-                let fetched = match imap::fetch_batch(connection, &uids, &format!("(UID BODY.PEEK[]<0.{}>)", BODY_CACHE_LIMIT + 1)).await {
+                // Whole messages, not a part of each: some servers answer that in a way that the IMAP library does not
+                // read (GreenMail leaves out a space). The limit of the batch holds whatever sizes the server reported.
+                let fetched = match imap::fetch_batch(connection, &uids, "(UID BODY.PEEK[])").await {
                     Ok(fetched) => fetched,
                     // Together they are far larger than reported. They are downloaded when somebody opens them, so that
                     // the next pass goes on with the others.

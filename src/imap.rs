@@ -375,7 +375,10 @@ pub fn flags(fetch: &Fetch) -> (bool, bool, bool, Vec<String>) {
 }
 
 /// Decode RFC 3501 modified UTF-7 mailbox names for display.
-pub fn decode_utf7(name: &str) -> String {
+/// Without control characters: an encoded name can hold them, and PostgreSQL stores no NUL.
+pub fn decode_utf7(name: &str) -> String { decoded(name).replace(char::is_control, "\u{fffd}") }
+
+fn decoded(name: &str) -> String {
     let mut output = String::new();
     let mut rest = name;
     while let Some(start) = rest.find('&') {
@@ -503,6 +506,7 @@ mod tests {
             assert_eq!(decode_utf7(&encode_utf7(name)), name);
         }
         assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+        assert_eq!(decode_utf7("a&AAAACg-b"), "a\u{fffd}\u{fffd}b", "what the database can not store, or a line break");
     }
     #[test]
     fn only_a_members_own_request_may_expunge_the_mailbox() {
