@@ -12,7 +12,7 @@ together() { as_owner >/dev/null <<SQL
 BEGIN;
 LOCK TABLE draft IN ACCESS EXCLUSIVE MODE;
 DO \$\$ BEGIN
-    FOR i IN 1..100 LOOP
+    FOR i IN 1..600 LOOP
         PERFORM pg_sleep(0.2);
         EXIT WHEN (SELECT count(*) FROM pg_locks WHERE NOT granted AND relation='draft'::regclass) >= $1;
     END LOOP;
@@ -22,11 +22,19 @@ END \$\$;
 COMMIT;
 SQL
 }
+# The table is locked before the first request, however long that takes.
+drafts_locked() {
+    for _ in $(seq 1 120); do
+        [ "$(echo "SELECT count(*) FROM pg_locks WHERE granted AND mode='AccessExclusiveLock' AND relation='draft'::regclass" | as_owner)" != 1 ] || return 0
+        sleep .5
+    done
+    echo 'FAIL the table was not locked'; exit 1
+}
 limits crowd_prepare
 for request in saves sends; do
     together 12 &
     holder=$!
-    sleep 1
+    drafts_locked
     limits "crowd_$request"
     wait "$holder" || { echo 'FAIL the requests did not wait for the table together'; exit 1; }
 done
@@ -36,7 +44,7 @@ as_owner >/dev/null <<'SQL' &
 BEGIN;
 LOCK TABLE draft IN ACCESS EXCLUSIVE MODE;
 DO $$ DECLARE most int := 0; now_waiting int; BEGIN
-    FOR i IN 1..600 LOOP
+    FOR i IN 1..1200 LOOP
         PERFORM pg_sleep(0.1);
         SELECT count(*) INTO now_waiting FROM pg_locks WHERE NOT granted AND relation='draft'::regclass;
         most := greatest(most, now_waiting);
@@ -47,7 +55,7 @@ END $$;
 COMMIT;
 SQL
 holder=$!
-sleep 1
+drafts_locked
 limits crowd_gives_up
 # The table stays locked until none waits any more: whatever still does is ended here, the others by Mail's own limit.
 echo "SELECT count(*) FILTER (WHERE pg_cancel_backend(pid)) FROM pg_locks WHERE NOT granted AND relation='draft'::regclass" | as_runtime >/dev/null
@@ -55,7 +63,7 @@ wait "$holder" || { echo 'FAIL the requests did not wait for the table together'
 # All 16 of the pool: whatever a worker uses meanwhile is back at once, and the next request takes it.
 together 16 &
 holder=$!
-sleep 1
+drafts_locked
 limits crowd_returns
 wait "$holder" || { echo 'FAIL the 16 connections did not all come back from requests that were given up'; on_failure; exit 1; }
 echo 'PASS all 16 connections work at the same time again after requests that were given up and whose statements then failed'
