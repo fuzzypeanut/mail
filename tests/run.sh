@@ -822,23 +822,35 @@ UPDATE draft SET state='submitted' WHERE subject='Authority scheduled';
 SQL
 docker start "$project-mail" >/dev/null
 run_phase authority_stuck
-# A refusal and its audit entry are recorded together.
+# A refusal and its audit entry are recorded together, in one transaction (since PRD 0098). While the entry can't be written
+# every attempt is undone as a whole: the message waits as before, its draft stays closed, and the worker tries again. The
+# sequence counts the attempts, because a number that was taken from it stays taken when the transaction is undone.
+refusals() { as_owner <<'SQL'
+SELECT count(*) FROM mail_audit WHERE action='submission.outcome' AND outcome='failed' AND target=(SELECT id FROM submission WHERE subject='Authority scheduled');
+SQL
+}
+refusal() { submission_row 'Authority scheduled' "concat_ws(' ', status, coalesce(error_code,'none'), attempts, (SELECT state FROM draft WHERE id=draft_id))"; }
+audited=$(refusals)
 as_owner <<'SQL'
-CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+CREATE SEQUENCE refused_audit;
+CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM nextval('refused_audit'); RAISE EXCEPTION 'injected failure'; END $$;
 CREATE TRIGGER refuse_audit BEFORE INSERT ON mail_audit FOR EACH ROW WHEN (NEW.outcome='failed') EXECUTE FUNCTION refuse_audit();
 UPDATE account SET shared='none' WHERE email='grace@example.test';
 DELETE FROM account_grant WHERE account_id=(SELECT id FROM account WHERE email='grace@example.test');
-UPDATE submission SET status='queued', error_code=NULL WHERE subject='Authority scheduled';
+UPDATE draft SET state='submitted' WHERE id=(SELECT draft_id FROM submission WHERE subject='Authority scheduled');
+UPDATE submission SET status='queued', error_code=NULL, attempts=0 WHERE subject='Authority scheduled';
 SQL
-sleep 6
-expect 'a refusal that cannot be audited' "$(submission_row 'Authority scheduled' status)" sending
+tried() { echo 'SELECT is_called AND last_value >= 2 FROM refused_audit' | as_owner; }
+for _ in $(seq 1 60); do [ "$(tried)" != t ] || break; sleep .5; done
+expect 'a refusal that cannot be audited' "$(refusal), $(refusals) entries" "queued none 0 submitted, $audited entries"
+expect 'that the worker tried the refusal more than once' "$(tried)" t
 as_owner <<'SQL'
 DROP TRIGGER refuse_audit ON mail_audit;
 DROP FUNCTION refuse_audit();
-UPDATE submission SET lease_until=clock_timestamp() WHERE subject='Authority scheduled';
+DROP SEQUENCE refused_audit;
 SQL
-sleep 6
-expect 'the refusal once it can be audited' "$(submission_row 'Authority scheduled' "status || ' ' || error_code")" 'failed SEND_NOT_PERMITTED'
+for _ in $(seq 1 60); do [ "$(submission_row 'Authority scheduled' status)" != failed ] || break; sleep .5; done
+expect 'the refusal once it can be audited' "$(refusal), $(refusals) entries" "failed SEND_NOT_PERMITTED 0 editing, $((audited + 1)) entries"
 echo 'PASS a refusal and its audit entry are recorded together or not at all'
 run_phase authority_revoked
 # The delivery is held at the relay, before its body, until the gate is opened: so the authorization is expired while
