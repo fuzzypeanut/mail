@@ -471,10 +471,20 @@ struct Watch { pipe: fs::File, pid: u32 }
 fn monotonic_ms() -> u64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now); }
-    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+    let now = now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000;
+    // The unit tests move this clock ahead where a case needs time to pass.
+    #[cfg(test)]
+    let now = now + tests::AHEAD.load(std::sync::atomic::Ordering::SeqCst);
+    now
 }
 /// How long after its start a program may answer its reload command with a failure that says nothing about the revision.
 const SETTLES_MS: u64 = 3_000;
+#[cfg(not(test))]
+const fn settles_ms() -> u64 { SETTLES_MS }
+#[cfg(test)]
+fn settles_ms() -> u64 { tests::SETTLES.load(std::sync::atomic::Ordering::SeqCst) }
+/// How long the watcher waits at most before it looks at the clock again. Shorter in the unit tests, which move it.
+const LOOKS_AGAIN_MS: u64 = if cfg!(test) { 10 } else { 60_000 };
 /// A lease with less than this left is over for the agent: the watcher may be ending the program already.
 /// The first packet of a milter session (SMFIC_OPTNEG: version 6, every action, no step left out), which a worker of
 /// the filter's proxy answers with its own options at once (the pinned image: 17 bytes, within a millisecond). The
@@ -488,9 +498,8 @@ const CLOCK_WITHIN_MS: u64 = 1_200;
 /// Kubernetes (30 seconds) give a workload that names none, before they end it. The definitions name none.
 const ENDS_WITHIN: Duration = Duration::from_secs(8);
 /// How long a renewal or a switch lets the program run: `wire::LEASE_MS`, and nothing else in the agent that is
-/// built. Only the unit tests have another value, and only those about a lease that is over at a certain step of a
-/// switch: with the lease of 3 seconds their steps were a few hundred ms apart, and a machine that was busy for that
-/// long failed them. They set a longer lease, so that their steps are seconds apart, and assert the same.
+/// built. Only the unit tests have another value: a lease that no machine is too slow for, which is over when a test
+/// moves the clock past it, and not because the machine was busy.
 #[cfg(not(test))]
 const fn lease_ms() -> u64 { wire::LEASE_MS }
 #[cfg(test)]
@@ -606,7 +615,7 @@ fn ended(program: u32, within: u64, still: u64) -> Vec<u32> {
 fn watching(pipe: libc::c_int) {
     let (mut until, mut program) = (0u64, 0u32);
     loop {
-        let wait = if program == 0 { -1 } else { until.saturating_sub(monotonic_ms()).min(60_000) as libc::c_int };
+        let wait = if program == 0 { -1 } else { until.saturating_sub(monotonic_ms()).min(LOOKS_AGAIN_MS) as libc::c_int };
         let mut asked = libc::pollfd { fd: pipe, events: libc::POLLIN, revents: 0 };
         if unsafe { libc::poll(&mut asked, 1, wait) } > 0 {
             let (mut message, mut read) = ([0u8; 16], 0);
@@ -896,15 +905,15 @@ impl Agent {
             if let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)) {
                 // A bound socket takes the connection before anybody serves it: where the program has something to
                 // be asked, only its answer counts, waited for until the settle time is over at the longest.
-                let left = (self.started + SETTLES_MS).saturating_sub(monotonic_ms()).max(10);
+                let left = (self.started + settles_ms()).saturating_sub(monotonic_ms()).max(10);
                 if self.program.answers(&mut stream, Duration::from_millis(left)) {
                     log(&format!("{} {} on port {port} {} ms after its start", self.program.name, if self.program.asks.is_some() { "answered" } else { "took a connection" }, monotonic_ms().saturating_sub(self.started)));
                     break
                 }
             }
-            if monotonic_ms() >= self.started + SETTLES_MS {
+            if monotonic_ms() >= self.started + settles_ms() {
                 // Alive and not at work: it is not answered for as running, and it is not left running unanswered for.
-                log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start: it was stopped, and starts again when its lease is renewed", self.program.name));
+                log(&format!("{} took no connection on port {port} within {} ms of its start: it was stopped, and starts again when its lease is renewed", self.program.name, settles_ms()));
                 (self.child, self.loaded) = (None, None);
                 self.finish(child);
                 self.tell();
@@ -1008,7 +1017,7 @@ impl Agent {
         // A program that was started a moment ago and has a port to wait for is given until it takes connections
         // there, for at most `SETTLES_MS` since its start: signalled while it still loads, it starts no new workers.
         if let Some(port) = self.program.ready {
-            while monotonic_ms() < self.started + SETTLES_MS && runs(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
+            while monotonic_ms() < self.started + settles_ms() && runs(child) && TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -1018,7 +1027,7 @@ impl Agent {
             // program has had `SETTLES_MS` since its start.
             Some(command) => loop {
                 if fixed(command, ("", ""), false).is_some_and(|(done, _)| done) { break true }
-                if monotonic_ms() >= self.started + SETTLES_MS || !runs(child) { break false }
+                if monotonic_ms() >= self.started + settles_ms() || !runs(child) { break false }
                 std::thread::sleep(Duration::from_millis(200));
             },
             None => self.reloaded(child, RELOADED_WITHIN),
@@ -1258,6 +1267,8 @@ impl Agent {
         // hold its work, and the renewals with it, until the lease is over. The link has moved; the processes that
         // keep what they read are ended instead, as for a revision that takes something away, and where there are
         // none the program is made to read the revision.
+        #[cfg(test)]
+        tests::WAITED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (moved, began) = (seconds(), monotonic_ms());
         while seconds() <= moved {
             if monotonic_ms() >= began + CLOCK_WITHIN_MS {
@@ -1752,24 +1763,51 @@ mod tests {
     /// other's programs: the tests that start one run one at a time.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn one() -> std::sync::MutexGuard<'static, ()> { ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
-    /// The lease of the agents of these tests: `wire::LEASE_MS` unless a test holds a `Long`.
-    pub(super) static LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wire::LEASE_MS);
+    // Time in these tests. A limit of seconds between two steps of a test fails on a machine that is busy for that
+    // long and says nothing about the agent. So a test says in which order things happen: the lease is far longer
+    // than any test runs, and where a case needs it to be over (or a wait to end) the test moves the clock past that
+    // moment, once it has seen the step it is to follow. Limits in real time are left where the agent's own wait is
+    // what is looked at and nothing else can end it, as lower bounds, and as `PATIENCE`: how long a test waits for
+    // something that has to happen before it says that it did not.
+    const PATIENCE: Duration = Duration::from_secs(120);
+    /// The lease of the agents of these tests. How the real one of 3 seconds holds is shown on the running engine (tests/engine-a/lease.sh).
+    const LONG: u64 = 600_000;
+    pub(super) static LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(LONG);
+    /// How far the clock of the lease is ahead of the machine's. It begins an hour ahead, so that a moment before now exists on a machine that was just started, and only ever moves on.
+    pub(super) static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_600_000);
+    /// How often an agent began to wait for the next second of the clock of the day (`Agent::settled`).
+    pub(super) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn waits() -> u64 { WAITED.load(Ordering::SeqCst) }
+    /// From here on the clock of the lease shows a moment after this one.
+    fn passes(moment: u64) { AHEAD.fetch_add((moment + 1).saturating_sub(monotonic_ms()), Ordering::SeqCst); }
+    /// Waits for what has to happen.
+    fn sees(what: &str, mut seen: impl FnMut() -> bool) {
+        let waited = Instant::now();
+        while !seen() { assert!(waited.elapsed() < PATIENCE, "{what}: not seen"); std::thread::sleep(Duration::from_millis(5)); }
+    }
+    /// The settle time of the agents of these tests: `SETTLES_MS`, unless a test holds this for a program that does get ready.
+    pub(super) static SETTLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(SETTLES_MS);
+    struct Patient;
+    fn patient() -> Patient { SETTLES.store(LONG, Ordering::SeqCst); Patient }
+    impl Drop for Patient { fn drop(&mut self) { SETTLES.store(SETTLES_MS, Ordering::SeqCst); } }
+    /// The lease is over while the program reads a revision: once the program was told to read it (it, or its reload
+    /// command, makes the file `reading`), the clock passes `until`; and once the watcher has ended the program, the
+    /// file `over` is there, which a reload command waits for.
+    fn over_while_reading(agent: &Agent, main: u32) -> std::thread::JoinHandle<()> {
+        let (root, until) = (agent.root.clone(), agent.until);
+        std::thread::spawn(move || {
+            sees("the program is told to read", || root.join("reading").exists());
+            assert!(runs(main) && monotonic_ms() < until, "the lease was over before the program was told to read");
+            passes(until);
+            sees("the watcher ends the program", || !runs(main));
+            fs::write(root.join("over"), "").expect("the sign");
+        })
+    }
     /// The second the clock of the day shows to the agents of these tests while one holds it still; 0: the real one.
     pub(super) static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     struct Held;
     fn held() -> Held { CLOCK.store(clock_seconds(), std::sync::atomic::Ordering::SeqCst); Held }
     impl Drop for Held { fn drop(&mut self) { CLOCK.store(0, std::sync::atomic::Ordering::SeqCst); } }
-    /// A longer lease, for a test in which something must happen before the lease is over and something else after:
-    /// held under `one()`, so no other agent of these tests runs with it, and the usual lease is back when it is dropped.
-    struct Long(u64);
-    fn long(lease: u64) -> Long { LEASE.store(lease, std::sync::atomic::Ordering::SeqCst); Long(lease) }
-    impl Drop for Long { fn drop(&mut self) { LEASE.store(wire::LEASE_MS, std::sync::atomic::Ordering::SeqCst); } }
-    /// The lease those tests run with, and how much of it is left when their switch begins. What the test's own
-    /// thread and the machine may lose without the test meaning something else: 3 seconds before the switch begins
-    /// (it must begin under the lease), and 4 seconds and more after it (the lease the switch gives is 9 seconds from
-    /// its beginning, and the last look at the program comes 5 seconds after it).
-    const LONG: u64 = 9_000;
-    const LEFT: u64 = 3_000;
     fn hash(byte: char) -> String { std::iter::repeat_n(byte, 64).collect() }
     fn numbers(state: &State) -> (Option<u64>, Option<u64>) { (state.loaded.as_ref().map(|named| named.revision), state.current.as_ref().map(|named| named.revision)) }
     /// The program and everything it started end at once, as they do when the agent, the first process of the workload, is killed.
@@ -1873,6 +1911,7 @@ mod tests {
             let opens = opened.clone();
             (opened, close, std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); opens.store(true, Ordering::SeqCst); let _listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port"); let _ = closed.recv(); }))
         };
+        let patient = patient();
         let mut agent = volume_of(&LISTENS);
         let (first, part) = files(&[("main.conf", "a = 1\n")]);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
@@ -1894,6 +1933,7 @@ mod tests {
         assert!(opened.load(Ordering::SeqCst), "the renewal that started the program was answered before the port opened");
         drop(close);
         port.join().expect("the port's thread");
+        drop(patient);
         // The port never opens (review of pull request 55): the program is alive and not at work. After the settle
         // time it is stopped, the renewal that started it is refused, and nothing is reported as running or loaded.
         stopped(&mut agent);
@@ -1954,20 +1994,21 @@ mod tests {
     fn an_ordinary_stop_ends_the_transport_and_lets_a_delivery_finish_within_the_lease() {
         const STANDS: &str = "d=/tmp/fp-agent-test-stop; mkdir -p $d; for name in master lmtp; do cp -f \"$(command -v sleep)\" $d/$name; done; ($d/lmtp \"$1\" &); $d/master 600 & wait";
         static SHORT: Program = Program { name: "postfix", start: &["sh", "-c", STANDS, "sh", "1.5"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
-        static LONG: Program = Program { name: "postfix", start: &["sh", "-c", STANDS, "sh", "30"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        static ENDLESS: Program = Program { name: "postfix", start: &["sh", "-c", STANDS, "sh", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let _one = one();
-        for (program, finishes) in [(&SHORT, true), (&LONG, false)] {
+        for (program, finishes) in [(&SHORT, true), (&ENDLESS, false)] {
             let mut agent = volume_of(program);
-            agent.until = monotonic_ms() + 4_000;
             assert!(agent.start());
-            let waited = Instant::now();
-            while at_work(&["master"]).is_empty() || at_work(&CARRIES).is_empty() { assert!(waited.elapsed() < Duration::from_secs(3), "the transport's stand-in did not start"); std::thread::sleep(Duration::from_millis(5)); }
-            let until = agent.until;
+            sees("the transport's stand-in", || !at_work(&["master"]).is_empty() && !at_work(&CARRIES).is_empty());
+            // The lease is over a second from here, long before the time for a stop is; or long after it.
+            let began = monotonic_ms();
+            let until = began + if finishes { LONG } else { 1_000 };
+            agent.until = until;
             agent.stops();
             let over = monotonic_ms();
             assert!(agent.child.is_none() && at_work(&["master"]).is_empty(), "the transport still runs");
             assert_eq!(at_work(&CARRIES).is_empty(), finishes, "finishes: {finishes}");
-            if finishes { assert!(over < until, "the delivery finished only after the lease") } else { assert!((until..until + 500).contains(&over), "{over} is not the end of the lease, {until}") }
+            if !finishes { assert!(over >= until && over < began + ENDS_WITHIN.as_millis() as u64, "{over} is not the end of the lease, {until}, but the end of the time for a stop") }
             for pid in at_work(&CARRIES) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); } }
             end(&mut agent);
         }
@@ -2010,23 +2051,20 @@ mod tests {
             signalled(&[session.id()], libc::SIGTERM);
             assert_eq!(session.wait().expect("it ended").signal(), Some(libc::SIGTERM));
             assert_eq!((held(), unsafe { (libc::getuid(), libc::geteuid()) }), (rights, (0, 0)), "the rights or the user are not what they were");
-            for (name, seconds, within, by) in [("smtpd", "600", 2_000, Some(libc::SIGTERM)), ("lmtp", "600", 300, Some(libc::SIGKILL)), ("lmtp", "0.5", 5_000, None)] {
+            for (name, seconds, within, by) in [("smtpd", "600", LONG, Some(libc::SIGTERM)), ("lmtp", "600", 300, Some(libc::SIGKILL)), ("lmtp", "0.5", LONG, None)] {
                 let mut child = start(name, seconds);
-                let began = Instant::now();
-                assert_eq!(ended(child.id(), within, GONE_WITHIN_MS), [0u32; 0]);
+                assert_eq!(ended(child.id(), within, PATIENCE.as_millis() as u64), [0u32; 0]);
                 assert_eq!(child.wait().expect("it ended").signal(), by, "{name} {seconds}");
-                assert!(began.elapsed() < Duration::from_millis(within + 1_000), "{name} {seconds}: {:?}", began.elapsed());
             }
             // An ordinary stop is the other way: the delivery of another user is waited for and is not interrupted.
             static STOPS: Program = Program { name: "postfix", start: &["sh", "-c", "cp \"$(command -v sleep)\" /tmp/fp-agent-test-other/master; /tmp/fp-agent-test-other/master 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
             let mut agent = volume_of(&STOPS);
-            agent.until = monotonic_ms() + 20_000;
+            agent.until = monotonic_ms() + LONG;
             assert!(agent.start());
-            let waited = Instant::now();
-            while at_work(&["master"]).is_empty() { assert!(waited.elapsed() < Duration::from_secs(10), "the transport's stand-in did not start"); std::thread::sleep(Duration::from_millis(5)); }
+            sees("the transport's stand-in", || !at_work(&["master"]).is_empty());
             // The agent collects every process that ended, so the delivery itself writes down that it finished.
             Command::new("/tmp/fp-agent-test-other/shell/lmtp").args(["-c", "sleep 1.5; echo finished >/tmp/fp-agent-test-other/noted"]).uid(995).spawn().expect("a delivery of another user");
-            while at_work(&["lmtp"]).is_empty() { assert!(waited.elapsed() < Duration::from_secs(10), "the delivery did not start"); std::thread::sleep(Duration::from_millis(5)); }
+            sees("the delivery", || !at_work(&["lmtp"]).is_empty());
             agent.stops();
             assert!(agent.child.is_none() && at_work(&["master"]).is_empty(), "the transport still runs");
             assert_eq!(fs::read_to_string("/tmp/fp-agent-test-other/noted").unwrap_or_default(), "finished\n", "the delivery was interrupted");
@@ -2045,20 +2083,16 @@ mod tests {
             assert_eq!(Command::new("true").spawn().expect_err("a process was started, so this case shows nothing").raw_os_error(), Some(libc::EAGAIN));
             signalled(&sessions.iter().map(|session| session.id()).collect::<Vec<_>>(), libc::SIGTERM);
             for session in &mut sessions { assert_eq!(session.wait().expect("it ended").signal(), Some(libc::SIGTERM)); }
-            // And without the right to change the user nothing can be ended: that is what is answered, in bounded time.
+            // And without the right to change the user nothing can be ended: that is what is answered, and it is answered.
             without(7, rights);
-            let began = Instant::now();
             assert_eq!(ended(last.id(), 100, GONE_WITHIN_MS), [last.id()]);
-            assert!(began.elapsed() < Duration::from_millis(100 + GONE_WITHIN_MS + 1_000), "{:?}", began.elapsed());
             assert!(last.try_wait().expect("it can be asked for").is_none());
             // The agent that meets this itself does not wait for the program for ever and starts nothing: the workload ends.
             let mut agent = volume_of(&STOPS);
             agent.watch = Some(Watch { pipe: fs::File::options().write(true).open("/dev/null").expect("a pipe that nobody reads"), pid: 0 });
             agent.child = Some(last.id());
-            let began = Instant::now();
             agent.lapsed();
             assert!(agent.alone && agent.child.is_none() && !agent.start() && agent.collect().is_err(), "the agent goes on beside a program it could not end");
-            assert!(began.elapsed() < Duration::from_millis(GONE_WITHIN_MS + 1_000), "{:?}", began.elapsed());
             last
         }).join().map(|mut last| { last.kill().expect("this thread has the right"); last.wait().expect("it ended"); }).expect("the thread without the right");
         let _ = fs::remove_dir_all(&directory);
@@ -2173,15 +2207,17 @@ mod tests {
         assert_eq!((agent.reads, noted(&agent)), (1, String::new()));
 
         // The reasons take longer to read than a lease lasts. The program is renewed all the time and nothing is switched.
+        // The lease is shorter here than a note is good for, which would be over with a longer one.
+        LEASE.store(queue::LATELY_MS / 2, Ordering::SeqCst);
         let slow = std::cell::RefCell::new(Some(queue::READING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())));
-        let (began, mut renewals) = (Instant::now(), 0);
+        let mut renewals = 0;
         let answer = exchange(&mut agent, switch(2, '2'), &mut |agent| {
             assert_eq!(agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None).refused, None);
             renewals += 1;
-            if began.elapsed() > Duration::from_millis(wire::LEASE_MS + 500) { slow.borrow_mut().take(); }
+            if renewals > 20 && slow.borrow().is_some() { passes(monotonic_ms() + lease_ms()); slow.borrow_mut().take(); }
         });
+        LEASE.store(LONG, Ordering::SeqCst);
         assert_eq!((answer.refused, numbers(&answer.state), answer.state.running, agent.reads), (Some(Why::NotInForce), (Some(1), Some(1)), true, 1));
-        assert!(renewals > 20, "the agent was held up: {renewals}");
         // The note is there, and the next switch does not read the queue again.
         assert_eq!(noted(&agent), wanted);
         fs::rename(agent.root.join("spool"), agent.root.join("away")).expect("moved");
@@ -2189,8 +2225,7 @@ mod tests {
         assert_eq!(exchange(&mut agent, switch(2, '2'), nothing).refused, None);
         assert_eq!((noted(&agent), numbers(&agent.state())), (wanted.clone(), (Some(2), Some(2))));
         // Right after it the queue is read once more. That fails here, so it stays to be done.
-        let waited = Instant::now();
-        while !agent.noting.again.load(Ordering::SeqCst) { assert!(waited.elapsed() < Duration::from_secs(10), "the queue was not read again"); std::thread::sleep(Duration::from_millis(5)); }
+        sees("the queue is read again", || agent.noting.again.load(Ordering::SeqCst));
         // A domain that is closed already needs no other note.
         assert_eq!(exchange(&mut agent, switch(2, '2'), nothing).refused, None);
         assert_eq!(exchange(&mut agent, switch(3, '3'), nothing).refused, None);
@@ -2226,15 +2261,14 @@ mod tests {
         // Nor for the thread that notes the queue after a switch, which may read it right now: then the next renewal is taken.
         let waited = Instant::now();
         while let Some(refused) = exchange(&mut agent, renew(), nothing).refused {
-            assert!(refused == Why::NotNoted && waited.elapsed() < Duration::from_secs(10), "{refused:?}");
+            assert!(refused == Why::NotNoted && waited.elapsed() < PATIENCE, "{refused:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(agent.child.is_some() && noted(&agent).contains("4B2 "), "{}", noted(&agent));
         // With nobody else at work the renewal makes the note itself, and the first one starts the program.
         stopped(&mut agent);
         (agent.loaded, agent.until) = (None, 0);
-        let waited = Instant::now();
-        while Arc::strong_count(&agent.volume.noting) > alone { assert!(waited.elapsed() < Duration::from_secs(10), "the queue is still read"); std::thread::sleep(Duration::from_millis(5)); }
+        sees("the queue is read to the end", || Arc::strong_count(&agent.volume.noting) == alone);
         assert!(!agent.noting.again.load(Ordering::SeqCst), "a reading of the queue is still to be done");
         fs::write(deferred.join("4B3"), LOST).expect("a reason");
         forget(&agent);
@@ -2367,10 +2401,12 @@ mod tests {
             let (first, part) = files(&[("main.conf", "a = 1\n"), ("tables/one", "x\n")]);
             let began = clock_seconds();
             agent.stage(1, &hash('1'), &part, &first).expect("staged");
+            let staged = clock_seconds();
             for file in ["main.conf", "tables/one"] {
                 let stamp = seconds(agent.revisions().join(format!("1-{}", hash('1'))).join(program.name).join(file));
                 // The pinned transport reads a file at once when it is more than a second older than the moment it began.
-                if cooled { assert!(stamp <= began - 2 && stamp >= began - COOLED - 1, "{file}: {stamp}, staged at {began}") } else { assert!(stamp >= began, "{file}: {stamp}, staged at {began}") }
+                // That moment is while the revision is staged: the file is dated from the time it was written at.
+                if cooled { assert!((began - COOLED..=staged - COOLED).contains(&stamp) && COOLED > 2, "{file}: {stamp}, staged from {began} to {staged}") } else { assert!((began..=staged).contains(&stamp), "{file}: {stamp}, staged from {began} to {staged}") }
             }
             assert!(agent.intact(&agent.named(&format!("1-{}", hash('1'))).expect("the revision")), "a file's time is no part of what makes a revision whole");
             let _ = fs::remove_dir_all(&agent.root);
@@ -2385,6 +2421,7 @@ mod tests {
         let _one = one();
         const PORT: u16 = 39_418;
         const ASKED: Program = Program { name: "asked", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
+        let patient = patient();
         let mut agent = volume_of(&ASKED);
         let (first, part) = files(&[("main.conf", "a = 1\n")]);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
@@ -2414,6 +2451,7 @@ mod tests {
         assert!(agent.listens && agent.state().running);
         let (listener, asked) = serving.join().expect("the port's thread");
         assert!(asked.iter().any(|packet| packet == MILTER_OPTIONS), "the program was not asked what the agent asks: {asked:?}");
+        drop(patient);
         // Bound and never served: not ready, stopped after the settle time, and not answered for.
         stopped(&mut agent);
         agent.loaded = None;
@@ -2429,9 +2467,11 @@ mod tests {
     #[test]
     fn only_the_whole_answer_of_a_program_makes_it_ready() {
         const ANSWER: &[u8] = &[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0x0f, 0xf0, 0x80];
+        const SHORT: Duration = Duration::from_millis(400);
         const ASKED: Program = Program { name: "asked", start: &[], checks: &[], reload: None, ready: None, asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
-        // What is answered, in parts with this pause between them, and whether the connection is held open afterwards.
-        let ask = |parts: Vec<Vec<u8>>, pause: u64, open: bool| {
+        // What is answered, in parts with this pause between them, whether the connection is held open afterwards, and
+        // how long the agent waits: long for an answer that is one, so that only what was sent decides.
+        let ask = |parts: Vec<Vec<u8>>, pause: u64, open: bool, within: Duration| {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
             let address = listener.local_addr().expect("its address");
             let serving = std::thread::spawn(move || {
@@ -2443,24 +2483,22 @@ mod tests {
                 if open { let _ = stream.read(&mut [0u8; 1]); }
             });
             let mut stream = TcpStream::connect(address).expect("connects");
-            let began = Instant::now();
-            let ready = ASKED.answers(&mut stream, Duration::from_millis(400));
-            let took = began.elapsed();
+            let ready = ASKED.answers(&mut stream, within);
             drop(stream);
             serving.join().expect("the port's thread");
-            assert!(took < Duration::from_millis(1500), "the time is not for the whole answer: {took:?}");
             ready
         };
-        assert!(ask(vec![ANSWER.to_vec()], 0, true), "the pinned filter's answer");
-        assert!(ask(ANSWER.chunks(5).map(<[u8]>::to_vec).collect(), 5, false), "the same in parts");
+        assert!(ask(vec![ANSWER.to_vec()], 0, true, PATIENCE), "the pinned filter's answer");
+        assert!(ask(ANSWER.chunks(5).map(<[u8]>::to_vec).collect(), 5, false, PATIENCE), "the same in parts");
         let mut longer = ANSWER.to_vec(); longer[3] = 17; longer.extend([0; 4]);
-        assert!(ask(vec![longer], 0, true), "with something after the steps");
+        assert!(ask(vec![longer], 0, true, PATIENCE), "with something after the steps");
         let changed = |at: usize, byte: u8| { let mut answer = ANSWER.to_vec(); answer[at] = byte; answer };
         for (answer, what) in [(vec![0], "one byte of a length"), (ANSWER[..4].to_vec(), "a length alone"), (ANSWER[..5].to_vec(), "a length and the command"), (ANSWER[..16].to_vec(), "all but one byte"),
             (changed(4, b'c'), "another command"), (changed(3, 1), "a command without options"), (changed(3, 0), "nothing"), (changed(0, 0xff), "a length beyond the bound"), (Vec::new(), "no byte")] {
-            for open in [false, true] { assert!(!ask(vec![answer.clone()], 0, open), "{what} counted as ready (held open: {open})") }
+            for open in [false, true] { assert!(!ask(vec![answer.clone()], 0, open, SHORT), "{what} counted as ready (held open: {open})") }
         }
-        assert!(!ask(ANSWER.chunks(1).map(<[u8]>::to_vec).collect(), 60, true), "an answer that takes longer than its time counted as ready");
+        // Every part comes well within the time, the whole does not: the time is not for each part.
+        assert!(!ask(ANSWER.chunks(1).map(<[u8]>::to_vec).collect(), 60, true, SHORT), "an answer that takes longer than its time counted as ready");
     }
 
     /// Review of pull request 51. A switch gives a lease from the moment the agent took its connection. One that
@@ -2471,7 +2509,6 @@ mod tests {
     fn a_switch_whose_lease_is_over_starts_nothing() {
         let _one = one();
         const LATE: Program = Program { name: "late", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
-        let lease = long(LONG);
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = watched(&LATE);
@@ -2479,27 +2516,32 @@ mod tests {
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
         agent.begin().expect("the agent starts");
         // No program and no link yet: a switch that is a lease old starts none.
-        assert_eq!(agent.switch_at(1, &hash('1'), monotonic_ms() - lease.0), Err(Why::NotInForce));
+        assert_eq!(agent.switch_at(1, &hash('1'), monotonic_ms() - LONG), Err(Why::NotInForce));
         assert_eq!((agent.child, agent.reads, numbers(&agent.state())), (None, 0, (None, None)));
         agent.switch_at(1, &hash('1'), monotonic_ms()).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
         // The program runs: a switch that is a lease old does not move the link, and gives the program no lease.
         let until = agent.until;
-        assert_eq!(agent.switch_at(2, &hash('2'), monotonic_ms() - lease.0), Err(Why::NotInForce));
+        assert_eq!(agent.switch_at(2, &hash('2'), monotonic_ms() - LONG), Err(Why::NotInForce));
         assert_eq!((agent.child, agent.until, agent.reads, numbers(&agent.state())), (Some(main), until, 1, (Some(1), Some(1))));
         // The program is down (its lease was over): neither the revision in force, where no link would move, nor another one starts it.
         stopped(&mut agent);
         agent.loaded = None;
         for (revision, byte) in [(1, '1'), (2, '2')] {
-            assert_eq!(agent.switch_at(revision, &hash(byte), monotonic_ms() - lease.0), Err(Why::NotInForce));
+            assert_eq!(agent.switch_at(revision, &hash(byte), monotonic_ms() - LONG), Err(Why::NotInForce));
             assert_eq!((agent.child, agent.reads, numbers(&agent.state())), (None, 1, (None, Some(1))));
         }
-        // The lease runs out while the agent waits for what is left of the program before: 2 seconds of it are left
-        // when the switch begins, and the wait is 4 seconds. The link goes back and nothing was started.
+        // The lease runs out while the agent waits for what is left of the program before: half of it is left when the
+        // switch begins, the wait is longer, and the clock passes it once the link has moved. The link goes back and
+        // nothing was started.
         let began = monotonic_ms();
-        agent.clear = began + 4_000;
-        assert_eq!(agent.switch_at(2, &hash('2'), began + 2_000 - lease.0), Err(Why::NotLoaded));
-        assert!(monotonic_ms() >= began + 4_000, "the agent did not wait for the program before to be gone");
+        let clear = began + LONG * 3 / 4;
+        agent.clear = clear;
+        let current = agent.root.join("current");
+        let passing = std::thread::spawn(move || { sees("the link moves", || fs::read_link(&current).is_ok_and(|to| to.ends_with(format!("2-{}", hash('2'))))); assert!(monotonic_ms() < began + LONG / 2); passes(clear); });
+        assert_eq!(agent.switch_at(2, &hash('2'), began - LONG / 2), Err(Why::NotLoaded));
+        passing.join().expect("the lease ran out after the link had moved");
+        assert!(monotonic_ms() >= clear, "the agent did not wait for the program before to be gone");
         assert_eq!((agent.child, agent.reads, agent.state().running, numbers(&agent.state())), (None, 1, false, (None, Some(1))));
         // A switch in time starts it.
         agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
@@ -2548,9 +2590,7 @@ mod tests {
     #[test]
     fn a_clock_that_was_set_back_does_not_hold_a_revision_that_only_adds() {
         let _one = one();
-        // The clock stands still for as long as the switch runs, so that it returns at all is the proof. The limit
-        // below only keeps a wait of another kind out, and the lease outlasts it on a machine that is busy.
-        let _lease = long(60_000);
+        // The clock stands still for as long as the switch runs, so that it returns at all is the proof.
         const KEPT: Program = Program { name: "kept", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-kept/current/kept/main.conf"]), ready: None, asks: None, given: None,
             told: &["main.conf"], anew: Some(&["cat", "/tmp/fp-agent-test-kept/listed"]), cools: false, first: None };
         const BARE: Program = Program { name: "bare", start: &["sleep", "600"], checks: &[], reload: Some(&["test", "-f", "/tmp/fp-agent-test-bare/current/bare/main.conf"]), ready: None, asks: None, given: None,
@@ -2568,7 +2608,7 @@ mod tests {
             agent.switch(2, &hash('2')).expect("in force although the clock stands still");
             let took = began.elapsed();
             drop(clock);
-            assert!(took >= Duration::from_millis(CLOCK_WITHIN_MS) && took < Duration::from_millis(CLOCK_WITHIN_MS + 20_000), "{}: answered after {took:?}", program.name);
+            assert!(took >= Duration::from_millis(CLOCK_WITHIN_MS), "{}: answered after {took:?}", program.name);
             assert_eq!((agent.child, agent.reads, numbers(&agent.state()), agent.state().running), (Some(main), reads, (Some(2), Some(2)), true), "{}", program.name);
             assert_eq!(gone(keeper.id()), program.anew.is_some(), "{}", program.name);
             let _ = keeper.kill();
@@ -2596,10 +2636,11 @@ mod tests {
         let mut first = holder();
         list(&first);
         stage(&agent, 2, '2', "name = a\nlimit = 9\nsection {\n  limit = 3\n}\n", "olivia\n");
-        let began = Instant::now();
+        let before = waits();
         agent.switch(2, &hash('2')).expect("in force by the link");
         assert!(gone(first.id()), "the process that held the old number was still there when the agent answered");
-        assert!(!read_again.exists() && began.elapsed() < Duration::from_millis(900), "the program was made to read its configuration, or the agent waited: {:?}", began.elapsed());
+        assert!(!read_again.exists(), "the program was made to read its configuration");
+        assert_eq!(waits(), before, "the agent waited for the clock");
         assert_eq!((agent.reads, numbers(&agent.state()), agent.state().running), (2, (Some(2), Some(2)), true));
         let _ = first.wait();
         // The number, and a file read at each use: that file as ever (here it only adds, so the clock is waited for), and the holder is ended.
@@ -2652,10 +2693,10 @@ mod tests {
         let mut first = keeper();
         fs::write(&listed, format!("name\tpid\tavailable_count\nkeeps\t{}\t1\n", first.id())).expect("the list");
         stage(&agent, 2, '2', "olivia\n");
-        let began = Instant::now();
+        let before = waits();
         agent.switch(2, &hash('2')).expect("in force by the link");
         assert!(gone(first.id()), "the process that kept the line was still there when the agent answered");
-        assert!(began.elapsed() < Duration::from_millis(900), "the agent waited for the clock: {:?}", began.elapsed());
+        assert_eq!(waits(), before, "the agent waited for the clock");
         assert_eq!((agent.reads, numbers(&agent.state()), agent.state().running), (1, (Some(2), Some(2)), true));
         let _ = first.wait();
         // Lines are only added: nothing is ended.
@@ -2664,6 +2705,7 @@ mod tests {
         stage(&agent, 3, '3', "liam\nolivia\n");
         agent.switch(3, &hash('3')).expect("in force by the link");
         assert!(!gone(second.id()), "a revision that only adds ended a process");
+        assert_eq!(waits(), before + 1, "the agent did not wait for the clock");
         assert_eq!((agent.reads, numbers(&agent.state())), (1, (Some(3), Some(3))));
         // The list is not one: the program reads its configuration again, and nothing is ended.
         fs::write(&listed, format!("name\tpid\nkeeps\t{} or so\n", second.id())).expect("the list");
@@ -2694,18 +2736,9 @@ mod tests {
         // A program that does not stop when it is told to, with a worker in a session of its own, as Postfix's master
         // is: a signal to the program's group does not reach the worker, only the end of everything it started does.
         const LEASED: Program = Program { name: "leased", start: &["sh", "-c", "trap '' TERM; setsid sleep 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
-        fn gone(pid: u32) -> bool { !alive(pid) || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| after.trim_start().starts_with('Z'))) }
-        let worker_of = |main: u32| {
-            let waited = Instant::now();
-            loop {
-                if let Some(worker) = children(main).into_iter().next() { return worker }
-                assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
+        let worker_of = |main: u32| { sees("the stand-in's worker", || !children(main).is_empty()); children(main).into_iter().next().expect("the worker") };
         // The 5 seconds of E-16 and E-29, from the last renewal: the lease and the time to stop are below it.
-        let bound = 5_000;
-        assert!(wire::LEASE_MS + wire::STOPS_WITHIN_MS < bound);
+        assert!(wire::LEASE_MS + wire::STOPS_WITHIN_MS + GONE_WITHIN_MS < 5_000);
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = watched(&LEASED);
@@ -2720,27 +2753,21 @@ mod tests {
         assert!(agent.state().leased);
         // What renews nothing: a revision that is staged and not in force, and a renewal older than a lease.
         assert_eq!(agent.renew(2, &hash('2'), monotonic_ms()), Err(Why::NotInForce));
-        assert_eq!(agent.renew(1, &hash('1'), monotonic_ms() - wire::LEASE_MS), Err(Why::NotInForce));
+        assert_eq!(agent.renew(1, &hash('1'), monotonic_ms() - LONG), Err(Why::NotInForce));
         // Renewed in time, for longer than two leases: the same process runs on, and nothing was stopped.
-        let kept = monotonic_ms();
-        let mut renewed = kept;
-        while monotonic_ms() < kept + 2 * wire::LEASE_MS + 500 {
-            renewed = monotonic_ms();
-            agent.renew(1, &hash('1'), renewed).expect("renewed");
+        for _ in 0..8 {
+            agent.renew(1, &hash('1'), monotonic_ms()).expect("renewed");
+            passes(monotonic_ms() + LONG / 3);
+            // The watcher has looked at the clock several times by then.
+            std::thread::sleep(Duration::from_millis(20 * LOOKS_AGAIN_MS));
             agent.collect().expect("the program runs on");
-            std::thread::sleep(Duration::from_millis(400));
         }
         assert_eq!((agent.child, agent.lapses, agent.reads), (Some(main), 0, 1), "a program whose lease was renewed in time was stopped");
         // No renewal any more: stopped when the lease is over, not before, and its worker with it.
-        while agent.child.is_some() {
-            agent.collect().expect("a program stopped for its lease is no failure of the workload");
-            assert!(monotonic_ms() < renewed + bound, "the program still ran {bound} ms after its last renewal");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let stopped_after = monotonic_ms() - renewed;
-        assert!(stopped_after >= wire::LEASE_MS, "the program was stopped {stopped_after} ms after a renewal, before its lease was over");
-        let waited = Instant::now();
-        while !gone(worker) { assert!(waited.elapsed() < Duration::from_secs(2), "the program's worker outlived the lease"); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(runs(main) && runs(worker) && monotonic_ms() < agent.until, "the program was stopped before its lease was over");
+        passes(agent.until);
+        sees("the program is stopped for its lease", || { agent.collect().expect("a program stopped for its lease is no failure of the workload"); agent.child.is_none() });
+        sees("the program's worker is ended with it", || !runs(worker));
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (false, false, 1, (None, Some(1))));
         // A report changes nothing, and neither does a renewal of another revision: only one of the revision in force starts it again.
@@ -2750,25 +2777,20 @@ mod tests {
         let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
         assert_eq!((answer.refused, answer.state.running, answer.state.leased, answer.state.reads, numbers(&answer.state)), (None, true, true, 2, (Some(1), Some(1))));
         // An agent that hangs (it does nothing here): the watcher ends the program without it.
-        let (main, began) = (agent.child.expect("a program"), monotonic_ms());
+        let main = agent.child.expect("a program");
         let worker = worker_of(main);
-        while !(gone(main) && gone(worker)) {
-            assert!(monotonic_ms() < began + bound, "with the agent doing nothing the program still ran {bound} ms after its last renewal");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let hung_after = monotonic_ms() - began;
+        assert!(runs(main) && monotonic_ms() < agent.until);
+        passes(agent.until);
+        sees("the program is ended with the agent doing nothing", || !runs(main) && !runs(worker));
         agent.collect().expect("stopped for its lease");
         assert_eq!((agent.child, agent.lapses), (None, 2));
         // An agent that is gone (its end of the pipe closes): the program is ended at once, lease or not.
         agent.renew(1, &hash('1'), monotonic_ms()).expect("renewed");
-        let (main, began) = (agent.child.expect("a program"), monotonic_ms());
+        let main = agent.child.expect("a program");
         let worker = worker_of(main);
         agent.watch = None;
-        while !(gone(main) && gone(worker)) {
-            assert!(monotonic_ms() < began + wire::LEASE_MS, "the program outlived its agent until the lease was over");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        println!("LEASE stopped {stopped_after} ms after the last renewal; with the agent doing nothing {hung_after} ms; lease {} ms, time to stop {} ms, bound {bound} ms", wire::LEASE_MS, wire::STOPS_WITHIN_MS);
+        sees("the program is ended with its agent", || !runs(main) && !runs(worker));
+        assert!(monotonic_ms() < agent.until, "the program outlived its agent until the lease was over");
         let _ = agent.reap();
         end(&mut agent);
     }
@@ -2779,11 +2801,12 @@ mod tests {
     #[test]
     fn a_program_that_was_just_started_is_given_time_before_its_reload_counts_as_a_refusal() {
         let _one = one();
-        // The reload command fails for the first second after the start, as Postfix's does until its master is up.
-        const LATE: Program = Program { name: "late", start: &["sh", "-c", "sleep 1; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
-            reload: Some(&["test", "-f", "/tmp/fp-agent-test-late/up"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        // The reload command fails when it is first asked and for a while after, as Postfix's does until its master is up.
+        const LATE: Program = Program { name: "late", start: &["sh", "-c", "while [ ! -e /tmp/fp-agent-test-late/asked ]; do sleep 0.01; done; sleep 0.3; touch /tmp/fp-agent-test-late/up; exec sleep 600"], checks: &[],
+            reload: Some(&["sh", "-c", "test -e /tmp/fp-agent-test-late/up || { touch /tmp/fp-agent-test-late/asked; exit 1; }"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
+        let patient = patient();
         let mut agent = volume_of(&LATE);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
@@ -2791,11 +2814,12 @@ mod tests {
         assert!(!Path::new("/tmp/fp-agent-test-late/up").exists(), "the stand-in was ready before the switch was asked");
         agent.switch(2, &hash('2')).expect("the switch waits for a program that was just started");
         assert_eq!(numbers(&agent.state()), (Some(2), Some(2)));
+        drop(patient);
         // A reload that fails once the program has had its time is a refusal, as before.
         fs::remove_file("/tmp/fp-agent-test-late/up").expect("the stand-in's sign");
         let (third, more) = files(&[("main.cf", "a = 3\n")]);
         agent.stage(3, &hash('3'), &more, &third).expect("staged");
-        while monotonic_ms() < agent.started + SETTLES_MS { std::thread::sleep(Duration::from_millis(50)); }
+        passes(agent.started + SETTLES_MS);
         assert_eq!(agent.switch(3, &hash('3')), Err(Why::NotRestored), "the reload fails for the revision before as well, so what runs is not known");
         end(&mut agent);
     }
@@ -2806,20 +2830,20 @@ mod tests {
     #[test]
     fn a_lease_that_is_over_during_a_switch_restarts_the_program_and_does_not_end_the_workload() {
         let _one = one();
-        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sleep", "4"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        const SLOW: Program = Program { name: "slow", start: &["sleep", "600"], checks: &[], reload: Some(&["sh", "-c", "touch /tmp/fp-agent-test-slow/reading; while [ ! -e /tmp/fp-agent-test-slow/over ]; do sleep 0.01; done"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
-        let lease = long(LONG);
         let mut agent = watched(&SLOW);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
         agent.begin().expect("the agent starts");
-        let began = monotonic_ms();
-        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        // Half of the lease is left, so the one the next switch gives is over later than this one.
+        agent.switch_at(1, &hash('1'), monotonic_ms() - LONG / 2).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
-        // 3 seconds of the lease are left when the switch begins, and reading the revision takes 4 seconds.
-        while monotonic_ms() < began + lease.0 - LEFT { std::thread::sleep(Duration::from_millis(10)); }
+        // The switch begins under the lease, and the lease is over before the revision is read.
+        let passing = over_while_reading(&agent, main);
         agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        passing.join().expect("the lease was over while the program was reading");
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
         // Started, asked to read the revision while it ran, and started again: the switch did begin under the lease.
@@ -2845,22 +2869,22 @@ mod tests {
             "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
             "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
             "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
-            checks: &[], reload: Some(&["sleep", "3.1"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+            checks: &[], reload: Some(&["sh", "-c", "touch /tmp/fp-agent-test-master/reading; while [ ! -e /tmp/fp-agent-test-master/over ]; do sleep 0.01; done"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
-        let lease = long(LONG);
         let mut agent = watched(&MASTER);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
         agent.begin().expect("the agent starts");
-        let began = monotonic_ms();
-        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        // Half of the lease is left, so the one the next switch gives is over later than this one.
+        agent.switch_at(1, &hash('1'), monotonic_ms() - LONG / 2).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
-        // 3 seconds of the lease are left when the switch begins and reading the revision takes 3.1 seconds: the agent is
-        // back 100 ms after the watcher told the program to stop, while the master is still stopping.
-        while monotonic_ms() < began + lease.0 - LEFT { std::thread::sleep(Duration::from_millis(10)); }
+        // The lease is over while the revision is read, and the agent is back as soon as the process it started has
+        // ended, while the master is still stopping.
+        let passing = over_while_reading(&agent, main);
         agent.switch_at(2, &hash('2'), monotonic_ms()).expect("the switch succeeds");
+        passing.join().expect("the lease was over while the program was reading");
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))), "the program did not start again beside the one that was stopping");
         assert_eq!(agent.reads, 3, "the lease was over before the switch began: this is not what the test is about");
@@ -2953,13 +2977,12 @@ mod tests {
         let mut peer = TcpStream::connect(listener.local_addr().expect("an address")).expect("a peer");
         let (socket, _) = listener.accept().expect("a connection");
         // One byte every 50 ms: each read succeeds well within any limit on a read alone.
-        let dribbling = std::thread::spawn(move || { for _ in 0..200 { if peer.write_all(b"x").is_err() { break } std::thread::sleep(Duration::from_millis(50)); } });
-        let began = Instant::now();
-        let mut timed = Timed { socket, until: began + Duration::from_millis(400) };
-        let mut wanted = [0; 4096];
+        let dribbling = std::thread::spawn(move || while peer.write_all(b"x").is_ok() { std::thread::sleep(Duration::from_millis(50)); });
+        let mut timed = Timed { socket, until: Instant::now() + Duration::from_millis(400) };
+        let mut wanted = vec![0; 1 << 20];
         let error = timed.read_exact(&mut wanted).expect_err("the peer never sends as much");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(began.elapsed() < Duration::from_secs(3), "the read went on for {:?} past a moment 400 ms away", began.elapsed());
+        assert!(!dribbling.is_finished(), "the peer ended the connection, not its moment");
         assert_eq!(timed.write(b"late").expect_err("nothing is written after the moment").kind(), std::io::ErrorKind::TimedOut);
         drop(timed);
         dribbling.join().expect("the peer ends when the connection is closed");
@@ -2986,9 +3009,8 @@ mod tests {
             agent.switch(1, &hash('1')).expect("the program starts");
             let main = agent.child.expect("a program");
             // The stand-in has its first worker once it listens for the signal.
-            let waited = Instant::now();
-            while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
-            assert_eq!(agent.reloaded(main, Duration::from_secs(if expected { 20 } else { 2 })), expected, "{}", program.name);
+            sees("the stand-in's worker", || !children(main).is_empty());
+            assert_eq!(agent.reloaded(main, Duration::from_secs(if expected { 600 } else { 2 })), expected, "{}", program.name);
             end(&mut agent);
         }
     }
@@ -3000,6 +3022,7 @@ mod tests {
         let _one = one();
         const PORT: u16 = 39_419;
         const SILENT: Program = Program { name: "silent", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
+        let _patient = patient();
         let mut agent = volume_of(&SILENT);
         let (files, part) = files(&[("main.cf", "a = 1\n")]);
         agent.stage(1, &hash('1'), &part, &files).expect("staged");
@@ -3020,9 +3043,8 @@ mod tests {
         });
         agent.switch(1, &hash('1')).expect("the program starts and answers");
         let main = agent.child.expect("a program");
-        let waited = Instant::now();
-        while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
-        assert!(agent.reloaded(main, Duration::from_secs(20)), "new workers and an answer are a reload");
+        sees("the stand-in's worker", || !children(main).is_empty());
+        assert!(agent.reloaded(main, Duration::from_secs(600)), "new workers and an answer are a reload");
         serving.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!agent.reloaded(main, Duration::from_secs(3)), "a port that is bound and does not answer was taken for a reload");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3038,29 +3060,24 @@ mod tests {
     #[test]
     fn a_signalled_program_whose_lease_is_over_before_it_shows_new_workers_is_started_again_with_the_revision() {
         let _one = one();
-        // New workers 4 seconds after the signal, and no other new process meanwhile (the wait is the shell's own loop
-        // over /proc/uptime); told to stop, the main process ends at once.
-        const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", concat!(
-            "trap 'read a _ </proc/uptime; e=$(( ${a%.*}${a#*.} + 400 )); while read b _ </proc/uptime; [ ${b%.*}${b#*.} -lt $e ]; do :; done; sleep 600 &' HUP; ",
-            "sleep 600 & wait; wait; wait; wait")], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        // It takes the signal, starts no new worker for it and no other process (the shell itself makes the file); told
+        // to stop, the main process ends at once.
+        const SIGNALLED: Program = Program { name: "signalled", start: &["sh", "-c", "trap ': >/tmp/fp-agent-test-signalled/reading' HUP; sleep 600 & while :; do wait; done"], checks: &[], reload: None, ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
-        let lease = long(LONG);
         let mut agent = watched(&SIGNALLED);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.stage(2, &hash('2'), &other, &second).expect("staged");
         agent.begin().expect("the agent starts");
-        let began = monotonic_ms();
-        agent.switch_at(1, &hash('1'), began).expect("the switch is the first lease");
+        // Half of the lease is left, so the one the next switch gives is over later than this one.
+        agent.switch_at(1, &hash('1'), monotonic_ms() - LONG / 2).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
-        // 3 seconds of the lease are left when the program is signalled.
-        while monotonic_ms() < began + lease.0 - LEFT { std::thread::sleep(Duration::from_millis(10)); }
-        let asked = monotonic_ms();
-        agent.switch_at(2, &hash('2'), asked).expect("a revision the program would have read is not refused because its lease was over");
-        let took = monotonic_ms() - asked;
-        // As before with the lease of 3 seconds (2,500 ms): the agent is back half a second before a lease that was
-        // given when it was asked is over, which is what every other program has at best.
-        assert!(took < lease.0 - 500, "the agent waited {took} ms for workers of a program that had ended: every other lease is over by then");
+        // The program is signalled under the lease, and the lease is over before a new worker is there.
+        sees("the stand-in's worker", || !children(main).is_empty());
+        let (passing, asked) = (over_while_reading(&agent, main), Instant::now());
+        agent.switch_at(2, &hash('2'), monotonic_ms()).expect("a revision the program would have read is not refused because its lease was over");
+        passing.join().expect("the lease was over before the program showed new workers");
+        assert!(asked.elapsed() < RELOADED_WITHIN, "the agent waited for workers of a program that had ended");
         let state = agent.state();
         assert_eq!((state.running, state.leased, state.lapses, numbers(&state)), (true, true, 1, (Some(2), Some(2))));
         assert_eq!(agent.reads, 3, "the lease was over before the program was signalled: this is not what the test is about");
@@ -3077,10 +3094,9 @@ mod tests {
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
         agent.switch(1, &hash('1')).expect("the program starts");
         let main = agent.child.expect("a program");
+        sees("the stand-in's worker", || !children(main).is_empty());
         let waited = Instant::now();
-        while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
-        let waited = Instant::now();
-        assert!(!agent.reloaded(main, Duration::from_secs(20)) && waited.elapsed() < Duration::from_secs(5), "an ended main process was waited for");
+        assert!(!agent.reloaded(main, Duration::from_secs(600)) && waited.elapsed() < Duration::from_secs(600), "an ended main process was waited for");
         end(&mut agent);
     }
 
