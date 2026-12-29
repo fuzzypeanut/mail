@@ -115,8 +115,8 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             text.truncate(text.floor_char_boundary(REREAD));
             here.push((String::new(), text));
         }
-        if let Some((_, angles)) = guarded {
-            for (name, text) in &mut here { for (angle, stand) in angles { *name = name.replace(stand, &angle.to_string()); *text = text.replace(stand, &angle.to_string()) } }
+        if let Some((_, stands)) = guarded {
+            for (name, text) in &mut here { for (plain, stand) in stands { *name = name.replace(stand, &plain.to_string()); *text = text.replace(stand, &plain.to_string()) } }
         }
         found.append(&mut here);
     }
@@ -150,11 +150,22 @@ fn closed(text: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// A text without its control characters, except white space. The backslash that escapes one goes with it: it would
+/// otherwise escape the character after it, which can be the quotation mark that closes a quoted string.
+fn without_controls(text: &str) -> Vec<char> {
+    let (mut out, mut chars) = (Vec::with_capacity(text.len()), text.chars().peekable());
+    while let Some(c) = chars.next() {
+        if c == '\\' && let Some(next) = chars.next_if(|c| !c.is_control()) { out.extend([c, next]) }
+        else if (c == '\\' && chars.peek().is_none()) || (c != '\\' && (c.is_whitespace() || !c.is_control())) { out.push(c) }
+    }
+    out
+}
+
 /// A From field without its comments and without white space around an @, both outside quoted strings. None if it has
 /// neither. A quoted string or comment that is not closed is ordinary text, and is looked for only once; the parenthesis of
 /// such a comment right after an @ is left out, because the domain follows it.
 fn relaxed(value: &str) -> Option<String> {
-    let text: Vec<char> = value.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    let text = without_controls(value);
     let (mut out, mut space, mut changed, mut at) = (String::new(), false, false, 0);
     let (mut quotes, mut comments) = (true, true);
     while let Some(&c) = text.get(at) {
@@ -178,16 +189,17 @@ fn relaxed(value: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// A From field with < and > replaced in every quoted string that is a local part. The parser ends an address at the first
-/// >, also in a quoted string, and what is left can look like somebody else's address. With it, the two characters that stand
-/// for < and >: the first ones for private use that the field doesn't hold, so that nothing a sender writes is taken for
-/// them. None if there is nothing to replace.
-fn guarded(value: &str) -> Option<(String, [(char, char); 2])> {
-    if !value.contains('"') || !value.contains(['<', '>']) { return None }
+/// A From field with <, >, ( and ) replaced in every quoted string that is a local part. To the parser they end an address or
+/// start a comment also in a quoted string, and what is left can look like somebody else's address. With it, the characters
+/// that stand for the four: the first ones for private use that the field doesn't hold, so that nothing a sender writes is
+/// taken for them. The parser also drops white space at the end of a folded line. The backslash that escapes it there would
+/// escape what follows, so a space replaces it. None if there is nothing to replace.
+fn guarded(value: &str) -> Option<(String, [(char, char); 4])> {
+    if !value.contains('"') || !value.contains(['<', '>', '(', ')', '\\']) { return None }
     let private = |c: &char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
     let used: std::collections::HashSet<char> = value.chars().filter(private).collect();
     let mut free = ('\u{e000}'..='\u{f8ff}').chain('\u{f0000}'..='\u{ffffd}').chain('\u{100000}'..='\u{10fffd}').filter(|c| !used.contains(c));
-    let angles = [('<', free.next()?), ('>', free.next()?)];
+    let stands = [('<', free.next()?), ('>', free.next()?), ('(', free.next()?), (')', free.next()?)];
     let mut text: Vec<char> = value.chars().collect();
     let (mut at, mut quotes, mut comments, mut changed) = (0, true, true, false);
     // The quoted string that an @ would make a local part: only white space and comments came after it.
@@ -202,8 +214,18 @@ fn guarded(value: &str) -> Option<(String, [(char, char); 2])> {
             ('"', Some(end)) => last = Some((at, end)),
             ('(', Some(_)) => {}
             ('@', _) => if let Some((from, to)) = last.take() {
-                for c in &mut text[from..to] {
-                    if let Some((_, stand)) = angles.iter().find(|(angle, _)| angle == c) { (*c, changed) = (*stand, true) }
+                let (mut escaped, mut spaces) = (false, Vec::new());
+                for at in from..to {
+                    if let Some((_, stand)) = stands.iter().find(|(plain, _)| *plain == text[at]) { (text[at], changed) = (*stand, true) }
+                    if escaped && matches!(text[at], ' ' | '\t') { spaces.push(at) }
+                    escaped = !escaped && text[at] == '\\';
+                }
+                // From the end: several can stand before one line break. `next` is where the white space after the escape ends.
+                let mut next = to;
+                for at in spaces.into_iter().rev() {
+                    let end = at + text[at..next].iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+                    if end < to && (matches!(text[end], '\r' | '\n') || (end == next && text[end] == ' ')) { (text[at - 1], changed) = (' ', true) }
+                    next = at - 1;
                 }
             },
             _ if c.is_whitespace() => {}
@@ -211,7 +233,7 @@ fn guarded(value: &str) -> Option<(String, [(char, char); 2])> {
         }
         at = end.unwrap_or(at + 1);
     }
-    changed.then(|| (text.into_iter().collect(), angles))
+    changed.then(|| (text.into_iter().collect(), stands))
 }
 
 /// An address as blocking, rules and the check of a sender compare it.
@@ -242,7 +264,7 @@ pub fn addresses(text: &str) -> Vec<Sender> {
 /// The addresses, and whether an @ stands outside a quoted string.
 fn read_addresses(text: &str, quotes: bool) -> (Vec<Sender>, bool) {
     let real = text.contains('@');
-    let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).map(|c| if !real && is_at(c) { '@' } else { c }).collect();
+    let text: Vec<char> = without_controls(text).into_iter().map(|c| if !real && is_at(c) { '@' } else { c }).collect();
     // The words, each a list of (character, inside a quoted string), and which of them start after a comma or semicolon.
     let mut words: Vec<Vec<(char, bool)>> = vec![Vec::new()];
     let mut starts: Vec<usize> = Vec::new();
@@ -626,12 +648,13 @@ mod tests {
         // A > in a quoted local part doesn't end the address, whichever of the two domains is the sender's.
         assert_eq!(read("Bank <\"help@bank.example>\"@d.example>"), (vec!["\"help@bank.example>\"@d.example".to_owned()], "\"help@bank.example>\"@d.example".to_owned()));
         assert_eq!(read("<\"<a@d.example>\" (c) @\r\n b.example>").0, ["\"<a@d.example>\"@b.example"]);
-        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < and > meanwhile.
+        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < > ( and ) meanwhile.
         for private in ["\u{e000}", "\u{e000}\u{e001}", "\u{f8f0}", "\u{f8f1}", &('\u{e000}'..='\u{f8ff}').collect::<String>()] {
             let field = format!("Bank{private} <\"help@bank.example>\"@d.example>");
             assert_eq!(read(&field).0, ["\"help@bank.example>\"@d.example"], "{private:?}");
             assert_eq!(summarize(format!("From: {field}\r\n\r\n").as_bytes()).from.name, clean_line(&format!("Bank{private}"), 200));
             assert_eq!(read(&format!("<\"<a@d.example>\"@b.example> ({private})")).0, ["\"<a@d.example>\"@b.example"], "{private:?}");
+            assert_eq!(read(&format!("Bank{private} <\"(<x>) y\"@d.example>")).0, ["\"(<x>) y\"@d.example"], "{private:?}");
         }
         assert_eq!(summarize(b"From: \"Ann <a@b.example>\" <c@d.example>\r\n\r\n").from, Mailbox { name: "Ann <a@b.example>".into(), address: "c@d.example".into() });
         // Of a long field without an address, the start is read.
