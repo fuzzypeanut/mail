@@ -41,7 +41,7 @@ fn typed(raw: RawSettings) -> Result<Settings, RenderError> {
     for organization in raw.organizations {
         let (mut domains, mut mailboxes) = (Vec::new(), Vec::new());
         for domain in organization.domains {
-            let state = match domain.state.as_str() { "unverified" => DomainState::Unverified, "active" => DomainState::Active, "disabled" => DomainState::Disabled, _ => return Err(RenderError::Invalid("state")) };
+            let state = match domain.state.as_str() { "unverified" => DomainState::Unverified, "active" => DomainState::Active, "disabled" => DomainState::Disabled, "closed" => DomainState::Closed, _ => return Err(RenderError::Invalid("state")) };
             domains.push(HostedDomain { domain: Domain::parse(&domain.domain).map_err(invalid)?, state, dkim: domain.dkim.map(|key| KeyReference::parse(&key).map_err(invalid)).transpose()? });
         }
         for mailbox in organization.mailboxes {
@@ -95,7 +95,7 @@ fn sieve_tokens(script: &str) -> (String, Vec<String>) {
 #[test]
 fn every_fixture_renders_to_its_expected_tree() {
     let names = names();
-    assert_eq!(names, ["address-reused", "empty", "hosted-name", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
+    assert_eq!(names, ["address-reused", "empty", "hosted-name", "moving", "postmaster-mailbox", "states", "two-organizations"], "the fixtures");
     // MAIL_RENDER_FIXTURES=write replaces the expected trees (tools/engine-render-fixtures.sh). Otherwise they are compared.
     let write = std::env::var("MAIL_RENDER_FIXTURES").is_ok_and(|mode| mode == "write");
     for name in names {
@@ -124,9 +124,11 @@ fn every_fixture_renders_to_its_expected_tree() {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+/// `sender` is an address, written as `From: <sender>`. `header` is the text of the From header itself, for what a sender
+/// can write there that is no address, and Mail's answer is then for the authors its own reader finds in it (`mime`).
 /// `right` and `disposition` are the disposition of a difference against PRD 0067 B-1: which side is right, and why
 /// the difference stands. Every one is provisional until the owner has answered.
-struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String>, right: Option<String>, disposition: Option<String> }
+struct MatchCase { entry: String, #[serde(default)] sender: String, header: Option<String>, engine: Option<String>, why: Option<String>, right: Option<String>, disposition: Option<String> }
 
 /// The match table of blocked senders (tests/engine/render-fixtures/blocked-matching): for every case of cases.json,
 /// what Mail's own matching (src/blocking.rs) answers, and the script the renderer writes for a mailbox whose own list
@@ -140,7 +142,12 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
     let (mut files, mut entries, mut table, mut differences) = (BTreeMap::new(), Vec::new(), String::new(), Vec::new());
     for (number, case) in cases.iter().enumerate() {
         let stored = crate::blocking::entry(&case.entry).unwrap_or_else(|| panic!("{:?} is no entry", case.entry));
-        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([case.sender.as_str()]).is_empty();
+        let from = case.header.clone().unwrap_or_else(|| format!("<{}>", case.sender));
+        let senders = match &case.header {
+            Some(header) => crate::mime::senders(format!("From: {header}\r\n\r\n").as_bytes()),
+            None => vec![case.sender.clone()],
+        };
+        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking(senders.iter().map(String::as_str)).is_empty();
         let script = entries.iter().position(|known| *known == stored).unwrap_or_else(|| {
             let mut settings = fixture("two-organizations");
             settings.blocked.clear();
@@ -169,9 +176,10 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
             assert!(disposition.starts_with("Provisional, awaiting the owner. ") && disposition.len() > 80, "case {number}: the disposition");
         }
         if let Some(difference) = &case.engine { differences.push((number, difference.as_str())) }
-        assert!(!case.sender.chars().any(|c| c.is_control()), "case {number}");
+        // A header is folded only where a header can be: its next line begins with white space.
+        assert!(!from.replace("\n ", "").chars().any(|c| c.is_control() && c != '\t'), "case {number}");
         table.push_str(&format!("{number:03} {script:03} {} {}\n", if blocks { "blocks" } else { "passes" }, if files_it { "junk" } else { "inbox" }));
-        files.insert(format!("messages/{number:03}.eml"), format!("From: <{}>\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n", case.sender).into_bytes());
+        files.insert(format!("messages/{number:03}.eml"), format!("From: {from}\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n").into_bytes());
     }
     files.insert("table.txt".to_owned(), table.into_bytes());
     // Every difference is one PRD 0093 lists (Order, step 8, "Reviewed"): the store files more than Mail, or misses.
@@ -195,7 +203,7 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
 }
 /// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
 const MATCH_MISSES: usize = 3;
-const MATCH_FILES: usize = 5;
+const MATCH_FILES: usize = 46;
 
 #[test]
 fn the_same_values_give_the_same_bytes_in_any_order() {
@@ -499,6 +507,18 @@ noah@second.test 0b000000-0000-4000-8000-000000000001@mailbox.invalid\nolivia@ex
     let filter = text(&rendered, "rspamd/rspamd.conf");
     assert!(filter.contains("\"example.test\" {") && !filter.contains("second.test"), "only a domain with a key is signed for");
 
+    // A closed domain: as a disabled one, and what waits in the queue for its mailboxes and from its members stays there.
+    let (open, moving) = (render(&fixture("two-organizations")).unwrap(), render(&fixture("moving")).unwrap());
+    let changed: Vec<&str> = moving.files().iter().filter(|(path, bytes)| open.files().get(*path) != Some(*bytes)).map(|(path, _)| path.as_str()).collect();
+    assert_eq!(changed, ["dovecot/closed", "dovecot/passwd", "postfix/held_recipients", "postfix/own_addresses", "postfix/sender_logins", "postfix/sender_routes"]);
+    let noah = "0b000000-0000-4000-8000-000000000001";
+    assert_eq!(text(&moving, "dovecot/closed"), format!("{noah}\n"));
+    assert_eq!(text(&moving, "dovecot/users"), text(&open, "dovecot/users"), "the store still knows a mailbox that is copied");
+    assert!(!text(&moving, "dovecot/passwd").contains("@second.test:") && text(&moving, "dovecot/passwd").contains("@example.test:"));
+    assert_eq!(text(&moving, "postfix/sender_routes"), text(&open, "postfix/sender_routes").replace(&format!("{noah}@sender.mailbox.invalid DUNNO"), &format!("{noah}@sender.mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved")));
+    assert!(text(&moving, "postfix/own_addresses").contains(&format!("{noah}@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved\n")));
+    assert!(text(&moving, "postfix/held_recipients").contains("second.test 450 4.2.1 Mail for this domain is deferred\n"));
+
     let rendered = render(&fixture("states")).unwrap();
     // An unverified domain is not hosted, whatever is below it. A disabled domain is deferred as a whole.
     assert_eq!(text(&rendered, "postfix/virtual_domains"), "example.test hosted\nhosted.second.test hosted\n");
@@ -550,7 +570,11 @@ fn a_message_is_bound_to_the_mailbox_it_was_taken_for_and_the_internal_form_is_c
         let mut senders: Vec<String> = aliases.iter().map(|(address, internal)| format!("{} {address}\n", sender(internal))).collect();
         senders.sort();
         assert_eq!(text(&rendered, "postfix/internal_senders"), senders.concat(), "{name}");
-        let mut routes: Vec<String> = aliases.iter().map(|(_, internal)| format!("{} DUNNO\n", sender(internal))).collect();
+        let mut routes: Vec<String> = aliases.iter().map(|(address, internal)| {
+            // The members of a closed domain: what they submitted waits, as what waits for them does.
+            let closed = name == "moving" && address.ends_with("@second.test");
+            format!("{} {}\n", sender(internal), if closed { "retry:4.2.1 mail of this domain waits while the domain is moved" } else { "DUNNO" })
+        }).collect();
         routes.sort();
         assert_eq!(text(&rendered, "postfix/sender_routes"), format!("{}@sender.mailbox.invalid error:5.1.8 the mailbox that sent this message no longer exists\n", routes.concat()), "{name}");
         let users = text(&rendered, "dovecot/users");
@@ -667,6 +691,8 @@ fn nothing_is_addressed_to_the_server_itself() {
         let hosted: Vec<&str> = [text(&rendered, "postfix/virtual_domains"), text(&rendered, "postfix/virtual_mailboxes"), text(&rendered, "postfix/virtual_aliases")].iter().flat_map(|table| table.lines()).map(|line| line.split(' ').next().unwrap()).collect();
         for line in text(&rendered, "postfix/own_addresses").lines() {
             let (key, to) = line.split_once(' ').unwrap();
+            // The mail of a closed domain waits: the one use of this table for a mailbox, seen above.
+            if to == postfix::MOVING { assert!(name == "moving" && key == "0b000000-0000-4000-8000-000000000001@mailbox.invalid", "{line}"); continue }
             assert!(to == refused && !key.contains('@') || to == discarded && (key.starts_with("postmaster@") || key == "discarded@mailbox.invalid"), "{name}: {line}");
             // Postfix does not ask this table for an address of a hosted domain, so a line for one would be dead.
             assert!(!hosted.contains(&key) && !hosted.contains(&key.rsplit('@').next().unwrap()), "{name}: {key} is hosted");
@@ -742,8 +768,36 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         // Nothing is refused or delayed by score: the one action marks the message.
         let actions: Vec<&str> = filter.lines().skip_while(|line| *line != "actions {").skip(1).take_while(|line| *line != "}").collect();
         assert!(actions.len() == 1 && actions[0].starts_with("  add_header = "), "{name}: {actions:?}");
+        // The one refusal is of a member's own message with another address in its From field, once for each mailbox.
+        let mailboxes = text(&rendered, "postfix/virtual_mailboxes").lines().count();
+        assert_eq!((filter.matches("reject = 0;").count(), filter.matches("reject =").count(), filter.matches("  \"fp-from-").count()), (mailboxes, mailboxes, mailboxes), "{name}");
         assert_eq!(filter.matches("allow_file_and_shm_inputs = false;").count(), 2, "{name}");
     }
+}
+
+/// The one content rule is the contract's spam pattern, letter for letter, and spam at every sensitivity.
+#[test]
+fn the_test_patterns_rule_is_the_contracts_pattern_and_nothing_else() {
+    let exact: String = crate::engine::double::SPAM_PATTERN.chars().map(|c| if matches!(c, '*' | '.') { format!("[{c}]") } else { c.to_string() }).collect();
+    assert!(crate::engine::double::SPAM_PATTERN.chars().all(|c| c.is_ascii_alphanumeric() || "*.-".contains(c)));
+    assert_eq!(rspamd::TEST_RULE, format!("regexp {{\n  \"FP_TEST_PATTERN\" {{\n    re = \"/{exact}/{{mime}}\";\n    score = {};\n  }}\n}}\n", rspamd::threshold(Sensitivity::Low)));
+    assert_eq!(rspamd::TEST_RULE.lines().collect::<Vec<_>>(), crate::engine::a::allowed::TEST_RULE);
+}
+
+/// The rule on the From field: the renderer and the reader of a revision hold the same text, what stands for a pattern
+/// in an address is written out, and a credential that comes or goes does not change the filter's part.
+#[test]
+fn the_rule_on_the_from_field_is_one_for_each_mailbox_whatever_its_credential() {
+    for address in ["olivia@example.test", "o.livia+x_y-z@mail-1.example.test"] {
+        assert_eq!(rspamd::from_rule("an-id", address).lines().collect::<Vec<_>>(), crate::engine::a::allowed::from_rule("an-id", address), "{address}");
+    }
+    assert!(rspamd::from_rule("an-id", "a.b+c@d.test").contains(r#"user = "/^a[.]b[+]c@d[.]test$/i";"#));
+    let mut settings = fixture("two-organizations");
+    let before = render(&settings).unwrap();
+    for organization in &mut settings.organizations { for mailbox in &mut organization.mailboxes { mailbox.credential = None } }
+    let after = render(&settings).unwrap();
+    assert_ne!(before.hash_of(Program::Postfix), after.hash_of(Program::Postfix));
+    assert_eq!(before.hash_of(Program::Rspamd), after.hash_of(Program::Rspamd), "a credential changes the filter's part");
 }
 
 #[test]
@@ -788,11 +842,13 @@ fn the_filter_counts_only_mails_own_scores_for_spf_dkim_and_dmarc() {
         assert_eq!(filter.matches("group \"").count(), 1, "{name}");
         assert!(filter.contains("group \"policies\" {\n  symbols {\n"), "{name}");
         // The checks that are on, and nothing that sends a report or loads the program's bundled rules.
-        assert!(filter.contains("  filters = \"dkim\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        assert!(filter.contains("  filters = \"dkim,regexp\";\n  gtube_patterns = \"disable\";\n") && filter.contains("spf {\n  enabled = true;\n}\n") && filter.contains("dmarc {\n  reporting {\n    enabled = false;\n  }\n  symbols {\n    dnsfail = \"ARC_DNSFAIL\";\n  }\n}\n"), "{name}");
+        // One content rule, the test pattern's, and the module that runs it is named nowhere else.
+        assert_eq!((filter.matches(rspamd::TEST_RULE).count(), filter.matches("regexp").count(), filter.matches("    re = ").count(), filter.matches("score = ").count()), (1, 2, 1, 1), "{name}");
         // The DMARC check's undecided result is the one result that is renamed, and no check that owns that name is on.
         assert_eq!(filter.matches("\"ARC_").count(), 2, "{name}");
         assert!(!filter.contains("\narc {"), "{name}");
-        for absent in ["lua", "RULESDIR", "regexp", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
+        for absent in ["lua", "RULESDIR", "rbl", "fuzzy", "gpt", "url_redirector", "external_services", "history", "multimap", "redis", "unknown_weight"] { assert!(!filter.contains(absent), "{name}: {absent}") }
         // A lookup the resolver does not answer defers the message: the filter gives up before the program would take
         // the lookup as failed (five seconds, its packaged value, which the template leaves alone) and answers with a
         // temporary error. Neither of the program's two lookup timings is set, here or under their older names.
@@ -866,12 +922,28 @@ fn the_store_runs_without_a_capability_by_starting_three_services_through_the_lo
 #[test]
 #[ignore = "writes a revision directory for the Engine A harness; needs MAIL_RENDER_OUT"]
 fn write_a_fixture_revision() {
-    use std::os::unix::fs::PermissionsExt;
     let out = PathBuf::from(std::env::var("MAIL_RENDER_OUT").expect("MAIL_RENDER_OUT names the directory to write"));
     let name = std::env::var("MAIL_RENDER_FIXTURE").unwrap_or_else(|_| "two-organizations".to_owned());
     assert!(names().contains(&name), "{name} is not a settings fixture");
     assert!(!out.exists() || fs::read_dir(&out).expect("a directory").next().is_none(), "{} is not empty", out.display());
-    let rendered = render(&fixture(&name)).expect("the fixture renders");
+    write_tree(&render(&fixture(&name)).expect("the fixture renders"), &out);
+    println!("WROTE {name} to {}", out.display());
+}
+
+/// Not a check: the entry point tests/engine-a/provider.py uses while Mail's service suite runs with Engine A as the
+/// provider (PRD 0093, E-11). The settings come from a file in the form of a fixture's settings.json.
+///   MAIL_RENDER_SETTINGS=FILE MAIL_RENDER_OUT=DIRECTORY
+#[test]
+#[ignore = "writes a revision directory for the service suite with Engine A; needs MAIL_RENDER_SETTINGS and MAIL_RENDER_OUT"]
+fn write_a_settings_revision() {
+    let named = |name: &str| PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set")));
+    let settings = typed(serde_json::from_slice(&fs::read(named("MAIL_RENDER_SETTINGS")).expect("the settings file")).expect("settings")).expect("typed settings");
+    write_tree(&render(&settings).expect("the settings render"), &named("MAIL_RENDER_OUT"));
+}
+
+/// A revision as a directory, with the modes of `staging` and its hash beside it.
+fn write_tree(rendered: &Revision, out: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("a mode is set");
     for program in Program::ALL {
         for (path, bytes) in rendered.of(program) {
@@ -880,12 +952,15 @@ fn write_a_fixture_revision() {
             fs::write(&file, bytes).expect("a file is written");
             mode(&file, staging::file_mode(program));
             let mut directory = file.parent();
-            while let Some(found) = directory.filter(|found| found.starts_with(&out) && *found != out) {
+            while let Some(found) = directory.filter(|found| found.starts_with(out) && *found != out) {
                 mode(found, staging::DIRECTORY_MODE);
                 directory = found.parent();
             }
         }
     }
     fs::write(out.join("revision.sha256"), format!("{}\n", rendered.hash())).expect("the hash is written");
-    println!("WROTE {name} revision {} to {}", rendered.hash(), out.display());
 }
+
+/// The agents build the name of a mailbox in the store from this domain (`wire`), which is compiled into both.
+#[test]
+fn the_agents_and_the_renderer_name_mailboxes_the_same_way() { assert_eq!(INTERNAL_DOMAIN, crate::engine::a::wire::INTERNAL_DOMAIN); }

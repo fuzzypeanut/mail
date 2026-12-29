@@ -42,6 +42,9 @@ pub struct Binding {
     /// For the live cases only: how long a switch waits after it began (the revision before is renewed no more) and
     /// before the first program is asked, to see what a rollout does that then reaches only some programs. Zero otherwise.
     pub(super) pause: std::sync::Mutex<Duration>,
+    /// The number Mail's tables had when what is rendered now was read from them (`hosting_fence`). An agent that was
+    /// given a newer one takes no revision that carries this one.
+    fence: std::sync::atomic::AtomicU64,
 }
 impl Drop for Binding { fn drop(&mut self) { self.lease.stop() } }
 
@@ -84,6 +87,28 @@ impl Link {
     }
 }
 
+impl Link {
+    /// A request whose answer is followed by pieces in both directions (`wire::Piece`): the connection, after an
+    /// answer that is no refusal.
+    async fn converse(&self, program: Program, request: &Request) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+        let begun = async {
+            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
+            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
+            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
+            stream.flush().await.ok()?;
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).await.ok()?;
+            let mut document = vec![0; wire::framed(length)?];
+            stream.read_exact(&mut document).await.ok()?;
+            let answer: Answer = serde_json::from_slice(&document).ok()?;
+            if let Some(why) = answer.refused { eprintln!("engine a: the agent of {} refused a copy: {why:?}", program.directory()) }
+            (answer.state.protocol == wire::PROTOCOL && answer.state.program == program.directory() && answer.refused.is_none()).then_some(stream)
+        };
+        tokio::time::timeout(Duration::from_secs(60), begun).await.ok().flatten()
+    }
+}
+
 fn roots(path: &Path) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_file_iter(path)? { roots.add(certificate?)?; }
@@ -112,7 +137,7 @@ impl Binding {
         let link = Link { transport: deployment.transport.as_str().to_owned(), store: deployment.store.as_str().to_owned(), filter: deployment.filter.as_str().to_owned(), control: Arc::new(control),
             #[cfg(test)]
             stand_in: None };
-        Ok(Binding { deployment, link: Arc::new(link), mail: Arc::new(mail), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO) })
+        Ok(Binding { deployment, link: Arc::new(link), mail: Arc::new(mail), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO), fence: Default::default() })
     }
 
     /// For tests without an engine: a binding whose agents are stand-ins. No certificate is read and nothing is contacted.
@@ -124,7 +149,18 @@ impl Binding {
         let nobody = || Arc::new(ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("the protocol versions")
             .with_root_certificates(RootCertStore::empty()).with_no_client_auth());
         let link = Link { transport: "postfix".into(), store: "dovecot".into(), filter: "rspamd".into(), control: nobody(), stand_in: Some(agents) };
-        Binding { deployment, link: Arc::new(link), mail: nobody(), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO) }
+        Binding { deployment, link: Arc::new(link), mail: nobody(), lease: Lease::new(), pause: std::sync::Mutex::new(Duration::ZERO), fence: Default::default() }
+    }
+
+    pub fn fence(&self) -> u64 { self.fence.load(std::sync::atomic::Ordering::SeqCst) }
+    /// From here on every revision carries this number. Every agent is given it: `false`, one has a newer one or did
+    /// not answer, and nothing that carries this one may be relied on.
+    pub async fn fenced(&self, fence: u64) -> bool {
+        self.fence.store(fence, std::sync::atomic::Ordering::SeqCst);
+        let request = &Request::Fence { fence };
+        let ask = |program| async move { let answer = self.ask(program, request, Duration::from_secs(20)).await; answer.is_some_and(|answer| answer.refused.is_none() && answer.state.fence == fence) };
+        let (transport, store, filter) = tokio::join!(ask(Program::Postfix), ask(Program::Dovecot), ask(Program::Rspamd));
+        transport && store && filter
     }
 
     pub fn host(&self, program: Program) -> &str {
@@ -133,6 +169,8 @@ impl Binding {
 
     /// One request to one agent. None: the agent was not reached, or what came back is not an answer of that agent.
     pub async fn ask(&self, program: Program, request: &Request, wait: Duration) -> Option<Answer> { self.link.ask(program, request, wait, None).await }
+
+    pub(super) async fn converse(&self, program: Program, request: &Request) -> Option<tokio_rustls::client::TlsStream<TcpStream>> { self.link.converse(program, request).await }
 
     /// What each agent reports, in the order transport, store, filter.
     pub async fn reports(&self) -> [Option<State>; 3] {
@@ -144,9 +182,9 @@ impl Binding {
     pub(super) async fn stage(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> bool { self.stage_asked(program, number, hash, revision).await == Some(None) }
     /// What the agent answered to the staging: `None` if it was not reached, `Some(None)` if it holds the revision,
     /// `Some(Some(why))` if it refused it.
-    async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
+    pub(super) async fn stage_asked(&self, program: Program, number: u64, hash: &str, revision: &Revision) -> Option<Option<wire::Why>> {
         let files = revision.of(program).map(|(path, bytes)| wire::File { path: path.to_owned(), content: STANDARD.encode(bytes) }).collect();
-        let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files };
+        let request = Request::Stage { revision: number, hash: hash.to_owned(), part: revision.hash_of(program), files, fence: self.fence() };
         self.ask(program, &request, Duration::from_secs(120)).await.map(|answer| answer.refused)
     }
 
@@ -187,13 +225,15 @@ impl Binding {
     /// Takes up a revision that was left pending: it is staged again wherever it is not there whole (an agent that was
     /// stopped while it wrote it, a volume that was replaced), which changes nothing where it is, and then switched
     /// wherever it is not in force. Nothing is discarded: a program may run it already.
-    pub async fn resume(&self, number: u64, revision: &Revision) -> Applied {
+    pub async fn resume(&self, number: u64, revision: &Revision) -> Applied { self.resume_as(number, revision, false).await }
+    /// `clears`: as for `switch_as`.
+    pub async fn resume_as(&self, number: u64, revision: &Revision, clears: bool) -> Applied {
         let hash = revision.hash();
         if !allowed::outside(revision).is_empty() { return Applied::Pending }
         let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
             self.stage(Program::Rspamd, number, &hash, revision));
         if !(transport && store && filter) { return Applied::Pending }
-        self.switch(number, &hash, false).await
+        self.switch_as(number, &hash, false, clears).await
     }
 
     /// Switches the programs that do not run a staged revision yet. `untouched`: no program was asked to switch to
@@ -201,18 +241,34 @@ impl Binding {
     pub async fn switch(&self, number: u64, hash: &str, untouched: bool) -> Applied { self.switch_as(number, hash, untouched, false).await }
 
     /// `clears`: the revision carries every withdrawal of access that is owed. Any other is not switched to while one is.
+    /// A program takes a switch and has no lease left when its agent was held up for longer than one (a disk that
+    /// answers late, a loaded host). Nothing is wrong with the revision then, and every agent answers: the programs
+    /// are asked once more, at once, and not only when Mail next looks (`EngineA::keeping`). Once: a host that is
+    /// that slow twice in a row is left pending, as any rollout that stopped half-way. An agent that did not answer,
+    /// or refused for another reason, is not asked again here.
     pub async fn switch_as(&self, number: u64, hash: &str, untouched: bool, clears: bool) -> Applied {
-        if self.lease.pass(clears).is_none() { return Applied::Withheld }
-        let request = Request::Switch { revision: number, hash: hash.to_owned() };
+        match self.switching(number, hash, untouched, clears).await {
+            Switched::Done(applied) => applied,
+            Switched::Late => {
+                eprintln!("engine a: revision {number} is in place and a program's lease ran out during the switch; the switch is asked once more");
+                match self.switching(number, hash, false, clears).await { Switched::Done(applied) => applied, Switched::Late => Applied::Pending }
+            }
+        }
+    }
+
+    async fn switching(&self, number: u64, hash: &str, untouched: bool, clears: bool) -> Switched {
+        use Switched::Done;
+        if self.lease.pass(clears).is_none() { return Done(Applied::Withheld) }
+        let request = Request::Switch { revision: number, hash: hash.to_owned(), fence: self.fence() };
         // Nobody is asked to switch unless every agent answers now and holds the revision. A rollout that could only
         // reach some programs is not begun, and one that stopped half-way is not taken up for the programs that can
         // be reached alone: each such attempt would let them run, under the lease a switch gives, beside one that can not.
         let reports = self.reports().await;
         let holds = |state: &State| state.current.iter().chain(&state.staged).any(|named| named.revision == number && named.hash == hash);
         if !reports.iter().all(|state| state.as_ref().is_some_and(holds)) {
-            if !untouched { return Applied::Pending }
+            if !untouched { return Done(Applied::Pending) }
             self.discard(number, hash).await;
-            return Applied::Refused
+            return Done(Applied::Refused)
         }
         // What every agent reports before anything is asked to switch: a refusal of the first program counts as
         // "nothing changed" only against this.
@@ -222,7 +278,7 @@ impl Binding {
         // all three run the new revision.
         tokio::join!(self.lease.renew(&self.link, Program::Postfix), self.lease.renew(&self.link, Program::Dovecot), self.lease.renew(&self.link, Program::Rspamd));
         let renewed = self.lease.suspend();
-        let Some(generation) = self.lease.pass(clears) else { return Applied::Pending };
+        let Some(generation) = self.lease.pass(clears) else { return Done(Applied::Pending) };
         let still = || self.lease.still(generation);
         let began = tokio::time::Instant::now();
         while began.elapsed() < *self.pause.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) { tokio::time::sleep(Duration::from_millis(20)).await; }
@@ -233,16 +289,21 @@ impl Binding {
                     self.discard(number, hash).await;
                     // Nothing changed anywhere: the revision before is in force as it was, and is renewed again.
                     if let Some((revision, hash)) = renewed { self.grant(revision, &hash) }
-                    return Applied::Refused
+                    return Done(Applied::Refused)
                 }
-                _ => return Applied::Pending,
+                Some(answer) if late(&answer, number, hash) => return Switched::Late,
+                _ => return Done(Applied::Pending),
             }
         }
-        if self.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) {
+        let reports = self.reports().await;
+        if reports.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) {
             // Renewed only while nothing is owed (`Lease::renewable`), whatever happened meanwhile.
             self.grant(number, hash);
-            Applied::Active
-        } else { Applied::Pending }
+            Done(Applied::Active)
+        } else if reports.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash) || stopped(state, number, hash))) {
+            // Every program took it, and one that took it first was stopped while the others were asked.
+            Switched::Late
+        } else { Done(Applied::Pending) }
     }
 
     /// All three programs run this revision: Mail renews it, in loops that start with the first one.
@@ -250,6 +311,19 @@ impl Binding {
         self.lease.grant(number, hash);
         self.lease.keep(&self.link);
     }
+}
+
+/// What one round of a switch came to.
+enum Switched { Done(Applied), Late }
+
+/// The program is stopped with this revision in force and whole: what an agent reports when the lease ran out.
+fn stopped(state: &State, number: u64, hash: &str) -> bool {
+    !state.running && state.intact && state.current.as_ref().is_some_and(|current| current.revision == number && current.hash == hash)
+}
+/// Whether an agent's answer to a switch says that only time was short: it took the revision and its program is
+/// stopped, or the switch reached it when the lease it brings was over and it moved nothing (`Why::NotInForce`).
+fn late(answer: &Answer, number: u64, hash: &str) -> bool {
+    match answer.refused { None => stopped(&answer.state, number, hash), Some(why) => why == wire::Why::NotInForce }
 }
 
 /// Where a program's report is in `Binding::reports`: transport, store, filter.
@@ -325,9 +399,9 @@ mod tests {
 
     fn named(revision: u64) -> Named { Named { revision, hash: format!("{revision:064x}"), part: format!("{:064x}", revision + 100) } }
     fn state(loaded: Option<u64>, current: Option<u64>, running: bool, intact: bool) -> State {
-        State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0 }
+        State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0, fence: 0 }
     }
-    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, state, sessions: None, sign_in: None, queued: None } }
+    fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, ..Answer::of(state) } }
 
     /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
     #[test]
@@ -338,7 +412,7 @@ mod tests {
         // An agent that was not reached, alone or beside a checker's refusal.
         for unknown in [[None, held, held], [held, None, held], [None, None, None], [checker, None, held], [None, checker, checker]] { assert_eq!(staged_by(unknown), Staged::Not, "{unknown:?}") }
         // Every other refusal of an agent, alone or beside a checker's refusal: the volume, the hash, the request.
-        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Failed] {
+        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Fenced, Why::NotNoted, Why::Busy, Why::Failed] {
             assert_eq!(staged_by([Some(Some(why)), held, held]), Staged::Not, "{why:?}");
             assert_eq!(staged_by([checker, Some(Some(why)), held]), Staged::Not, "{why:?} beside a checker's refusal");
         }

@@ -333,7 +333,14 @@ class Host(http.server.BaseHTTPRequestHandler):
             # TEST FIXTURE ONLY: Bob sends Alice a new message through the test mail server's real SMTP.
             length = int(self.headers.get("Content-Length") or 0)
             request = json.loads(self.rfile.read(length))
-            if request.get("from"):
+            if request.get("folder"):
+                # Filed by the server itself in the named folder, as a server's spam filter does (PRD 0093 E-12).
+                connection = mail.imap_login("alice")
+                connection.create(request["folder"])
+                status, detail = connection.append(request["folder"], None, None, mail.message(request["subject"], body=request["body"]).as_bytes())
+                assert status == "OK", detail
+                connection.logout()
+            elif request.get("from"):
                 # With the given From fields, whatever the envelope says (PRD 0067: a block matches the address shown in From).
                 mail.submit_raw(mail.raw_message(request["subject"], request["from"], body=request["body"]), "alice@example.test")
             else:

@@ -62,6 +62,19 @@ pub(super) fn sieve_string(value: &str) -> Result<String, RenderError> {
 
 /// The full stops other than the ASCII one that IDNA reads as a full stop.
 const MAPPED_STOPS: [&str; 3] = ["\u{3002}", "\u{ff0e}", "\u{ff61}"];
+/// White space outside ASCII, which the store leaves where it is (it takes the ASCII kind out). A domain with one of them is compared with no entry.
+const UNREAD: [&str; 18] = ["\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}",
+    "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}"];
+/// Every printable ASCII sign that is in no domain a sender can have, the underscore and the hyphen left out.
+const NO_DOMAIN: &str = " !\"#$%&'()*+,/:;<=>?@[]^`{|}~";
+/// A From header that may name more than one author. Some of them the store may not have read: an address it can not
+/// parse beside one it can, or one after the 256th, where the pinned store stops reading (measured 2026-12-28). The
+/// first four hold what stands between two authors; the last is asked only when the header holds no "<".
+const SEVERAL: [&str; 4] = ["*,*", "*;*", "*<*<*", "*>*@*"];
+const TWO_ADDRESSES: &str = "*@*@*";
+/// A backslash after the @ of an address, in a header with brackets and in one without, each as the script writes it.
+/// Mail reads it as an escape and takes it out; the store ends the domain there and finds another one.
+const ESCAPED: [&str; 2] = [r"*<*@*\\\\*", r"*@*\\\\*"];
 /// The most spellings of one name before the @ that are written out one by one. A name with more is written as one
 /// test for each of its letters instead (`Spelled::Places`).
 const SPELLINGS_MOST: usize = 16;
@@ -242,14 +255,17 @@ mod spelled {
 /// it, as Mail's own matching does (`blocking`, PRD 0067 B-1; the table of tests/engine/render-fixtures/blocked-matching
 /// is run against both).
 ///
-/// A From header in which the store finds no address, such as one whose domain ends in the root dot, is compared as
-/// text: it is blocked when it holds an entry's address, or an entry's domain anywhere after an @. One pattern for each
+/// A From header that the store may not have read as Mail does is compared as text. It is one in which the store finds
+/// no address, such as one whose domain ends in the root dot; one with a sign after or in the domain that no domain has;
+/// or one that may name several authors (`SEVERAL`). It is blocked when it holds an entry's address, or an entry's
+/// domain anywhere after an @. One pattern for each
 /// spelling is all a list of the longest entries has room for within the script limit, so the text is not held to
 /// where a name begins or ends. A header
 /// with no address that names no entry is not blocked.
 ///
 /// Where the store leaves a domain unconverted that still holds a mapped full stop, which its conversion would have
-/// replaced had it succeeded, the script can not compare, and a list that is not empty takes the sender as blocked.
+/// replaced had it succeeded, or a sign of `UNREAD`, or where an address holds a
+/// backslash (`ESCAPED`), the script can not compare, and a list that is not empty takes the sender as blocked.
 /// That is the more restrictive reading (PRD 0093 files such mail in Junk and loses nothing).
 fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
     if entries.is_empty() { return Ok(None) }
@@ -291,8 +307,13 @@ fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
     let mut tests: Vec<String> = [("address :is :all \"from\"", &addresses), ("address :is :domain \"from\"", &domains), ("address :matches :domain \"from\"", &below)].into_iter()
         .filter(|(_, strings)| !strings.is_empty()).map(|(test, strings)| format!(" {test} {}", list(strings))).collect();
     tests.extend(placed);
-    tests.push(format!(" allof (exists \"from\", not address :matches :domain \"from\" \"*\", header :matches \"from\" {})", list(&named)));
-    tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.map(|stop| format!("\"{stop}\"")).join(", ")));
+    let signs = NO_DOMAIN.chars().map(|sign| if sign == '"' { r#""\"""#.to_owned() } else { format!("\"{sign}\"") }).collect::<Vec<_>>().join(", ");
+    let several = SEVERAL.map(|pattern| format!("\"{pattern}\"")).join(", ");
+    tests.push(format!(" allof (exists \"from\", anyof (\n  not address :matches :domain \"from\" \"*\",\n  address :contains :domain \"from\" [{signs}],\n  header :matches \"from\" [{several}],
+  allof (header :matches \"from\" [\"{TWO_ADDRESSES}\"], not header :matches \"from\" [\"*<*\"])\n ), header :matches \"from\" {})", list(&named)));
+    tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.iter().chain(&UNREAD).map(|sign| format!("\"{sign}\"")).collect::<Vec<_>>().join(", ")));
+    tests.push(format!(" header :matches \"from\" [\"{}\"]", ESCAPED[0]));
+    tests.push(format!(" allof (header :matches \"from\" [\"{}\"], not header :matches \"from\" [\"*<*\"])", ESCAPED[1]));
     Ok(Some(format!("anyof (\n{}\n)", tests.join(",\n"))))
 }
 
@@ -441,6 +462,11 @@ sieve_script level3-mailbox {{
     users.push_str(&delivered.concat());
     tree.put(Program::Dovecot, "users", users)?;
     tree.put(Program::Dovecot, "passwd", passwd)?;
+    // The mailboxes whose mail the agent of the store may replace with another installation's: those of a closed
+    // domain and no other. The store itself reads no such file.
+    let mut closed: Vec<String> = plan.slots.iter().filter(|slot| slot.closed).map(|slot| format!("{}\n", slot.id.as_hyphenated())).collect();
+    closed.sort_unstable();
+    if !closed.is_empty() { tree.put(Program::Dovecot, "closed", closed.concat())?; }
 
     script(tree, "sieve/server.sieve", format!("{REQUIRE}{}", level(&plan.blocked, KEYWORDS[0])?))?;
     // One file for each domain that has a mailbox, holding the list of the organization that hosts the domain.

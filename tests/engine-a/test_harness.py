@@ -3,11 +3,12 @@ signer the peer uses, the reading of a revision directory and of the filter's lo
 and judgement (E-20: a published port fails it). Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
 usage: python -I -B test_harness.py
 """
-import base64, contextlib, io, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, unittest
+import base64, contextlib, http.client, http.server, io, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, types, unittest
+from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools/engine"))
-import definitions, dkim, dns, reach, revise, tool
+import definitions, dkim, dns, provider, reach, revise, tool
 
 ZONE = {"zones": ["example.test", "peer.test", "unreachable.test"], "failing": ["unreachable.test"], "records": {
     "unreachable.test": {"TXT": ["v=spf1 -all"]},
@@ -146,6 +147,28 @@ class Revision(unittest.TestCase):
                 self.plan(plant=plant)
             self.assertIn("holds key material", str(refused.exception), plant)
 
+    def test_a_secret_in_a_log_is_found_and_not_repeated(self):
+        import base64
+        work = pathlib.Path(tempfile.mkdtemp())
+        (work / "logs").mkdir(); (work / "secrets").mkdir()
+        (work / "accounts.txt").write_text("# a comment\nolivia@example.test synthetic-credential-olivia org-first\n")
+        body = [base64.b64encode(bytes([n]) * 48).decode() for n in range(3)]
+        (work / "secrets/key.pem").write_text("-----BEGIN PRIVATE KEY-----\n" + "\n".join(body) + "\n-----END PRIVATE KEY-----\n")
+        def search(line):
+            (work / "logs/store.log").write_text(line + "\n")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+                tool.leaks(work / "logs", work / "accounts.txt", work / "secrets")
+            return said.getvalue()
+        good = "imap-login: Login: user=<olivia@example.test>, method=PLAIN, a synthetic body, synthetic-e8-whole"
+        search(good)
+        signed_in = base64.b64encode(b"\0olivia@example.test\0synthetic-credential-olivia").decode()
+        for number, planted in enumerate(("pass=synthetic-credential-olivia", "AUTH PLAIN " + signed_in, "x" + base64.b64encode(b"ab synthetic-credential-noah").decode(), "x" + base64.b64encode(b"a synthetic-credential-noah").decode(),
+                                          "secret synthetic-e8-whole-credential", "synthetic-wrong-guess", "{ARGON2ID}$argon2id$v=19$m=65536", "-----BEGIN PRIVATE KEY-----", body[1], None, "nobody named")):
+            with self.assertRaises(SystemExit, msg=planted) as refused:
+                search("" if planted is None else planted if planted == "nobody named" else good + " " + planted)
+            self.assertIn("places in the logs", str(refused.exception), number)
+            self.assertNotIn("olivia", str(refused.exception))
+
     def test_the_verdict_of_the_filter_is_read_from_its_log(self):
         line = ("2026-12-25 12:00:00 #1(normal) <abc123>; task; rspamd_task_write_log: id: <smoke-x@peer.test>, qid: <Q1>, ip: 192.0.2.25, "
                 "from: <a@forged.test>, (default: F (add header): [11.00/6.00] [DMARC_POLICY_REJECT(8.00){forged.test;reject;},R_SPF_FAIL(3.00){-all;},R_DKIM_NA(0.00){}]), len: 1\n")
@@ -234,7 +257,7 @@ class Agents:
     a discard, a switch and a renewal, as far as revise.py reads them. No timing: a lease is there or it is not."""
 
     def __init__(self, parts, name):
-        self.state = {program: {"protocol": 3, "program": program, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
+        self.state = {program: {"protocol": 5, "program": program, "fence": 0, "running": True, "leased": True, "intact": True, "reads": 1, "lapses": 0, "staged": [],
                                 "current": {"revision": 0, "hash": name, "part": revise.digest(parts[program])}} for program in revise.PROGRAMS}
         for state in self.state.values():
             state["loaded"] = dict(state["current"])
@@ -455,6 +478,10 @@ class Isolation(unittest.TestCase):
         for name in ("dovecot", "rspamd", "1.0.0.10.in-addr.arpa", "1.1.168.192.in-addr.arpa", "25.2.0.192.in-addr.arpa.example.test",
                      "x.25.2.0.192.in-addr.arpa", "example.test", "leak-probe.invalid", "7.100.51.198.in-addr.arpa"):
             self.assertFalse(tool.REVERSE.match(name), name)
+        # A second installation counts its own network's names apart and no others.
+        self.assertTrue(tool.REVERSE_SECOND.match("7.100.51.198.in-addr.arpa"))
+        for name in ("25.2.0.192.in-addr.arpa", "5.0.42.10.in-addr.arpa", "7.100.51.198.in-addr.arpa.example.test", "x.7.100.51.198.in-addr.arpa"):
+            self.assertFalse(tool.REVERSE_SECOND.match(name), name)
 
 
 class Reach(unittest.TestCase):
@@ -624,6 +651,61 @@ echo passed""" % (docker, probe)
                 with self.subTest(docker=docker, probe=probe):
                     code, said = self.ends(docker, "closed_to 'it was reached' " + probe)
                     self.assertEqual((code, said), (7, "FAIL not shown, the probe gave no answer from inside the pod: it was reached"))
+
+
+class Provider(unittest.TestCase):
+    """Engine A as the provider of the service suite (provider.py): a switch that did not reach every program."""
+    def engine(self, refuses):
+        engine = provider.Engine.__new__(provider.Engine)
+        asked = []
+        def ask(program, request):
+            asked.append((program, request["verb"], request["revision"]))
+            if (program, request["verb"]) == refuses.get("at"): return refuses["answer"]
+            if refuses.get("raises") == (program, request["verb"]): raise ConnectionError("the agent went away")
+            return {"refused": None, "state": {"current": {"hash": request["hash"]}}}
+        engine.revise = types.SimpleNamespace(read=lambda directory: {program: [("file", b"")] for program in provider.PROGRAMS}, whole=lambda parts: "whole", digest=lambda part: "part",
+                                              said=lambda answer: "done" if answer and not answer["refused"] else "refused")
+        engine.link, engine.work, engine.number, engine.lock, engine.secrets, engine.torn = types.SimpleNamespace(ask=ask), pathlib.Path("/tmp"), 0, threading.Lock(), {}, None
+        engine.settings = {"organizations": [{"domains": [{"domain": "example.test"}], "mailboxes": []}]}
+        return engine, asked
+
+    def asks(self, engine, method, path, body=None):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), provider.interface(engine))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            connection.request(method, path, json.dumps(body) if body else None)
+            answer = connection.getresponse()
+            return answer.status, json.loads(answer.read())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_switch_that_did_not_reach_every_program_ends_the_run(self):
+        grace = {"email": "grace@example.test", "login": "grace@example.test", "password": "synthetic"}
+        second = provider.PROGRAMS[1]
+        with mock.patch.object(provider, "render"), mock.patch.object(provider, "credential", return_value="hash"), contextlib.redirect_stdout(io.StringIO()):
+            for refuses in ({"at": (second, "switch"), "answer": {"refused": "failed", "state": {"current": None}}}, {"at": (second, "switch"), "answer": None},
+                            {"at": (second, "switch"), "answer": {"refused": None, "state": {"current": {"hash": "another"}}}}, {"raises": (second, "switch")}):
+                with self.subTest(refuses=refuses):
+                    engine, asked = self.engine(refuses)
+                    self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 503)
+                    self.assertEqual([a for a in asked if a[1] == "switch"], [(provider.PROGRAMS[0], "switch", 1), (second, "switch", 1)])
+                    refuses.clear()   # the program would answer again, but nobody knows what the first one runs meanwhile
+                    before = list(asked)
+                    for request in (("GET", "/api/user"), ("POST", "/api/user", grace), ("DELETE", "/api/user/grace@example.test")):
+                        status, said = self.asks(engine, *request)
+                        self.assertEqual(status, 503, request)
+                        self.assertIn("do not run one revision", said["message"])
+                    self.assertEqual(asked, before)
+            # A revision that was not staged everywhere was switched nowhere: the settings of before are in force.
+            refuses = {"at": (second, "stage"), "answer": {"refused": "failed", "state": {"current": None}}}
+            engine, asked = self.engine(refuses)
+            self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 503)
+            self.assertEqual(self.asks(engine, "GET", "/api/user"), (200, []))
+            refuses.clear()
+            self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 200)
+            self.assertEqual(self.asks(engine, "GET", "/api/user"), (200, [{"email": "grace@example.test", "login": "grace@example.test"}]))
 
 
 if __name__ == "__main__":

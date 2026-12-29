@@ -7,7 +7,7 @@ adapter says (src/engine/a/wire.rs), one request and one answer for each connect
 nothing. The revisions it sends are the rendered one of the run and two copies of it with one change each ("make"),
 which are no revisions of Mail's renderer and are never in force anywhere but on the test node.
 
-usage: python -I revise.py make BASE OUT comment|refused
+usage: python -I revise.py make BASE OUT comment|refused|second
        python -I revise.py KEYS stage NUMBER DIRECTORY [--refused PROGRAM=WHY] HOST...
        python -I revise.py KEYS switch NUMBER DIRECTORY [--unanswered PROGRAM] HOST...
        python -I revise.py KEYS renew NUMBER DIRECTORY --refused PROGRAM=WHY HOST...
@@ -18,7 +18,8 @@ usage: python -I revise.py make BASE OUT comment|refused
   make     copies BASE to OUT with one change. comment: one comment line more at the end of each program's
            configuration file, so that every program's part is another and every program must read it. refused: the
            one line of the store's configuration that Mail's own live case replaces (mod.rs, CHECKER_REFUSES): a
-           boolean that is no boolean, which the store's checker refuses.
+           boolean that is no boolean, which the store's checker refuses. second: the test network's addresses
+           (192.0.2.0/24) become those of the second installation's network (198.51.100.0/24), and nothing else.
   stage    every agent is asked to check and stage its part. All must take it and report it as staged, with what is
            in force unchanged. With --refused: that program must refuse for that reason and the others take it; the
            revision is then discarded where it was staged, as Mail does, a switch to it is asked of every agent and
@@ -40,6 +41,7 @@ PORT = 2610
 PROGRAMS = ("postfix", "dovecot", "rspamd")
 CONFIGURATION = {"postfix": "main.cf", "dovecot": "dovecot.conf", "rspamd": "rspamd.conf"}
 COMMENT = b"# tests/engine-a/revise.py: one line that sets nothing, so that this file is another\n"
+FIRST, SECOND = b"192.0.2.", b"198.51.100."   # the test networks of the two installations of a move
 REFUSED = ("dovecot", b"auth_allow_cleartext = no\n", b"auth_allow_cleartext = perhaps\n")
 HANDSHAKE, ANSWER, REPORTS_WITHIN, RUNS_WITHIN = 4, 120, 30, 15
 
@@ -90,10 +92,16 @@ def make(base, out, change):
         if data.count(old) != 1:
             fail("%s does not hold the one line this replaces" % path)
         path.write_bytes(data.replace(old, new))
+    elif change == "second":
+        found = [path for path in out.rglob("*") if path.is_file() and FIRST in path.read_bytes()]
+        for path in found:
+            path.write_bytes(path.read_bytes().replace(FIRST, SECOND))
+        if not found:
+            fail("%s names no address of the test network" % base)
     else:
-        fail("make BASE OUT comment|refused")
+        fail("make BASE OUT comment|refused|second")
     before, after = read(base), read(out)
-    if any(digest(before[program]) == digest(after[program]) for program in (PROGRAMS if change == "comment" else REFUSED[:1])):
+    if any(digest(before[program]) == digest(after[program]) for program in {"comment": PROGRAMS, "refused": REFUSED[:1], "second": ("rspamd",)}[change]):
         fail("the change left a part as it was")
     (out / "revision.sha256").write_text(whole(after) + "\n")
     print("MADE %s from %s (%s): revision %s" % (out, base, change, whole(after)))

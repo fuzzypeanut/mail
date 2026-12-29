@@ -264,7 +264,7 @@ mod tests {
     fn a_revision_an_agent_does_not_hold_is_renewed_no_more() {
         let named = |revision: u64, hash: &str| wire::Named { revision, hash: hash.to_owned(), part: "cc".to_owned() };
         let state = |current: Option<wire::Named>, intact: bool, running: bool| wire::State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: None, current, intact,
-            staged: Vec::new(), reads: 0, leased: false, lapses: 0 };
+            staged: Vec::new(), reads: 0, leased: false, lapses: 0, fence: 0 };
         // A replaced volume holds nothing; another revision, or the same number with other content, is not this one;
         // files that are not the staged ones are not this one either.
         assert!(lost(&state(None, false, false), 4, "aa"));

@@ -20,6 +20,8 @@
 #   6. The agents' control link and the lease (control.py, the keeper). Then revisions over that link without Mail's
 #      code (revise.py): one that the store's checker refuses, and six changes of revision with each agent in turn
 #      stopped where it stands and killed (E-7, E-29, at the level of the control link; piece 8c-17).
+#   7. Mail's own code in a pod of the test-only namespace (helm-mail.sh): the live cases of an interrupted revision
+#      (E-7), of a setting probed every 200 ms (E-8), and of a backup and its restore (E-22).
 #
 # How the workloads find each other is the chart's: a fixed cluster address for the store and for the filter, and a
 # host alias for each in the transport's pod. No name of the engine is looked up anywhere, and the chart opens no
@@ -88,6 +90,7 @@ node_report() { # what the node's container says of itself. The node is removed 
 }
 cleanup() { # this leg's own containers and routes; the rest of the run is the runner's
   code=$?
+  [ -z "${mail_requests:-}" ] || kill "$mail_requests" 2>/dev/null || true   # helm-mail.sh
   # A node that stopped answers nothing below: its state and its own log are what is left to read, and they are
   # printed for every failure of the leg (2026-12-26: a hosted run lost the node while it took an image, and the log
   # of that run holds neither).
@@ -152,9 +155,12 @@ cp "$state/secrets/control-ca/ca.pem" "$state/k3s-run/keys/control-ca/"
 cp "$accounts" "$state/k3s-run/accounts.txt"
 cp "$senders" "$state/k3s-run/senders.txt"
 note "HOST before the K3s node starts: $(host_state)"
+# K3s runs its cloud controller in the server's process and stops the whole server when that controller fails. On a
+# hosted runner it asked for a ConfigMap before the role that lets it had been written, and the node stopped seconds
+# after it was ready. Nothing here uses it.
 docker run -d --privileged --name "$node" --network "$net" --ip "$node_address" --tmpfs /run --tmpfs /var/run \
   -v "$state/k3s/registries.yaml:/etc/rancher/k3s/registries.yaml:ro" "${mounts[@]}" -v "$here:/engine-test/harness:ro" -v "$state/k3s-run:/engine-test/run" "$k3s_image" server \
-  --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage ${ENGINE_A_K3S_KUBELET:+"--kubelet-arg=$ENGINE_A_K3S_KUBELET"} \
+  --disable traefik --disable servicelb --disable metrics-server --disable coredns --disable local-storage --disable-cloud-controller ${ENGINE_A_K3S_KUBELET:+"--kubelet-arg=$ENGINE_A_K3S_KUBELET"} \
   --node-ip "$node_address" --advertise-address "$node_address" --flannel-iface eth0 --pause-image "$pause" >/dev/null
 for _ in $(seq 90); do
   node_runs || fail "the K3s node's container stopped before the node was ready"
@@ -540,8 +546,21 @@ profile() { # the recorded hardening profile against the pods as the cluster adm
 }
 profile | tee -a "$log"
 # The filter taken away: its StatefulSet has no pod. The transport must fail closed, and work again afterwards.
+# As on Compose it is taken in the middle of a message, and the case that sends it asks for the stop and the start.
+rm -f "$state/k3s-run/out"/ask-filter-* "$state/k3s-run/out"/done-filter-*
+smoke the-filter-lost-inside-a-message-defers-it >"$state/out/filter-lost-k3s.txt" 2>&1 &
+inside=$!
+asks() { # what the case beside this asks for; a case that ended without asking has failed
+  while [ ! -e "$state/k3s-run/out/ask-$1" ]; do
+    kill -0 "$inside" 2>/dev/null || { cat "$state/out/filter-lost-k3s.txt" >&2; fail "the case of the filter lost inside a message ended on K3s before it asked for $1"; }
+    sleep 0.1
+  done
+}
+asks filter-stop
 kube -n "$namespace" scale statefulset mail-engine-a-rspamd --replicas=0 >/dev/null
 kube -n "$namespace" wait --for=delete pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
+: >"$state/k3s-run/out/done-filter-stop"
+asks filter-start
 smoke without-the-filter-mail-is-deferred | tee -a "$log"
 # Before the filter starts again: the same admission and hardening check on what Helm renders.
 tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml >/dev/null
@@ -554,6 +573,9 @@ keeper_hosts
 open_to "rspamd does not listen again on K3s" within rspamd 127.0.0.1 11332
 open_to "the transport does not reach the filter again" within postfix rspamd 11332
 open_to "the engine on K3s does not greet the client again" greets
+: >"$state/k3s-run/out/done-filter-start"
+wait "$inside" || { cat "$state/out/filter-lost-k3s.txt" >&2; fail "the case of the filter lost inside a message failed on K3s"; }
+tee -a "$log" <"$state/out/filter-lost-k3s.txt"
 smoke receive-in-each-organization >/dev/null
 settle
 
@@ -589,7 +611,7 @@ located() { # where the three pods are now
   [[ $transport =~ ^[0-9.]+$ && $store =~ ^[0-9.]+$ && $filter =~ ^[0-9.]+$ ]] || fail "the cluster did not report the new pods' addresses"
   keeper_hosts
   aim
-  h publish "$transport" "$peer" >/dev/null
+  h publish "$transport" "$peer" "${mail_pod:-}" >/dev/null   # and Mail's test pod, once there is one (helm-mail.sh)
 }
 declare -A had
 for program in postfix dovecot rspamd; do had[$program]=$(kube -n "$namespace" get pod "mail-engine-a-$program-0" -o jsonpath='{.metadata.uid}'); done
@@ -825,10 +847,14 @@ cases=$(docker run --rm --network none --user "$user" -v "$state/k3s-run/out:/ou
 import json, sys
 results = json.load(open("/out/smoke.json"))
 failed = sorted(name for name, result in results.items() if result["result"] != "pass")
-if failed or len(results) != 13: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
+if failed or len(results) != 16: sys.exit("FAIL %d cases recorded on K3s, failed: %s" % (len(results), ", ".join(failed) or "none"))
 print(len(results))')
 cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 # Nothing was published while mail flowed, and the engine's namespace holds the chart's policies and the test-only ones.
 [ -z "$(kube get services -A -o jsonpath='{range .items[?(@.spec.type!="ClusterIP")]}{.metadata.name}{"\n"}{end}')" ] || fail "a Service is not cluster-internal"
 [ -z "$(docker port "$node")" ] || fail "the K3s node publishes a port"
 note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone, and with the resolver gone, mail is deferred, and delivered again when each is back; nothing is queued (E-23, protocol level)"
+
+# ---- Mail's own code on K3s (E-7, E-8, E-22), after every case that needs the fixture's revision and accounts.
+# shellcheck source=tests/engine-a/helm-mail.sh
+. "$here/helm-mail.sh"

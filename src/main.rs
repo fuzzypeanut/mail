@@ -112,6 +112,7 @@ impl Fault {
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
+            Unavailable => Fault(StatusCode::BAD_GATEWAY, "SERVER_UNAVAILABLE", "The mail server is not available at the moment."),
             Disabled => Fault(StatusCode::CONFLICT, "ACCOUNT_DISABLED", "This mailbox is disabled."),
         }
     }
@@ -315,6 +316,18 @@ async fn main() -> Result<()> {
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
     let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
     selected.attach(&db);
+    // PRD 0093, E-22: after a restore the operator lists what the engine holds back, and releases it. Both commands run
+    // beside the service, with its configuration; neither starts a server, renews a lease or changes a revision.
+    match std::env::args().nth(1).as_deref() {
+        Some(command @ ("engine-restored" | "engine-release")) => {
+            let review = std::env::args().nth(2);
+            // The release is of a list the operator read, never of whatever is on hold: it needs that list's name.
+            if command == "engine-release" && review.is_none() { anyhow::bail!("engine-release needs the \"review\" that engine-restored printed") }
+            println!("{}", serde_json::to_string_pretty(&selected.restored(review.as_deref().filter(|_| command == "engine-release")).await?)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     selected.keep();
     let engine = selected.engine.clone();
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)

@@ -146,7 +146,7 @@ class Rendered(unittest.TestCase):
 
     def test_committed_fixtures_set_only_what_is_listed(self):
         names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
-        self.assertEqual(names, ["address-reused", "empty", "hosted-name", "postmaster-mailbox", "states", "two-organizations"])
+        self.assertEqual(names, ["address-reused", "empty", "hosted-name", "moving", "postmaster-mailbox", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
             self.assertEqual(errors, [], name)
@@ -154,6 +154,15 @@ class Rendered(unittest.TestCase):
 
     def test_an_unchanged_copy_passes(self):
         self.assertEqual(self.changed("postfix/main.cf", ""), [])
+
+    def test_the_scripts_of_the_match_table_pass(self):
+        """Every form of script the renderer writes for a blocked sender (piece 8c-29): one that is refused would keep
+        the whole server's revision from being staged as soon as one member blocks such a sender."""
+        scripts = sorted((FIXTURES / "blocked-matching" / "rendered" / "scripts").glob("*.sieve"))
+        self.assertTrue(any(" :localpart " in script.read_text(encoding="utf-8") for script in scripts))
+        for script in scripts:
+            text = script.read_text(encoding="utf-8")
+            self.assertEqual(self.changed("dovecot/sieve/mailbox/olivia@example.test.sieve", lambda _: text), [], script.name)
 
     def test_main_reports_a_rendered_identifier_outside_the_list(self):
         with tempfile.TemporaryDirectory() as work:
@@ -285,6 +294,13 @@ class Rendered(unittest.TestCase):
         self.assert_refused("postfix/main.cf", lambda t: t.replace("regexp:$config_directory/header_checks", "pcre:$config_directory/header_checks"),
                             "postfix:lookup-table-type:pcre, " + outside)
         self.assert_refused("postfix/main.cf", lambda t: t.replace("nested_header_checks =\n", "nested_header_checks = regexp:$config_directory/header_checks\n"), "nested_header_checks is not empty")
+        self.assert_refused("postfix/main.cf", "body_checks = regexp:$config_directory/return_checks\n", "set for other mail than the transport's own notices")
+        self.assert_refused("postfix/return_checks", lambda t: "", "is not the table that takes the identifiers out")
+        self.assert_refused("postfix/store_replies", lambda t: t.replace("mailbox$", "$"), "is not the table that takes the identifiers out")
+        for name in ("bounce", "defer", "trace"):
+            self.assert_refused("postfix/master.cf", lambda t, name=name: t.replace(f"{name} unix - - n - 0 bounce\n  -o {{ internal_mail_filter_classes = bounce }}\n", f"{name} unix - - n - 0 bounce\n"),
+                                f"own notices at the service {name}")
+        self.assert_refused("postfix/master.cf", lambda t: t.replace("  -o { non_smtpd_milters = }\n", ""), "own notices at the service returns")
         # The last of two lines would win in the program, so one identifier is never set twice.
         self.assert_refused("postfix/main.cf", "smtpd_tls_auth_only = no\n", "sets smtpd_tls_auth_only a second time")
         self.assert_refused("postfix/master.cf", "smtp unix - - n - - smtp\n", "service smtp is there a second time")
@@ -339,8 +355,8 @@ class Rendered(unittest.TestCase):
         self.assert_refused(conf, 'history_redis {\n  nrows = 200;\n}\n', "configures the module history_redis, which the allow-list says is off")
         self.assert_refused(conf, 'multimap {\n  blocked {\n    type = "from";\n  }\n}\n', "rspamd:module-option:multimap.blocked.type, which is not in parity/inventory")
         self.assert_refused(conf, 'greylist {\n  expire = 86400;\n}\n', "rspamd:module:greylist, " + outside)
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,chartable";'), "rspamd:module:chartable, " + outside)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,fuzzy_check";'), "turns on the module fuzzy_check, which the allow-list says is off")
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim,regexp,chartable";'), "rspamd:module:chartable, " + outside)
         self.assert_refused(conf, lambda t: t.replace("  add_header = 6;", "  add_header = 6;\n  reject = 15;"), "rspamd:packaged-config-key:actions.reject, " + outside)
         self.assert_refused(conf, lambda t: t.replace('bind_socket = "*:11332";', 'bind_socket = "*:25";'), "a listener that is not on a port above 1023")
         self.assert_refused(conf, lambda t: t.replace('bind_socket = "127.0.0.1:11333";', 'bind_socket = "192.0.2.1:11333";'), "a listener that is not on a port above 1023")
@@ -356,7 +372,34 @@ class Rendered(unittest.TestCase):
         # The program's bundled rule files are not loaded, and the module that would run them is not turned on.
         self.assert_refused(conf, 'lua = "$RULESDIR/rspamd.lua";\n', "uses the variable $RULESDIR/rspamd.lua")
         self.assert_refused(conf, 'lua = "/usr/share/rspamd/rules/rspamd.lua";\n', "rspamd:option:lua, " + outside)
-        self.assert_refused(conf, lambda t: t.replace('filters = "dkim";', 'filters = "dkim,regexp";'), "rspamd:module:regexp, " + outside)
+        # The module that runs content rules is on for the test pattern's rule alone, which is taken word for word.
+        rule = "\n".join(allow_list.engine_rendered.TEST_RULE) + "\n"
+        self.assertIn(rule, (FIXTURES / "two-organizations/expected" / conf).read_text())
+        together, other = "the module regexp and the test pattern's rule are there only together", "rspamd:module-option:regexp."
+        self.assert_refused(conf, lambda t: t.replace(rule, ""), together)
+        self.assert_refused(conf, lambda t: t.replace('filters = "dkim,regexp";', 'filters = "dkim";'), together)
+        self.assert_refused(conf, rule, "rspamd/rspamd.conf")
+        for old, new in (("XJS", "[XYZ]JS"), ("{mime}", "{header}"), ("score = 10;", "score = 0;"), ("FP_TEST_PATTERN", "FP_OTHER"),
+                         ("  }\n}\n", '  }\n  "FP_OTHER" {\n    re = "/a/{mime}";\n    score = 1;\n  }\n}\n')):
+            changed = rule.replace(old, new)
+            self.assertNotEqual(changed, rule)
+            self.assert_refused(conf, lambda t, changed=changed: t.replace(rule, changed), together)
+        self.assert_refused(conf, 'regexp {\n  max_size = 1;\n}\n', other + "max_size, " + outside)
+        # The rules on the From field: one for each mailbox, all of them, word for word.
+        text = (FIXTURES / "two-organizations/expected" / conf).read_text()
+        section = text[text.index("settings {\n"):]
+        section = section[:section.index("\n}\n") + 3]
+        first = section[len("settings {\n"):section.index("\n  }\n") + 5]
+        lacking = "does not hold the rule on the From field for exactly the mailboxes the transport knows"
+        self.assert_refused(conf, lambda t: t.replace(section, ""), lacking)
+        self.assert_refused(conf, lambda t: t.replace(first, ""), lacking)
+        for old, new in (("emma", "emm"), ("reject = 0;", "reject = 9;"), ("/is", "/s"), ("(?!", "(?="), ("    apply {", "    priority = 1;\n    apply {"), ("fp-from-", "fp-")):
+            changed = first.replace(old, new)
+            self.assertNotEqual(changed, first)
+            self.assert_refused(conf, lambda t, changed=changed: t.replace(first, changed), lacking)
+        self.assert_refused(conf, section, "rspamd/rspamd.conf")
+        for value in ("all", "reject"):
+            self.assert_refused(conf, lambda t, value=value: t.replace('gtube_patterns = "disable";', f'gtube_patterns = "{value}";'), "gtube_patterns is not what the template writes")
         # The score table: one weight for a listed symbol, in the group the pinned program keeps it in, and nothing else.
         weight = '    "R_SPF_FAIL" {\n      weight = 3;\n    }\n'
         self.assertIn(weight, (FIXTURES / "two-organizations/expected" / conf).read_text())
@@ -410,14 +453,15 @@ class Rendered(unittest.TestCase):
         self.assertGreaterEqual(len(shared["cases"]), 60)
         self.assertLessEqual({"unlisted identifier", "low port", "include", "chroot", "key from the revision"}, {case["kind"] for case in shared["cases"]})
         for case in shared["cases"]:
-            target = FIXTURES / shared["fixture"] / "expected" / case["path"]
+            fixture = case.get("fixture", shared["fixture"])
+            target = FIXTURES / fixture / "expected" / case["path"]
             before = target.read_text() if target.exists() else ""
             if "find" in case:
                 self.assertEqual(before.count(case["find"]), 1, case["what"])
                 change = lambda text, case=case: text.replace(case["find"], case["replace"])
             else:
                 change = case["append"]
-            self.assertNotEqual(self.changed(case["path"], change, shared["fixture"]), [], case["what"])
+            self.assertNotEqual(self.changed(case["path"], change, fixture), [], case["what"])
 
     def test_a_tree_that_is_not_a_revision_fails(self):
         self.assert_refused("extra/file", "x\n", "is not a revision of the three programs")

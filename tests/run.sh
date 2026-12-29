@@ -17,15 +17,29 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or
 # FP_TEST_MAIL_UNIT_IMAGE: the Dockerfile's test target, for the tests that need this PostgreSQL. The service suite only.
 mail=${FP_TEST_MAIL_IMAGE:?Set FP_TEST_MAIL_IMAGE, or run bash tests/compat.sh}
 phases=${FP_TEST_PHASES:-all}
+# The provider the suite runs against: greenmail (default), or engine-a, the pinned Postfix, Dovecot and Rspamd of PRD 0093
+# with hosted mailboxes (E-11; bash tests/compat.sh pinned hosted). FP_TEST_RENDERER is then Mail's unit-test binary.
+provider=${FP_TEST_PROVIDER:-greenmail}
+case "$provider/${FP_TEST_SUITE:-api}" in greenmail/*) ;; engine-a/api) : "${FP_TEST_RENDERER:?Set FP_TEST_RENDERER, or run bash tests/compat.sh pinned hosted}" ;;
+    *) echo "FAIL no suite ${FP_TEST_SUITE:-api} with the provider $provider" >&2; exit 2 ;; esac
 tests="$PWD/tests"
 network="${project}_postgres"
-compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
+# FP_TEST_SUBNET: the addresses of the suite's network, for a machine whose default pools are used up.
+subnet=()
+if [ -n "${FP_TEST_SUBNET:-}" ]; then
+    printf '{"networks": {"postgres": {"ipam": {"config": [{"subnet": "%s"}]}}}}\n' "$FP_TEST_SUBNET" >"$root/subnet.yaml"
+    subnet=(-f "$root/subnet.yaml")
+fi
+compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "${subnet[@]}" "$@"; }
+engine() { ENGINE_A_ID="mail-engine-a-test-suite${project##*-}" ENGINE_A_STATE="$root/engine/state" ENGINE_A_REVISION="$root/engine/rendered" \
+    ENGINE_A_SENDERS="$PWD/tests/engine-a/suite-senders.txt" ENGINE_A_TLS="$root/engine/tls" bash tests/engine-a/harness.sh "$@"; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
 # Authorization's own database, as its migration role: only to make its policy unreadable for a while (PRD 0067).
 as_authority() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/first-migration)" psql -X -Atq -U fp_authorization_migration -d fp_authorization -v ON_ERROR_STOP=1'; }
 cleanup() {
     docker rm -f "$project-browser" "$project-mail" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
+    if [ -d "$root/engine/state" ]; then engine down || true; fi
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -36,10 +50,12 @@ docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/dep
 # Server certificates for the test mail server and relay, signed by the disposable fixture CA.
 docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" -ec '
     umask 077; mkdir -p /fixtures/mailserver
-    for name in mail relay dovecot identity; do
+    for name in mail relay dovecot identity engine; do
         openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout /fixtures/mailserver/$name.key -out /fixtures/mailserver/$name.csr 2>/dev/null
         # The relay answers to three names, which Mail treats as three SMTP hosts.
         printf "subjectAltName=DNS:%s,DNS:%s2,DNS:%s3\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" "$name" "$name" "$name" > /fixtures/mailserver/$name.ext
+        # The store and the transport of Engine A: Mail reaches the store by the name mail.
+        [ $name != engine ] || sed -i "1s/.*/subjectAltName=DNS:mail,DNS:dovecot,DNS:postfix/" /fixtures/mailserver/$name.ext
         openssl x509 -req -in /fixtures/mailserver/$name.csr -CA /fixtures/ca/cert -CAkey /fixtures/ca/key -CAcreateserial -days 2 \
             -extfile /fixtures/mailserver/$name.ext -out /fixtures/mailserver/$name.crt 2>/dev/null
     done
@@ -50,7 +66,7 @@ docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" 
     openssl rand 32 > /fixtures/client/mail-credential.key; chown 999:999 /fixtures/client/mail-credential.key'
 fixture() {
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$root/mailserver:/mailserver:ro" \
-        -v "$tests:/tests:ro" -e FP_PROJECT="$project" "$python" python -B /tests/mail.py "$@"
+        -v "$tests:/tests:ro" -e FP_PROJECT="$project" -e FP_TEST_PROVIDER="$provider" "$python" python -B /tests/mail.py "$@"
 }
 compose up -d --wait postgres
 fixture prepare
@@ -90,7 +106,25 @@ start_server() {
             -Dgreenmail.tls.keystore.file=/certs/mail.p12 -Dgreenmail.tls.keystore.password=fixture-keystore -Dgreenmail.api.hostname=0.0.0.0" \
         "$greenmail" >/dev/null
 }
-start_server
+# Engine A instead: tests/engine-a/provider.py stands at the same name and ports, on this network and on the engine's,
+# where it has the address the revision names for Mail's own client. Pausing it takes the provider away, as with GreenMail.
+start_engine() {
+    mkdir -p "$root/engine/state" "$root/engine/tls" "$root/engine/work"
+    cp "$root/mailserver/engine.crt" "$root/engine/tls/cert.pem"
+    cp "$root/mailserver/engine.key" "$root/engine/tls/key.pem"
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v "$tests/engine-a:/harness:ro" -v "$FP_TEST_RENDERER:/renderer:ro" -v "$root/engine:/engine" \
+        "$python" python -I -B /harness/provider.py start /engine/settings.json /engine/rendered
+    engine up
+    # shellcheck disable=SC1091
+    . "$root/engine/state/plan.env"
+    docker create --name "$project-server" --network "$network" --network-alias mail --network-alias imposter --user "$(id -u):$(id -g)" \
+        --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+        -v "$tests/engine-a:/harness:ro" -v "$FP_TEST_RENDERER:/renderer:ro" -v "$root/engine:/engine" -v "$root/engine/state/secrets:/keys:ro" -v "$root/mailserver:/certs:ro" \
+        "$python" python -I -B /harness/provider.py serve /keys /engine/settings.json /engine/work "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT" "$PLAN_IMAPS_PORT" >/dev/null
+    docker network connect --ip 192.0.2.40 "mail-engine-a-test-suite${project##*-}_engine" "$project-server"
+    docker start "$project-server" >/dev/null
+}
+if [ "$provider" = engine-a ]; then start_engine; else start_server; fi
 docker run -d --name "$project-relay" --network "$network" --network-alias relay --network-alias relay2 --network-alias relay3 --user 999:999 \
     -v "$root/mailserver:/certs:ro" -v "$tests:/tests:ro" "$python" python -B /tests/relay.py >/dev/null
 docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/mail-migration "$mail" migrate
@@ -122,7 +156,8 @@ SQL
     docker logs --tail 5 "$project-relay" 2>&1 || true
     fixture relay_state || true
 }
-on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
+on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true
+    [ "$provider" != engine-a ] || engine logs 200 || true; }
 run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
@@ -198,7 +233,7 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     exit 0
 fi
 # PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
-# double as the engine; and migrations 0016 and 0017 over the schema before them, as the migration role in a schema of its own.
+# double as the engine; and migrations 0016 to 0020 over the schema before them, as the migration role in a schema of its own.
 # The image is the Dockerfile's test target, which holds the compiled tests.
 hosting_tests() {
     docker run --rm --network "$network" -v "$root/client:/fixture:ro" -v "$root/dovecot-exchange:/exchange" -e FP_MAIL_TEST_BUNDLE=/fixture \
@@ -218,7 +253,7 @@ chmod 0777 "$root/dovecot-exchange"
 # The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
 # accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
 docker stop "$project-mail" >/dev/null
-hosting_ran 39 hosting -- --ignored --skip pinned_dovecot --skip over_http
+hosting_ran 49 hosting -- --ignored --skip pinned_dovecot --skip over_http
 # The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
 # made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
 engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
@@ -231,11 +266,11 @@ docker start "$project-mail" >/dev/null
 run_phase answering
 echo "PASS PRD 0093: the pinned Dovecot ($engine_dovecot) verifies an Argon2id hash of the hosting layer for its secret and for no other, and the layer verifies a hash that Dovecot made"
 for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_organization_domain_id_fkey' 'ALTER TABLE hosted_domain DROP CONSTRAINT hosted_domain_pkey' \
-    'DROP TABLE hosted_delivery' 'DROP TABLE hosting_intent' 'DROP TABLE hosting_server_intent' 'DROP TABLE hosting_server_intent_before' 'ALTER TABLE hosting_server_revision DROP COLUMN engine_hash' 'ALTER TABLE hosting_revision ADD COLUMN extra integer' 'ALTER TABLE mail_audit DROP COLUMN revision'; do
+    'DROP TABLE hosted_delivery' 'DROP TABLE hosting_intent' 'DROP TABLE hosting_server_intent' 'DROP TABLE hosting_server_intent_before' 'DROP INDEX hosting_place_writer' 'DROP TABLE hosting_move' 'ALTER TABLE hosting_server_revision DROP COLUMN engine_hash' 'ALTER TABLE hosting_revision ADD COLUMN extra integer' 'ALTER TABLE mail_audit DROP COLUMN revision'; do
     if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
 done
 [ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
-echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), and migrations 0016 and 0017 over the earlier schema; the runtime role can not change the hosting schema'
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0020 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1
@@ -1072,4 +1107,14 @@ SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND targ
 SQL
 )" = 41 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
+if [ "$provider" = engine-a ]; then
+    listed=$(sed -E '/^(#|[[:space:]]*$)/d; s/[[:space:]].*//' tests/engine-a/greenmail-only.txt | sort -u)
+    met=$(docker run --rm --network none -v "$root/client:/fixture:ro" --entrypoint sh "$postgres" -c 'sort -u /fixture/greenmail-only-met 2>/dev/null')
+    [ "$listed" = "$met" ] || { echo "FAIL the cases left out with Engine A are not the ones listed in tests/engine-a/greenmail-only.txt:"; diff <(echo "$listed") <(echo "$met") || true; exit 1; }
+    # Everything the transport took was delivered, and every change of the mailboxes was made.
+    left=$(engine settle) || { echo "FAIL the transport still holds $left messages after the suite"; exit 1; }
+    if docker logs "$project-server" 2>&1 | grep '^PROVIDER FAIL'; then echo 'FAIL Engine A did not make a change of the mailboxes'; exit 1; fi
+    engine leases
+    echo "PASS PRD 0093 E-11: the service suite ran against hosted mailboxes on Engine A; left out, each with its reason in tests/engine-a/greenmail-only.txt: $(paste -sd' ' <<<"$met")"
+fi
 echo 'PASS Mail verification'

@@ -1,0 +1,2 @@
+/^(.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)$/ ${1}mailbox${2}mailbox${4}
+/^(.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)$/ ${1}mailbox${2}

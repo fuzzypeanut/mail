@@ -127,13 +127,22 @@ for tree in "${trees[@]}"; do
       # No right to relay, whatever the fixture: the values as the program expands them.
       same() { [ "$(postconf -c "$c" -hx "$1")" = "$2" ] || { echo "$1 is not \"$2\" as the program reads it"; exit 1; }; }
       same mydestination ""; same relay_domains ""; same smtpd_relay_restrictions reject_unauth_destination
+      # The refusal covers the headers this Postfix rewrites. It would rewrite the ones it drops too if it kept them.
+      same message_drop_headers "bcc, content-length, resent-bcc, return-path"
       same smtpd_tls_auth_only yes; same milter_default_action tempfail; same smtpd_sasl_auth_enable no
       # Nothing for the server itself: the local class is refused, and no line of the table of its own names gives
       # mail a program that sends or delivers (PRD 0093 E-18, piece 8c-12).
       same local_transport "error:5.1.1 this server has no local mailboxes"; same transport_maps "texthash:$c/own_addresses"
       while read -r key program; do
+        # The mailboxes of a closed domain, whose mail stays in the queue, and nothing else of the table.
+        case "$key $program" in *"@mailbox.invalid retry:4.2.1 "*) [ "$(postmap -c "$c" -q "${key%@*}@sender.mailbox.invalid" "texthash:$c/sender_routes")" = "$program" ] || { echo "$key waits and what it sent does not"; exit 1; }; continue ;; esac
         case "$program" in "error:5."*|"discard:"*) ;; *) echo "own_addresses: $key goes to $program"; exit 1 ;; esac
       done <"$c/own_addresses"
+      # The line of a sender lets its mail out or keeps it in the queue; every sender that is not hosted is ended.
+      same sender_dependent_default_transport_maps "texthash:$c/sender_routes"
+      while read -r key program; do
+        case "$key $program" in *"@sender.mailbox.invalid DUNNO"|*"@sender.mailbox.invalid retry:4.2.1 "*|"@sender.mailbox.invalid error:5.1.8 "*) ;; *) echo "sender_routes: $key goes to $program"; exit 1 ;; esac
+      done <"$c/sender_routes"
       # The postmaster of the server, three cases: a mailbox (it is renamed to its internal address like any other and
       # nothing is discarded); none, and the name of the server is hosted (the transport does not ask its own table
       # for an address of an alias domain, so it is renamed to the one address that is discarded, and refused when a
@@ -221,9 +230,11 @@ for tree in "${trees[@]}"; do
       cat /tmp/modules
     ' >"$out/rspamd.txt" 2>&1 || { cat "$out/rspamd.txt" >&2; fail "$name: Rspamd does not accept the rendered configuration"; }
   enabled=$(sed -n 's/^Modules enabled: *//p' "$out/rspamd.txt" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
-  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc spf "; else expected="dkim dmarc spf "; fi
+  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc regexp "; else expected="dkim dmarc regexp "; fi
+  if grep -q '^settings {' "$tree/rspamd/rspamd.conf"; then expected+="settings "; fi
+  expected+="spf "
   [ "$enabled" = "$expected" ] || fail "$name: Rspamd enables \"$enabled\", the template turns on \"$expected\""
-  for off in regexp rbl fuzzy_check gpt url_redirector external_services history_redis; do
+  for off in rbl fuzzy_check gpt url_redirector external_services history_redis; do
     case " $enabled" in *" $off "*) fail "$name: Rspamd enables $off, which the first slice keeps off" ;; esac
   done
   for state in explicitly "no Redis" experimental failed; do
@@ -370,6 +381,8 @@ held() {
 # The text of the stored messages with this subject.
 stored() { docker run --rm --network none --user 1000:1000 --read-only -v "$run-mail:/srv/vmail:ro" "$python" sh -c 'cat $(grep -rl -F -x -- "Subject: $0" /srv/vmail | grep -E "/(new|cur)/")' "$1" | tr -d '\r'; }
 queue() { docker exec "$run-postfix" postqueue -c /revision/current/postfix -j; }
+# What reads a log below reads all of it (no "grep -q"): one that stops at its line ends the program before it, and with
+# "pipefail" the line then counts as not there.
 transport_log() { docker logs "$run-postfix" 2>&1; }
 answer() { # answer TEXT STEP WANTED WHAT: the session has the line "STEP WANTED"
   grep -q -x -F -- "$2 $3" <<<"$1" || { echo "$1" >&2; transport_log | tail -20 >&2; fail "bound: $4 (wanted \"$2 $3\")"; }
@@ -423,6 +436,20 @@ forged=$(docker run --rm "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/test
   || { echo "$forged" >&2; fail "bound: the messages with an internal address in a header could not be sent"; }
 grep -q -x 'REFUSED \([0-9]*\) of \1' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message whose header names a mailbox by an internal address was taken"; }
 [ -z "$(held bound-forged)" ] || fail "bound: a message with an internal address in a header was stored"
+# The list of the refused headers is right for the pinned transport only. So every word of its own programs is sent as a
+# header with an internal sender: each arrives as it was written, but for the ones the transport drops. A header that a
+# later version rewrites fails here, and one that is listed and gone from the programs as well.
+docker exec "$run-postfix" sh -c "grep -rahoE '[A-Za-z][A-Za-z0-9-]+' /usr/lib/postfix | sort -u" >"$bd/words"
+[ "$(docker exec "$run-postfix" postmap -c /revision/current/postfix -q "${liam%@*}@sender.mailbox.invalid" texthash:/revision/current/postfix/internal_senders)" = liam@example.test ] || fail "bound: the sweep's sender is not one the transport rewrites"
+swept=$(docker run --rm -i "${shared[@]}" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine/bound_headers.py:/bound_headers.py:ro" "$python" python -I -B /bound_headers.py --sweep "${liam%@*}" liam@example.test <"$bd/words") \
+  || { echo "$swept" | tail -5 >&2; fail "bound: the words of the transport could not be sent as headers"; }
+messages=$(sed -n 's/^MESSAGES //p' <<<"$swept")
+for _ in $(seq 60); do [ "$(held bound-swept | wc -l)" = "$messages" ] && break; sleep 0.5; done
+[ "$(held bound-swept | wc -l)" = "$messages" ] || fail "bound: of $messages messages with the words of the transport $(held bound-swept | wc -l) arrived"
+sed -n 's/^SWEPT //p' <<<"$swept" | LC_ALL=C sort >"$bd/sent"
+stored bound-swept | sed -n "s/^\([A-Za-z0-9-]*\): <${liam%@*}@sender\.mailbox\.invalid>$/\1/p" | tr 'A-Z' 'a-z' | LC_ALL=C sort -u >"$bd/kept"
+[ "$(LC_ALL=C comm -23 "$bd/sent" "$bd/kept" | tr '\n' ' ')" = "bcc content-length resent-bcc return-path " ] \
+  || { LC_ALL=C comm -23 "$bd/sent" "$bd/kept" >&2; fail "bound: the transport rewrites or drops other headers than the ones Mail knows"; }
 grep -q -x 'MENTIONED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a message that names an internal address in its subject, a reference and a file's name was not taken"; }
 for _ in $(seq 40); do [ -n "$(held "bound-mentioned <${liam%@*}@sender.mailbox.invalid>")" ] && break; sleep 0.5; done
 [ "$(stored "bound-mentioned <${liam%@*}@sender.mailbox.invalid>" | grep -c -F "<${liam%@*}@sender.mailbox.invalid>")" = 3 ] || fail "bound: an internal address in a subject or a reference was changed on its way"
@@ -432,10 +459,13 @@ grep -q -x 'ENCLOSED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a m
 out=$(bound 2587 noah@second.test bound-told liam@example.test --told --auth noah@second.test synthetic-credential-noah)
 answer "$out" DATA 250 "a member's message with a request for a report was not taken"
 report='Successful Mail Delivery Report'
+identifier='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 for _ in $(seq 40); do [ -n "$(held "$report")" ] && break; sleep 0.5; done
 [ "$(held "$report")" = "org-second/${noah%@*}/mail/new" ] || { transport_log | tail -20 >&2; fail "bound: the report of a delivery is not in the mailbox of the member who asked for it, and nowhere else: $(held "$report" | tr '\n' ' ')"; }
 told_of=$(stored "$report")
 if grep -q -F "${liam%@*}" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names another organization's mailbox by its identifier"; fi
+if grep -q -E "$identifier" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names a mailbox by its identifier"; fi
+grep -q -x 'X-Postfix-Sender: rfc822; mailbox@sender.mailbox.invalid' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery is not written anew where it named the sender's mailbox"; }
 grep -q -x 'Final-Recipient: rfc822; liam@example.test' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery does not name the recipient by the address"; }
 
 # Two members send to another server, which is not found here, so both messages wait: one of the first holder of
@@ -457,11 +487,11 @@ docker rm -f "$run-dovecot" >/dev/null
 # First a delivery that begins now and names its recipient after the address has changed hands: something takes the
 # transport's one connection and passes it on to the store once that is back.
 docker run -d "${shared[@]}" --name "$run-slow" --user "$(id -u):$(id -g)" -v "$PWD/tests/engine/bound_slow.py:/bound_slow.py:ro" "$python" python -I -B /bound_slow.py >/dev/null
-for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -q -x LISTENING && break; sleep 0.25; done
+for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -x LISTENING >/dev/null && break; sleep 0.25; done
 out=$(bound 2525 billing@peer.test bound-open-delivery olivia@example.test)
 answer "$out" DATA 250 "the transport did not take mail while a delivery was slow"
-for _ in $(seq 60); do docker logs "$run-slow" 2>&1 | grep -q -x ACCEPTED && break; sleep 0.25; done
-docker logs "$run-slow" 2>&1 | grep -q -x ACCEPTED || { transport_log | tail -20 >&2; fail "bound: the transport did not begin the delivery that was to stay open"; }
+for _ in $(seq 60); do docker logs "$run-slow" 2>&1 | grep -x ACCEPTED >/dev/null && break; sleep 0.25; done
+docker logs "$run-slow" 2>&1 | grep -x ACCEPTED >/dev/null || { transport_log | tail -20 >&2; fail "bound: the transport did not begin the delivery that was to stay open"; }
 out=$(bound 2525 billing@peer.test bound-first-holder olivia@example.test)
 answer "$out" DATA 250 "the transport did not take mail while the store was away"
 out=$(bound 2525 ghost@example.test bound-first-holder-ghost olivia@example.test)
@@ -479,20 +509,43 @@ docker exec "$run-postfix" sh -euc '
   rm -rf /revision/current/postfix && cp -r /bound/second/postfix /revision/current/postfix && chmod -R go-w /revision/current/postfix
   postfix -c /revision/current/postfix reload >/dev/null 2>&1'
 store_up
-returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <$old> User doesn")" = 3 ]; }
+returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <mailbox@mailbox.invalid> User doesn")" = 3 ]; }
 for i in $(seq 120); do
   returned && break
   if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; fi
   sleep 0.5
 done
 returned || { transport_log | tail -30 >&2; queue >&2; docker logs "$run-slow" >&2; fail "bound: the three messages taken for the removed mailbox were not returned on the store's refusal of its identifier"; }
-docker logs "$run-slow" 2>&1 | grep -q -F -x "> RCPT TO:<$old>" || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
+# What the container wrote reaches its log a moment after the transport has logged the answer to it.
+for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -F -x "> RCPT TO:<$old>" >/dev/null && break; sleep 0.25; done
+docker logs "$run-slow" 2>&1 | grep -F -x "> RCPT TO:<$old>" >/dev/null || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
+# Two of the three came from another server, which is not found here, so their returns wait. An outsider reads in them that
+# olivia@example.test could not be reached, and no mailbox's identifier (piece 8d-6). Every folded line goes on from a header.
+notices() { docker exec "$run-postfix" sh -c 'for file in $(find /var/spool/postfix/incoming /var/spool/postfix/active /var/spool/postfix/deferred -type f); do postcat -c /revision/current/postfix -h -b "$file" 2>/dev/null | grep -q -x "To: billing@peer.test" && postcat -c /revision/current/postfix -h -b "$file"; done; true'; }
+# The queue manager was started again while the first of them was being delivered and passes it over until it looks once
+# more, so it is asked to. It moves a file as it tries again: the reading that is judged is one that found both.
+for i in $(seq 120); do
+  outside=$(notices); [ "$(grep -c -x 'To: billing@peer.test' <<<"$outside")" = 2 ] && break
+  if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr IDFA >/dev/null 2>&1 || true; fi
+  sleep 0.5
+done
+[ "$(grep -c -x 'Final-Recipient: rfc822; mailbox@mailbox.invalid' <<<"$outside")" = 2 ] && [ "$(grep -c -x 'Original-Recipient: rfc822;olivia@example.test' <<<"$outside")" = 2 ] \
+  || { echo "$outside" >&2; fail "bound: the returns to the outsider do not name the address and hide the mailbox"; }
+if grep -q -E "$identifier" <<<"$outside"; then echo "$outside" >&2; fail "bound: a return to an outsider names a mailbox by its identifier"; fi
+reports=$(docker run --rm -i --network none "$python" python -I -c '
+import email, sys
+for text in sys.stdin.read().split("Received: by mail.example.test")[1:]:
+    text = email.message_from_string("Received: by mail.example.test" + text)
+    part = [part for part in text.walk() if part.get_content_type() == "message/delivery-status"][0]
+    fields = part.get_payload()[1]
+    print(fields["Status"], " ".join(fields["Diagnostic-Code"].split()), len(fields.defects) + len(fields.get_payload() or ""))' <<<"$outside")
+[ "$(grep -c -x "5.1.1 smtp; 550 5.1.1 <mailbox@mailbox.invalid> User doesn't exist: mailbox@mailbox.invalid 0" <<<"$reports")" = 2 ] || { echo "$reports" >&2; echo "$outside" >&2; fail "bound: a program can not read the return to the outsider"; }
 # A hosted address that was not renamed (the sender of the second message, to which its return is addressed) has no
 # delivery at all: the transport returns it itself and the store is not asked.
-unrenamed() { transport_log | grep -F 'to=<ghost@example.test>' | grep -q 'status=bounced (User unknown in virtual alias table)'; }
+unrenamed() { transport_log | grep -F 'to=<ghost@example.test>' | grep 'status=bounced (User unknown in virtual alias table)' >/dev/null; }
 for _ in $(seq 40); do unrenamed && break; sleep 0.5; done
 unrenamed || { transport_log | tail -30 >&2; fail "bound: a recipient of a hosted domain that names no mailbox was not returned by the transport itself"; }
-if transport_log | grep -F 'to=<ghost@example.test>' | grep -q 'relay=dovecot'; then fail "bound: the store was asked for a recipient by its address"; fi
+if transport_log | grep -F 'to=<ghost@example.test>' | grep 'relay=dovecot' >/dev/null; then fail "bound: the store was asked for a recipient by its address"; fi
 
 # The two messages to another server come back now: the transport gives them up at its next attempt (the days it would
 # wait are the one thing changed). What tells of the first is for the mailbox that signed in, which is gone, so nobody
@@ -534,7 +587,7 @@ out=$(bound 2525 victim@peer.test bound-postmaster postmaster postmaster@example
 answer "$out" "RCPT postmaster" 250 "postmaster without a domain was not taken"
 answer "$out" "RCPT postmaster@example.test" 550 "the postmaster of a hosted domain, which is no mailbox, was taken"
 answer "$out" DATA 250 "the message to postmaster was not taken"
-nobody() { transport_log | grep -F 'to=<discarded@mailbox.invalid>, orig_to=<postmaster>, relay=none' | grep -q 'status=sent (mail for the postmaster of this server has no mailbox yet and is discarded)'; }
+nobody() { transport_log | grep -F 'to=<discarded@mailbox.invalid>, orig_to=<postmaster>, relay=none' | grep 'status=sent (mail for the postmaster of this server has no mailbox yet and is discarded)' >/dev/null; }
 for _ in $(seq 40); do nobody && break; sleep 0.5; done
 nobody || { transport_log | tail -20 >&2; fail "bound: mail for the postmaster of a hosted server name was not discarded with its line in the log"; }
 sleep 2
@@ -648,16 +701,75 @@ resolver_up
 for _ in 1 2 3 4 5; do case $(scan peer) in no-action*) break ;; esac; sleep 1; done
 verdict back peer no-action 2 "R_SPF_ALLOW=0.00" "DMARC_POLICY_ALLOW=0.00"
 verdict back unreachable add-header 2 "R_SPF_DNSFAIL=3.00" "ARC_DNSFAIL=8.00[unreachable.test : server fail]"
-# The spam scenario of the contract, which Engine A does not pass (tests/engine-a/contract-fails.txt; PRD 0093, step 8,
-# "The spam scenario of the contract, measured"). Held here so that the reason stays the one that is written down: the
-# pinned filter, with the rendered configuration and a working resolver, does not score the contract's pattern. It
-# refuses the message itself, before any weight counts. When this stops being so, the scenario may pass: this line,
-# the PRD and the list of failing scenarios change together.
-gap=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test -F billing@peer.test -r noah@second.test /mail/pattern.eml 2>&1) || true
-{ grep -qx 'Action: reject' <<<"$gap" && grep -q '^Symbol: GTUBE (0.00)' <<<"$gap" && grep -q 'smtp_message: Gtube pattern' <<<"$gap" && grep -q '^Score: 0.00 / ' <<<"$gap"; } \
-  || { echo "$gap" >&2; fail "the pinned filter no longer refuses the contract's spam pattern unscored: see PRD 0093 (the spam scenario) and tests/engine-a/contract-fails.txt"; }
-grep -qx 'Spam is filed in Junk, and the diagnosis says so' tests/engine-a/contract-fails.txt || fail "the spam scenario is not listed as failing while the pinned filter refuses its pattern"
+# The contract's spam pattern is marked, which files it in Junk, in each form a mail program may send it in, by Mail's
+# own rule and at its whole score; not refused in the session. What only looks like it is ordinary mail: a letter less,
+# another first letter (the program's own second pattern), or the pattern in the subject alone.
+similar() { printf 'From: Sender <billing@peer.test>\r\nTo: <noah@second.test>\r\nSubject: %s\r\nMessage-ID: <%s@peer.test>\r\nDate: Sat, 26 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\n%s\r\n\r\n' "$2" "$1" "$3" >"$lk/mail/$1.eml"; cat >>"$lk/mail/$1.eml"; }
+echo "<p>Synthetic $pattern</p>" | similar html "Test pattern" 'Content-Type: text/html; charset=utf-8'
+echo "Synthetic $pattern" | base64 | similar base64 "Test pattern" $'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64'
+echo "${pattern%X}" | similar short "Test pattern" 'Content-Type: text/plain; charset=utf-8'
+echo "Y${pattern#X}" | similar second "Test pattern" 'Content-Type: text/plain; charset=utf-8'
+echo "Synthetic." | similar subject "$pattern" 'Content-Type: text/plain; charset=utf-8'
+chmod a+r "$lk"/mail/*.eml
+for message in pattern html base64 short second subject; do
+  got=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test -F billing@peer.test -r noah@second.test "/mail/$message.eml" 2>&1) || true
+  case $message in
+    pattern | html | base64) { grep -qx 'Action: add header' <<<"$got" && grep -q '^Symbol: FP_TEST_PATTERN (10.00)' <<<"$got" && grep -q '^Score: 10.00 / ' <<<"$got"; } \
+      || { echo "$got" >&2; fail "pattern: the filter does not mark the contract's spam pattern ($message) at 10 by Mail's rule"; } ;;
+    *) { grep -qx 'Action: no action' <<<"$got" && grep -q '^Score: 0.00 / ' <<<"$got"; } || { echo "$got" >&2; fail "pattern: the filter marks or refuses a message that does not hold the contract's pattern ($message)"; } ;;
+  esac
+done
+# The From field of a member's own message (render::rspamd::from_rule): the pinned filter refuses, with the text the
+# transport passes on, every message submitted under a sign-in whose From field is not that mailbox's address alone,
+# and no other. Each case is asked for the member; the ones an outsider may send are asked without a sign-in too.
+me=olivia@example.test other=noah@example.test cases=0
+written() { # written NAME pass|refuse FIELD...: the lines of a message's From fields as they are sent
+  local name=$1 expected=$2 got user; shift 2
+  { printf '%b\r\n' "$@"; printf 'To: <sender@peer.test>\r\nSubject: From field\r\nMessage-ID: <%s@example.test>\r\nDate: Sun, 27 Dec 2026 10:00:00 +0000\r\n\r\nSynthetic.\r\n' "$name"; } >"$lk/mail/from-$name.eml"
+  chmod a+r "$lk/mail/from-$name.eml"
+  for user in "$me" ""; do
+    got=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test ${user:+-u "$user"} -F "$me" -r sender@peer.test "/mail/from-$name.eml" 2>&1) || true
+    if [ "$expected" = refuse ] && [ -n "$user" ]; then
+      { grep -qx 'Action: reject' <<<"$got" && grep -qF 'The From address is not the address of the signed-in mailbox' <<<"$got"; } || { echo "$got" >&2; fail "from: the filter does not refuse the member's message ($name)"; }
+    else
+      { grep -q '^Action: ' <<<"$got" && ! grep -qx 'Action: reject' <<<"$got" && ! grep -qF 'signed-in mailbox' <<<"$got"; } || { echo "$got" >&2; fail "from: the filter refuses a message it should not (${user:-no sign-in}, $name)"; }
+    fi
+  done
+  cases=$((cases + 1))
+}
+written bare pass "From: $me"
+written angle pass "From: <$me>"
+written name pass "From: Olivia P. O'Neil-Z <$me>"
+written quoted pass "From: \"P, Olivia\" <$me>"
+written escaped pass "From: \"Ol\\\\\"ivia\" <$me>"
+written encoded pass "From: =?utf-8?B?xZLDsw==?= <$me>"
+written utf8 pass "From: \xc5\x92livia <$me>"
+written folded pass "From: \"Olivia\"\r\n <$me>"
+written case pass "FROM: Olivia <OLIVIA@Example.TEST>"
+written absent pass "X-Synthetic: no From field"
+written coworker refuse "From: $other"
+written coworker-angle refuse "From: Olivia <$other>"
+written stranger refuse "From: <ceo@outside.test>"
+written lower-case-name refuse "from: $other"
+written folded-coworker refuse "From:\r\n $other"
+written two-addresses refuse "From: $me, $other"
+written two-addresses-reversed refuse "From: $other, $me"
+written two-fields refuse "From: $me" "From: $other"
+written two-fields-reversed refuse "From: $other" "From: $me"
+written space-before-colon refuse "From : $other"
+written both-with-space refuse "From: $me" "From : $other"
+written group refuse "From: staff: $other, $me;"
+written comment refuse "From: $other ($me)"
+written name-is-an-address refuse "From: $other <$me>"
+written two-angles refuse "From: <$other> <$me>"
+written two-angles-reversed refuse "From: <$me> <$other>"
+written encoded-address refuse "From: =?utf-8?Q?noah=40example.test=2C?= <$me>"
+written route refuse "From: <@peer.test:$me>"
+written longer-local-part refuse "From: x$me"
+written longer-domain refuse "From: $me.evil.test"
+written dot-is-a-dot refuse "From: olivia@exampleXtest"
 docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
-echo "GAP the contract's spam pattern: the pinned filter with the rendered configuration refuses it unscored (action reject, GTUBE at 0, \"Gtube pattern\"), so nothing is filed in Junk and the scenario stays listed as failing"
+echo "PASS from: the pinned filter with the rendered configuration refused, for a signed-in member, each form of a From field that is not the mailbox's own address alone, and took the own address in every ordinary form ($cases cases); without a sign-in it refused none of them"
+echo "PASS pattern: the pinned filter with the rendered configuration marks the contract's spam pattern, plain, in HTML and in base64, at 10 (low sensitivity's threshold) by Mail's one rule, and refuses nothing; a pattern a letter short, the program's second pattern and the pattern in a subject are ordinary mail (E-2, E-12)"
 echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
 echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network; mail was taken in the bound and limits checks only"

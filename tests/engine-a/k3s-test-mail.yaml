@@ -1,0 +1,132 @@
+# TEST ONLY. No part of the Engine A chart, and never shipped (see k3s-test-policy.yaml, which says the same of the
+# other openings: tools/engine/definitions.py refuses a chart that holds any of this).
+#
+# tests/engine-a/helm-mail.sh applies this last, when every other case of the leg is over: a pod in which Mail's own
+# code runs (the live cases of src/engine/a/live.rs and the Mail binary's two commands after a restore), and what lets
+# that one pod reach the engine. The chart opens no route from Mail to the engine (PRD 0093, owner question 1), so the
+# route here is the test's and answers nothing about the operator's:
+#   - test-only-mail-*: one NetworkPolicy for each workload, for the pod with the label mail alone. The agents' control port
+#     of all three, the two ports of the transport, the IMAP port of the store. The agents still answer only Mail's certificate.
+#   - test-only-*: a Service with a fixed cluster address for each workload, so that Mail finds a pod that was
+#     replaced under the name its binding gives it, by a host alias. Cluster-internal; they publish nothing.
+# The @NAME@ words are filled by helm-mail.sh.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mail
+  namespace: mail-engine-a-test
+  labels: {fuzzypeanut.org/test-only: mail}
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  dnsPolicy: None
+  dnsConfig: {nameservers: ["@RESOLVER@"]}
+  # The engine by the names of the binding, and the PostgreSQL of the run, a container of the test network.
+  hostAliases:
+  - {ip: "@TRANSPORT@", hostnames: [postfix]}
+  - {ip: "@STORE@", hostnames: [dovecot]}
+  - {ip: "@FILTER@", hostnames: [rspamd]}
+  - {ip: "@DATABASE@", hostnames: [db]}
+  securityContext:
+    runAsUser: @UID@
+    runAsGroup: @GID@
+  containers:
+  - name: mail
+    image: "@IMAGE@"
+    imagePullPolicy: Never
+    # It waits; helm-mail.sh runs the static binaries under /mail-bin in it. So every case has the same address.
+    command: [python, -I, -c, "import signal; signal.pause()"]
+    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+    volumeMounts:
+    - {name: bin, mountPath: /mail-bin, readOnly: true}
+    - {name: engine, mountPath: /run/fp/application/engine, readOnly: true}
+    - {name: workload, mountPath: /run/fp/workload, readOnly: true}
+    - {name: peer, mountPath: /peer, readOnly: true}
+    - {name: out, mountPath: /out}
+    - {name: tmp, mountPath: /tmp}
+  volumes:
+  - {name: bin, hostPath: {path: /engine-test/run/mail/bin, type: Directory}}
+  - {name: engine, hostPath: {path: /engine-test/run/mail/engine, type: Directory}}
+  - {name: workload, hostPath: {path: /engine-test/run/mail/workload, type: Directory}}
+  - {name: peer, hostPath: {path: /engine-test/run/peer, type: Directory}}
+  - {name: out, hostPath: {path: /engine-test/run/live, type: Directory}}
+  - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 64Mi}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-mail-transport
+  namespace: mail-engine-a
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: mail-engine-a-postfix}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: mail}}
+    ports: [{protocol: TCP, port: 2610}, {protocol: TCP, port: @SMTP@}, {protocol: TCP, port: @SUBMISSION@}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-mail-store
+  namespace: mail-engine-a
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: mail-engine-a-dovecot}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: mail}}
+    ports: [{protocol: TCP, port: 2610}, {protocol: TCP, port: @IMAPS@}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-mail-filter
+  namespace: mail-engine-a
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: mail-engine-a-rspamd}}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: mail}}
+    ports: [{protocol: TCP, port: 2610}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-only-postfix
+  namespace: mail-engine-a
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  clusterIP: "@TRANSPORT@"
+  selector: {app.kubernetes.io/name: mail-engine-a-postfix}
+  ports: [{name: control, port: 2610}, {name: smtp, port: @SMTP@}, {name: submission, port: @SUBMISSION@}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-only-dovecot
+  namespace: mail-engine-a
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  clusterIP: "@STORE@"
+  selector: {app.kubernetes.io/name: mail-engine-a-dovecot}
+  ports: [{name: control, port: 2610}, {name: imaps, port: @IMAPS@}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-only-rspamd
+  namespace: mail-engine-a
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  clusterIP: "@FILTER@"
+  selector: {app.kubernetes.io/name: mail-engine-a-rspamd}
+  ports: [{name: control, port: 2610}]
