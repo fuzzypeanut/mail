@@ -139,12 +139,24 @@
     await saving
   }
 
+  /** The draft as it is stored now. If it can't be read, the editor stays as it is and says so. */
+  async function stored(): Promise<Draft | undefined> {
+    try {
+      const latest = await api.get<Draft>('/draft', {id: draftId})
+      error = ''
+      return latest
+    } catch (e) { error = explain(e, 'The latest version of the draft could not be loaded.'); return undefined }
+  }
   async function loadLatest() {
-    apply(await api.get<Draft>('/draft', {id: draftId}))
+    const latest = await stored()
+    if (!latest) return
+    apply(latest)
     saveState = 'saved'
   }
   async function keepMine() {
-    revision = (await api.get<Draft>('/draft', {id: draftId})).revision
+    const latest = await stored()
+    if (!latest) return
+    revision = latest.revision
     saveState = 'dirty'
     await save()
   }
@@ -268,8 +280,9 @@
       await api.send('DELETE', `/draft?id=${encodeURIComponent(draftId)}`, undefined, {'If-Match': `"${revision}"`})
       onclose()
     } catch (e) {
-      if (failure(e).status === 412) { revision = (await api.get<Draft>('/draft', {id: draftId})).revision; await discard() }
-      else error = explain(e)
+      if (failure(e).status !== 412) { error = explain(e); return }
+      const latest = await stored()
+      if (latest) { revision = latest.revision; await discard() }
     }
   }
 
