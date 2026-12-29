@@ -17,6 +17,12 @@ echo 'PASS messages with values that the database refuses are stored without the
 received costly
 echo 'PASS costly markup is shown as text, and Mail answers others meanwhile'
 
+received headers
+docker restart "$project-mail" >/dev/null
+received headers_after
+[ "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$project-mail")" = 'false 0 true' ] || { echo 'FAIL Mail ran out of memory'; exit 1; }
+echo 'PASS a message whose header is over the limits is listed, downloaded, moved and deleted, and Mail and the messages after it go on, also after a restart'
+
 docker run -d --name "$project-dovecot" --network "$network" --network-alias dovecot --memory 512m --cpus 1 \
     -e USER_PASSWORD=perf-secret -v "$root/mailserver/dovecot.crt:/etc/dovecot/ssl/tls.crt:ro" \
     -v "$root/mailserver/dovecot.key:/etc/dovecot/ssl/tls.key:ro" "$dovecot" >/dev/null

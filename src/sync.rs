@@ -7,7 +7,7 @@ use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use serde_json::json;
 use sqlx::{FromRow, Row};
 use uuid::Uuid;
-use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, imap, mime, net::Failure};
+use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, headers, imap, mime, net::Failure};
 
 fn database(error: sqlx::Error) -> Failure {
     eprintln!("mail sync database error: {error}");
@@ -48,10 +48,12 @@ impl Held {
 
 pub const BODY_CACHE_LIMIT: i32 = 4 * 1024 * 1024;
 const HEADER_BATCH: usize = 250;
+/// The most bytes of headers that one account fetches at once.
+const HEADER_BYTES: usize = 2 * 1024 * 1024;
 const NEW_PER_CYCLE: usize = 5000;
 const BODIES_PER_CYCLE: i64 = 400;
-/// Bound the bytes fetched in one body request so memory stays flat for large messages.
-const BODY_BATCH_BYTES: i64 = 8 * 1024 * 1024;
+/// The most bytes of contents that one account fetches at once: as much as the largest that is kept.
+const BODY_BATCH_BYTES: i64 = BODY_CACHE_LIMIT as i64;
 const POLL: &str = "60 seconds";
 
 pub fn spawn(app: Arc<App>) {
@@ -271,8 +273,33 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     };
     let mut taken = 0;
     for batch in new.chunks(HEADER_BATCH) {
-        let fetched = imap::fetch(connection, batch, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?;
-        taken += insert_headers(app, held, folder.id, uidvalidity, &fetched, pending_rules, &blocked).await?;
+        // The size of a message bounds that of its header, so it says how many are fetched at once. Some servers leave the
+        // header out of it, so no more of any header is asked for than Mail reads.
+        let sizes: Vec<(u32, usize)> = imap::fetch(connection, batch, "(UID RFC822.SIZE)").await?.iter()
+            .filter_map(|f| Some((f.uid?, f.size.map_or(usize::MAX, |size| size as usize)))).collect();
+        for (uids, bytes) in together(&sizes) {
+            // What was received, and the same taken apart.
+            let _space = crate::content::fetching(2 * bytes).await;
+            let items = format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER]<0.{}>)", headers::BYTES + 1);
+            connection.session.as_mut().expected(true);
+            let fetched = imap::fetch(connection, &uids, &items).await;
+            connection.session.as_mut().expected(false);
+            let mut answers = Vec::new();
+            match fetched {
+                // A server that gives no part of a header. Those that can't be too large are asked for as a whole; the others
+                // are listed without what their senders wrote.
+                Err(Failure::Protocol) => {
+                    eprintln!("mail sync: the server refused a part of a header");
+                    let (small, large): (Vec<u32>, Vec<u32>) = uids.iter().partition(|uid| sizes.iter().any(|(of, size)| of == *uid && *size <= headers::BYTES));
+                    answers.push(imap::fetch(connection, &small, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?);
+                    answers.push(imap::fetch(connection, &large, "(UID FLAGS INTERNALDATE RFC822.SIZE)").await?);
+                }
+                fetched => answers.push(fetched?),
+            }
+            for fetched in &answers {
+                taken += insert_headers(app, held, folder.id, uidvalidity, fetched, pending_rules, &blocked).await?;
+            }
+        }
     }
     // Flag changes: CONDSTORE deltas when available, otherwise a bounded recent window plus an hourly full pass.
     let previous_modseq = if reset { None } else { folder.highest_modseq };
@@ -299,10 +326,25 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     Ok((more, selected.keywords, taken))
 }
 
+/// Messages whose headers are fetched at once, and the most bytes that these have together.
+fn together(messages: &[(u32, usize)]) -> Vec<(Vec<u32>, usize)> {
+    let mut out: Vec<(Vec<u32>, usize)> = Vec::new();
+    for (uid, size) in messages {
+        let size = (*size).min(headers::BYTES + 1);
+        match out.last_mut() {
+            Some((uids, bytes)) if *bytes + size <= HEADER_BYTES => { uids.push(*uid); *bytes += size }
+            _ => out.push((vec![*uid], size)),
+        }
+    }
+    out
+}
+
 /// What is stored of a new message before its content is downloaded.
 struct Header { id: Uuid, uid: i64, message_id: Option<String>, thread: String, subject: String, from_name: String, from_address: String,
     recipients: mime::Recipients, sent_at: chrono::DateTime<chrono::Utc>, size: i32, seen: bool, flagged: bool, answered: bool,
-    keywords: serde_json::Value, attachments: bool, modseq: Option<i64>, state: &'static str, blocked: bool }
+    keywords: serde_json::Value, attachments: bool, modseq: Option<i64>, state: &'static str, blocked: bool,
+    /// Its header is over the limits: no rule is applied to it.
+    overlong: bool }
 
 impl Header {
     /// The same message without anything that its sender wrote. It is listed without a subject and a sender, and read from
@@ -311,7 +353,7 @@ impl Header {
         Header { id: self.id, uid: self.uid, message_id: None, thread: self.id.to_string(), subject: String::new(), from_name: String::new(),
             from_address: String::new(), recipients: mime::no_recipients(), sent_at: self.sent_at, size: self.size, seen: self.seen,
             flagged: self.flagged, answered: self.answered, keywords: json!([]), attachments: self.attachments, modseq: self.modseq,
-            state: "failed", blocked: self.blocked }
+            state: "failed", blocked: self.blocked, overlong: self.overlong }
     }
 }
 
@@ -337,6 +379,7 @@ async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, 
             size, seen, flagged, answered, keywords: json!(words), attachments: summary.has_attachments, modseq: item.modseq.map(|m| m as i64),
             state: if size > BODY_CACHE_LIMIT { "large" } else { "pending" },
             // Any From address on a list blocks the message (B-2).
+            overlong: !headers::whole(header),
             blocked: pending_rules && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty() })
     }).collect();
     store_headers(app, held, folder, uidvalidity, &headers, pending_rules).await
@@ -374,7 +417,7 @@ async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid,
     let h = headers;
     let stored = sqlx::query(&format!("INSERT INTO message (account_id,folder_id,uidvalidity,id,uid,message_id,thread_key,subject,from_name,from_address,recipients,
             sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked,search,rules_applied)
-        SELECT $1,$2,$3,u.*, {SEARCH}, NOT $21
+        SELECT $1,$2,$3,u.*, {SEARCH}, NOT $21 OR u.id = ANY($23)
         FROM UNNEST($4::uuid[],$5::int8[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::timestamptz[],$13::int4[],
             $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[],$22::bool[])
             AS u(id,uid,message_id,thread_key,subject,from_name,from_address,recipients,sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked)
@@ -384,7 +427,13 @@ async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid,
         .bind(column(h, |m| m.from_address.clone())).bind(column(h, |m| sqlx::types::Json(m.recipients.clone()))).bind(column(h, |m| m.sent_at))
         .bind(column(h, |m| m.size)).bind(column(h, |m| m.seen)).bind(column(h, |m| m.flagged)).bind(column(h, |m| m.answered))
         .bind(column(h, |m| m.keywords.clone())).bind(column(h, |m| m.attachments)).bind(column(h, |m| m.modseq))
-        .bind(column(h, |m| m.state)).bind(pending_rules).bind(column(h, |m| m.blocked)).execute(db).await?;
+        .bind(column(h, |m| m.state)).bind(pending_rules).bind(column(h, |m| m.blocked))
+        // A blocked one still has to go to Junk.
+        .bind(h.iter().filter(|m| m.overlong && !m.blocked).map(|m| m.id).collect::<Vec<_>>()).execute(&mut *db).await?;
+    let overlong: Vec<Uuid> = h.iter().filter(|m| m.overlong).map(|m| m.id).collect();
+    if !overlong.is_empty() {
+        sqlx::query("UPDATE message SET preview=$2 WHERE id=ANY($1)").bind(overlong).bind(mime::preview(mime::NOT_SHOWN)).execute(db).await?;
+    }
     Ok(stored.rows_affected())
 }
 
@@ -468,6 +517,9 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
                 // A message of an earlier validity epoch is left as it is: the folder's next synchronization removes it.
                 let current: Vec<_> = batch.iter().filter(|(_, _, v, _)| *v == selected.uidvalidity as i64).collect();
                 let uids: Vec<u32> = current.iter().map(|(_, uid, _, _)| *uid).collect();
+                // What was received, for which the connection may keep twice the room, and the text of one message.
+                let bytes: i64 = current.iter().map(|(_, _, _, size)| (*size).max(0)).sum();
+                let _space = crate::content::fetching(3 * bytes as usize).await;
                 let fetched = imap::fetch(connection, &uids, "(UID BODY.PEEK[])").await?;
                 let mut seen_ids = HashSet::new();
                 for item in &fetched {

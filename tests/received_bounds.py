@@ -107,6 +107,67 @@ def costly():
         print(f"MEASURED four costly messages at once: {time.time() - started:.1f} s, the slowest answer to another request {slowest:.2f} s")
     assert "<b>Cell</b>" in read("Received layout")["html"]
 
+def long_headers():
+    """Three messages whose headers are over the limits, each larger than Mail could hold when it is taken apart."""
+    line = lambda text, size: text * (size // len(text))
+    return {
+        "Received long authors": "\r\n".join(["Subject: Received long authors", "Date: Tue, 15 Dec 2026 10:00:00 +0000", "To: alice@example.test",
+                                              "From: " + line("a@b,\r\n ", 3 * 1024 * 1024) + "c@d", "", "Text", ""]),
+        "Received long fields": header("Received long fields") + line("a:\r\n", 3 * 1024 * 1024) + "\r\nText\r\n",
+        "Received long part": header("Received long part", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=b") + "\r\n--b\r\n"
+            + line("a:\r\n", 3 * 1024 * 1024) + "\r\nText\r\n--b--\r\n"}
+
+NOT_SHOWN = "This message can't be shown, because its header is too large."
+
+def headers():
+    wait(ready, "Mail")
+    account = load_state()["account"]
+    rule = dict(id=str(uuid4()), name="Star", conditions=[dict(field="subject", op="contains", value="received")], actions=dict(star=True))
+    api("PUT", "/rules", dict(rules=[rule]), params={"account": account}, headers={"If-Match": '"0"'})
+    known = {m["id"] for m in listed(account)}
+    append(list(long_headers().values()))
+    append([header("Received next", "Message-ID: <next@example.test>") + "\r\nOrdinary\r\n"])
+    settled(account)
+    new = wait(lambda: (lambda found: found if len(found) == 4 else None)({m["subject"]: m for m in listed(account) if m["id"] not in known}), "the messages with long headers and the next one", 120)
+    assert set(new) == {*long_headers(), "Received next"}, set(new)
+    settled(account)
+    # The rule marks messages on the server. The header of the message with a long part is short, so the rule applies to it.
+    connection = imap_login("alice")
+    connection.select("INBOX", readonly=True)
+    marked = connection.search(None, "FLAGGED")[1][0].split()
+    subjects = [connection.fetch(n, "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")[1][0][1].decode().strip() for n in marked]
+    connection.logout()
+    assert sorted(subjects) == ["Subject: Received long part", "Subject: Received next"], subjects
+    assert account_status(account)["status"] == "connected"
+
+def headers_after():
+    """After Mail was restarted: the messages are still there and new ones still arrive. They can be read about, downloaded, moved
+    and deleted."""
+    wait(ready, "Mail")
+    account = load_state()["account"]
+    append([header("Received after a restart", "Message-ID: <restart@example.test>") + "\r\nOrdinary\r\n"])
+    settled(account)
+    wait(lambda: "Received after a restart" in [m["subject"] for m in listed(account)], "a message after the restart", 60)
+    by = {m["subject"]: m["id"] for m in listed(account)}
+    for subject, raw in long_headers().items():
+        message = api("GET", "/message", params={"id": by[subject]})
+        assert message["body"]["text"].startswith(NOT_SHOWN) and message["body"]["html"] is None, message["body"]["text"][:200]
+        assert [(a["index"], a["contentType"]) for a in message["body"]["attachments"]] == [(0, "message/rfc822")], message["body"]["attachments"]
+        content = b""
+        while True:
+            part = api("GET", "/attachment", params={"message": by[subject], "index": 0, "offset": len(content)})
+            content += base64.b64decode(part["data"])
+            if part["done"]:
+                break
+        assert content.strip() == raw.encode().strip(), (subject, len(content), len(raw))
+    ids = [by[subject] for subject in long_headers()]
+    assert sorted(api("POST", "/messages/move", dict(ids=ids, role="archive"))["moved"]) == sorted(ids)
+    settled(account)
+    box = folder(account, role="archive")["id"]
+    moved = wait(lambda: (lambda found: found if len(found) == 3 else None)([m["id"] for m in api("GET", "/messages", params={"folder": box, "limit": 100})["items"] if m["subject"] in long_headers()]), "the moved messages", 120)
+    assert sorted(api("POST", "/messages/move", dict(ids=moved, role="trash"))["moved"]) == sorted(moved)
+    settled(account)
+
 def large():
     """Two messages of almost 50 MiB in a mailbox of Dovecot."""
     connection = dovecot_login("load00@example.test")
@@ -282,4 +343,4 @@ def mixed():
     print(f"MEASURED ten members' uploads, long lists and large messages while eight of the largest messages are sent: {time.time() - started:.1f} s, "
           f"{len(again)} requests refused for want of room and asked again, an ordinary page took {sorted(small)[len(small) // 2]:.2f} s in the middle, {max(small):.2f} s at most")
 
-{f.__name__: f for f in (values, costly, large, read_one, read_many, members, mixed_prepare, shapes, mixed)}[sys.argv[1]]()
+{f.__name__: f for f in (values, costly, headers, headers_after, large, read_one, read_many, members, mixed_prepare, shapes, mixed)}[sys.argv[1]]()

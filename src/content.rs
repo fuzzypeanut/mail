@@ -90,6 +90,13 @@ pub async fn reserve(bytes: usize) -> Space {
     Space { _permit: pool.acquire_many(kib).await.ok(), _share: None }
 }
 
+/// Room for what synchronization fetches at once from a mail server that may be slow: in the large part, so that opening a
+/// small message never waits for it.
+pub async fn fetching(bytes: usize) -> Space {
+    let _waiting = Waiting::new();
+    Space { _permit: LARGE.acquire_many(bytes.div_ceil(1024).clamp(1, LARGE_KIB) as u32).await.ok(), _share: None }
+}
+
 /// The same without waiting. None if there is no room now.
 #[allow(dead_code)]
 pub fn try_reserve(bytes: usize) -> Option<Space> {

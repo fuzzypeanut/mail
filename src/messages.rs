@@ -395,12 +395,17 @@ pub async fn attachment(State(app): State<Arc<App>>, headers: HeaderMap, Query(p
     let who = actor(&app, &headers).await?;
     let (_, raw) = raw(&app, &who, part.message).await?;
     let (answer, space) = crate::html::apart(who.id, move || {
-        let message = mime::parse(&raw).ok_or(MISSING)?;
-        let (info, bytes) = mime::attachment_bytes(&message, part.index).ok_or(MISSING)?;
+        let message = mime::parse(&raw);
+        let (info, bytes) = match &message {
+            Some(message) => mime::attachment_bytes(message, part.index).ok_or(MISSING)?,
+            None if part.index == 0 && mime::not_shown(&raw) => (mime::itself(&raw), std::borrow::Cow::Borrowed(&raw[..])),
+            None => return Err(MISSING),
+        };
         if part.offset > bytes.len() { return Err(INVALID) }
         let end = part.offset.saturating_add(CHUNK).min(bytes.len());
         let answer = json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
             "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()});
+        drop(bytes);
         drop(message);
         Ok((answer, raw.done()))
     }).await??;

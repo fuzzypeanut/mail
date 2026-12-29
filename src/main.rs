@@ -6,6 +6,7 @@ mod drafts;
 mod engine;
 mod groups;
 mod hosting;
+mod headers;
 mod html;
 mod sharing_directory;
 mod folders;

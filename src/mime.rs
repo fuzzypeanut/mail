@@ -4,15 +4,21 @@ use std::{borrow::Cow, collections::HashMap, sync::{Arc, Mutex}};
 use mail_parser::{Message, MessageParser};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use crate::headers;
 
 pub const MAX_MESSAGE_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_INDEX_TEXT: usize = 64 * 1024;
 const MAX_HTML: usize = 2 * 1024 * 1024;
+/// What stands in the place of a message whose headers are over the limits. The message itself is its only attachment.
+pub const NOT_SHOWN: &str = "This message can't be shown, because its header is too large. You can download it as a file, move it or delete it.";
 
-pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(400).max_encoded_nesting(4) }
+/// A message in a message is read only as it is. One that is encoded, which RFC 2046 forbids, is a file like others, so that
+/// the limits for headers hold in every depth.
+pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(400).max_encoded_nesting(0) }
 
+/// None if it is too large, or if a header in it is over the limits (`headers`).
 pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
-    if raw.len() > MAX_MESSAGE_BYTES { return None }
+    if raw.len() > MAX_MESSAGE_BYTES || !headers::fit(raw) { return None }
     parser().parse(raw)
 }
 
@@ -86,7 +92,7 @@ pub struct Summary {
 
 /// Summarize a header block (or full message) for listing and threading.
 pub fn summarize(raw: &[u8]) -> Summary {
-    let parsed = parser().parse_headers(raw);
+    let parsed = parser().parse_headers(headers::readable(raw).0);
     let Some(message) = parsed.as_ref() else {
         return Summary { message_id: None, in_reply_to: None, refs: Vec::new(), subject: String::new(), from: Mailbox::default(),
             recipients: no_recipients(), sent_at: None, has_attachments: false };
@@ -111,10 +117,10 @@ pub fn summarize(raw: &[u8]) -> Summary {
 }
 
 /// The text of every author in every From field of a header block (or full message), each to be read with `addresses`. A
-/// message can name several authors, and blocking (PRD 0067 B-2) must see all of them, so there is no cap, and none is
-/// shortened: the header block itself is bounded by the fetch.
+/// message can name several authors, and blocking (PRD 0067 B-2) must see all of them, so none is shortened. Of a header over
+/// the limits these are the first; such a message is never handled as if all of them were known (`headers::whole`).
 pub fn senders(raw: &[u8]) -> Vec<String> {
-    parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
+    parser().parse_headers(headers::readable(raw).0).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
 }
 
 /// The longest From field, or author in it, that is kept or read again as it is when no address was found in it. No honest
@@ -134,8 +140,9 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             let name = m.name().unwrap_or_default();
             let text = m.address().filter(|a| !a.trim().is_empty()).or_else(|| name.contains(is_at).then_some(name))?;
             Some((name.to_owned(), text.to_owned()))
-        }).collect()).unwrap_or_default()
+        }).take(headers::AUTHORS).collect()).unwrap_or_default()
     }
+    if !headers::authors_fit(message) { return read(message.from()) }
     let readable = |found: &[(String, String)]| found.iter().any(|(_, text)| !addresses(text).is_empty());
     let mut found = Vec::new();
     for header in message.headers().all(mail_parser::HeaderName::From) {
@@ -407,7 +414,7 @@ pub fn attachments(message: &Message<'_>) -> Vec<Attachment> {
         let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
             .unwrap_or_else(|| "application/octet-stream".into());
         let name = part.attachment_name().map(|n| safe_filename(n)).unwrap_or_else(|| {
-            if part.is_message() { "message.eml".into() } else { format!("attachment-{}", index + 1) }
+            if content_type.starts_with("message/") { "message.eml".into() } else { format!("attachment-{}", index + 1) }
         });
         Attachment { index, name, content_type, size: part.decoded_len(), inline: part.is_inline() && part.content_id().is_some(),
             content_id: part.content_id().map(|c| clean_id(c)) }
@@ -523,6 +530,12 @@ fn rename_in_tags(html: &str) -> String {
 }
 
 pub fn view(raw: &[u8]) -> Option<(View, Vec<String>)> {
+    if not_shown(raw) {
+        let header = parser().parse_headers(headers::readable(raw).0);
+        let named = |list: fn(&Message<'_>) -> Vec<Mailbox>| header.as_ref().map(list).unwrap_or_default();
+        return Some((View { html: None, text: NOT_SHOWN.into(), images: Vec::new(), remote_blocked: 0, attachments: vec![itself(raw)],
+            reply_to: Vec::new(), to: named(|m| mailboxes(m.to())), cc: named(|m| mailboxes(m.cc())), bcc: Vec::new(), list_unsubscribe: None, invitation: None }, Vec::new()));
+    }
     let message = parse(raw)?;
     let attachments = attachments(&message);
     let inline: HashMap<String, usize> = attachments.iter().filter_map(|a| a.content_id.clone().map(|c| (c, a.index))).collect();
@@ -544,9 +557,21 @@ pub fn view(raw: &[u8]) -> Option<(View, Vec<String>)> {
 }
 
 /// Inline images are listed with the full attachment set for the client resolver.
-pub fn all_attachments(raw: &[u8]) -> Vec<Attachment> { parse(raw).map(|m| attachments(&m)).unwrap_or_default() }
+pub fn all_attachments(raw: &[u8]) -> Vec<Attachment> {
+    if not_shown(raw) { return vec![itself(raw)] }
+    parse(raw).map(|m| attachments(&m)).unwrap_or_default()
+}
+
+/// Whether a message is not shown because of its headers.
+pub fn not_shown(raw: &[u8]) -> bool { raw.len() <= MAX_MESSAGE_BYTES && !headers::fit(raw) }
+
+/// A message that is not shown, as its own attachment.
+pub fn itself(raw: &[u8]) -> Attachment {
+    Attachment { index: 0, name: "message.eml".into(), content_type: "message/rfc822".into(), size: raw.len(), inline: false, content_id: None }
+}
 
 pub fn index_text(raw: &[u8]) -> (String, bool) {
+    if not_shown(raw) { return (NOT_SHOWN.into(), true) }
     let Some(message) = parse(raw) else { return (String::new(), false) };
     let text = message.body_text(0).map(|t| clean_text(&t, MAX_INDEX_TEXT)).unwrap_or_default();
     let has = message.attachments().any(|p| !(p.is_inline() && p.content_id().is_some()));

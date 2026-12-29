@@ -222,6 +222,8 @@ pub async fn replies(State(app): State<Arc<App>>, headers: HeaderMap, Query(page
 /// Record attendance claims from a cached Inbox message, inside the caller's body-caching transaction. A message from a
 /// blocked sender is never passed to Calendar, even while its move to Junk is still outstanding (PRD 0067 B-12).
 pub async fn record(tx: &mut sqlx::PgConnection, message: Uuid, raw: &[u8]) -> Result<(), sqlx::Error> {
+    // Of more authors than Mail reads, none is the one who answers.
+    if !crate::headers::whole(raw) { return Ok(()) }
     let Some(parsed) = mime::parse(raw) else { return Ok(()) };
     let Some(text) = parsed.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text()) else { return Ok(()) };
     if text.len() > invite::MAX_INCOMING { return Ok(()) }
