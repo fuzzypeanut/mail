@@ -60,7 +60,28 @@ pub trait StandIn: Send + Sync {
     fn ask(&self, program: Program, request: &Request, still: Option<&(dyn Fn() -> bool + Sync)>) -> Option<Answer>;
 }
 
+/// How long a connection to an agent may take to stand, the handshake included, before Mail makes another one: the
+/// first time and the second time. The third has what is left of the time for the whole request.
+const STANDS_WITHIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+/// What `make` gives, asked anew when it takes too long (`STANDS_WITHIN`). A definite failure is the answer at once.
+/// A single connection can be lost on its way while every other one is answered (issue 111). Seen on Kubernetes: a
+/// renewal sent to a pod that was just killed stays in the node's connection table for two minutes, with that pod's
+/// address, and a later connection from the same port of Mail's is sent there too. Mail waited for it longer than a
+/// lease. A new connection has another port. Nothing is sent before a connection stands, so nothing is asked twice.
+async fn made<T, F: Future<Output = Option<T>>>(make: impl Fn() -> F) -> Option<T> {
+    for within in STANDS_WITHIN { if let Ok(made) = tokio::time::timeout(within, make()).await { return made } }
+    make().await
+}
+
 impl Link {
+    /// A connection to one agent, whose certificate was checked. Nothing is sent on it yet.
+    async fn connected(&self, program: Program) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
+        let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
+        TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()
+    }
+
     fn host(&self, program: Program) -> &str { match program { Program::Postfix => &self.transport, Program::Dovecot => &self.store, Program::Rspamd => &self.filter } }
 
     /// One request to one agent. None: the agent was not reached, what came back is not an answer of that agent, or
@@ -70,9 +91,7 @@ impl Link {
         #[cfg(test)]
         if let Some(agents) = &self.stand_in { return agents.ask(program, request, still).filter(|answer| answer.state.protocol == wire::PROTOCOL && answer.state.program == program.directory()) }
         let exchange = async {
-            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
-            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
-            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            let mut stream = made(|| self.connected(program)).await?;
             if !still.is_none_or(|still| still()) { return None }
             stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
             stream.flush().await.ok()?;
@@ -92,9 +111,7 @@ impl Link {
     /// answer that is no refusal.
     async fn converse(&self, program: Program, request: &Request) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
         let begun = async {
-            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
-            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
-            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            let mut stream = made(|| self.connected(program)).await?;
             stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
             stream.flush().await.ok()?;
             let mut length = [0; 4];
@@ -436,6 +453,24 @@ mod tests {
         State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0, fence: 0 }
     }
     fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, ..Answer::of(state) } }
+
+    /// Issue 111: a connection that never stands is given up and another one is made. A definite failure is not tried
+    /// again, and what stands late in the last attempt is still taken.
+    #[tokio::test]
+    async fn a_connection_that_does_not_stand_is_made_anew_and_a_failure_is_an_answer() {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let number = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let began = std::time::Instant::now();
+        let second = made(|| { let number = number(); async move { if number == 1 { std::future::pending::<()>().await } Some(number) } }).await;
+        assert_eq!(second, Some(2));
+        assert!(began.elapsed() < Duration::from_secs(wire::LEASE_MS / 1000), "the lost connection took a whole lease");
+        asked.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(made(|| { let _ = number(); async { None::<()> } }).await, None);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a definite failure was asked again");
+        asked.store(0, std::sync::atomic::Ordering::SeqCst);
+        let third = made(|| { let number = number(); async move { if number < 3 { std::future::pending::<()>().await } tokio::time::sleep(Duration::from_millis(2_500)).await; Some(number) } }).await;
+        assert_eq!(third, Some(3));
+    }
 
     /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
     #[test]
