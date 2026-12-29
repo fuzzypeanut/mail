@@ -24,6 +24,7 @@ mod background;
 mod settings;
 mod smtp;
 mod sync;
+mod turns;
 
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
 use anyhow::{Context, Result, ensure};
@@ -67,7 +68,7 @@ pub struct App {
     returning: background::Returning,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
-    pub sync_slots: Arc<tokio::sync::Semaphore>,
+    pub syncing: Arc<turns::Turns>,
     pub wake: tokio::sync::Notify,
     pub sending: send::Limits,
     /// The hosting engine the operator selected (PRD 0093). None is the default: Mail then starts no engine workload and
@@ -361,7 +362,7 @@ async fn main() -> Result<()> {
     let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), returning: Default::default(), policy, sealer,
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
+        syncing: Default::default(), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());

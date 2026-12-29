@@ -1154,7 +1154,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=21).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 and 0021 of PRD 0098 included");
+    assert_eq!(versions, (1..=22).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 and 0021 of PRD 0098 included");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0015");
 
@@ -1190,7 +1190,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migrations 0016 to 0021 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 to 0022 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -3112,7 +3112,7 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
         returning: Default::default(),
         policy: approved(993),
         sealer: sealer(),
-        sync_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        syncing: Default::default(),
         wake: tokio::sync::Notify::new(),
         sending: crate::send::Limits::from_env(),
         engine: Some(double.clone() as std::sync::Arc<dyn Engine>),

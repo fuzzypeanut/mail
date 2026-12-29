@@ -5,7 +5,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from mail import api, load_state, save_state
+from mail import (account_status, api, find, greenmail, load_state, message, other_actor, relay_control, save_state, settled, smtp_send)
 
 # More than Mail has database connections.
 CROWD = 40
@@ -41,6 +41,30 @@ def crowd_sends():
     for draft in load_state()["crowd"]:
         api("DELETE", "/draft", params={"id": draft["id"]}, headers={"If-Match": f'"{draft["revision"]}"'})
 
-phases = dict(crowd_prepare=crowd_prepare, crowd_saves=crowd_saves, crowd_sends=crowd_sends)
+# Mailboxes of one member (Alice) on a server that will hang: more than Mail synchronizes at a time.
+HANGING = [f"limits-hanging{n}" for n in range(6)]
+NEIGHBOUR = "limits-neighbour"
+
+def connect(name, provider, **who):
+    login = f"{name}@example.test"
+    greenmail("POST", "/api/user", dict(email=login, login=login, password="synthetic"))
+    account = api("POST", "/accounts", dict(displayName="Limits", email=login, provider=provider, username=login, password="synthetic"), expected=201, **who)["id"]
+    settled(account, **who)
+    return account
+
+def share_prepare():
+    smtp_send("bob", message("Limits snoozed", to=(NEIGHBOUR,)))
+    neighbour = connect(NEIGHBOUR, "fixture", who=other_actor)
+    assert find(neighbour, "Limits snoozed", who=other_actor)
+    save_state(limits=[connect(name, "counted") for name in HANGING], neighbour=neighbour)
+    relay_control("/imap/stall")
+
+def share_remove():
+    relay_control("/imap/resume")
+    state = load_state()
+    for account, who in [*((account, {}) for account in state["limits"]), (state["neighbour"], dict(who=other_actor))]:
+        api("DELETE", "/accounts", params={"id": account}, headers={"If-Match": f'"{account_status(account, **who)["revision"]}"'}, expected=(200, 204), **who)
+
+phases = dict(crowd_prepare=crowd_prepare, crowd_saves=crowd_saves, crowd_sends=crowd_sends, share_prepare=share_prepare, share_remove=share_remove)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

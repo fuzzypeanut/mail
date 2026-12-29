@@ -36,7 +36,7 @@ pub struct Account {
 
 pub const COLUMNS: &str = "organization,actor,id,revision,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,
     smtp_security,username,sealed_credential,sent_copy,status,status_code,last_sync_at,keywords_supported,
-    (sync_requested OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared";
+    (sync_requested OR sync_continues OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared";
 
 impl Account {
     pub fn imap(&self) -> Endpoint {

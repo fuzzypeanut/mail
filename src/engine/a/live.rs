@@ -699,7 +699,7 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         returning: Default::default(),
         policy: approved,
         sealer: Sealer::new(&[7; 32]).expect("a key"),
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        syncing: Default::default(),
         wake: tokio::sync::Notify::new(),
         sending: crate::send::Limits::from_env(),
         engine: Some(engine.clone() as Arc<dyn crate::engine::Engine>),
@@ -873,8 +873,7 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let resumed_late = loop {
         let (asked, status, code, next, last): (bool, String, Option<String>, f64, Option<f64>) = sqlx::query_as("SELECT sync_requested, status, status_code,
             extract(epoch FROM next_sync_at)::float8, extract(epoch FROM last_sync_at)::float8 FROM account WHERE id=$1").bind(account.id).fetch_one(&db).await.expect("the account");
-        // Until the worker takes the account nothing may have asked for it. (Afterwards the flag is the worker's own:
-        // a pass that has more to do asks for the next.)
+        // Until the worker takes the account nothing may have asked for it. (Afterwards a change of the cache may.)
         assert!(!asked || status != "error", "a synchronization was asked for, so this would not show that the worker goes on by itself");
         if status == "connected" {
             let late = last.expect("a synchronization that succeeded has its time") - due;

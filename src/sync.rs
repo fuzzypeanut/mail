@@ -3,11 +3,12 @@
 //! Each folder is keyed by (UIDVALIDITY, UID). Messages are inserted with conflict-free upserts, so
 //! retries and restarts never duplicate. A UIDVALIDITY change discards only that folder's cache.
 
-use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, PoisonError}, time::Duration};
 use serde_json::json;
 use sqlx::{FromRow, Row};
+use tokio::time::Instant;
 use uuid::Uuid;
-use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, imap, mime, net::Failure};
+use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, imap, mime, net::Failure, turns::{self, Candidate}};
 
 fn database(error: sqlx::Error) -> Failure {
     eprintln!("mail sync database error: {error}");
@@ -56,8 +57,31 @@ const BODIES_PER_CYCLE: i64 = 400;
 /// Bound the bytes fetched in one body request so memory stays flat for large messages.
 const BODY_BATCH_BYTES: i64 = 8 * 1024 * 1024;
 const POLL: &str = "60 seconds";
+/// How long one synchronization works on the Inbox, on all folders and on the bodies. What is left then waits behind the
+/// other mailboxes that are due, and the next synchronization goes on with it.
+const INBOX_TIME: Duration = Duration::from_secs(90);
+const FOLDERS_TIME: Duration = Duration::from_secs(180);
+const BODIES_TIME: Duration = Duration::from_secs(120);
+/// When a synchronization is ended wherever it is. These limits are looked at between commands, each of which has its own.
+const PASS_TIME: Duration = Duration::from_secs(600);
+/// Snoozed messages: accounts at a time, messages of one account at a time, and the time for them.
+const SNOOZE_ACCOUNTS: i64 = 4;
+const SNOOZE_MESSAGES: i64 = 50;
+const SNOOZE_TIME: Duration = Duration::from_secs(120);
 
 pub fn spawn(app: Arc<App>) {
+    let snoozing = app.clone();
+    tokio::spawn(async move {
+        loop {
+            match return_snoozed(&snoozing).await {
+                // More may be due than one round takes.
+                Ok(returned) if returned > 0 => continue,
+                Ok(_) => {}
+                Err(error) => eprintln!("mail snooze: {error}"),
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
     tokio::spawn(async move {
         let mut housekeeping = tokio::time::Instant::now();
         let mut report = background::Report::default();
@@ -72,7 +96,6 @@ pub fn spawn(app: Arc<App>) {
             if let Err(error) = claim(&app).await { eprintln!("mail sync scheduler: {error}") }
             if housekeeping.elapsed() >= Duration::from_secs(30) {
                 housekeeping = tokio::time::Instant::now();
-                if let Err(error) = return_snoozed(&app).await { eprintln!("mail snooze: {error}") }
                 if let Err(error) = apply_retention(&app).await { eprintln!("mail retention: {error}") }
                 if let Err(error) = report.write(&app).await { eprintln!("mail background access: {error}") }
             }
@@ -89,44 +112,60 @@ const DUE: &str = "status <> 'disabled' AND (status <> 'credentials' OR sync_req
     AND (next_sync_at <= clock_timestamp() OR sync_requested OR sync_lease_until IS NOT NULL)
     AND (sync_lease_until IS NULL OR sync_lease_until < clock_timestamp())";
 
+/// Start synchronizations while there are places and mailboxes that may have one (`turns`): first those that a member
+/// asked for, then whichever has been due longest.
 async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
-    let available = app.sync_slots.available_permits();
-    if available == 0 { return Ok(()) }
+    if app.syncing.limits().places { return Ok(()) }
     let members = background::admit(app, &format!("SELECT organization, actor, next_sync_at AS at FROM account WHERE {DUE}")).await?;
     if members.actors.is_empty() { return Ok(()) }
+    // Those who have reached a limit are left out here, so that they do not fill the list. A choice can bring others to
+    // their limit, so the list is read again until nothing is chosen.
+    let due = format!("SELECT id, organization, actor, server, sync_requested FROM (
+            SELECT id, organization, actor, lower(imap_host) AS server, sync_requested, next_sync_at,
+                row_number() OVER (PARTITION BY organization, actor ORDER BY sync_requested DESC, next_sync_at, id) AS nth
+            FROM account WHERE {DUE} AND {BACKGROUND_AUTHORIZED} AND {} AND NOT {} AND NOT (lower(imap_host) = ANY($5)) AND NOT (sync_requested AND $6)) due
+        WHERE nth <= {} ORDER BY sync_requested DESC, next_sync_at LIMIT 200",
+        background::among("account.organization", "account.actor", 1), background::among("account.organization", "account.actor", 3), turns::PER_MEMBER);
     // The claim makes this safe across replicas. It is renewed while the synchronization runs, and expires when Mail stops.
     // An expired claim is an unfinished synchronization, which is due at once: whatever asked for it was cleared when it started.
-    let statement = format!("UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + make_interval(secs => $2), sync_requested=false,
+    let take = format!("UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + make_interval(secs => $2), sync_requested=false, sync_continues=false,
         status=CASE WHEN status IN ('pending','connected','error') THEN 'syncing' ELSE status END
-        WHERE id IN (SELECT id FROM account WHERE {DUE} AND {BACKGROUND_AUTHORIZED} AND {}
-            ORDER BY sync_requested DESC, next_sync_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-        RETURNING {}, sync_claim", background::among("account.organization", "account.actor", 3), accounts::COLUMNS);
-    let claimed = sqlx::query(&statement).bind(available as i64).bind(app.sending.claim.as_secs_f64())
-        .bind(&members.organizations).bind(&members.actors).fetch_all(&app.db).await?;
-    for row in &claimed {
-        let held = Held { account: Account::from_row(row)?, claim: row.get("sync_claim") };
-        let Ok(permit) = app.sync_slots.clone().try_acquire_owned() else {
-            sqlx::query("UPDATE account SET sync_claim=NULL, sync_lease_until=NULL, sync_requested=true WHERE id=$1 AND sync_claim=$2")
-                .bind(held.account.id).bind(held.claim).execute(&app.db).await?;
-            continue;
-        };
-        let app = app.clone();
-        tokio::spawn(async move {
-            // A synchronization that has lost its claim is dropped with its connection. Its account belongs to another one.
-            let again = tokio::select! {
-                // A long download from a slow server ends with the owner's access, not at its next change.
-                result = background::during(&app, &held.account.organization, held.account.actor, sync_account(&app, &held)) => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
-                _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => false,
-            };
-            // An account that is due again at once (more to download, or asked for while this pass ran) is taken up now,
-            // not at the scheduler's next tick. So is an account that found every slot taken: the scheduler claims
-            // nothing while none is free, and this one is free before it looks again.
-            let full = app.sync_slots.available_permits() == 0;
-            drop(permit);
-            if again || full { app.wake.notify_waiters() }
-        });
+        WHERE id IN (SELECT id FROM account WHERE id = ANY($1) AND {DUE} AND {BACKGROUND_AUTHORIZED} FOR UPDATE SKIP LOCKED)
+        RETURNING {}, sync_claim", accounts::COLUMNS);
+    for _ in 0..turns::PLACES {
+        let limits = app.syncing.limits();
+        if limits.places { break }
+        let waiting: Vec<(Uuid, String, Uuid, String, bool)> = sqlx::query_as(&due).bind(&members.organizations).bind(&members.actors)
+            .bind(&limits.organizations).bind(&limits.actors).bind(&limits.servers).bind(limits.asked).fetch_all(&app.db).await?;
+        let mut chosen: HashMap<Uuid, Candidate> = app.syncing.choose(waiting.into_iter()
+            .map(|(account, organization, actor, server, asked)| Candidate { account, member: (organization, actor), server, asked }).collect())
+            .into_iter().map(|candidate| (candidate.account, candidate)).collect();
+        if chosen.is_empty() { break }
+        let claimed = sqlx::query(&take).bind(chosen.keys().copied().collect::<Vec<_>>()).bind(app.sending.claim.as_secs_f64()).fetch_all(&app.db).await?;
+        for row in &claimed {
+            let held = Held { account: Account::from_row(row)?, claim: row.get("sync_claim") };
+            let Some(candidate) = chosen.remove(&held.account.id) else { continue };
+            synchronize(app.clone(), held, app.syncing.take(candidate));
+        }
     }
     Ok(())
+}
+
+fn synchronize(app: Arc<App>, held: Held, turn: turns::Turn) {
+    tokio::spawn(async move {
+        // A synchronization that has lost its claim is dropped with its connection. Its account belongs to another one.
+        let again = tokio::select! {
+            // A long download from a slow server ends with the owner's access, not at its next change.
+            result = background::during(&app, &held.account.organization, held.account.actor, sync_account(&app, &held)) => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
+            _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => false,
+        };
+        // An account that is due again at once (more to download, or asked for while this pass ran) is taken up now,
+        // not at the scheduler's next tick. So is an account that found no place, or whose member or server had none
+        // left: this one is free before the scheduler looks again.
+        let limited = app.syncing.limits().any();
+        drop(turn);
+        if again || limited { app.wake.notify_waiters() }
+    });
 }
 
 /// Record the result and give the account back. Only the holder of the claim changes anything. True if the account is
@@ -137,8 +176,8 @@ async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result
     let (recorded, again) = match &result {
         Ok(more) => {
             let due: Option<bool> = sqlx::query_scalar(&format!("UPDATE account SET status='connected', status_code=NULL, last_sync_at=clock_timestamp(),
-                next_sync_at=clock_timestamp()+interval '{POLL}', sync_claim=NULL, sync_lease_until=NULL, sync_requested=sync_requested OR $2
-                WHERE id=$1 AND sync_claim=$3 RETURNING sync_requested"))
+                next_sync_at=CASE WHEN $2 THEN clock_timestamp() ELSE clock_timestamp()+interval '{POLL}' END, sync_continues=$2,
+                sync_claim=NULL, sync_lease_until=NULL WHERE id=$1 AND sync_claim=$3 RETURNING sync_requested OR sync_continues"))
                 .bind(account.id).bind(more).bind(held.claim).fetch_optional(&app.db).await?;
             (due.is_some(), due.unwrap_or(false))
         }
@@ -170,15 +209,46 @@ async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result
 struct FolderRow { id: Uuid, name: String, role: Option<String>, uidvalidity: Option<i64>, uidnext: Option<i64>,
     highest_modseq: Option<i64>, total: i32, unread: i32, full_flags_due: bool, cached: i64, pending: bool }
 
+/// One synchronization: when it began, and with which folder the next one goes on (none: all of them).
+struct Pass { begun: Instant, next: Mutex<Option<String>> }
+
+impl Pass {
+    fn next(&self) -> Option<String> { self.next.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+    fn go_on_with(&self, folder: Option<&FolderRow>) { *self.next.lock().unwrap_or_else(PoisonError::into_inner) = folder.map(|folder| folder.name.clone()) }
+}
+
 /// Returns whether more work remains for an immediate follow-up cycle.
 async fn sync_account(app: &App, held: &Held) -> Result<bool, Failure> {
-    let mut connection = accounts::connect_imap(app, &held.account).await?;
-    let result = sync_connected(app, held, &mut connection).await;
-    imap::logout(connection).await;
+    let resume: Option<String> = sqlx::query_scalar("SELECT sync_resume FROM account WHERE id=$1").bind(held.account.id).fetch_one(&app.db).await.map_err(database)?;
+    let pass = Pass { begun: Instant::now(), next: Mutex::new(resume.clone()) };
+    let result = tokio::time::timeout(PASS_TIME, async {
+        let mut connection = accounts::connect_imap(app, &held.account).await?;
+        let result = sync_connected(app, held, &mut connection, &pass).await;
+        imap::logout(connection).await;
+        result
+    }).await.unwrap_or(Err(Failure::Timeout));
+    // After a failure too: the next synchronization goes on behind the folder that failed, not up to it again.
+    let next = pass.next();
+    if next != resume {
+        sqlx::query("UPDATE account SET sync_resume=$2 WHERE id=$1 AND sync_claim=$3").bind(held.account.id).bind(next).bind(held.claim).execute(&app.db).await.map_err(database)?;
+    }
     result
 }
 
-async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connection) -> Result<bool, Failure> {
+/// The folders of this synchronization, in order: the Inbox, then the one to go on with and those behind it.
+fn from_resume(mut folders: Vec<FolderRow>, resume: Option<&str>) -> Vec<FolderRow> {
+    let inboxes = folders.iter().take_while(|folder| folder.inbox()).count();
+    if let Some(at) = resume.and_then(|name| folders.iter().position(|folder| folder.name == name)) {
+        if at > inboxes { folders.drain(inboxes..at); }
+    }
+    folders
+}
+
+impl FolderRow {
+    fn inbox(&self) -> bool { self.role.as_deref() == Some("inbox") }
+}
+
+async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connection, pass: &Pass) -> Result<bool, Failure> {
     let account = &held.account;
     let remote = imap::folders(connection).await?;
     let mut tx = held.begin(app).await?;
@@ -199,13 +269,27 @@ async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connectio
         EXISTS (SELECT FROM message m WHERE m.folder_id=folder.id AND NOT m.rules_applied) AS pending
         FROM folder WHERE account_id=$1 AND selectable ORDER BY (role='inbox') DESC NULLS LAST, role NULLS LAST, name LIMIT 500")
         .bind(account.id).fetch_all(&app.db).await.map_err(database)?;
+    let folders = from_resume(folders, pass.next().as_deref());
     let mut more = false;
     // What this pass took in: new headers, and bodies stored or settled. A pass that reports more to do continues at once
     // only if it got somewhere.
     let mut progress = 0;
     // Known only when this pass selected the Inbox; an unchanged Inbox keeps the stored value.
     let mut keywords: Option<bool> = None;
-    for folder in folders {
+    let mut others = 0;
+    for (at, folder) in folders.iter().enumerate() {
+        if !folder.inbox() {
+            // One other folder has its turn in every synchronization, however long the Inbox took.
+            if others > 0 && pass.begun.elapsed() >= FOLDERS_TIME {
+                pass.go_on_with(Some(folder));
+                more = true;
+                progress += 1;
+                break;
+            }
+            others += 1;
+            pass.go_on_with(folders.get(at + 1));
+        }
+        let until = if folder.inbox() { pass.begun + INBOX_TIME } else { pass.begun + FOLDERS_TIME };
         let status = match imap::status(connection, &folder.name).await {
             Ok(status) => status,
             Err(Failure::Protocol) => continue, // The folder vanished or is not accessible; the next listing reconciles it.
@@ -219,10 +303,10 @@ async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connectio
             // New mail that still waits, such as blocked mail whose move to Junk failed, is retried (PRD 0067 B-11).
             && !folder.pending;
         if unchanged { continue }
-        let (folder_more, folder_keywords, taken) = sync_folder(app, held, connection, &folder, &status).await?;
+        let (folder_more, folder_keywords, taken) = sync_folder(app, held, connection, folder, &status, until).await?;
         more |= folder_more;
         progress += taken;
-        if folder.role.as_deref() == Some("inbox") { keywords = Some(folder_keywords) }
+        if folder.inbox() { keywords = Some(folder_keywords) }
     }
     if let Some(keywords) = keywords.filter(|k| *k != account.keywords_supported) {
         let _ = sqlx::query("UPDATE account SET keywords_supported=$2 WHERE id=$1 AND sync_claim=$3").bind(account.id).bind(keywords).bind(held.claim).execute(&app.db).await;
@@ -236,8 +320,8 @@ async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connectio
 }
 
 /// Whether the folder has more new messages than one pass takes, whether it keeps keywords, and how many new headers this
-/// pass stored.
-async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, folder: &FolderRow, status: &imap::Status)
+/// pass stored. After `until` it takes no more, and leaves the rest for later.
+async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, folder: &FolderRow, status: &imap::Status, until: Instant)
     -> Result<(bool, bool, u64), Failure>
 {
     let selected = imap::select(connection, &folder.name).await?;
@@ -263,7 +347,7 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     let pending_rules = folder.role.as_deref() == Some("inbox") && folder.uidvalidity.is_some() && !reset;
     let mut new: Vec<u32> = server.difference(&cached).copied().collect();
     new.sort_unstable_by(|a, b| b.cmp(a));
-    let more = new.len() > NEW_PER_CYCLE;
+    let mut more = new.len() > NEW_PER_CYCLE;
     new.truncate(NEW_PER_CYCLE);
     // PRD 0067: new Inbox mail is checked against the blocked senders that apply now, once, as it arrives (B-6). The lists
     // are the mailbox owner's, also in a shared mailbox (B-5).
@@ -274,6 +358,7 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     };
     let mut taken = 0;
     for batch in new.chunks(HEADER_BATCH) {
+        if taken > 0 && Instant::now() >= until { more = true; break }
         let sizes: HashMap<u32, u32> = imap::fetch_batch(connection, batch, "(UID RFC822.SIZE)").await?.iter().filter_map(|f| Some((f.uid?, f.size?))).collect();
         for part in header_batches(batch, &sizes) {
             let fetched = imap::fetch_batch(connection, part, &format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER]<0.{HEADER_LIMIT}>)")).await?;
@@ -285,15 +370,19 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     let mut full_pass = false;
     let mut known: Vec<u32> = server.intersection(&cached).copied().collect();
     known.sort_unstable_by(|a, b| b.cmp(a));
-    // Each batch is stored before the next one is asked for.
+    // Each batch is stored before the next one is asked for. Changes that were not all taken in are asked for again: the
+    // folder keeps the position it had.
+    let mut complete = true;
     if let (true, Some(since)) = (connection.condstore, previous_modseq) {
         for batch in known.chunks(imap::CHANGED_BATCH) {
+            if Instant::now() >= until { complete = false; break }
             let changed = imap::changed_flags(connection, batch, since as u64).await?;
             apply_flags(app, held, folder.id, uidvalidity, &changed).await?;
         }
     } else {
         if !folder.full_flags_due { known.truncate(imap::FLAG_BATCH) } else { full_pass = true }
         for batch in known.chunks(imap::FLAG_BATCH) {
+            if Instant::now() >= until { complete = false; break }
             let current = imap::current_flags(connection, batch).await?;
             apply_flags(app, held, folder.id, uidvalidity, &current).await?;
         }
@@ -302,8 +391,8 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE folder SET uidvalidity=$2, uidnext=$3, highest_modseq=$4, total=$5, unread=$6, last_sync_at=clock_timestamp(),
         full_flags_at=CASE WHEN $7 OR full_flags_at IS NULL THEN clock_timestamp() ELSE full_flags_at END WHERE id=$1")
-        .bind(folder.id).bind(uidvalidity).bind(status.uidnext as i64).bind(status.highest_modseq.map(|m| m as i64))
-        .bind(status.messages as i32).bind(status.unseen as i32).bind(full_pass || connection.condstore).execute(&mut *tx).await.map_err(database)?;
+        .bind(folder.id).bind(uidvalidity).bind(status.uidnext as i64).bind(if complete { status.highest_modseq.map(|m| m as i64) } else { previous_modseq })
+        .bind(status.messages as i32).bind(status.unseen as i32).bind(complete && (full_pass || connection.condstore)).execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)?;
     Ok((more, selected.keywords, taken))
 }
@@ -405,6 +494,7 @@ async fn set_body_state(app: &App, held: &Held, message: Uuid, state: &str) -> R
 /// of the pass and of its count: otherwise the newest 400 of them would fill every pass, nothing older in any other
 /// folder would ever be downloaded, and every pass would report more to do.
 async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection) -> Result<(bool, u64), Failure> {
+    let until = Instant::now() + BODIES_TIME;
     let mut refused: Vec<String> = Vec::new();
     let mut left = BODIES_PER_CYCLE;
     let mut settled = 0;
@@ -435,6 +525,7 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
                 if let Some(last) = batches.last_mut() { last.push(item) }
             }
             for batch in batches.iter().filter(|b| !b.is_empty()) {
+                if settled > 0 && Instant::now() >= until { return Ok((true, settled)) }
                 // A message of an earlier validity epoch is left as it is: the folder's next synchronization removes it.
                 let current: Vec<_> = batch.iter().filter(|(_, _, v, _)| *v == selected.uidvalidity as i64).collect();
                 let uids: Vec<u32> = current.iter().map(|(_, uid, _, _)| *uid).collect();
@@ -472,39 +563,55 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
     }
 }
 
-/// Snoozed messages whose time has come return to the Inbox as unread on the server.
-async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<()> {
-    let members = background::admit(app, "SELECT a.organization, a.actor, m.snoozed_until AS at FROM message m JOIN account a ON a.id=m.account_id
-        WHERE m.snoozed_until <= clock_timestamp()").await?;
-    let due: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!("SELECT m.id, m.account_id FROM message m JOIN account ON account.id=m.account_id
-        WHERE m.snoozed_until <= clock_timestamp() AND {BACKGROUND_AUTHORIZED} AND {} ORDER BY m.snoozed_until LIMIT 200",
+/// SQL: snoozed messages whose time has come. One that could not be returned waits for its next attempt.
+const RETURNING: &str = "m.snoozed_until <= clock_timestamp() AND (m.snooze_retry_at IS NULL OR m.snooze_retry_at <= clock_timestamp()) AND account.status <> 'disabled'";
+
+/// Snoozed messages whose time has come return to the Inbox as unread on the server. A few accounts of different members at
+/// a time, whoever has waited longest first. The number of messages that returned.
+async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<usize> {
+    let members = background::admit(app, &format!("SELECT account.organization, account.actor, m.snoozed_until AS at FROM message m JOIN account ON account.id=m.account_id WHERE {RETURNING}")).await?;
+    if members.actors.is_empty() { return Ok(0) }
+    let accounts: Vec<Uuid> = sqlx::query_scalar(&format!("SELECT account_id FROM (SELECT DISTINCT ON (account.organization, account.actor) m.account_id, m.snoozed_until
+            FROM message m JOIN account ON account.id=m.account_id WHERE {RETURNING} AND {BACKGROUND_AUTHORIZED} AND {}
+            ORDER BY account.organization, account.actor, m.snoozed_until) first ORDER BY snoozed_until LIMIT {SNOOZE_ACCOUNTS}",
         background::among("account.organization", "account.actor", 1))).bind(&members.organizations).bind(&members.actors).fetch_all(&app.db).await?;
-    let mut accounts: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (message, account) in due { accounts.entry(account).or_default().push(message); }
-    for (account_id, ids) in accounts {
-        let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
-        let Some(account): Option<Account> = sqlx::query_as(&statement).bind(account_id).fetch_optional(&app.db).await? else { continue };
-        let rows: Vec<(Uuid, String, i64, i64)> = sqlx::query_as("SELECT m.id, f.name, m.uidvalidity, m.uid FROM message m JOIN folder f ON f.id=m.folder_id WHERE m.id = ANY($1)")
-            .bind(&ids).fetch_all(&app.db).await?;
-        let mut done = Vec::new();
-        let mut by_folder: HashMap<(String, i64), Vec<(Uuid, u32)>> = HashMap::new();
-        for (id, folder, validity, uid) in rows { by_folder.entry((folder, validity)).or_default().push((id, uid as u32)); }
-        // What was not reached stays due.
-        let _ = background::during(app, &account.organization, account.actor, async {
-            let mut connection = accounts::connect_imap(app, &account).await?;
-            for ((folder, validity), items) in by_folder {
-                let Ok(selected) = imap::select(&mut connection, &folder).await else { continue };
-                if selected.uidvalidity as i64 != validity { done.extend(items.iter().map(|(id, _)| *id)); continue }
-                let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
-                if !background::allowed(app, &account.organization, &[account.actor]).await { break }
-                if imap::store(&mut connection, &uids, "-FLAGS.SILENT (\\Seen)").await.is_ok() { done.extend(items.iter().map(|(id, _)| *id)) }
-            }
-            imap::logout(connection).await;
-            Ok(())
-        }).await;
-        sqlx::query("UPDATE message SET snoozed_until=NULL, seen=false WHERE id = ANY($1)").bind(&done).execute(&app.db).await?;
+    let returned = futures::future::join_all(accounts.into_iter().map(|account| async move {
+        return_snoozed_of(app, account).await.unwrap_or_else(|error| { eprintln!("mail snooze: {error}"); 0 })
+    })).await;
+    Ok(returned.into_iter().sum())
+}
+
+async fn return_snoozed_of(app: &App, account: Uuid) -> Result<usize, sqlx::Error> {
+    let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
+    let Some(account): Option<Account> = sqlx::query_as(&statement).bind(account).fetch_optional(&app.db).await? else { return Ok(0) };
+    let rows: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(&format!("SELECT m.id, f.name, m.uidvalidity, m.uid FROM message m JOIN folder f ON f.id=m.folder_id
+        JOIN account ON account.id=m.account_id WHERE m.account_id=$1 AND {RETURNING} ORDER BY m.snoozed_until LIMIT {SNOOZE_MESSAGES}"))
+        .bind(account.id).fetch_all(&app.db).await?;
+    let all: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
+    let mut by_folder: HashMap<(String, i64), Vec<(Uuid, u32)>> = HashMap::new();
+    for (id, folder, validity, uid) in rows { by_folder.entry((folder, validity)).or_default().push((id, uid as u32)); }
+    let mut done: Vec<Uuid> = Vec::new();
+    let work = tokio::time::timeout(SNOOZE_TIME, async {
+        let mut connection = accounts::connect_imap(app, &account).await?;
+        for ((folder, validity), items) in by_folder {
+            let Ok(selected) = imap::select(&mut connection, &folder).await else { continue };
+            if selected.uidvalidity as i64 != validity { done.extend(items.iter().map(|(id, _)| *id)); continue }
+            let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
+            if !background::allowed(app, &account.organization, &[account.actor]).await { return Err(Failure::Access) }
+            if imap::store(&mut connection, &uids, "-FLAGS.SILENT (\\Seen)").await.is_ok() { done.extend(items.iter().map(|(id, _)| *id)) }
+        }
+        imap::logout(connection).await;
+        Ok(())
+    });
+    let result = background::during(app, &account.organization, account.actor, async { work.await.unwrap_or(Err(Failure::Timeout)) }).await;
+    // Only what is still due: the member may have chosen another time meanwhile.
+    sqlx::query("UPDATE message SET snoozed_until=NULL, snooze_retry_at=NULL, seen=false WHERE id = ANY($1) AND snoozed_until <= clock_timestamp()").bind(&done).execute(&app.db).await?;
+    // What failed is passed over for a while. When access ended, nothing failed: it stays due for when access returns.
+    if result != Err(Failure::Access) {
+        sqlx::query("UPDATE message SET snooze_retry_at=clock_timestamp() + interval '10 minutes' WHERE id = ANY($1) AND NOT (id = ANY($2)) AND snoozed_until <= clock_timestamp()")
+            .bind(&all).bind(&done).execute(&app.db).await?;
     }
-    Ok(())
+    Ok(done.len())
 }
 
 /// Remove cached message content older than each account's retention period: the owner's choice, within the most days
@@ -544,5 +651,18 @@ mod tests {
             assert_eq!(parts.concat(), batch, "every message once, in order");
         }
         assert!(header_batches(&[], &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_synchronization_goes_on_where_the_last_one_stopped() {
+        let folders = |names: &[&str]| names.iter().map(|name| FolderRow { id: Uuid::new_v4(), name: (*name).into(), role: (*name == "INBOX").then(|| "inbox".into()),
+            uidvalidity: None, uidnext: None, highest_modseq: None, total: 0, unread: 0, full_flags_due: false, cached: 0, pending: false }).collect::<Vec<_>>();
+        let order = |names: &[&str], resume| from_resume(folders(names), resume).into_iter().map(|folder| folder.name).collect::<Vec<_>>();
+        let all = ["INBOX", "Archive", "Sent", "Work"];
+        assert_eq!(order(&all, None), all);
+        assert_eq!(order(&all, Some("Sent")), ["INBOX", "Sent", "Work"], "the Inbox has a turn every time");
+        assert_eq!(order(&all, Some("Archive")), all);
+        assert_eq!(order(&all, Some("Removed")), all, "a folder that is gone");
+        assert_eq!(order(&all[1..], Some("Work")), ["Work"], "without an Inbox");
     }
 }
