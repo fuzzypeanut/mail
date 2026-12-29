@@ -590,10 +590,27 @@ def unpacked(name, data):
     return found + [(name + ": the names in it", "\n".join(names))]
 
 
+def without_event(content):
+    """A build record (SLSA provenance) without the event that started the build. On GitHub, buildx copies the whole event
+    into the record: the messages of the pushed commits, or the text of the pull request. That describes the run, not
+    the image, and may name anything. Only this one member is taken out. The rest of the record is still read: the
+    build file, its arguments and the images it was built from. Any other document, one with another form and one
+    that gives a key twice are returned as they are."""
+    try:
+        document = parse_json(content)
+        if document["_type"] != "https://in-toto.io/Statement/v1" or document["predicateType"] != "https://slsa.dev/provenance/v1":
+            return content
+        del document["predicate"]["buildDefinition"]["internalParameters"]["github_event_payload"]
+    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+        return content
+    return json.dumps(document, ensure_ascii=False, indent=1)
+
+
 def layout_contents(name, layout):
     """What an OCI image layout holds, as (name, text), and what of it could not be read. Every blob is read: one that
     is an archive by the files in it (the layers, whatever their compression among gzip, bzip2, xz and none), any
-    other as it is (the index, the manifests, the configurations). A blob that does not have the digest it is named
+    other as it is (the index, the manifests, the configurations, the attestations), but for the event in a build
+    record (without_event). A blob that does not have the digest it is named
     by, and a layer that a manifest names and that is not there or could not be unpacked (zstd, for one, which this
     cannot read), is reported as not read: the gate then fails, it does not pass what it could not see. Not read: an
     archive or a compressed file inside a layer."""
@@ -615,7 +632,7 @@ def layout_contents(name, layout):
             found.extend(inside)
             continue
         text = data.decode("utf-8", "replace")
-        found.append((label, text))
+        found.append((label, without_event(text)))
         try:
             document = json.loads(text)
         except ValueError:
