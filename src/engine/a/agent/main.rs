@@ -365,7 +365,7 @@ const DELIVERS: [&str; 5] = ["cleanup", "smtp", "lmtp", "qmgr", "trivial-rewrite
 /// None: it can not be said.
 fn drained(since: u64) -> Option<u32> {
     if since == 0 { return None }
-    let mut left = 0;
+    let (mut left, mut sessions) = (0, Vec::new());
     for entry in fs::read_dir("/proc").ok()?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
         // A process that ended since is none.
@@ -374,8 +374,9 @@ fn drained(since: u64) -> Option<u32> {
         let fields: Vec<&str> = rest.split_whitespace().collect();
         let (state, began) = (*fields.first()?, fields.get(19)?.parse::<u64>().ok()?);
         if state == "Z" || began > since { continue }
-        if TAKES_MAIL.contains(&name) { signalled(&[pid], libc::SIGTERM); left += 1 } else if DELIVERS.contains(&name) { left += 1 }
+        if TAKES_MAIL.contains(&name) { sessions.push(pid); left += 1 } else if DELIVERS.contains(&name) { left += 1 }
     }
+    signalled(&sessions, libc::SIGTERM);
     Some(left)
 }
 /// The transport's programs that carry a message to its recipient, and note in the queue what became of it.
@@ -513,36 +514,43 @@ fn user_of(pid: u32) -> Option<u32> {
 /// Sends a signal to processes of the workload, whatever user they run as. The workload has no right to signal the
 /// processes of another user (CAP_KILL is not in the profile), and most of the transport's programs run as one. The
 /// refusal went unseen: a session that was open when the lease ended still handed in its message. The agent may change
-/// its user, as the programs do when they start; so a process that does nothing else becomes that user and sends it.
-/// It makes system calls only, as the agent has threads. What it holds of the agent's memory can not be read by that
-/// user: the change of user takes that right away. It is waited for for a moment and no longer, as that user could stop it.
+/// its user, as the programs do when they start. This thread takes the other user as its effective one, signals, and
+/// takes its own again. No process is started for it, so it works when the workload may have no more processes, which is
+/// when many sessions are open. The real and the saved user stay the agent's, so the other user can signal nothing here.
+/// The system call is made directly: the C library's function would change every thread of the agent. This thread does
+/// nothing but signal in between, and if it can not go back the whole process ends, and the workload with it.
 fn signalled(pids: &[u32], signal: libc::c_int) {
     let mut others = std::collections::BTreeMap::<u32, Vec<libc::pid_t>>::new();
     for pid in pids {
         if unsafe { libc::kill(*pid as libc::pid_t, signal) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) { continue }
         if let Some(user) = user_of(*pid) { others.entry(user).or_default().push(*pid as libc::pid_t) }
     }
+    const SAME: libc::c_long = -1;
+    let own = unsafe { libc::geteuid() };
     for (user, pids) in others {
-        let sender = unsafe { libc::fork() };
-        if sender == 0 {
-            unsafe {
-                if libc::syscall(libc::SYS_setresuid, user, user, user) == 0 { for pid in &pids { libc::kill(*pid, signal); } }
-                libc::_exit(0)
-            }
+        if unsafe { libc::syscall(libc::SYS_setresuid, SAME, libc::c_long::from(user), SAME) } != 0 {
+            log(&format!("{} processes of user {user} could not be signalled: {}", pids.len(), std::io::Error::last_os_error()));
+            continue
         }
-        if sender < 0 { log("a process of another user could not be signalled: no process could be started for it"); continue }
-        let end = monotonic_ms() + 200;
-        while unsafe { libc::waitpid(sender, std::ptr::null_mut(), libc::WNOHANG) } == 0 && monotonic_ms() < end { std::thread::sleep(Duration::from_millis(1)); }
+        for pid in &pids { unsafe { libc::kill(*pid, signal); } }
+        if unsafe { libc::syscall(libc::SYS_setresuid, SAME, libc::c_long::from(own), SAME) } != 0 || unsafe { libc::geteuid() } != own {
+            log("the agent could not take its own user again after it signalled another user's processes, and ends");
+            unsafe { libc::_exit(1) }
+        }
     }
 }
 
+/// How long `ended` goes on ending what still runs after the first SIGKILL.
+const GONE_WITHIN_MS: u64 = 2_000;
 /// Ends a program whose lease is over, with everything it started, in whatever group or session: it is told to stop,
 /// and after `within` milliseconds every process of it is ended, whether it stopped or not. Before they are ended
 /// they are held where they stand, so that none starts another that is not seen. A process that outlived its parent
 /// before it was first seen here is not found; the family is read every 10 ms while the program is told to stop.
 /// What carries a message to its recipient (`CARRIES`) is not told to stop, which would end it at once: it has the same
-/// `within` milliseconds to finish, so that a message its receiver took is not delivered again.
-fn ended(program: u32, within: u64) {
+/// `within` milliseconds at most to finish, so that a message its receiver took is not delivered again.
+/// Returns when none of them runs any more, or after `GONE_WITHIN_MS` with those that still do.
+#[must_use]
+fn ended(program: u32, within: u64) -> Vec<u32> {
     let group = -(program as libc::pid_t);
     let (mut known, mut told) = (std::collections::BTreeSet::from([program]), std::collections::BTreeSet::new());
     let stop = monotonic_ms() + within;
@@ -562,12 +570,25 @@ fn ended(program: u32, within: u64) {
         if known.len() == before { break }
     }
     unsafe { libc::kill(group, libc::SIGKILL); }
-    signalled(&known.iter().copied().collect::<Vec<_>>(), libc::SIGKILL);
+    let end = monotonic_ms() + GONE_WITHIN_MS;
+    loop {
+        // Only what was there all the time: a number that is free again could be another process's.
+        known.retain(|pid| runs(*pid));
+        family(&mut known);
+        let left: Vec<u32> = known.iter().copied().collect();
+        if left.is_empty() { return left }
+        if monotonic_ms() >= end {
+            log(&format!("processes that still run although the lease is over: {left:?}"));
+            return left
+        }
+        signalled(&left, libc::SIGKILL);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The watcher: reads what the agent tells it (16 bytes: when the lease is over, and the program's process), and ends
 /// the program at that moment unless it was told a later one first. When the agent is gone it ends the program and
-/// returns. It never extends a lease by itself.
+/// returns; also when something of the program still runs after that. It never extends a lease by itself.
 fn watching(pipe: libc::c_int) {
     let (mut until, mut program) = (0u64, 0u32);
     loop {
@@ -579,7 +600,7 @@ fn watching(pipe: libc::c_int) {
                 let got = unsafe { libc::read(pipe, message[read..].as_mut_ptr().cast(), message.len() - read) };
                 if got < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue }
                 if got <= 0 {
-                    if program != 0 { ended(program, wire::STOPS_WITHIN_MS) }
+                    if program != 0 { let _ = ended(program, wire::STOPS_WITHIN_MS); }
                     return
                 }
                 read += got as usize;
@@ -588,7 +609,11 @@ fn watching(pipe: libc::c_int) {
             program = u32::from_be_bytes(message[8..12].try_into().expect("4 bytes"));
             continue
         }
-        if program != 0 && monotonic_ms() >= until { ended(program, wire::STOPS_WITHIN_MS); program = 0 }
+        if program != 0 && monotonic_ms() >= until {
+            // Something can not be ended from here. Without its watcher the agent ends the workload, and that ends it.
+            if !ended(program, wire::STOPS_WITHIN_MS).is_empty() { return }
+            program = 0
+        }
     }
 }
 
@@ -941,7 +966,7 @@ impl Agent {
             self.tell();
         }
         if self.alone {
-            if let Some(child) = self.child { ended(child, 0) }
+            if let Some(child) = self.child { let _ = ended(child, 0); }
             return Err(format!("the lease watcher is gone: {} does not run without it", self.program.name))
         }
         Ok(())
@@ -1920,7 +1945,8 @@ mod tests {
     /// E-29. The shipped workload has no right to signal the processes of another user, and its programs run as one.
     /// Here a thread without that right (it is each thread's own) ends such processes: with one signal, at the end of a
     /// lease, and at the end of a lease with a delivery that finishes in time and is not interrupted. An ordinary stop
-    /// under the same conditions signals no delivery at all.
+    /// under the same conditions signals no delivery at all. The rights and the user are the same afterwards, it works
+    /// when no process can be started any more, and what could not be ended is said and not taken for ended.
     #[test]
     fn processes_of_another_user_are_ended_without_the_right_to_signal_them() {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -1936,10 +1962,13 @@ mod tests {
         std::thread::spawn(|| {
             // Version 3 of the kernel's interface; the right to signal any process is the fifth bit of the first word.
             let mut header = [0x2008_0522u32, 0];
-            let mut rights = [0u32; 6];
-            assert_eq!(unsafe { libc::syscall(libc::SYS_capget, header.as_mut_ptr(), rights.as_mut_ptr()) }, 0);
-            for word in &mut rights[..3] { *word &= !(1 << 5) }
-            assert_eq!(unsafe { libc::syscall(libc::SYS_capset, header.as_mut_ptr(), rights.as_ptr()) }, 0);
+            let mut held = || { let mut rights = [0u32; 6]; assert_eq!(unsafe { libc::syscall(libc::SYS_capget, header.as_mut_ptr(), rights.as_mut_ptr()) }, 0); rights };
+            let without = |right: u32, mut rights: [u32; 6]| { let mut header = [0x2008_0522u32, 0]; for word in &mut rights[..3] { *word &= !(1 << right) } assert_eq!(unsafe { libc::syscall(libc::SYS_capset, header.as_mut_ptr(), rights.as_ptr()) }, 0); };
+            // The five of the profile and nothing else: CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID.
+            let shipped = held().map(|word| word & 0b1100_1011);
+            assert_eq!(unsafe { libc::syscall(libc::SYS_capset, [0x2008_0522u32, 0].as_mut_ptr(), shipped.as_ptr()) }, 0);
+            let rights = held();
+            assert_eq!(rights[0], 0b1100_1011, "the rights of the profile");
             let start = |name: &str, seconds: &str| {
                 let child = Command::new(format!("/tmp/fp-agent-test-other/{name}")).arg(seconds).uid(995).spawn().expect("a process of another user");
                 assert_eq!((unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::EPERM)), "this thread may signal it, so this case shows nothing");
@@ -1948,10 +1977,11 @@ mod tests {
             let mut session = start("smtpd", "600");
             signalled(&[session.id()], libc::SIGTERM);
             assert_eq!(session.wait().expect("it ended").signal(), Some(libc::SIGTERM));
+            assert_eq!((held(), unsafe { (libc::getuid(), libc::geteuid()) }), (rights, (0, 0)), "the rights or the user are not what they were");
             for (name, seconds, within, by) in [("smtpd", "600", 2_000, Some(libc::SIGTERM)), ("lmtp", "600", 300, Some(libc::SIGKILL)), ("lmtp", "0.5", 5_000, None)] {
                 let mut child = start(name, seconds);
                 let began = Instant::now();
-                ended(child.id(), within);
+                assert_eq!(ended(child.id(), within), [0u32; 0]);
                 assert_eq!(child.wait().expect("it ended").signal(), by, "{name} {seconds}");
                 assert!(began.elapsed() < Duration::from_millis(within + 1_000), "{name} {seconds}: {:?}", began.elapsed());
             }
@@ -1969,7 +1999,28 @@ mod tests {
             assert!(agent.child.is_none() && at_work(&["master"]).is_empty(), "the transport still runs");
             assert_eq!(fs::read_to_string("/tmp/fp-agent-test-other/noted").unwrap_or_default(), "finished\n", "the delivery was interrupted");
             end(&mut agent);
-        }).join().expect("the thread without the right");
+            // The limit of processes is reached: the kernel starts none for this thread any more, with the same answer.
+            let (mut sessions, mut last) = (Vec::from([start("smtpd", "600"), start("smtpd", "600"), start("smtpd", "600")]), start("smtpd", "600"));
+            let (load, equal, answer) = ((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16, (libc::BPF_RET | libc::BPF_K) as u16);
+            let mut refuses = vec![libc::sock_filter { code: load, jt: 0, jf: 0, k: 0 }];
+            let starts = [libc::SYS_clone, libc::SYS_clone3, libc::SYS_fork, libc::SYS_vfork];
+            for (at, call) in starts.iter().enumerate() { refuses.push(libc::sock_filter { code: equal, jt: (starts.len() - at) as u8, jf: 0, k: *call as u32 }); }
+            refuses.push(libc::sock_filter { code: answer, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW });
+            refuses.push(libc::sock_filter { code: answer, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::EAGAIN as u32 });
+            let filter = libc::sock_fprog { len: refuses.len() as u16, filter: refuses.as_mut_ptr() };
+            assert_eq!(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }, 0);
+            assert_eq!(unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &filter) }, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(Command::new("true").spawn().expect_err("a process was started, so this case shows nothing").raw_os_error(), Some(libc::EAGAIN));
+            signalled(&sessions.iter().map(|session| session.id()).collect::<Vec<_>>(), libc::SIGTERM);
+            for session in &mut sessions { assert_eq!(session.wait().expect("it ended").signal(), Some(libc::SIGTERM)); }
+            // And without the right to change the user nothing can be ended: that is what is answered, in bounded time.
+            without(7, rights);
+            let began = Instant::now();
+            assert_eq!(ended(last.id(), 100), [last.id()]);
+            assert!(began.elapsed() < Duration::from_millis(100 + GONE_WITHIN_MS + 1_000), "{:?}", began.elapsed());
+            assert!(last.try_wait().expect("it can be asked for").is_none());
+            last
+        }).join().map(|mut last| { last.kill().expect("this thread has the right"); last.wait().expect("it ended"); }).expect("the thread without the right");
         let _ = fs::remove_dir_all(&directory);
     }
 
