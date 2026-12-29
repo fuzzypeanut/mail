@@ -68,16 +68,18 @@ def crowd_returns():
 HANGING = [f"limits-hanging{n}" for n in range(6)]
 NEIGHBOUR = "limits-neighbour"
 
-def connect(name, provider, **who):
+def connect(name, provider, mail=(), **who):
+    """The mailbox comes before its mail: GreenMail makes one itself, with another password, for mail to nobody it knows."""
     login = f"{name}@example.test"
     greenmail("POST", "/api/user", dict(email=login, login=login, password="synthetic"))
+    for one in mail:
+        smtp_send("bob", one)
     account = api("POST", "/accounts", dict(displayName="Limits", email=login, provider=provider, username=login, password="synthetic"), expected=201, **who)["id"]
     settled(account, **who)
     return account
 
 def share_prepare():
-    smtp_send("bob", message("Limits snoozed", to=(NEIGHBOUR,)))
-    neighbour = connect(NEIGHBOUR, "fixture", who=other_actor)
+    neighbour = connect(NEIGHBOUR, "fixture", [message("Limits snoozed", to=(NEIGHBOUR,))], who=other_actor)
     assert find(neighbour, "Limits snoozed", who=other_actor)
     save_state(limits=[connect(name, "counted") for name in HANGING], neighbour=neighbour)
     relay_control("/imap/stall")
@@ -137,9 +139,8 @@ def filled_waiting():
     print("PASS at most 2,000 messages wait; one that is cancelled makes room for another")
 
 def cache_prepare():
-    for n in range(6):
-        smtp_send("bob", message(f"Cache {n}", to=("limits-cache",), body="x" * 60 + "\n" + ("y" * 70 + "\n") * 280, headers={"Date": f"Mon, 0{n + 1} Dec 2025 10:00:00 +0000"}))
-    save_state(cache=connect("limits-cache", "fixture", who=other_actor))
+    mail = [message(f"Cache {n}", to=("limits-cache",), body="x" * 60 + "\n" + ("y" * 70 + "\n") * 280, headers={"Date": f"Mon, 0{n + 1} Dec 2025 10:00:00 +0000"}) for n in range(6)]
+    save_state(cache=connect("limits-cache", "fixture", mail, who=other_actor))
 
 def cache_check():
     who = dict(who=other_actor)
