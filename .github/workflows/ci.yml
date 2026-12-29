@@ -34,6 +34,8 @@ jobs:
           persist-credentials: false
       - name: The installer's output is printed without the invitation
         run: bash tests/withhold-test.sh
+      - name: The purge of one organization's data, against every migration
+        run: bash tests/purge.sh
       - name: Build the workload and module images
         run: |
           docker build -t fp-mail:ci .
