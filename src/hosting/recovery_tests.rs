@@ -71,6 +71,73 @@ fn the_recovery_waits_longer_each_time_up_to_a_bound() {
     assert!(PAUSES.first <= PAUSES.most && PAUSES.most <= Duration::from_secs(60));
 }
 
+/// A move raises the number of `hosting_fence` while the adapter is in the middle of an organization's change: it has
+/// found that the change is new, and has not made it yet. The adapter then reads Mail's tables again, which hold the
+/// change already. It must not do so before the change is made: until 2026-12-29 it did, and answered the change with
+/// a conflict, with itself, and Mail took it back. Seen in the merge queue, when a test of a move ran beside another.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_does_not_conflict_with_itself_when_a_move_raises_the_number_in_its_middle_hosting() {
+    const CHANGES: [&str; 8] = ["a domain added", "a domain removed", "a domain verified", "a mailbox created", "a mailbox disabled", "a mailbox restored", "a credential issued", "a credential revoked"];
+    let (db, sealer) = (database().await, sealer());
+    // The tests of the moves raise the same number. One that does so just before a change makes the adapter read the
+    // change with the tables, and it is not new to it then. So all is done again until each change had its number
+    // raised in its middle.
+    let mut reached = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        if reached.len() == CHANGES.len() { break }
+        let agents = Agents::new();
+        let first = organization(&db, "example.test").await;
+        let engine = agents.engine().confined(&[&first.name]);
+        engine.attach(&db);
+        let hosting = Hosting::new(&db, Some(&engine), &sealer);
+        // A change that the agents could not take under the old number stays pending, and the reconciler finishes it.
+        // None is refused.
+        let mut finished = async |change: usize| {
+            let what = CHANGES[change];
+            if engine.raised() { reached.insert(change); }
+            let began = Instant::now();
+            loop {
+                let states = intents(&db, &first.name).await;
+                assert!(states.iter().all(|(_, _, state, ..)| state != "refused"), "{what}: {states:?}");
+                if states.iter().all(|(_, _, state, ..)| state == "acknowledged") { return }
+                assert!(began.elapsed() < Duration::from_secs(30), "{what}: not settled: {states:?}");
+                let _ = hosting.reconcile_of(&first.name).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let address = format!("olivia@{}", first.domain);
+        engine.raising().await;
+        hosting.domain_add(&first.who, &first.domain).await.expect("a domain");
+        finished(0).await;
+        engine.raising().await;
+        hosting.domain_remove(&first.who, &first.domain).await.expect("a removed domain");
+        finished(1).await;
+        hosting.domain_add(&first.who, &first.domain).await.expect("the domain again");
+        engine.raising().await;
+        hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.expect("a verified domain");
+        finished(2).await;
+        engine.raising().await;
+        let (mailbox, _) = hosting.mailbox_create(&first.who, &address, first.member).await.expect("a mailbox");
+        finished(3).await;
+        engine.raising().await;
+        hosting.mailbox_disable(&first.who, mailbox.0).await.expect("a disabled mailbox");
+        finished(4).await;
+        engine.raising().await;
+        hosting.mailbox_restore(&first.who, mailbox.0).await.expect("a restored mailbox");
+        finished(5).await;
+        engine.raising().await;
+        let issued = hosting.credential_issue(&first.who, mailbox.0).await.expect("a credential");
+        finished(6).await;
+        assert!(agents.signs_in(&address), "the store takes no credential");
+        engine.raising().await;
+        let _ = hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+        finished(7).await;
+        assert!(!agents.signs_in(&address), "the store still takes the revoked credential");
+    }
+    assert_eq!(reached.len(), CHANGES.len(), "the number was raised in the middle of these changes only: {reached:?}");
+}
+
 /// "Revocation does not preempt actual hosting calls." A settings update that the engine is slow to take (12 seconds
 /// before it is staged) has the turn, asked through the hosting layer, and two more changes wait behind it. A
 /// revocation is then asked through the hosting layer too, with two sessions of the member open and the credential

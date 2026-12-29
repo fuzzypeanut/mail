@@ -230,7 +230,10 @@ pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys
     /// For tests that share one database with others: the organizations this adapter is configured from, and none
     /// of the server's own values.
     #[cfg(test)]
-    only: Option<Vec<String>> }
+    only: Option<Vec<String>>,
+    /// For tests: the number of `hosting_fence` rises, as with a move, right after the next change was found to be new.
+    #[cfg(test)]
+    raises: std::sync::atomic::AtomicBool }
 
 /// The identifier of one delivery of a message the adapter handed over: from the message's token and the recipient.
 pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
@@ -312,7 +315,9 @@ impl EngineA {
             #[cfg(test)]
             spoils: std::sync::Mutex::new(None),
             #[cfg(test)]
-            only: None }
+            only: None,
+            #[cfg(test)]
+            raises: std::sync::atomic::AtomicBool::new(false) }
     }
     /// The adapter of another installation than the one the operator selected, by its name in Mail's tables.
     #[cfg(test)]
@@ -321,6 +326,19 @@ impl EngineA {
     pub(crate) fn confined(mut self, organizations: &[&str]) -> EngineA { self.only = Some(organizations.iter().map(|name| (*name).to_owned()).collect()); self }
     #[cfg(test)]
     pub(crate) fn stalling(&self, before_the_stage: Duration) { self.stall(before_the_stage) }
+    /// For tests: see `raises`.
+    #[cfg(test)]
+    pub(crate) async fn raising(&self) {
+        // The adapter has read Mail's tables under the present number, so the next change is new to it.
+        let began = std::time::Instant::now();
+        while let Err(refusal) = { let mut inner = self.inner.lock().await; self.ready(&mut inner, false).await } {
+            assert!(began.elapsed() < Duration::from_secs(30), "the engine is not ready: {refusal:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.raises.store(true, std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    pub(crate) fn raised(&self) -> bool { !self.raises.swap(false, std::sync::atomic::Ordering::SeqCst) }
     /// For tests: whether a call holds the adapter now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> bool { self.inner.try_lock().is_err() }
@@ -551,7 +569,14 @@ impl EngineA {
     async fn known(&self, inner: &mut Inner, who: &Checked) -> Result<Option<Vec<String>>, Refusal> {
         if let Some(kept) = inner.ledger.seen(who)?.cloned() { return Ok(Some(kept)) }
         let (Some(db), Some(_)) = (self.source.get(), who.intended()) else { return Ok(None) };
-        hosting::replayable(db, who).await.map_err(|_| Refusal::Unavailable)
+        let known = hosting::replayable(db, who).await.map_err(|_| Refusal::Unavailable);
+        #[cfg(test)]
+        self.raise(db).await;
+        known
+    }
+    #[cfg(test)]
+    async fn raise(&self, db: &PgPool) {
+        if self.raises.swap(false, std::sync::atomic::Ordering::SeqCst) { sqlx::query("UPDATE hosting_fence SET fence=fence+1").execute(db).await.expect("the number is raised"); }
     }
     /// What Mail's tables hold as settled for good is resolved in the ledger (`hosting::resolved`), which makes room
     /// and brings a ledger that is over its bound back under it. One query over the unresolved identifiers.
@@ -591,8 +616,12 @@ impl EngineA {
     /// `withdrawing`: the change is a withdrawal of access, which the model already includes (`Inner::owed`). Any other
     /// change is deferred while a withdrawal is owed, and gives way to one that is asked for while it is being staged:
     /// nothing was switched then, and the call can be made again.
+    /// The caller has the adapter's turn and called `ready` before it asked anything of the model or the ledger. It is not
+    /// called here again: Mail's tables hold the change by now, committed, and a second reading of them (`fence_number`
+    /// rose in between) would bring it into the model after the caller found it was not there. The change would then
+    /// be refused as a conflict with itself. Agents that have the new number refuse what is rendered under the old one,
+    /// and Mail asks again; the next `ready` reads the tables either way.
     async fn changed(&self, inner: &mut Inner, act: impl FnOnce(&mut Model) -> Result<(), Refusal>, withdrawing: bool) -> Result<Change, Refusal> {
-        self.ready(inner, withdrawing).await?;
         // Refused here, nothing was numbered, staged or switched: the revision before stays the one in force.
         let (model, rendered) = inner.model.after(act, &self.binding.deployment, self.limits)?;
         #[cfg(test)]
@@ -697,6 +726,8 @@ impl EngineA {
         self.ready(&mut inner, true).await?;
         // The same revocation asked again: the sessions are ended and the store is asked again, as the first time.
         let again = inner.ledger.seen(who)?.is_some();
+        #[cfg(test)]
+        if let Some(db) = self.source.get() { self.raise(db).await }
         let user = match inner.owed.get(key).and_then(|users| users.first().cloned()) {
             Some(user) => user,
             None => {
