@@ -237,14 +237,14 @@ def mixed_prepare():
     account, letters = load_state()["account"], random.Random(5)
     shortest = "To: " + ",".join(["a@b"] * 600), "Cc: " + ",".join(["c@d"] * 600)
     many = lambda: ", ".join(f"{letters.randbytes(24).hex()}@{letters.randbytes(8).hex()}.example.test" for _ in range(900))
-    # Newer than every other message, so that they are the first in the list, a page of each kind.
+    # The first two kinds are newer than every other message, so that they are the first in the list, a page of each.
     def dated(ago, subject, *fields):
         lines = header(subject, *fields).replace("Tue, 15 Dec 2026 10:00:00 +0000", formatdate(time.time() - ago)).split("\r\n")
         # One To field only, the last.
         last = max((n for n, line in enumerate(lines) if line.startswith("To: ")), default=None)
         return "\r\n".join(line for n, line in enumerate(lines) if n == last or not line.startswith("To: "))
     append([dated(0, f"Received shortest {n}", f"Message-ID: <shortest{n}@example.test>", *shortest) + "\r\nMany\r\n" for n in range(100)])
-    append([dated(3600, f"Received many {n}", f"Message-ID: <many{n}@example.test>", f"Cc: {many()}") + "\r\nMany\r\n" for n in range(100)])
+    append([dated(30, f"Received many {n}", f"Message-ID: <many{n}@example.test>", f"Cc: {many()}") + "\r\nMany\r\n" for n in range(100)])
     append([dated(7200, f"Plain {n}", f"Message-ID: <plain{n}@example.test>") + "\r\nPlain\r\n" for n in range(100)])
     settled(account)
     settled(account)
