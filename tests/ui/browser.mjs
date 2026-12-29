@@ -1035,7 +1035,7 @@ try {
   await picker.getByRole('tab', {name: 'Documents'}).click()
   await picker.getByRole('checkbox', {name: 'Attach a copy of Discussed table'}).check()
   await picker.getByRole('button', {name: 'Attach 1'}).click()
-  await outgoing.getByRole('alert').getByText(/^Discussed table.*: This item has content that a copy cannot keep\. .* choose File > Make a copy, and save that copy instead\. You can also download the file in its application\.$/).waitFor({timeout: 60000})
+  await outgoing.getByRole('alert').getByText(/^Discussed table.*: This item has content that a copy cannot keep\. .* choose File > Make a copy, and attach that copy instead\. You can also download the file in its application\.$/).waitFor({timeout: 60000})
   assert.equal(await outgoing.getByText('Provider text').count(), 0, 'the text of the application itself is not shown')
   stored = await api(`/draft?id=${draftId}`)
   assert.equal(stored.attachments.length, 3, 'refused and corrupted transfers left nothing in the draft')
@@ -1882,7 +1882,6 @@ try {
     pass('requests that were refused or cut after a star, on opening a message, Drafts and the Outbox and on Check for new mail raised no page error; a refusal was shown and the rest worked on')
 
     // A change that was made is not reported as failed when only the refresh after it fails.
-    const answered = (method, path) => tab.waitForResponse(response => response.request().method() === method && new URL(response.url()).pathname.endsWith('/org.fuzzypeanut.mail' + path))
     const lost = request => tab.waitForEvent('requestfailed', failed => new URL(failed.url()).pathname.endsWith('/org.fuzzypeanut.mail' + request))
     const json = body => ({status: 200, contentType: 'application/json', body: JSON.stringify(body)})
     const told = async (text, never) => {
@@ -1962,10 +1961,19 @@ try {
     let synced = 0
     const oneFails = route => { if (route.request().url().includes(second.id)) return route.abort('failed'); synced++; return route.continue() }
     await tab.route(mail + '/accounts/sync?*', oneFails)
-    const refreshed = answered('GET', '/messages')
+    // The check waits for its own refresh before it says anything: while the list is held back, nothing is said.
+    let release
+    const list = new Promise(resolve => { release = resolve })
+    const holdList = async route => { await list; await route.continue() }
+    await tab.route(mail + '/messages?*', holdList)
+    const partly = toast('Mail could not check second@example.test for new messages.')
     await check.click()
-    await toast('Mail could not check second@example.test for new messages.').waitFor()
-    await refreshed
+    await wait(() => synced === 1, 20)
+    await tab.waitForTimeout(1500)
+    assert.equal(await partly.count(), 0, 'the list is refreshed before the notice')
+    release()
+    await partly.waitFor()
+    await tab.unroute(mail + '/messages?*', holdList)
     assert.equal(synced, 1, 'the other mailbox was checked')
     assert.equal(await toast(account.email).count() + await toast('Mail could not check for new messages.').count(), 0, 'only the mailbox that failed is named')
     await tab.unroute(mail + '/accounts/sync?*', oneFails)
