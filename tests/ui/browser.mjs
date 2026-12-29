@@ -1033,7 +1033,7 @@ try {
   await picker.getByRole('tab', {name: 'Documents'}).click()
   await picker.getByRole('checkbox', {name: 'Attach a copy of Discussed table'}).check()
   await picker.getByRole('button', {name: 'Attach 1'}).click()
-  await outgoing.getByRole('alert').getByText(/^Discussed table.*: This item has content that a copy cannot keep\. .* You can also download the file in its application\.$/).waitFor({timeout: 60000})
+  await outgoing.getByRole('alert').getByText(/^Discussed table.*: This item has content that a copy cannot keep\. .* choose File > Make a copy, and save that copy instead\. You can also download the file in its application\.$/).waitFor({timeout: 60000})
   assert.equal(await outgoing.getByText('Provider text').count(), 0, 'the text of the application itself is not shown')
   stored = await api(`/draft?id=${draftId}`)
   assert.equal(stored.attachments.length, 3, 'refused and corrupted transfers left nothing in the draft')
