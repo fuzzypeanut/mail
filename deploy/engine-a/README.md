@@ -34,6 +34,7 @@ The same two outputs go through `tools/engine/definitions.py hardening`. A deplo
 - *The agent is the first process.* Each workload runs `/agent/fp-mail-engine-agent run PROGRAM`. The agent starts the program with the command recorded as `program` in the profile, which is the command the workload ran before, once a revision is in force.
 - *The revision volume is writable in its workload.* Each program reads its configuration from `/revision/current`. The agent that stages the revisions runs in the workload, so the volume is mounted for writing there. Until Mail has staged a revision it is empty and no mail service starts.
 - *A second secret* for each workload, mounted read-only at `/secrets/agent` (below).
+- *What it does with mail.* Besides the configuration, Mail can ask the store's agent for the contents of one mailbox (names, numbers, flags and hashes), for its copy to or from the store of another installation, and for one delivery; and the transport's agent for the queue: its list, one message, and holding or removing one (a move of a domain, E-25 and E-30 to E-33). Each names a mailbox by Mail's identifier or a message by its queue identifier, and runs one of the program's own commands, which is compiled in. A copy into a mailbox is refused unless the revision in force says that its domain is closed there, and ends when it no longer does. The two stores reach each other only through Mail.
 - *One listener, which nothing here opens.* The agent listens on TCP port 2610 with TLS and a certificate on both sides. No Service holds that port, no NetworkPolicy allows it and nothing publishes it, so with the chart as shipped nothing reaches an agent, Mail included. On Compose the port can be reached from the other two workloads only, as any port on the internal network can. How Mail reaches the agents is the operator's binding and an open owner question. `hardening.json` records the three listeners under `network.control`, as not opened.
 
 The admission check admits the agent image only as the install step, by the repository and digest of the run's record, and refuses a program image there.
@@ -41,3 +42,30 @@ The admission check admits the agent image only as the install step, by the repo
 **Keys are operator secrets, never part of a revision.** Each workload mounts exactly two secrets read-only. The first is the program's: Postfix and Dovecot their TLS key and certificate at `/secrets/tls` (`key.pem`, `cert.pem`), Rspamd the DKIM keys at `/secrets/dkim` (`SELECTOR.key`). The second is its agent's, at `/secrets/agent`: `ca.pem`, the CA that issued Mail's certificate, and the agent's own `cert.pem` and `key.pem`. On Compose these are the named volumes `postfix-tls`, `dovecot-tls` and `rspamd-dkim`, and `postfix-agent`, `dovecot-agent` and `rspamd-agent`, which the operator fills and which the workload cannot write. The checks refuse a secret mounted for writing, a third secret, another workload's secret and any host path.
 
 **The chart expects**, created by the operator in the release's namespace: five PersistentVolumeClaims, `mail-engine-a-postfix-queue`, `mail-engine-a-dovecot-mail` and one `mail-engine-a-<program>-revision` for each of the three programs; and six Secrets, `mail-engine-a-postfix-tls`, `mail-engine-a-dovecot-tls`, `mail-engine-a-rspamd-dkim` and one `mail-engine-a-<program>-agent` for each of the three programs, with the file names above as keys. The revision claims are mounted for writing. The queue claim needs at least 225 MiB free (`min_free_mib` in the profile): Postfix takes no mail with less than one and a half times the largest message size.
+
+## After a restore
+
+**Before the first step: Mail sends again.** As soon as Mail runs on the restored database it sends what that database lists
+as queued or scheduled, and a message that was sent after the backup was taken goes to its recipients a second time. Nothing
+below prevents it (see "The hold is of the transport's queue only"). A backup taken while nothing was queued or scheduled has
+no such messages.
+
+Restore Mail's database, the queue volume and the mailbox volume of one backup. Leave the three revision volumes empty:
+Mail makes the revision from its database, and an empty revision volume is what tells the transport's agent to put the
+restored queue on hold. A backup cannot know what was delivered after it was taken, so nothing in that queue is sent by
+itself. The agent's log says how many messages it put on hold.
+
+**The hold is of the transport's queue only.** Mail sends what its restored database lists as queued or scheduled, as
+soon as it runs and the time has come. That includes messages that were sent after the backup was taken: their recipients
+get them a second time. Mail has no switch that prevents this, and `engine-restored` does not list these messages.
+For a hosted account Mail sends only within 15 minutes after the member last used Mail, and a restored database has the
+time of the backup: such an account's messages may go only once the member uses Mail again.
+
+With Mail running, in its container or with its configuration mounted:
+
+1. `fp-mail engine-restored` prints, as JSON, the held messages with the recipients still outstanding, and the
+   mailboxes that only the store has or only Mail has. A mailbox that was never used is listed as in Mail only.
+   `review` names exactly the held messages of this list.
+2. `fp-mail engine-release REVIEW` releases the messages of the list that `REVIEW` names, and prints them. If anything
+   was put on hold, removed or changed since, it releases nothing: list and review again. The release is recorded in
+   Mail's database before and after it is asked for (`hosting_operator_audit`).

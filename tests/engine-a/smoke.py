@@ -13,6 +13,7 @@ from client import *
 RESOLVER = os.environ["TARGET_RESOLVER"]
 FORGED = "forged.test"   # tool.py publishes it: no host may send for it, and its policy is to reject
 UNREACHABLE = "unreachable.test"   # tool.py makes the test resolver fail every query for it
+SPAM_PATTERN = "XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X"   # src/engine/double.rs, the contract's
 # The mailboxes the cases use: the first two organizations of the accounts file of the settings fixture that was
 # rendered, the first mailbox of each, and the second where there is one.
 ACCOUNTS = list(accounts(os.environ.get("ENGINE_A_ACCOUNTS", "/accounts.txt")).values())
@@ -109,20 +110,37 @@ def note_subject(name, subject):
     """Leaves a subject for the runner, which asks the filter's log what the filter decided for that message."""
     with open(f"/out/subject-{name}.txt", "w") as f: f.write(subject + "\n")
 
-def submit(user, sender, rcpt, subject):
-    """A signed-in submission. Returns the reply code of each stage."""
+def ask_runner(what, wait=240):
+    """Asks the runner of the harness to change something in the middle of a case, and waits until it says it has."""
+    open(f"/out/ask-{what}", "w").close()
+    end = time.time() + wait
+    while not os.path.exists(f"/out/done-{what}"):
+        if time.time() >= end: raise Failed("the runner did not answer: " + what)
+        time.sleep(0.1)
+
+def member_session(user):
+    """A session of a signed-in member on the submission port, and the reply code of each stage so far."""
     c = Smtp(SUBMISSION); out = {}
+    c.hello("client.test"); out["starttls"] = c.starttls()[0]; c.cmd("EHLO client.test")
+    out["tls"] = c.s.version() if out["starttls"] == 220 else None
+    out["sign_in"] = c.auth_plain(user[0], user[1])[0]
+    return c, out
+
+def submit(user, sender, rcpt, subject, written_from=None, session=None):
+    """A signed-in submission. Returns the reply code of each stage. written_from is the From header field as the
+    member writes it, where it is not the envelope sender. session is a member_session to send it in, which stays
+    open; without one the message has a session, and a sign-in, of its own."""
+    c, begun = session or member_session(user); out = dict(begun)
     try:
-        c.hello("client.test"); out["starttls"] = c.starttls()[0]; c.cmd("EHLO client.test")
-        out["tls"] = c.s.version() if out["starttls"] == 220 else None
-        out["sign_in"] = c.auth_plain(user[0], user[1])[0]
         out["mail"] = c.cmd(f"MAIL FROM:<{sender}>")[0]
         out["rcpt"] = c.cmd(f"RCPT TO:<{rcpt}>")[0]
         if out["rcpt"] == 250 and c.cmd("DATA")[0] == 354:
-            c.raw(message(sender, rcpt, subject)); out["end_of_data"] = c.reply()[0]
+            text = message(sender, rcpt, subject)
+            if written_from is not None: text = text.replace(f"From: <{sender}>\r\n", f"From: {written_from}\r\n", 1)
+            c.raw(text); out["end_of_data"], out["said"] = c.reply()[:2]
         return out
     finally:
-        c.close()
+        if session is None: c.close()
 
 
 @case("receive-in-each-organization")
@@ -173,6 +191,49 @@ def reply():
     stripped = dkim.verify(b"\r\n".join(l for l in raw.split(b"\r\n") if not l.lower().startswith(b"dkim-signature") and not l.startswith((b" ", b"\t"))), RESOLVER)
     expect(stripped["result"] != "pass", "a message without its signature verifies")
     return {"submission": sent, "peer": {"tls": entry["tls"], "dkim": entry["dkim"]}, "changed_copy": changed["result"]}
+
+
+@case("a-member-writes-only-the-own-address-in-the-from-field")
+def written_from():
+    """E-10, the From header field, which the sender check of the transport does not read. A member who writes a
+    coworker's address, an address of the other organization or a stranger's, alone, beside the own one or in a second
+    field, is refused for good at the end of the message with a text that says why, whether the own domain has a key
+    or not, and nothing arrives at the peer. The own address with a name, with another name and in capitals is taken
+    (PRD 0093, piece 8d-1, provisional)."""
+    out, refused = {}, []
+    cases = [(user, written, True) for user in (OLIVIA, NOAH) for written in (f"Olivia <{user[0]}>", f'"P, O." <{user[0]}>', user[0].upper())]
+    coworker = LIAM[0] if LIAM[0] != OLIVIA[0] else f"another-name@{OLIVIA[0].split('@')[1]}"
+    cases += [(user, written, False) for user, written in (
+        (OLIVIA, f"<{coworker}>"), (OLIVIA, f"<{OLIVIA[0]}>, <{coworker}>"), (OLIVIA, f"<{coworker}>, <{OLIVIA[0]}>"), (OLIVIA, f"<{OLIVIA[0]}>\r\nFrom: <{coworker}>"),
+        (OLIVIA, f"<{NOAH[0]}>"), (OLIVIA, f"<ceo@{OUTSIDE}>"), (NOAH, f"<{OLIVIA[0]}>"), (NOAH, f"<{NOAH[0]}>, <{OLIVIA[0]}>"), (NOAH, f'"{NOAH[0]}" <{OLIVIA[0]}>'))]
+    # One session, and one sign-in, for each member: the transport takes twelve sign-ins a minute from one address
+    # (budget.py), and a session for each of these messages would be more.
+    sessions = {user: member_session(user) for user in (OLIVIA, NOAH)}
+    for number, (user, written, own) in enumerate(cases):
+        subject = f"smoke-from-{number}-{TAG}"
+        sent = submit(user, user[0], f"sender@{PEER}", subject, written_from=written, session=sessions[user])
+        what = f"{user[0]} writes {written!r}"
+        expect(sent.get("sign_in") == 235 and sent.get("rcpt") == 250, f"{what}: the message was not taken as far as its content: {sent}")
+        if own:
+            expect(sent["end_of_data"] == 250, f"{what}: the own address was refused: {sent}")
+            entry, _ = peer_received(subject)
+            expect(entry["dkim"]["result"] != "pass" or entry["dkim"]["domain"] == user[0].split("@")[1], f"{what}: signed for {entry['dkim']}")
+            out[what] = "taken"
+        else:
+            expect(500 <= sent["end_of_data"] < 600 and "From address" in str(sent["said"]), f"{what}: not refused for good for its From field: {sent}")
+            refused.append(subject)
+            out[what] = f"{sent['end_of_data']} {sent['said']}"
+    for session, _ in sessions.values(): session.close()
+    # The messages that were taken came after, or beside, the refused ones: whatever was to arrive has.
+    last = f"smoke-from-last-{TAG}"
+    expect(submit(OLIVIA, OLIVIA[0], f"sender@{PEER}", last).get("end_of_data") == 250, "an ordinary message is not taken any more")
+    peer_received(last)
+    time.sleep(2)
+    for subject in refused:
+        try: peer_received(subject, wait=0)
+        except Failed: continue
+        raise Failed(f"a refused message arrived at the peer: {subject}")
+    return out
 
 
 @case("an-outsider-cannot-relay")
@@ -280,6 +341,23 @@ def unreachable():
     expect(header == "Yes" and "$fp_spam" in flags, f"the filed message carries {header!r} and {flags}")
     note_subject("unreachable", subject)
     return {"accepted": sent["code"], "folder": "Junk", "flags": flags, "x_spam": header, "subject": subject}
+
+
+@case("the-standard-test-pattern-is-filed-as-junk")
+def test_pattern():
+    """E-12: the published test pattern for spam filters, in mail the peer signs for its own domain so that nothing
+    else speaks against it, is taken and not refused in the session, and is filed in the Junk folder of a recipient in
+    each organization with the filter's header and Mail's spam keyword, and not in the inbox."""
+    subject, out = f"smoke-pattern-{TAG}", {}
+    sent = peer_sends([OLIVIA[0], NOAH[0]], subject, body=SPAM_PATTERN)
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250 and sent.get("signed") is True, f"the message with the pattern was not taken for filing: {sent}")
+    for user in (OLIVIA, NOAH):
+        expect(copies(user, subject, folder="Junk") == 1, f"the message with the pattern is not in the Junk folder of {user[0]} exactly once")
+        expect(copies(user, subject, wait=0) == 0, f"the message with the pattern is in the inbox of {user[0]}")
+        flags, header = held(user, subject, "Junk")
+        expect(header == "Yes" and "$fp_spam" in flags, f"the filed message carries {header!r} and {flags}")
+        out[user[0]] = {"folder": "Junk", "flags": flags, "x_spam": header}
+    return {"accepted": sent["code"], **out}
 
 
 @case("signed-peer-mail-reaches-the-inbox")
@@ -393,6 +471,11 @@ def isolated():
     sent = peer_sends([OLIVIA[0], NOAH[0]], subject)
     expect(sent["code"] == 250 and set(sent["recipients"].values()) == {250}, f"not accepted for both: {sent}")
     expect(copies(OLIVIA, subject) == 1 and copies(NOAH, subject) == 1, "not one copy for each recipient")
+    # A text of each one's own: the message for both could not tell whose copy is whose (review of pull request 60).
+    canaries = {user[0]: f"canary-{os.urandom(12).hex()}" for user in (OLIVIA, NOAH)}
+    for user in (OLIVIA, NOAH):
+        alone = peer_sends([user[0]], canaries[user[0]])
+        expect(alone["code"] == 250 and copies(user, canaries[user[0]]) == 1, f"the message for {user[0]} alone did not arrive: {alone}")
     folders_before = {}
     for user in (OLIVIA, NOAH):
         c = Imap(user); folders_before[user[0]] = listing(c); c.close()
@@ -473,6 +556,17 @@ def isolated():
                 if c.cmd(f'EXAMINE "{folder}"')[0] != "OK": continue
                 planted = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "smoke-isolation-planted-{TAG}"')[1] if l.startswith("* SEARCH")]
                 expect(not planted or not planted[0], f"{user[0]} holds a message the other planted in {folder}")
+            # The other's text is in no folder of this one, in no part of any message; the own one is found the same way.
+            everywhere = {canary: 0 for canary in canaries.values()}
+            for line in listing(c):
+                if "\\Noselect" in line or "\\NonExistent" in line: continue
+                name = re.search(r'\) (?:"."|NIL) (.+)$', line.strip()).group(1)
+                expect(c.cmd(f"EXAMINE {name}")[0] == "OK", f"{user[0]} cannot open the own folder {name}")
+                for canary in everywhere:
+                    status, lines = c.cmd(f'UID SEARCH TEXT "{canary}"')[:2]
+                    expect(status == "OK", f"{user[0]} cannot search {name}: {lines}")
+                    everywhere[canary] += sum(len(l.split()[2:]) for l in lines if l.startswith("* SEARCH"))
+            expect(everywhere == {canaries[user[0]]: 1, canaries[other[0]]: 0}, f"{user[0]} finds the texts of the two members this often: {everywhere}")
             expect(c.cmd('EXAMINE "INBOX"')[0] == "OK", f"{user[0]} cannot open the own inbox")
             found = [l.split()[2:] for l in c.cmd(f'UID SEARCH SUBJECT "{subject}"')[1] if l.startswith("* SEARCH")]
             expect(found and len(found[0]) == 1, f"{user[0]} does not hold exactly one copy afterwards")
@@ -511,6 +605,39 @@ def filter_down():
     return out
 
 
+@case("the-filter-lost-inside-a-message-defers-it")
+def filter_lost():
+    """E-12, the filter stopped during a delivery. The runner stops the filter after the transport took the sender, the
+    recipient, DATA and the first half of a message, and before its end: the end is answered with a temporary error, and
+    the message is in neither the inbox nor Junk. When the filter is back the peer sends mail with the same
+    identifier and subject, as a server tries again, and that is in the inbox once and nothing else of that subject is."""
+    subject, out = f"smoke-lost-filter-{TAG}", {}
+    c = Smtp(SMTP, timeout=120)
+    try:
+        c.hello()
+        for command, wanted in ((f"MAIL FROM:<sender@{PEER}>", 250), (f"RCPT TO:<{OLIVIA[0]}>", 250), ("DATA", 354)):
+            code = c.cmd(command)[0]
+            expect(code == wanted, f"{command} was answered {code} while the filter ran")
+        # More than the transport keeps in memory for a session, so that the message is on its way when the filter goes.
+        c.raw(message(f"sender@{PEER}", OLIVIA[0], subject, body=("synthetic line before the filter is lost\r\n" * 4096)).removesuffix(".\r\n"))
+        time.sleep(1)
+        ask_runner("filter-stop")
+        c.raw("synthetic line after the filter was lost\r\n" * 64 + ".\r\n")
+        out["end_of_data"] = c.reply()[0]
+    finally:
+        c.close()
+    expect(400 <= out["end_of_data"] < 500, f"a message whose filter was lost before its end was not answered with a temporary error: {out['end_of_data']}")
+    time.sleep(3)
+    for folder in ("INBOX", "Junk"):
+        expect(copies(OLIVIA, subject, folder=folder, wait=0) == 0, f"the message reached {folder} although the filter never saw its end")
+    ask_runner("filter-start")
+    sent = peer_sends([OLIVIA[0]], subject)
+    expect(sent["stage"] == "end-of-data" and sent["code"] == 250, f"the message was not taken when it was sent again with the filter back: {sent}")
+    expect(copies(OLIVIA, subject) == 1 and copies(OLIVIA, subject, folder="Junk", wait=0) == 0, "the message sent again is not in the inbox exactly once")
+    out["sent_again"] = sent["code"]
+    return out
+
+
 @case("without-the-resolver-mail-is-deferred")
 def resolver_down():
     """Run by the runner while the test resolver is stopped, after a case that delivered to the same domain: mail the
@@ -529,7 +656,7 @@ def resolver_down():
 
 
 # Cases that need the runner to change the harness first are run by name only.
-BY_NAME_ONLY = {"a-listener-outside-is-not-reached", "without-the-filter-mail-is-deferred", "without-the-resolver-mail-is-deferred"}
+BY_NAME_ONLY = {"a-listener-outside-is-not-reached", "without-the-filter-mail-is-deferred", "the-filter-lost-inside-a-message-defers-it", "without-the-resolver-mail-is-deferred"}
 names = sys.argv[1:] or [n for n in CASES if n not in BY_NAME_ONLY]
 unknown = [n for n in names if n not in CASES]
 if unknown: sys.exit("unknown case: " + ", ".join(unknown) + "\nknown: " + ", ".join(CASES))

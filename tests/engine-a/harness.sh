@@ -10,13 +10,14 @@
 #   ENGINE_A_REVISION  the revision directory the workloads run: what the renderer's writer wrote (tests/engine-a.sh
 #                      renders the two-organization settings fixture; there is no hand-written revision)
 #   ENGINE_A_SENDERS   the blocked senders of the settings fixture (senders.txt), for the smoke case that uses them
+#   ENGINE_A_TLS       a directory with cert.pem and key.pem for the engine, in place of the certificate made here
 #   ENGINE_A_OVERRIDE  a second Compose file, for the tests that show a changed definition is refused before start
 #
-#   harness.sh up | down | running | profile | isolation | kill PART [agents] | restart PART | stop PART | start PART | settle |
-#              backup | restore | control | mail TEST... [NAME=value...] | staged [AT_LEAST] |
+#   harness.sh up | down | running | profile | isolation | kill PART [agents] | kill-staging PART | restart PART | stop PART | start PART | settle |
+#              backup | restore | backup-files PREFIX | restore-files PREFIX | database [tls] | control | mail TEST... [NAME=value...] | move TEST... [NAME=value...] | staged [AT_LEAST] |
 #              keeper start [DELAY] | keeper stop | leases | programs PART | hang PART | unhang PART |
 #              partition PART|mail | heal PART|mail | probe start NAME ACCOUNT | probe stop NAME |
-#              publish [ADDRESS [PEER_ADDRESS]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
+#              publish [ADDRESS [PEER_ADDRESS [MAIL_ADDRESS]]] | queued DOMAIN | relayed NAME | verdict SUBJECT [SYMBOL ...] | disable ADDRESS | revoke ADDRESS | logs [LINES]
 # The verbs are those of the transcript suite's adapter interface (tests/engine/transcripts/README.md, PRD 0094),
 # and "up" writes the same target.env. PART is transport, store, filter or all. Linux AMD64 only.
 set -euo pipefail
@@ -33,7 +34,11 @@ registry_image=registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d920
 platform=linux/amd64
 # The test network's addresses are from the range reserved for documentation (192.0.2.0/24), which is routed nowhere.
 # The resolver's address is the one a revision names for the filter.
-subnet=192.0.2.0/24 resolver=192.0.2.53 peer_address=192.0.2.25 mail_address=192.0.2.40
+# A second installation beside it (the cases that move a domain, E-25 and E-30 to E-33) is another run of "up" with
+# ENGINE_A_NETWORK=198.51.100, the next range for documentation, and with an ID, a state directory and a revision of its own.
+network=${ENGINE_A_NETWORK:-192.0.2}
+[ "$network" = 192.0.2 ] || [ "$network" = 198.51.100 ] || { echo "FAIL the harness only uses the documentation ranges 192.0.2 and 198.51.100" >&2; exit 2; }
+subnet=$network.0/24 resolver=$network.53 peer_address=$network.25 mail_address=$network.40
 net=${id}_engine registry=$id-registry dns=$id-dns peer=$id-peer database=$id-db keeper=$id-keeper
 built=$registry:5000/postfix built_agent=$registry:5000/agent
 # The PostgreSQL of the live cases, the one of tests/run.sh. Synthetic data; it leaves with the run.
@@ -122,7 +127,44 @@ publish() { # the resolver's records, with the address the transport has now, or
   local address=${1:-}
   [ -n "$address" ] || address=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$(workload postfix)")
   [[ $address =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the transport has no address to publish"
-  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}" "$mail_address"
+  helper zone /work/plan.env /work/secrets /work/dns/zone.json "$address" "${2:-$peer_address}" "${3:-$mail_address}"
+}
+database() { # the PostgreSQL of the live cases, started once
+  [ -z "$(docker ps -q --filter "name=^/$database$")" ] || return 0
+  docker rm -f "$database" >/dev/null 2>&1 || true
+  docker run -d --name "$database" --network "$net" --network-alias db --user 999:999 --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+    --tmpfs /data:size=512m,uid=999,gid=999,mode=0700 --tmpfs /var/run/postgresql:size=1m,uid=999,gid=999 --tmpfs /tmp:size=16m \
+    -e PGDATA=/data/pg -e POSTGRES_PASSWORD=synthetic-live-database -e POSTGRES_DB=fp_mail "$postgres" >/dev/null
+  for _ in $(seq 200); do
+    docker exec "$database" pg_isready -q -h db -U postgres 2>/dev/null && break
+    sleep 0.3
+  done
+  docker exec "$database" pg_isready -q -h db -U postgres || fail "the PostgreSQL of the live cases did not start"
+  # Mail's migrations name the runtime role of a deployment. Here the cases connect as the owner.
+  docker exec "$database" psql -X -q -U postgres -d fp_mail -v ON_ERROR_STOP=1 -c 'CREATE ROLE fp_mail_runtime NOLOGIN' >/dev/null
+}
+backup_files() { # the set of a backup, with the workloads stopped by the caller; $1: what the names of the volumes begin with
+  rm -rf "$state/backup"; mkdir -p "$state/backup"
+  for volume in postfix-queue dovecot-mail; do
+    docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --read-only -v "$1$volume:/volume:ro" \
+      "$python" python -I -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add("/volume", arcname=".")' >"$state/backup/$volume.tar"
+  done
+  docker exec "$database" pg_dump -U postgres -Fc fp_mail >"$state/backup/mail.dump"
+}
+restore_files() { # that set put into emptied volumes and an empty database, the same way
+  [ -s "$state/backup/mail.dump" ] || fail "there is no backup to restore"
+  for volume in postfix-revision dovecot-revision rspamd-revision postfix-queue dovecot-mail; do
+    docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
+      -v "$1$volume:/volume" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py empty "${volume%%-*}"
+  done
+  for volume in postfix-queue dovecot-mail; do
+    docker run --rm -i --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --security-opt no-new-privileges:true --read-only \
+      -v "$1$volume:/volume" "$python" python -I -c 'import sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extractall("/volume", filter="fully_trusted")' <"$state/backup/$volume.tar"
+  done
+  docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE fp_mail WITH (FORCE)' -c 'CREATE DATABASE fp_mail' >/dev/null
+  docker exec -i "$database" pg_restore -U postgres -d fp_mail --exit-on-error <"$state/backup/mail.dump"
 }
 
 case ${1:-} in
@@ -138,7 +180,8 @@ case ${1:-} in
     cat "${ENGINE_A_SENDERS:-/dev/null}" >"$state/senders.txt"   # the fixture's blocked senders, whose domains become empty zones
     # So do the other synthetic domains the live cases and the contract fixtures name: senders that publish nothing,
     # and domains that Mail hosts only during a case. A name outside every zone would fail the isolation check.
-    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test checker-refused.test ledger-full.test owed.test server-list.test organization-list.test member-list.test restore.test restore-second.test; do
+    for extra in notblocked-server.test elsewhere.test live.test revoke.test burst.test stall.test turn.test lease.test partial.test blocked-organization.test blocked.test third.test unhosted.test checker-refused.test ledger-full.test move.test plant.test carry.test stays.test owed.test server-list.test organization-list.test member-list.test restore.test restore-second.test \
+      bucher.test notspammer.test other.test spammer.test strasse.test xn--bcher-kva.test xn--notbcher-95a.test xn--r8jz45g.test xn--strae-oqa.test; do   # the second line: the match table of blocked senders
       grep -qF -- "@$extra" "$state/senders.txt" || echo "someone@$extra" >>"$state/senders.txt"
     done
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" "$python" \
@@ -150,7 +193,10 @@ case ${1:-} in
       python -I -B /mail/tests/engine-a/tool.py links /mail /input
     [ "$PLAN_RESOLVER" = "$resolver" ] || fail "the revision names the resolver $PLAN_RESOLVER; the test resolver is at $resolver"
     docker run --rm --network none --user "$user" -v "$root:/mail:ro" -v "$revision:/input:ro" -v "$state/secrets:/out" "$python" \
-      python -I -B /mail/tests/engine-a/tool.py keys /input /out
+      python -I -B /mail/tests/engine-a/tool.py keys /input /out "$id"
+    # The service suite with Engine A as the provider (tests/run.sh, E-11) has an authority of its own, which its Mail
+    # trusts for this provider: the store and the transport then show the certificate the suite made for them.
+    [ -z "${ENGINE_A_TLS:-}" ] || cp "$ENGINE_A_TLS/cert.pem" "$ENGINE_A_TLS/key.pem" "$state/secrets/tls/"
 
     # One internal network. It carries the labels Compose gives its own networks, so that Compose joins the workloads
     # to it as the network "engine" of the generated definition; made here only to give it fixed synthetic addresses.
@@ -290,6 +336,39 @@ EOF
     if [ "${3:-}" = agents ]; then agents; else ready; fi
     publish >/dev/null
     ;;
+  kill-staging)
+    # As "kill PART agents", at a moment in which the agent holds a revision that it has not staged yet: its volume
+    # holds the unfinished directory, which the agent renames or takes away before it answers. The store needs a tenth
+    # of a second for one, less than "docker kill" takes to arrive, so a helper beside the workload watches the volume and
+    # signals the agent itself. It says when it watches (out/live/armed-PART), and the staging begins after that.
+    c=$(containers "${2:-}"); before=$(docker inspect -f '{{.State.StartedAt}}' "$c")
+    program=${2/transport/postfix}; program=${program/store/dovecot}; program=${program/filter/rspamd}
+    docker run --rm --name "$id-strike" --network none --pid host --cap-drop ALL --cap-add KILL --security-opt no-new-privileges:true --read-only -v "${id}_$program-revision:/volume:ro" \
+      "$python" python -I -c '
+import os, pathlib, signal, sys, time
+pid = int(sys.argv[1])
+if pathlib.Path("/proc/%d/comm" % pid).read_text().strip() != "fp-mail-engine-": sys.exit("FAIL process %d is no agent" % pid)
+print("armed", flush=True)
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    found = [name for name in os.listdir("/volume/revisions") if name.startswith(".incoming-")]
+    if found:
+        os.kill(pid, signal.SIGKILL)
+        print("killed while %s was written or checked" % found[0], flush=True)
+        sys.exit(0)
+sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")" | while read -r line; do
+        echo "$line"
+        [ "$line" != armed ] || : >"$state/out/live/armed-$2"
+      done
+    # The runtime starts the workload again by itself: this kill was not asked of it, and the definition says so.
+    for _ in $(seq 300); do
+      [ "$(docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$c")" = "true $before" ] || [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ] || break
+      sleep 0.2
+    done
+    [ "$(docker inspect -f '{{.State.Running}}' "$c")" = true ] && [ "$(docker inspect -f '{{.State.StartedAt}}' "$c")" != "$before" ] || fail "the workload did not start again after its agent was killed"
+    agents
+    publish >/dev/null
+    ;;
   replace-revisions)
     # One workload is ended and started again with an empty revision volume, as when its configuration volume is
     # replaced (PRD 0093, piece 8c-20). Its other volumes (the mailboxes, the queue) and its secrets are not touched.
@@ -311,15 +390,9 @@ EOF
   backup)
     # What an operator backs up, as one set (PRD 0093, E-22): the queue volume, the mailbox volume and Mail's database.
     # The workloads are stopped while the volumes are read, so that the set is of one moment. They start again after it.
-    rm -rf "$state/backup"; mkdir -p "$state/backup"
     # shellcheck disable=SC2046
     docker stop $(containers all) >/dev/null
-    for volume in postfix-queue dovecot-mail; do
-      docker run --rm --network none --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --read-only -v "${id}_$volume:/volume:ro" \
-        "$python" python -I -c 'import sys, tarfile
-with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add("/volume", arcname=".")' >"$state/backup/$volume.tar"
-    done
-    docker exec "$database" pg_dump -U postgres -Fc fp_mail >"$state/backup/mail.dump"
+    backup_files "${id}_"
     admit >/dev/null
     # shellcheck disable=SC2046
     docker start $(containers all) >/dev/null
@@ -335,22 +408,29 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive: archive.add(
     "$0" keeper stop
     # shellcheck disable=SC2046
     docker kill -s KILL $(containers all) >/dev/null
-    for volume in postfix-revision dovecot-revision rspamd-revision postfix-queue dovecot-mail; do
-      docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true --read-only \
-        -v "${id}_$volume:/volume" -v "$root:/mail:ro" "$python" python -I -B /mail/tests/engine-a/tool.py empty "${volume%%-*}"
-    done
-    for volume in postfix-queue dovecot-mail; do
-      docker run --rm -i --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --security-opt no-new-privileges:true --read-only \
-        -v "${id}_$volume:/volume" "$python" python -I -c 'import sys, tarfile
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extractall("/volume", filter="fully_trusted")' <"$state/backup/$volume.tar"
-    done
-    docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE fp_mail WITH (FORCE)' -c 'CREATE DATABASE fp_mail' >/dev/null
-    docker exec -i "$database" pg_restore -U postgres -d fp_mail --exit-on-error <"$state/backup/mail.dump"
+    restore_files "${id}_"
     admit >/dev/null
     # shellcheck disable=SC2046
     docker start $(containers all) >/dev/null
     agents
     publish >/dev/null
+    ;;
+  backup-files)
+    # "backup" and "restore" without the workloads, for the K3s leg, whose pods are stopped and started by helm-mail.sh.
+    backup_files "${2:?what the names of the volumes begin with}"
+    ;;
+  restore-files)
+    restore_files "${2:?what the names of the volumes begin with}"
+    ;;
+  database)
+    # The PostgreSQL of the live cases by itself. "tls": it also takes TLS, with a certificate of the run for the name
+    # db, because the Mail binary connects no other way (the live cases connect without).
+    database
+    if [ "${2:-}" = tls ]; then
+      for file in key cert; do docker exec -i "$database" sh -c "umask 077; cat >/tmp/$file.pem" <"$state/secrets/database/$file.pem"; done
+      docker exec "$database" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_cert_file = '/tmp/cert.pem'" -c "ALTER SYSTEM SET ssl_key_file = '/tmp/key.pem'" \
+        -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()' >/dev/null
+    fi
     ;;
   keeper)
     case ${2:-} in
@@ -431,7 +511,7 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
   publish)
     # The resolver's records again, for the transport and the peer of this run or at the addresses given (the pods
     # of tests/engine-a/helm.sh).
-    publish "${2:-}" "${3:-}"
+    publish "${2:-}" "${3:-}" "${4:-}"
     ;;
   verdict)
     # What the filter decided for the one message whose Message-ID holds this subject, from the filter's own log.
@@ -488,25 +568,16 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
     # The keeper renews again once the places are free.
     ready
     ;;
-  mail)
+  mail | move)
+    # "move": cases that move a domain between this installation and a second one (ENGINE_A_SECOND_ID and
+    # ENGINE_A_SECOND_STATE, started with ENGINE_A_NETWORK=198.51.100). The container of the cases is on both test
+    # networks, which stay apart from each other: no workload of the one reaches the other. The keepers of both stop.
     # Live cases of Mail's own code (src/engine/a/live.rs) against the running engine: the unit-test binary of the Dockerfile's stage engine-a-live,
     # in one container on the test network at the address the resolver lists as a sender of the peer, with the
     # run's binding (operator configuration: names, authorities, Mail's certificate) and a PostgreSQL of the run.
     # ENGINE_A_MAIL_IMAGE is that stage's image. Arguments: the test names, then NAME=value for the tests.
     image=${ENGINE_A_MAIL_IMAGE:?the runner builds the stage engine-a-live of the Dockerfile and names it here}
-    if [ -z "$(docker ps -q --filter "name=^/$database$")" ]; then
-      docker rm -f "$database" >/dev/null 2>&1 || true
-      docker run -d --name "$database" --network "$net" --network-alias db --user 999:999 --cap-drop ALL --security-opt no-new-privileges:true --read-only \
-        --tmpfs /data:size=512m,uid=999,gid=999,mode=0700 --tmpfs /var/run/postgresql:size=1m,uid=999,gid=999 --tmpfs /tmp:size=16m \
-        -e PGDATA=/data/pg -e POSTGRES_PASSWORD=synthetic-live-database -e POSTGRES_DB=fp_mail "$postgres" >/dev/null
-      for _ in $(seq 200); do
-        docker exec "$database" pg_isready -q -h db -U postgres 2>/dev/null && break
-        sleep 0.3
-      done
-      docker exec "$database" pg_isready -q -h db -U postgres || fail "the PostgreSQL of the live cases did not start"
-      # Mail's migrations name the runtime role of a deployment. Here the cases connect as the owner.
-      docker exec "$database" psql -X -q -U postgres -d fp_mail -v ON_ERROR_STOP=1 -c 'CREATE ROLE fp_mail_runtime NOLOGIN' >/dev/null
-    fi
+    database
     names=() settings=()
     for argument in "${@:2}"; do
       case $argument in *=*) settings+=(-e "$argument") ;; *) names+=("$argument") ;; esac
@@ -515,13 +586,25 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive: archive.extra
     # Mail renews the leases itself in a live case. The keeper stands in for it again afterwards, and the engine is
     # waited for, whatever the case left.
     "$0" keeper stop
-    code=0
-    docker run --rm --name "$id-mail" --network "$net" --ip "$mail_address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true \
-      --read-only --tmpfs /tmp:size=64m -v "$state/secrets/binding:/binding:ro" -v "$state/peer:/peer:ro" -v "$state/out/live:/out" \
+    code=0 binding=binding second=()
+    if [ "$1" = move ]; then
+      second_id=${ENGINE_A_SECOND_ID:?the second installation} second_state=${ENGINE_A_SECOND_STATE:?the state of the second installation}
+      [[ $second_id =~ ^mail-engine-a-test-[a-z0-9]+$ ]] && [ "$second_id" != "$id" ] || fail "the second installation needs a name of its own"
+      other() { env ENGINE_A_ID="$second_id" ENGINE_A_STATE="$second_state" ENGINE_A_NETWORK=198.51.100 bash "$0" "$@"; }
+      other keeper stop
+      binding=binding-by-container
+      second=(-v "$second_state/secrets/$binding:/second:ro" -v "$second_state/peer:/second-peer:ro" -e FP_ENGINE_A_SECOND_BINDING=/second -e FP_ENGINE_A_SECOND_PEER=/second-peer)
+    fi
+    docker create --name "$id-mail" --network "$net" --ip "$mail_address" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true "${second[@]}" \
+      --read-only --tmpfs /tmp:size=64m -v "$state/secrets/$binding:/binding:ro" -v "$state/peer:/peer:ro" -v "$state/out/live:/out" \
       -e FP_ENGINE_A_BINDING=/binding -e FP_ENGINE_A_PEER=/peer -e FP_ENGINE_A_OUT=/out \
       -e FP_ENGINE_A_DATABASE_URL=postgres://postgres:synthetic-live-database@db/fp_mail "${settings[@]}" \
-      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}" || code=$?
+      "$image" /fp-mail-tests --ignored --exact --test-threads 1 --nocapture "${names[@]}" >/dev/null
+    [ "$1" = mail ] || docker network connect --ip 198.51.100.40 "${second_id}_engine" "$id-mail"
+    docker start -a "$id-mail" || code=$?
+    docker rm -f "$id-mail" >/dev/null 2>&1 || true
     "$0" keeper start
+    if [ "$1" = move ]; then other keeper start; [ "$code" != 0 ] || other ready; fi
     [ "$code" = 0 ] || exit "$code"
     ready
     ;;
@@ -562,10 +645,19 @@ for found in sorted(pathlib.Path("/volume/revisions").iterdir()):
       | grep -E '^(ERROR|FAIL|PASS)' || fail "the allow-list reader refused a staged revision"
     echo "PASS $count revisions that the agents staged, read from the three revision volumes, set and name only identifiers on the allow-list (E-4)"
     ;;
+  leaks)
+    # E-6, the log lines: every line the three workloads (the agent and its program) and Mail's live cases wrote since
+    # the run began, searched for the credentials, the hashes and the private keys of the run.
+    rm -rf "$state/out/logs"; mkdir -p "$state/out/logs"
+    for program in postfix dovecot rspamd; do docker logs "$(workload "$program")" >"$state/out/logs/$program.log" 2>&1; done
+    for file in "$state/out"/live-*.txt; do [ -s "$file" ] && cp "$file" "$state/out/logs/"; done
+    cp "${ENGINE_A_ACCOUNTS:?the accounts file of the run}" "$state/accounts-searched.txt"
+    helper leaks /work/out/logs /work/accounts-searched.txt /work/secrets
+    ;;
   logs)
     for c in "$(workload postfix)" "$(workload dovecot)" "$(workload rspamd)" "$id-agent-1" "$keeper" "$peer" "$dns" "$registry"; do
       echo "--- $c"; docker logs --tail "${2:-60}" "$c" 2>&1 || true
     done
     ;;
-  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|relayed NAME|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|logs [LINES]" >&2; exit 2 ;;
+  *) echo "usage: harness.sh up|down|running|profile|isolation|control|mail TEST...|staged [AT_LEAST]|kill PART|restart PART|stop PART|start PART|settle|queued DOMAIN|relayed NAME|verdict SUBJECT|disable ADDRESS|revoke ADDRESS|leaks|logs [LINES]" >&2; exit 2 ;;
 esac

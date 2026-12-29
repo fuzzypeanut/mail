@@ -39,6 +39,10 @@
 //!   too when it is a hosted address, so its return is for whoever held the address when it was taken.
 //! - The internal form is closed to everyone outside: `closed_addresses` refuses it as a sender and as a recipient,
 //!   first of all rules, on both listeners, and no sign-in is made of it.
+//! - A closed domain (`DomainState::Closed`, a domain that is moved) has no writer here. Besides the deferral at RCPT,
+//!   each of its mailboxes has a line in `own_addresses` that keeps in the queue what was taken before
+//!   (`transport_maps` is asked before the delivery to the store), and its line in `sender_routes` keeps in the queue
+//!   what its member submitted before (asked for a recipient outside).
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
@@ -62,8 +66,30 @@ pub(super) fn header_closed() -> [String; 2] {
     [format!("/^({ADDRESSED})[[:space:]]*:[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^({ADDRESSED})[[:space:]]*:.*{name}.*!/ REJECT 5.7.1 No such address")]
 }
 
+/// What the transport itself writes about a message (a return, a notice of a delay, a report) names the recipient and the
+/// sender by the internal address, and an outsider can ask for one. These notices, and nothing else, go through a cleanup
+/// service of their own, whose table writes "mailbox" in place of each identifier. It has no header table and no filter,
+/// as before. Its name is the template's: it is no service that Postfix ships.
+const RETURNS: &str = "returns";
+const RETURNS_BODY: &str = "return_checks";
+/// The same for what the store answers about a recipient, which a notice repeats: the store names the mailbox twice.
+const REPLIES: &str = "store_replies";
+/// An identifier, and the internal domain of a recipient or a sender.
+const ID: &str = "[0-9a-f-]{36}";
+const AT_INTERNAL: &str = "@(sender[.])?mailbox[.]invalid";
+/// A line that names one mailbox or two. The program takes white space off the front of what it puts in place of a line,
+/// and a folded field would end there: so such a line that goes on from the one before is left out, and so is one with
+/// more names, which only the returned message itself can hold.
+fn return_checks() -> String {
+    format!("if /{ID}{AT_INTERNAL}/\n/^[[:space:]]/ IGNORE\n/{ID}{AT_INTERNAL}.*{ID}{AT_INTERNAL}.*{ID}{AT_INTERNAL}/ IGNORE\n\
+        /^(.*){ID}({AT_INTERNAL}.*){ID}({AT_INTERNAL}.*)$/ REPLACE ${{1}}mailbox${{2}}mailbox${{4}}\n/^(.*){ID}({AT_INTERNAL}.*)$/ REPLACE ${{1}}mailbox${{2}}\nendif\n")
+}
+fn store_replies() -> String {
+    format!("/^(.*){ID}({AT_INTERNAL}.*){ID}({AT_INTERNAL}.*)$/ ${{1}}mailbox${{2}}mailbox${{4}}\n/^(.*){ID}({AT_INTERNAL}.*)$/ ${{1}}mailbox${{2}}\n")
+}
+
 /// A value written bare into main.cf or a table: host names, domains and addresses in the form Mail stores.
-fn bare(value: &str) -> Result<&str, RenderError> {
+pub(super) fn bare(value: &str) -> Result<&str, RenderError> {
     let plain = !value.is_empty() && value.len() <= 320 && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'@'));
     plain.then_some(value).ok_or(RenderError::Invalid("postfix value"))
 }
@@ -72,6 +98,9 @@ fn bare(value: &str) -> Result<&str, RenderError> {
 pub(super) const NO_LOCAL: &str = "error:5.1.1 this server has no local mailboxes";
 /// Where mail for the postmaster of the server's own name goes until the owner names a mailbox: nowhere, with this in the log.
 pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this server has no mailbox yet and is discarded";
+
+/// Where what waits for or from a closed domain goes: nowhere. It stays in the queue, deferred, with this in the log.
+pub(super) const MOVING: &str = "retry:4.2.1 mail of this domain waits while the domain is moved";
 
 /// What becomes of mail to another server when the mailbox that sent it is gone.
 pub(super) const NO_SENDER: &str = "error:5.1.8 the mailbox that sent this message no longer exists";
@@ -157,6 +186,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         // once to one destination: a burst for one mailbox was deferred, and each deferred message waits minutes in
         // the queue. Under the store's limit nothing is deferred for that reason.
         ("lmtp_destination_concurrency_limit", DELIVERIES.to_string()),
+        ("lmtp_reply_filter", format!("regexp:$config_directory/{REPLIES}")),
         ("smtpd_reject_unlisted_recipient", "yes".to_owned()),
         ("message_size_limit", limits.message_bytes.to_string()),
         ("smtpd_milters", format!("inet:{filter}:{}", ports::FILTER)),
@@ -212,8 +242,14 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         &format!("smtpd_recipient_restrictions = {closed}, reject_sender_login_mismatch, {held}, permit_sasl_authenticated, reject")] {
         master.push_str(&format!("  -o {{ {option} }}\n"));
     }
-    for (name, kind, private, wake, limit, program) in SERVICES { master.push_str(&format!("{name} {kind} {private} - n {wake} {limit} {program}\n")) }
+    for (name, kind, private, wake, limit, program) in SERVICES {
+        master.push_str(&format!("{name} {kind} {private} - n {wake} {limit} {program}\n"));
+        if program == "bounce" { master.push_str(&format!("  -o {{ internal_mail_filter_classes = bounce }}\n  -o {{ cleanup_service_name = {RETURNS} }}\n")); }
+    }
+    master.push_str(&format!("{RETURNS} unix n - n - 0 cleanup\n  -o {{ header_checks = }}\n  -o {{ non_smtpd_milters = }}\n  -o {{ body_checks = regexp:$config_directory/{RETURNS_BODY} }}\n"));
     tree.put(Program::Postfix, "master.cf", master)?;
+    tree.put(Program::Postfix, RETURNS_BODY, return_checks())?;
+    tree.put(Program::Postfix, REPLIES, store_replies())?;
     tree.put(Program::Postfix, "header_checks", format!("/^{SPAM_HEADER}[[:space:]]*:/ IGNORE\n{}\n", header_closed().join("\n")))?;
 
     let (mut domains, mut aliases, mut mailboxes, mut logins, mut deferred) = (String::new(), String::new(), Vec::new(), String::new(), String::new());
@@ -229,7 +265,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         identities.push_str(&format!("{address} {}\n", bare(&sender)?));
         returns.push(format!("{sender} {internal}\n"));
         senders.push(format!("{sender} {address}\n"));
-        routes.push(format!("{sender} DUNNO\n"));
+        routes.push(format!("{sender} {}\n", if slot.closed { MOVING } else { "DUNNO" }));
         if slot.held { deferred.push_str(&format!("{address} 450 4.2.1 Mail for this mailbox is deferred\n")) }
         // A mailbox sends from its own address only, and only while it may sign in.
         if slot.credential.is_some() { logins.push_str(&format!("{address} {address}\n")) }
@@ -238,6 +274,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     // would take its mail away from the store.
     let mut own = std::collections::BTreeMap::new();
     for name in [hostname, "localhost"] { if !plan.domains.contains(&name) { own.insert(name.to_owned(), NO_LOCAL); } }
+    for slot in plan.slots.iter().filter(|slot| slot.closed) { own.insert(slot.internal(), MOVING); }
     let postmaster = format!("postmaster@{hostname}");
     if !plan.slots.iter().any(|slot| slot.address == postmaster) {
         if plan.domains.contains(&hostname) {

@@ -24,12 +24,25 @@ struct Agent {
     until: Option<Instant>,
     reads: u64,
     lapses: u64,
+    fence: u64,
     /// The agent is not reached.
     down: bool,
     sessions: BTreeMap<String, u32>,
+    /// The store does not answer about sessions (it is starting, or its administration socket is not there).
+    silent: bool,
+    /// The next switches are held up, one each, for longer than the lease they bring.
+    late: u32,
     /// What is on the program's other volumes (the mailboxes, the queue): a replaced configuration volume leaves it.
     data: u64,
     asked: Vec<Asked>,
+    /// The transport only: what is on hold, what it becomes just before the next release is answered, and the messages
+    /// that were released.
+    waiting: Vec<wire::Waiting>,
+    meanwhile: Option<Vec<wire::Waiting>>,
+    released: Vec<String>,
+    /// The next release is done and its answer is lost.
+    release_lost: bool,
+    release_busy: bool,
 }
 
 fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Program::Dovecot => 1, Program::Rspamd => 2 } }
@@ -47,7 +60,7 @@ impl Agent {
     fn state(&self, program: Program, now: Instant) -> State {
         let staged = self.held.iter().map(|((revision, hash), (part, _))| Named { revision: *revision, hash: hash.clone(), part: part.clone() }).filter(|named| Some(named) != self.current.as_ref()).collect();
         State { protocol: wire::PROTOCOL, program: program.directory().to_owned(), running: self.running, loaded: self.loaded.clone(), current: self.current.clone(), intact: self.intact(), staged,
-            reads: self.reads, leased: self.running && self.until.is_some_and(|until| until > now), lapses: self.lapses }
+            reads: self.reads, leased: self.running && self.until.is_some_and(|until| until > now), lapses: self.lapses, fence: self.fence }
     }
     /// Whether the store would let this user sign in: the revision it runs names the user in its password file.
     fn signs_in(&self, user: &str) -> bool {
@@ -55,27 +68,36 @@ impl Agent {
             files.iter().any(|(path, bytes)| path.ends_with("passwd") && String::from_utf8_lossy(bytes).lines().any(|line| line.starts_with(&format!("{user}:"))))
         })
     }
-    fn answer(&mut self, program: Program, request: &Request, began: Instant) -> Answer {
+    /// None: it was done, and its answer is lost.
+    fn answer(&mut self, program: Program, request: &Request, began: Instant) -> Option<Answer> {
         self.lapsed(began);
-        let (mut sessions, mut sign_in, mut queued) = (None, None, None);
+        let (mut sessions, mut sign_in, mut queued, mut held, mut mailboxes) = (None, None, None, None, None);
+        let mut lost = false;
+        let transport = |agent: &Agent| if program != Program::Postfix { Err(Why::NotThisProgram) } else if !agent.running { Err(Why::Failed) } else { Ok(()) };
         let (verb, revision) = match request {
             Request::Report {} => ("report", 0), Request::Stage { revision, .. } => ("stage", *revision), Request::Switch { revision, .. } => ("switch", *revision),
             Request::Renew { revision, .. } => ("renew", *revision), Request::Discard { revision, .. } => ("discard", *revision), Request::EndSessions { .. } => ("end-sessions", 0),
             Request::Sessions { .. } => ("sessions", 0), Request::Queue {} => ("queue", 0),
+            Request::Held {} => ("held", 0), Request::Release { .. } => ("release", 0), Request::Mailboxes {} => ("mailboxes", 0), Request::Fence { fence } => ("fence", *fence),
+            Request::Draining {} | Request::Queued {} | Request::Message { .. } | Request::Hold { .. } | Request::Remove { .. } | Request::Deliver { .. }
+                | Request::Contents { .. } | Request::Send { .. } | Request::Take { .. } => ("move", 0),
         };
-        let store = |agent: &Agent| if program != Program::Dovecot { Err(Why::NotThisProgram) } else if !agent.whole() { Err(Why::Failed) } else { Ok(()) };
+        let store = |agent: &Agent| if program != Program::Dovecot { Err(Why::NotThisProgram) } else if agent.silent || !agent.whole() { Err(Why::Failed) } else { Ok(()) };
         let done = match request {
             Request::Report {} => Ok(()),
-            Request::Stage { revision, hash, part, files } => {
+            Request::Stage { fence, .. } | Request::Switch { fence, .. } if *fence < self.fence => Err(Why::Fenced),
+            Request::Fence { fence } => if *fence < self.fence { Err(Why::Fenced) } else { self.fence = *fence; Ok(()) },
+            Request::Stage { revision, hash, part, files, .. } => {
                 let files = files.iter().map(|file| (file.path.clone(), STANDARD.decode(&file.content).unwrap_or_default())).collect();
                 self.held.entry((*revision, hash.clone())).or_insert((part.clone(), files));
                 Ok(())
             }
-            Request::Switch { revision, hash } => match self.named(*revision, hash) {
+            Request::Switch { revision, hash, .. } => match self.named(*revision, hash) {
                 None => Err(Why::NotStaged),
                 Some(named) => {
                     if !self.running || self.loaded.as_ref().map(|loaded| &loaded.part) != Some(&named.part) { self.reads += 1; }
                     (self.current, self.loaded, self.running, self.until) = (Some(named.clone()), Some(named), true, Some(began + LEASE));
+                    if self.late > 0 { self.late -= 1; (self.loaded, self.running, self.until) = (None, false, Some(began)); self.lapses += 1; }
                     Ok(())
                 }
             },
@@ -95,9 +117,22 @@ impl Agent {
             Request::EndSessions { user } => store(self).map(|_| { self.sessions.remove(user); sessions = Some(0); }),
             Request::Sessions { user } => store(self).map(|_| { sessions = Some(self.sessions.get(user).copied().unwrap_or(0)); sign_in = Some(self.signs_in(user)); }),
             Request::Queue {} => if program != Program::Postfix { Err(Why::NotThisProgram) } else if !self.running { Err(Why::Failed) } else { queued = Some(0); Ok(()) },
+            // The held queue is what a test put there; no stand-in has a mailbox directory. The real ones are the live cases' (tests/engine-a.sh).
+            Request::Held {} => transport(self).map(|_| held = Some(self.waiting.clone())),
+            Request::Release { review } => transport(self).and_then(|_| {
+                if std::mem::take(&mut self.release_busy) { return Err(Why::Busy) }
+                if let Some(now) = self.meanwhile.take() { self.waiting = now }
+                if wire::reviewed(&self.waiting) != *review { return Err(Why::NotReviewed) }
+                self.released.extend(self.waiting.drain(..).map(|one| one.message));
+                lost = std::mem::take(&mut self.release_lost);
+                Ok(())
+            }),
+            Request::Mailboxes {} => store(self).map(|_| mailboxes = Some(Vec::new())),
+            _ => Err(Why::Failed),
         };
         self.asked.push(Asked { at: began, verb, revision, done: done.is_ok() });
-        Answer { refused: done.err(), state: self.state(program, began), sessions, sign_in, queued }
+        if lost { return None }
+        Some(Answer { refused: done.err(), sessions, sign_in, queued, held, mailboxes, ..Answer::of(self.state(program, began)) })
     }
 }
 
@@ -114,6 +149,10 @@ impl Agents {
     pub(crate) fn asked(&self, program: Program) -> Vec<Asked> { self.agent(program, |agent| agent.asked.clone()) }
     /// The agent is not reached, or is again.
     pub(crate) fn down(&self, program: Program, down: bool) { self.agent(program, |agent| agent.down = down) }
+    /// The store answers nothing about sessions, or does again.
+    pub(crate) fn silent(&self, silent: bool) { self.agent(Program::Dovecot, |agent| agent.silent = silent) }
+    /// The next `times` switches of this program are held up for longer than the lease they bring.
+    pub(crate) fn late(&self, program: Program, times: u32) { self.agent(program, |agent| agent.late = times) }
     /// The workload was replaced with an empty configuration volume: no revision is held and nothing runs. Its other
     /// volumes are the ones it had.
     pub(crate) fn replace_configuration(&self, program: Program) {
@@ -122,6 +161,14 @@ impl Agents {
     /// Something is written to the program's other volumes (a message in a mailbox, a message in the queue).
     pub(crate) fn keep(&self, program: Program) { self.agent(program, |agent| agent.data += 1) }
     pub(crate) fn kept(&self, program: Program) -> u64 { self.agent(program, |agent| agent.data) }
+    /// What the transport holds back, as after a restore.
+    pub(crate) fn hold(&self, waiting: &[wire::Waiting]) { self.agent(Program::Postfix, |agent| agent.waiting = waiting.to_vec()) }
+    /// What is on hold becomes this between Mail's look and the release that follows it.
+    pub(crate) fn hold_meanwhile(&self, waiting: &[wire::Waiting]) { self.agent(Program::Postfix, |agent| agent.meanwhile = Some(waiting.to_vec())) }
+    pub(crate) fn busy_at_the_next_release(&self) { self.agent(Program::Postfix, |agent| agent.release_busy = true) }
+    pub(crate) fn lose_the_next_release(&self) { self.agent(Program::Postfix, |agent| agent.release_lost = true) }
+    /// The messages that were released, in order.
+    pub(crate) fn released(&self) -> Vec<String> { self.agent(Program::Postfix, |agent| agent.released.clone()) }
     /// Sessions of a user are open at the store.
     pub(crate) fn open(&self, user: &str, sessions: u32) { self.agent(Program::Dovecot, |agent| { agent.sessions.insert(user.to_owned(), sessions); }) }
     /// The sessions of a user the store holds. A store that does not run holds none.
@@ -140,7 +187,7 @@ impl StandIn for Agents {
             // As the agent counts: from the connection, which stands when Mail looks once more whether to send.
             let began = Instant::now();
             if !still.is_none_or(|still| still()) { return None }
-            Some(agent.answer(program, request, began))
+            agent.answer(program, request, began)
         })
     }
 }
@@ -217,5 +264,74 @@ mod tests {
             assert!(between.is_empty(), "{program:?} was sent a renewal after Mail knew the revision was not in force everywhere and before it was switched: {between:?}");
         }
         eprintln!("the revision was in force again {restored:?} after the volume was replaced");
+    }
+
+    /// A mailbox with a credential, on an engine that runs. The engine, the caller, the mailbox and its credential.
+    async fn serving(agents: &Arc<Agents>, name: &str) -> (Arc<EngineA>, Checked, MailboxId, CredentialId) {
+        let engine = Arc::new(agents.engine());
+        let who = Checked::synthetic(&format!("org-{name}"), Uuid::new_v4());
+        let domain = Domain::parse(&format!("{name}.test")).expect("a domain");
+        engine.domain_add(&who, &domain).await.expect("the domain is added");
+        engine.domain_verify(&who, &domain).await.expect("the domain is verified");
+        let mailbox = Mailbox { id: MailboxId(Uuid::new_v4()), address: Address::parse(&format!("olivia@{name}.test")).expect("an address"), account: Uuid::new_v4() };
+        let credential = CredentialId(Uuid::new_v4());
+        engine.mailbox_create(&who, &mailbox).await.expect("the mailbox is created");
+        engine.credential_issue(&who, mailbox.id, credential, &Credential::from("a synthetic secret")).await.expect("the credential is issued");
+        (engine, who, mailbox.id, credential)
+    }
+
+    /// The review of pull request 56, "one-shot recovery of pending withdrawals can freeze all mail", the rest of it.
+    /// A withdrawal's revision is in force everywhere and the store does not say that the sessions ended. Nothing is
+    /// renewed while the withdrawal is owed, so the programs stop, and a store that is stopped confirms nothing. Asked
+    /// again, Mail puts the same revision in force again and gets its answer; `lost`: also when the store's volume was
+    /// replaced meanwhile. Mail is not started again, and no other change is made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withdrawal_whose_confirmation_outlasted_the_lease_is_confirmed_when_it_is_asked_again() {
+        for (name, lost, disables) in [("again-revoked", false, false), ("again-replaced", true, false), ("again-disabled", false, true)] {
+            let agents = Agents::new();
+            let (engine, who, mailbox, credential) = serving(&agents, name).await;
+            let user = format!("olivia@{name}.test");
+            tokio::spawn(EngineA::keeping(Arc::downgrade(&engine)));
+            until("every lease is renewed", Duration::from_secs(10), || renewed(&engine)).await;
+            agents.open(&user, 1);
+            agents.silent(true);
+            // True: confirmed.
+            let ask = || async {
+                if disables { engine.mailbox_disable(&who, mailbox).await.is_ok_and(|change| change.state == crate::engine::RevisionState::Active) }
+                else { engine.credential_revoke(&who, mailbox, credential).await.is_ok_and(|answer| answer.sign_in_refused && answer.open_sessions == 0) }
+            };
+            assert!(!ask().await, "{name}: confirmed by a store that said nothing");
+            tokio::time::sleep(LEASE + Duration::from_millis(300)).await;
+            assert!(Program::ALL.into_iter().all(|program| !agents.state(program).running) && engine.leases().withdrawals_owed == 1, "{name}: a program runs on while the withdrawal is owed");
+            if lost { agents.replace_configuration(Program::Dovecot) }
+            agents.silent(false);
+            let asked = Instant::now();
+            assert!(ask().await, "{name}: the store is back and the withdrawal is not confirmed");
+            // It was not a renewal that brought the programs back before the answer.
+            for program in Program::ALL { assert!(agents.asked(program).iter().filter(|one| one.at > asked).find(|one| matches!(one.verb, "renew" | "switch")).is_some_and(|one| one.verb == "switch"), "{name}: {program:?}") }
+            assert!(!agents.signs_in(&user) && agents.sessions(&user) == 0, "{name}");
+            until("the engine takes work again", Duration::from_secs(10), || renewed(&engine) && engine.leases().withdrawals_owed == 0).await;
+            engine.release_engine();
+        }
+    }
+
+    /// The harness run of pull request 81 that failed on the development machine: an agent was held up for longer
+    /// than a lease while it moved the link, so its program was stopped with the new revision in force, and the change
+    /// was answered as pending although nothing was wrong. One such delay costs a second question; an agent that is
+    /// late each time leaves the revision pending, and an agent that is not there is not asked twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_that_ran_out_during_a_switch_costs_one_more_question() {
+        use crate::engine::RevisionState::{Active, Pending};
+        for program in Program::ALL {
+            let agents = Agents::new();
+            let (engine, who, ..) = serving(&agents, "late").await;
+            let block = |entry: &str| vec![crate::engine::Entry::parse(entry).expect("an entry")];
+            agents.late(program, 1);
+            assert_eq!(engine.blocked_senders_set(crate::engine::Blocked::Organization(&who), &block("pest@peer.test")).await.expect("the list is taken").state, Active, "{program:?} was late once");
+            agents.late(program, 2);
+            assert_eq!(engine.blocked_senders_set(crate::engine::Blocked::Organization(&who), &block("other@peer.test")).await.expect("the list is taken").state, Pending, "{program:?} was late twice");
+            assert_eq!(engine.leases().revision, None, "a revision is renewed that is not in force everywhere");
+            engine.release_engine();
+        }
     }
 }

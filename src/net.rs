@@ -69,6 +69,8 @@ pub enum Failure {
     Protocol,
     Authentication,
     Timeout,
+    /// The server answered that it is not available now (SMTP 421).
+    Unavailable,
     /// The account is disabled: no connection is opened for it.
     Disabled,
 }
@@ -83,6 +85,7 @@ impl Failure {
             Failure::Protocol => "PROTOCOL_ERROR",
             Failure::Authentication => "AUTHENTICATION_FAILED",
             Failure::Timeout => "SERVER_TIMEOUT",
+            Failure::Unavailable => "SERVER_UNAVAILABLE",
             Failure::Disabled => "ACCOUNT_DISABLED",
         }
     }

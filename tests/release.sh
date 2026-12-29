@@ -181,7 +181,7 @@ copy() {
     cp -r tools parity deploy compat .github "$work/tree/"
     cp README.md CONTRIBUTING.md SECURITY.md LICENSE NOTICE THIRD_PARTY_LICENSES.md package.py Dockerfile Web.Dockerfile Cargo.toml Cargo.lock ./*.openapi.json "$work/tree/"
     cp prds/0093-engine-a-licence-review.md "$work/tree/prds/"
-    cp src/bin/fp-mail-engine-agent.rs "$work/tree/src/bin/"; cp src/engine/a/wire.rs "$work/tree/src/engine/a/"; cp src/engine/a/agent/main.rs "$work/tree/src/engine/a/agent/"
+    cp src/bin/fp-mail-engine-agent.rs "$work/tree/src/bin/"; cp src/engine/a/wire.rs "$work/tree/src/engine/a/"; cp src/engine/a/agent/*.rs "$work/tree/src/engine/a/agent/"
     rm -rf "$work/tree/tools/engine/__pycache__"
 }
 copy

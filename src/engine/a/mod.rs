@@ -48,7 +48,9 @@ pub mod allowed;
 pub mod gate;
 pub mod lease;
 pub mod mailer;
+pub mod moving;
 pub mod render;
+pub mod restored;
 pub mod revision;
 pub mod wire;
 #[cfg(test)]
@@ -93,14 +95,14 @@ pub trait Keys: Send + Sync {
 }
 
 #[derive(Clone)]
-struct Hosted { verified: bool, disabled: bool, key: Option<KeyReference> }
+struct Hosted { verified: bool, disabled: bool, closed: bool, key: Option<KeyReference> }
 #[derive(Clone)]
 struct Held { address: Address, disabled: bool, credential: Option<(CredentialId, CredentialHash)>, revoking: Vec<CredentialId>, blocked: Vec<Entry> }
 #[derive(Clone, Default)]
 struct Organization { domains: BTreeMap<Domain, Hosted>, mailboxes: BTreeMap<MailboxId, Held>, blocked: Vec<Entry> }
 /// Everything a revision is rendered from.
 #[derive(Clone)]
-struct Model { sensitivity: Sensitivity, blocked: Vec<Entry>, organizations: BTreeMap<String, Organization> }
+struct Model { fence: u64, sensitivity: Sensitivity, blocked: Vec<Entry>, organizations: BTreeMap<String, Organization> }
 
 impl Model {
     fn organization(&mut self, who: &Checked) -> &mut Organization { self.organizations.entry(who.organization().to_owned()).or_default() }
@@ -126,10 +128,11 @@ impl Model {
     /// and each organization's domains with their DKIM key names, mailboxes, credential hashes and blocked senders.
     /// What the adapter starts from, so that a restart of Mail renders the revision that was in force.
     /// `asked`: with the unsettled changes the engine was asked for (`hosting::held`).
-    async fn read(db: &PgPool, ledger: &mut Ledger<Vec<String>>, asked: bool) -> Result<Model, Refusal> {
-        let all = hosting::held(db, asked).await.map_err(|_| Refusal::Unavailable)?;
+    /// Only the domains that `installation` has a place in.
+    async fn read(db: &PgPool, installation: &str, ledger: &mut Ledger<Vec<String>>, asked: bool) -> Result<Model, Refusal> {
+        let all = hosting::held(db, asked, installation).await.map_err(|_| Refusal::Unavailable)?;
         let entries = |list: Vec<String>| list.iter().map(|entry| Entry::parse(entry)).collect::<Result<Vec<_>, _>>().map_err(|_| Refusal::Unavailable);
-        let mut model = Model { sensitivity: all.sensitivity, blocked: entries(all.blocked)?, organizations: BTreeMap::new() };
+        let mut model = Model { fence: all.fence, sensitivity: all.sensitivity, blocked: entries(all.blocked)?, organizations: BTreeMap::new() };
         // The server's values that are read here include its changes that Mail committed and has no answer for.
         for intended in all.resumed { ledger.seed_server(intended, Vec::new()); }
         for held in all.organizations {
@@ -139,7 +142,7 @@ impl Model {
             own.blocked = entries(held.blocked)?;
             for domain in held.domains {
                 let key = domain.key.as_deref().map(KeyReference::parse).transpose().map_err(|_| Refusal::Unavailable)?;
-                own.domains.insert(Domain::parse(&domain.name)?, Hosted { verified: domain.verified, disabled: domain.disabled, key });
+                own.domains.insert(Domain::parse(&domain.name)?, Hosted { verified: domain.verified, disabled: domain.disabled, closed: domain.closed, key });
             }
             for mailbox in held.mailboxes {
                 let credential = match mailbox.credential {
@@ -157,16 +160,16 @@ impl Model {
     /// render, one of those changes is the reason (the engine was asked, refused, and Mail died before it recorded
     /// the refusal), and nobody can say here whose: the adapter starts from the tables without any of them, a state
     /// the engine acknowledged, and the reconciler asks for each by itself, so the refusal is that change's own.
-    async fn start(db: &PgPool, ledger: &mut Ledger<Vec<String>>, deployment: &render::Deployment, limits: Limits, taken: impl Fn(Model) -> Model) -> Result<Model, Refusal> {
-        let whole = Model::read(db, &mut Ledger::default(), true).await.map(&taken);
+    async fn start(db: &PgPool, installation: &str, ledger: &mut Ledger<Vec<String>>, deployment: &render::Deployment, limits: Limits, taken: impl Fn(Model) -> Model) -> Result<Model, Refusal> {
+        let whole = Model::read(db, installation, &mut Ledger::default(), true).await.map(&taken);
         let renders = whole.is_ok_and(|model| model.settings(deployment, limits).and_then(|settings| render::render(&settings)).is_ok());
-        Model::read(db, ledger, renders).await.map(taken)
+        Model::read(db, installation, ledger, renders).await.map(taken)
     }
     fn settings(&self, deployment: &render::Deployment, limits: Limits) -> Result<render::Settings, RenderError> {
         let organizations = self.organizations.iter().map(|(name, own)| Ok(render::Organization {
             id: OrganizationId::parse(name)?,
             domains: own.domains.iter().map(|(domain, hosted)| render::HostedDomain { domain: domain.clone(), dkim: hosted.key.clone(),
-                state: if !hosted.verified { DomainState::Unverified } else if hosted.disabled { DomainState::Disabled } else { DomainState::Active } }).collect(),
+                state: if !hosted.verified { DomainState::Unverified } else if hosted.closed { DomainState::Closed } else if hosted.disabled { DomainState::Disabled } else { DomainState::Active } }).collect(),
             mailboxes: own.mailboxes.iter().map(|(id, held)| render::HostedMailbox { id: *id, address: held.address.clone(), enabled: !held.disabled,
                 credential: held.credential.as_ref().map(|(_, hash)| hash.clone()), blocked: held.blocked.clone() }).collect(),
             blocked: own.blocked.clone(),
@@ -211,6 +214,8 @@ struct Inner {
 }
 
 pub struct EngineA { binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys>>, keep: usize, source: OnceLock<PgPool>, inner: Mutex<Inner>,
+    /// The name of the installation this adapter configures (`hosting_place`).
+    installation: String,
     /// The name `receive` gives the transport for the server the mail comes from. Mail's own name unless a test says otherwise.
     introduces: Option<String>,
     /// For the live cases only: another place to hand mail to than the transport, to see what a stalled session does.
@@ -241,7 +246,7 @@ pub fn delivery(token: &Uuid, recipient: &str) -> DeliveryId {
 /// renders it at its start.
 #[cfg(test)]
 pub(crate) async fn rendered_from(db: &PgPool, deployment: &render::Deployment, limits: Limits, organizations: &[&str]) -> Result<render::Revision, Refusal> {
-    let mut model = Model::start(db, &mut Ledger::default(), deployment, limits, |model| model).await?;
+    let mut model = Model::start(db, PRIMARY, &mut Ledger::default(), deployment, limits, |model| model).await?;
     model.organizations.retain(|name, _| organizations.contains(&name.as_str()));
     render::render(&model.settings(deployment, limits).map_err(refused)?).map_err(refused)
 }
@@ -269,7 +274,7 @@ fn started(model: &Model, deployment: &render::Deployment, limits: Limits) -> Re
 /// blocked senders of the server, or None when they render.
 #[cfg(test)]
 pub(crate) fn start_refusal(blocked: &[Entry], deployment: &render::Deployment, limits: Limits) -> Option<Refusal> {
-    started(&Model { sensitivity: Sensitivity::Medium, blocked: blocked.to_vec(), organizations: BTreeMap::new() }, deployment, limits).err()
+    started(&Model { fence: 0, sensitivity: Sensitivity::Medium, blocked: blocked.to_vec(), organizations: BTreeMap::new() }, deployment, limits).err()
 }
 
 /// For the tests: a text in a rendered file, and what replaces it, that Mail's reader of the allow-list passes and the
@@ -302,13 +307,16 @@ impl EngineA {
     pub fn new(binding: Binding, limits: Limits, keys: Option<Arc<dyn Keys>>, keep: usize) -> EngineA {
         let seen = [(); 3].map(|_| (0, NOTHING.to_owned()));
         EngineA { binding, limits, keys, keep: keep.max(1), source: OnceLock::new(), inner: Mutex::new(Inner { ready: false,
-            model: Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
-            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO), gate: gate::Gate::default(),
+            model: Model { fence: 0, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }, number: 0, active: None, pending: None,
+            kept: VecDeque::new(), seen, deliveries: BTreeMap::new(), ledger: Ledger::default(), owed: BTreeMap::new(), abandoned: Vec::new() }), installation: PRIMARY.to_owned(), introduces: None, transport: None, stalls: std::sync::Mutex::new(Duration::ZERO), gate: gate::Gate::default(),
             #[cfg(test)]
             spoils: std::sync::Mutex::new(None),
             #[cfg(test)]
             only: None }
     }
+    /// The adapter of another installation than the one the operator selected, by its name in Mail's tables.
+    #[cfg(test)]
+    pub(crate) fn installed_as(mut self, installation: &str) -> EngineA { self.installation = installation.to_owned(); self }
     #[cfg(test)]
     pub(crate) fn confined(mut self, organizations: &[&str]) -> EngineA { self.only = Some(organizations.iter().map(|name| (*name).to_owned()).collect()); self }
     #[cfg(test)]
@@ -375,8 +383,8 @@ impl EngineA {
     pub fn attach(&self, db: &PgPool) { let _ = self.source.set(db.clone()); }
 
     async fn load(&self, ledger: &mut Ledger<Vec<String>>) -> Result<Model, Refusal> {
-        let Some(db) = self.source.get() else { return Ok(Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }) };
-        Model::start(db, ledger, &self.binding.deployment, self.limits, |model| self.confining(model)).await
+        let Some(db) = self.source.get() else { return Ok(Model { fence: 0, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() }) };
+        Model::start(db, &self.installation, ledger, &self.binding.deployment, self.limits, |model| self.confining(model)).await
     }
     /// For tests, which share one database: only the organizations this adapter was given (`confined`). Otherwise
     /// what was read.
@@ -395,7 +403,7 @@ impl EngineA {
     async fn unconfirmed(&self) -> Result<Vec<(String, Vec<String>)>, Refusal> {
         let Some(db) = self.source.get() else { return Ok(Vec::new()) };
         #[allow(unused_mut)]
-        let mut owed = hosting::owed(db).await.map_err(|_| Refusal::Unavailable)?;
+        let mut owed = hosting::owed(db, &self.installation).await.map_err(|_| Refusal::Unavailable)?;
         #[cfg(test)]
         if let Some(only) = &self.only { owed.retain(|owed| only.contains(&owed.organization)) }
         Ok(owed.into_iter().map(|owed| (owing(&owed.organization, owed.access.of()), owed.users)).collect())
@@ -408,6 +416,11 @@ impl EngineA {
     /// does not finish a pending revision first, because its own revision takes that one's place.
     async fn ready(&self, inner: &mut Inner, withdrawing: bool) -> Result<(), Refusal> {
         if !withdrawing && !self.binding.lease.owed().is_empty() { return Err(Refusal::Deferred) }
+        // A domain was closed, moved or opened since the model was read, by this process or by another: what is
+        // rendered from it now could open what is closed. The agents refuse it too, by the number it would carry.
+        if let (true, Some(db)) = (inner.ready, self.source.get()) {
+            if hosting::fence_number(db).await.map_err(|_| Refusal::Unavailable)? != inner.model.fence { self.reread(inner) }
+        }
         // The revision in force is renewed no more and nothing took its place: an agent answered that it does not
         // hold it (`Lease::lose`). It is taken up like a revision that was left pending: staged again where it is
         // not whole and switched where it is not in force, under its own number, and renewed again only when all
@@ -440,6 +453,8 @@ impl EngineA {
         inner.number = states.iter().flat_map(|state| state.loaded.iter().chain(&state.current).chain(&state.staged)).map(|named| named.revision).max().unwrap_or(0).max(inner.number);
         let model = self.load(&mut inner.ledger).await?;
         self.noticed(inner);
+        // Every agent has the number of this reading before anything of it is put in force or renewed.
+        if !self.binding.fenced(model.fence).await { return Err(Refusal::Unavailable) }
         let rendered = started(&model, &self.binding.deployment, self.limits)?;
         let hash = rendered.hash();
         let running = states[0].loaded.clone().filter(|loaded| loaded.hash == hash && states.iter().all(|state| revision::runs(state, loaded.revision, &hash)));
@@ -461,6 +476,13 @@ impl EngineA {
         }
         self.loaded(inner, model, owed);
         Ok(())
+    }
+
+    /// The model is read again before anything else is done with the engine. A revision that was pending is given up:
+    /// what is rendered from the new reading takes its place, under a number of its own.
+    fn reread(&self, inner: &mut Inner) {
+        if let Some(pending) = inner.pending.take() { inner.abandoned.push(pending) }
+        inner.ready = false;
     }
 
     /// The model that was read is the adapter's from here on. It includes every withdrawal that was owed when it was
@@ -579,10 +601,23 @@ impl EngineA {
         // What Mail rendered for this change: the hosting layer confirms the change by this hash, not by a number.
         let acknowledged = content(&hash);
         // A change that renders to the same bytes (a domain that is not verified yet is not hosted) is in force already.
-        if let Some((number, active)) = inner.active.as_ref().filter(|_| inner.pending.is_none()) { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) } }
+        let already = inner.active.as_ref().filter(|(_, active)| inner.pending.is_none() && *active == hash).map(|(number, _)| *number);
+        if let (Some(number), false) = (already, withdrawing) { inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) }
         // Another withdrawal is owed that this model does not include yet: it is waiting for its turn, and its revision
         // carries this one too.
         if withdrawing && !self.clears(inner) { return Err(Refusal::Deferred) }
+        // A withdrawal that is asked again, because the store did not confirm it the first time. Nothing is renewed
+        // while it is owed, so by now the programs may be stopped, and a store that does not run confirms nothing:
+        // the same revision, which carries every withdrawal owed, is switched to again where it does not run under a
+        // lease, and staged again where a volume lost it. Without that no later question could be answered either.
+        if let Some(number) = already {
+            inner.model = model;
+            if !self.binding.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| state.leased && revision::runs(state, number, &hash)))
+                && self.binding.switch_as(number, &hash, false, true).await != Applied::Active && self.binding.resume_as(number, &rendered, true).await != Applied::Active {
+                return Err(Refusal::Unavailable)
+            }
+            return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged })
+        }
         inner.number += 1;
         let number = inner.number;
         // A revision that takes the place of one that is in force on some programs was not "untouched" anywhere.
@@ -742,8 +777,11 @@ impl EngineA {
     /// transport can take up to a minute, and nothing else (a revocation above all) waits for it. The token that marks
     /// the message is returned with the receipt; `recorded` notes the deliveries afterwards.
     async fn hand_over(&self, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
+        self.hand_over_as(Uuid::new_v4(), member, sender, recipients, message).await
+    }
+    /// The same with a token the caller chose, who then knows the message also when no answer came.
+    async fn hand_over_as(&self, token: Uuid, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
         if recipients.is_empty() || !sender.is_none_or(mailer::path) { return Err(Refusal::Invalid) }
-        let token = Uuid::new_v4();
         let mut marked = format!("{}: {token}\r\n", mailer::TOKEN).into_bytes();
         marked.extend_from_slice(message);
         let offered: Vec<&str> = recipients.iter().map(String::as_str).filter(|recipient| mailer::path(recipient)).collect();
@@ -769,6 +807,8 @@ impl EngineA {
         if !from.positive() { return Err(if from.temporary() { Refusal::Deferred } else { Refusal::Invalid }) }
         // A member may send only from the mailbox's own address: the transport refuses every recipient for that reason.
         if member.is_some() && !sent.recipients.is_empty() && sent.recipients.iter().all(|reply| reply.code == 553) { return Err(Refusal::SenderNotOwned) }
+        // The same for the From field, which the filter reads when the whole message is there (`render::FROM_REFUSED`).
+        if member.is_some() && sent.data.as_ref().is_some_and(|data| !data.positive() && !data.temporary() && data.text.contains(render::FROM_REFUSED)) { return Err(Refusal::SenderNotOwned) }
         let mut replies = sent.recipients.iter();
         let recipients = recipients.iter().map(|recipient| {
             let refused = |outcome, reason| Recipient { recipient: recipient.clone(), outcome, reason: Some(reason), deliveries: Vec::new() };
@@ -804,6 +844,7 @@ impl EngineA {
 
 impl Engine for EngineA {
     fn describe(&self) -> Description { Description { name: NAME.into(), version: VERSION.into() } }
+    fn installation(&self) -> &str { &self.installation }
     fn unsupported(&self) -> Vec<Operation> {
         let mut absent = vec![Operation::Aliases, Operation::Quotas];
         if self.keys.is_none() { absent.push(Operation::Submit) }
@@ -814,7 +855,7 @@ impl Engine for EngineA {
         Box::pin(self.change(who, move |model| {
             // A domain belongs to exactly one organization, and no other organization can claim an overlapping one.
             if model.organizations.iter().any(|(name, own)| own.domains.keys().any(|held| held == domain || (name != who.organization() && held.overlaps(domain)))) { return Err(Refusal::Conflict) }
-            model.organization(who).domains.insert(domain.clone(), Hosted { verified: false, disabled: false, key: None });
+            model.organization(who).domains.insert(domain.clone(), Hosted { verified: false, disabled: false, closed: false, key: None });
             Ok(())
         }))
     }

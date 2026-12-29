@@ -3,12 +3,18 @@
 sender address as the member's address when a message leaves it, in the headers too, so none of these may be taken.
 
   python -I bound_headers.py IDENTIFIER RECIPIENT
+  python -I bound_headers.py --sweep IDENTIFIER RECIPIENT <WORDS
 
 A message inside the message is not rewritten, and a member who passes on a return encloses one that names an
 identifier: it is taken (Subject: bound-enclosed).
 
 A subject, a reference and the name of an attachment are nobody's address and are not rewritten: they are taken too
 (bound-mentioned).
+
+With --sweep: every word of the transport's own programs, as the name of a header with an internal sender address, but
+for the names above, which are refused (Subject: bound-swept). A header that the transport rewrites and nobody listed
+arrives with the member's address. Prints "SWEPT name" for each one sent. Fails when the words lack a name above: the
+words are then not the ones the transport knows its headers by.
 
 Prints one line for each form that was not refused, then "REFUSED n of m". Exit 3 when the transport could not be
 reached or a recipient was refused. Standard library only. Synthetic names under .test."""
@@ -50,7 +56,45 @@ def forms(mailbox):
     yield "From", f"<sender.mail(a(b)c)box.invalid!{mailbox}>"
 
 
+def sweep(mailbox, recipient):
+    # A program holds a text that ends another one only as the end of that ("Reply-To" in "Resent-Reply-To"), so the
+    # ends that begin with a capital letter are words too.
+    words = set()
+    for word in map(str.strip, sys.stdin):
+        words |= {word.lower()} | {word[at:].lower() for at in range(1, len(word)) if word[at].isupper()}
+    lacking = [name for name in ADDRESSED if name.lower() not in words]
+    if lacking:
+        print(f"LACKING {lacking}")
+        return 3
+    names = sorted(words - {name.lower() for name in ADDRESSED} - {"", "subject"})
+    # Few messages, because the transport counts them, each below the 102,400 bytes it reads as one header.
+    parts, size = [[]], 0
+    for name in names:
+        line = f"{name}: <{mailbox}@sender.mailbox.invalid>\r\n"
+        size += len(line)
+        if size > 90000:
+            parts.append([])
+            size = len(line)
+        parts[-1].append((name, line))
+    with smtplib.SMTP("127.0.0.1", 2525, local_hostname="mx.peer.test", timeout=60) as session:
+        session.ehlo()
+        for part in parts:
+            session.mail("forger@peer.test")
+            session.rcpt(recipient)
+            headers = "".join(line for _, line in part)
+            code, _ = session.data(f"Subject: bound-swept\r\n{headers}\r\nSynthetic.\r\n".encode())
+            if code != 250:
+                print(f"NOT TAKEN {code}")
+                return 3
+            for name, _ in part:
+                print(f"SWEPT {name}")
+    print(f"MESSAGES {len(parts)}")
+    return 0
+
+
 def main(argv):
+    if argv[1] == "--sweep":
+        return sweep(*argv[2:4])
     mailbox, recipient = argv[1:3]
     refused = total = 0
     session = None

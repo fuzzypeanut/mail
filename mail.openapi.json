@@ -4438,6 +4438,36 @@
        }
       }
      },
+     "503": {
+      "description": "HOSTING_CHANGE_WAITS: an earlier change of the organization's hosting is not finished. Nothing was changed; ask again. MAIL_UNAVAILABLE: Mail, its database or the engine can not be reached.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_CHANGE_WAITS",
+            "MAIL_UNAVAILABLE"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
      "default": {
       "$ref": "#/components/responses/Error"
      }
@@ -4624,6 +4654,36 @@
        }
       }
      },
+     "503": {
+      "description": "HOSTING_CHANGE_WAITS: an earlier change of the organization's hosting is not finished. Nothing was changed; ask again. To end the access of the mailbox meanwhile, use revokeHostedCredential: it waits for no other change. MAIL_UNAVAILABLE: Mail, its database or the engine can not be reached.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_CHANGE_WAITS",
+            "MAIL_UNAVAILABLE"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
      "default": {
       "$ref": "#/components/responses/Error"
      }
@@ -4796,6 +4856,36 @@
           "code": {
            "enum": [
             "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "HOSTING_CHANGE_WAITS: an earlier change of the organization's hosting is not finished. Nothing was changed; ask again. MAIL_UNAVAILABLE: Mail, its database or the engine can not be reached.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_CHANGE_WAITS",
+            "MAIL_UNAVAILABLE"
            ]
           },
           "message": {
