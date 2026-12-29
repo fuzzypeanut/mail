@@ -99,7 +99,7 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
         return existing.map_or(Err(drafts::SUBMITTED), |existing| ok(submission_json(&existing)));
     }
     if draft.revision != request.revision { return Err(crate::STALE) }
-    let account = crate::access::account(&app, &who, draft.account_id, crate::access::Level::Full).await?;
+    let account = crate::access::account_in(&mut *tx, &who, draft.account_id, crate::access::Level::Full).await?;
     access::require_send(&mut *tx, &who, account.id).await?;
     let recipients: Vec<String> = draft.to_addresses.0.iter().chain(draft.cc_addresses.0.iter()).chain(draft.bcc_addresses.0.iter())
         .map(|m| m.address.clone()).collect();

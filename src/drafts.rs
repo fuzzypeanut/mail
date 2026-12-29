@@ -219,7 +219,7 @@ pub async fn save(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     if draft.revision != revision {
         return Ok((StatusCode::PRECONDITION_FAILED, Json(json!({"code": STALE.1, "message": STALE.2, "revision": draft.revision}))).into_response());
     }
-    let account = match fields.account { Some(account) => crate::access::account(&app, &who, account, crate::access::Level::Full).await?.id, None => draft.account_id };
+    let account = match fields.account { Some(account) => crate::access::account_in(&mut *tx, &who, account, crate::access::Level::Full).await?.id, None => draft.account_id };
     let next = revision + 1;
     sqlx::query("UPDATE draft SET to_addresses=$2, cc_addresses=$3, bcc_addresses=$4, subject=$5, html=$6, account_id=$7, revision=$8,
         updated_at=clock_timestamp() WHERE id=$1")

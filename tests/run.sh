@@ -233,6 +233,11 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+if [ "${FP_TEST_SUITE:-api}" = limits ]; then
+    run_phase setup
+    . "$tests/limits.sh"
+    exit 0
+fi
 if [ "${FP_TEST_SUITE:-api}" = access ]; then
     run_phase setup
     base_policy=policy-org-first
@@ -866,6 +871,7 @@ SQL
         "$(submission_row 'Authority waiting' "status || ' ' || attempts" | grep -c '^queued 0$')" 1
     run_phase authority_renewed
 done
+. "$tests/limits.sh"
 . "$tests/background-access.sh"
 # PRD 0065: deliveries run independently, protected by claims. Shorter limits keep the checks short.
 # A synchronization that is running when Mail is killed keeps its account for up to two minutes, or for as long as a test
