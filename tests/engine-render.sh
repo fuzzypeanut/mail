@@ -516,6 +516,8 @@ for i in $(seq 120); do
   sleep 0.5
 done
 returned || { transport_log | tail -30 >&2; queue >&2; docker logs "$run-slow" >&2; fail "bound: the three messages taken for the removed mailbox were not returned on the store's refusal of its identifier"; }
+# What the container wrote reaches its log a moment after the transport has logged the answer to it.
+for _ in $(seq 40); do docker logs "$run-slow" 2>&1 | grep -F -x "> RCPT TO:<$old>" >/dev/null && break; sleep 0.25; done
 docker logs "$run-slow" 2>&1 | grep -F -x "> RCPT TO:<$old>" >/dev/null || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
 # Two of the three came from another server, which is not found here, so their returns wait. An outsider reads in them that
 # olivia@example.test could not be reached, and no mailbox's identifier (piece 8d-6). Every folded line goes on from a header.
