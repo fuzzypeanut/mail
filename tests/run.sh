@@ -586,16 +586,10 @@ SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update
 SQL
 )" "0|t|t|0|$diagnosed|0|0|t"
 echo 'PASS each server and organization write, each diagnosis and each lookup of a sender was audited with its actor, a diagnosis and a lookup with the member it looked at, never a value, a mailbox or a sender'
+# holds CONDITION: whether the database says so, for await_state.
+holds() { [ "$(echo "SELECT ($1)::int;" | as_owner)" = 1 ]; }
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
-# eventually WHAT CONDITION: waits until the database says so, where a fixed time would be a guess about a slow machine.
-eventually() {
-    for _ in $(seq 1 240); do
-        [ "$(echo "SELECT ($2)::int;" | as_owner)" != 1 ] || return 0
-        sleep 0.25
-    done
-    echo "FAIL $1: not within a minute" >&2; exit 1
-}
 submission_row() { as_owner <<SQL
 SELECT $2 FROM submission WHERE subject='$1';
 SQL
@@ -670,7 +664,7 @@ UPDATE draft SET state='editing' WHERE subject='Retry editing';
 SQL
 docker unpause "$project-server" >/dev/null
 # Only a message whose attempt has ended is queued again, and the paused server decides how long that takes.
-eventually 'the end of the attempts at the paused server' "NOT EXISTS (SELECT FROM submission WHERE subject LIKE 'Retry %' AND status='sending')"
+await_state 'the attempts at the paused server to end' holds "NOT EXISTS (SELECT FROM submission WHERE subject LIKE 'Retry %' AND status='sending')"
 as_owner <<'SQL'
 UPDATE submission SET not_before=clock_timestamp() WHERE status='queued';
 SQL
@@ -877,10 +871,10 @@ END $$;
 COMMIT;
 SQL
 holder=$!
-eventually 'the held row of the account' "NOT EXISTS (SELECT FROM account WHERE email='grace@example.test' FOR UPDATE SKIP LOCKED)"
+await_state 'the held row of the account' holds "NOT EXISTS (SELECT FROM account WHERE email='grace@example.test' FOR UPDATE SKIP LOCKED)"
 run_phase isolation_superseded_refuse
 sleep 2
-eventually 'a worker that waits for the held row' "EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','tuple'))"
+await_state 'a worker to wait for the held row' holds "EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','tuple'))"
 as_owner <<'SQL'
 UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds' WHERE subject='Isolation superseded' AND status='sending';
 SQL
@@ -975,20 +969,9 @@ crash_account() { as_owner <<SQL
 SELECT $1 FROM account WHERE email='crash@example.test';
 SQL
 }
-# rules_blocked: a synchronization that has found new mail waits before it reads the rules, until rules_released.
-rules_blocked() { as_owner >/dev/null 2>&1 <<'SQL'
-BEGIN;
-LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
-SELECT pg_sleep(300);
-SQL
-}
-rules_released() { as_owner >/dev/null <<'SQL'
-SELECT pg_terminate_backend(pid) FROM pg_locks WHERE relation='rule_set'::regclass AND mode='AccessExclusiveLock' AND granted;
-SQL
-}
-# rules_blocked_for SUBJECT SQL: the same until the synchronization has stored the message with this subject and waits for
-# the rules. Then the statement runs, which must change a row. After a fixed time it would change nothing on a slow machine,
-# and the phases after it would test something else.
+# rules_blocked_for SUBJECT SQL: the rules are locked until a synchronization has stored the message with this subject and
+# waits for them. Then the statement runs, which must change a row. After a fixed time it would change nothing on a slow
+# machine, and the phases after it would test something else.
 rules_blocked_for() { as_owner >/dev/null <<SQL
 BEGIN;
 LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
@@ -1008,28 +991,35 @@ END \$\$;
 COMMIT;
 SQL
 }
-rules_held() { eventually 'the lock on the rules' "EXISTS (SELECT FROM pg_locks WHERE relation='rule_set'::regclass AND mode='AccessExclusiveLock' AND granted)"; }
 run_phase sync_crash_start
 docker kill "$project-mail" >/dev/null
 expect 'the account of a killed synchronization' "$(crash_account "status, sync_claim IS NOT NULL")" 'syncing|t'
 docker start "$project-mail" >/dev/null
 run_phase sync_crashed
-rules_blocked &
+# The rules stay locked until the check is done, however long the steps take on a loaded machine.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(600);
+SQL
 holder=$!
-rules_held
+rules_locked() { [ "$(level_locks rule_set "l.mode='AccessExclusiveLock' AND l.granted")" = 1 ]; }
+sync_waits() { [ "$(level_locks rule_set 'NOT l.granted')" != 0 ] && [ -n "$(crash_account sync_claim)" ]; }
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
-# From here on its IMAP session says nothing. The claim lasts nine seconds; what is held for longer than that is looked at after twelve.
-eventually 'a synchronization that waits for the rules' "EXISTS (SELECT FROM account WHERE email='crash@example.test' AND sync_claim IS NOT NULL)
-    AND EXISTS (SELECT FROM pg_locks WHERE relation='rule_set'::regclass AND NOT granted)"
+await_state 'the synchronization to wait for the rules' sync_waits
 claim=$(crash_account sync_claim)
 sleep 12
 expect 'the claim of a long synchronization' "$(crash_account "sync_claim='$claim', sync_lease_until > clock_timestamp()")" 't|t'
-rules_released
+as_owner >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='rule_set' AND l.mode='AccessExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid();
+SQL
 wait "$holder" || true
 run_phase sync_kept
 rules_blocked_for 'Sync rule lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
-rules_held
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
 wait "$holder"
 sleep 5
@@ -1048,14 +1038,14 @@ run_phase sync_move_finished
 # A pass recorded its move and stopped before the COPY.
 rules_blocked_for 'Sync move twin' "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
 holder=$!
-rules_held
+await_state 'the lock on the rules' rules_locked
 run_phase sync_twin_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_twin_kept
 rules_blocked_for 'Sync move crowd' "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
 holder=$!
-rules_held
+await_state 'the lock on the rules' rules_locked
 run_phase sync_crowd_start
 run_phase sync_request
 wait "$holder"
@@ -1064,7 +1054,7 @@ run_phase sync_crowd_kept
 run_phase blocking_lost_send
 rules_blocked_for 'Blocked claim lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
-rules_held
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
 wait "$holder"
 sleep 5
