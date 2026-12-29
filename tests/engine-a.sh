@@ -305,13 +305,14 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 # agent and its program together, and its start), kill-staging-PART (the same, when its volume holds a revision that is not
 # staged yet), partition-PART and heal-PART (PART, or mail, leaves the test network
 # and joins it again), hang-PART and unhang-PART (the agent of PART is stopped where it stands, and goes on), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
-# flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
+# put-off (waits until the transport has tried everything it holds), flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
 # again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
 # identifier; a failure after two minutes). This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
+. tests/engine-a/put-off.sh
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-*; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-* "$work/state/out/live"/put-off; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
@@ -322,6 +323,7 @@ mkdir -p "$work/state/out/live"
         hang-* | unhang-*) bash "$harness" "${name%%-*}" "${name#*-}" ;;
         # The synthetic peer takes the recipients it put off until now (peer-accepts-later).
         peer-accepts-later) touch "$work/state/peer/accepts-later" ;;
+        put-off) put_off docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -j ;;
         backup-all) bash "$harness" backup ;;
         replace-revisions-*) bash "$harness" replace-revisions "${name#replace-revisions-}" ;;
         # The transport tries again at once what it holds (flush-transport).

@@ -3054,6 +3054,7 @@ async fn mail_queued_for_a_removed_mailbox_is_not_delivered_to_a_new_holder_of_i
     assert!(receipt.recipients.len() == 1 && receipt.recipients[0].outcome == Accepted::Accepted && receipt.recipients[0].deliveries.len() == 1, "{receipt:?}");
     let old = receipt.recipients[0].deliveries[0];
     hosting.delivery_record(first.mailbox, old, None).await.expect("the delivery is recorded for the mailbox that holds the address");
+    asked("put-off").await;
     asked("heal-store").await;
     whole("after the store came back").await;
     let waiting = queued().await.expect("the transport's queue is counted");
@@ -3241,6 +3242,9 @@ async fn an_installation_is_backed_up_with_mail_waiting_and_goes_on() {
     assert_eq!(reached(OUTSTANDING), [THREE[0]]);
     asked("partition-store").await;
     let waiting = handed(&engine, &[sides[0].address, sides[1].address], "Waiting at the backup").await;
+    // Not before the transport has tried it: a first attempt that is still under way when the store is back would file the
+    // message while the picture is taken or the backup begins.
+    asked("put-off").await;
     asked("heal-store").await;
     whole(&engine, sides[0].organization, "after the store came back").await;
     let mut pictures = Vec::new();
