@@ -39,6 +39,10 @@
 //!   too when it is a hosted address, so its return is for whoever held the address when it was taken.
 //! - The internal form is closed to everyone outside: `closed_addresses` refuses it as a sender and as a recipient,
 //!   first of all rules, on both listeners, and no sign-in is made of it.
+//! - A closed domain (`DomainState::Closed`, a domain that is moved) has no writer here. Besides the deferral at RCPT,
+//!   each of its mailboxes has a line in `own_addresses` that keeps in the queue what was taken before
+//!   (`transport_maps` is asked before the delivery to the store), and its line in `sender_routes` keeps in the queue
+//!   what its member submitted before (asked for a recipient outside).
 //! - The tables are plain text read at start (`texthash`), so the revision needs no compiled file. A key is a
 //!   domain or an address, which hold no space, and a value is fixed text or the same address.
 
@@ -94,6 +98,9 @@ pub(super) fn bare(value: &str) -> Result<&str, RenderError> {
 pub(super) const NO_LOCAL: &str = "error:5.1.1 this server has no local mailboxes";
 /// Where mail for the postmaster of the server's own name goes until the owner names a mailbox: nowhere, with this in the log.
 pub(super) const DISCARDED: &str = "discard:mail for the postmaster of this server has no mailbox yet and is discarded";
+
+/// Where what waits for or from a closed domain goes: nowhere. It stays in the queue, deferred, with this in the log.
+pub(super) const MOVING: &str = "retry:4.2.1 mail of this domain waits while the domain is moved";
 
 /// What becomes of mail to another server when the mailbox that sent it is gone.
 pub(super) const NO_SENDER: &str = "error:5.1.8 the mailbox that sent this message no longer exists";
@@ -258,7 +265,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
         identities.push_str(&format!("{address} {}\n", bare(&sender)?));
         returns.push(format!("{sender} {internal}\n"));
         senders.push(format!("{sender} {address}\n"));
-        routes.push(format!("{sender} DUNNO\n"));
+        routes.push(format!("{sender} {}\n", if slot.closed { MOVING } else { "DUNNO" }));
         if slot.held { deferred.push_str(&format!("{address} 450 4.2.1 Mail for this mailbox is deferred\n")) }
         // A mailbox sends from its own address only, and only while it may sign in.
         if slot.credential.is_some() { logins.push_str(&format!("{address} {address}\n")) }
@@ -267,6 +274,7 @@ pub(super) fn render(plan: &Plan, tree: &mut Tree) -> Result<(), RenderError> {
     // would take its mail away from the store.
     let mut own = std::collections::BTreeMap::new();
     for name in [hostname, "localhost"] { if !plan.domains.contains(&name) { own.insert(name.to_owned(), NO_LOCAL); } }
+    for slot in plan.slots.iter().filter(|slot| slot.closed) { own.insert(slot.internal(), MOVING); }
     let postmaster = format!("postmaster@{hostname}");
     if !plan.slots.iter().any(|slot| slot.address == postmaster) {
         if plan.domains.contains(&hostname) {

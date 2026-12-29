@@ -2,7 +2,7 @@
  "schema": 1,
  "prd": "0093",
  "requirement": "E-4",
- "statement": "Planted violations of the Engine A rendering allow-list. Each case changes one file of the expected tree of the fixture: it replaces a text that is there exactly once, or appends. Mail's own check (src/engine/a/allowed.rs) and the reader of CI (tools/parity/engine_rendered.py) must both pass the unchanged tree and refuse every case.",
+ "statement": "Planted violations of the Engine A rendering allow-list. Each case changes one file of the expected tree of the fixture: it replaces a text that is there exactly once, or appends. A case may name another fixture. Mail's own check (src/engine/a/allowed.rs) and the reader of CI (tools/parity/engine_rendered.py) must both pass the unchanged tree and refuse every case.",
  "fixture": "two-organizations",
  "cases": [
   {
@@ -1288,6 +1288,75 @@
    "what": "Rspamd: a settings rule of another kind",
    "path": "rspamd/rspamd.conf",
    "append": "settings {\n  whitelist {\n    want_spam = true;\n  }\n}\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a way out for the senders of a closed domain",
+   "fixture": "moving",
+   "path": "postfix/sender_routes",
+   "find": "retry:4.2.1",
+   "replace": "smtp:peer.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the mail of an open domain kept in the queue",
+   "fixture": "moving",
+   "path": "postfix/sender_routes",
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid DUNNO",
+   "replace": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a closed domain whose mailbox is still delivered to",
+   "fixture": "moving",
+   "path": "postfix/own_addresses",
+   "find": "0b000000-0000-4000-8000-000000000001@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a closed domain whose senders are still delivered",
+   "fixture": "moving",
+   "path": "postfix/sender_routes",
+   "find": "0b000000-0000-4000-8000-000000000001@sender.mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved",
+   "replace": "0b000000-0000-4000-8000-000000000001@sender.mailbox.invalid DUNNO"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a closed domain that still takes mail",
+   "fixture": "moving",
+   "path": "postfix/held_recipients",
+   "find": "second.test 450 4.2.1 Mail for this domain is deferred\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: an open mailbox given to be overwritten",
+   "fixture": "moving",
+   "path": "dovecot/closed",
+   "append": "0a000000-0000-4000-8000-000000000001\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a mailbox that does not exist given to be overwritten",
+   "fixture": "moving",
+   "path": "dovecot/closed",
+   "append": "0c000000-0000-4000-8000-000000000001\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a mailbox of a closed domain whose member may write another's address in the From field",
+   "fixture": "moving",
+   "path": "rspamd/rspamd.conf",
+   "find": "    user = \"/^noah@second[.]test$/i\";\n",
+   "replace": "    user = \"/^nobody@second[.]test$/i\";\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a mailbox being copied that has a sign-in",
+   "fixture": "moving",
+   "path": "dovecot/passwd",
+   "append": "noah@second.test:{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$xUky5+6uTrUCTTmmCUZfpg$AOFRRingvOSY5MXpt2UZuRHuoxCa947zVDdur+OE8aM\n"
   }
  ]
 }

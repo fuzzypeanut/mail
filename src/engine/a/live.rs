@@ -287,9 +287,9 @@ fn a_full_international_list_beyond_the_script_limit_is_refused_with_what_to_sho
     let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
         store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address"), mail: None };
     let (who, mailbox) = (checked("org-sized"), MailboxId(Uuid::from_u128(1)));
-    let mut model = Model { sensitivity: Sensitivity::Medium, blocked: international(20, Some(8)), organizations: BTreeMap::new() };
+    let mut model = Model { fence: 0, sensitivity: Sensitivity::Medium, blocked: international(20, Some(8)), organizations: BTreeMap::new() };
     let own = model.organization(&who);
-    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, key: None });
+    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, closed: false, key: None });
     own.mailboxes.insert(mailbox, Held { address: Address::parse("olivia@example.test").expect("an address"), disabled: false, credential: None, revoking: Vec::new(), blocked: international(20, Some(8)) });
     own.blocked = international(20, Some(8));
     let (_, working) = model.after(|_| Ok(()), &deployment, generous()).expect("the working revision");
@@ -332,11 +332,11 @@ fn the_largest_lists_of_the_contract_fixtures_are_too_large_for_engine_a() {
     let deployment = Deployment { hostname: Domain::parse("mail.example.test").expect("a name"), transport: render::Host::parse("postfix").expect("a host"),
         store: render::Host::parse("dovecot").expect("a host"), filter: render::Host::parse("rspamd").expect("a host"), resolver: "192.0.2.53".parse().expect("an address"), mail: None };
     let who = checked("org-first");
-    let mut model = Model { sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() };
+    let mut model = Model { fence: 0, sensitivity: Sensitivity::Medium, blocked: Vec::new(), organizations: BTreeMap::new() };
     // As the fixtures have it by then: a verified domain with a mailbox. An organization's list is written into the
     // script of each of its mailboxes.
     let own = model.organization(&who);
-    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, key: None });
+    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, closed: false, key: None });
     own.mailboxes.insert(MailboxId(Uuid::from_u128(1)), Held { address: Address::parse("olivia@example.test").expect("an address"), disabled: false, credential: None, revoking: Vec::new(), blocked: Vec::new() });
     model.after(|_| Ok(()), &deployment, generous()).expect("the revision before");
     let fixtures: Value = serde_json::from_str(contract::FIXTURES).expect("fixtures.json");
@@ -1866,9 +1866,9 @@ fn the_three_full_lists_of_ordinary_entries_render_within_the_programs_limits() 
     let who = checked("org-first");
     let [server, organization, member] = full_lists();
     assert_eq!((server.len(), organization.len(), member.len()), (10_000, 10_000, 1_000));
-    let mut model = Model { sensitivity: Sensitivity::Medium, blocked: server, organizations: BTreeMap::new() };
+    let mut model = Model { fence: 0, sensitivity: Sensitivity::Medium, blocked: server, organizations: BTreeMap::new() };
     let own = model.organization(&who);
-    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, key: None });
+    own.domains.insert(Domain::parse("example.test").expect("a domain"), Hosted { verified: true, disabled: false, closed: false, key: None });
     own.mailboxes.insert(MailboxId(Uuid::from_u128(1)), Held { address: Address::parse("olivia@example.test").expect("an address"), disabled: false, credential: None, revoking: Vec::new(), blocked: member });
     own.blocked = organization;
     model.after(|_| Ok(()), &deployment, generous()).expect("the revision with the three full lists renders");

@@ -212,6 +212,10 @@ pub enum DomainState {
     Active,
     /// Mail for it is deferred, nobody signs in and nothing is signed.
     Disabled,
+    /// The domain is being moved, or was moved, to another installation (PRD 0093, "Moving a domain between
+    /// engines", step 3): as `Disabled`, and nothing that waits in the queue for one of its mailboxes or from one of
+    /// its senders is delivered either. Its mailboxes stay known to the store, so that they can be copied.
+    Closed,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +299,8 @@ struct Slot<'a> {
     /// Present only when sign-in is allowed.
     credential: Option<&'a str>,
     blocked: Vec<&'a str>,
+    /// The mailbox is in a closed domain: what already waits for it stays in the queue, and its mail may be copied.
+    closed: bool,
 }
 impl Slot<'_> {
     /// The address the mailbox is delivered under (`INTERNAL_DOMAIN`).
@@ -310,7 +316,7 @@ struct Plan<'a> {
     settings: &'a Settings,
     /// Active and disabled domains. An unverified domain is not hosted yet.
     domains: Vec<&'a str>,
-    /// Disabled domains.
+    /// Disabled and closed domains.
     held: Vec<&'a str>,
     /// Active domains with a key, and the key's name.
     signing: Vec<(&'a str, &'a str)>,
@@ -364,7 +370,7 @@ fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
             if claimed.iter().any(|(owner, other)| *other == domain || (*owner != index && other.overlaps(domain))) { return Err(RenderError::Conflict("domain")) }
             claimed.push((index, domain));
             if hosted.state != DomainState::Unverified { plan.domains.push(domain.as_str()) }
-            if hosted.state == DomainState::Disabled { plan.held.push(domain.as_str()) }
+            if matches!(hosted.state, DomainState::Disabled | DomainState::Closed) { plan.held.push(domain.as_str()) }
             if let (DomainState::Active, Some(key)) = (hosted.state, &hosted.dkim) {
                 if KeyReference::parse(&key.0).is_err() { return Err(RenderError::Invalid("key reference")) }
                 plan.signing.push((domain.as_str(), key.0.as_str()));
@@ -382,7 +388,7 @@ fn plan(settings: &Settings) -> Result<Plan<'_>, RenderError> {
             if hosted.state == DomainState::Unverified { continue }
             let open = mailbox.enabled && hosted.state == DomainState::Active;
             plan.slots.push(Slot { address: address.as_str(), organization: organization.id.as_str(), id: mailbox.id.0, held: !open,
-                credential: mailbox.credential.as_ref().filter(|_| open).map(|hash| hash.0.as_str()), blocked });
+                credential: mailbox.credential.as_ref().filter(|_| open).map(|hash| hash.0.as_str()), blocked, closed: hosted.state == DomainState::Closed });
         }
         plan.organizations.push((organization.id.as_str(), entries(&organization.blocked, SHARED_ENTRIES)?));
     }

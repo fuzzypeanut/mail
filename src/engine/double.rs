@@ -91,7 +91,7 @@ struct State {
     roomy: Option<Ledger<()>>,
 }
 
-pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault>, capacity: Option<usize> }
+pub struct Double { state: Mutex<State>, without: Vec<Operation>, fault: Option<Fault>, capacity: Option<usize>, installation: String }
 
 /// The content hash the double reports for a revision. It holds no configuration, so the hash is of the number.
 pub fn hash_of(revision: u64) -> String { Sha256::digest(revision.to_be_bytes()).iter().map(|byte| format!("{byte:02x}")).collect() }
@@ -175,6 +175,8 @@ impl State {
 
 impl Double {
     pub fn new() -> Double { Double::with(&[], None) }
+    /// A double that is another installation than the primary one.
+    pub fn at(installation: &str) -> Double { Double { installation: installation.to_owned(), ..Double::new() } }
     /// A double that can not do some operations, as Engine A's first slice can not do aliases and quotas.
     pub fn without(operations: &[Operation]) -> Double { Double::with(operations, None) }
     /// A double whose ledger keeps `most` operations.
@@ -203,7 +205,7 @@ impl Double {
     /// Mail will not ask for these operations again (`Ledger::resolve`). The double has no way to learn it by itself.
     pub fn resolve(&self, operations: &[uuid::Uuid]) { self.state.lock().expect("double state").ledger.resolve(operations.iter().copied()) }
     pub fn with(without: &[Operation], fault: Option<Fault>) -> Double {
-        Double { state: Mutex::new(State::default()), without: without.to_vec(), fault, capacity: None }
+        Double { state: Mutex::new(State::default()), without: without.to_vec(), fault, capacity: None, installation: crate::engine::PRIMARY.to_owned() }
     }
     /// A double that keeps at most `bytes` in one list of blocked senders and refuses a longer one as too large, as
     /// Engine A refuses a list whose filter would pass its limit. Without this a double holds any list.
@@ -296,6 +298,7 @@ impl Double {
 
 impl Engine for Double {
     fn describe(&self) -> Description { Description { name: "test-double".into(), version: "1".into() } }
+    fn installation(&self) -> &str { &self.installation }
     fn unsupported(&self) -> Vec<Operation> { if self.fault == Some(Fault::AcceptsUnsupported) { Vec::new() } else { self.without.clone() } }
 
     fn domain_add<'a>(&'a self, who: &'a Checked, domain: &'a Domain) -> Asked<'a, Change> {

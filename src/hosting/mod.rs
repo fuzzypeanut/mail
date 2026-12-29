@@ -74,6 +74,7 @@ use crate::engine::{Address, Blocked, Change, Checked, content, CredentialId, De
     RevisionState, Scope, Sensitivity, ServerChecked, SignIn, Status, Withdrawal};
 
 pub mod client;
+pub mod moves;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -486,7 +487,7 @@ pub enum Step { IntentCommit = 1, AfterIntent = 2, AfterEngine = 3, Acknowledgem
 pub struct Hosting<'a> { db: &'a PgPool, engine: Option<&'a dyn Engine>, sealer: &'a Sealer, #[cfg(test)] breaks: std::sync::atomic::AtomicU8 }
 
 /// A change in progress: the organization's row is locked, so its changes happen one after another.
-struct Open<'a> { tx: Transaction<'static, Postgres>, checked: &'a Checked }
+struct Open<'a> { tx: Transaction<'static, Postgres>, checked: &'a Checked, installation: &'a str }
 
 /// Records the next revision of an organization from what its tables say now, as a target: not in force.
 async fn revise(db: &mut sqlx::PgConnection, organization: &str, operation: &str) -> Result<(i64, Vec<u8>), Refused> {
@@ -791,6 +792,8 @@ impl Open<'_> {
     /// audit record. Nothing is committed here. `audited` is the domain or mailbox the audit record names.
     async fn intend(&mut self, kind: Kind, target: Uuid, audited: Option<Uuid>, outstanding: bool) -> Result<Intent, Refused> {
         let organization = self.checked.organization();
+        // Under the lock of the organization's row, which a move takes for its hold and its switch as well.
+        moves::admits(&mut self.tx, organization, self.installation, kind, target).await?;
         let (revision, desired) = revise(&mut self.tx, organization, kind.action()).await?;
         let intent = Intent { organization: organization.to_owned(), id: Uuid::new_v4(), revision, kind, target, actor: self.checked.actor(), desired };
         sqlx::query("INSERT INTO hosting_intent (organization,id,revision,operation,target,actor,outstanding) VALUES ($1,$2,$3,$4,$5,$6,$7)")
@@ -908,7 +911,7 @@ impl<'a> Hosting<'a> {
     /// `within`: the turn to tell the earlier changes is waited for no longer than this; then the change is deferred
     /// with nothing written.
     async fn opening(&self, who: &'a Admitted, ordered: bool, within: Option<std::time::Duration>) -> Result<Open<'a>, Refused> {
-        self.engine()?;
+        let installation = self.engine()?.installation();
         // A proof that covers no organization opens nothing.
         who.proof.admits(who.proof.scope())?;
         // An earlier change the engine has not heard of is told first, if the engine can be reached now. With none
@@ -934,7 +937,7 @@ impl<'a> Hosting<'a> {
                 .bind(who.proof.organization()).bind(Kind::CredentialRevoke.action()).fetch_one(&mut *tx).await?;
             if waiting { return Err(Refusal::Deferred.into()) }
         }
-        Ok(Open { tx, checked: &who.proof })
+        Ok(Open { tx, checked: &who.proof, installation })
     }
 
     /// Begins a withdrawal of access (a mailbox or a domain disabled, a mailbox removed). Like a revocation it does not
@@ -1114,6 +1117,8 @@ impl<'a> Hosting<'a> {
         let checked = Checked::replayed(intent);
         // The proof made from an intent is for that intent's organization and nothing else.
         checked.admits(Scope::Organization(&intent.organization))?;
+        // Only the installation that writes the domain is asked: another one's answer would confirm nothing.
+        { let mut db = self.db.acquire().await?; moves::written_here(&mut db, &intent.organization, engine.installation(), intent.kind, intent.target).await?; }
         // A withdrawal of access is owed at the engine while it is asked for (it is already, when a request made
         // it or the engine started with it), and owed no longer only when Mail's record of it is settled.
         let withdrawn = match intent.kind.withdraws() || intent.kind == Kind::CredentialRevoke {
@@ -1248,7 +1253,7 @@ impl<'a> Hosting<'a> {
         sqlx::query("UPDATE hosted_credential SET revoked_at=clock_timestamp(), revoked_by=$3, revoked_revision=0 WHERE organization=$1 AND id=$2 AND revoked_at IS NULL")
             .bind(&intent.organization).bind(intent.target).bind(intent.actor).execute(&mut *tx).await?;
         // The engine may have taken the credential without Mail learning of it: its "no such credential" then confirms.
-        let mut open = Open { tx, checked };
+        let mut open = Open { tx, checked, installation: engine.installation() };
         let revocation = open.intend(Kind::CredentialRevoke, intent.target, audited, true).await?;
         sqlx::query("UPDATE hosted_credential SET revoked_revision=$3 WHERE organization=$1 AND id=$2").bind(&intent.organization).bind(intent.target).bind(revocation.revision)
             .execute(&mut *open.tx).await?;
@@ -1445,7 +1450,7 @@ impl<'a> Hosting<'a> {
     /// Begins a change of the server. It waits for the server's earlier change to reach the engine, so the engine
     /// hears the server's changes in the order of their revisions and the value kept for a refusal is the right one.
     async fn open_server(&self, who: &'a AdmittedServer) -> Result<OpenServer<'a>, Refused> {
-        self.engine()?;
+        let engine = self.engine()?;
         // Only the server's own proof opens a change of the server.
         who.proof.admits(Scope::Server)?;
         // An earlier change of the server that the engine has not heard of is told first, if the engine can be reached now.
@@ -1453,6 +1458,7 @@ impl<'a> Hosting<'a> {
         let mut tx = self.db.begin().await?;
         // A refusal rolls a new row back with everything else.
         lock_server(&mut tx).await?;
+        moves::admits_server(&mut tx, engine.installation()).await?;
         let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM hosting_server_intent WHERE state='pending')").fetch_one(&mut *tx).await?;
         if waiting { return Err(Refusal::Deferred.into()) }
         Ok(OpenServer { tx, checked: &who.proof })
@@ -2146,22 +2152,26 @@ pub async fn credential_hash(credential: CredentialId, secret: &Credential) -> R
 /// - A change that takes access away (`Kind::withdraws`; a revocation is in the mailbox's `revoking`) is always part
 ///   of it, from the moment it is committed, and named in `resumed`: no revision may give that access back, and such a
 ///   change only ever takes something out.
-pub struct HeldAll { pub sensitivity: Sensitivity, pub blocked: Vec<String>, pub resumed: Vec<Intended>, pub organizations: Vec<Held> }
+/// `fence` is the number of `hosting_fence` at this reading: a configuration made from it carries it.
+pub struct HeldAll { pub fence: u64, pub sensitivity: Sensitivity, pub blocked: Vec<String>, pub resumed: Vec<Intended>, pub organizations: Vec<Held> }
 /// `blocked` is the organization's own list, in its order.
 pub struct Held { pub organization: String, pub domains: Vec<HeldDomain>, pub mailboxes: Vec<HeldMailbox>, pub blocked: Vec<String>, pub resumed: Vec<Resumed> }
 /// A change that this reading includes and whose intent is not settled: Mail will ask the engine for it, by this name.
 /// `users` are the addresses whose sessions the change ends, for a change that takes access away.
 pub struct Resumed { pub intended: Intended, pub users: Vec<String> }
-/// `key` names the operator secret with the domain's DKIM key, and only one that is granted to this domain.
-pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool, pub key: Option<String> }
+/// `key` names the operator secret with the domain's DKIM key, and only one that is granted to this domain. `closed`:
+/// the installation has the domain and does not serve it, because it is moved or because it is a copy that is kept.
+pub struct HeldDomain { pub name: String, pub verified: bool, pub disabled: bool, pub closed: bool, pub key: Option<String> }
 /// `credential` is the one in use, with its hash. `revoking` are credentials whose revocation is recorded and that the
 /// engine has not confirmed yet.
 /// `blocked` is the list of the mailbox's member, in its order.
 pub struct HeldMailbox { pub id: Uuid, pub address: String, pub account: Uuid, pub disabled: bool, pub credential: Option<(Uuid, String)>, pub revoking: Vec<Uuid>, pub blocked: Vec<String> }
 
 /// The reading `HeldAll` describes, as one consistent reading.
+/// `installation`: only the domains it has a place in (`hosting_place`), with their mailboxes. A domain without a place
+/// belongs to `engine::PRIMARY`.
 /// No member asks for this: the adapter of the selected engine does, once, when it starts to configure the engine.
-pub async fn held(db: &PgPool, asked: bool) -> Result<HeldAll, sqlx::Error> {
+pub async fn held(db: &PgPool, asked: bool, installation: &str) -> Result<HeldAll, sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
     // A revocation is not among them: the mailbox's `revoking` says it, and it is asked for as often as needed.
@@ -2171,12 +2181,19 @@ pub async fn held(db: &PgPool, asked: bool) -> Result<HeldAll, sqlx::Error> {
     let domains: Vec<(String, Uuid, String, String, bool, Option<String>)> = sqlx::query_as("SELECT organization,id,name,verification,disabled,dkim_key FROM hosted_domain
         WHERE removed_at IS NULL OR id IN (SELECT target FROM hosting_intent WHERE state='pending' AND operation=$1) ORDER BY organization,name")
         .bind(Kind::DomainRemove.action()).fetch_all(&mut *tx).await?;
+    let places: Vec<(Uuid, String, bool)> = sqlx::query_as("SELECT domain_id,installation,open FROM hosting_place").fetch_all(&mut *tx).await?;
+    let fence: i64 = sqlx::query_scalar("SELECT fence FROM hosting_fence").fetch_one(&mut *tx).await?;
+    // Whether the installation has the domain, and then whether the domain is closed there.
+    let closed_here = |domain: Uuid| match places.iter().find(|(id, at, _)| *id == domain && at == installation) {
+        Some((_, _, open)) => Some(!open),
+        None => (installation == crate::engine::PRIMARY && !places.iter().any(|(id, ..)| *id == domain)).then_some(false),
+    };
     let grants: Vec<(Uuid, String)> = sqlx::query_as("SELECT domain_id,key FROM hosting_dkim_grant").fetch_all(&mut *tx).await?;
     let sensitivity: Option<String> = sqlx::query_scalar("SELECT sensitivity FROM hosting_server").fetch_optional(&mut *tx).await?;
     let server: Vec<String> = sqlx::query_scalar("SELECT entry FROM hosting_server_blocked ORDER BY position").fetch_all(&mut *tx).await?;
     let shared: Vec<(String, String)> = sqlx::query_as("SELECT organization,entry FROM hosted_blocked_organization ORDER BY organization,position").fetch_all(&mut *tx).await?;
     let personal: Vec<(Uuid, String)> = sqlx::query_as("SELECT mailbox_id,entry FROM hosted_blocked_personal ORDER BY organization,mailbox_id,position").fetch_all(&mut *tx).await?;
-    let mailboxes: Vec<(String, Uuid, String, Uuid, bool)> = sqlx::query_as("SELECT m.organization, m.id, m.local_part || '@' || d.name, m.account, m.disabled FROM hosted_mailbox m
+    let mailboxes: Vec<(String, Uuid, String, Uuid, bool, Uuid)> = sqlx::query_as("SELECT m.organization, m.id, m.local_part || '@' || d.name, m.account, m.disabled, m.domain_id FROM hosted_mailbox m
         JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.removed_at IS NULL ORDER BY 1,3").fetch_all(&mut *tx).await?;
     let credentials: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as("SELECT mailbox_id, id, hash, revoked_at IS NOT NULL FROM hosted_credential WHERE confirmed_at IS NULL ORDER BY issued_at, id")
         .fetch_all(&mut *tx).await?;
@@ -2206,6 +2223,7 @@ pub async fn held(db: &PgPool, asked: bool) -> Result<HeldAll, sqlx::Error> {
         held.iter().position(|found| found.organization == organization).unwrap_or_else(|| { held.push(Held { organization: organization.to_owned(), domains: Vec::new(), mailboxes: Vec::new(), blocked: Vec::new(), resumed: Vec::new() }); held.len() - 1 })
     };
     for (organization, id, name, verification, disabled, key) in domains {
+        let Some(closed) = closed_here(id) else { continue };
         // Added and not told: the engine has no such domain.
         if unsettled_of(Kind::DomainAdd, &organization, id).is_some() { continue }
         let verified = verification == "verified" && unsettled_of(Kind::DomainVerify, &organization, id).is_none();
@@ -2213,14 +2231,15 @@ pub async fn held(db: &PgPool, asked: bool) -> Result<HeldAll, sqlx::Error> {
         let key = match unsettled_of(Kind::DkimSet, &organization, id) { Some(intent) => before(intent).into_iter().next(), None => key };
         let key = key.filter(|key| grants.iter().any(|(domain, granted)| *domain == id && granted == key));
         let at = of(&mut held, &organization);
-        held[at].domains.push(HeldDomain { name, verified, disabled, key });
+        held[at].domains.push(HeldDomain { name, verified, disabled, closed, key });
     }
     for (organization, entry) in shared {
         if unsettled_of(Kind::BlockedOrganizationSet, &organization, Uuid::nil()).is_some() { continue }
         let at = of(&mut held, &organization);
         held[at].blocked.push(entry);
     }
-    for (organization, id, address, account, disabled) in mailboxes {
+    for (organization, id, address, account, disabled, domain) in mailboxes {
+        if closed_here(domain).is_none() { continue }
         if unsettled_of(Kind::MailboxCreate, &organization, id).is_some() { continue }
         let at = of(&mut held, &organization);
         // A credential whose issuing is left out: the engine did not take it while Mail held its secret, and it is
@@ -2252,7 +2271,7 @@ pub async fn held(db: &PgPool, asked: bool) -> Result<HeldAll, sqlx::Error> {
         .map(|intent| kept_server.iter().filter(|(id, _)| *id == intent.id).map(|(_, value)| value.clone()).collect::<Vec<String>>());
     let sensitivity = match before_server(ServerKind::SensitivitySet) { Some(before) => before.first().cloned(), None => sensitivity };
     let server = before_server(ServerKind::BlockedSet).unwrap_or(server);
-    Ok(HeldAll { sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed: resumed.into_iter().map(ServerIntent::intended).collect(), organizations: held })
+    Ok(HeldAll { fence: u64::try_from(fence).unwrap_or(0), sensitivity: sensitivity.as_deref().and_then(sensitivity_named).unwrap_or(Sensitivity::Medium), blocked: server, resumed: resumed.into_iter().map(ServerIntent::intended).collect(), organizations: held })
 }
 
 /// A withdrawal of access that Mail's tables hold as committed and not confirmed, for an engine that is configured
@@ -2261,8 +2280,9 @@ pub struct Owed { pub organization: String, pub access: Access, pub users: Vec<S
 
 /// Every withdrawal of access with an intent that is not settled: the revocations, and the domains and mailboxes that
 /// were disabled or removed. Mail asks the engine for each of them again until the engine confirms it (`recovering`).
+/// Only those of the domains that `installation` writes: no other is asked to confirm them.
 /// No member asks for this: the adapter of the selected engine does, when it starts, before it lets anything run.
-pub async fn owed(db: &PgPool) -> Result<Vec<Owed>, sqlx::Error> {
+pub async fn owed(db: &PgPool, installation: &str) -> Result<Vec<Owed>, sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
     let rows: Vec<(String, String, Uuid)> = sqlx::query_as("SELECT organization, operation, target FROM hosting_intent WHERE state='pending' AND (operation=$1 OR operation=ANY($2)) ORDER BY organization, revision")
@@ -2270,6 +2290,7 @@ pub async fn owed(db: &PgPool) -> Result<Vec<Owed>, sqlx::Error> {
     let mut owed = Vec::new();
     for (organization, operation, target) in rows {
         let Some(access) = access(&mut tx, &organization, &operation, target).await? else { continue };
+        if !moves::is_written_here(&mut tx, &organization, installation, target).await? { continue }
         let users = match &access {
             Access::Credential(mailbox, _) => sqlx::query_scalar("SELECT m.local_part || '@' || d.name FROM hosted_mailbox m
                 JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.organization=$1 AND m.id=$2").bind(&organization).bind(mailbox).fetch_all(&mut *tx).await?,

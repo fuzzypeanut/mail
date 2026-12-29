@@ -146,7 +146,7 @@ class Rendered(unittest.TestCase):
 
     def test_committed_fixtures_set_only_what_is_listed(self):
         names = sorted(p.name for p in FIXTURES.iterdir() if (p / "settings.json").is_file())   # the match table of blocked senders is no revision
-        self.assertEqual(names, ["address-reused", "empty", "hosted-name", "postmaster-mailbox", "states", "two-organizations"])
+        self.assertEqual(names, ["address-reused", "empty", "hosted-name", "moving", "postmaster-mailbox", "states", "two-organizations"])
         for name in names:
             errors, counts = allow_list.rendered_outside_allow_list(self.data, FIXTURES / name / "expected")
             self.assertEqual(errors, [], name)
@@ -453,14 +453,15 @@ class Rendered(unittest.TestCase):
         self.assertGreaterEqual(len(shared["cases"]), 60)
         self.assertLessEqual({"unlisted identifier", "low port", "include", "chroot", "key from the revision"}, {case["kind"] for case in shared["cases"]})
         for case in shared["cases"]:
-            target = FIXTURES / shared["fixture"] / "expected" / case["path"]
+            fixture = case.get("fixture", shared["fixture"])
+            target = FIXTURES / fixture / "expected" / case["path"]
             before = target.read_text() if target.exists() else ""
             if "find" in case:
                 self.assertEqual(before.count(case["find"]), 1, case["what"])
                 change = lambda text, case=case: text.replace(case["find"], case["replace"])
             else:
                 change = case["append"]
-            self.assertNotEqual(self.changed(case["path"], change, shared["fixture"]), [], case["what"])
+            self.assertNotEqual(self.changed(case["path"], change, fixture), [], case["what"])
 
     def test_a_tree_that_is_not_a_revision_fails(self):
         self.assert_refused("extra/file", "x\n", "is not a revision of the three programs")

@@ -115,6 +115,8 @@ def secret_value(found, product, name, value, where):
     return False
 
 
+# The end of what waits for a mailbox or from a sender of a domain that is moved: it stays in the queue.
+MOVING = "retry:4.2.1 mail of this domain waits while the domain is moved"
 # Postfix parameters whose value is a lookup table, a list of restrictions, or another identifier of the inventory.
 POSTFIX_TABLES = {"virtual_alias_domains": "domains", "virtual_alias_maps": "aliases", "virtual_mailbox_maps": "mailboxes", "smtpd_sender_login_maps": "plain",
                   "sender_canonical_maps": "identities", "smtp_generic_maps": "senders", "lmtp_generic_maps": "senders", "sender_dependent_default_transport_maps": "routes"}
@@ -356,6 +358,8 @@ def postfix(root, found):
     sent_as, returned, written_as, routed, ended = {}, {}, {}, set(), False
     # The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
     unowned, discarded, refused = None, False, set()
+    # The senders and the mailboxes of closed domains, whose mail stays in the queue, and the keys deferred at RCPT.
+    kept, waiting, deferred = set(), set(), set()
     for name in names:
         if tables.get(name) == "domains":
             hosted |= {line.partition(" ")[0] for line in (root / name).read_text(errors="replace").split("\n") if line}
@@ -383,6 +387,12 @@ def postfix(root, found):
             continue
         for number, line in enumerate(lines_of(root / name, found, where), 1):
             key, _, value = line.partition(" ")
+            if tables[name] == "own" and value == MOVING:
+                if not re.fullmatch(INTERNAL, key) or key in waiting or "retry" not in services:
+                    found.error(f"{where}:{number}", "is not one mailbox whose mail waits in the queue")
+                waiting.add(key)
+                found.use("postfix", "daemon-program", "error", f"{where}:{number}")
+                continue
             if tables[name] == "own":
                 # A name of the server is refused and the postmaster of one is discarded: two fixed texts and no other end.
                 program = CLOSED["postfix own address"].get(value)
@@ -403,6 +413,8 @@ def postfix(root, found):
             if kind == "access":
                 if f"mailbox.invalid {value}" in CLOSED["postfix closed address"]:
                     refused.add(key)
+                if value.startswith("450 4.2.1 "):
+                    deferred.add(key)
                 good = re.fullmatch(KEY, key) and re.fullmatch(r"[45]\d\d [245]\.\d\.\d [A-Za-z ]+", value) and not internal(key)
             elif kind == "domains":
                 good = re.fullmatch(DOMAIN, key) and value == "hosted" and not internal(key)
@@ -436,7 +448,11 @@ def postfix(root, found):
                 good = value == NO_SENDER and not ended
                 ended = True
             elif kind == "routes":
-                good = re.fullmatch(SENDER, key) and value == "DUNNO" and key not in routed
+                # DUNNO, or for the mailbox of a closed domain: what its member submitted stays in the queue.
+                if value == MOVING:
+                    found.use("postfix", "daemon-program", "error", f"{where}:{number}")
+                    kept.add(key.replace(SENDER_DOMAIN, INTERNAL_DOMAIN))
+                good = re.fullmatch(SENDER, key) and (value == "DUNNO" or value == MOVING and "retry" in services) and key not in routed
                 if good:
                     routed.add(key)
             elif kind == "mailboxes":
@@ -462,6 +478,11 @@ def postfix(root, found):
         found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it")
     if not ended or routed != {sender(name) for name in delivered}:
         found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers")
+    # A closed domain is closed in every way or in none: its mailboxes are the ones whose mail waits, all of them, what
+    # their members submitted waits too, and the domain is deferred at RCPT.
+    closed = {address.partition("@")[2] for address, to in renamed.items() if to in waiting}
+    if waiting != {to for address, to in renamed.items() if address.partition("@")[2] in closed} or kept != waiting or not closed <= deferred:
+        found.error("postfix", "does not keep in the queue exactly the mail of the domains that are closed")
     # Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
     # and not refused at RCPT, mail that a sender addressed to it would be lost without a word.
     if (unowned is not None) != discarded or unowned is not None and (unowned not in refused or unowned in renamed):
@@ -469,7 +490,7 @@ def postfix(root, found):
     for name in tables:
         if name is not None and name not in names:
             found.error("postfix", f"names the table {name}, which is not rendered")
-    return renamed
+    return renamed, {address.partition("@")[0] for address in waiting}
 
 
 # ---------------------------------------------------------------- Dovecot
@@ -629,6 +650,9 @@ def dovecot(root, found):
         where = f"dovecot/{name}"
         if name == "dovecot.conf":
             continue
+        if name == "closed":
+            # The mailboxes of closed domains, for the agent: the store reads no such file, so no setting names it.
+            continue
         if name in ("passwd", "users"):
             if (name, "file") not in referenced:
                 found.error(where, "is a user file no setting names")
@@ -667,7 +691,20 @@ def dovecot(root, found):
         if (directory, "domain") in referenced and not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", stem):
             found.error(where, "is a script of no domain")
         sieve(root / name, found, where, extensions)
-    return {address: key for key, (address, _) in delivered.items()}
+    closed = set()
+    if "closed" in files:
+        signs_in = {line.split(":")[0] for line in lines_of(root / "passwd", found, "dovecot/passwd")} if "passwd" in files else set()
+        for number, line in enumerate(lines_of(root / "closed", found, "dovecot/closed"), 1):
+            address, _ = delivered.get(f"{line}@{INTERNAL_DOMAIN}", (None, None))
+            if address is None or line in closed:
+                found.error(f"dovecot/closed:{number}", "is not the identifier of a mailbox of the store, once")
+            elif address in signs_in:
+                # Nobody signs in to a mailbox that is being copied.
+                found.error(f"dovecot/closed:{number}", "names a mailbox that has a sign-in")
+            closed.add(line)
+        if not closed:
+            found.error("dovecot/closed", "names no mailbox")
+    return {address: key for key, (address, _) in delivered.items()}, closed
 
 
 # ---------------------------------------------------------------- Rspamd
@@ -852,7 +889,9 @@ def read(rendered, inventory, off=()):
     renamed = postfix(root / "postfix", found)
     delivered = dovecot(root / "dovecot", found)
     # The transport and the store agree on every mailbox: what an address is renamed to is what the store finds it by.
-    if renamed is not None and delivered is not None and renamed != delivered:
+    if renamed is not None and delivered is not None and renamed[0] != delivered[0]:
         found.error("postfix/virtual_aliases", "does not rename each address to the internal address the store knows its mailbox by")
-    rspamd(root / "rspamd", found, set(off), renamed or {})
+    if renamed is not None and delivered is not None and renamed[1] != delivered[1]:
+        found.error("dovecot/closed", "does not name the mailboxes whose mail the transport keeps in the queue")
+    rspamd(root / "rspamd", found, set(off), renamed[0] if renamed is not None else {})
     return found

@@ -462,6 +462,11 @@ sieve_script level3-mailbox {{
     users.push_str(&delivered.concat());
     tree.put(Program::Dovecot, "users", users)?;
     tree.put(Program::Dovecot, "passwd", passwd)?;
+    // The mailboxes whose mail the agent of the store may replace with another installation's: those of a closed
+    // domain and no other. The store itself reads no such file.
+    let mut closed: Vec<String> = plan.slots.iter().filter(|slot| slot.closed).map(|slot| format!("{}\n", slot.id.as_hyphenated())).collect();
+    closed.sort_unstable();
+    if !closed.is_empty() { tree.put(Program::Dovecot, "closed", closed.concat())?; }
 
     script(tree, "sieve/server.sieve", format!("{REQUIRE}{}", level(&plan.blocked, KEYWORDS[0])?))?;
     // One file for each domain that has a mailbox, holding the list of the organization that hosts the domain.

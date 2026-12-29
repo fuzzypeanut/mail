@@ -22,7 +22,7 @@
 use sqlx::PgExecutor;
 use uuid::Uuid;
 use crate::engine::{CredentialId, MailboxId, Refusal};
-use crate::net::{Endpoint, Policy, Security};
+use crate::net::{Endpoint, Policy, Provider, Security};
 use super::{audit, generated, hash_of, taken_error, Admitted, Changed, Hosting, Kind, Refused, Revoked, SCHEME};
 
 /// The most accounts a member has (`accounts::create` has the same limit).
@@ -32,6 +32,8 @@ const ACCOUNTS_MOST: i64 = 20;
 pub const MAILBOX_REMOVED: &str = "HOSTED_MAILBOX_REMOVED";
 pub const MAILBOX_DISABLED: &str = "HOSTED_MAILBOX_DISABLED";
 pub const CREDENTIAL_REVOKED: &str = "HOSTED_CREDENTIAL_REVOKED";
+/// The mailbox's domain has no open writer: it is being moved (`moves`). Nothing Mail does for an account runs then.
+pub const DOMAIN_MOVING: &str = "HOSTED_DOMAIN_MOVING";
 /// The account waits for a change of the mailbox that the engine does not have in force yet.
 pub const CHANGE_PENDING: &str = "HOSTED_CHANGE_PENDING";
 
@@ -55,7 +57,9 @@ impl From<sqlx::Error> for NotConnected { fn from(error: sqlx::Error) -> NotConn
 /// if it is not. A credential that is revoked is not in use from the commit of its revocation, confirmed or not.
 const REASON: &str = "CASE WHEN m.removed_at IS NOT NULL OR d.removed_at IS NOT NULL THEN 'HOSTED_MAILBOX_REMOVED'
     WHEN m.disabled OR d.disabled THEN 'HOSTED_MAILBOX_DISABLED'
-    WHEN NOT EXISTS (SELECT FROM hosted_credential c WHERE c.organization=m.organization AND c.mailbox_id=m.id AND c.revoked_at IS NULL) THEN 'HOSTED_CREDENTIAL_REVOKED' END";
+    WHEN NOT EXISTS (SELECT FROM hosted_credential c WHERE c.organization=m.organization AND c.mailbox_id=m.id AND c.revoked_at IS NULL) THEN 'HOSTED_CREDENTIAL_REVOKED'
+    WHEN EXISTS (SELECT FROM hosting_place p WHERE p.organization=m.organization AND p.domain_id=m.domain_id AND p.writer AND NOT p.open)
+      OR EXISTS (SELECT FROM hosting_move v WHERE v.organization=m.organization AND v.domain_id=m.domain_id AND v.step IN ('opening','cancelling')) THEN 'HOSTED_DOMAIN_MOVING' END";
 
 /// Brings the accounts of an organization's hosted mailboxes in step with its hosting tables. An account whose
 /// mailbox gives no access is disabled with the reason, loses a synchronization it holds, and asks for none; one that
@@ -72,9 +76,19 @@ pub(super) async fn follow(db: impl PgExecutor<'_>, organization: &str) -> Resul
             JOIN hosted_domain d ON d.organization=m.organization AND d.id=m.domain_id WHERE m.organization=$1) r
         WHERE a.organization=$1 AND a.organization=r.organization AND a.id=r.id AND a.actor=r.account
           AND ((r.reason IS NOT NULL AND (a.status<>'disabled' OR a.status_code IS DISTINCT FROM r.reason))
-            OR (r.reason IS NULL AND a.status='disabled' AND a.status_code IN ('HOSTED_MAILBOX_REMOVED','HOSTED_MAILBOX_DISABLED','HOSTED_CREDENTIAL_REVOKED','HOSTED_CHANGE_PENDING')
+            OR (r.reason IS NULL AND a.status='disabled' AND a.status_code IN ('HOSTED_MAILBOX_REMOVED','HOSTED_MAILBOX_DISABLED','HOSTED_CREDENTIAL_REVOKED','HOSTED_DOMAIN_MOVING','HOSTED_CHANGE_PENDING')
                 AND (SELECT v.state FROM hosting_revision v WHERE v.organization=$1 AND v.state<>'refused' ORDER BY v.revision DESC LIMIT 1)='active'))");
     Ok(sqlx::query(&statement).bind(organization).execute(db).await?.rows_affected())
+}
+
+/// After a move: the accounts of the domain's mailboxes reach them where the operator approved it for the installation
+/// that writes the domain now. The user name and the secret stay what they are.
+pub(super) async fn served_at(db: impl PgExecutor<'_>, organization: &str, domain: Uuid, provider: &Provider) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("UPDATE account a SET provider=$3, imap_host=$4, imap_port=$5, imap_security=$6, smtp_host=$7, smtp_port=$8, smtp_security=$9, revision=a.revision+1
+        FROM hosted_mailbox m WHERE m.organization=$1 AND m.domain_id=$2 AND a.organization=m.organization AND a.id=m.id AND a.actor=m.account")
+        .bind(organization).bind(domain).bind(&provider.id)
+        .bind(&provider.imap.host).bind(i32::from(provider.imap.port)).bind(provider.imap.security.as_str())
+        .bind(&provider.smtp.host).bind(i32::from(provider.smtp.port)).bind(provider.smtp.security.as_str()).execute(db).await?.rows_affected())
 }
 
 /// Whether the account is one of a hosted mailbox: the mailbox with the account's identifier, of its organization,
