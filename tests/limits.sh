@@ -163,11 +163,13 @@ echo 'PASS a message that can not be removed does not keep the others'
 echo 'DROP TRIGGER limits_removal ON message_body; DROP FUNCTION limits_removal()' | as_owner >/dev/null
 limits share_remove
 
-# What one member stores. The rows are put in directly, as an earlier version could have left them.
+# What one member stores. The rows are put in directly, as an earlier version could have left them. Alice may have drafts
+# and messages from the checks before: only what is missing to the limit is added.
 fill() { as_owner >/dev/null; }
 fill <<'SQL'
 INSERT INTO draft (organization, actor, id, account_id, message_id, subject)
-    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Filled' FROM account, generate_series(1, 1000) WHERE email='alice@example.test';
+    SELECT a.organization, a.actor, gen_random_uuid(), a.id, gen_random_uuid()::text || '@example.test', 'Filled' FROM account a,
+        generate_series(1, 1000 - (SELECT count(*) FROM draft d WHERE d.organization=a.organization AND d.actor=a.actor)) WHERE a.email='alice@example.test';
 SQL
 limits filled_drafts
 echo "DELETE FROM draft WHERE subject='Filled'" | fill
@@ -181,8 +183,8 @@ limits filled_bytes
 fill <<'SQL'
 DELETE FROM draft WHERE subject='Filled';
 INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, raw, status, not_before)
-    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Filled', email, '{bob@example.test}', 'x', 'scheduled', clock_timestamp() + interval '30 days'
-    FROM account, generate_series(1, 2000) WHERE email='alice@example.test';
+    SELECT a.organization, a.actor, gen_random_uuid(), a.id, gen_random_uuid()::text || '@example.test', 'Filled', a.email, '{bob@example.test}', 'x', 'scheduled', clock_timestamp() + interval '30 days'
+    FROM account a, generate_series(1, 2000 - (SELECT count(*) FROM submission s WHERE s.organization=a.organization AND s.actor=a.actor AND s.raw IS NOT NULL)) WHERE a.email='alice@example.test';
 SQL
 limits filled_waiting
 # Records that nothing needs any more go after 90 days; the others stay, and one that failed loses its content only.
