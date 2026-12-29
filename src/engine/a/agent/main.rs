@@ -878,8 +878,11 @@ impl Agent {
 
     fn start(&mut self) -> bool {
         if self.alone { log(&format!("{} was not started: the workload is about to end", self.program.name)); return false }
-        // A program is not started beside what is left of the one before: Postfix refuses to ("already running").
-        while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
+        // A program is not started beside what is left of the one before: Postfix refuses to ("already running"). The
+        // time is what the watcher needs when it gets to run at once. Postfix's master, which the agent can not wait
+        // for as for its own child, is looked for as well: on a machine that keeps the watcher waiting it is there for longer.
+        let left = |agent: &Agent| agent.program.name == "postfix" && !at_work(&["master"]).is_empty();
+        while self.watch.is_some() && (monotonic_ms() < self.clear || (left(self) && self.leased())) { std::thread::sleep(Duration::from_millis(10)); }
         // The lease the program was to start under can be over by now (the wait above, or whatever came before): no
         // program is started without one, not even for the moment the watcher would need to end it.
         if self.watch.is_some() && !self.leased() { log(&format!("{} was not started: the lease it was to run under is over", self.program.name)); return false }
@@ -2865,12 +2868,11 @@ mod tests {
     #[test]
     fn a_program_started_again_after_its_lease_was_over_waits_for_the_one_before_to_be_gone() {
         let _one = one();
-        const MASTER: Program = Program { name: "master", start: &["sh", "-c", concat!(
-            "f=/tmp/fp-agent-test-master.pid; p=$(cat $f 2>/dev/null); ",
+        static MASTER: Program = Program { name: "postfix", start: &["sh", "-c", concat!(
+            "cd /tmp/fp-agent-test-postfix; p=$(cat pid 2>/dev/null); ",
             "if [ -n \"$p\" ] && [ -e /proc/$p/stat ] && ! grep -q ') Z ' /proc/$p/stat; then exit 1; fi; ",
-            "setsid sh -c 'echo $$ > /tmp/fp-agent-test-master.pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
-            checks: &[], reload: Some(&["sh", "-c", "touch /tmp/fp-agent-test-master/reading; while [ ! -e /tmp/fp-agent-test-master/over ]; do sleep 0.01; done"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
-        let _ = fs::remove_file("/tmp/fp-agent-test-master.pid");
+            "cp -f \"$(command -v sh)\" master; setsid ./master -c 'echo $$ >pid; trap \"\" TERM; while :; do sleep 0.05; done' & wait")],
+            checks: &[], reload: Some(&["sh", "-c", "touch /tmp/fp-agent-test-postfix/reading; while [ ! -e /tmp/fp-agent-test-postfix/over ]; do sleep 0.01; done"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         let (first, part) = files(&[("main.cf", "a = 1\n")]);
         let (second, other) = files(&[("main.cf", "a = 2\n")]);
         let mut agent = watched(&MASTER);
@@ -2880,6 +2882,7 @@ mod tests {
         // Half of the lease is left, so the one the next switch gives is over later than this one.
         agent.switch_at(1, &hash('1'), monotonic_ms() - LONG / 2).expect("the switch is the first lease");
         let main = agent.child.expect("a program");
+        sees("the stand-in's master", || !at_work(&["master"]).is_empty());
         // The lease is over while the revision is read, and the agent is back as soon as the process it started has
         // ended, while the master is still stopping.
         let passing = over_while_reading(&agent, main);
@@ -2893,6 +2896,21 @@ mod tests {
         std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
         agent.collect().expect("the workload goes on");
         assert_eq!((agent.child, agent.lapses), (Some(again), 1));
+        // A master that is there for longer than the watcher should need (it had to wait for the processor): it is
+        // waited for all the same.
+        stopped(&mut agent);
+        for master in at_work(&["master"]) { unsafe { libc::kill(master as libc::pid_t, libc::SIGKILL); } }
+        sees("the master is gone", || at_work(&["master"]).is_empty());
+        let mut before = Command::new(agent.root.join("master")).args(["-c", "while :; do sleep 0.05; done"]).spawn().expect("a master that is left");
+        sees("the master that is left", || !at_work(&["master"]).is_empty());
+        (agent.clear, agent.until) = (0, monotonic_ms() + LONG);
+        let over = Arc::new(AtomicBool::new(false));
+        let ends = over.clone();
+        let ending = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); ends.store(true, Ordering::SeqCst); before.kill().expect("it is ended"); let _ = before.wait(); });
+        assert!(agent.start() && over.load(Ordering::SeqCst), "the transport was started beside a master that still ran");
+        ending.join().expect("the master that was left");
+        stopped(&mut agent);
+        for master in at_work(&["master"]) { unsafe { libc::kill(master as libc::pid_t, libc::SIGKILL); } }
         end(&mut agent);
     }
 
