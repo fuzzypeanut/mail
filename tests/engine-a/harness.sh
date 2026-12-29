@@ -318,12 +318,12 @@ EOF
     # Only what this run made, by its exact names. Must work after a failed "up".
     if [ -f "$state/generated/compose.yaml" ]; then compose down -v --remove-orphans >/dev/null 2>&1 || true; fi
     docker ps -aq --filter "name=^/$id-" | while read -r c; do docker rm -fv "$c" >/dev/null 2>&1 || true; done
-    docker image rm "$built_agent:build" >/dev/null 2>&1 || true
+    docker image rm --no-prune "$built_agent:build" >/dev/null 2>&1 || true
     docker volume ls -q --filter "name=^${id}_" | while read -r v; do docker volume rm "$v" >/dev/null 2>&1 || true; done
     docker network rm "$net" >/dev/null 2>&1 || true
     docker network rm "${id}_beyond" >/dev/null 2>&1 || true    # that of beyond.sh
     docker network rm "${id}_outside" >/dev/null 2>&1 || true   # the outside vantage point of reach.sh, if a run was cut off there
-    docker image rm "$built:build" >/dev/null 2>&1 || true
+    docker image rm --no-prune "$built:build" >/dev/null 2>&1 || true
     ;;
   kill)
     # "agents": only the agents are waited for. Their programs start when the revision in force is renewed, which

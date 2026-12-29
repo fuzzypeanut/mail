@@ -185,7 +185,7 @@ carry() { # the Docker engine's name of an image, and what to call it: the image
   # node's state and log follow from the leg's cleanup.
   local sent=0
   docker save "$1" | docker exec -i "$node" ctr -n k8s.io images import - >/dev/null || sent=$?
-  docker rmi "$1" >/dev/null
+  docker rmi --no-prune "$1" >/dev/null
   [ "$sent" = 0 ] && return 0
   if node_runs; then fail "the node did not take $2: its runtime refused the import or broke it off, with the node's container still running"; fi
   fail "the node did not take $2: the K3s node's container stopped while the image was sent (its state and log follow)"

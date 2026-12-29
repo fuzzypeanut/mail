@@ -76,7 +76,7 @@ cleanup() {
     [ -d "$refusal" ] && ENGINE_A_ID="$id$(basename "$refusal" | tr -d -)" ENGINE_A_STATE=$refusal ENGINE_A_OVERRIDE='' bash "$harness" down || true
   done
   docker rm -f "$id-rendered" >/dev/null 2>&1 || true
-  docker image rm "$id-rendered:test" "$id-live:test" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$id-rendered:test" "$id-live:test" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -114,7 +114,7 @@ else
   mkdir "$work/rendered"
   docker cp -q "$id-rendered:/rendered/." "$work/rendered/"
   docker rm -f "$id-rendered" >/dev/null
-  docker image rm "$id-rendered:test" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$id-rendered:test" >/dev/null 2>&1 || true
   ENGINE_A_REVISION=$work/rendered
   diff -r "$ENGINE_A_REVISION" "tests/engine/render-fixtures/$fixture/expected" >&2 \
     || fail "the revision the renderer wrote is not the expected tree of the fixture $fixture"

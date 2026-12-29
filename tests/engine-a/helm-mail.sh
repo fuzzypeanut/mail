@@ -162,7 +162,7 @@ for stage in engine-a-live:/fp-mail-tests runtime:/usr/local/bin/fp-mail; do
   docker create --name "$id-k3s-binary" --network none "$id-k3s-${stage%%:*}:test" none >/dev/null
   docker cp -q "$id-k3s-binary:${stage#*:}" "$state/k3s-run/mail/bin/"
   docker rm -f "$id-k3s-binary" >/dev/null
-  docker image rm "$id-k3s-${stage%%:*}:test" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$id-k3s-${stage%%:*}:test" >/dev/null 2>&1 || true
 done
 cp -r "$state/secrets/binding" "$state/k3s-run/mail/engine/engine-a"
 echo '{"version": 1, "engine": "engine-a"}' >"$state/k3s-run/mail/engine/mail-engine.json"

@@ -25,21 +25,23 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fp-mail-compat.XXXXXXXX")
 tag="fp-mail-compat-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 built=()
 cleanup() {
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work" 2>/dev/null || docker run --rm --network none -v "$work:/work" --entrypoint sh "$rust" -c 'rm -rf /work/* /work/.[!.]*' || true
     rm -rf -- "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
-# build ARGUMENTS: docker build, silent unless it fails. Docker without BuildKit makes an untagged image for a FROM scratch
-# stage, and a docker image prune that runs on the machine meanwhile removes it: that failure is named, not retried.
+# build ARGUMENTS: docker build, silent unless it fails. Docker without BuildKit keeps each step as an untagged image, the
+# empty one for FROM scratch included, and shares them between builds. "docker image rm TAG" also deletes the untagged
+# parents of that image, which another build on the machine may be using: so the test scripts remove with --no-prune. A
+# build that loses such an image all the same is named, not retried.
 build() {
     local output status=0
     output=$(docker build -q "$@" 2>&1) || status=$?
     if ((status)); then
         printf '%s\n' "$output" >&2
         if [[ "$output" == *'unable to find image'* ]]; then
-            echo 'An image prune running on this machine removed the placeholder the builder makes for FROM scratch: repeat the run when the prune has ended.' >&2
+            echo 'An untagged image that this build had made or taken from the cache was deleted meanwhile, by a docker image rm without --no-prune or an image prune on this machine: repeat the run.' >&2
         fi
     fi
     return "$status"
