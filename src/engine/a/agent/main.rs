@@ -1838,48 +1838,49 @@ mod tests {
 
     /// A program with a port is answered for only once it takes a connection there: the switch that starts it, and
     /// a report that follows a start by a renewal. One that never opens its port is stopped after the settle time
-    /// and not answered for. One that ends before it listens is not reported as started.
+    /// and not answered for. One that ends before it listens is not reported as started, and is not waited for.
+    /// What is looked at is what the agent decided and in which order, not how long it took: on a busy machine a test
+    /// that allowed 2.5 seconds for a program that ended after 0.3 failed at 3.6, although the agent had seen the end.
     #[test]
     fn a_started_program_is_answered_for_when_it_takes_connections() {
         let _one = one();
         const PORT: u16 = 39_417;
         const LISTENS: Program = Program { name: "listens", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false, first: None };
         const ENDS_FIRST: Program = Program { name: "endsfirst", start: &["sleep", "0.3"], checks: &[], reload: Some(&["true"]), ready: Some(PORT), asks: None, given: None, told: &[], anew: None, cools: false, first: None };
-        // The stand-in's port, opened by the test a while after the program was started.
-        let opens_after = |delay: u64| std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(delay)); let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port"); std::thread::sleep(Duration::from_millis(1500)); drop(listener); });
+        // The stand-in's port, opened by the test a while after the program was started, and open until it is closed.
+        // The first is true from the moment before it opens: an answer that comes while it is false did not wait.
+        let opens = || {
+            let (opened, (close, closed)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel::<()>());
+            let opens = opened.clone();
+            (opened, close, std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); opens.store(true, Ordering::SeqCst); let _listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port"); let _ = closed.recv(); }))
+        };
         let mut agent = volume_of(&LISTENS);
         let (first, part) = files(&[("main.conf", "a = 1\n")]);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
-        let port = opens_after(700);
-        let began = Instant::now();
+        let (opened, close, port) = opens();
         agent.switch(1, &hash('1')).expect("the program starts with the first revision");
-        let took = began.elapsed();
-        assert!(took >= Duration::from_millis(650) && took < Duration::from_millis(SETTLES_MS - 500), "the switch was answered after {took:?}; the port opened after 700 ms");
+        assert!(opened.load(Ordering::SeqCst), "the switch was answered before the port opened");
         assert!(agent.listens && agent.state().running);
-        // Seen once, it is not waited for again.
-        let began = Instant::now();
-        assert!(agent.answer(Request::Report {}, None).state.running);
-        assert!(began.elapsed() < Duration::from_millis(300));
+        // Seen once, it is not waited for again: the port is closed now, and waiting for it would stop the program.
+        drop(close);
         port.join().expect("the port's thread");
+        assert!(agent.answer(Request::Report {}, None).state.running);
         // Started by a renewal after its lease was over: the renewal's own answer waits for the port.
         stopped(&mut agent);
         agent.loaded = None;
         assert!(agent.child.is_none() && !agent.answer(Request::Report {}, None).state.running);
-        let port = opens_after(600);
-        let began = Instant::now();
+        let (opened, close, port) = opens();
         let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
-        let took = began.elapsed();
-        assert!(answer.refused.is_none() && answer.state.running && answer.state.leased, "{answer:?}");
-        assert!(took >= Duration::from_millis(550) && took < Duration::from_millis(SETTLES_MS - 500), "the renewal that started the program was answered after {took:?}; the port opened after 600 ms");
+        assert!(answer.refused.is_none() && answer.state.running && agent.listens, "{answer:?}");
+        assert!(opened.load(Ordering::SeqCst), "the renewal that started the program was answered before the port opened");
+        drop(close);
         port.join().expect("the port's thread");
         // The port never opens (review of pull request 55): the program is alive and not at work. After the settle
         // time it is stopped, the renewal that started it is refused, and nothing is reported as running or loaded.
         stopped(&mut agent);
         agent.loaded = None;
-        let began = Instant::now();
         let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
-        let took = began.elapsed();
-        assert!(took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert!(monotonic_ms() >= agent.started + SETTLES_MS, "it was given up before its settle time was over: {answer:?}");
         assert_eq!((answer.refused, answer.state.running, numbers(&answer.state)), (Some(Why::NotLoaded), false, (None, Some(1))), "a program that never opened its port was answered for: {answer:?}");
         assert!(agent.child.is_none() && !agent.listens);
         // The same for the switch that starts it: not loaded, and the link is back where it was.
@@ -1891,10 +1892,14 @@ mod tests {
         // A program that ends before it listens is not answered for as started.
         let mut agent = volume_of(&ENDS_FIRST);
         agent.stage(1, &hash('1'), &part, &first).expect("staged");
-        let began = Instant::now();
         assert!(agent.switch(1, &hash('1')).is_err(), "a program that ended was reported as started");
-        assert!(began.elapsed() < Duration::from_millis(SETTLES_MS - 500), "the agent waited for the port of a program that had ended: {:?}", began.elapsed());
         assert!(!agent.state().running);
+        // Nor is it waited for: with a settle time that is far from over, the agent stops waiting because it ended. True
+        // says that; false would say that the time was over.
+        assert!(agent.start());
+        agent.started = monotonic_ms() + 20_000;
+        assert!(agent.listening() && !agent.listens, "the agent waited for the port of a program that had ended");
+        assert!(agent.reap() && agent.child.is_none());
         end(&mut agent);
     }
 
@@ -2367,12 +2372,14 @@ mod tests {
         // Bound, and served only after 900 ms: connections made before that wait unanswered, as with a main
         // process whose workers are not there yet.
         let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port");
+        let (served, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (serves, until) = (served.clone(), done.clone());
         let serving = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(900));
-            let until = Instant::now() + Duration::from_millis(2500);
+            serves.store(true, Ordering::SeqCst);
             listener.set_nonblocking(true).expect("non-blocking");
             let mut asked = Vec::new();
-            while Instant::now() < until {
+            while !until.load(Ordering::SeqCst) {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -2382,20 +2389,17 @@ mod tests {
             }
             (listener, asked)
         });
-        let began = Instant::now();
         agent.switch(1, &hash('1')).expect("the program starts and answers");
-        let took = began.elapsed();
-        assert!(took >= Duration::from_millis(850) && took < Duration::from_millis(SETTLES_MS - 500), "answered for after {took:?}; the port was bound all along and served after 900 ms");
+        assert!(served.load(Ordering::SeqCst), "answered for before anybody served the port, which was bound all along");
+        done.store(true, Ordering::SeqCst);
         assert!(agent.listens && agent.state().running);
         let (listener, asked) = serving.join().expect("the port's thread");
         assert!(asked.iter().any(|packet| packet == MILTER_OPTIONS), "the program was not asked what the agent asks: {asked:?}");
         // Bound and never served: not ready, stopped after the settle time, and not answered for.
         stopped(&mut agent);
         agent.loaded = None;
-        let began = Instant::now();
         let answer = agent.answer(Request::Renew { revision: 1, hash: hash('1') }, None);
-        let took = began.elapsed();
-        assert!(took >= Duration::from_millis(SETTLES_MS - 100) && took < Duration::from_millis(SETTLES_MS + 1500), "{took:?} {answer:?}");
+        assert!(monotonic_ms() >= agent.started + SETTLES_MS, "it was given up before its settle time was over: {answer:?}");
         assert_eq!((answer.refused, answer.state.running, agent.child), (Some(Why::NotLoaded), false, None), "a program whose port nobody served was answered for: {answer:?}");
         drop(listener);
         end(&mut agent);
