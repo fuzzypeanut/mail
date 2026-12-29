@@ -1,11 +1,14 @@
 """Limits that keep one member, or one mail server, from taking what the others need. Run by tests/limits.sh.
 
 Synthetic data only. Each phase prints PASS lines for the evidence log."""
+import ssl
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-from mail import (account_status, api, find, greenmail, load_state, message, other_actor, relay_control, save_state, settled, smtp_send)
+from mail import (account_status, alice_actor, api, base, find, greenmail, load_state, message, other_actor, relay_control, root, save_state, settled, smtp_send, token)
 
 # More than Mail has database connections.
 CROWD = 40
@@ -40,6 +43,26 @@ def crowd_sends():
     assert {r["code"] for r in refused} == {"RECIPIENT_REQUIRED"}, refused
     for draft in load_state()["crowd"]:
         api("DELETE", "/draft", params={"id": draft["id"]}, headers={"If-Match": f'"{draft["revision"]}"'})
+
+def crowd_gives_up():
+    """As many requests as before, whose clients go away while Mail waits for its database."""
+    tls = ssl.create_default_context(cafile=root / "ca.crt")
+    tls.load_cert_chain(root / "tls.crt", root / "tls.key")
+    def leave(_):
+        try:
+            with urlopen(Request(base + "/drafts", headers={"Authorization": "Bearer " + token("org-first", alice_actor)}), context=tls, timeout=5) as answer:
+                return answer.status
+        except HTTPError as error:
+            return error.code
+        except OSError:
+            return None
+    with ThreadPoolExecutor(CROWD) as pool:
+        answers = list(pool.map(leave, range(CROWD)))
+    assert answers.count(None) >= 12, f"the clients were to go away without an answer: {answers}"
+
+def crowd_returns():
+    save_state(crowd=list(range(CROWD)))
+    together("list the drafts after others were given up", lambda _: api("GET", "/drafts"))
 
 # Mailboxes of one member (Alice) on a server that will hang: more than Mail synchronizes at a time.
 HANGING = [f"limits-hanging{n}" for n in range(6)]
@@ -127,6 +150,7 @@ def cache_check():
     print("PASS a member's newest mail is downloaded as far as there is room; an older message is read from the server when it is opened")
 
 phases = dict(filled_drafts=filled_drafts, filled_attachments=filled_attachments, filled_bytes=filled_bytes, filled_waiting=filled_waiting, cache_prepare=cache_prepare, cache_check=cache_check,
-              crowd_prepare=crowd_prepare, crowd_saves=crowd_saves, crowd_sends=crowd_sends, share_prepare=share_prepare, share_remove=share_remove)
+              crowd_prepare=crowd_prepare, crowd_saves=crowd_saves, crowd_sends=crowd_sends, crowd_gives_up=crowd_gives_up, crowd_returns=crowd_returns,
+              share_prepare=share_prepare, share_remove=share_remove)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

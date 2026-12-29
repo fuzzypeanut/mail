@@ -23,7 +23,7 @@ impl Held {
     /// it ends, and fails when that has already happened. It also fails when the owner may no longer use Mail.
     pub async fn begin(&self, app: &App) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Failure> {
         self.permitted(app).await?;
-        let mut tx = app.db.begin().await.map_err(database)?;
+        let mut tx = crate::pool::patient(&app.db).await.map_err(database)?;
         let held = sqlx::query("SELECT FROM account WHERE id=$1 AND sync_claim=$2 FOR SHARE").bind(self.account.id).bind(self.claim)
             .fetch_optional(&mut *tx).await.map_err(database)?;
         if held.is_some() { Ok(tx) } else { Err(Failure::Timeout) }
@@ -626,6 +626,7 @@ async fn return_snoozed_of(app: &App, account: Uuid) -> Result<usize, sqlx::Erro
 /// for as long as those levels allow. Headers stay listed and content is fetched again from the server on demand; nothing
 /// is ever removed from the mail server.
 async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
+    let mut tx = crate::pool::patient(&app.db).await?;
     sqlx::query("WITH expired AS (
             DELETE FROM message_body b USING message m, account a
                 LEFT JOIN level_setting s ON s.level='server' AND s.organization=''
@@ -635,7 +636,8 @@ async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
             RETURNING b.message_id)
         UPDATE message SET body_state='expired', body_text=NULL,
             search=setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||recipients::text),'B')
-        WHERE id IN (SELECT message_id FROM expired)").execute(&app.db).await?;
+        WHERE id IN (SELECT message_id FROM expired)").execute(&mut *tx).await?;
+    tx.commit().await?;
     sqlx::query("DELETE FROM scheduling_reply WHERE received_at < clock_timestamp() - interval '180 days'").execute(&app.db).await?;
     // A settings write retried after a week is checked against the revision alone.
     sqlx::query("DELETE FROM setting_request WHERE created_at < clock_timestamp() - interval '7 days'").execute(&app.db).await?;

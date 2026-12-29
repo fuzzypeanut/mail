@@ -20,12 +20,36 @@ mod moves;
 
 /// The Mail database of tests/run.sh, as the runtime role.
 pub(super) async fn database() -> PgPool {
+    PgPoolOptions::new().max_connections(4).connect_with(runtime_role()).await.expect("the Mail database")
+}
+fn runtime_role() -> PgConnectOptions {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let bundle = PathBuf::from(std::env::var("FP_MAIL_TEST_BUNDLE").expect("FP_MAIL_TEST_BUNDLE names the workload bundle of tests/run.sh"));
     let config: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("application.json")).expect("application.json")).expect("a configuration");
-    let options = config["databaseUrl"].as_str().expect("databaseUrl").parse::<PgConnectOptions>().expect("a database URL")
-        .ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(bundle.join("gateway-ca.crt"));
-    PgPoolOptions::new().max_connections(4).connect_with(options).await.expect("the Mail database")
+    config["databaseUrl"].as_str().expect("databaseUrl").parse::<PgConnectOptions>().expect("a database URL")
+        .ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(bundle.join("gateway-ca.crt"))
+}
+
+/// Mail's own pool, here with one connection, so that each user gets what the one before left.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_connection_that_was_given_up_serves_the_next_user() {
+    let db = crate::pool::pool(1).acquire_timeout(Duration::from_secs(20)).connect_with(crate::pool::limited(runtime_role())).await.expect("the Mail database");
+    let sound = async |after: &str| {
+        // Within a transaction that somebody left open both times would be the same.
+        let time = async || sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT transaction_timestamp()").fetch_one(&db).await
+            .unwrap_or_else(|error| panic!("a statement after {after}: {error}"));
+        assert_ne!(time().await, time().await, "a transaction is still open after {after}");
+    };
+    sound("the start").await;
+    sqlx::query("BEGIN").execute(&db).await.expect("a transaction nobody ends");
+    sound("an open transaction").await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), sqlx::query("SELECT pg_sleep(1), 1 / (extract(epoch FROM clock_timestamp() - now()) < 0)::int").execute(&db)).await;
+    sound("a statement that failed after it was given up").await;
+    let mut transaction = db.begin().await.expect("a transaction");
+    let _ = tokio::time::timeout(Duration::from_millis(200), sqlx::query("SELECT pg_sleep(1), 1 / (extract(epoch FROM clock_timestamp() - now()) < 0)::int").execute(&mut *transaction)).await;
+    drop(transaction);
+    sound("a transaction whose statement failed after it was given up").await;
 }
 
 /// A synthetic organization with an administrator, one member Mail knows as authorized, and a domain name of its own.

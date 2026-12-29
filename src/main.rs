@@ -14,6 +14,7 @@ mod invite;
 mod messages;
 mod mime;
 mod net;
+mod pool;
 mod preferences;
 mod proxy;
 mod rules;
@@ -329,7 +330,7 @@ async fn main() -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
-    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    let db = pool::pool(16).connect_with(pool::limited(options)).await?;
     selected.attach(&db);
     // PRD 0093, E-22: after a restore the operator lists what the engine holds back, and releases it. Both commands run
     // beside the service, with its configuration; neither starts a server, renews a lease or changes a revision.

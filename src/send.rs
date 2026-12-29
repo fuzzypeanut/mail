@@ -356,7 +356,7 @@ async fn fail(app: &App, condition: &str, code: &str, of: Option<(&str, &[Uuid])
         .bind(of.map(|(organization, _)| organization)).bind(of.map(|(_, actors)| actors)).fetch_all(&app.db).await?;
     let mut failed = 0;
     for (id, draft) in found {
-        let mut tx = app.db.begin().await?;
+        let mut tx = crate::pool::patient(&app.db).await?;
         // The draft before the submission, in the order `send` uses. `cancel` has the other order, so a locked message is left
         // for the next pass.
         if let Some(draft) = draft { sqlx::query("SELECT FROM draft WHERE id=$1 FOR UPDATE").bind(draft).execute(&mut *tx).await?; }
@@ -610,7 +610,7 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         // Server evidence of an otherwise ambiguous submission resolves it as relayed. A finished search of a delivered
         // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
         // because the server has only now received the copy that the next lookups confirm. Without the claim nothing changes.
-        let mut tx = app.db.begin().await?;
+        let mut tx = crate::pool::patient(&app.db).await?;
         let synchronize = matches!(state, Some("appended" | "reconciled"));
         if synchronize { sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?; }
         // Lock the draft before the submission, in the order `retry` uses.
@@ -642,7 +642,7 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
 /// Both rows are locked before the claim is read, so it can't change until the refusal is recorded. The order is account,
 /// draft, submission, as in `reconcile` and when an account is deleted.
 async fn refused(app: &App, account: &accounts::Account, submission: Uuid, claim: Uuid) -> Result<bool, sqlx::Error> {
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::pool::patient(&app.db).await?;
     sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?;
     let held = sqlx::query("SELECT FROM submission WHERE id=$1 AND claim=$2 FOR UPDATE").bind(submission).bind(claim).fetch_optional(&mut *tx).await?;
     if held.is_none() { return Ok(false) }

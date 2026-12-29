@@ -274,9 +274,11 @@ type Pending = (Uuid, i64, String, String, String, Value, Option<String>, Option
 
 pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity: i64, connection: &mut imap::Connection) -> Result<(), Failure> {
     let account = held.account.id;
+    let mut tx = crate::pool::patient(&app.db).await.map_err(database)?;
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
-        .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
+        .bind(account).fetch_optional(&mut *tx).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
+    tx.commit().await.map_err(database)?;
     // Mail for the rules and blocked mail on its way to Junk are bounded separately, so that neither holds up the other:
     // blocked mail that can't move yet stays pending. It is tried again oldest attempt first, so that messages that stay
     // behind do not hold up later blocked mail either.
