@@ -794,7 +794,12 @@ mod tests {
     }
     #[test]
     fn a_hostile_from_field_takes_time_in_proportion_to_its_length() {
-        let started = std::time::Instant::now();
+        // The time this thread had a processor: how long it waited for one says nothing about the reader.
+        let used = || {
+            let text = std::fs::read_to_string("/proc/thread-self/schedstat").expect("the kernel counts a thread's time");
+            std::time::Duration::from_nanos(text.split(' ').next().and_then(|n| n.parse().ok()).expect("nanoseconds"))
+        };
+        let started = used();
         for unit in ["a@b.example,", "\"", "(", "\\\"", "a ", " . ", "a@b . ", "@", "<", "a.", "a@", "(\"", "\"a\"@", "a@b.example ", ":", "\u{ad}", "'"] {
             for start in ["", "a@", "\"", "<a@"] {
                 let raw = format!("From: {start}{}.example\r\n\r\n", unit.repeat(200_000 / unit.len()));
@@ -806,12 +811,13 @@ mod tests {
         }
         for (unit, length) in [(";", 1_000_000), (";", 4_000_000), ("x;", 4_000_000)] {
             let raw = format!("From: <a@{}\r\n\r\n", unit.repeat(length / unit.len()));
-            let one = std::time::Instant::now();
+            let one = used();
             senders(raw.as_bytes());
-            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", one.elapsed());
+            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", used() - one);
         }
-        println!("MEASURE 68 From fields of 200 kB took {:?}", started.elapsed());
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+        let took = used() - started;
+        println!("MEASURE 68 From fields of 200 kB took {took:?}");
+        assert!(took > std::time::Duration::ZERO && took < std::time::Duration::from_secs(60), "{took:?}");
         // The only blocked author may come after a hundred others, in one folded field or in a later field.
         let many = (0..100).map(|n| format!("a{n}@allowed.example")).collect::<Vec<_>>().join(",\r\n ");
         for raw in [format!("From: {many},\r\n x@spam.example\r\nSender: s@allowed.example\r\n\r\n"),
