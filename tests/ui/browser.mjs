@@ -146,6 +146,167 @@ try {
   await compose.waitFor({state: 'detached'})
   pass('reply prefilled recipient, subject and quote and sent with Ctrl+Enter')
 
+  // A note to oneself is in Inbox and in Sent, and the conversation shows it once.
+  await tab.getByRole('button', {name: 'New message'}).click()
+  await compose.getByLabel('To', {exact: true}).fill('alice@example.test')
+  await compose.getByPlaceholder('Subject').fill('Browser note to self')
+  await compose.getByText(/^Saved /).waitFor({timeout: 15000})
+  await compose.getByRole('button', {name: 'Send', exact: true}).click()
+  const place = name => tab.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name}).first().click()
+  // The second round finds both copies with their content in Mail.
+  for (const name of [/^Sent/, /^Inbox/, /^Sent/, /^Inbox/]) {
+    await place(name)
+    await (await reveal(tab, 'Browser note to self', 120)).click()
+    await tab.getByRole('heading', {name: 'Browser note to self'}).waitFor()
+    await tab.locator('.mail-reply-bar').waitFor()
+    await tab.locator('.mail-message-meta').first().waitFor()
+  }
+  assert.equal(await tab.locator('.mail-message').count(), 1, 'one message for the two copies')
+  // Starred from Sent, the copy in Inbox gets the star, so that Starred lists the note once.
+  const starredFromSent = async button => {
+    await place(/^Sent/)
+    await (await reveal(tab, 'Browser note to self')).click()
+    await tab.locator('.mail-reply-bar').waitFor()
+    const saved = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+    await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: button, exact: true}).click()
+    await saved
+    await place(/^Starred/)
+    await tab.getByRole('heading', {name: 'Starred'}).waitFor()
+    return tab.locator('.mail-row', {hasText: 'Browser note to self'})
+  }
+  const starred = await starredFromSent('Star')
+  await starred.first().waitFor()
+  assert.equal(await starred.count(), 1, 'the note is under Starred once')
+  await (await starredFromSent('Remove star')).waitFor({state: 'detached'})
+  const bar = tab.getByRole('toolbar', {name: 'Conversation actions'})
+  const threads = '**/api/v1/plugins/org.fuzzypeanut.mail/thread?*', flagging = '**/api/v1/plugins/org.fuzzypeanut.mail/messages/flags'
+  const nextFlags = () => tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.request().postDataJSON().flagged !== undefined)
+  // A change that is not saved goes back, in the reader and in the list, with a notice.
+  const unsaved = async () => {
+    const notice = tab.locator('.mail-toast', {hasText: 'The change could not be saved on the server.'})
+    // The notice of an earlier failure goes first, so that this one has to show its own.
+    await notice.waitFor({state: 'detached'})
+    await tab.route(flagging, route => route.request().postDataJSON().flagged === undefined ? route.continue() : route.fulfill({status: 503, body: ''}))
+    const failed = nextFlags()
+    const button = bar.locator('button[aria-pressed]'), before = await button.getAttribute('aria-label')
+    await button.click()
+    assert.equal((await failed).status(), 503)
+    await notice.waitFor()
+    await bar.getByRole('button', {name: before, exact: true}).waitFor()
+    await tab.waitForTimeout(500)
+    assert.equal(await button.getAttribute('aria-label'), before, 'a star that was not saved goes back')
+    await tab.unroute(flagging)
+  }
+  // A star on the other copy only: the conversation shows it, whichever copy is opened, and the first click removes it.
+  for (const [starredIn, openedIn] of [[/^Sent/, /^Inbox/], [/^Inbox/, /^Sent/]]) {
+    await place(starredIn)
+    const saved = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+    await (await reveal(tab, 'Browser note to self')).getByRole('button', {name: 'Star', exact: true}).click()
+    await saved
+    await place(openedIn)
+    const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
+    await (await reveal(tab, 'Browser note to self')).click()
+    await loaded
+    const actions = bar
+    await actions.getByRole('button', {name: 'Remove star', exact: true}).waitFor()
+    await unsaved()
+    const removed = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
+    await actions.getByRole('button', {name: 'Remove star', exact: true}).click()
+    const request = (await removed).postDataJSON()
+    assert.ok(request.flagged === false && request.ids.length === 2, 'the star is removed from both copies')
+    assert.ok((await (await removed).response()).ok())
+    await actions.getByRole('button', {name: 'Star', exact: true}).waitFor()
+    await place(starredIn)
+    await (await reveal(tab, 'Browser note to self')).getByRole('button', {name: 'Star', exact: true}).waitFor()
+  }
+  pass('a star on the copy in Sent or in Inbox is shown and removed from the conversation of the other copy')
+  // The copy in Sent is there already: moving the one in Inbox to Sent leaves it where it is, and says so.
+  await place(/^Inbox/)
+  await (await reveal(tab, 'Browser note to self')).click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Move to folder'}).click()
+  await tab.getByRole('dialog').getByLabel('Folder').selectOption({label: 'Sent'})
+  await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click()
+  await tab.locator('.mail-toast', {hasText: 'Already in Sent. The message you chose stays where it is.'}).waitFor()
+  for (const name of [/^Sent/, /^Inbox/]) {
+    await place(name)
+    await reveal(tab, 'Browser note to self')
+    assert.equal(await tab.locator('.mail-row', {hasText: 'Browser note to self'}).count(), 1, 'one copy in each folder')
+  }
+  pass('a message is not moved to a folder that has a copy of it')
+  // Snoozed from Sent, the copy in Inbox waits, and only that one.
+  await place(/^Sent/)
+  await (await reveal(tab, 'Browser note to self')).click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Snooze'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Tomorrow'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Snooze', exact: true}).click()
+  await tab.locator('.mail-toast', {hasText: 'Snoozed until'}).waitFor()
+  await place(/^Inbox/)
+  await tab.locator('.mail-row').first().waitFor()
+  assert.equal(await row(tab, 'Browser note to self').count(), 0, 'the copy in Inbox is snoozed')
+  await place(/^Snoozed/)
+  await row(tab, 'Browser note to self').waitFor()
+  assert.equal(await tab.locator('.mail-row', {hasText: 'Browser note to self'}).count(), 1, 'the copy in Sent is not snoozed')
+  await row(tab, 'Browser note to self').click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('button', {name: 'Move to Trash'}).click()
+  await tab.locator('.mail-toast', {hasText: 'Moved to Trash.'}).waitFor()
+  for (const name of [/^Sent/, /^Inbox/]) {
+    await place(name)
+    await tab.locator('.mail-row').first().waitFor()
+    assert.equal(await row(tab, 'Browser note to self').count(), 0, 'no copy stays behind')
+  }
+  pass('a note to oneself is shown once, Star and Snooze take the copy in Inbox only, and Move to Trash takes the copies in Inbox and in Sent')
+
+  // The star of the opened message, set and removed without leaving it. The conversation isn't loaded again for it.
+  await tab.getByRole('button', {name: /Inbox/}).first().click()
+  const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
+  await (await reveal(tab, 'Rich newsletter')).click()
+  await loaded
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.locator('.mail-message-meta').first().waitFor()
+  let reloads = 0
+  const count = request => { if (request.url().includes('/thread?')) reloads++ }
+  tab.on('request', count)
+  for (const [button, next, flagged] of [['Star', 'Remove star', true], ['Remove star', 'Star', false]]) {
+    const saved = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
+    await bar.getByRole('button', {name: button, exact: true}).click()
+    assert.equal((await saved).postDataJSON().flagged, flagged)
+    assert.ok((await (await saved).response()).ok())
+    await tab.waitForTimeout(1000)
+    assert.equal(await bar.getByRole('button', {name: next, exact: true}).count(), 1, `the button says "${next}" after "${button}"`)
+  }
+  tab.off('request', count)
+  assert.equal(reloads, 0, 'the conversation was not loaded again for a star')
+  pass('the star of the opened message was set and removed without leaving it')
+  // Set while the conversation is still loading: the older answer does not take it back.
+  await tab.getByRole('button', {name: /Inbox/}).first().click()
+  let answer
+  const answered = new Promise(resolve => { answer = resolve })
+  await tab.route(threads, async route => { const response = await route.fetch(); await answered; await route.fulfill({response}) })
+  const asked = tab.waitForRequest(request => request.url().includes('/thread?'))
+  await (await reveal(tab, 'Rich newsletter')).click()
+  await asked
+  await tab.waitForTimeout(1000)
+  const early = nextFlags()
+  await bar.getByRole('button', {name: 'Star', exact: true}).click()
+  assert.ok((await early).ok())
+  const late = tab.waitForResponse(response => response.url().includes('/thread?'))
+  answer()
+  await late
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.waitForTimeout(1000)
+  assert.equal(await bar.getByRole('button', {name: 'Remove star', exact: true}).count(), 1, 'a star set during loading is still shown')
+  await tab.unroute(threads)
+  await unsaved()
+  const taken = nextFlags()
+  await bar.getByRole('button', {name: 'Remove star', exact: true}).click()
+  assert.ok((await taken).ok())
+  await unsaved()
+  await (await reveal(tab, 'Rich newsletter')).getByRole('button', {name: 'Star', exact: true}).waitFor()
+  pass('a star set while the conversation loads stays, and one that could not be saved goes back')
+
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()
   await row(tab, target).click()
@@ -154,14 +315,489 @@ try {
   await tab.keyboard.press('j')
   await tab.keyboard.press('k')
   assert.equal(await tab.locator('.mail-row.active .mail-row-subject').innerText().then(t => t.replace(/^Unread\.\s*/, '').trim()), target)
+  // The opened row is the current one. It is not selected for bulk actions.
+  assert.deepEqual(await row(tab, target).evaluate(element => [element.ariaCurrent, element.ariaSelected]), ['true', 'false'])
   await tab.keyboard.press('e')
   await tab.locator('.mail-toast', {hasText: 'Archived.'}).waitFor()
   await row(tab, target).waitFor({state: 'detached'})
   pass('keyboard navigation and archive shortcut')
 
+  // An opened message takes the focus when it is loaded, unless the member has moved on in the meantime.
+  {
+    const [next, slow] = await bulkSubjects()
+    const search = tab.getByRole('searchbox', {name: 'Search mail'})
+    const thread = '**/api/v1/plugins/org.fuzzypeanut.mail/thread?*'
+    let release
+    const held = new Promise(resolve => { release = resolve })
+    await tab.route(thread, async route => { await held; await route.continue() })
+    await row(tab, slow).click()
+    await search.focus()
+    release()
+    await tab.locator('.mail-reader-pane').getByText(slow.replace('Bulk ', 'Bulk body ').replace(/0+(?=\d)/, '')).first().waitFor()
+    await tab.waitForTimeout(500)
+    assert.ok(await search.evaluate(element => element === document.activeElement), 'the search field keeps the focus')
+    await tab.unroute(thread)
+    await row(tab, next).click()
+    await tab.waitForFunction(() => document.activeElement?.id === 'mail-reader-subject')
+  }
+  pass('a loaded message takes the focus only from a member who waits for it')
+
+  // What a key pressed in a dialog or in the settings would do to the messages below them: every shortcut of Mail in turn.
+  const shortcuts = ['e', '#', 'Delete', 's', 'u', 'I', 'v', 'b', 'l', 'r', 'a', 'f', 'c', '/', '?', 'g', 'i']
+  const nothingBelow = async (page, where, focus, keys = shortcuts) => {
+    const changes = []
+    const note = request => { if (request.method() !== 'GET') changes.push(`${request.method()} ${new URL(request.url()).pathname}`) }
+    const dialogs = await page.getByRole('dialog').count()
+    page.on('request', note)
+    for (const key of keys) {
+      await focus()
+      await page.keyboard.press(key)
+      await page.waitForTimeout(150)
+      assert.deepEqual(changes, [], `${key} ${where} changes nothing`)
+      assert.equal(await page.getByRole('dialog').count(), dialogs, `${key} ${where} opens and closes nothing`)
+    }
+    await page.waitForTimeout(500)
+    page.off('request', note)
+    assert.deepEqual(changes, [], `no key ${where} changes anything`)
+  }
+  {
+    const [below] = await bulkSubjects()
+    const subject = tab.locator('#mail-reader-subject', {hasText: below})
+    await row(tab, below).click()
+    await tab.waitForFunction(() => document.activeElement?.id === 'mail-reader-subject')
+    await tab.locator('.mail-row.unread', {hasText: below}).waitFor({state: 'detached'})
+    await tab.waitForTimeout(500)
+    await tab.keyboard.press('?')
+    const shortcutHelp = tab.getByRole('dialog', {name: 'Keyboard shortcuts'})
+    await nothingBelow(tab, 'in the keyboard help', () => shortcutHelp.getByRole('button', {name: 'Close'}).focus())
+    await tab.keyboard.press('Escape')
+    await shortcutHelp.waitFor({state: 'detached'})
+    await tab.keyboard.press('v')
+    const chooser = tab.getByRole('dialog', {name: 'Move to folder'})
+    await nothingBelow(tab, 'on Cancel in the move dialog', () => chooser.getByRole('button', {name: 'Cancel'}).focus())
+    await tab.keyboard.press('Escape')
+    await chooser.waitFor({state: 'detached'})
+    assert.ok(await subject.isVisible(), 'Escape closes the dialog, not the message')
+    const entry = tab.getByRole('button', {name: 'Mail settings'})
+    await entry.click()
+    const save = tab.getByRole('button', {name: 'Save settings'})
+    await save.waitFor()
+    for (const [where, focus] of [['on Save settings', () => save.focus()], ['on the entry of the settings', () => entry.focus()],
+      ['after a click beside the settings', () => tab.getByRole('heading', {name: 'Mail settings'}).click()]]) {
+      await nothingBelow(tab, where, focus)
+      await tab.keyboard.press('Escape')
+    }
+    await tab.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+    await subject.waitFor()
+    assert.ok(await row(tab, below).isVisible(), 'the message is still in the list')
+    // The shortcuts still work in the reader.
+    await subject.focus()
+    await tab.keyboard.press('s')
+    await row(tab, below).locator('.mail-star.on').waitFor()
+    await tab.keyboard.press('s')
+    await row(tab, below).locator('.mail-star.on').waitFor({state: 'detached'})
+  }
+  pass('no shortcut pressed in the keyboard help, the move dialog or the settings changes the messages below')
+
+  // The focus when a message is closed, or gives way to the next one.
+  {
+    const listFocused = async why => assert.ok(await tab.waitForFunction(() => document.activeElement?.matches('.mail-list'), null, {timeout: 5000}).catch(() => false), why)
+    const headingFocused = () => tab.waitForFunction(() => document.activeElement?.id === 'mail-reader-subject')
+    const tool = name => tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name, exact: true})
+    const [closing] = await bulkSubjects()
+    for (const [why, close] of [['Mark as unread', () => tool('Mark as unread').press('Enter')], ['Escape in the message', () => tab.keyboard.press('Escape')],
+      ['Escape on a button of the message', () => tool('Archive').press('Escape')]]) {
+      await row(tab, closing).click()
+      await headingFocused()
+      await close()
+      await listFocused(`the list has the focus after ${why}`)
+      assert.equal(await tab.locator('#mail-reader-subject').count(), 0)
+    }
+    const thread = '**/api/v1/plugins/org.fuzzypeanut.mail/thread?*'
+    let release
+    const hold = () => tab.route(thread, async route => { await held; await route.continue() })
+    let held = new Promise(resolve => { release = resolve })
+    await row(tab, closing).click()
+    await tab.locator('#mail-reader-subject', {hasText: closing}).waitFor()
+    await headingFocused()
+    await hold()
+    await tool('Archive').press('Enter')
+    await tab.locator('#mail-reader-subject').filter({hasNotText: closing}).waitFor()
+    await tab.waitForTimeout(300)
+    assert.notEqual(await tab.evaluate(() => document.activeElement.tagName), 'BODY', 'the focus is not lost while the next message loads')
+    release()
+    await tab.locator('.mail-message-meta').first().waitFor()
+    await headingFocused()
+    await tab.unroute(thread)
+    pass('closing a message gives the focus to the list, and archiving one to the next message, also while that loads')
+
+    // Chosen again in the list, the message that is open already takes the focus.
+    for (const choose of [() => tab.keyboard.press('Enter'), () => tab.locator('.mail-row.active .mail-row-main').click()]) {
+      await tab.locator('.mail-list').focus()
+      await choose()
+      await headingFocused()
+    }
+    pass('the open message takes the focus when it is chosen again in the list')
+
+    // Opened with Enter: the message takes the focus, unless the member has gone on in the list in the meantime.
+    await tab.keyboard.press('Escape')
+    await listFocused('the list has the focus')
+    for (const goesOn of [true, false]) {
+      held = new Promise(resolve => { release = resolve })
+      await hold()
+      await tab.keyboard.press('Enter')
+      await tab.locator('#mail-reader-subject').waitFor()
+      if (goesOn) await tab.keyboard.press('ArrowDown')
+      release()
+      await tab.locator('.mail-message-meta').first().waitFor()
+      await tab.waitForTimeout(500)
+      if (goesOn) await listFocused('a member who goes on with the arrow keys keeps the focus in the list')
+      else await headingFocused()
+      await tab.unroute(thread)
+    }
+    pass('a message opened with Enter leaves the focus in the list when the member goes on with the arrow keys')
+  }
+
+  // What the member types goes to the message window from the moment they ask for it, and to the questions it asks.
+  {
+    const plugin = '**/api/v1/plugins/org.fuzzypeanut.mail'
+    const focused = (selector, why) => tab.waitForFunction(selector => document.activeElement?.matches(selector), selector, {timeout: 5000})
+      .catch(async () => assert.fail(`${why}: the focus is on ${await tab.evaluate(() => document.activeElement?.outerHTML.slice(0, 200))}`))
+    const heading = '#mail-reader-subject', surface = '.mail-compose .mail-editor-surface'
+    const reply = tab.getByRole('dialog', {name: 'New message'})
+    const [below] = await bulkSubjects()
+    const subject = tab.locator(heading, {hasText: below})
+    const others = []
+    const note = request => {
+      const path = new URL(request.url()).pathname
+      if (request.method() !== 'GET' && !/\/drafts?$/.test(path)) others.push(`${request.method()} ${path}`)
+    }
+    const untouched = async why => {
+      await tab.waitForTimeout(300)
+      assert.deepEqual(others, [], why)
+      assert.ok(await subject.isVisible() && await row(tab, below).isVisible(), `${why}: the message stays open and in the list`)
+    }
+    if (await tab.locator(heading).count()) { await tab.locator(heading).focus(); await tab.keyboard.press('Escape') }
+    await row(tab, below).click()
+    await focused(heading, 'an opened message')
+    await tab.locator('.mail-row.unread', {hasText: below}).waitFor({state: 'detached'})
+    await tab.waitForTimeout(500)
+    tab.on('request', note)
+    for (const key of ['r', 'a']) {
+      // The draft is made slowly, and the member types on.
+      await tab.route(plugin + '/drafts', async route => { await new Promise(resolve => setTimeout(resolve, 800)); await route.continue() })
+      await tab.locator(heading).focus()
+      await tab.keyboard.press(key)
+      await tab.keyboard.type('else')
+      await focused(surface, `after ${key}`)
+      await tab.keyboard.type('else')
+      assert.match(await tab.locator(surface).innerText(), /^else/, 'the text is written at the start of the reply')
+      await untouched(`${key} and else`)
+      assert.equal(await reply.count(), 1)
+      await tab.unroute(plugin + '/drafts')
+      if (key === 'r') {
+        await reply.getByRole('button', {name: 'Discard draft'}).press('Enter')
+        await reply.getByRole('button', {name: 'Discard', exact: true}).press('Enter')
+        await reply.waitFor({state: 'detached'})
+        await focused(heading, 'after the draft is discarded')
+      }
+    }
+    pass('what is typed after r or a goes to the reply, not to the message below, also while the reply is being opened')
+
+    const ask = reply.getByRole('button', {name: 'Discard draft'})
+    for (const answer of ['Escape', 'Enter']) {
+      await ask.press('Enter')
+      await reply.getByText('Discard this draft?').waitFor()
+      await tab.waitForFunction(() => document.activeElement?.textContent.trim() === 'Keep', null, {timeout: 5000})
+      await tab.keyboard.press('e')
+      await untouched('e in the question')
+      await tab.keyboard.press(answer)
+      await reply.getByText('Discard this draft?').waitFor({state: 'detached'})
+      await focused('.mail-compose [aria-label="Discard draft"]', `after ${answer} on Keep`)
+      await untouched(`${answer} on Keep`)
+      assert.ok(await reply.isVisible(), 'the reply stays open')
+    }
+    pass('the question before a draft is discarded takes the focus on Keep, and Keep or Escape gives it back')
+
+    await reply.getByRole('button', {name: 'Schedule send'}).click()
+    await reply.getByRole('menuitem', {name: 'Monday morning'}).focus()
+    await tab.keyboard.press('Escape')
+    await reply.getByRole('menuitem', {name: 'Monday morning'}).waitFor({state: 'detached'})
+    await focused('.mail-compose [aria-label="Schedule send"]', 'after Escape in the menu')
+    await untouched('Escape in the menu of Schedule send')
+    assert.ok(await reply.isVisible())
+
+    const address = reply.getByLabel('Link address')
+    await tab.locator(surface).focus()
+    await tab.keyboard.press('Control+a')
+    await tab.keyboard.press('Control+k')
+    await address.press('Escape')
+    await address.waitFor({state: 'detached'})
+    await focused(surface, 'after Escape in the link address')
+    await tab.keyboard.press('Control+k')
+    await address.fill('https://example.test/applied')
+    await address.press('Control+Enter')
+    await address.waitFor({state: 'detached'})
+    await tab.locator(surface).locator('a[href="https://example.test/applied"]').first().waitFor()
+    await untouched('Ctrl+Enter in the link address')
+    assert.ok(await reply.isVisible(), 'the reply is not sent')
+    await ask.press('Enter')
+    await reply.getByRole('button', {name: 'Discard', exact: true}).press('Enter')
+    await reply.waitFor({state: 'detached'})
+    pass('Escape closes the menu of Schedule send or the link address and not the reply, and Ctrl+Enter in the link address applies the link and sends nothing')
+
+    // A member who is already at a control of the message window stays there.
+    await tab.route(plugin + '/draft?*', async route => { if (route.request().method() === 'GET') await new Promise(resolve => setTimeout(resolve, 1500)); await route.continue() })
+    await tab.locator(heading).focus()
+    await tab.keyboard.press('r')
+    await reply.waitFor()
+    await focused('.mail-compose', 'the window has the focus while the draft loads')
+    await tab.keyboard.press('Tab')
+    await focused('.mail-compose [aria-label="Minimize"]', 'Tab in the message window')
+    await tab.locator(surface).waitFor()
+    await tab.waitForTimeout(500)
+    await focused('.mail-compose [aria-label="Minimize"]', 'the draft has loaded')
+    await tab.unroute(plugin + '/draft?*')
+    await ask.press('Enter')
+    await reply.getByRole('button', {name: 'Discard', exact: true}).press('Enter')
+    await reply.waitFor({state: 'detached'})
+    pass('a reply that has loaded does not take the focus from a control of its own window')
+
+    // While the draft is being made, the list takes no key either, and Reply asked for again makes no second draft.
+    const made = []
+    const noteDraft = request => { if (request.method() === 'POST' && request.url().endsWith('/drafts')) made.push(request.url()) }
+    const mark = () => tab.locator('.mail-row.active').getAttribute('id')
+    tab.on('request', noteDraft)
+    await tab.route(plugin + '/drafts', async route => { await new Promise(resolve => setTimeout(resolve, 2000)); await route.continue() })
+    await tab.locator('.mail-list').focus()
+    const standing = await mark()
+    await tab.keyboard.press('r')
+    for (const key of ['ArrowDown', 'j', 'Space', 'x', 'Enter', 'o', 'r', 'a', 'End']) await tab.keyboard.press(key)
+    await tab.locator('.mail-message-actions').getByRole('button', {name: 'Reply', exact: true}).first().click()
+    assert.equal(await reply.count(), 0, 'the draft is still being made')
+    assert.equal(await mark(), standing, 'the list does not move')
+    assert.equal(await tab.locator('.mail-row[aria-selected=true]').count(), 0, 'nothing is selected')
+    await focused(surface, 'the reply')
+    await tab.waitForTimeout(500)
+    assert.equal(made.length, 1, 'one draft is made')
+    await untouched('keys in the list while the reply is being opened')
+    await tab.unroute(plugin + '/drafts')
+    tab.off('request', noteDraft)
+    await ask.press('Enter')
+    await reply.getByRole('button', {name: 'Discard', exact: true}).press('Enter')
+    await reply.waitFor({state: 'detached'})
+    pass('while a reply is being opened the list takes no key, and Reply asked for again makes no second draft')
+
+    // A native dialog, of the Shell or another part of the page, counts as a dialog too.
+    for (const open of ['show', 'showModal']) {
+      await tab.evaluate(open => {
+        const dialog = document.createElement('dialog')
+        dialog.id = 'native-dialog'
+        dialog.innerHTML = '<button type="button">Native</button>'
+        document.body.append(dialog)
+        dialog[open]()
+      }, open)
+      await nothingBelow(tab, `in a native dialog (${open})`, () => tab.locator('#native-dialog button').focus())
+      if (open === 'show') await nothingBelow(tab, 'beside a native dialog', () => tab.locator(heading).focus())
+      await tab.locator('#native-dialog button').focus()
+      await tab.keyboard.press('Escape')
+      await untouched('Escape in a native dialog')
+      await tab.evaluate(() => document.getElementById('native-dialog').remove())
+    }
+    pass('no shortcut pressed while a native dialog is open changes the messages below')
+    tab.off('request', note)
+
+    // The settings, with no message open, give the focus back.
+    await tab.locator(heading).focus()
+    await tab.keyboard.press('Escape')
+    await focused('.mail-list', 'after the message is closed')
+    const settings = tab.getByRole('button', {name: 'Mail settings'})
+    const closeSettings = () => tab.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).press('Enter')
+    const atSettings = () => tab.waitForFunction(() => document.activeElement?.textContent.trim() === 'Mail settings', null, {timeout: 5000})
+    await settings.press('Enter')
+    await tab.getByRole('button', {name: 'Save settings'}).waitFor()
+    await closeSettings()
+    await atSettings()
+    // g and o in the list: the letter o alone opens a message there.
+    await tab.locator('.mail-list').focus()
+    await tab.keyboard.press('g')
+    await tab.keyboard.press('o')
+    await tab.getByRole('heading', {name: 'Outbox'}).waitFor()
+    assert.equal(await tab.locator(heading).count(), 0, 'no message was opened')
+    await tab.keyboard.press('g')
+    await tab.keyboard.press('i')
+    await row(tab, below).waitFor()
+    pass('closing the settings gives the focus back, and g then o in the list goes to the Outbox')
+
+    // WCAG 2.1.4: the shortcuts of a single key can be turned off.
+    const turn = async on => {
+      await settings.press('Enter')
+      await tab.getByRole('checkbox', {name: /^Keyboard shortcuts of a single key/}).setChecked(on)
+      const answer = tab.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith('/preferences'))
+      await tab.getByRole('button', {name: 'Save settings'}).click()
+      assert.equal((await answer).status(), 200)
+      await tab.locator('.mail-toast', {hasText: 'Settings saved.'}).last().waitFor()
+      await closeSettings()
+      await atSettings()
+    }
+    await turn(false)
+    const personal = () => tab.evaluate(async () => (await (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/settings/personal',
+      {headers: {'X-FP-Organization': 'org-first'}})).json()).values['org.fuzzypeanut.mail.keyboard-shortcuts'])
+    assert.equal(await personal(), false, 'the choice is a personal setting')
+    const single = [...shortcuts.filter(key => key.length === 1), 'j', 'k', 'x', 'o']
+    const marked = () => tab.locator('.mail-row.active').getAttribute('id')
+    await tab.locator('.mail-list').focus()
+    await tab.keyboard.press('Home')
+    const first = await marked()
+    await nothingBelow(tab, 'in the list with the shortcuts off', () => tab.locator('.mail-list').focus(), single)
+    assert.equal(await marked(), first, 'j and k do not move in the list')
+    assert.equal(await tab.locator('.mail-row[aria-selected=true]').count(), 0, 'x selects nothing')
+    assert.equal(await tab.locator(heading).count(), 0, 'o opens nothing')
+    await tab.keyboard.press('Enter')
+    await focused(heading, 'Enter still opens a message')
+    await nothingBelow(tab, 'in a message with the shortcuts off', () => tab.locator(heading).focus(), single)
+    assert.equal(await tab.locator(heading).count(), 1)
+    const tips = () => tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button').evaluateAll(all => all.map(button => button.title))
+    assert.ok((await tips()).includes('Archive') && !(await tips()).some(tip => /\(.\)$/.test(tip)), 'no tooltip names a key that does nothing')
+    await tab.keyboard.press('Escape')
+    await focused('.mail-list', 'Escape still closes the message')
+    // The choice holds after a reload, from the first key.
+    await tab.reload()
+    await row(tab, below).waitFor()
+    await nothingBelow(tab, 'after a reload with the shortcuts off', () => tab.locator('.mail-list').focus(), single)
+    await tab.getByRole('button', {name: 'Keyboard shortcuts', exact: true}).press('Enter')
+    const list = tab.getByRole('dialog', {name: 'Keyboard shortcuts'})
+    await list.getByText('Shortcuts of a single key are off.').waitFor()
+    assert.deepEqual(await list.locator('dt').allInnerTexts(), ['↑ / ↓', 'Enter', 'Space', 'Delete', 'Ctrl+Enter', 'Esc'])
+    await tab.keyboard.press('Escape')
+    await list.waitFor({state: 'detached'})
+    await turn(true)
+    assert.equal(await personal(), true)
+    await tab.locator('.mail-list').focus()
+    await tab.keyboard.press('?')
+    await list.getByText('Archive', {exact: true}).waitFor()
+    await tab.keyboard.press('Escape')
+    await list.waitFor({state: 'detached'})
+    await row(tab, below).click()
+    await focused(heading, 'a message is open as before')
+    assert.ok((await tips()).includes('Archive (e)'))
+    pass('the shortcuts of a single key can be turned off in the personal settings, in the list, in a message and after a reload, and on again')
+
+    // Turned off in another tab: it applies here as soon as the member comes back.
+    const elsewhere = value => tab.evaluate(async value => {
+      const path = '/api/v1/plugins/org.fuzzypeanut.mail/settings/personal', headers = {'X-FP-Organization': 'org-first'}
+      const {revision} = await (await fetch(path, {headers})).json()
+      return (await fetch(path, {method: 'PUT', headers: {...headers, 'Content-Type': 'application/json'},
+        body: JSON.stringify({revision, requestId: crypto.randomUUID(), values: {'org.fuzzypeanut.mail.keyboard-shortcuts': value}})})).status
+    }, value)
+    const comeBack = async () => {
+      const answer = tab.waitForResponse(response => response.request().method() === 'GET' && response.url().endsWith('/preferences'))
+      await tab.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await answer
+      await tab.waitForTimeout(300)
+    }
+    assert.equal(await elsewhere(false), 200)
+    await comeBack()
+    assert.ok((await tips()).includes('Archive'))
+    await nothingBelow(tab, 'with the shortcuts turned off in another tab', () => tab.locator(heading).focus(), single)
+    assert.equal(await elsewhere(true), 200)
+    await comeBack()
+    assert.ok((await tips()).includes('Archive (e)'))
+    pass('shortcuts turned off in another tab are off here when the member comes back to this one')
+
+    // The preferences are late, or don't arrive: nothing is said about a choice that is not known.
+    const preferences = plugin + '/preferences'
+    const helpButton = tab.getByRole('button', {name: 'Keyboard shortcuts', exact: true})
+    const keysBox = tab.getByRole('checkbox', {name: /^Keyboard shortcuts of a single key/})
+    let arrive
+    const late = new Promise(resolve => { arrive = resolve })
+    await tab.route(preferences, async route => { await late; await route.continue() })
+    await tab.reload()
+    await helpButton.press('Enter')
+    await list.getByText('Your settings are still loading.').waitFor()
+    assert.equal(await list.getByText('are off').count(), 0)
+    arrive()
+    await list.getByText('Archive', {exact: true}).waitFor()
+    assert.equal(await list.getByText('Your settings are still loading.').count(), 0)
+    await tab.unroute(preferences)
+    await tab.keyboard.press('Escape')
+    await list.waitFor({state: 'detached'})
+    await tab.route(preferences, route => route.abort('failed'))
+    await tab.reload()
+    await helpButton.press('Enter')
+    await list.getByText('Your settings could not be loaded.').waitFor()
+    assert.equal(await list.getByText('are off').count(), 0)
+    await tab.keyboard.press('Escape')
+    await list.waitFor({state: 'detached'})
+    await settings.press('Enter')
+    await tab.locator('.mail-sheet').getByText('Your settings could not be loaded.').waitFor()
+    assert.equal(await keysBox.count() + await tab.getByRole('button', {name: 'Save settings'}).count(), 0, 'no value is shown and none can be saved')
+    await tab.unroute(preferences)
+    await tab.getByRole('button', {name: 'Try again'}).press('Enter')
+    await keysBox.waitFor()
+    assert.ok(await keysBox.isChecked())
+    await closeSettings()
+    await row(tab, below).waitFor({timeout: 90000})
+    await row(tab, below).click()
+    await focused(heading, 'a message is open as before')
+    pass('while the preferences are late or could not be loaded, the help and the settings say so and show no choice')
+  }
+
+  // Dialogs take the focus, keep Tab inside, close with Escape and give the focus back.
+  const help = tab.getByRole('button', {name: 'Keyboard shortcuts', exact: true})
+  await help.focus()
+  await tab.keyboard.press('Enter')
+  const helpDialog = tab.getByRole('dialog', {name: 'Keyboard shortcuts'})
+  await helpDialog.waitFor()
+  const inside = () => helpDialog.evaluate(element => element.contains(document.activeElement))
+  for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab']) {
+    assert.ok(await inside(), 'the dialog holds the focus')
+    await tab.keyboard.press(key)
+  }
+  assert.ok(await inside(), 'the dialog keeps the focus')
+  await tab.keyboard.press('Escape')
+  await helpDialog.waitFor({state: 'detached'})
+  assert.ok(await help.evaluate(element => element === document.activeElement), 'the focus returned')
+  const size = await tab.locator('.mail-star').first().boundingBox()
+  assert.ok(size.width >= 24 && size.height >= 24, 'the star is a 24-pixel target')
+  const star = row(tab, (await bulkSubjects())[0]).locator('.mail-star')
+  for (const pressed of ['true', 'false']) {
+    await star.focus()
+    await tab.keyboard.press('Space')
+    await row(tab, (await bulkSubjects())[0]).locator(`.mail-star[aria-pressed=${pressed}]`).waitFor()
+  }
+  assert.equal(await tab.getByRole('grid', {name: 'Messages'}).getByRole('row').first().getByRole('gridcell').count(), 3)
+  // A click with Ctrl selects a row and leaves the focus on it. The keys of the list still work there.
+  const clicked = row(tab, (await bulkSubjects())[0])
+  await clicked.locator('.mail-row-main').click({modifiers: ['Control']})
+  await tab.getByText('1 selected').waitFor()
+  await tab.keyboard.press('ArrowDown')
+  await tab.keyboard.press('Space')
+  await tab.getByText('2 selected').waitFor()
+  await tab.keyboard.press('Space')
+  await clicked.locator('.mail-row-main').click({modifiers: ['Control']})
+  await tab.getByText('1 selected').waitFor({state: 'detached'})
+  // The toolbar goes away when its work is done. The focus then goes to the list, not to the page.
+  const listFocused = () => tab.waitForFunction(() => document.activeElement?.matches('.mail-list'), null, {timeout: 5000})
+  for (const button of ['Archive', 'Move to folder']) {
+    const [subject] = await bulkSubjects()
+    await row(tab, subject).locator('input[type=checkbox]').check()
+    await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: button, exact: true}).press('Enter')
+    if (button === 'Move to folder') {
+      const chooser = tab.getByRole('dialog', {name: 'Move to folder'})
+      await chooser.getByLabel('Folder').selectOption({label: 'Archive'})
+      await chooser.locator('button[type=submit]').press('Enter')
+    }
+    await row(tab, subject).waitFor({state: 'detached'})
+    await listFocused()
+  }
+  pass('dialog focus, pointer target size and controls inside a message row')
+
   const chosen = (await bulkSubjects()).slice(0, 3)
   for (const subject of chosen) await row(tab, subject).locator('input[type=checkbox]').check()
   await tab.getByText('3 selected').waitFor()
+  assert.equal(await tab.locator('.mail-row[aria-selected=true]').count(), 3, 'only the chosen rows are selected')
+  for (const subject of chosen) assert.equal(await row(tab, subject).getAttribute('aria-selected'), 'true')
   await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Star'}).click()
   for (const subject of chosen) await row(tab, subject).locator('.mail-star.on').waitFor()
   pass('bulk selection and bulk star')
@@ -227,6 +863,15 @@ try {
   await narrow.screenshot({path: `${shots}/08-narrow-reader.png`})
   await narrow.getByRole('button', {name: 'Back to messages'}).click()
   await reveal(narrow, 'Plain hello')
+  // On a narrow screen the list is hidden behind the message. It has the focus when it comes back, however the message is closed.
+  for (const close of [undefined, () => narrow.keyboard.press('Escape'), () => narrow.getByRole('button', {name: 'Mark as unread'}).press('Enter')]) {
+    if (close) {
+      await (await reveal(narrow, 'Plain hello')).click()
+      await narrow.waitForFunction(() => document.activeElement?.id === 'mail-reader-subject')
+      await close()
+    }
+    await narrow.waitForFunction(() => document.activeElement?.matches('.mail-list'), null, {timeout: 5000})
+  }
   await narrow.getByRole('button', {name: 'Show mailboxes'}).click()
   await narrow.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name: 'Starred'}).click()
   await narrow.getByRole('heading', {name: 'Starred'}).waitFor()
@@ -284,6 +929,18 @@ try {
   await outgoing.getByText(/^Saved /).waitFor({timeout: 15000})
   await outgoing.getByRole('button', {name: 'Attach from Files'}).click()
   let picker = office.getByRole('dialog', {name: 'Attach from Files'})
+  // The picker lies over Compose. It keeps the focus, and Escape closes only the picker.
+  const inPicker = () => picker.evaluate(element => element.contains(document.activeElement))
+  await office.waitForFunction(() => document.querySelector('.mail-files-picker')?.contains(document.activeElement))
+  await office.keyboard.press('Shift+Tab')
+  assert.ok(await inPicker(), 'Shift+Tab stays in the picker')
+  await office.keyboard.press('Tab')
+  assert.ok(await inPicker(), 'Tab stays in the picker')
+  await office.keyboard.press('Escape')
+  await picker.waitFor({state: 'detached'})
+  assert.ok(await outgoing.isVisible(), 'Compose stays open')
+  assert.ok(await outgoing.getByRole('button', {name: 'Attach from Files'}).evaluate(element => element === document.activeElement), 'the focus returned')
+  await outgoing.getByRole('button', {name: 'Attach from Files'}).click()
   await picker.locator('label', {hasText: 'huge.iso'}).getByText(/too large to attach/).waitFor()
   assert.ok(await picker.locator('label', {hasText: 'huge.iso'}).getByRole('checkbox').isDisabled(), 'oversized file cannot be chosen')
   await picker.locator('label', {hasText: 'big.bin'}).getByRole('checkbox').check()
@@ -332,6 +989,47 @@ try {
   await outgoing.getByLabel('To', {exact: true}).fill('bob@example.test')
   await outgoing.getByLabel('To', {exact: true}).press('Enter')
   await outgoing.getByText(/^Saved /).waitFor({timeout: 15000})
+  // The draft could be sent now. The shortcut for that does nothing while the picker is open.
+  await outgoing.getByRole('button', {name: 'Attach from Files'}).click()
+  await office.waitForFunction(() => document.querySelector('.mail-files-picker')?.contains(document.activeElement))
+  const sends = []
+  const noteSend = request => { if (new URL(request.url()).pathname.endsWith('/send')) sends.push(request.url()) }
+  office.on('request', noteSend)
+  for (const keys of ['Control+Enter', 'Meta+Enter']) {
+    await office.keyboard.press(keys)
+    await office.waitForTimeout(1500)
+    assert.deepEqual(sends, [], `${keys} in the picker sends nothing`)
+    assert.ok(await picker.isVisible() && await outgoing.isVisible(), `the picker and Compose stay open after ${keys}`)
+  }
+  assert.ok(!(await api('/submissions')).items.some(s => s.subject === 'Files attachments'), 'no submission exists')
+  office.off('request', noteSend)
+  await office.keyboard.press('Escape')
+  await picker.waitFor({state: 'detached'})
+  pass('Ctrl+Enter and Meta+Enter in the Files picker send nothing and leave the picker open')
+  // The same while a time to send is being chosen, and while Mail asks whether to discard the draft.
+  office.on('request', noteSend)
+  const subjectField = outgoing.getByPlaceholder('Subject')
+  const sendsNothing = async (control, where) => {
+    for (const keys of ['Control+Enter', 'Meta+Enter']) {
+      await control.press(keys)
+      await office.waitForTimeout(1000)
+      assert.deepEqual(sends, [], `${keys} ${where} sends nothing`)
+      assert.ok(await outgoing.isVisible(), `Compose stays open after ${keys} ${where}`)
+    }
+  }
+  await outgoing.getByRole('button', {name: 'Schedule send'}).click()
+  const sendTime = outgoing.getByLabel('Pick date and time')
+  await sendTime.fill('2099-01-02T08:00')
+  await sendsNothing(sendTime, 'in the date of Schedule send')
+  await sendsNothing(subjectField, 'in the subject while Schedule send is open')
+  assert.equal(await sendTime.inputValue(), '2099-01-02T08:00', 'the date is kept')
+  await outgoing.getByRole('button', {name: 'Schedule send'}).click()
+  await outgoing.getByRole('button', {name: 'Discard draft'}).click()
+  await sendsNothing(outgoing.getByRole('button', {name: 'Keep', exact: true}), 'on Keep')
+  await sendsNothing(subjectField, 'in the subject while Mail asks whether to discard the draft')
+  await outgoing.getByRole('button', {name: 'Keep', exact: true}).click()
+  office.off('request', noteSend)
+  pass('Ctrl+Enter and Meta+Enter send nothing while a time to send is chosen or Mail asks whether to discard the draft')
   // Delivery reliability: Mail accepts the message but the answer is lost on the way back (as a Gateway failure
   // would). Compose must recognize the accepted submission rather than report a failure that invites a resend.
   const sendRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/send'
@@ -500,6 +1198,12 @@ try {
     return destination
   }
   let destination = await saveTo('Projects')
+  await nothingBelow(office, 'in the Files picker of a message', () => destination.getByRole('button', {name: 'Cancel'}).focus())
+  await office.keyboard.press('Escape')
+  await destination.waitFor({state: 'detached'})
+  assert.ok(await office.getByRole('button', {name: 'Save report.bin to Files'}).isVisible(), 'Escape closes the picker, not the message')
+  pass('no shortcut pressed in the Files picker changes the message below')
+  destination = await saveTo('Projects')
   await office.screenshot({path: `${shots}/10-save-to-files.png`})
   await destination.getByRole('button', {name: 'Save in Projects'}).click()
   await office.getByRole('status').getByText('Saved to Projects.').waitFor({timeout: 60000})
@@ -679,6 +1383,20 @@ try {
     assert.match(await question.innerText(), /Very many people use gmail\.com/)
     await tab.waitForTimeout(1000)
     assert.deepEqual(await mine(), [], 'nothing is blocked before the member confirms')
+    // The question has the focus on Cancel. No shortcut acts on the message, and Escape closes the question only.
+    const atButton = name => tab.waitForFunction(name => document.activeElement?.textContent.trim() === name, name, {timeout: 5000})
+    const reading = await tab.locator('#mail-reader-subject').innerText()
+    await atButton('Cancel')
+    await tab.keyboard.press('e')
+    await tab.waitForTimeout(500)
+    assert.ok(await question.isVisible(), 'e does nothing in the question')
+    await tab.keyboard.press('Escape')
+    await question.waitFor({state: 'detached'})
+    await atButton('Block domain')
+    assert.equal(await tab.locator('#mail-reader-subject').innerText(), reading, 'the message stays open')
+    assert.deepEqual(await mine(), [], 'Escape blocked nothing')
+    await tab.keyboard.press('Enter')
+    await question.waitFor()
     await question.getByRole('button', {name: 'Cancel'}).click()
     await question.waitFor({state: 'detached'})
     await tab.waitForTimeout(1000)
@@ -1057,30 +1775,32 @@ try {
       await watch.getByRole('button', {name: 'Check for new mail'}).click()
       await reveal(watch, subject, 120)
     }
+    // Click Save and wait until the new value is stored. The notice of an earlier save can still be on the screen.
+    const store = async () => {
+      const stored = watch.waitForResponse(response => response.request().method() === 'PUT' && response.ok() &&
+        response.url().endsWith('/plugins/org.fuzzypeanut.mail/preferences'))
+      await watch.getByRole('button', {name: 'Save settings'}).click()
+      await stored
+      await watch.getByRole('button', {name: 'Save settings'}).and(watch.locator(':enabled')).waitFor()
+      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+    }
     const settings = async checked => {
       await watch.getByRole('button', {name: 'Mail settings'}).click()
       const box = watch.getByRole('checkbox', {name: /Notify me about new Inbox mail/})
       if (checked) await box.check(); else await box.uncheck()
-      await watch.getByRole('button', {name: 'Save settings'}).click()
-      await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
-      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
+      await store()
       assert.equal(await preference(), checked)
     }
 
     const applies = () => watch.evaluate(async () => (await (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/preferences',
       {headers: {'X-FP-Organization': 'org-first'}})).json()).effective.notifications)
-    const saveSettings = async () => {
-      await watch.getByRole('button', {name: 'Save settings'}).click()
-      await watch.locator('.mail-toast', {hasText: 'Settings saved.'}).waitFor()
-      await watch.locator('.mail-sheet-head').getByRole('button', {name: 'Close'}).click()
-    }
     assert.equal(await preference(), null, 'the member has made no choice by default')
     assert.deepEqual(await applies(), {value: false, source: null, locked: false, default: false}, 'notifications are off by default')
     // PRD 0067: saving another setting makes no notification choice, so a value set above the member keeps reaching them.
     for (const checked of [false, true]) {
       await watch.getByRole('button', {name: 'Mail settings'}).click()
       await watch.getByRole('checkbox', {name: /Mark messages as read/}).setChecked(checked)
-      await saveSettings()
+      await store()
       assert.equal(await preference(), null, 'saving another setting left the notification choice unset')
     }
     pass('saving another setting left the notification choice unset')
@@ -1107,7 +1827,8 @@ try {
     })
     const saved = () => watch.locator('.mail-toast', {hasText: 'Settings saved.'})
     const save = async () => {
-      await saved().waitFor({state: 'hidden', timeout: 15000})
+      // Two saves shortly before this leave two notices.
+      await saved().last().waitFor({state: 'hidden', timeout: 15000})
       answers.length = 0
       await watch.getByRole('button', {name: 'Save settings'}).click()
       await watch.getByRole('button', {name: 'Save settings'}).and(watch.locator(':enabled')).waitFor()
@@ -1290,7 +2011,7 @@ try {
     // The member's choice can be given up again: the default applies, which is off here.
     await watch.getByRole('button', {name: 'Mail settings'}).click()
     await watch.getByRole('button', {name: 'Use the default setting'}).click()
-    await saveSettings()
+    await store()
     assert.equal(await preference(), null, 'the choice was cleared')
     assert.equal((await applies()).source, null)
     await settings(true)

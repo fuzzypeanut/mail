@@ -8,9 +8,10 @@
   import Reader from './Reader.svelte'
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
-  import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
+  import type {Account, Context, Copy, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
   import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
   import {BlockedSenders} from './blocking'
+  import {modal, restore, returnsFocus} from './modal'
   import {FILES_CAPABILITY, OFFICE, type OfficeProvider} from './files'
 
   let {context}: {context: Context} = $props()
@@ -36,8 +37,32 @@
   // Failed submissions that were not sent again because their draft was edited since.
   let changedDrafts = $state<string[]>([])
   let composeId = $state<string>()
+  // Closing the message window gives the focus back to the control that opened it.
+  $effect.pre(() => {
+    if (!composeId) return
+    const opener = document.activeElement
+    return () => void tick().then(() => restore(opener))
+  })
+  // Closing the reader gives the focus to the list. When the next message takes its place, that one gets the focus, if it was
+  // in the reader: the button that archived or deleted the message is gone.
+  const openedId = $derived(opened?.id)
+  let earlier: string | undefined
+  $effect.pre(() => {
+    const next = openedId, inReader = !!document.activeElement?.closest('.mail-reader')
+    if (earlier) void tick().then(() => {
+      if (!next) restore()
+      else if (inReader && document.activeElement === document.body) document.getElementById('mail-reader-subject')?.focus()
+    })
+    earlier = next
+  })
   let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
+  // The same for the settings and the account forms.
+  $effect.pre(() => {
+    if (!sheet) return
+    const opener = document.activeElement
+    return () => void tick().then(() => { if (!sheet) restore(opener) })
+  })
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
   const store = new PreferenceStore(api)
@@ -46,12 +71,24 @@
   // its own copy of this when it opens.
   let current = $state.raw<Loaded>(unloaded)
   const prefs = $derived(current.value)
+  // The shortcuts of a single key (WCAG 2.1.4). Until the member's choice is known they do nothing.
+  const letters = $derived(current !== unloaded && prefs.keyboardShortcuts)
+  let prefsFailed = $state(false)
+  // Read again when the member comes back to this tab: they may have changed the settings in another one.
+  async function refreshPreferences() {
+    try {
+      const latest = await store.load()
+      if (current === unloaded || latest.revision > current.revision) current = latest
+      prefsFailed = false
+    } catch (error) { prefsFailed = current === unloaded; throw error }
+  }
+  function visible() { if (document.visibilityState === 'visible') void refreshPreferences().catch(() => undefined) }
   // The effective new-mail notifications: the member's choice, or what the organization or the server set.
   const notify = $derived(current.notifications)
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
   let filtersOpen = $state(false)
   let searchInput = $state<HTMLInputElement>()
-  let dialog = $state<{kind: 'move'; ids: string[]} | {kind: 'snooze'; ids: string[]} | {kind: 'label'; ids: string[]} | {kind: 'folder'; account: string; folder?: Folder; mode: 'create' | 'rename' | 'delete'} | {kind: 'help'} | {kind: 'confirm-delete'; ids: string[]} | {kind: 'resend'; submission: Submission}>()
+  let dialog = $state<{kind: 'move'; ids: string[]; note: string} | {kind: 'snooze'; ids: string[]} | {kind: 'label'; ids: string[]} | {kind: 'folder'; account: string; folder?: Folder; mode: 'create' | 'rename' | 'delete'} | {kind: 'help'} | {kind: 'confirm-delete'; ids: string[]} | {kind: 'resend'; submission: Submission}>()
   let dialogValue = $state('')
   let dialogParent = $state('')
   let contactsLookup = $state(false)
@@ -178,6 +215,7 @@
   async function refreshAll() {
     try {
       await refreshAccounts()
+      if (current === unloaded) void refreshPreferences().catch(() => undefined)
       await Promise.all([refreshList(), refreshOutbox(), view.kind === 'drafts' ? refreshDrafts() : Promise.resolve()])
       loadError = ''
     } catch (e) {
@@ -194,7 +232,7 @@
     void (async () => {
       try {
         await (initialAccounts = refreshAccounts())
-        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => current = value)])
+        await Promise.all([refreshOutbox(), refreshDrafts(), refreshPreferences()])
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
@@ -243,8 +281,8 @@
   } : undefined)
 
   // ---- Message operations ----
-  async function flags(ids: string[], change: Record<string, unknown>, message?: string) {
-    if (!ids.length) return
+  async function flags(ids: string[], change: Record<string, unknown>, message?: string): Promise<boolean> {
+    if (!ids.length) return true
     const before = items
     items = items.map(i => ids.includes(i.id) ? {...i, ...('seen' in change ? {seen: change.seen as boolean} : {}),
       ...('flagged' in change ? {flagged: change.flagged as boolean} : {})} : i)
@@ -253,7 +291,17 @@
       if (message) notice(message)
       void refreshAccounts()
       if ('snoozeUntil' in change || 'addLabel' in change || 'removeLabel' in change) void refreshList()
-    } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')) }
+      return true
+    } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')); return false }
+  }
+
+  /** Star or unstar messages. If that cannot be saved, the opened message goes back to what it was. */
+  async function star(ids: string[], on: boolean): Promise<boolean> {
+    const before = opened && ids.includes(opened.id) ? opened : undefined
+    if (before) opened = {...before, flagged: on}
+    const saved = await flags(ids, {flagged: on})
+    if (!saved && before && opened?.id === before.id) opened = {...opened, flagged: before.flagged}
+    return saved
   }
 
   function removeFromList(ids: string[]) {
@@ -270,9 +318,14 @@
   async function move(ids: string[], target: {role?: Role; folder?: string}, message: string) {
     if (!ids.length) return
     try {
-      const result = await api.send<{moved: string[]}>('POST', '/messages/move', {ids, ...target})
-      removeFromList(result.moved)
-      notice(result.moved.length < ids.length ? `${message} Some messages were not moved.` : message)
+      // "present" are messages with a copy in the destination already. They stay, so that it does not get them twice.
+      const {moved, present} = await api.send<{moved: string[]; present: string[]}>('POST', '/messages/move', {ids, ...target})
+      removeFromList(moved)
+      const folder = target.folder ? folderById.get(target.folder) : undefined
+      const place = target.role ? roleNames[target.role] : folder?.role ? roleNames[folder.role] : folder?.name
+      notice(present.length === ids.length ? `Already in ${place}. ${ids.length === 1 ? 'The message you chose stays' : 'The messages you chose stay'} where ${ids.length === 1 ? 'it is' : 'they are'}.`
+        : present.length ? `${moved.length} of ${ids.length} messages moved. ${present.length} already in ${place} stayed where ${present.length === 1 ? 'it was' : 'they were'}.`
+        : moved.length < ids.length ? `${message} Some messages were not moved.` : message)
       void refreshAccounts()
     } catch (e) { notice(explain(e, 'The messages could not be moved.')) }
   }
@@ -286,28 +339,34 @@
     } catch (e) { notice(explain(e, 'The messages could not be deleted.')) }
   }
 
-  function trash(ids: string[]) {
-    const inTrash = ids.every(id => items.find(i => i.id === id)?.folderRole === 'trash')
-    if (inTrash) { dialog = {kind: 'confirm-delete', ids}; return }
-    void move(ids, {role: 'trash'}, ids.length === 1 ? 'Moved to Trash.' : `${ids.length} messages moved to Trash.`)
+  /** Says where the copies stay that an action on a conversation does not move. */
+  function staying(copies: Copy[]) {
+    const names = [...new Set(copies.map(c => { const folder = folderById.get(c.folderId); return folder ? (folder.role ? roleNames[folder.role] : folder.name) : '' }).filter(Boolean))]
+    return names.length ? ` The copy in ${names.join(' and in ')} stays there.` : ''
   }
 
-  function action(kind: string, ids: string[]) {
+  function trash(ids: string[], shown = ids.length) {
+    const inTrash = ids.every(id => items.find(i => i.id === id)?.folderRole === 'trash')
+    if (inTrash) { dialog = {kind: 'confirm-delete', ids}; return }
+    void move(ids, {role: 'trash'}, shown === 1 ? 'Moved to Trash.' : `${shown} messages moved to Trash.`)
+  }
+
+  function action(kind: string, ids: string[], about?: {shown: number; elsewhere: Copy[]}): void | Promise<boolean> {
     if (!ids.length) return
     // Read-only shared mailboxes cannot be organized.
-    const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? (opened?.id === id ? opened : undefined)
+    const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? opened
       return !item || accountById.get(item.accountId)?.access !== 'read' })
     if (!writable.length) { notice('This shared mailbox is read-only.'); return }
     ids = writable
     switch (kind) {
-      case 'archive': void move(ids, {role: 'archive'}, ids.length === 1 ? 'Archived.' : `${ids.length} messages archived.`); break
-      case 'trash': trash(ids); break
+      case 'archive': void move(ids, {role: 'archive'}, (ids.length === 1 ? 'Archived.' : `${ids.length} messages archived.`) + staying(about?.elsewhere ?? [])); break
+      case 'trash': trash(ids, about?.shown); break
       case 'delete': dialog = {kind: 'confirm-delete', ids}; break
       case 'unread': void flags(ids, {seen: false}); opened = undefined; break
       case 'read': void flags(ids, {seen: true}); break
-      case 'star': void flags(ids, {flagged: true}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: true}; break
-      case 'unstar': void flags(ids, {flagged: false}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: false}; break
-      case 'move': dialogValue = ''; dialog = {kind: 'move', ids}; break
+      case 'star': return star(ids, true)
+      case 'unstar': return star(ids, false)
+      case 'move': dialogValue = ''; dialog = {kind: 'move', ids, note: staying(about?.elsewhere ?? [])}; break
       case 'snooze': dialogValue = ''; dialog = {kind: 'snooze', ids}; break
       case 'label': dialogValue = ''; dialog = {kind: 'label', ids}; break
       case 'inbox': void move(ids, {role: 'inbox'}, 'Moved to Inbox.'); break
@@ -316,7 +375,15 @@
   }
 
   // ---- Compose ----
-  async function compose(options: {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string} = {}) {
+  type Start = {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string}
+  // While the message window is on its way, what the member types is meant for it and not for the messages.
+  let starting = $state(false)
+  async function compose(options: Start = {}) {
+    if (starting) return
+    starting = true
+    try { await start(options) } finally { starting = false }
+  }
+  async function start(options: Start) {
     // Before the account list arrives, "no accounts" is unknown: wait rather than offer to connect a mailbox.
     if (!loaded) await initialAccounts?.catch(() => undefined)
     const writable = accounts.filter(a => a.access !== 'read' && a.send !== false)
@@ -402,7 +469,7 @@
     dialog = undefined
     if (current.kind === 'move') {
       const folder = folderById.get(dialogValue)
-      if (folder) await move(current.ids, {folder: folder.id}, `Moved to ${folder.role ? roleNames[folder.role] : folder.name}.`)
+      if (folder) await move(current.ids, {folder: folder.id}, `Moved to ${folder.role ? roleNames[folder.role] : folder.name}.${current.note}`)
     } else if (current.kind === 'snooze') {
       const until = new Date(dialogValue)
       if (!isNaN(until.getTime())) {
@@ -462,16 +529,26 @@
     selection = new Set([...selection, ...items.slice(Math.min(a, b), Math.max(a, b) + 1).map(i => i.id)])
   }
   function selectAll(checked: boolean) { selection = checked ? new Set(items.map(i => i.id)) : new Set() }
-  function open(item: Summary) { sheet = undefined; opened = item; active = item.id }
+  function open(item: Summary) {
+    // The message that is open already is not loaded again. It only takes the focus.
+    if (!sheet && opened?.id === item.id) document.getElementById('mail-reader-subject')?.focus()
+    sheet = undefined; opened = item; active = item.id
+  }
 
   // ---- Keyboard ----
-  let goPrefix = false
+  let goPrefix = $state(false)
   function shortcuts(event: KeyboardEvent) {
     const target = event.target as HTMLElement
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
-    if (target.closest('input, textarea, select, [contenteditable=true], .mail-compose, dialog')) return
-    const ids = selection.size ? selectedIds : opened ? [opened.id] : active ? [active] : []
+    if (target.closest('input, textarea, select, [contenteditable=true], .mail-compose')) return
+    // A dialog, the Files picker and the settings lie over the messages. A key pressed there must not change what is below.
     const key = event.key
+    if (starting || (!letters && key.length === 1)) return
+    if (sheet && !target.closest('.mail-list-pane')) return
+    const over = document.querySelector('[aria-modal=true], dialog[open]')
+    if (key === 'Escape' ? !dialog && over : over || target.closest('dialog, [role=dialog], [role=alertdialog]')) return
+    const shown = sheet ? undefined : opened
+    const ids = selection.size ? selectedIds : shown ? [shown.id] : active ? [active] : []
     if (goPrefix) {
       goPrefix = false
       if (key === 'i') void select({kind: 'unified', name: 'inbox'})
@@ -494,10 +571,10 @@
         case 'v': action('move', ids); return true
         case 'b': action('snooze', ids); return true
         case 'l': action('label', ids); return true
-        case 'r': if (opened) void compose({mode: 'reply', source: opened.id}); return !!opened
-        case 'a': if (opened) void compose({mode: 'reply-all', source: opened.id}); return !!opened
-        case 'f': if (opened) void compose({mode: 'forward', source: opened.id}); return !!opened
-        case 'Escape': if (dialog) { dialog = undefined; return true } if (opened) { opened = undefined; return true } if (selection.size) { selection = new Set(); return true } return false
+        case 'r': if (shown) void compose({mode: 'reply', source: shown.id}); return !!shown
+        case 'a': if (shown) void compose({mode: 'reply-all', source: shown.id}); return !!shown
+        case 'f': if (shown) void compose({mode: 'forward', source: shown.id}); return !!shown
+        case 'Escape': if (dialog) { dialog = undefined; return true } if (shown) { opened = undefined; return true } if (selection.size) { selection = new Set(); return true } return false
         default: return false
       }
     })()
@@ -540,6 +617,7 @@
 </script>
 
 <svelte:window onkeydown={shortcuts} />
+<svelte:document onvisibilitychange={visible} />
 
 <div class="mail-app" bind:this={root} class:reading={!!opened} class:nav-open={navOpen} style:--mail-list-width={`${listWidth}px`}>
   <nav class="mail-nav" aria-label="Mailboxes">
@@ -641,7 +719,7 @@
           indeterminate={selection.size > 0 && selection.size < items.length} onchange={event => selectAll(event.currentTarget.checked)} />
       {/if}
       {#if selection.size}
-        <div class="mail-bulk" role="toolbar" aria-label="Selected messages">
+        <div class="mail-bulk" role="toolbar" aria-label="Selected messages" use:returnsFocus>
           <span class="mail-muted">{selection.size} selected</span>
           <button type="button" class="mail-icon-button" aria-label="Mark as read" title="Mark as read" onclick={() => action('read', selectedIds)}><Icon name="open" /></button>
           <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark as unread" onclick={() => action('unread', selectedIds)}><Icon name="mail" /></button>
@@ -716,7 +794,7 @@
       {/if}
       <MessageList {items} active={active} {selection} hasMore={!!cursor} loading={listLoading} showAccount={accounts.length > 1 && view.kind !== 'folder'}
         {accountLabel} emptyText={view.kind === 'search' ? 'No messages match this search.' : accounts.some(a => a.syncPending) ? 'Checking for mail…' : 'No messages here.'}
-        onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
+        letters={letters && !goPrefix} waiting={starting} onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
         onstar={item => action(item.flagged ? 'unstar' : 'star', [item.id])} />
     {/if}
   </section>
@@ -737,12 +815,12 @@
       {/key}
     {:else if sheet?.kind === 'settings'}
       {#key sheet.entry}
-        <Settings {api} {accounts} {folders} {current} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+        <Settings {api} {accounts} {folders} {current} failed={prefsFailed} onretry={refreshPreferences} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
       {/key}
     {:else if opened}
       {#key opened.id}
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened}
-          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} onentry={entry => sheet = {kind: 'settings', entry}} markRead={prefs.markRead}
+          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} {letters} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
           onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void refreshAccounts() }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />
@@ -751,7 +829,7 @@
       <div class="mail-reader-empty">
         <Icon name="open" size={44} />
         <p>{selection.size ? `${selection.size} selected` : 'Select a message to read it.'}</p>
-        <p class="mail-muted">Press <kbd>?</kbd> for keyboard shortcuts.</p>
+        {#if letters}<p class="mail-muted">Press <kbd>?</kbd> for keyboard shortcuts.</p>{/if}
       </div>
     {/if}
   </section>
@@ -765,7 +843,7 @@
 
   {#if dialog}
     <div class="mail-dialog-backdrop" role="presentation" onclick={event => { if (event.target === event.currentTarget) dialog = undefined }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="mail-dialog-title" class="mail-dialog-frame">
+      <div role="dialog" aria-modal="true" aria-labelledby="mail-dialog-title" class="mail-dialog-frame" use:modal={() => dialog = undefined}>
       <form class="mail-dialog" onsubmit={runDialog}>
         {#if dialog.kind === 'move'}
           {@const source = items.find(i => dialog?.kind === 'move' && dialog.ids.includes(i.id))?.accountId ?? opened?.accountId}
@@ -809,10 +887,14 @@
             Sending again could deliver a duplicate.</p>
         {:else if dialog.kind === 'help'}
           <h2 id="mail-dialog-title">Keyboard shortcuts</h2>
+          {#if prefsFailed}<p role="status">Your settings could not be loaded. Until they are, shortcuts of a single key do nothing.</p>
+          {:else if current === unloaded}<p role="status">Your settings are still loading. Until then, shortcuts of a single key do nothing.</p>
+          {:else if !letters}<p>Shortcuts of a single key are off. You can turn them on in Mail settings.</p>{/if}
           <dl class="mail-shortcuts">
-            {#each [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['Enter', 'Open'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
+            {#each [...letters ? [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
               ['s', 'Star'], ['u', 'Mark unread'], ['Shift+I', 'Mark read'], ['r', 'Reply'], ['a', 'Reply all'], ['f', 'Forward'], ['v', 'Move'],
-              ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
+              ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox']] : [],
+              ['↑ / ↓', 'Previous / next message'], ['Enter', 'Open'], ['Space', 'Select'], ['Delete', 'Move to Trash'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
               <dt><kbd>{key}</kbd></dt><dd>{text}</dd>
             {/each}
           </dl>

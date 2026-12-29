@@ -1105,7 +1105,7 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 41 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 44 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 if [ "$provider" = engine-a ]; then
     listed=$(sed -E '/^(#|[[:space:]]*$)/d; s/[[:space:]].*//' tests/engine-a/greenmail-only.txt | sort -u)
