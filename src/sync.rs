@@ -110,11 +110,8 @@ async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
         tokio::spawn(async move {
             // A synchronization that has lost its claim is dropped with its connection. Its account belongs to another one.
             let again = tokio::select! {
-                result = async { tokio::select! {
-                    result = sync_account(&app, &held) => result,
-                    // A long download from a slow server ends here, not at its next change.
-                    _ = background::lost(&app, &held.account.organization, held.account.actor) => Err(Failure::Access),
-                } } => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
+                // A long download from a slow server ends with the owner's access, not at its next change.
+                result = background::during(&app, &held.account.organization, held.account.actor, sync_account(&app, &held)) => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
                 _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => false,
             };
             // An account that is due again at once (more to download, or asked for while this pass ran) is taken up now,
@@ -459,18 +456,22 @@ async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<()> {
         let Some(account): Option<Account> = sqlx::query_as(&statement).bind(account_id).fetch_optional(&app.db).await? else { continue };
         let rows: Vec<(Uuid, String, i64, i64)> = sqlx::query_as("SELECT m.id, f.name, m.uidvalidity, m.uid FROM message m JOIN folder f ON f.id=m.folder_id WHERE m.id = ANY($1)")
             .bind(&ids).fetch_all(&app.db).await?;
-        let Ok(mut connection) = accounts::connect_imap(app, &account).await else { continue };
         let mut done = Vec::new();
         let mut by_folder: HashMap<(String, i64), Vec<(Uuid, u32)>> = HashMap::new();
         for (id, folder, validity, uid) in rows { by_folder.entry((folder, validity)).or_default().push((id, uid as u32)); }
-        for ((folder, validity), items) in by_folder {
-            let Ok(selected) = imap::select(&mut connection, &folder).await else { continue };
-            if selected.uidvalidity as i64 != validity { done.extend(items.iter().map(|(id, _)| *id)); continue }
-            let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
-            if !background::allowed(app, &account.organization, &[account.actor]).await { break }
-            if imap::store(&mut connection, &uids, "-FLAGS.SILENT (\\Seen)").await.is_ok() { done.extend(items.iter().map(|(id, _)| *id)) }
-        }
-        imap::logout(connection).await;
+        // What was not reached stays due.
+        let _ = background::during(app, &account.organization, account.actor, async {
+            let mut connection = accounts::connect_imap(app, &account).await?;
+            for ((folder, validity), items) in by_folder {
+                let Ok(selected) = imap::select(&mut connection, &folder).await else { continue };
+                if selected.uidvalidity as i64 != validity { done.extend(items.iter().map(|(id, _)| *id)); continue }
+                let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
+                if !background::allowed(app, &account.organization, &[account.actor]).await { break }
+                if imap::store(&mut connection, &uids, "-FLAGS.SILENT (\\Seen)").await.is_ok() { done.extend(items.iter().map(|(id, _)| *id)) }
+            }
+            imap::logout(connection).await;
+            Ok(())
+        }).await;
         sqlx::query("UPDATE message SET snoozed_until=NULL, seen=false WHERE id = ANY($1)").bind(&done).execute(&app.db).await?;
     }
     Ok(())

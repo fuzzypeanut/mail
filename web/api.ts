@@ -26,6 +26,7 @@ const messages: Record<string, string> = {
   ALREADY_SENDING: 'This message is already being sent.',
   DRAFT_SUBMITTED: 'This message is already being sent.',
   DRAFT_CHANGED: 'You edited this message after it failed, so it was not sent again. Choose Edit to send the current version.',
+  ACCESS_PAUSED: 'This was not sent, because access to Mail was paused when it was due. Choose Try again to send it now, or Edit to change or delete it.',
   SEND_NOT_PERMITTED: 'Ask the mailbox owner for individual full access to send from this address.',
   TOO_MANY_RECIPIENTS: 'Send to at most 300 recipients.',
   STANDARD_FOLDER: 'Standard folders cannot be renamed or deleted.',

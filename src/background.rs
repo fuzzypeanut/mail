@@ -8,10 +8,7 @@ use std::{collections::BTreeMap, time::Duration};
 use fuzzypeanut_sdk::Access;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use crate::{App, BACKGROUND_AUTHORIZED};
-
-/// How often a running synchronization looks. The answers are shared, so this is not the number of questions.
-const WATCH: Duration = Duration::from_secs(1);
+use crate::{App, BACKGROUND_AUTHORIZED, net::Failure};
 
 /// Members by organization and account: two SQL arrays of the same length.
 #[derive(Default)]
@@ -24,19 +21,23 @@ pub fn among(organization: &str, actor: &str, first: usize) -> String {
 
 /// The members with due work who may use Mail now. `due` selects organization, actor and the time at which their work is
 /// due. A denied member is asked about again once a minute, by one replica or another.
+///
+/// Everybody with due work is asked about, in batches. Whose work is next is the claim's decision, with its own order and
+/// limits: a choice made here would keep the members it left out from ever being considered.
 pub async fn admit(app: &App, due: &str) -> Result<Members, sqlx::Error> {
     let candidates: Vec<(String, Uuid)> = sqlx::query_as(&format!("SELECT x.organization, x.actor FROM actor_access x
         JOIN (SELECT organization, actor, min(at) AS at FROM ({due}) work GROUP BY organization, actor) work USING (organization, actor)
         WHERE x.authorized_at > clock_timestamp() - interval '30 days'
           AND (x.denied_at IS NULL OR greatest(x.denied_at, x.checked_at) < clock_timestamp() - interval '1 minute')
-        ORDER BY work.at, x.actor LIMIT 100")).fetch_all(&app.db).await?;
+        ORDER BY work.at, x.actor")).fetch_all(&app.db).await?;
     let mut organizations: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
     for (organization, actor) in candidates { organizations.entry(organization).or_default().push(actor) }
     let mut admitted = Members::default();
     for (organization, actors) in organizations {
         let allowed = ask(app, &organization, &actors).await;
         // Access that has returned. A denial from the last seconds may be newer than this answer and stays.
-        sqlx::query("UPDATE actor_access SET denied_at=NULL WHERE organization=$1 AND actor=ANY($2) AND denied_at < clock_timestamp() - interval '5 seconds'")
+        sqlx::query("UPDATE actor_access SET denied_at=NULL WHERE organization=$1 AND actor=ANY($2) AND denied_at IS NOT NULL
+                AND greatest(denied_at, checked_at) < clock_timestamp() - interval '5 seconds'")
             .bind(&organization).bind(&allowed).execute(&app.db).await?;
         for actor in allowed { admitted.organizations.push(organization.clone()); admitted.actors.push(actor) }
     }
@@ -62,9 +63,16 @@ pub async fn allowed(app: &App, organization: &str, actors: &[Uuid]) -> bool {
     ask(app, organization, actors).await.len() == actors.len()
 }
 
-/// Returns when the member may no longer use Mail, or when that can't be known any more.
-pub async fn lost(app: &App, organization: &str, actor: Uuid) {
-    while allowed(app, organization, &[actor]).await { tokio::time::sleep(WATCH).await }
+/// Do long work for a member. It starts only if the member may use Mail now: the claim before it may have waited for the
+/// database. It is dropped, with its connection, when access ends or can't be known any more, even while a question to the
+/// platform is still open.
+pub async fn during<T>(app: &App, organization: &str, actor: Uuid, work: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    if !allowed(app, organization, &[actor]).await { return Err(Failure::Access) }
+    let member = actor.to_string();
+    tokio::select! {
+        result = work => result,
+        _ = app.access.lost(&app.authorization, organization, &member) => Err(Failure::Access),
+    }
 }
 
 /// What an administrator needs to notice work that stands still. It names no member and no mailbox.

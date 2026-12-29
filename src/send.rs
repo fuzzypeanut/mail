@@ -48,8 +48,9 @@ impl Limits {
 const RECONCILE_WINDOW: i64 = 10 * 60;
 /// Without a successful connection for this long, the search ends.
 const RECONCILE_GIVE_UP: i64 = 7 * 24 * 60 * 60;
-/// Queues a submission's Sent-copy search from the beginning. Whoever was working on the row loses its claim.
-pub const RECONCILE_RESET: &str = "sent_copy='pending', reconcile_since=clock_timestamp(),
+/// Queues a submission's Sent-copy search from the beginning. Whoever was working on the row loses its claim, and the pauses
+/// of `put_back` start again from the shortest.
+pub const RECONCILE_RESET: &str = "put_back=0, sent_copy='pending', reconcile_since=clock_timestamp(),
     reconcile_next=clock_timestamp() + interval '2 seconds', reconcile_failures=0, claim=NULL, lease_until=NULL";
 
 /// Seconds until the next lookup after one that found nothing `elapsed` seconds into the search. The gap doubles the
@@ -308,15 +309,24 @@ const JOB: &str = "id,claim,organization,actor,account_id,draft_id,envelope_from
 
 /// Fail due submissions whose sender may no longer send from the account, before any connection is made. Waiting for
 /// permission instead would tell the member nothing and could send an old message months later. An expired or denied
-/// background authorization is a different matter: those submissions keep waiting.
+/// background authorization is a different matter: those submissions keep waiting. But when the sender or the mailbox's
+/// owner has been denied Mail for more than a day since the message was due, it does not go out late without a question:
+/// the member decides whether to send it once access has returned (PRD 0098, D-6).
 async fn refuse(app: &App) -> Result<(), sqlx::Error> {
-    let sendable = sendable();
+    let paused = "EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor IN (s.actor, account.actor)
+        AND d.denied_at IS NOT NULL AND greatest(d.denied_at, s.not_before) < clock_timestamp() - interval '24 hours')";
+    fail(app, &format!("NOT {}", sendable()), access::SEND_NOT_PERMITTED.1).await?;
+    fail(app, paused, "ACCESS_PAUSED").await
+}
+
+/// Fail due submissions `s` on `account` that meet a condition, with their drafts reopened.
+async fn fail(app: &App, condition: &str, code: &str) -> Result<(), sqlx::Error> {
     let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', claim=gen_random_uuid(), lease_until=clock_timestamp()+interval '1 minute'
         WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
-            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND NOT {sendable}
+            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {condition}
             ORDER BY s.not_before LIMIT 50 FOR UPDATE OF s SKIP LOCKED)
         RETURNING {JOB}")).fetch_all(&app.db).await?;
-    for job in jobs { settle(app, &job, "failed", Some(access::SEND_NOT_PERMITTED.1), None).await?; }
+    for job in jobs { settle(app, &job, "failed", Some(code), None).await?; }
     Ok(())
 }
 
@@ -413,8 +423,10 @@ async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
         _ = hold(app.sending.claim, || renew(app, job.id, job.claim)) => return Ok(()),
     };
     if let Some((status, code, retry_in)) = end { return settle(app, &job, status, code, retry_in).await }
-    // Back to waiting for authorization. The interrupted attempt does not count.
-    sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=attempts-1, claim=NULL, lease_until=NULL, updated_at=clock_timestamp()
+    // Back to waiting for authorization. The interrupted attempt does not count, but the next one waits: 5 seconds, then
+    // twice as long each time, up to 5 minutes.
+    sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=attempts-1, claim=NULL, lease_until=NULL, updated_at=clock_timestamp(),
+        not_before=clock_timestamp() + make_interval(secs => least(300, 5 * 2 ^ least(put_back, 6))), put_back=put_back+1
         WHERE id=$1 AND claim=$2").bind(job.id).bind(job.claim).execute(&app.db).await?;
     Ok(())
 }
@@ -532,8 +544,8 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         let Some(account): Option<accounts::Account> = sqlx::query_as(&statement).bind(row.get::<Uuid, _>(2)).fetch_optional(&app.db).await? else { continue };
         // A search that is started again meanwhile (resent or renewed credentials) takes the claim away.
         let looked = tokio::select! {
-            looked = reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5)) => looked,
-            _ = background::lost(app, &account.organization, account.actor) => Err(Failure::Access),
+            looked = background::during(app, &account.organization, account.actor,
+                reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5))) => looked,
             _ = hold(app.sending.claim, || renew(app, id, claim)) => continue,
         };
         if let Err(Failure::Access) = looked {

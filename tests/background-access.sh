@@ -19,7 +19,7 @@ soon() { sql "UPDATE actor_access SET denied_at=denied_at - interval '1 minute',
 # keep_syncing SECONDS: ask for a synchronization twice a second.
 keep_syncing() { local end=$((SECONDS + $1)); while ((SECONDS < end)); do sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.test' AND sync_claim IS NULL"; sleep .5; done; }
 last_body() { fixture background_last | tail -1; }
-since() { awk -v a="$1" -v b="$2" 'BEGIN {d=a-b; printf "%.1f", d<0?0:d}'; }
+since() { awk -v a="$1" -v b="$2" 'BEGIN {printf "%.1f", a-b}'; }
 within() { awk -v a="$1" -v max="$2" 'BEGIN {exit !(a <= max)}' || { echo "FAIL $3: $1 s, at most $2 allowed"; on_failure; exit 1; }; }
 until_relayed() {
     for _ in $(seq 1 "$2"); do [ "$(unfinished "$1")" != 0 ] || return 0; sleep 1; done
@@ -40,10 +40,9 @@ for reason in grant member denied organization account; do
     run_phase background_sends "$reason"
     start_sending "Access $reason %"
     keep_syncing 5
-    # Identity stops at the start of its restart, so that is when the account counts as disabled.
-    at=$(clock)
     change_access withdraw "$reason"
-    if [ "$reason" != account ]; then at=$(committed); fi
+    # The account counts as disabled from the end of the Identity that still named it.
+    if [ "$reason" = account ]; then at=$(date -d "$(docker inspect -f '{{.State.FinishedAt}}' "$project-identity")" +%s.%N); else at=$(committed); fi
     keep_syncing 13
     sent=$(since "$(last_body)" "$at")
     synced=$(since "$(mailbox 'extract(epoch FROM last_sync_at)')" "$at")
@@ -58,7 +57,7 @@ for reason in grant member denied organization account; do
     at=$(clock)
     # Once at its natural pace, then without the wait of up to a minute.
     if [ "$reason" != grant ]; then soon; fi
-    until_relayed "Access $reason %" 100
+    until_relayed "Access $reason %" 180
     echo "MEASURED $reason: last message $sent s and last synchronization $synced s after the withdrawal; all $left waiting messages sent $(since "$(last_body)" "$at") s after its return"
     run_phase background_received "$reason"
 done
@@ -76,6 +75,7 @@ run_phase authority_passed
 sleep 10
 run_phase background_not_sent
 expect 'a delivery held while access ended' "$(sql "SELECT status, attempts, phase FROM submission WHERE subject='Access held'")" 'queued|0|none'
+expect 'the pause before a delivery that was put back is tried again' "$(sql "SELECT put_back >= 1 AND not_before >= updated_at + interval '4 seconds' FROM submission WHERE subject='Access held'")" t
 expect 'a synchronization held while access ended' "$(mailbox "sync_claim IS NULL AND status='connected'")" t
 fixture background_resume
 access_policy current
@@ -83,6 +83,33 @@ soon
 until_relayed 'Access held' 60
 run_phase background_received held
 echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body and the synchronization at once'
+
+# The same for a synchronization while Authorization hangs: it ends with the last "yes", not with the open question. An account
+# that is given back is due again at once, so next_sync_at says when that was.
+for pause in .3 1.1 1.9; do
+    fixture background_stall
+    for _ in $(seq 1 100); do
+        sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.test' AND sync_claim IS NULL"
+        [ "$(mailbox 'sync_claim IS NOT NULL')" != t ] || break
+        sleep .2
+    done
+    # One that began before the server stalled would end by itself.
+    sleep 1
+    expect "the held synchronization before the hang ($pause)" "$(mailbox 'sync_claim IS NOT NULL')" t
+    sleep "$pause"
+    docker pause "$project-authorization" >/dev/null
+    at=$(clock)
+    access_policy grant
+    sleep 7
+    expect "a synchronization while Authorization hangs ($pause)" "$(mailbox "sync_claim IS NULL AND status='connected' AND extract(epoch FROM next_sync_at) - $at BETWEEN 0 AND 4.7")" t
+    echo "MEASURED hang after $pause s: the synchronization ended $(since "$(mailbox 'extract(epoch FROM next_sync_at)')" "$at") s after Authorization's last possible answer"
+    access_policy current
+    docker unpause "$project-authorization" >/dev/null
+    fixture background_resume
+    for _ in $(seq 1 60); do [ "$(mailbox "last_sync_at > to_timestamp($at)")" != t ] || break; sleep .5; done
+    expect "the synchronization after the hang ($pause)" "$(mailbox "last_sync_at > to_timestamp($at)")" t
+done
+echo 'PASS a synchronization held by a slow IMAP server ends in time even when access ends while Authorization hangs'
 
 for service in identity authorization; do
     run_phase background_sends "$service"
@@ -94,9 +121,10 @@ for service in identity authorization; do
     within "$sent" 5 "a message sent while $service does not answer"
     within "$(since "$(mailbox 'extract(epoch FROM last_sync_at)')" "$at")" 5 "a synchronization while $service does not answer"
     expect "a denial while $service does not answer" "$(member 'denied_at IS NULL')" t
+    run_phase background_health
     docker unpause "$project-$service" >/dev/null
     at=$(clock)
-    until_relayed "Access $service %" 60
+    until_relayed "Access $service %" 180
     echo "MEASURED $service: all messages sent $(since "$(last_body)" "$at") s after it returned"
     run_phase background_received "$service"
 done
@@ -116,6 +144,59 @@ within "$(since "$(clock)" "$(mailbox 'extract(epoch FROM last_sync_at)')")" 6 '
 expect 'members without access' "$(sql "SELECT count(*), count(x.denied_at), count(a.last_sync_at) FROM account a JOIN actor_access x USING (organization, actor) WHERE a.email='stranger@example.test'")" '150|150|0'
 sql "DELETE FROM actor_access x USING account a WHERE a.email='stranger@example.test' AND x.actor=a.actor; DELETE FROM account WHERE email='stranger@example.test'"
 echo 'PASS more than 100 members without access are all denied and do not hold up the others'
+
+# 200 members who may use Mail, all with older work: a synchronization that a member asks for comes first all the same, and a
+# message for a healthy server leaves although the 200 wait for a server whose places are all taken.
+run_phase background_crowd
+docker restart -t 1 "$project-identity" >/dev/null
+access_policy crowd
+crowd=$(fixture background_crowd_ids | tail -1)
+as_owner >/dev/null <<SQL
+BEGIN;
+INSERT INTO actor_access (organization, actor, authorized_at) SELECT 'org-first', actor, clock_timestamp() FROM unnest('$crowd'::uuid[]) actor;
+INSERT INTO account SELECT (jsonb_populate_record(a, jsonb_build_object('id', gen_random_uuid(), 'actor', c.actor, 'status', 'connected',
+    'email', 'crowd@example.test', 'next_sync_at', clock_timestamp() - interval '1 day', 'last_sync_at', NULL, 'sync_requested', false,
+    'sync_claim', NULL, 'sync_lease_until', NULL))).*
+    FROM account a, unnest('$crowd'::uuid[]) c(actor) WHERE a.email='access-send@example.test';
+UPDATE account SET sync_requested=true, next_sync_at=clock_timestamp() + interval '1 hour', last_sync_at=NULL WHERE email='access-sync@example.test';
+COMMIT;
+SQL
+for _ in $(seq 1 150); do [ "$(mailbox 'last_sync_at IS NOT NULL')" != t ] || break; sleep .2; done
+untouched=$(sql "SELECT count(*) FROM account WHERE email='crowd@example.test' AND status='connected' AND sync_claim IS NULL AND next_sync_at < clock_timestamp()")
+expect 'the synchronization that a member asked for beside 200 allowed members' "$(mailbox 'last_sync_at IS NOT NULL')" t
+[ "$untouched" -ge 120 ] || { echo "FAIL the synchronization that a member asked for came after $((200 - untouched)) others"; on_failure; exit 1; }
+sql "UPDATE account SET status='connected', next_sync_at=clock_timestamp() + interval '1 day', sync_requested=false WHERE email='crowd@example.test'"
+as_owner >/dev/null <<'SQL'
+INSERT INTO submission SELECT (jsonb_populate_record(s, jsonb_build_object('id', gen_random_uuid(), 'actor', c.actor, 'account_id', c.id, 'draft_id', NULL,
+    'subject', 'Crowd', 'status', CASE WHEN c.n <= 4 THEN 'sending' ELSE 'queued' END, 'phase', CASE WHEN c.n <= 4 THEN 'connecting' ELSE 'none' END,
+    'claim', CASE WHEN c.n <= 4 THEN gen_random_uuid() END, 'lease_until', CASE WHEN c.n <= 4 THEN clock_timestamp() + interval '1 hour' END,
+    'attempts', 0, 'error_code', NULL, 'not_before', clock_timestamp() - interval '1 hour'))).*
+    FROM submission s, (SELECT id, actor, row_number() OVER (ORDER BY id) AS n FROM account WHERE email='crowd@example.test') c WHERE s.subject='Access held';
+SQL
+run_phase background_healthy
+expect 'the messages for the server whose places are taken' "$(sql "SELECT count(*) FROM submission WHERE subject='Crowd' AND status='queued' AND attempts=0")" 196
+sql "DELETE FROM submission WHERE subject='Crowd'; DELETE FROM actor_access x USING account a WHERE a.email='crowd@example.test' AND x.actor=a.actor; DELETE FROM account WHERE email='crowd@example.test'"
+access_policy current
+echo "PASS with 200 allowed members waiting longer, a requested synchronization ran after at most $((200 - untouched)) others and a message for a healthy server was sent"
+
+# D-6: a day without access after a message was due. One message is an hour short of that.
+run_phase background_late
+access_policy grant
+for subject in 'Access late' 'Access almost'; do sql "UPDATE submission SET not_before=clock_timestamp() WHERE subject='$subject'"; done
+for _ in $(seq 1 60); do [ "$(member 'denied_at IS NOT NULL')" != t ] || break; sleep .5; done
+expect 'the denial before a day has passed' "$(member 'denied_at IS NOT NULL')" t
+sql "UPDATE actor_access SET denied_at=denied_at - interval '30 hours' WHERE actor='$alice';
+    UPDATE submission SET not_before=not_before - interval '25 hours' WHERE subject='Access late';
+    UPDATE submission SET not_before=not_before - interval '23 hours' WHERE subject='Access almost'"
+sleep 6
+late() { sql "SELECT status || ' ' || coalesce(error_code, '-') || ' ' || attempts FROM submission WHERE subject='$1'"; }
+expect 'a message that waited for more than a day without access' "$(late 'Access late')" 'failed ACCESS_PAUSED 0'
+expect 'a message that waited for less than a day without access' "$(late 'Access almost')" 'scheduled - 0'
+access_policy current
+soon
+until_relayed 'Access almost' 60
+run_phase background_late_choice
+echo 'PASS after a day without access a message is not sent late but returned to the member, who can send it once; a shorter wait ends with sending'
 
 run_phase background_remove
 docker rm -f "$project-replica" >/dev/null

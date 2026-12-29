@@ -163,7 +163,7 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
         }
         Ok(false) => {
             // A validly signed proof without permission withdraws background authority immediately.
-            sqlx::query("UPDATE actor_access SET denied_at=clock_timestamp() WHERE organization=$1 AND actor=$2")
+            sqlx::query("UPDATE actor_access SET denied_at=coalesce(denied_at, clock_timestamp()), checked_at=clock_timestamp() WHERE organization=$1 AND actor=$2")
                 .bind(&claims.organization_id).bind(claims.sub).execute(&app.db).await?;
             Err(DENIED)
         }
