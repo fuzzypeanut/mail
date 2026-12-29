@@ -89,8 +89,9 @@ itself. The agent's log says how many messages it put on hold.
 **The hold is of the transport's queue only.** Mail sends what its restored database lists as queued or scheduled, as
 soon as it runs and the time has come. That includes messages that were sent after the backup was taken: their recipients
 get them a second time. Mail has no switch that prevents this, and `engine-restored` does not list these messages.
-For a hosted account Mail sends only within 15 minutes after the member last used Mail, and a restored database has the
-time of the backup: such an account's messages may go only once the member uses Mail again.
+Mail sends for a member whose last allowed request, as the restored database has it, is less than 30 days old, and whose
+access the platform confirms. In a shared mailbox this must hold for the mailbox's owner and for the sender. Hosted accounts
+are no exception.
 
 With Mail running, in its container or with its configuration mounted:
 
