@@ -130,7 +130,8 @@
     "start-fg"
    ],
    "limits": {
-    "cpu_millis": 500,
+    "cpu_millis": 1000,
+    "cpu_reserved_millis": 500,
     "memory_mib": 256,
     "pids": 256
    },
@@ -219,6 +220,7 @@
    ],
    "limits": {
     "cpu_millis": 1000,
+    "cpu_reserved_millis": 1000,
     "memory_mib": 512,
     "pids": 512
    },
@@ -295,6 +297,7 @@
    ],
    "limits": {
     "cpu_millis": 1000,
+    "cpu_reserved_millis": 1000,
     "memory_mib": 1024,
     "pids": 256
    },
