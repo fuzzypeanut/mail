@@ -1,0 +1,10 @@
+emma@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000003
+liam@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000002
+noah@second.test::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001
+olivia@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001
+postmaster@example.test::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000004
+0a000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000001::userdb_user=olivia@example.test
+0a000000-0000-4000-8000-000000000002@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000002::userdb_user=liam@example.test
+0a000000-0000-4000-8000-000000000003@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000003::userdb_user=emma@example.test
+0a000000-0000-4000-8000-000000000004@mailbox.invalid::1000:1000::/srv/vmail/org-first/0a000000-0000-4000-8000-000000000004::userdb_user=postmaster@example.test
+0b000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001::userdb_user=noah@second.test

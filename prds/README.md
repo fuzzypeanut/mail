@@ -4,11 +4,11 @@ Product requirements for Mail. They were moved here from the [platform repositor
 
 ## Open
 
-- [0067 Mail: settings levels and blocked senders](Todo/0067-mail-settings-and-blocked-senders.md), after [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md)
+- [0099 Mail as the application messaging gateway](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0099-mail-plugin-routing.md) (proposed, for after 1.0.0). The PRD is in the platform repository, because it needs platform contracts. Mail's part is the routes, the delivery to applications, the sending capability and the administration page.
 
 ### Hosting engines (proposed)
 
-- [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. The owner approved the direction and its 18 decisions on 2026-12-23. Implementation has not started. The platform index entry and the other platform edits are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
+- [0093 Mail: two hosting engines behind one interface](Todo/0093-mail-hosting-engines.md). Engine A runs pinned Postfix, Dovecot CE and Rspamd containers that Mail configures. Engine B is the native roadmap below. The owner approved the direction and its 18 decisions on 2026-12-23. Order step 7 is built (the engine interface, its contract fixtures against a test double, and the no-engine default). Of order step 8, the engine image lock, its admission check and the Engine A deployment definitions exist (piece 8a), checked by parsing, and so does the configuration renderer for the three programs (piece 8b), checked against fixtures and the pinned programs' own checkers: nothing is deployed, nothing calls the renderer, and there is no agent or engine. Mail's own hosting state (tables and service layer, against the test double) is built as well; nothing calls it. Since 2026-12-25 the agent, the revision protocol and Mail's Engine A adapter exist (piece 8c) and run in the test harness on Compose: 9 of the 12 contract scenarios pass against the real engine, 2 are unsupported and 1 fails; the lease is not built and there is still no route. The platform index entry and the other platform edits are tracked in [platform issue 184](https://github.com/fuzzypeanut/fuzzypeanut/issues/184).
   - [Engine A licence review](0093-engine-a-licence-review.md): evidence for the 0093 licence gate from the three pinned images, with findings, the conditions to meet before an engine image is published, and the points still open for the owner. It approves nothing.
 - [0094 Mail: Engine B starts from Mailhold](Todo/0094-mail-engine-b-from-mailhold.md). The owner decided on 2026-12-25 to start Engine B from Mailhold, a Rust mail server of the owner's, instead of from an empty tree. The PRD records the audit of that source, the import plan and how the roadmap below changes. It changes no gate, and nothing is imported yet.
 
@@ -49,6 +49,7 @@ Product requirements for Mail. They were moved here from the [platform repositor
 - [0063 Mail: retrying a failed send keeps draft edits](Done/0063-mail-retry-preserves-drafts.md)
 - [0064 Mail: consistent send authority](Done/0064-mail-send-authority.md)
 - [0065 Mail: isolate slow deliveries](Done/0065-mail-delivery-isolation.md)
+- [0067 Mail: settings levels and blocked senders](Done/0067-mail-settings-and-blocked-senders.md)
 
 ## Conventions
 

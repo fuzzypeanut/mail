@@ -217,34 +217,60 @@
       "$ref": "#/components/responses/Error"
      },
      "409": {
-      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. This operation has no other conflict.",
+      "description": "LIMIT_CONFLICT: retentionDays is a new choice above the limit of the server or the organization. Exactly the settings v1 limit conflict with the permitted range; nothing is stored. The limits are checked in the transaction that stores the choice. HOSTED_ACCOUNT (PRD 0093): the account is the one of a mailbox hosted here, whose servers, user name and secret the member does not change; it has the Error shape, and nothing is stored. The two alternatives exclude each other by their code.",
       "content": {
        "application/json": {
         "schema": {
-         "type": "object",
-         "additionalProperties": false,
-         "required": [
-          "code",
-          "min",
-          "max"
-         ],
-         "properties": {
-          "code": {
-           "const": "LIMIT_CONFLICT"
+         "oneOf": [
+          {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "code",
+            "min",
+            "max"
+           ],
+           "properties": {
+            "code": {
+             "const": "LIMIT_CONFLICT"
+            },
+            "min": {
+             "type": [
+              "number",
+              "null"
+             ]
+            },
+            "max": {
+             "type": [
+              "number",
+              "null"
+             ]
+            }
+           }
           },
-          "min": {
-           "type": [
-            "number",
-            "null"
-           ]
-          },
-          "max": {
-           "type": [
-            "number",
-            "null"
-           ]
+          {
+           "type": "object",
+           "required": [
+            "code",
+            "message",
+            "requestId"
+           ],
+           "properties": {
+            "code": {
+             "enum": [
+              "HOSTED_ACCOUNT"
+             ]
+            },
+            "message": {
+             "type": "string"
+            },
+            "requestId": {
+             "type": "string",
+             "format": "uuid"
+            }
+           }
           }
-         }
+         ]
         }
        }
       }
@@ -1398,6 +1424,10 @@
              "minimum": 0,
              "maximum": 30,
              "description": "Absent while the member has made no choice"
+            },
+            "keyboardShortcuts": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
             }
            }
           },
@@ -1461,7 +1491,7 @@
    },
    "put": {
     "operationId": "writePreferences",
-    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction or undoSeconds also advances the revision of the personal settings. defaultAccount must be null or an account the member can use now (their own, one shared with the organization or one granted to them); any other value is refused with 400 INVALID_REQUEST, the same answer whether or not the account exists. The value that is already stored may be sent again unchanged",
+    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction, undoSeconds or keyboardShortcuts also advances the revision of the personal settings. defaultAccount must be null or an account the member can use now (their own, one shared with the organization or one granted to them); any other value is refused with 400 INVALID_REQUEST, the same answer whether or not the account exists. The value that is already stored may be sent again unchanged",
     "security": [
      {
       "platformDelegation": []
@@ -1506,6 +1536,10 @@
              "type": "integer",
              "minimum": 0,
              "maximum": 30,
+             "description": "Absent while the member has made no choice"
+            },
+            "keyboardShortcuts": {
+             "type": "boolean",
              "description": "Absent while the member has made no choice"
             }
            }
@@ -1593,6 +1627,10 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 30,
+          "description": "Absent while the member has made no choice"
+         },
+         "keyboardShortcuts": {
+          "type": "boolean",
           "description": "Absent while the member has made no choice"
          }
         }
@@ -2135,7 +2173,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and five values of the preferences document: notifications, mark as read, next message after an action, undo time and keyboard shortcuts. Those five are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -2184,6 +2222,9 @@
              "type": "integer",
              "minimum": 0,
              "maximum": 30
+            },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "type": "boolean"
             }
            },
            "additionalProperties": false
@@ -2309,6 +2350,16 @@
               "type": "null"
              }
             ]
+           },
+           "org.fuzzypeanut.mail.keyboard-shortcuts": {
+            "oneOf": [
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
            }
           }
          }
@@ -2329,7 +2380,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and five values of the preferences document: notifications, mark as read, next message after an action, undo time and keyboard shortcuts. Those five are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -2378,6 +2429,9 @@
              "type": "integer",
              "minimum": 0,
              "maximum": 30
+            },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "type": "boolean"
             }
            },
            "additionalProperties": false
@@ -2673,6 +2727,30 @@
               }
              ]
             },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
             "org.fuzzypeanut.mail.default-account": {
              "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended).",
              "oneOf": [
@@ -2745,6 +2823,7 @@
             "org.fuzzypeanut.mail.blocked-senders",
             "org.fuzzypeanut.mail.default-account",
             "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.keyboard-shortcuts",
             "org.fuzzypeanut.mail.mark-read",
             "org.fuzzypeanut.mail.notifications",
             "org.fuzzypeanut.mail.retention-days",
@@ -3859,6 +3938,30 @@
               }
              ]
             },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
             "org.fuzzypeanut.mail.default-account": {
              "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended). Access through a group is not known for another member and reads as null here.",
              "oneOf": [
@@ -3931,6 +4034,7 @@
             "org.fuzzypeanut.mail.blocked-senders",
             "org.fuzzypeanut.mail.default-account",
             "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.keyboard-shortcuts",
             "org.fuzzypeanut.mail.mark-read",
             "org.fuzzypeanut.mail.notifications",
             "org.fuzzypeanut.mail.retention-days",
@@ -3951,10 +4055,10 @@
     }
    }
   },
-  "/api/v1/plugins/org.fuzzypeanut.mail/settings/diagnosis/{member}/sender": {
+  "/api/v1/plugins/org.fuzzypeanut.mail/settings/diagnosis/{member}/test/{setting}": {
    "post": {
-    "operationId": "checkSenderForMember",
-    "summary": "PRD 0067 B-9, Mail's own route: where mail from a sender to one of the member's own mailboxes goes. Needs platform.settings.diagnose, checked like a diagnosis on every request and before the body is read; every refusal is the same. Names each matching blocked entry with its level and when it was added; if none matches, says whether the mailbox's rules move the message. It reads no message and returns no subject, recipient or message. 404 if the member owns no mailbox with that address in the delegated organization. Each authorized lookup, also that one, is audited without the mailbox or the sender, and the member can see it (settings/viewed).",
+    "operationId": "runDiagnosticTest",
+    "summary": "PRD 0067 B-9, the diagnostic test that the blocked senders declare (settings v1): where new mail from a sender to one of the member's own mailboxes goes. Needs platform.settings.diagnose, checked like a diagnosis on every request and before the body is read; every refusal is the same. Names each matching blocked entry with its level and when it was added; if none matches, says whether the mailbox's rules move the message, with the rule's name and the folder. It reads no message and returns no subject, recipient or message, and does not repeat what was asked. A mailbox the member does not own is an ordinary answer.",
     "security": [
      {
       "platformDelegation": []
@@ -3970,6 +4074,15 @@
        "format": "uuid",
        "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
       }
+     },
+     {
+      "name": "setting",
+      "in": "path",
+      "required": true,
+      "description": "The setting that declares the test. Any other is 404, after the permission check.",
+      "schema": {
+       "const": "org.fuzzypeanut.mail.blocked-senders"
+      }
      }
     ],
     "requestBody": {
@@ -3980,24 +4093,35 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-         "mailbox",
-         "sender"
+         "inputs"
         ],
         "properties": {
-         "mailbox": {
-          "type": "string",
-          "maxLength": 254,
-          "description": "The address of a mailbox that the member owns in the delegated organization"
-         },
-         "sender": {
-          "type": "string",
-          "maxLength": 320,
-          "description": "The address shown in From"
-         },
-         "senderName": {
-          "type": "string",
-          "maxLength": 200,
-          "description": "The sender's display name. Without it a rule on the sender's name can't be decided."
+         "inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "mailbox",
+           "sender"
+          ],
+          "properties": {
+           "mailbox": {
+            "type": "string",
+            "maxLength": 254,
+            "description": "The address of a mailbox that the member owns in the delegated organization",
+            "minLength": 1
+           },
+           "sender": {
+            "type": "string",
+            "maxLength": 320,
+            "description": "The address shown in From",
+            "minLength": 1
+           },
+           "sender-name": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "The sender's display name. Without it a rule on the sender's name can't be decided."
+           }
+          }
          }
         }
        }
@@ -4006,147 +4130,55 @@
     },
     "responses": {
      "200": {
-      "description": "The answer",
+      "description": "The answer, also when the member owns no such mailbox",
       "content": {
        "application/json": {
         "schema": {
          "type": "object",
          "additionalProperties": false,
          "required": [
-          "blocked",
-          "rules"
+          "result",
+          "details"
          ],
          "properties": {
-          "blocked": {
+          "result": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 500,
+           "description": "One line of plain text"
+          },
+          "details": {
            "type": "array",
-           "maxItems": 30000,
+           "maxItems": 100,
            "items": {
             "type": "object",
             "additionalProperties": false,
             "required": [
-             "entry",
-             "level",
-             "addedAt"
+             "text"
             ],
             "properties": {
-             "entry": {
-              "type": "string"
+             "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000,
+              "description": "One line of plain text"
              },
-             "level": {
+             "source": {
               "enum": [
                "server",
                "organization",
                "personal"
-              ]
+              ],
+              "description": "The level of a blocked entry"
              },
-             "addedAt": {
+             "since": {
               "type": "string",
-              "format": "date-time"
+              "format": "date-time",
+              "pattern": "Z$",
+              "description": "When the entry was added, in UTC"
              }
             }
            }
-          },
-          "rules": {
-           "oneOf": [
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked"
-             ],
-             "description": "A blocked sender: rules do not run on its mail.",
-             "properties": {
-              "checked": {
-               "const": false
-              }
-             }
-            },
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked",
-              "moves",
-              "rules",
-              "folder"
-             ],
-             "properties": {
-              "checked": {
-               "const": true
-              },
-              "moves": {
-               "const": "yes"
-              },
-              "rules": {
-               "type": "array",
-               "minItems": 1,
-               "maxItems": 100,
-               "items": {
-                "type": "string"
-               },
-               "description": "The name of the rule that moves the message. With several, one of them does, in this order, and each moves it to the same folder."
-              },
-              "folder": {
-               "type": [
-                "string",
-                "null"
-               ],
-               "description": "The folder's path on the mail server"
-              }
-             }
-            },
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked",
-              "moves"
-             ],
-             "properties": {
-              "checked": {
-               "const": true
-              },
-              "moves": {
-               "const": "no"
-              }
-             }
-            },
-            {
-             "type": "object",
-             "additionalProperties": false,
-             "required": [
-              "checked",
-              "moves",
-              "rule",
-              "missing"
-             ],
-             "properties": {
-              "checked": {
-               "const": true
-              },
-              "moves": {
-               "const": "unknown"
-              },
-              "rule": {
-               "type": "string",
-               "description": "The name of the first rule the answer depends on"
-              },
-              "missing": {
-               "type": "array",
-               "minItems": 1,
-               "uniqueItems": true,
-               "items": {
-                "enum": [
-                 "sender name",
-                 "sender address",
-                 "subject",
-                 "recipient"
-                ]
-               }
-              }
-             }
-            }
-           ]
           }
          }
         }
@@ -4213,6 +4245,844 @@
              }
             }
            }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted": {
+   "post": {
+    "operationId": "connectHostedAccount",
+    "summary": "Connect Mail's own client to a hosted mailbox, for the member the mailbox belongs to (PRD 0093)",
+    "description": "An administrator's request: Authorization is asked for the permission to manage the organization's mail hosting (provisionally the organization level of the settings permission), for this request, in addition to the route delegation. Mail issues the mailbox's credential, keeps it sealed in the member's account and tells the engine; the answer holds no secret. The account's identifier is the mailbox's. The servers are those of the operator-approved provider whose IMAP endpoint is where the engine serves the mailbox; without such a provider nothing is connected. A mailbox of another organization is not found, like one that does not exist. The account stops, with status disabled and a statusCode of HOSTED_MAILBOX_DISABLED, HOSTED_MAILBOX_REMOVED or HOSTED_CREDENTIAL_REVOKED, when the mailbox or its domain is disabled or removed or the credential is revoked.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Connected. state is active when the engine runs the revision with the credential, pending when it has acknowledged it and does not run it yet.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "account",
+          "member",
+          "revision",
+          "state"
+         ],
+         "properties": {
+          "account": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "member": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "state": {
+           "enum": [
+            "active",
+            "pending"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST, or DESTINATION_NOT_APPROVED: the operator's approved destinations hold no provider at the endpoint the engine serves the mailbox at. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST",
+            "DESTINATION_NOT_APPROVED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting. Being a member of Mail is not enough.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the answer is the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "HOSTED_MAILBOX_DISABLED: the mailbox or its domain is disabled. CONFLICT: the mailbox has a credential in use, the member has the most accounts allowed, or the member holds the address as another account. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTED_MAILBOX_DISABLED",
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "HOSTING_CHANGE_WAITS: an earlier change of the organization's hosting is not finished. Nothing was changed; ask again. MAIL_UNAVAILABLE: Mail, its database or the engine can not be reached.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_CHANGE_WAITS",
+            "MAIL_UNAVAILABLE"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted/disable": {
+   "post": {
+    "operationId": "disableHostedMailbox",
+    "summary": "Disable a hosted mailbox (PRD 0093)",
+    "description": "An administrator's request, admitted like connectHostedAccount: Authorization is asked for the permission to manage the organization's mail hosting, for this request, before the body is read. A mailbox of another organization is not found, like one that does not exist. Mail commits the change and stops the account of the mailbox in the same commit (status disabled, statusCode HOSTED_MAILBOX_DISABLED), then asks the engine to end the access. state is active only when the engine answered that sign-in is refused and no session is left; pending until then.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Done and recorded in the audit.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "mailbox",
+          "revision",
+          "state"
+         ],
+         "properties": {
+          "mailbox": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "state": {
+           "enum": [
+            "active",
+            "pending"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "CONFLICT: the mailbox is disabled already. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "HOSTING_CHANGE_WAITS: an earlier change of the organization's hosting is not finished. Nothing was changed; ask again. To end the access of the mailbox meanwhile, use revokeHostedCredential: it waits for no other change. MAIL_UNAVAILABLE: Mail, its database or the engine can not be reached.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_CHANGE_WAITS",
+            "MAIL_UNAVAILABLE"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted/restore": {
+   "post": {
+    "operationId": "restoreHostedMailbox",
+    "summary": "Restore a disabled hosted mailbox (PRD 0093)",
+    "description": "An administrator's request, admitted like connectHostedAccount: Authorization is asked for the permission to manage the organization's mail hosting, for this request, before the body is read. A mailbox of another organization is not found, like one that does not exist. The account of the mailbox synchronizes again by itself.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Done and recorded in the audit.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "mailbox",
+          "revision",
+          "state"
+         ],
+         "properties": {
+          "mailbox": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "state": {
+           "enum": [
+            "active",
+            "pending"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "CONFLICT: the mailbox is not disabled. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "HOSTING_CHANGE_WAITS: an earlier change of the organization's hosting is not finished. Nothing was changed; ask again. MAIL_UNAVAILABLE: Mail, its database or the engine can not be reached.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_CHANGE_WAITS",
+            "MAIL_UNAVAILABLE"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/accounts/hosted/revoke": {
+   "post": {
+    "operationId": "revokeHostedCredential",
+    "summary": "Revoke the credential of a hosted mailbox (PRD 0093)",
+    "description": "An administrator's request, admitted like connectHostedAccount: Authorization is asked for the permission to manage the organization's mail hosting, for this request, before the body is read. A mailbox of another organization is not found, like one that does not exist. Mail refuses the credential and stops the account of the mailbox (statusCode HOSTED_CREDENTIAL_REVOKED) from the commit of the revocation, whatever the engine answers. confirmed says whether the engine confirmed that sign-in is refused and no session is left; asking again asks the engine again. Connecting the mailbox again issues another credential.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Done and recorded in the audit.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "mailbox",
+          "revision",
+          "confirmed"
+         ],
+         "properties": {
+          "mailbox": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer",
+           "minimum": 1
+          },
+          "confirmed": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "INVALID_REQUEST.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "INVALID_REQUEST"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "ACCESS_DENIED: Authorization did not allow managing the organization's hosting.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "ACCESS_DENIED"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "HOSTING_NOT_ENABLED: no engine is selected, the default; the same for every mailbox. NOT_FOUND: no such mailbox in this organization.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "HOSTING_NOT_ENABLED",
+            "NOT_FOUND"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "CONFLICT: the mailbox has no credential whose revocation is not confirmed. Nothing is stored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "enum": [
+            "CONFLICT"
+           ]
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
           }
          }
         }

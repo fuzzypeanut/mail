@@ -162,6 +162,8 @@ export function transferError(error: unknown, name: string): string {
   if (code === 'TOO_LARGE' || status === 413) return `${name} is too large. Attachments are limited to 20 MB each and 25 MB per message.`
   if (code === 'SAVE_UNCONFIRMED') return `Mail could not confirm the save. ${name} may already be in Files; check the folder before saving again.`
   if (code === 'UNSUPPORTED_FORMAT' || status === 415) return `${name} cannot be exported in that format.`
+  // From the application that makes the copy. The text covers the reasons of each of them, as the one in Files does.
+  if (code === 'EXPORT_UNSUPPORTED') return `${name}: This item has content that a copy cannot keep. In a presentation, replace or delete pictures and backgrounds without an image. In a spreadsheet, discussions cannot be copied: open it, choose File > Make a copy, and attach that copy instead. You can also download the file in its application.`
   if (code === 'TOO_MANY_TRANSFERS') return 'Too many transfers are in progress. Try again in a moment.'
   if (code === 'CHECKSUM_MISMATCH') return `${name} did not arrive intact and was not kept. Try again.`
   if (code === 'NETWORK') return `The connection was interrupted while transferring ${name}. Try again.`

@@ -8,10 +8,11 @@
 //! keep downloaded content (rule limit) and new-mail notifications (rule override, with a lock). The personal choice of
 //! the last two stays where it always was: an account's retention period and the member's preferences.
 //!
-//! The personal route serves the settings that a generic editor can handle: blocked senders, and four values of the
-//! member's preferences document (notifications, mark as read, next message after an action, undo time). Those four are
+//! The personal route serves the settings that a generic editor can handle: blocked senders, and five values of the
+//! member's preferences document (notifications, mark as read, next message after an action, undo time, keyboard
+//! shortcuts). Those five are
 //! stored only in that document (`preferences::Own`); this route and the preferences route read and write the same row.
-//! The personal settings have one revision, which a change of any of the five advances, through either route. The
+//! The personal settings have one revision, which a change of any of the six advances, through either route. The
 //! document has its own revision, which any change of the document advances, through either route. So a stale write is
 //! refused on both. Settings that are private, a reference or kept for each account are not served here.
 
@@ -36,10 +37,11 @@ pub const DOMAINS: &str = "org.fuzzypeanut.mail.domains";
 pub const RETENTION: &str = "org.fuzzypeanut.mail.retention-days";
 /// New-mail notifications: all three levels, type boolean, rule override.
 pub const NOTIFICATIONS: &str = "org.fuzzypeanut.mail.notifications";
-/// Personal only, type boolean, boolean and number: values of the member's preferences document.
+/// Personal only, type boolean, boolean, number and boolean: values of the member's preferences document.
 pub const MARK_READ: &str = "org.fuzzypeanut.mail.mark-read";
 pub const ADVANCE: &str = "org.fuzzypeanut.mail.advance-after-action";
 pub const UNDO: &str = "org.fuzzypeanut.mail.undo-seconds";
+pub const SHORTCUTS: &str = "org.fuzzypeanut.mail.keyboard-shortcuts";
 /// Personal only and references to the member's own records, which are edited through Mail's API: the default account
 /// (type text, an account ID) and, for each account, its rules in their order (type list, rule IDs).
 pub const DEFAULT_ACCOUNT: &str = "org.fuzzypeanut.mail.default-account";
@@ -71,6 +73,7 @@ fn snapshot(revision: i64, blocked: Option<Vec<String>>, own: Own) -> Value {
     if let Some(value) = own.mark_read { values.insert(MARK_READ.into(), json!(value)); }
     if let Some(value) = own.advance_after_action { values.insert(ADVANCE.into(), json!(value)); }
     if let Some(value) = own.undo_seconds { values.insert(UNDO.into(), json!(value)); }
+    if let Some(value) = own.keyboard_shortcuts { values.insert(SHORTCUTS.into(), json!(value)); }
     json!({"revision": revision, "values": values})
 }
 
@@ -158,7 +161,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     // A personal write never needs a confirmation: only a higher level's conflicting limit does.
     if !(0..=MAX_REVISION).contains(&input.revision) || input.confirmation.is_some() || input.values.is_empty() { return Err(INVALID) }
-    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo) = (None, None, None, None, None);
+    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo, mut shortcuts) = (None, None, None, None, None, None);
     for (setting, value) in &input.values {
         match setting.as_str() {
             BLOCKED_SENDERS => blocked = Some(blocked_senders(value).ok_or(INVALID)?),
@@ -166,6 +169,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
             MARK_READ => mark_read = Some(flag(value).ok_or(INVALID)?),
             ADVANCE => advance = Some(flag(value).ok_or(INVALID)?),
             UNDO => undo = Some(seconds(value).ok_or(INVALID)?),
+            SHORTCUTS => shortcuts = Some(flag(value).ok_or(INVALID)?),
             // Not served here: a setting of the levels above only, one kept for each account (days to keep content,
             // rules), a reference (default account) or a private one (signatures, templates), and anything unknown.
             _ => return Err(INVALID),
@@ -205,7 +209,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     }
     sqlx::query("UPDATE personal_setting SET revision=$3, blocked_senders_set=coalesce($4, blocked_senders_set) WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).bind(next).bind(blocked.as_ref().map(Option::is_some)).execute(&mut *tx).await?;
-    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() {
+    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() || shortcuts.is_some() {
         if notifications.is_some() {
             // Both levels stay as they are until this write is complete: a lock can't appear beside it.
             let (server, own) = held(&mut tx, &who.organization).await?;
@@ -216,6 +220,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
         if let Some(value) = mark_read { own.mark_read = value }
         if let Some(value) = advance { own.advance_after_action = value }
         if let Some(value) = undo { own.undo_seconds = value }
+        if let Some(value) = shortcuts { own.keyboard_shortcuts = value }
         preferences::set_own(&mut tx, &who.organization, who.id, own).await?;
     }
     let response = personal_snapshot(&mut tx, &who.organization, who.id).await?;
@@ -241,7 +246,7 @@ pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply
 /// and, for a diagnosis, that the member belongs to the delegated organization, together and for this request only. It is
 /// asked on every request, also for a retry that would only repeat a stored answer, and its answer is never kept. Only an
 /// explicit allow continues: a denial, an error and an unavailable Authorization are all refusals. Nothing is logged.
-async fn permitted(app: &App, headers: &HeaderMap, permission: SettingsPermission, member: Option<Uuid>) -> Result<Actor, Fault> {
+pub(crate) async fn permitted(app: &App, headers: &HeaderMap, permission: SettingsPermission, member: Option<Uuid>) -> Result<Actor, Fault> {
     let token = crate::bearer(headers)?;
     let claims = crate::claimed(token)?;
     let check = SettingsPermissionCheck {
@@ -597,6 +602,7 @@ fn resolve(server: &Stored, organization: &Stored, member: &Member) -> Map<Strin
     values.insert(MARK_READ.into(), single(member.own.mark_read.map(Value::from)));
     values.insert(ADVANCE.into(), single(member.own.advance_after_action.map(Value::from)));
     values.insert(UNDO.into(), single(member.own.undo_seconds.map(Value::from)));
+    values.insert(SHORTCUTS.into(), single(member.own.keyboard_shortcuts.map(Value::from)));
     // References to the member's own records: which account, and for each account which rules in which order. The
     // records themselves are read through Mail's API by those who have access to them.
     values.insert(DEFAULT_ACCOUNT.into(), single(member.default_account.map(|id| json!(id.to_string()))));
@@ -721,35 +727,73 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     ok(json!({"values": diagnosed(&server, &organization, &target)}))
 }
 
-/// What an administrator enters to check a sender (PRD 0067, B-9).
+/// The body of a diagnostic test (settings v1, "Diagnostic tests").
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Lookup { mailbox: String, sender: String, #[serde(default)] sender_name: Option<String> }
+#[serde(deny_unknown_fields)]
+struct Test { inputs: Lookup }
+
+/// What an administrator enters to check a sender (PRD 0067, B-9): the inputs that the declaration names (`package.py`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Lookup { mailbox: String, sender: String, #[serde(default)] sender_name: Option<String> }
 
 /// The sender's address as entered, in lower case. A sender can write anything in From, so only the shape is checked:
 /// one line with a local part and a domain, and no white space.
 fn sender_address(value: &str) -> Option<String> {
     let value = value.trim();
     let (local, host) = value.rsplit_once('@')?;
-    (value.len() <= MAX_ENTRY && !local.is_empty() && !host.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control()))
+    (value.chars().count() <= MAX_ENTRY && !local.is_empty() && !host.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control()))
         .then(|| value.to_lowercase())
 }
 
 /// The sender's display name if one was entered: an empty one counts as not entered, so the check can't tell (B-9).
 fn sender_name(value: Option<&str>) -> Option<Option<String>> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else { return Some(None) };
-    crate::mime::header_safe(value, 200).then(|| Some(value.to_owned()))
+    (value.chars().count() <= 200 && !value.chars().any(char::is_control)).then(|| Some(value.to_owned()))
 }
 
-/// The answer to the check of a sender: each blocked entry that matches, with its level and when it was added, and
-/// whether the member's rules move the message. Rules don't run on a blocked sender (B-2), which `checked` says.
-fn looked_up(blocked: &[(blocking::Level, String, chrono::DateTime<chrono::Utc>)], rules: Option<Value>) -> Value {
-    let blocked: Vec<Value> = blocked.iter().map(|(level, entry, added)| json!({"entry": entry, "level": level.name(), "addedAt": added})).collect();
-    let rules = match rules {
-        Some(Value::Object(mut answer)) => { answer.insert("checked".into(), json!(true)); Value::Object(answer) }
-        _ => json!({"checked": false}),
+/// The most details in the answer of a diagnostic test (settings v1).
+const DETAILS: usize = 100;
+
+/// A name that the member or the mail server chose, as part of one line of plain text.
+fn plain(value: &str) -> String {
+    let line: String = value.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
+    if line.chars().count() <= 400 { line } else { line.chars().take(400).chain(['…']).collect() }
+}
+
+/// The answer to the check of a sender, in the shape of settings v1: one sentence, and details. If the sender is blocked,
+/// each entry that matches, with its level and when it was added; rules don't run on such mail (B-2). Otherwise whether
+/// the member's rules move the message, which `rules::check` decided.
+fn test_answer(blocked: &[(blocking::Level, String, Option<chrono::DateTime<chrono::Utc>>)], rules: Option<&Value>) -> Value {
+    if !blocked.is_empty() {
+        // The last two places are for the note about the rules and the number of entries that did not fit.
+        let shown = if blocked.len() < DETAILS { blocked.len() } else { DETAILS - 2 };
+        let mut details: Vec<Value> = blocked[..shown].iter()
+            .map(|(level, entry, added)| {
+                let mut detail = json!({"text": format!("Blocked entry: {}", plain(entry)), "source": level.name()});
+                if let Some(added) = added { detail["since"] = json!(added) }
+                detail
+            }).collect();
+        if shown < blocked.len() { details.push(json!({"text": format!("{} more entries match.", blocked.len() - shown)})) }
+        details.push(json!({"text": "The member's rules do not run on mail from a blocked sender."}));
+        return json!({"result": "This sender is blocked: new mail is moved to Junk when it arrives. It is not refused.", "details": details});
+    }
+    let text = |value: &Value| plain(value.as_str().unwrap_or_default());
+    let names = |value: &Value| value.as_array().map(|all| all.iter().map(text).collect::<Vec<_>>()).unwrap_or_default();
+    let (result, details) = match rules.map(|answer| (answer["moves"].as_str(), answer)) {
+        Some((Some("yes"), answer)) => {
+            let folder = answer["folder"].as_str().map_or_else(|| "another folder".into(), |path| format!("the folder “{}”", plain(path)));
+            let rules = names(&answer["rules"]);
+            let each = |rule: &String| if rules.len() == 1 { format!("The rule “{rule}” moves it to {folder}.") }
+                else { format!("The rule “{rule}” is one of those that can move it to {folder}.") };
+            ("No blocked sender matches, and the member's rules move the message.", rules.iter().map(each).collect())
+        }
+        Some((Some("no"), _)) => ("No blocked sender matches, and the member's rules do not move the message.", Vec::new()),
+        Some((Some("unknown"), answer)) => ("No blocked sender matches. Whether the member's rules move the message can't be told from what was entered.",
+            vec![format!("It depends on the rule “{}” and on the {}.", text(&answer["rule"]), names(&answer["missing"]).join(" and the "))]),
+        _ => ("No blocked sender matches. The member's rules were not checked.", Vec::new()),
     };
-    json!({"blocked": blocked, "rules": rules})
+    json!({"result": result, "details": details.into_iter().map(|text| json!({"text": text})).collect::<Vec<_>>()})
 }
 
 /// "Where did the message from this sender go?" (PRD 0067, B-9), for an administrator with the diagnosis permission. The
@@ -761,16 +805,22 @@ fn looked_up(blocked: &[(blocking::Level, String, chrono::DateTime<chrono::Utc>)
 ///   including the request body. Every refusal is the same.
 /// - The decision is made with the code of live mail: `blocking::levels_in` and `Lists::blocking` for the lists, so the
 ///   server's and the organization's count only for a mailbox in the mail domains, and `rules::moves` for the rules.
+/// - The answer is plain text in the shape of the platform's settings v1 (`test_answer`). It does not repeat what was asked.
+/// - Once the input is accepted, nothing that is stored about the member decides on a refusal: a refusal reaches the
+///   administrator without a record in the platform's Audit (settings v1). An unknown mailbox, an entry without a time and
+///   rules that can't be read are ordinary answers. What remains is a database that does not answer.
 /// - It reads the member's account row, the settings and the account's rules and folders. It never reads a message, a
 ///   subject, a recipient or a list of messages, and the answer holds none.
 /// - Only a mailbox the member owns in this organization: there the member's own list and rules apply. A mailbox that
 ///   someone shares with the member belongs to its owner, who is the member to check.
 /// - Each authorized lookup is audited with the member it looked at (B-10), without the mailbox or the sender, in the
-///   transaction that reads; one for a mailbox the member does not have is recorded as such and answered `404`.
-pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Path(member): Path<String>, bytes: Bytes) -> Reply {
+///   transaction that reads; one for a mailbox the member does not have is recorded as such, and the answer says so.
+pub async fn test(State(app): State<Arc<App>>, headers: HeaderMap, Path((member, setting)): Path<(String, String)>, bytes: Bytes) -> Reply {
     let member = request_id(&member).ok_or(INVALID)?;
     let who = permitted(&app, &headers, SettingsPermission::Diagnose, Some(member)).await?;
-    let input: Lookup = body(&headers, &bytes)?;
+    // The one setting that declares a test.
+    if setting != BLOCKED_SENDERS { return Err(crate::MISSING) }
+    let Test { inputs: input } = body(&headers, &bytes)?;
     // A mailbox address is stored as the accounts route normalizes it.
     let mailbox = input.mailbox.trim().to_ascii_lowercase();
     if !crate::mime::valid_address(&mailbox) { return Err(INVALID) }
@@ -783,7 +833,8 @@ pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Path(member
     let Some(account) = account else {
         audit(&mut *tx, &who, LOOKED_UP, Some(member), "no-mailbox").await?;
         tx.commit().await?;
-        return Err(crate::MISSING);
+        return ok(json!({"result": "The member owns no mailbox with this address.",
+            "details": [{"text": "A mailbox that is shared with the member is checked for its owner."}]}));
     };
     let lists = blocking::Lists::from_levels(blocking::levels_in(&mut tx, &who.organization, member, &mailbox).await?);
     let found = lists.blocking([sender.as_str()]);
@@ -791,10 +842,7 @@ pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Path(member
     let rules = if found.is_empty() { Some(crate::rules::check(&mut tx, account, &sender, name.as_deref()).await?) } else { None };
     audit(&mut *tx, &who, LOOKED_UP, Some(member), "success").await?;
     tx.commit().await?;
-    // Every entry that blocks has a row with its time, read in the same view. If one had none, the answer would say
-    // "not blocked" for a sender that is: refuse instead.
-    if blocked.len() != found.len() { return Err(UNAVAILABLE) }
-    ok(looked_up(&blocked, rules))
+    ok(test_answer(&blocked, rules.as_ref()))
 }
 
 /// The audit actions that record an administrator looking at a member's settings: a diagnosis and a check of a sender.
@@ -829,7 +877,7 @@ mod tests {
 
     /// B-9: what is accepted as a sender and a name, and the shape of the answer.
     #[test]
-    fn a_lookup_takes_an_address_and_an_optional_name_and_answers_with_entries_or_rules() {
+    fn a_lookup_takes_an_address_and_an_optional_name() {
         assert_eq!(sender_address(" Alice@Example.TEST ").as_deref(), Some("alice@example.test"));
         assert_eq!(sender_address("a@bücher.example").as_deref(), Some("a@bücher.example"));
         let long = format!("{}@example.test", "a".repeat(320));
@@ -841,10 +889,43 @@ mod tests {
         assert_eq!(sender_name(Some(" Alice ")), Some(Some("Alice".to_owned())));
         assert_eq!(sender_name(Some("Alice\nBcc: x")), None);
         assert_eq!(sender_name(Some(&"a".repeat(201))), None);
-        let at = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
-        assert_eq!(looked_up(&[(blocking::Level::Server, "spammer.test".into(), at)], None),
-            json!({"blocked": [{"entry": "spammer.test", "level": "server", "addedAt": "2026-12-24T10:00:00Z"}], "rules": {"checked": false}}));
-        assert_eq!(looked_up(&[], Some(json!({"moves": "no"}))), json!({"blocked": [], "rules": {"checked": true, "moves": "no"}}));
+        // The declared lengths count characters, not bytes.
+        assert_eq!(sender_name(Some(&"é".repeat(200))), Some(Some("é".repeat(200))));
+        assert!(sender_address(&format!("{}@b.test", "é".repeat(313))).is_some());
+    }
+
+    #[test]
+    fn a_check_of_a_sender_answers_in_bounded_lines_of_plain_text() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00.123Z").unwrap().with_timezone(&chrono::Utc);
+        let entry = |level, name: &str| (level, name.to_owned(), Some(at));
+        let not_run = json!({"text": "The member's rules do not run on mail from a blocked sender."});
+        let blocked = test_answer(&[entry(blocking::Level::Server, "spammer.test"), entry(blocking::Level::Personal, "a@spammer.test")], None);
+        assert_eq!(blocked, json!({"result": "This sender is blocked: new mail is moved to Junk when it arrives. It is not refused.", "details": [
+            {"text": "Blocked entry: spammer.test", "source": "server", "since": "2026-12-24T10:00:00.123Z"},
+            {"text": "Blocked entry: a@spammer.test", "source": "personal", "since": "2026-12-24T10:00:00.123Z"}, not_run]}));
+        // Neither an entry without a time nor rules that can't be read is a refusal.
+        assert_eq!(test_answer(&[(blocking::Level::Personal, "a.test".into(), None)], None)["details"][0], json!({"text": "Blocked entry: a.test", "source": "personal"}));
+        let of = |rules: Value| test_answer(&[], Some(&rules));
+        assert_eq!(of(json!({"moves": "unreadable"})), json!({"result": "No blocked sender matches. The member's rules were not checked.", "details": []}));
+        assert_eq!(of(json!({"moves": "no"})), json!({"result": "No blocked sender matches, and the member's rules do not move the message.", "details": []}));
+        assert_eq!(of(json!({"moves": "yes", "rules": ["A"], "folder": "Work"}))["details"], json!([{"text": "The rule “A” moves it to the folder “Work”."}]));
+        assert_eq!(of(json!({"moves": "yes", "rules": ["A", "B"], "folder": null}))["details"], json!([
+            {"text": "The rule “A” is one of those that can move it to another folder."}, {"text": "The rule “B” is one of those that can move it to another folder."}]));
+        assert_eq!(of(json!({"moves": "unknown", "rule": "A", "missing": ["recipient", "subject"]}))["details"],
+            json!([{"text": "It depends on the rule “A” and on the recipient and the subject."}]));
+        // At most 100 details, each one line of at most 1,000 characters, whatever the lists and the folders hold.
+        for (count, details) in [(99, 100), (100, 100), (380, 100)] {
+            let many: Vec<_> = (0..count).map(|n| entry(blocking::Level::Organization, &format!("d{n}.test"))).collect();
+            let answer = test_answer(&many, None);
+            let listed = answer["details"].as_array().unwrap();
+            assert_eq!((listed.len(), &listed[listed.len() - 1]), (details, &not_run));
+            assert_eq!(listed.iter().filter(|detail| detail.get("source").is_some()).count(), if count == 99 { 99 } else { 98 });
+            if count == 380 { assert_eq!(listed[98], json!({"text": "282 more entries match."})) }
+        }
+        let long = of(json!({"moves": "yes", "rules": vec!["é".repeat(80); 100], "folder": format!("a\nb\u{2028}c{}", "é".repeat(5000))}));
+        let long = long["details"].as_array().unwrap();
+        assert!(long.len() == 100 && long.iter().all(|detail| detail["text"].as_str()
+            .is_some_and(|text| text.chars().count() <= 1000 && text.contains("a b c") && !text.chars().any(char::is_control))));
     }
 
     #[test]
@@ -922,14 +1003,15 @@ mod tests {
 
     #[test]
     fn personal_snapshot_and_effective_values_of_the_preferences() {
-        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), notifications: Some(true) };
+        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), keyboard_shortcuts: Some(false), notifications: Some(true) };
         assert_eq!(snapshot(3, None, Own::default()), json!({"revision": 3, "values": {}}));
         assert_eq!(snapshot(4, Some(vec!["a@b.test".into()]), own), json!({"revision": 4, "values": {BLOCKED_SENDERS: ["a@b.test"],
-            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5}}));
+            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5, SHORTCUTS: false}}));
         let values = resolve(&Stored::default(), &Stored::default(), &Member { own, notifications: own.notifications, ..Member::default() });
         assert_eq!(values[MARK_READ], json!({"value": false, "source": "personal"}));
         assert_eq!(values[ADVANCE], json!(null));
         assert_eq!(values[UNDO], json!({"value": 5, "source": "personal"}));
+        assert_eq!(values[SHORTCUTS], json!({"value": false, "source": "personal"}));
         assert_eq!(values[NOTIFICATIONS]["source"], json!("personal"));
     }
 
@@ -1051,7 +1133,7 @@ mod tests {
         let values = diagnosed(&Stored::default(), &Stored::default(), &who);
         assert_eq!(values[SIGNATURES], json!({"private": true, "set": true}));
         assert_eq!(values[TEMPLATES], json!({"private": true, "set": false}));
-        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
+        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, SHORTCUTS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
         // A reference is a value of the declared type with its source, and rules are listed for each account.
         who.default_account = Some(Uuid::nil());
         who.rules.insert(Uuid::nil(), vec!["rule-1".into(), "rule-2".into()]);

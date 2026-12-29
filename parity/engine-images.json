@@ -1,0 +1,68 @@
+{
+ "schema": 1,
+ "prd": "0093",
+ "requirement": "E-34",
+ "engine": "A",
+ "statement": "The only source of Engine A image references (PRD 0093, engine image lock). A published entry is deployed by its repository and the digest of the image manifest for the processor type, never by a tag. baseline_index is the digest parity/baseline.json pins, under which the registry lists that manifest. A test-built entry has fixed build inputs and no digest: it is deployed only in a test, by the digest in that run's image record. Postfix stays test-built until the licence review passes (owner decision 2). The entry agent is not a workload: it is FuzzyPeanut's own program, one static binary built by one stage of this repository's Dockerfile from the source files listed with their hashes, installed beside each program and admitted only as that install step; it is test-built, and provisional (order step 8, 8c). No release may carry Engine A while any entry is test-built or the review is not approved. tools/engine/images.py checks this file against parity/baseline.json, parity/engine-licences and the agent's source files. It approves nothing.",
+ "platforms": [
+  "linux/amd64"
+ ],
+ "licence_review": {
+  "record": "prds/0093-engine-a-licence-review.md",
+  "approved": false,
+  "approval": null
+ },
+ "images": {
+  "postfix": {
+   "state": "test-built",
+   "version": "3.11.8",
+   "build": {
+    "base_image": "debian@sha256:519babd7eb8bea95d110bfcd2c322c1a4ddb453dcba0aec454073917eec5d28a",
+    "apt_snapshot": "http://snapshot.debian.org/archive/debian/20261222T000000Z/",
+    "build_file": "tools/parity/postfix.Dockerfile",
+    "build_file_sha256": "e0b7d2458248ecd21cf2646cfc524f4c9b20e9f5ca1355f2720101040dc4664a",
+    "package_hashes": "tools/parity/postfix-debs.sha256",
+    "package_hashes_sha256": "d5a40cefcab3955046185d9bfcb18d4bc6589c1b0c5ff9daaacc19a66720019e",
+    "inputs_sha256": "2c0c23d5a804f1c0266a88c934cec81d5a1bd7575847035cd37af8288cef95db"
+   }
+  },
+  "dovecot": {
+   "state": "published",
+   "version": "2.4.5",
+   "pigeonhole_version": "2.4.5",
+   "repository": "docker.io/dovecot/dovecot",
+   "baseline_index": "sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd",
+   "manifests": {
+    "linux/amd64": "sha256:6ab8facad1b795b11f429b8b73d8f15d3a44e58df397e76948846e2885065201"
+   }
+  },
+  "rspamd": {
+   "state": "published",
+   "version": "4.3.4",
+   "repository": "docker.io/rspamd/rspamd",
+   "baseline_index": "sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8",
+   "manifests": {
+    "linux/amd64": "sha256:4ba41c2d0f8534945f8c49bd5dc297cd751ec18959892294b38a5015fb995eeb"
+   }
+  },
+  "agent": {
+   "state": "test-built",
+   "first_party": true,
+   "build": {
+    "build_file": "Dockerfile",
+    "target": "engine-a-agent",
+    "sources": {
+     "Cargo.toml": "e21164f805ccc615e3e3dfd9e31b6423df3c0fe0b55d23b3291af63357bb0362",
+     "Cargo.lock": "0fc6c4a02152aea82d70f00feb35812e09ca682244457b2560d00cb61cece421",
+     "Dockerfile": "79b6ea5ce24c96ad6b2f55196dcc84c975d53bb02c15c61f5640d365cdde61ff",
+     "src/bin/fp-mail-engine-agent.rs": "5d214f65561c97f5bfc73be0c2b21dbdb510b5261976ca1453333c88b6df7d09",
+     "src/engine/a/agent/main.rs": "3a7345a1ac387afe1a43e87f6861094637fbb746b081b390d64538acc4da5c00",
+     "src/engine/a/agent/copy.rs": "977febac651a9d586da2e98077010381206cc70d9beb72b9aef29d936d20f5b7",
+     "src/engine/a/agent/queue.rs": "557de7b42950ec512a1ef692138fd5861a1ca6b4a7cb38d3be7750021cc03751",
+     "src/engine/a/wire.rs": "1e48d11137a1b5fb8111444e784cc41ca702784c3378ffed06eb2aea786c5a1e"
+    },
+    "inputs_sha256": "5aec43ad69c65a8f048f8809d76380008c4173ab81d36dbf8c6502fd69d2c3de"
+   }
+  }
+ }
+}

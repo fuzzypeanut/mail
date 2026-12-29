@@ -14,17 +14,32 @@ python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404
 greenmail=greenmail/standalone@sha256:d556b8c7df01ba04a0e0f67dacab2c5f75a61207a51774e0654c179b83a671e1
 dovecot=dovecot/dovecot@sha256:3fe299453447826694a42f7bb04b8ea12bc36bbc353fac154df05a0e7d6eaf48
 authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or run bash tests/compat.sh}
+# FP_TEST_MAIL_UNIT_IMAGE: the Dockerfile's test target, for the tests that need this PostgreSQL. The service suite only.
 mail=${FP_TEST_MAIL_IMAGE:?Set FP_TEST_MAIL_IMAGE, or run bash tests/compat.sh}
 phases=${FP_TEST_PHASES:-all}
+# The provider the suite runs against: greenmail (default), or engine-a, the pinned Postfix, Dovecot and Rspamd of PRD 0093
+# with hosted mailboxes (E-11; bash tests/compat.sh pinned hosted). FP_TEST_RENDERER is then Mail's unit-test binary.
+provider=${FP_TEST_PROVIDER:-greenmail}
+case "$provider/${FP_TEST_SUITE:-api}" in greenmail/*) ;; engine-a/api) : "${FP_TEST_RENDERER:?Set FP_TEST_RENDERER, or run bash tests/compat.sh pinned hosted}" ;;
+    *) echo "FAIL no suite ${FP_TEST_SUITE:-api} with the provider $provider" >&2; exit 2 ;; esac
 tests="$PWD/tests"
 network="${project}_postgres"
-compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
+# FP_TEST_SUBNET: the addresses of the suite's network, for a machine whose default pools are used up.
+subnet=()
+if [ -n "${FP_TEST_SUBNET:-}" ]; then
+    printf '{"networks": {"postgres": {"ipam": {"config": [{"subnet": "%s"}]}}}}\n' "$FP_TEST_SUBNET" >"$root/subnet.yaml"
+    subnet=(-f "$root/subnet.yaml")
+fi
+compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "${subnet[@]}" "$@"; }
+engine() { ENGINE_A_ID="mail-engine-a-test-suite${project##*-}" ENGINE_A_STATE="$root/engine/state" ENGINE_A_REVISION="$root/engine/rendered" \
+    ENGINE_A_SENDERS="$PWD/tests/engine-a/suite-senders.txt" ENGINE_A_TLS="$root/engine/tls" bash tests/engine-a/harness.sh "$@"; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_mail_r -d "${1:-fp_mail}" -v ON_ERROR_STOP=1' sh "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_mail_m -d fp_mail -v ON_ERROR_STOP=1'; }
 # Authorization's own database, as its migration role: only to make its policy unreadable for a while (PRD 0067).
 as_authority() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/first-migration)" psql -X -Atq -U fp_authorization_migration -d fp_authorization -v ON_ERROR_STOP=1'; }
 cleanup() {
     docker rm -f "$project-browser" "$project-mail" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
+    if [ -d "$root/engine/state" ]; then engine down || true; fi
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -35,10 +50,12 @@ docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/dep
 # Server certificates for the test mail server and relay, signed by the disposable fixture CA.
 docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" -ec '
     umask 077; mkdir -p /fixtures/mailserver
-    for name in mail relay dovecot identity; do
+    for name in mail relay dovecot identity engine; do
         openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout /fixtures/mailserver/$name.key -out /fixtures/mailserver/$name.csr 2>/dev/null
         # The relay answers to three names, which Mail treats as three SMTP hosts.
         printf "subjectAltName=DNS:%s,DNS:%s2,DNS:%s3\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" "$name" "$name" "$name" > /fixtures/mailserver/$name.ext
+        # The store and the transport of Engine A: Mail reaches the store by the name mail.
+        [ $name != engine ] || sed -i "1s/.*/subjectAltName=DNS:mail,DNS:dovecot,DNS:postfix/" /fixtures/mailserver/$name.ext
         openssl x509 -req -in /fixtures/mailserver/$name.csr -CA /fixtures/ca/cert -CAkey /fixtures/ca/key -CAcreateserial -days 2 \
             -extfile /fixtures/mailserver/$name.ext -out /fixtures/mailserver/$name.crt 2>/dev/null
     done
@@ -49,7 +66,7 @@ docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" 
     openssl rand 32 > /fixtures/client/mail-credential.key; chown 999:999 /fixtures/client/mail-credential.key'
 fixture() {
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$root/mailserver:/mailserver:ro" \
-        -v "$tests:/tests:ro" -e FP_PROJECT="$project" "$python" python -B /tests/mail.py "$@"
+        -v "$tests:/tests:ro" -e FP_PROJECT="$project" -e FP_TEST_PROVIDER="$provider" "$python" python -B /tests/mail.py "$@"
 }
 compose up -d --wait postgres
 fixture prepare
@@ -89,7 +106,25 @@ start_server() {
             -Dgreenmail.tls.keystore.file=/certs/mail.p12 -Dgreenmail.tls.keystore.password=fixture-keystore -Dgreenmail.api.hostname=0.0.0.0" \
         "$greenmail" >/dev/null
 }
-start_server
+# Engine A instead: tests/engine-a/provider.py stands at the same name and ports, on this network and on the engine's,
+# where it has the address the revision names for Mail's own client. Pausing it takes the provider away, as with GreenMail.
+start_engine() {
+    mkdir -p "$root/engine/state" "$root/engine/tls" "$root/engine/work"
+    cp "$root/mailserver/engine.crt" "$root/engine/tls/cert.pem"
+    cp "$root/mailserver/engine.key" "$root/engine/tls/key.pem"
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v "$tests/engine-a:/harness:ro" -v "$FP_TEST_RENDERER:/renderer:ro" -v "$root/engine:/engine" \
+        "$python" python -I -B /harness/provider.py start /engine/settings.json /engine/rendered
+    engine up
+    # shellcheck disable=SC1091
+    . "$root/engine/state/plan.env"
+    docker create --name "$project-server" --network "$network" --network-alias mail --network-alias imposter --user "$(id -u):$(id -g)" \
+        --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+        -v "$tests/engine-a:/harness:ro" -v "$FP_TEST_RENDERER:/renderer:ro" -v "$root/engine:/engine" -v "$root/engine/state/secrets:/keys:ro" -v "$root/mailserver:/certs:ro" \
+        "$python" python -I -B /harness/provider.py serve /keys /engine/settings.json /engine/work "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT" "$PLAN_IMAPS_PORT" >/dev/null
+    docker network connect --ip 192.0.2.40 "mail-engine-a-test-suite${project##*-}_engine" "$project-server"
+    docker start "$project-server" >/dev/null
+}
+if [ "$provider" = engine-a ]; then start_engine; else start_server; fi
 docker run -d --name "$project-relay" --network "$network" --network-alias relay --network-alias relay2 --network-alias relay3 --user 999:999 \
     -v "$root/mailserver:/certs:ro" -v "$tests:/tests:ro" "$python" python -B /tests/relay.py >/dev/null
 docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/mail-migration "$mail" migrate
@@ -105,6 +140,9 @@ start_mail() {
         -v "$root/client/mail-destinations.json:/run/fp/application/egress/mail-destinations.json:ro" "$mail" >/dev/null
 }
 start_mail
+# PRD 0093 E-1: no engine is selected here, as in every deployment so far. The stack then holds no engine workload and
+# Mail opens no mail listener.
+bash tests/engine-none.sh check "$project" "$network" "$mail"
 # What the worker, the database and the relay were doing. Synthetic data only.
 state_on_failure() {
     as_owner <<'SQL' || true
@@ -118,7 +156,8 @@ SQL
     docker logs --tail 5 "$project-relay" 2>&1 || true
     fixture relay_state || true
 }
-on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true; }
+on_failure() { state_on_failure; docker logs --tail 80 "$project-mail" 2>&1 || true; docker logs "$project-server" 2>&1 | grep -v "^\s*at \|^Caused\|^Exception\|\.\.\. [0-9]* more" | tail -15 || true
+    [ "$provider" != engine-a ] || engine logs 200 || true; }
 run_phase() { fixture "$1" || { on_failure; exit 1; }; }
 
 # Browser runs: a fixture host mounts the built module under the Shell CSP and Chromium drives it.
@@ -193,6 +232,45 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     echo 'PASS Mail browser verification'
     exit 0
 fi
+# PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
+# double as the engine; and migrations 0016 to 0020 over the schema before them, as the migration role in a schema of its own.
+# The image is the Dockerfile's test target, which holds the compiled tests.
+hosting_tests() {
+    docker run --rm --network "$network" -v "$root/client:/fixture:ro" -v "$root/dovecot-exchange:/exchange" -e FP_MAIL_TEST_BUNDLE=/fixture \
+        -e FP_MAIL_TEST_MIGRATION_URL_FILE=/fixture/mail-migration -e FP_MAIL_TEST_DOVECOT_EXCHANGE=/exchange \
+        "${FP_TEST_MAIL_UNIT_IMAGE:?Set FP_TEST_MAIL_UNIT_IMAGE, or run bash tests/compat.sh}" \
+        sh -ec 'CC=musl-gcc cargo test --target "$(uname -m)-unknown-linux-musl" --locked --offline --release "$@"' sh "$@" 2>&1
+}
+# hosting_ran COUNT TEST-ARGUMENTS: the tests pass, and as many as expected ran.
+hosting_ran() {
+    local expected=$1 output
+    shift
+    output=$(hosting_tests "$@") || { echo "$output" | tail -60; echo 'FAIL the hosting state tests (PRD 0093)'; exit 1; }
+    grep -q "^test result: ok. $expected passed; 0 failed; 0 ignored" <<<"$output" || { echo "$output" | tail -20; echo "FAIL the hosting state tests did not all run: $*"; exit 1; }
+}
+mkdir "$root/dovecot-exchange"
+chmod 0777 "$root/dovecot-exchange"
+# The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
+# accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
+docker stop "$project-mail" >/dev/null
+hosting_ran 49 hosting -- --ignored --skip pinned_dovecot --skip over_http
+# The hash Mail keeps of a credential is one the pinned Dovecot of Engine A checks: Dovecot verifies a hash the layer
+# made, and the layer verifies one Dovecot made. Dovecot runs with no network. Synthetic secrets only.
+engine_dovecot=dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
+grep -qF "\"image\": \"$engine_dovecot\"" parity/baseline.json || { echo 'FAIL the Dovecot image here is not the one pinned in parity/baseline.json'; exit 1; }
+hosting_ran 1 hosting::tests::pinned_dovecot_is_given_a_hash_of_this_layer -- --ignored --exact
+docker run --rm --network none --entrypoint /bin/sh -v "$root/dovecot-exchange:/exchange" -v "$tests/hosting-dovecot.sh:/hosting-dovecot.sh:ro" \
+    "$engine_dovecot" /hosting-dovecot.sh
+hosting_ran 1 hosting::tests::pinned_dovecot_wrote_a_hash_that_this_layer_accepts -- --ignored --exact
+docker start "$project-mail" >/dev/null
+run_phase answering
+echo "PASS PRD 0093: the pinned Dovecot ($engine_dovecot) verifies an Argon2id hash of the hosting layer for its secret and for no other, and the layer verifies a hash that Dovecot made"
+for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_organization_domain_id_fkey' 'ALTER TABLE hosted_domain DROP CONSTRAINT hosted_domain_pkey' \
+    'DROP TABLE hosted_delivery' 'DROP TABLE hosting_intent' 'DROP TABLE hosting_server_intent' 'DROP TABLE hosting_server_intent_before' 'DROP INDEX hosting_place_writer' 'DROP TABLE hosting_move' 'ALTER TABLE hosting_server_revision DROP COLUMN engine_hash' 'ALTER TABLE hosting_revision ADD COLUMN extra integer' 'ALTER TABLE mail_audit DROP COLUMN revision'; do
+    if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
+done
+[ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0020 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1
@@ -277,9 +355,27 @@ if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then base_policy=policy-org-first-groups-with
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-settings
 run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-settings
 run_phase levels
+# PRD 0093 E-11: the hosting routes over HTTP with an engine selected. Mail's router on a loopback listener of the test,
+# the test double as its engine, this PostgreSQL and this Authorization, which now knows who administers an organization.
+# The service is stopped meanwhile, as above.
+docker stop "$project-mail" >/dev/null
+hosting_ran 1 hosting::tests::the_hosting_routes_answer_over_http_with_an_engine_selected -- --ignored --exact
+docker start "$project-mail" >/dev/null
+run_phase answering
+echo 'PASS PRD 0093 E-11: over HTTP with an engine selected, an administrator connected, disabled, restored and revoked a hosted mailbox, each request decided by Authorization; another organization and a request without a delegation got nothing; the member could not change the connection of the hosted account'
 run_phase levels_blocking
 run_phase levels_shown
 run_phase levels_lookup
+# Settings v1: a refused test is not recorded in the platform's Audit, so no refusal may depend on what is stored about the
+# member. Rules are read only for a sender that is not blocked: with rules that Mail can't read, both senders get an answer.
+as_owner <<'SQL'
+INSERT INTO rule_set (account_id,rules) SELECT id, '[{"later":true}]' FROM account WHERE organization='org-first' AND email='alice@example.test'
+    ON CONFLICT (account_id) DO UPDATE SET rules=rule_set.rules || '[{"later":true}]';
+SQL
+run_phase levels_lookup_unreadable
+as_owner <<'SQL'
+UPDATE rule_set SET rules=rules - (-1) WHERE account_id=(SELECT id FROM account WHERE organization='org-first' AND email='alice@example.test');
+SQL
 run_phase levels_limit
 run_phase levels_inherited
 run_phase levels_personal
@@ -313,6 +409,7 @@ run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/po
 run_phase levels_withdrawn
 run_authority install-policy mail-test org-first "$((revision + 2))" /fixture/policy-org-first-settings
 run_phase levels_cleared
+run_phase levels_applied
 # A synchronization decides about new mail on one consistent view of the levels. It is held between its reads while a
 # sender is unblocked at the server and then, in a second transaction, the mailbox's domain is added by the organization.
 # Nothing here depends on timing: each step waits for the lock state that the step before it produces.
@@ -500,6 +597,8 @@ SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update
 SQL
 )" "0|t|t|0|$diagnosed|0|0|t"
 echo 'PASS each server and organization write, each diagnosis and each lookup of a sender was audited with its actor, a diagnosis and a lookup with the member it looked at, never a value, a mailbox or a sender'
+# holds CONDITION: whether the database says so, for await_state.
+holds() { [ "$(echo "SELECT ($1)::int;" | as_owner)" = 1 ]; }
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -575,7 +674,12 @@ as_owner <<'SQL'
 UPDATE draft SET state='editing' WHERE subject='Retry editing';
 SQL
 docker unpause "$project-server" >/dev/null
-sleep 5
+# Only a message whose attempt has ended is queued again, and the paused server decides how long that takes: a few seconds.
+# A minute is far more than a loaded machine needs, and longer is a fault of Mail.
+unpaused=$SECONDS
+await_state 'the attempts at the paused server to end' holds "NOT EXISTS (SELECT FROM submission WHERE subject LIKE 'Retry %' AND status='sending')"
+echo "WAITED $((SECONDS - unpaused)) s for the attempts at the paused server to end"
+[ "$((SECONDS - unpaused))" -le 60 ] || { echo 'FAIL the attempts at the paused server ended more than a minute after it was back'; exit 1; }
 as_owner <<'SQL'
 UPDATE submission SET not_before=clock_timestamp() WHERE status='queued';
 SQL
@@ -782,9 +886,10 @@ END $$;
 COMMIT;
 SQL
 holder=$!
-sleep 1
+await_state 'the held row of the account' holds "NOT EXISTS (SELECT FROM account WHERE email='grace@example.test' FOR UPDATE SKIP LOCKED)"
 run_phase isolation_superseded_refuse
 sleep 2
+await_state 'a worker to wait for the held row' holds "EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','tuple'))"
 as_owner <<'SQL'
 UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds' WHERE subject='Isolation superseded' AND status='sending';
 SQL
@@ -879,12 +984,25 @@ crash_account() { as_owner <<SQL
 SELECT $1 FROM account WHERE email='crash@example.test';
 SQL
 }
-# rules_blocked SECONDS [SQL]: a synchronization that has found new mail waits before it reads the rules.
-rules_blocked() { as_owner >/dev/null <<SQL
+# rules_blocked_for SUBJECT SQL: the rules are locked until a synchronization has stored the message with this subject and
+# waits for them. Then the statement runs, which must change a row. After a fixed time it would change nothing on a slow
+# machine, and the phases after it would test something else.
+rules_blocked_for() { as_owner >/dev/null <<SQL
 BEGIN;
 LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
-SELECT pg_sleep($1);
-${2:-}
+DO \$\$ BEGIN
+    FOR i IN 1..450 LOOP
+        IF EXISTS (SELECT FROM message m JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id
+                WHERE a.email='crash@example.test' AND f.role='inbox' AND m.subject='$1' AND NOT m.rules_applied)
+            AND EXISTS (SELECT FROM pg_locks WHERE relation='rule_set'::regclass AND NOT granted) THEN
+            $2
+            IF NOT FOUND THEN RAISE EXCEPTION 'FAIL the statement for "$1" changed no row'; END IF;
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+    RAISE EXCEPTION 'FAIL no synchronization stored "$1" and waited for the rules within 90 seconds';
+END \$\$;
 COMMIT;
 SQL
 }
@@ -893,19 +1011,30 @@ docker kill "$project-mail" >/dev/null
 expect 'the account of a killed synchronization' "$(crash_account "status, sync_claim IS NOT NULL")" 'syncing|t'
 docker start "$project-mail" >/dev/null
 run_phase sync_crashed
-rules_blocked 20 &
+# The rules stay locked until the check is done, however long the steps take on a loaded machine.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(600);
+SQL
 holder=$!
-sleep 1
+rules_locked() { [ "$(level_locks rule_set "l.mode='AccessExclusiveLock' AND l.granted")" = 1 ]; }
+sync_waits() { [ "$(level_locks rule_set 'NOT l.granted')" != 0 ] && [ -n "$(crash_account sync_claim)" ]; }
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
-sleep 3
+await_state 'the synchronization to wait for the rules' sync_waits
 claim=$(crash_account sync_claim)
 sleep 12
 expect 'the claim of a long synchronization' "$(crash_account "sync_claim='$claim', sync_lease_until > clock_timestamp()")" 't|t'
-wait "$holder"
+as_owner >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='rule_set' AND l.mode='AccessExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid();
+SQL
+wait "$holder" || true
 run_phase sync_kept
-rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
+rules_blocked_for 'Sync rule lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
 wait "$holder"
 sleep 5
@@ -922,25 +1051,25 @@ run_phase sync_move_lost
 run_phase sync_move_revalidated
 run_phase sync_move_finished
 # A pass recorded its move and stopped before the COPY.
-rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
+rules_blocked_for 'Sync move twin' "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_twin_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_twin_kept
-rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
+rules_blocked_for 'Sync move crowd' "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_crowd_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_crowd_kept
 # PRD 0067: blocked mail is moved, and Junk created, only by the holder of the claim.
 run_phase blocking_lost_send
-rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
+rules_blocked_for 'Blocked claim lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
 wait "$holder"
 sleep 5
@@ -997,6 +1126,16 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 39 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 44 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
+if [ "$provider" = engine-a ]; then
+    listed=$(sed -E '/^(#|[[:space:]]*$)/d; s/[[:space:]].*//' tests/engine-a/greenmail-only.txt | sort -u)
+    met=$(docker run --rm --network none -v "$root/client:/fixture:ro" --entrypoint sh "$postgres" -c 'sort -u /fixture/greenmail-only-met 2>/dev/null')
+    [ "$listed" = "$met" ] || { echo "FAIL the cases left out with Engine A are not the ones listed in tests/engine-a/greenmail-only.txt:"; diff <(echo "$listed") <(echo "$met") || true; exit 1; }
+    # Everything the transport took was delivered, and every change of the mailboxes was made.
+    left=$(engine settle) || { echo "FAIL the transport still holds $left messages after the suite"; exit 1; }
+    if docker logs "$project-server" 2>&1 | grep '^PROVIDER FAIL'; then echo 'FAIL Engine A did not make a change of the mailboxes'; exit 1; fi
+    engine leases
+    echo "PASS PRD 0093 E-11: the service suite ran against hosted mailboxes on Engine A; left out, each with its reason in tests/engine-a/greenmail-only.txt: $(paste -sd' ' <<<"$met")"
+fi
 echo 'PASS Mail verification'
