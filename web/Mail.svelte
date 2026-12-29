@@ -207,8 +207,8 @@
     navOpen = false
     opened = undefined
     active = undefined
-    if (next.kind === 'drafts') { await refreshDrafts(); return }
-    if (next.kind === 'outbox') { await refreshOutbox(); return }
+    if (next.kind === 'drafts') { await orTell(refreshDrafts(), 'The drafts could not be loaded.'); return }
+    if (next.kind === 'outbox') { await orTell(refreshOutbox(), 'The Outbox could not be loaded.'); return }
     await loadList(true)
   }
 
@@ -218,9 +218,17 @@
       if (current === unloaded) void refreshPreferences().catch(() => undefined)
       await Promise.all([refreshList(), refreshOutbox(), view.kind === 'drafts' ? refreshDrafts() : Promise.resolve()])
       loadError = ''
-    } catch (e) {
-      if (failure(e).status === 403) loadError = explain(e)
-    }
+    } catch (e) { refused(e) }
+  }
+  function refused(e: unknown) { if (failure(e).status === 403) loadError = explain(e) }
+  /** A refresh nobody asked for. If it fails, what is on the screen stays and the next poll asks again. */
+  function quietly(refresh: Promise<unknown>) { return refresh.catch(refused) }
+  /** Something the member asked for: they are told that it failed. */
+  function orTell(work: Promise<unknown>, text: string) {
+    return work.catch(e => { refused(e); if (failure(e).status !== 403) notice(explain(e, text)) })
+  }
+  function check(ids: string[]) {
+    return orTell(Promise.all(ids.map(id => api.send('POST', `/accounts/sync?id=${id}`))).then(refreshAll), 'Mail could not check for new messages. Try again.')
   }
 
   onMount(() => {
@@ -289,7 +297,7 @@
     try {
       await api.send('POST', '/messages/flags', {ids, ...change})
       if (message) notice(message)
-      void refreshAccounts()
+      void quietly(refreshAccounts())
       if ('snoozeUntil' in change || 'addLabel' in change || 'removeLabel' in change) void refreshList()
       return true
     } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')); return false }
@@ -326,7 +334,7 @@
       notice(present.length === ids.length ? `Already in ${place}. ${ids.length === 1 ? 'The message you chose stays' : 'The messages you chose stay'} where ${ids.length === 1 ? 'it is' : 'they are'}.`
         : present.length ? `${moved.length} of ${ids.length} messages moved. ${present.length} already in ${place} stayed where ${present.length === 1 ? 'it was' : 'they were'}.`
         : moved.length < ids.length ? `${message} Some messages were not moved.` : message)
-      void refreshAccounts()
+      void quietly(refreshAccounts())
     } catch (e) { notice(explain(e, 'The messages could not be moved.')) }
   }
 
@@ -335,7 +343,7 @@
       const result = await api.send<{deleted: string[]}>('POST', '/messages/delete', {ids})
       removeFromList(result.deleted)
       notice(`${result.deleted.length} ${result.deleted.length === 1 ? 'message' : 'messages'} deleted permanently.`)
-      void refreshAccounts()
+      void quietly(refreshAccounts())
     } catch (e) { notice(explain(e, 'The messages could not be deleted.')) }
   }
 
@@ -426,10 +434,10 @@
         await api.send('POST', `/submission/cancel?id=${submission.id}`)
         markCancelled(submission.id)
         composeId = draft
-        void refreshOutbox()
+        void quietly(refreshOutbox())
       } catch (e) { notice(explain(e, 'The message was already sent.')) }
     }}, later ? 8 : Math.max(4, prefs.undoSeconds))
-    void refreshDrafts()
+    void quietly(refreshDrafts())
   }
 
   // The open editor locks while its message is being sent, so it must not see the cancelled attempt as still waiting.
@@ -646,7 +654,7 @@
           </button>
         </div>
         <button type="button" class="mail-account-status" data-status={account.syncPending ? 'syncing' : account.status}
-          onclick={() => account.status === 'credentials' ? sheet = {kind: 'account', account} : api.send('POST', `/accounts/sync?id=${account.id}`).then(refreshAccounts)}
+          onclick={() => account.status === 'credentials' ? sheet = {kind: 'account', account} : check([account.id])}
           title={account.status === 'credentials' ? 'Update the password' : 'Check for new mail'}>
           <span class="mail-dot" aria-hidden="true"></span>{statusText(account)}
         </button>
@@ -737,7 +745,7 @@
         {#if view.kind === 'search'}<button type="button" class="mail-link-button small" onclick={clearSearch}>Clear search</button>{/if}
         <span class="mail-grow"></span>
         <button type="button" class="mail-icon-button" aria-label="Check for new mail" title="Check for new mail"
-          onclick={async () => { await Promise.all(accounts.map(a => api.send('POST', `/accounts/sync?id=${a.id}`))); await refreshAll() }}><Icon name="refresh" /></button>
+          onclick={() => check(accounts.map(a => a.id))}><Icon name="refresh" /></button>
       {/if}
     </div>
     {#if loadError}
@@ -806,12 +814,12 @@
   <section class="mail-reader-pane" aria-label="Reading pane">
     {#if sheet?.kind === 'setup'}
       <AccountSetup {api} {notice} onclose={() => sheet = undefined}
-        ondone={async account => { sheet = undefined; notice(`${account.email} connected. Mail is downloading.`); await refreshAccounts(); await loadList(true) }} />
+        ondone={async account => { sheet = undefined; notice(`${account.email} connected. Mail is downloading.`); await quietly(refreshAccounts()); await loadList(true) }} />
     {:else if sheet?.kind === 'account'}
       {#key sheet.account.id}
         <AccountSetup {api} {notice} account={sheet.account} actorId={context.user?.actorId} onclose={() => sheet = undefined}
-          ondone={async () => { sheet = undefined; notice('Account updated.'); await refreshAccounts() }}
-          onremoved={async () => { sheet = undefined; notice('Account removed.'); await refreshAccounts(); await select({kind: 'unified', name: 'inbox'}) }} />
+          ondone={async () => { sheet = undefined; notice('Account updated.'); await quietly(refreshAccounts()) }}
+          onremoved={async () => { sheet = undefined; notice('Account removed.'); await quietly(refreshAccounts()); await select({kind: 'unified', name: 'inbox'}) }} />
       {/key}
     {:else if sheet?.kind === 'settings'}
       {#key sheet.entry}
@@ -822,7 +830,7 @@
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened}
           canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} {letters} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
-          onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void refreshAccounts() }}
+          onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void quietly(refreshAccounts()) }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />
       {/key}
     {:else}
@@ -837,7 +845,7 @@
   {#if composeId}
     {#key composeId}
       <Compose bind:this={composer} submission={composeSubmission} {api} {context} {filesBound} office={officeBound} draftId={composeId} accounts={accounts.filter(a => a.access !== 'read' && a.send !== false)} {suggest} undoSeconds={prefs.undoSeconds} {signatureFor} templates={prefs.templates}
-        onclose={() => { composeId = undefined; void refreshDrafts() }} onsent={sent} />
+        onclose={() => { composeId = undefined; void quietly(refreshDrafts()) }} onsent={sent} />
     {/key}
   {/if}
 

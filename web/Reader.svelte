@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {tick, untrack} from 'svelte'
+  import {onDestroy, tick, untrack} from 'svelte'
   import Icon from './Icon.svelte'
   import MessageBody from './MessageBody.svelte'
   import FilesPicker, {type Destination} from './FilesPicker.svelte'
@@ -70,10 +70,12 @@
       } catch { if (!stale) thread = [seed] }
       loadingThread = false
       await Promise.all([...expanded].map(detail))
+      // The member closed the message meanwhile. Then there is no message, and what comes from it can't be read.
+      if (stale) return
       // Loading takes time. A member who went on to another row of the list, the search field or Compose keeps the focus there.
       if (document.activeElement === document.body || current && document.activeElement === focused) heading?.focus()
       const unread = thread.filter(m => !m.seen && expanded.has(m.id)).flatMap(every)
-      if (markRead && unread.length && !stale) {
+      if (markRead && unread.length) {
         try {
           await api.send('POST', '/messages/flags', {ids: unread, seen: true})
           thread = thread.map(m => unread.includes(m.id) ? {...m, seen: true} : m)
@@ -272,6 +274,8 @@
   let known = untrack(() => seed.flagged)
   // Changed with the keyboard, or put back after an error there.
   $effect(() => { const on = seedFlagged; if (on !== known) { known = on; if (!pending) untrack(() => mark(on)) } })
+  let closed = false
+  onDestroy(() => closed = true)
   async function setStar(on: boolean) {
     const turn = ++turns
     if (!pending++) saved = flagged
@@ -279,6 +283,7 @@
     mark(on)
     if (await result && turn > savedTurn) { saved = on; savedTurn = turn }
     await tick()
+    if (closed) return
     if (--pending || flagged === saved) return
     mark(saved)
     if (!savedTurn) changed = undefined

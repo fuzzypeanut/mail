@@ -10,12 +10,14 @@ const browser = await chromium.launch({args: ['--no-sandbox']})
 const failures = []
 const external = []
 const pass = text => console.log('PASS ' + text)
+// Written down when it happens, so that the log shows after which check. The suite fails at its end if there was one.
+const pageError = error => { failures.push(error.message); console.log('DIAGNOSTIC page error', error.stack || error.message) }
 let current
 
 async function page(viewport) {
   const context = await browser.newContext({viewport, acceptDownloads: true, reducedMotion: 'reduce'})
   const tab = await context.newPage()
-  tab.on('pageerror', error => failures.push(error.message))
+  tab.on('pageerror', pageError)
   tab.on('request', request => { if (!request.url().startsWith(origin) && !request.url().startsWith('blob:') && !request.url().startsWith('data:')) external.push(request.url()) })
   await tab.goto(origin + '/')
   await tab.locator('html[data-mounted=true]').waitFor()
@@ -808,7 +810,7 @@ try {
     // (verified against Dovecot in the performance suite); the module must then offer no labels.
     const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
     const hidden = await context.newPage()
-    hidden.on('pageerror', error => failures.push(error.message))
+    hidden.on('pageerror', pageError)
     await hidden.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => {
       const response = await route.fetch()
       const body = await response.json()
@@ -900,7 +902,7 @@ try {
   {
     const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
     const early = await context.newPage()
-    early.on('pageerror', error => failures.push(error.message))
+    early.on('pageerror', pageError)
     await early.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => { await new Promise(r => setTimeout(r, 2000)); await route.continue() })
     await early.goto(origin + '/')
     await early.getByRole('button', {name: 'New message'}).click()
@@ -1274,7 +1276,7 @@ try {
       for (const text of await unbound.locator('.mail-row .mail-row-subject').allInnerTexts()) seen.add(text.replace(/^Unread\.\s*/, '').trim())
       const end = await list.evaluate(el => { el.scrollBy(0, el.clientHeight * 0.8); return el.scrollTop + el.clientHeight >= el.scrollHeight - 2 })
       await unbound.waitForTimeout(80)
-      if (end && await unbound.locator('.mail-row').last().getAttribute('aria-setsize') !== '-1') break
+      if (end && await list.getAttribute('aria-rowcount') !== '-1') break
     }
     return seen
   }
@@ -1738,6 +1740,117 @@ try {
     pass('a message in Junk named the server, the organization and the member together, and the server alone, with a link only to the member\'s own entry and no entry of the levels above')
   }
 
+  // A request that Mail makes beside what the member does can be refused or cut like any other. What is on the screen
+  // stays or the member is told, and nothing is left without an answer, which the browser reports as a page error.
+  {
+    const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
+    const tab = await context.newPage()
+    tab.on('pageerror', pageError)
+    await tab.goto(origin + '/')
+    current = tab
+    await reveal(tab, 'Plain hello', 60)
+    const before = failures.length
+    const mail = '**/api/v1/plugins/org.fuzzypeanut.mail'
+    const answers = {refused: route => route.fulfill({status: 403, contentType: 'application/json', body: '{"code":"ACCESS_DENIED"}'}), cut: route => route.abort('failed')}
+    const nav = tab.getByRole('navigation', {name: 'Mailboxes'})
+    const check = tab.getByRole('button', {name: 'Check for new mail', exact: true})
+    const refused = tab.getByRole('alert').getByText('You no longer have access to Mail.')
+    const toast = text => tab.locator('.mail-toast', {hasText: text})
+    // A message that is closed before it has loaded, or before its star is saved: the answer comes when it is gone.
+    const late = async (path, act) => {
+      let release
+      const held = new Promise(resolve => { release = resolve })
+      const hold = async route => { await held; await route.continue() }
+      await tab.route(mail + path, hold)
+      const asked = tab.waitForRequest(request => request.url().includes('/org.fuzzypeanut.mail' + path.replace('?*', '')))
+      await act()
+      await asked
+      await tab.keyboard.press('Escape')
+      await tab.locator('.mail-reader').waitFor({state: 'detached'})
+      const answered = tab.waitForResponse(response => response.url().includes('/org.fuzzypeanut.mail' + path.replace('?*', '')))
+      release()
+      await answered
+      await tab.waitForTimeout(700)
+      await tab.unroute(mail + path, hold)
+    }
+    const open = () => row(tab, 'Plain hello').locator('.mail-row-main').click()
+    const star = tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: /^(Remove star|Star)$/})
+    await late('/thread?*', open)
+    await late('/message?*', open)
+    await late('/messages/flags', async () => {
+      await open()
+      await tab.locator('.mail-message-actions').first().waitFor()
+      await star.click()
+    })
+    assert.equal(failures.length, before, 'closing a message before its answers came raised no page error')
+    pass('a message that was closed before it had loaded, or before its star was saved, raised no page error')
+
+    // What the member does, the request that shows that they did it, and the one that is then refused or cut. Access that has
+    // ended is refused for every later read, not for one path only: a poll that still went through would take the notice away.
+    const cases = [
+      ['the refresh after a star', '/messages/flags', '/accounts', () => row(tab, 'Plain hello').locator('.mail-star').click()],
+      ['Check for new mail', '/accounts/sync', '/accounts/sync', () => check.click(), 'Mail could not check for new messages.'],
+      ['the status of an account', '/accounts/sync', '/accounts/sync', () => nav.locator('.mail-account-status').first().click(), 'Mail could not check for new messages.'],
+      ['the refresh after a message was opened', '/messages/flags', '/folders', open],
+      ['Drafts', '/drafts', '/drafts', () => nav.getByRole('button', {name: /^Drafts/}).first().click(), 'The drafts could not be loaded.'],
+      ['Outbox', '/submissions', '/submissions', () => nav.getByRole('button', {name: /^Outbox/}).first().click(), 'The Outbox could not be loaded.'],
+    ]
+    for (const [name, starts, path, act, told] of cases) for (const [how, answer] of Object.entries(answers)) {
+      const step = `${name}, ${how}`
+      await nav.getByRole('button', {name: /^(All inboxes|Inbox)/}).first().click()
+      await reveal(tab, 'Plain hello')
+      if (act === open) {
+        // Only opening an unread message changes something and refreshes the counts.
+        await row(tab, 'Plain hello').locator('input[type=checkbox]').check()
+        const kept = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+        await tab.getByRole('toolbar', {name: 'Selected messages'}).getByRole('button', {name: 'Mark as unread'}).click()
+        await kept
+        await row(tab, 'Plain hello').locator('input[type=checkbox]').uncheck()
+      }
+      let started = false, met = 0
+      const handler = async route => {
+        const asked = new URL(route.request().url()).pathname.split('/org.fuzzypeanut.mail')[1]
+        if (asked === starts) started = true
+        if (!started || asked !== path && (how === 'cut' || route.request().method() !== 'GET')) return route.continue()
+        if (asked === path) met++
+        await answer(route)
+      }
+      await tab.route(mail + '/**', handler)
+      await act()
+      await wait(() => met > 0, 20).catch(() => { throw new Error(`${step}: nothing was asked`) })
+      if (how === 'refused') await refused.waitFor({timeout: 45000}).catch(e => { throw new Error(`${step}: ${e.message}`) })
+      else if (told) await toast(told).last().waitFor().catch(e => { throw new Error(`${step}: ${e.message}`) })
+      await tab.waitForTimeout(500)
+      await tab.unroute(mail + '/**', handler)
+      assert.equal(failures.length, before, `${step}: no page error`)
+      await nav.getByRole('button', {name: /^(All inboxes|Inbox)/}).first().click()
+      await check.click()
+      await refused.waitFor({state: 'detached'})
+    }
+    pass('requests that were refused or cut after a star, on opening a message, Drafts and the Outbox and on Check for new mail raised no page error; a refusal was shown and the rest worked on')
+
+    // The same for a draft that was changed in another window.
+    await tab.getByRole('button', {name: 'New message'}).click()
+    const editor = tab.locator('.mail-compose')
+    await editor.getByLabel('Subject').waitFor()
+    const changed = async route => route.request().method() === 'PUT' ? route.fulfill({status: 412, contentType: 'application/json', body: '{"code":"REVISION_CONFLICT"}'}) : route.abort('failed')
+    await tab.route(mail + '/draft?*', changed)
+    await editor.getByLabel('Subject').fill('Changed in two windows')
+    for (const choice of ['Load the latest version', 'Keep my version']) {
+      await editor.getByRole('button', {name: choice}).click({timeout: 20000})
+      await editor.getByText('The latest version of the draft could not be loaded.').waitFor()
+      assert.equal(await editor.getByLabel('Subject').inputValue(), 'Changed in two windows')
+    }
+    await tab.unroute(mail + '/draft?*', changed)
+    await editor.getByRole('button', {name: 'Keep my version'}).click()
+    await editor.locator('.mail-save-state', {hasText: /saved/i}).waitFor()
+    assert.equal(await editor.getByText('could not be loaded').count(), 0)
+    assert.equal(failures.length, before, 'no page error')
+    await editor.getByRole('button', {name: 'Save and close'}).click()
+    await context.close()
+    pass('a draft that was changed in another window and could not be read then stayed as it was, with a message, and was saved afterwards')
+  }
+
   // M4-02 new-mail notifications. Runs last: it ends by withdrawing Alice's Mail permission.
   {
     const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
@@ -1755,7 +1868,7 @@ try {
       Object.defineProperty(document, 'hidden', {get: () => state.hidden, configurable: true})
     })
     const watch = await context.newPage()
-    watch.on('pageerror', error => failures.push(error.message))
+    watch.on('pageerror', pageError)
     watch.on('request', request => { if (!/^(blob|data):/.test(request.url()) && !request.url().startsWith(origin)) external.push(request.url()) })
     await watch.goto(origin + '/')
     await watch.locator('html[data-mounted=true]').waitFor()
@@ -2086,6 +2199,9 @@ try {
     }
     await refused
     await deliver('Notify after access withdrawn')
+    // What the member can still press is refused by the service, and the page says so.
+    await watch.locator('.mail-account-status').first().click()
+    await watch.getByRole('alert').getByText('You no longer have access to Mail.').waitFor()
     await watch.waitForTimeout(45000)
     assert.equal((await shown()).length, 4, 'no notification after Mail access was withdrawn')
     assert.equal(await watch.locator('.mail-row', {hasText: 'Notify after access withdrawn'}).count(), 0)
@@ -2097,11 +2213,12 @@ try {
   assert.deepEqual(external, [], 'no external requests')
   pass('no page errors, no CSP violations and no external requests')
 } catch (error) {
+  // First what went wrong: the page may be closed already, and then nothing can be read from it.
+  console.log('DIAGNOSTIC errors', JSON.stringify(failures), 'external', JSON.stringify(external))
   if (current) {
     await current.screenshot({path: `${shots}/failure.png`}).catch(() => {})
     console.log('DIAGNOSTIC csp', JSON.stringify(await current.evaluate(() => window.__csp).catch(() => null)))
-    console.log('DIAGNOSTIC rows', await current.locator('.mail-row').count(), 'text', JSON.stringify((await current.locator('.mail-app').innerText().catch(() => '')).slice(0, 600)))
-    console.log('DIAGNOSTIC errors', JSON.stringify(failures))
+    console.log('DIAGNOSTIC rows', await current.locator('.mail-row').count().catch(() => null), 'text', JSON.stringify((await current.locator('.mail-app').innerText().catch(() => '')).slice(0, 600)))
   }
   throw error
 } finally {
