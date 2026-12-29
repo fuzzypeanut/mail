@@ -46,7 +46,7 @@ One forward-only migration adds the claim token. Submissions being sent during t
 
 A security review found more places where one member or one mail server could take what the others need. These limits are in place:
 
-- R-7 now holds for deliveries and Sent copies together, with 64 MiB instead of 96, because reading and storing received mail have reservations of their own in Mail's 256 MiB (`src/content.rs`). Sent copies take at most half of the 64 MiB, so a server that hangs with them does not hold up deliveries.
+- R-7 now holds for deliveries and Sent copies together, with 64 MiB instead of 96, because reading and storing received mail have reservations of their own in Mail's 256 MiB (`src/content.rs`). Sent copies take at most half of the 64 MiB, or one larger copy goes alone, so a server that hangs with them does not hold up deliveries.
 - Synchronizations, and the searches for Sent copies, have four places each. One member has at most two of them and one mail server three. A mailbox that can't be opened does not take a turn for each of its messages.
 - What a mail server may send in one answer is limited before the IMAP library reads it.
 
@@ -62,4 +62,9 @@ A security review found more places where one member or one mail server could ta
 
 At a limit only adding more is refused. What is stored stays readable and can be deleted.
 
-**After 1.0:** the growth of the audit table, and the number of message headers that one member's mailboxes may bring.
+**After 1.0:**
+
+- The growth of the audit table, and the number of message headers that one member's mailboxes may bring.
+- Removing a mailbox is one transaction whose statement may take 300 seconds. That is enough for roughly 190,000 cached messages or 12 GB (estimated from a measurement on 2026-12-29). A larger mailbox can't be removed. Removal in parts must keep the synchronization from the account meanwhile, or old mail counts as new.
+- When the first synchronization of an Inbox does not take in everything at once (more than 5,000 messages, or longer than 90 seconds), the next one treats the rest as new mail: rules and blocked senders are applied to it. The folder has to remember which messages were there before.
+- A member can't discard a message that could not be sent. Its content goes after 90 days.

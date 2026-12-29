@@ -22,6 +22,7 @@ const PER_HOST: i64 = 4;
 /// Message content held by all deliveries of this process together, in KiB.
 const CONTENT_KIB: u32 = 64 * 1024;
 /// The part of it that Sent copies may take, in KiB, so that a server that hangs with them does not hold up the deliveries.
+/// One copy that is larger goes alone.
 const COPIES_KIB: u32 = CONTENT_KIB / 2;
 /// The claim's lifetime once the body may be on its way: longer than `smtp::BODY_LIMIT`.
 const BODY_CLAIM: i64 = 6 * 60;

@@ -390,13 +390,6 @@ pub async fn remove(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     // With a large mailbox this takes longer than somebody may wait. It goes on when the request is given up.
     let (removing, remover) = (app.clone(), who.clone());
     let removed = tokio::spawn(async move {
-        // Its messages first, in parts that stay done, so that a very large mailbox can be removed at all. If the account is
-        // changed meanwhile this ends, and the next synchronization brings back what is missing.
-        let messages: Vec<Uuid> = sqlx::query_scalar("SELECT m.id FROM message m JOIN account a ON a.id=m.account_id WHERE a.id=$1 AND a.organization=$2 AND a.actor=$3 AND a.revision=$4")
-            .bind(target.id).bind(&remover.organization).bind(remover.id).bind(revision).fetch_all(&removing.db).await?;
-        for some in messages.chunks(crate::storage::REMOVED_TOGETHER) {
-            sqlx::query("DELETE FROM message WHERE id = ANY($1) AND EXISTS (SELECT FROM account WHERE id=$2 AND revision=$3)").bind(some).bind(target.id).bind(revision).execute(&removing.db).await?;
-        }
         let mut tx = crate::pool::patient(&removing.db).await?;
         let deleted = sqlx::query("DELETE FROM account WHERE id=$1 AND organization=$2 AND actor=$3 AND revision=$4")
             .bind(target.id).bind(&remover.organization).bind(remover.id).bind(revision).execute(&mut *tx).await?.rows_affected() == 1;
