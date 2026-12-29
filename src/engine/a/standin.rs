@@ -41,6 +41,7 @@ struct Agent {
     released: Vec<String>,
     /// The next release is done and its answer is lost.
     release_lost: bool,
+    release_busy: bool,
 }
 
 fn slot(program: Program) -> usize { match program { Program::Postfix => 0, Program::Dovecot => 1, Program::Rspamd => 2 } }
@@ -114,6 +115,7 @@ impl Agent {
             // The held queue is what a test put there; no stand-in has a mailbox directory. The real ones are the live cases' (tests/engine-a.sh).
             Request::Held {} => transport(self).map(|_| held = Some(self.waiting.clone())),
             Request::Release { review } => transport(self).and_then(|_| {
+                if std::mem::take(&mut self.release_busy) { return Err(Why::Busy) }
                 if let Some(now) = self.meanwhile.take() { self.waiting = now }
                 if wire::reviewed(&self.waiting) != *review { return Err(Why::NotReviewed) }
                 self.released.extend(self.waiting.drain(..).map(|one| one.message));
@@ -157,6 +159,7 @@ impl Agents {
     pub(crate) fn hold(&self, waiting: &[wire::Waiting]) { self.agent(Program::Postfix, |agent| agent.waiting = waiting.to_vec()) }
     /// What is on hold becomes this between Mail's look and the release that follows it.
     pub(crate) fn hold_meanwhile(&self, waiting: &[wire::Waiting]) { self.agent(Program::Postfix, |agent| agent.meanwhile = Some(waiting.to_vec())) }
+    pub(crate) fn busy_at_the_next_release(&self) { self.agent(Program::Postfix, |agent| agent.release_busy = true) }
     pub(crate) fn lose_the_next_release(&self) { self.agent(Program::Postfix, |agent| agent.release_lost = true) }
     /// The messages that were released, in order.
     pub(crate) fn released(&self) -> Vec<String> { self.agent(Program::Postfix, |agent| agent.released.clone()) }

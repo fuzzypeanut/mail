@@ -64,6 +64,7 @@ impl Selected {
             Some(review) => engine.release_held(review).await.map_err(|why| anyhow::anyhow!(match why {
                 a::restored::NotReleased::Changed => "what is on hold is not what was reviewed; nothing was released. Review it again with engine-restored",
                 a::restored::NotReleased::Unavailable => unavailable,
+                a::restored::NotReleased::Busy => "the transport has too many requests about its queue; nothing was released. Ask again",
                 a::restored::NotReleased::Unknown => "the release was asked for and its result is not known; engine-restored lists what is still on hold",
             }))?,
         };

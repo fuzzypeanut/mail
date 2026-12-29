@@ -44,6 +44,11 @@ The admission check admits the agent image only as the install step, by the repo
 
 ## After a restore
 
+**Before the first step: Mail sends again.** As soon as Mail runs on the restored database it sends what that database lists
+as queued or scheduled, and a message that was sent after the backup was taken goes to its recipients a second time. Nothing
+below prevents it (see "The hold is of the transport's queue only"). A backup taken while nothing was queued or scheduled has
+no such messages.
+
 Restore Mail's database, the queue volume and the mailbox volume of one backup. Leave the three revision volumes empty:
 Mail makes the revision from its database, and an empty revision volume is what tells the transport's agent to put the
 restored queue on hold. A backup cannot know what was delivered after it was taken, so nothing in that queue is sent by
@@ -51,8 +56,9 @@ itself. The agent's log says how many messages it put on hold.
 
 **The hold is of the transport's queue only.** Mail sends what its restored database lists as queued or scheduled, as
 soon as it runs and the time has come. That includes messages that were sent after the backup was taken: their recipients
-get them a second time. Mail has no switch that prevents this, and `engine-restored` does not list these messages. A
-backup taken while nothing was queued or scheduled has none.
+get them a second time. Mail has no switch that prevents this, and `engine-restored` does not list these messages.
+For a hosted account Mail sends only within 15 minutes after the member last used Mail, and a restored database has the
+time of the backup: such an account's messages may go only once the member uses Mail again.
 
 With Mail running, in its container or with its configuration mounted:
 

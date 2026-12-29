@@ -14,6 +14,7 @@ const messages: Record<string, string> = {
   PROTOCOL_ERROR: 'The mail server returned an unexpected response.',
   AUTHENTICATION_FAILED: 'The mail server rejected the user name or password.',
   SERVER_TIMEOUT: 'The mail server did not respond in time.',
+  SERVER_UNAVAILABLE: 'The mail server is not available at the moment.',
   STALE_REVISION: 'This item changed in another window.',
   RECIPIENT_REQUIRED: 'Add at least one recipient.',
   ATTACHMENT_UPLOADING: 'Wait for attachments to finish uploading.',

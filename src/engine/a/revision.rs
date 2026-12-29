@@ -374,7 +374,7 @@ mod tests {
         // An agent that was not reached, alone or beside a checker's refusal.
         for unknown in [[None, held, held], [held, None, held], [None, None, None], [checker, None, held], [None, checker, checker]] { assert_eq!(staged_by(unknown), Staged::Not, "{unknown:?}") }
         // Every other refusal of an agent, alone or beside a checker's refusal: the volume, the hash, the request.
-        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Failed] {
+        for why in [Why::Malformed, Why::NotThisProgram, Why::HashMismatch, Why::Unsafe, Why::NotStaged, Why::InForce, Why::NotLoaded, Why::NotRestored, Why::NotInForce, Why::Busy, Why::Failed] {
             assert_eq!(staged_by([Some(Some(why)), held, held]), Staged::Not, "{why:?}");
             assert_eq!(staged_by([checker, Some(Some(why)), held]), Staged::Not, "{why:?} beside a checker's refusal");
         }

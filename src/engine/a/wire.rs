@@ -113,6 +113,8 @@ pub enum Why {
     NotInForce,
     /// What is on hold is not what was reviewed: nothing was released.
     NotReviewed,
+    /// Too many requests about the queue wait for their turn. This one was not begun: nothing was read or released.
+    Busy,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }

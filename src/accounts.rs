@@ -274,6 +274,8 @@ pub async fn connect_hosted(State(app): State<Arc<App>>, headers: HeaderMap, byt
                 "state": connected.change.state}))).into_response())
         }
         Err(NotConnected::NotApproved) => Err(Fault::server(Failure::Policy)),
+        Err(NotConnected::Refused(crate::hosting::Refused::Because(crate::engine::Refusal::Deferred))) => Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "HOSTING_CHANGE_WAITS",
+            "An earlier change of mail hosting is not finished, so the mailbox was not connected. It is finished when the mail engine can be reached. Try again then.")),
         Err(NotConnected::Refused(refused)) => Err(hosting_refused(refused)),
     }
 }
