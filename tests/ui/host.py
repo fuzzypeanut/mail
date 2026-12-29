@@ -167,7 +167,7 @@ FPDOC = "application/vnd.fuzzypeanut.document+json"
 
 class DocumentsFixture:
     def __init__(self):
-        self.documents = {"doc-1": "Quarterly plan", "doc-2": "Board minutes", "doc-bad": "Damaged export"}
+        self.documents = {"doc-1": "Quarterly plan", "doc-2": "Board minutes", "doc-bad": "Damaged export", "doc-rich": "Discussed table"}
         self.exports = {}
 
     def handle(self, method, path, query, body):
@@ -192,6 +192,9 @@ class DocumentsFixture:
                 return 404, {"code": "NOT_FOUND"}
             if request["contentType"] != FPDOC:
                 return 415, {"code": "UNSUPPORTED_FORMAT"}
+            # Spreadsheets and Presentations refuse a copy that would lose content.
+            if request["id"] == "doc-rich":
+                return 409, {"code": "EXPORT_UNSUPPORTED", "message": "Provider text"}
             data = pattern(5_000_000, request["id"] + request["contentType"])
             digest = hashlib.sha256(b"tampered" if request["id"] == "doc-bad" else data).hexdigest()
             id_ = str(uuid.uuid4())
