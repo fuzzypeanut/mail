@@ -533,11 +533,12 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     docker logs "$(workload rspamd)" 2>&1 | helper verdict "${2:?subject}" "${@:3}"
     ;;
   settle)
+    # The queue manager is woken itself: "postqueue -f" also wakes the pickup service, which the rendered transport lacks.
     # Until the transport holds no message, for at most 120 seconds. Prints the number of messages still queued.
     for i in $(seq 240); do
       left=$(queue | grep -c . || true)
       [ "$left" = 0 ] && break
-      [ $((i % 30)) = 1 ] && { docker exec "$(workload postfix)" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; }
+      [ $((i % 30)) = 1 ] && { docker exec "$(workload postfix)" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; }
       sleep 0.5
     done
     echo "$left"

@@ -404,7 +404,7 @@ live the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailb
 echo "PASS the match table of blocked senders gives on a hosted mailbox the answers Mail gives on an external one, but for the differences the table names, and a message with two From addresses is filed when either is blocked; the From headers that are no address are judged by the pinned store alone (tests/engine-render.sh): $(value match-table) (E-13; 0067 B-1 and B-2)"
 live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
 echo "PASS a sender newly blocked at the server's, an organization's and a member's level, and a sender whose mail became spam when the sensitivity went from low to medium, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
-( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+( while sleep 2; do docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live "$partial"
 kill "$flusher" 2>/dev/null || true
@@ -433,7 +433,7 @@ echo "PASS Mail's hosting layer answered Engine A as it answers the test double:
 live a_switch_reloads_only_the_program_whose_part_changed
 echo "PASS a switch makes a program read its configuration again only when its own part of the revision changed: $(value reloads) (the same bytes under a new number reload nothing; another sensitivity reloads the filter alone; all three report the new number and hash each time)"
 # The transport retries what a part did not take while it reloaded; the queue is flushed while the burst runs.
-( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+( while sleep 2; do docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live a_switch_during_a_delivery_burst_loses_no_acknowledged_mail
 echo "PASS revisions that change the filter's part were switched while mail kept arriving: $(value burst) (the store was not made to read its configuration again; no acknowledged message is missing and none is in the mailbox twice; lapses: no program was stopped for its lease while Mail renewed, E-29)"
