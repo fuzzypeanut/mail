@@ -291,6 +291,12 @@ fn read_addresses(text: &str, quotes: bool) -> (Vec<Sender>, bool) {
     (found, outside)
 }
 
+/// What stands in a quoted string: a backslash takes the next character as it is, also another backslash.
+fn unescaped(inner: &str) -> String {
+    let mut chars = inner.chars();
+    std::iter::from_fn(|| chars.next().map(|c| if c == '\\' { chars.next().unwrap_or(c) } else { c })).collect()
+}
+
 fn sender(local: &[(char, bool)], host: &[(char, bool)], rest: &str) -> Option<Sender> {
     let local = &local[local.iter().rposition(|c| *c == (':', false)).map_or(0, |at| at + 1)..];
     let mut local = &local[local.iter().position(|c| c.1 || !matches!(c.0, '<' | '>' | '(' | ')' | '[' | ']' | '"')).unwrap_or(local.len())..];
@@ -302,7 +308,7 @@ fn sender(local: &[(char, bool)], host: &[(char, bool)], rest: &str) -> Option<S
     let mut text: String = local.iter().map(|c| c.0).collect();
     let mut quoted = false;
     if local.iter().all(|c| c.1) && let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-        let inner = inner.replace('\\', "");
+        let inner = unescaped(inner);
         if !inner.is_empty() && !inner.contains(|c: char| c.is_whitespace() || matches!(c, '@' | '"')) { (text, quoted) = (inner, true) }
     }
     Some(Sender { local: text, quoted, host: name.to_owned(), written: (end < host.len()).then(|| host.clone()) })
@@ -631,6 +637,14 @@ mod tests {
         // Of a long field without an address, the start is read.
         for field in [format!("a@b.example:{}", " ".repeat(66_000)), format!("{}a@b.example:{}", " ".repeat(66_000), "x".repeat(66_000))] {
             assert_eq!(read(&field).0, ["a@b.example"], "{}", field.len());
+        }
+        // An escape stands for the character after it: two backslashes for one, which is part of the address.
+        for (field, address) in [(r#""a\\b"@d.example"#, r"a\b@d.example"), (r#"Ann <"a\\b"@d.example>"#, r"a\b@d.example"), (r#""a\\\\b"@d.example"#, r"a\\b@d.example"),
+            (r#""a\b"@d.example"#, "ab@d.example"), ("ab@d.example", "ab@d.example"), (r#""a\\\b"@d.example"#, r"a\b@d.example"), (r#""\\"@d.example"#, r"\@d.example")] {
+            assert_eq!(read(field), (vec![address.to_owned()], address.to_owned()), "{field}");
+            // The same as the address without quotation marks and escapes, which is how it is stored and entered.
+            let plain = addresses(address);
+            assert_eq!((plain.len(), &plain[0].local, &plain[0].host), (1, &addresses(field)[0].local, &addresses(field)[0].host), "{field}");
         }
         // More than one address where one belongs: each is read.
         for field in ["<a@b.example c@d.example>", "<a@b.example, c@d.example>", "a@b.example; c@d.example", "<a@b.example. c@d.example>", "<a@b.example@d.example>"] {

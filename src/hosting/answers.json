@@ -1,0 +1,276 @@
+{
+ "about": "PRD 0093 E-2, second sentence: the shape of every answer Mail's hosting layer gives an administrator or a member, whichever engine is selected. This is the layer's answer as a test writes it out (src/hosting/shape.rs), not a wire format: the routes under /accounts/hosted answer with a part of it, and a route must give no engine-specific field. The types are those of src/engine/contract.json; a shape named engine.NAME is that definition's own. A refusal is {\"refused\": one of the definition's refusals, or no_engine}. Only status.engine names an engine.",
+ "calls": [
+  {
+   "call": "sensitivity.set",
+   "method": "sensitivity_set",
+   "answer": "changed"
+  },
+  {
+   "call": "sensitivity.read",
+   "method": "sensitivity",
+   "answer": "sensitivity"
+  },
+  {
+   "call": "blocked.server.set",
+   "method": "blocked_server_set",
+   "answer": "changed"
+  },
+  {
+   "call": "blocked.server.read",
+   "method": "blocked_server",
+   "answer": "entries"
+  },
+  {
+   "call": "blocked.organization.set",
+   "method": "blocked_organization_set",
+   "answer": "changed"
+  },
+  {
+   "call": "blocked.organization.read",
+   "method": "blocked_organization",
+   "answer": "entries"
+  },
+  {
+   "call": "blocked.personal.set",
+   "method": "blocked_personal_set",
+   "answer": "changed"
+  },
+  {
+   "call": "blocked.personal.read",
+   "method": "blocked_personal",
+   "answer": "entries"
+  },
+  {
+   "call": "dkim.set",
+   "method": "dkim_set",
+   "answer": "changed"
+  },
+  {
+   "call": "dkim.read",
+   "method": "dkim",
+   "answer": "key"
+  },
+  {
+   "call": "dkim.grant",
+   "method": "dkim_grant",
+   "answer": "nothing"
+  },
+  {
+   "call": "dkim.grant.withdraw",
+   "method": "dkim_grant_withdraw",
+   "answer": "nothing"
+  },
+  {
+   "call": "account.connect",
+   "method": "account_connect",
+   "answer": "connected"
+  },
+  {
+   "call": "access.revoke",
+   "method": "access_revoke",
+   "answer": "revoked"
+  },
+  {
+   "call": "domain.add",
+   "method": "domain_add",
+   "answer": "added"
+  },
+  {
+   "call": "domain.verify",
+   "method": "domain_verify",
+   "answer": "changed"
+  },
+  {
+   "call": "domain.disable",
+   "method": "domain_disable",
+   "answer": "changed"
+  },
+  {
+   "call": "domain.remove",
+   "method": "domain_remove",
+   "answer": "changed"
+  },
+  {
+   "call": "domain.list",
+   "method": "domains",
+   "answer": "domains"
+  },
+  {
+   "call": "mailbox.create",
+   "method": "mailbox_create",
+   "answer": "added"
+  },
+  {
+   "call": "mailbox.disable",
+   "method": "mailbox_disable",
+   "answer": "changed"
+  },
+  {
+   "call": "mailbox.restore",
+   "method": "mailbox_restore",
+   "answer": "changed"
+  },
+  {
+   "call": "mailbox.remove",
+   "method": "mailbox_remove",
+   "answer": "changed"
+  },
+  {
+   "call": "mailbox.list",
+   "method": "mailboxes",
+   "answer": "mailboxes"
+  },
+  {
+   "call": "credential.issue",
+   "method": "credential_issue",
+   "answer": "issued"
+  },
+  {
+   "call": "credential.check",
+   "method": "credential_check",
+   "answer": "engine.signIn"
+  },
+  {
+   "call": "credential.revoke",
+   "method": "credential_revoke",
+   "answer": "revoked"
+  },
+  {
+   "call": "credential.list",
+   "method": "credentials",
+   "answer": "credentials"
+  },
+  {
+   "call": "revision.read",
+   "method": "revisions",
+   "answer": "revisions"
+  },
+  {
+   "call": "revision.confirm",
+   "method": "revisions_confirm",
+   "answer": "revisions"
+  },
+  {
+   "call": "status.read",
+   "method": "status",
+   "answer": "engine.status"
+  },
+  {
+   "call": "status.diagnose",
+   "method": "diagnose",
+   "answer": "engine.diagnosis"
+  }
+ ],
+ "unasked": {
+  "reconcile": "Mail's own start and its reconciler: no administrator or member asks.",
+  "reconcile_server": "The same, for the server's values.",
+  "reconcile_of": "The same, for one organization.",
+  "recovered": "One pass of the recovery Mail runs by itself: no administrator or member asks.",
+  "recovering": "The recovery, for as long as the service runs: it answers nobody.",
+  "recovering_for": "The same, for one organization, in tests.",
+  "delivery_record": "Whatever takes mail from the engine records a delivery: no administrator or member asks."
+ },
+ "shapes": {
+  "nothing": {},
+  "connected": {
+   "account": "uuid",
+   "member": "uuid",
+   "credential": "uuid",
+   "revision": "number",
+   "state": {
+    "enum": [
+     "active",
+     "pending"
+    ]
+   }
+  },
+  "changed": {
+   "revision": "number",
+   "state": {
+    "enum": [
+     "active",
+     "pending"
+    ]
+   }
+  },
+  "added": {
+   "id": "uuid",
+   "revision": "number",
+   "state": {
+    "enum": [
+     "active",
+     "pending"
+    ]
+   }
+  },
+  "issued": {
+   "credential": "uuid",
+   "sealedBytes": "number",
+   "revision": "number",
+   "state": {
+    "enum": [
+     "active",
+     "pending"
+    ]
+   }
+  },
+  "revoked": {
+   "confirmed": "boolean",
+   "revision": "number"
+  },
+  "sensitivity": {
+   "sensitivity": {
+    "enum": [
+     "low",
+     "medium",
+     "high"
+    ]
+   }
+  },
+  "entries": {
+   "entries": [
+    "string"
+   ]
+  },
+  "key": {
+   "key": "string?"
+  },
+  "domains": {
+   "domains": [
+    {
+     "id": "uuid",
+     "name": "string",
+     "verified": "boolean",
+     "disabled": "boolean"
+    }
+   ]
+  },
+  "mailboxes": {
+   "mailboxes": [
+    {
+     "id": "uuid",
+     "address": "string",
+     "account": "uuid",
+     "disabled": "boolean"
+    }
+   ]
+  },
+  "credentials": {
+   "credentials": [
+    {
+     "id": "uuid",
+     "revoked": "boolean?"
+    }
+   ]
+  },
+  "revisions": {
+   "targetRevision": "number?",
+   "targetHash": "hex64?",
+   "pendingRevision": "number?",
+   "pendingHash": "hex64?",
+   "activeRevision": "number?",
+   "activeHash": "hex64?"
+  }
+ }
+}
