@@ -27,6 +27,11 @@
 #       OUT/install.json, the values an operator confirms, for tests/install.sh. No key leaves this command.
 #       The "dryrun" label keeps these versions apart from every real Mail version: stage accepts such a version
 #       only inside this rehearsal, pushing to its loopback registry.
+#   engine-gate [PATH...]
+#       The hosting engine gate (PRD 0093 E-26, E-34), which stage runs itself: fail if a file
+#       that goes into a release, an installation document, or a file under a PATH (release output) names an image
+#       of a hosting engine while the engine image lock holds a test-built entry or the licence review is not
+#       recorded and approved. tools/engine/images.py release-gate holds the list of files and the rules.
 #
 # stage reads FP_RELEASE_KEYS, a private directory holding publisher.key and index.key (Ed25519, PKCS#8 PEM), which
 # the caller creates and removes; resign needs only index.key. stage also needs FP_PUSH_REPOSITORY, a registry on localhost,
@@ -91,6 +96,24 @@ scoped_version() {
         fail "Version $1 is not a pre-1.0 development release, so it needs both architectures; unset FP_RELEASE_ARCHITECTURES (fuzzypeanut/fuzzypeanut#246)"
 }
 py() { docker run --rm --network none --user "$(id -u):$(id -g)" "${mounts[@]}" -w "$PWD" "$python" python -B "$@"; }
+# PRD 0093 E-26 and E-34: no release carries, bundles or names an image of a hosting engine while the engine image
+# lock holds a test-built entry or the licence review is not recorded and approved. The check reads the files that go
+# into a release and the installation documents (its own list) and every PATH given, which is what a release
+# produced: a file as it is, an archive by the files in it, an OCI image layout by what the image holds with its layers
+# unpacked. stage asks three times: before a key is read, after the image is assembled and before it is copied
+# anywhere, and at the end with the package, the module, the index and the operator's values. It ends with 3 while the gate is closed and nothing names such an image: Mail is then released without
+# an engine, as every release so far. Anything else but 0 stops the release. Prints nothing unless it fails; gate
+# holds its last line.
+gate=
+engine_gate() {
+    local status=0 report
+    report=$(py -I tools/engine/images.py release-gate "$repo" "$@" 2>&1) || status=$?
+    case $status in
+        0 | 3) gate=$(tail -n 1 <<<"$report") ;;
+        *) printf '%s\n' "$report" >&2
+           fail 'A release file, an installation document or a release artifact names an image of a hosting engine, or could not be read, while the engine gate is closed (PRD 0093 E-26, E-34)' ;;
+    esac
+}
 field() { py -c 'import json, sys; value = json.load(open(sys.argv[1]))
 for key in sys.argv[2:]: value = value[int(key)] if isinstance(value, list) else value[key]
 print(value)' "$@"; }
@@ -205,6 +228,7 @@ stage() {
     [[ $# == 4 && "$3" =~ ^[1-9][0-9]*$ ]] || fail 'Usage: release.sh stage ARTIFACTS VERSION SERIAL OUT'
     local artifacts version=$2 serial=$3 push digest arch previous=() hosts=() host archives=() extra
     scoped_version "$version"
+    engine_gate
     artifacts=$(realpath "$1")
     mkdir -p "$4"
     out=$(realpath "$4")
@@ -230,6 +254,13 @@ stage() {
 
     say "Merging $release_arches into one image index ($version)"
     digest=$(py tools/release.py --architectures "$release_arches" "${rehearsal[@]}" merge "${archives[@]}" "$out/layout" "$version")
+    # Before anything is copied anywhere: what this release would publish, read by its content. The assembled image
+    # with every layer unpacked, its manifests, configurations and attestations, and the notices and the reports
+    # that are attached to it. A layer that cannot be unpacked stops the release as a reference would.
+    local published=("$out/layout")
+    for arch in "${architectures[@]}"; do published+=("$artifacts/$arch.notices.tar" "$artifacts/$arch.vulnerabilities.json"); done
+    engine_gate "${published[@]}"
+    say "Hosting engine gate, with the assembled image's content and what is attached to it: $gate"
     printf '%s %s\n' "$push" "$digest" >"$out/image.txt"
     say "Pushing $push:$version ($digest) with its notice and Trivy referrers"
     if absent "$push:$version" "$digest"; then
@@ -283,6 +314,9 @@ stage() {
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
     cp LICENSE NOTICE THIRD_PARTY_LICENSES.md "$out/package/"
+    # What this release produced: the package files, the module, the source index and the operator's values.
+    engine_gate "$out/package" "$out/main.js" "$out/site/index.json" "$out/operator.json"
+    say "Hosting engine gate, with the release output: $gate"
     no_key_material "$out" "$artifacts"
     say "Staged $(field "$out/operator.json" pluginId) $version: $push@$digest"
 }
@@ -367,5 +401,15 @@ assert after["plugins"] == before["plugins"] and after["source"]["serial"] == be
 case "${1:-}" in
     image | stage | resign | mirror) command=$1; shift; "$command" "$@" ;;
     dry-run) shift; dry_run "$@" ;;
+    engine-gate)
+        shift
+        paths=()
+        for path in "$@"; do
+            [[ -e "$path" ]] || fail "engine-gate: $path does not exist"
+            paths+=("$(realpath "$path")")
+            volume "${paths[-1]}" ro
+        done
+        engine_gate "${paths[@]}"
+        say "$gate" ;;
     *) sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac

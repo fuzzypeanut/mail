@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PRD 0072: baseline and parity contract (MAIL-0072-01 inventory and assignments, MAIL-0072-02 protocol profiles and
-# reference transcripts, MAIL-0072-03 compatibility classes, MAIL-0072-04 traceability), and the PRD 0093 E-4 check of
-# the Engine A rendering allow-list against that inventory. Everything runs in pinned containers; the host needs only
+# reference transcripts, MAIL-0072-03 compatibility classes, MAIL-0072-04 traceability), and the PRD 0093 E-4 checks: the
+# Engine A rendering allow-list against that inventory, and the rendered fixtures against the allow-list. Everything runs in pinned containers; the host needs only
 # Docker and bash.
 #   bash tests/parity.sh              self-tests, the traceability checker with the completion gate enforced, the
 #                                     conformance fixtures, the allow-list check, and the reproducibility check
@@ -57,12 +57,17 @@ refused "inconsistent: advertises IDLE more than once" imap "$fixtures/native-im
 refused "cannot be read as JSON" imap "$fixtures/native-imap.truncated.fail.json"
 refused "says it is for profile 'smtp-ingress', but is checked against profile imap" imap "$fixtures/native-smtp-ingress.pass.json"
 echo "PASS conformance fixtures: 3 accepted; 17 refused, each with its own error (capabilities: excluded, unassigned, not selected, selection outside the profile, unknown profile; sign-in mechanisms: excluded, unassigned, wrong case; fields: missing, unknown, AUTH= mismatch, mechanisms without AUTH, AUTH without mechanisms, STARTTLS inside TLS, duplicate, unreadable, another profile)"
-# PRD 0093 E-4, first half: every identifier on the Engine A rendering allow-list (parity/engine-a-allow-list.json) is
-# in the inventory. The self-tests include a deliberately unknown identifier, which must fail. The second half, that
-# rendered configuration sets nothing outside the list, belongs to order step 8 and is not here.
+# PRD 0093 E-4. First half: every identifier on the Engine A rendering allow-list (parity/engine-a-allow-list.json) is
+# in the inventory. Second half: the rendered configuration of every settings fixture (the expected trees of
+# tests/engine/render-fixtures, which the unit tests hold byte for byte to what the renderer writes) is read in each
+# program's own syntax and sets or names nothing outside the list. The self-tests include a deliberately unknown
+# identifier and, for each program, rendered text with an identifier that is not listed; each must fail.
 run /mail/tools/parity/test_engine_allow_list.py
-echo "PASS allow-list checker self-tests: an identifier that is not in the inventory is refused"
-run /mail/tools/parity/engine_allow_list.py /mail
+echo "PASS allow-list checker self-tests: an identifier that is not in the inventory, and rendered configuration that sets one outside the list, are refused"
+rendered=()
+for tree in tests/engine/render-fixtures/*/expected; do rendered+=(--rendered "/mail/$tree"); done
+[ "${#rendered[@]}" -ge 6 ] || { echo "FAIL fewer than three rendered fixtures in tests/engine/render-fixtures" >&2; exit 1; }
+run /mail/tools/parity/engine_allow_list.py /mail "${rendered[@]}"
 if [ "${1:-}" != --no-reproduce ]; then
   bash tools/parity-inventory.sh --check
   # PRD 0093 licence gate evidence: the licence inventory of the three pinned Engine A images. It records, it approves nothing.

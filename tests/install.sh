@@ -57,7 +57,8 @@ docker build -q -t fp-ci-browser:local -f "$platform/components/shell/tests/Dock
 
 step 'Installing the platform with its own installer (Compose)'
 started=$(date +%s)
-bash "$platform/tools/installer/suite.sh" install | tee "$work/install.out"
+source tests/withhold.sh
+run_withheld "$work/install.out" bash "$platform/tools/installer/suite.sh" install
 echo "PASS the platform installed in $(( $(date +%s) - started )) s"
 
 step 'Publishing the Mail release source as a local directory source'

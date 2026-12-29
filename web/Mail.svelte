@@ -579,6 +579,7 @@
   function statusText(account: Account) {
     if (account.status === 'credentials') return 'Password needed'
     if (account.status === 'error') return codeText(account.statusCode)
+    if (account.status === 'disabled') return account.statusCode ? codeText(account.statusCode) : 'Disabled'
     if (account.syncPending || account.status === 'syncing') return 'Updating…'
     return account.lastSyncAt ? `Updated ${shortDate(account.lastSyncAt)}` : 'Waiting to update'
   }

@@ -1,0 +1,22 @@
+# TEST ONLY. No part of the Engine A chart, and never shipped (see k3s-test-policy.yaml, of which this was a part).
+#
+# tests/engine-a/helm.sh applies this one opening before the others: the agents' control port, for the client's pod
+# alone, which stands where Mail would. A program of Engine A runs only under a lease that Mail renews (PRD 0093,
+# E-29), and the chart opens no route from Mail to the agents (owner question 1), so without this opening no program
+# of the engine starts on K3s at all; helm.sh shows that first. The keeper of the leases (keeper.py) runs in the
+# client's pod. The agents still answer only Mail's certificate.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-only-control
+  labels: {fuzzypeanut.org/test-only: "true"}
+spec:
+  podSelector:
+    matchExpressions:
+    - {key: app.kubernetes.io/name, operator: In, values: [mail-engine-a-postfix, mail-engine-a-dovecot, mail-engine-a-rspamd]}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail-engine-a-test}}
+      podSelector: {matchLabels: {fuzzypeanut.org/test-only: client}}
+    ports: [{protocol: TCP, port: 2610}]
