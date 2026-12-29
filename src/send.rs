@@ -92,7 +92,7 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     // A large message needs a good part of Mail's memory while it is put together: its attachments, and the message itself.
     let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(a.size),0)::int8 FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
         WHERE d.id=$1 AND d.organization=$2 AND d.actor=$3").bind(request.draft).bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
-    let _space = content::reading((size.max(0) as usize).saturating_mul(5) / 4).await?;
+    let _space = content::reading(who.id, (size.max(0) as usize).saturating_mul(5) / 4).await?;
     let mut tx = app.db.begin().await?;
     let draft = drafts::owned(&mut *tx, &who, request.draft, true).await?;
     let existing = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE account_id=$1 AND message_id=$2 AND status NOT IN ('cancelled','failed')"))

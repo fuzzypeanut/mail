@@ -38,7 +38,7 @@ pub fn clean_html(html: &str) -> Option<String> {
 }
 
 impl Fields {
-    async fn validate(mut self) -> Result<Self, Fault> {
+    async fn validate(mut self, member: Uuid) -> Result<Self, Fault> {
         if !valid_mailboxes(&self.to) || !valid_mailboxes(&self.cc) || !valid_mailboxes(&self.bcc)
             || !mime::header_safe(&self.subject, 998) || self.html.len() > HTML_LIMIT {
             return Err(INVALID);
@@ -47,7 +47,7 @@ impl Fields {
             for m in list.iter_mut() { m.address = m.address.trim().to_owned(); m.name = m.name.trim().to_owned(); }
         }
         let html = std::mem::take(&mut self.html);
-        self.html = crate::html::apart(move || clean_html(&html)).await?.ok_or(TOO_LARGE)?;
+        self.html = crate::html::apart(member, move || clean_html(&html)).await?.ok_or(TOO_LARGE)?;
         Ok(self)
     }
 }
@@ -140,14 +140,14 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let request: Create = body(&headers, &bytes)?;
     let account = crate::access::account(&app, &who, request.account, crate::access::Level::Full).await?;
-    let mut fields = request.fields.unwrap_or_default().validate().await?;
+    let mut fields = request.fields.unwrap_or_default().validate(who.id).await?;
     let mut in_reply_to = None;
     let mut refs: Vec<String> = Vec::new();
     let mut copy_from: Option<crate::content::Raw> = None;
     let mode = request.mode.as_deref();
     if let Some(source) = request.source {
         let (_, raw) = messages::raw(&app, &who, source).await?;
-        let (raw, summary, view, quoted) = crate::html::apart(move || {
+        let (raw, summary, view, quoted) = crate::html::apart(who.id, move || {
             let summary = mime::summarize(&raw);
             let (mut view, _) = mime::view(&raw)?;
             let quoted = view.html.take().and_then(|html| clean_html(&html.replace(" data-fp-style=\"", " style=\"")))
@@ -184,7 +184,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
             }
             _ => return Err(INVALID),
         }
-        fields = fields.validate().await?;
+        fields = fields.validate(who.id).await?;
     } else if mode.is_some() {
         return Err(INVALID);
     }
@@ -221,7 +221,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 pub async fn save(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let revision = if_match(&headers)?;
-    let fields: Fields = body::<Fields>(&headers, &bytes)?.validate().await?;
+    let fields: Fields = body::<Fields>(&headers, &bytes)?.validate(who.id).await?;
     let mut tx = app.db.begin().await?;
     let draft = owned(&mut *tx, &who, target.id, true).await?;
     if draft.state != "editing" { return Err(SUBMITTED) }

@@ -36,7 +36,7 @@ pub async fn image(State(app): State<Arc<App>>, headers: HeaderMap, target: Resu
     let who = actor(&app, &headers).await?;
     let Json(target) = target.map_err(|_| INVALID)?;
     let (_, raw) = messages::raw(&app, &who, target.message).await?;
-    let (view, urls) = crate::html::apart(move || mime::view(&raw)).await?.ok_or(MISSING)?;
+    let (view, urls) = crate::html::apart(who.id, move || mime::view(&raw)).await?.ok_or(MISSING)?;
     let remote_index = view.images.iter().take(target.index + 1).filter(|i| i.source == "remote").count();
     let image = view.images.get(target.index).ok_or(MISSING)?;
     if image.source != "remote" || remote_index == 0 { return Err(INVALID) }

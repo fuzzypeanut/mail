@@ -1,16 +1,18 @@
 //! Message listing, search, reading, attachments and server-side message operations.
 
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}, time::Duration};
 use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
-use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw}, imap, mime, ok, sync};
+use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw}, imap, mime, net::Failure, ok, sync};
 
 const PAGE: i64 = 100;
 pub const CHUNK: usize = 2 * 1024 * 1024;
+/// How long the download of one message may take in all. The Gateway waits for an answer no longer than that.
+const DOWNLOAD: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -140,19 +142,22 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fau
     let size = stored.unwrap_or(located.size);
     // A size that the server gave wrongly as negative or too large.
     if !(0..=mime::MAX_MESSAGE_BYTES as i32).contains(&size) { return Err(TOO_LARGE) }
-    let space = content::reading(size as usize).await?;
+    let space = content::reading(who.id, size as usize).await?;
     if stored.is_some() && let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? {
         return Ok((located, Raw::new(raw, space)));
     }
     let account = access::account(app, who, located.account_id, Level::Read).await?;
-    let mut connection = accounts::connect_imap(app, &account).await.map_err(Fault::server)?;
-    let result = async {
-        let selected = imap::select(&mut connection, &located.folder).await?;
-        if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
-        whole(&mut connection, located.uid as u32, size as usize).await
-    }.await;
-    imap::logout(connection).await;
-    let raw = result.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
+    // One limit for everything that is asked of the server, because the memory stays reserved meanwhile.
+    let raw = tokio::time::timeout(DOWNLOAD, async {
+        let mut connection = accounts::connect_imap(app, &account).await?;
+        let raw = async {
+            let selected = imap::select(&mut connection, &located.folder).await?;
+            if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
+            whole(&mut connection, located.uid as u32, size as usize).await
+        }.await;
+        tokio::spawn(imap::logout(connection));
+        raw
+    }).await.unwrap_or(Err(Failure::Timeout)).map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
     // A message that the database can't keep is shown all the same.
     match sync::store_body(app.db.begin().await?, id, &raw).await {
         Err(error) if sync::refuses(&error) => eprintln!("mail: the content of a message could not be stored"),
@@ -161,24 +166,35 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fau
     Ok((located, Raw::new(raw, space)))
 }
 
-/// Fetch a message, a large one in parts, so that it is held only once. The size is the server's, for which the memory is reserved. Some
-/// servers name it a little too small; a message that is much larger than that is refused.
-async fn whole(connection: &mut imap::Connection, uid: u32, size: usize) -> Result<Option<Vec<u8>>, crate::net::Failure> {
-    let most = size + size / 4 + CHUNK;
+/// Fetch a message, a large one in parts, so that it is held only once. The size is the server's, for which the memory is
+/// reserved. Some servers name it a little wrongly; a message that is much larger or smaller than that is refused.
+async fn whole(connection: &mut imap::Connection, uid: u32, size: usize) -> Result<Option<Vec<u8>>, Failure> {
     if size <= sync::BODY_CACHE_LIMIT as usize {
         let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
         let raw = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
-        return if raw.is_some_and(|raw| raw.len() > most) { Err(crate::net::Failure::Protocol) } else { Ok(raw.map(<[u8]>::to_vec)) };
+        return if raw.is_some_and(|raw| raw.len() > most(size)) { Err(Failure::Protocol) } else { Ok(raw.map(<[u8]>::to_vec)) };
     }
     let mut raw = Vec::with_capacity(size);
     loop {
         let fetched = imap::fetch(connection, &[uid], &format!("(UID BODY.PEEK[]<{}.{CHUNK}>)", raw.len())).await?;
-        let Some(part) = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body()) else { return Ok((!raw.is_empty()).then_some(raw)) };
-        if raw.len() + part.len() > most { return Err(crate::net::Failure::Protocol) }
-        raw.extend_from_slice(part);
-        // A server that sends the whole message all the same has sent everything.
-        if part.len() != CHUNK { return Ok(Some(raw)) }
+        // It is not there any more.
+        let Some(part) = fetched.iter().find(|f| f.uid == Some(uid)) else { return Ok(None) };
+        if add_part(&mut raw, part.body().unwrap_or_default(), size)? { return Ok(Some(raw)) }
     }
+}
+
+fn most(size: usize) -> usize { size + size / 4 + CHUNK }
+
+/// Add the next part of a message. Whether the message is complete: a server may send less than it was asked for, so a short
+/// part is not the end. The end is a part without content, or the size that the server named.
+fn add_part(raw: &mut Vec<u8>, part: &[u8], size: usize) -> Result<bool, Failure> {
+    // A server that knows no parts sends the whole message.
+    let all = raw.is_empty() && part.len() > CHUNK;
+    if part.len() > CHUNK && !all || raw.len() + part.len() > most(size) { return Err(Failure::Protocol) }
+    raw.extend_from_slice(part);
+    let complete = all || part.is_empty() || raw.len() == size;
+    if complete && raw.len() < size - size / 4 { return Err(Failure::Protocol) }
+    Ok(complete)
 }
 
 #[derive(Deserialize)]
@@ -192,7 +208,7 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     scope(&mut query, &who);
     query.push(" WHERE m.id=").push_bind(target.id);
     let row = query.build().fetch_optional(&app.db).await?.ok_or(MISSING)?;
-    let (raw, view, summary, attachments) = crate::html::apart(move || {
+    let (raw, view, summary, attachments) = crate::html::apart(who.id, move || {
         let (view, summary, attachments) = (mime::view(&raw), mime::summarize(&raw), mime::all_attachments(&raw));
         (raw, view, summary, attachments)
     }).await?;
@@ -226,12 +242,13 @@ static DIGESTS: Mutex<BTreeMap<Uuid, Option<[u8; 32]>>> = Mutex::new(BTreeMap::n
 
 /// What is known of the content of these messages (`mime::digest`). A message whose content is not cached has no entry:
 /// it was not downloaded yet, is large and was never opened, or is older than the retention period.
-async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fault> {
+async fn digests(app: &App, member: Uuid, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fault> {
     let mut found = BTreeMap::new();
     if ids.is_empty() { return Ok(found) }
     let cached: Vec<(Uuid, i32)> = sqlx::query_as("SELECT message_id, octet_length(raw) FROM message_body WHERE message_id = ANY($1) ORDER BY 2, 1")
         .bind(ids).fetch_all(&app.db).await?;
     let mut left = COMPARED;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
     for (id, size) in cached {
         let known = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?.get(&id).copied();
         let digest = match known {
@@ -239,10 +256,11 @@ async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fa
             None => {
                 left -= size as i64;
                 if left < 0 { break }
-                let space = content::reading(size as usize).await?;
+                // Without room for it in time this one is not known; the conversation is shown all the same.
+                let Ok(Ok(space)) = tokio::time::timeout_at(until, content::reading(member, size as usize)).await else { continue };
                 let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? else { continue };
                 let raw = Raw::new(raw, space);
-                let digest = crate::html::apart(move || mime::digest(&raw)).await?;
+                let Ok(digest) = crate::html::apart(member, move || mime::digest(&raw)).await else { continue };
                 let mut kept = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?;
                 if kept.len() >= 50_000 { kept.clear() }
                 kept.insert(id, digest);
@@ -308,7 +326,7 @@ pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let mut folders: BTreeMap<&str, BTreeSet<Uuid>> = BTreeMap::new();
     for message in &messages { if let Some(id) = message.message_id { folders.entry(id).or_default().insert(message.folder); } }
     let candidates: Vec<Uuid> = messages.iter().filter(|m| m.message_id.is_some_and(|id| folders[id].len() > 1)).map(|m| m.id).collect();
-    let content = digests(&app, &candidates).await?;
+    let content = digests(&app, who.id, &candidates).await?;
     let mut shown = merged(&messages, &content);
     shown.sort_by_key(|(index, _)| (rows[*index].get::<chrono::DateTime<chrono::Utc>,_>(7), messages[*index].id));
     ok(json!({"items": shown.iter().map(|(index, copies)| {
@@ -329,7 +347,7 @@ pub struct Part { message: Uuid, index: usize, #[serde(default)] offset: usize }
 pub async fn attachment(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>) -> Reply {
     let who = actor(&app, &headers).await?;
     let (_, raw) = raw(&app, &who, part.message).await?;
-    let answer = crate::html::apart(move || {
+    let answer = crate::html::apart(who.id, move || {
         let message = mime::parse(&raw).ok_or(MISSING)?;
         let (info, bytes) = mime::attachment_bytes(&message, part.index).ok_or(MISSING)?;
         if part.offset > bytes.len() { return Err(INVALID) }
@@ -425,7 +443,7 @@ pub struct Move { ids: Vec<Uuid>, folder: Option<Uuid>, role: Option<String> }
 /// Of the messages to move, those with a copy in the destination already: moving them there would make two of it. A copy is
 /// what a conversation shows once: the same Message-ID and the same content, if both are known. Trash and Junk take every
 /// message, because it is to leave the place where it is.
-async fn present(app: &App, movable: &[Located], targets: &BTreeMap<Uuid, String>) -> Result<BTreeSet<Uuid>, Fault> {
+async fn present(app: &App, member: Uuid, movable: &[Located], targets: &BTreeMap<Uuid, String>) -> Result<BTreeSet<Uuid>, Fault> {
     let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT m.id, c.id FROM message m
         JOIN unnest($2::uuid[], $3::text[]) AS target(account_id, name) ON target.account_id=m.account_id
         JOIN folder f ON f.account_id=m.account_id AND f.name=target.name AND coalesce(f.role,'') NOT IN ('trash','junk')
@@ -434,7 +452,7 @@ async fn present(app: &App, movable: &[Located], targets: &BTreeMap<Uuid, String
         .bind(movable.iter().map(|l| l.id).collect::<Vec<_>>()).bind(targets.keys().copied().collect::<Vec<_>>()).bind(targets.values().cloned().collect::<Vec<_>>())
         .fetch_all(&app.db).await?;
     let ids: BTreeSet<Uuid> = pairs.iter().flat_map(|(message, copy)| [*message, *copy]).collect();
-    let content = digests(app, &ids.into_iter().collect::<Vec<_>>()).await?;
+    let content = digests(app, member, &ids.into_iter().collect::<Vec<_>>()).await?;
     Ok(pairs.iter().filter(|(message, copy)| content.get(message).is_some_and(|digest| content.get(copy) == Some(digest))).map(|(message, _)| *message).collect())
 }
 
@@ -473,7 +491,7 @@ pub async fn move_messages(State(app): State<Arc<App>>, headers: HeaderMap, byte
     if movable.iter().any(|l| !targets.contains_key(&l.account_id)) || (movable.is_empty() && targets.is_empty()) {
         return Err(Fault(StatusCode::BAD_REQUEST, "NO_DESTINATION", "This account has no matching folder."));
     }
-    let present = present(&app, &movable, &targets).await?;
+    let present = present(&app, who.id, &movable, &targets).await?;
     let (staying, movable): (Vec<Located>, Vec<Located>) = movable.into_iter().partition(|l| present.contains(&l.id));
     if !staying.is_empty() {
         // The copy in the destination can be gone from the server already. Look at once, so that it does not stand in the way for long.
@@ -504,6 +522,26 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_message_is_whole_whatever_parts_the_server_sends() {
+        let message: Vec<u8> = (0..5 * 1024 * 1024 + 7).map(|n| (n % 251) as u8).collect();
+        fn download<'a>(size: usize, part: impl Fn(usize) -> &'a [u8]) -> Result<Vec<u8>, Failure> {
+            let mut raw = Vec::new();
+            loop { let next = part(raw.len()); if add_part(&mut raw, next, size)? { return Ok(raw) } }
+        }
+        // The server names a size that is right, a little too small or a little too large, and sends parts of this many bytes.
+        for named in [message.len(), message.len() - 100, message.len() + 100] {
+            for step in [CHUNK, CHUNK - 1, 700_001] {
+                let raw = download(named, |from| &message[from..(from + step).min(message.len())]).unwrap();
+                assert!(raw == message, "{named} {step} {}", raw.len());
+            }
+            assert!(download(named, |_| &message).unwrap() == message);
+        }
+        // Over much too early, and without an end.
+        assert!(download(message.len(), |from| if from == 0 { &message[..CHUNK] } else { &[] }).is_err());
+        assert!(download(message.len() - 1, |_| &message[..CHUNK]).is_err());
+    }
 
     #[test]
     fn only_copies_with_the_same_content_in_different_folders_are_shown_once() {

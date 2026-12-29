@@ -135,7 +135,7 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     let revision = crate::single(&headers, "if-match").and_then(|v| v.trim_matches('"').parse::<i64>().ok()).filter(|v| *v >= 0)
         .ok_or(crate::REVISION)?;
     let value = body::<Preferences>(&headers, &bytes)?;
-    let mut value: Preferences = crate::html::apart(move || value.validate()).await?.ok_or(INVALID)?;
+    let mut value: Preferences = crate::html::apart(who.id, move || value.validate()).await?.ok_or(INVALID)?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
     // The member's settings row first, as a settings write takes it: the two kinds of write wait for each other here.

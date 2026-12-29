@@ -8,7 +8,8 @@ use std::{borrow::Cow, cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}}
 use html5ever::{Attribute, ExpandedName, ParseOpts, QualName, interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink}, local_name, ns,
     tendril::{StrTendril, TendrilSink}};
 use tokio::sync::Semaphore;
-use crate::{Fault, UNAVAILABLE};
+use uuid::Uuid;
+use crate::{Fault, UNAVAILABLE, content::Shares};
 
 const DEPTH: usize = 256;
 const ELEMENTS: usize = 50_000;
@@ -104,10 +105,12 @@ impl TreeSink for Sink {
 /// Reading and cleaning messages takes processor time, so it is done beside the threads that answer requests, at most two at
 /// a time.
 static PLACES: Semaphore = Semaphore::const_new(2);
+/// So one member can't occupy both.
+static SHARES: Shares = Shares::new(1);
 const WAIT: Duration = Duration::from_secs(20);
 
-pub async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Fault> {
-    let place = tokio::time::timeout(WAIT, PLACES.acquire()).await.map_err(|_| UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
+pub async fn apart<T: Send + 'static>(member: Uuid, work: impl FnOnce() -> T + Send + 'static) -> Result<T, Fault> {
+    let place = tokio::time::timeout(WAIT, async { (SHARES.take(member).await, PLACES.acquire().await) }).await.map_err(|_| UNAVAILABLE)?;
     // The place is given back when the work ends, also when nobody waits for it any more.
     tokio::task::spawn_blocking(move || { let _place = place; work() }).await.map_err(|_| UNAVAILABLE)
 }

@@ -1,9 +1,9 @@
 //! Large values are read from and written to the database in parts. The database client holds a whole value several times
 //! over (in the arguments, in the connection's buffer, which it keeps, and as the value), and Mail has little memory.
 
-use std::{ops::Deref, time::Duration};
+use std::{collections::BTreeMap, ops::Deref, sync::{Arc, Mutex}, time::Duration};
 use sqlx::PgConnection;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use crate::{Fault, UNAVAILABLE};
 
@@ -21,8 +21,33 @@ const SMALL_MOST: usize = 16 * 1024 * 1024;
 /// How long a request waits for its turn, within the 30 seconds that the Gateway waits for the answer.
 const WAIT: Duration = Duration::from_secs(20);
 
+/// What one member may have of something that all members share, so that nobody can keep the others from it.
+pub struct Shares { each: usize, members: Mutex<BTreeMap<Uuid, Arc<Semaphore>>> }
+
+/// One member's share, until this is dropped.
+pub struct Share { _permit: Option<OwnedSemaphorePermit> }
+
+impl Shares {
+    pub const fn new(each: usize) -> Shares { Shares { each, members: Mutex::new(BTreeMap::new()) } }
+
+    /// Wait until this member has one of their own shares free.
+    pub async fn take(&self, member: Uuid) -> Share {
+        let own = {
+            let mut members = self.members.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Those who hold and those who wait have a reference of their own.
+            if members.len() >= 1000 { members.retain(|_, own| Arc::strong_count(own) > 1) }
+            members.entry(member).or_insert_with(|| Arc::new(Semaphore::new(self.each))).clone()
+        };
+        Share { _permit: own.acquire_owned().await.ok() }
+    }
+}
+
+/// Of the reservations of requests, one member has at most two small ones and one large one at a time.
+static SMALL_SHARES: Shares = Shares::new(2);
+static LARGE_SHARES: Shares = Shares::new(1);
+
 /// Memory that is reserved until this is dropped.
-pub struct Space { _permit: Option<SemaphorePermit<'static>> }
+pub struct Space { _permit: Option<SemaphorePermit<'static>>, _share: Option<Share> }
 
 fn part(bytes: usize) -> (&'static Semaphore, u32) {
     let (pool, most) = if bytes <= SMALL_MOST { (&SMALL, SMALL_KIB) } else { (&LARGE, LARGE_KIB) };
@@ -33,19 +58,24 @@ fn part(bytes: usize) -> (&'static Semaphore, u32) {
 /// for a second reservation while holding one: two that do so can wait for each other for ever.
 pub async fn reserve(bytes: usize) -> Space {
     let (pool, kib) = part(bytes);
-    Space { _permit: pool.acquire_many(kib).await.ok() }
+    Space { _permit: pool.acquire_many(kib).await.ok(), _share: None }
 }
 
 /// The same without waiting. None if there is no room now.
 #[allow(dead_code)]
 pub fn try_reserve(bytes: usize) -> Option<Space> {
     let (pool, kib) = part(bytes);
-    pool.try_acquire_many(kib).ok().map(|permit| Space { _permit: Some(permit) })
+    pool.try_acquire_many(kib).ok().map(|permit| Space { _permit: Some(permit), _share: None })
 }
 
-/// Room to read a message of this size for a request: the message, and its decoded content beside it.
-pub async fn reading(size: usize) -> Result<Space, Fault> {
-    tokio::time::timeout(WAIT, reserve(2 * size + 64 * 1024)).await.map_err(|_| UNAVAILABLE)
+/// Room to read a message of this size for a member's request: the message, and its decoded content beside it.
+pub async fn reading(member: Uuid, size: usize) -> Result<Space, Fault> {
+    let bytes = 2 * size + 64 * 1024;
+    tokio::time::timeout(WAIT, async {
+        // First the member's own share: who waits for that holds nothing that others wait for.
+        let share = if bytes <= SMALL_MOST { &SMALL_SHARES } else { &LARGE_SHARES }.take(member).await;
+        Space { _share: Some(share), ..reserve(bytes).await }
+    }).await.map_err(|_| UNAVAILABLE)
 }
 
 /// A message with the memory that is reserved for it.
@@ -96,4 +126,24 @@ async fn store(db: &mut PgConnection, id: Uuid, statement: &str, value: &[u8]) -
     sqlx::query(&statement.replace("{}", "(SELECT string_agg(data, ''::bytea ORDER BY place) FROM content_part WHERE submission_id=$1)")).bind(id).execute(&mut *db).await?;
     sqlx::query("DELETE FROM content_part WHERE submission_id=$1").bind(id).execute(&mut *db).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_member_has_one_large_reservation_and_leaves_room_for_others() {
+        let soon = |member, size| tokio::time::timeout(Duration::from_millis(200), reading(member, size));
+        let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let large = 12 * 1024 * 1024;
+        let held = soon(one, large).await.unwrap();
+        assert!(soon(one, large).await.is_err(), "a second large one of the same member");
+        assert!(soon(other, large).await.is_ok());
+        let small = (soon(one, 1).await.unwrap(), soon(one, 1).await.unwrap());
+        assert!(soon(one, 1).await.is_err(), "a third small one of the same member");
+        assert!(soon(other, 1).await.is_ok());
+        drop((held, small));
+        assert!(soon(one, large).await.is_ok() && soon(one, 1).await.is_ok());
+    }
 }
