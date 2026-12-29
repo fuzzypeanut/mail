@@ -378,6 +378,17 @@ fn drained(since: u64) -> Option<u32> {
     }
     Some(left)
 }
+/// The transport's programs that carry a message to its recipient, and note in the queue what became of it.
+const CARRIES: [&str; 2] = ["smtp", "lmtp"];
+/// The processes of one of these names that are not over.
+fn at_work(names: &[&str]) -> Vec<u32> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+        let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+        let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
+        (names.contains(&name) && !rest.trim_start().starts_with('Z')).then_some(pid)
+    }).collect()
+}
 /// Now, on the clock that /proc gives the start of a process in.
 fn ticks() -> u64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -461,6 +472,9 @@ const LEASE_MARGIN_MS: u64 = 50;
 /// How long the agent waits for the clock of the day to show the next second (`Agent::settled`).
 const CLOCK_WITHIN_MS: u64 = 1_200;
 
+/// How long an ordinary stop of the workload waits for the program. Less than the time Compose (10 seconds) and
+/// Kubernetes (30 seconds) give a workload that names none, before they end it. The definitions name none.
+const ENDS_WITHIN: Duration = Duration::from_secs(8);
 /// How long a renewal or a switch lets the program run: `wire::LEASE_MS`, and nothing else in the agent that is
 /// built. Only the unit tests have another value, and only those about a lease that is over at a certain step of a
 /// switch: with the lease of 3 seconds their steps were a few hundred ms apart, and a machine that was busy for that
@@ -840,6 +854,34 @@ impl Agent {
             if Some(pid as u32) == self.child { self.child = None; self.loaded = None; ended = true; }
             if self.watch.as_ref().is_some_and(|watch| watch.pid == pid as u32) { self.alone = true; }
         }
+    }
+
+    /// An ordinary stop of the workload: the program is told to end, and this process, with which everything in the
+    /// workload ends, waits for it for at most `ENDS_WITHIN`. A withdrawal of access does not come here: it lets the
+    /// lease run out, and the watcher ends the program then, whatever it does.
+    /// The transport is told twice. What the agent started is a script; the program itself, `master`, is a process under it that a
+    /// signal to the script does not reach. When `master` ends, no delivery begins any more, and one that is under way
+    /// goes on by itself. It is waited for: cut off after the receiver took the message and before the queue has a
+    /// note of that, the message would be delivered again. Not longer than the lease, which nothing renews by now.
+    fn stops(&mut self) {
+        let Some(child) = self.child else { return };
+        let (end, transport) = (Instant::now() + ENDS_WITHIN, self.program.name == "postfix");
+        if transport {
+            let mut known = std::collections::BTreeSet::from([child]);
+            family(&mut known);
+            for pid in at_work(&["master"]).into_iter().filter(|pid| known.contains(pid)) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); } }
+        }
+        unsafe { libc::kill(child as libc::pid_t, libc::SIGTERM); }
+        while self.child.is_some() && Instant::now() < end { self.reap(); std::thread::sleep(Duration::from_millis(20)); }
+        if !transport { return }
+        while !at_work(&["master"]).is_empty() && Instant::now() < end { self.reap(); std::thread::sleep(Duration::from_millis(20)); }
+        let (began, mut left) = (monotonic_ms(), at_work(&CARRIES).len());
+        if left == 0 { return }
+        while left > 0 && Instant::now() < end && monotonic_ms() < self.until { self.reap(); std::thread::sleep(Duration::from_millis(20)); left = at_work(&CARRIES).len(); }
+        log(&match left {
+            0 => format!("the last delivery under way was finished {} ms after postfix was stopped", monotonic_ms() - began),
+            _ => format!("{left} deliveries are cut off by the end of the lease: a message that its receiver took by now is delivered again"),
+        });
     }
 
     /// Collects what ended. Under a lease the program ended by itself, and the workload ends with it (the error).
@@ -1496,11 +1538,7 @@ fn run(program: &'static Program) -> Result<(), String> {
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
     loop {
         if STOP.load(Ordering::SeqCst) {
-            if let Some(child) = agent.child {
-                unsafe { libc::kill(child as libc::pid_t, libc::SIGTERM); }
-                let end = Instant::now() + Duration::from_secs(8);
-                while agent.child.is_some() && Instant::now() < end { agent.reap(); std::thread::sleep(Duration::from_millis(20)); }
-            }
+            agent.stops();
             return Ok(())
         }
         agent.collect()?;
@@ -1805,6 +1843,33 @@ mod tests {
         assert_eq!(agent.switch(1, &hash('1')), Err(Why::Failed));
         assert!(agent.child.is_none() && agent.current().is_none() && !agent.root.join(SWITCHING).exists());
         end(&mut agent);
+    }
+
+    /// An ordinary stop reaches the transport itself, which is not the process the agent started, and lets a delivery
+    /// that is under way finish; but not beyond the lease. The script stands for the transport: a wrapper, `master`
+    /// under it, and a delivery that no longer needs either.
+    #[test]
+    fn an_ordinary_stop_ends_the_transport_and_lets_a_delivery_finish_within_the_lease() {
+        const STANDS: &str = "d=/tmp/fp-agent-test-stop; mkdir -p $d; for name in master lmtp; do cp -f \"$(command -v sleep)\" $d/$name; done; ($d/lmtp \"$1\" &); $d/master 600 & wait";
+        static SHORT: Program = Program { name: "postfix", start: &["sh", "-c", STANDS, "sh", "1.5"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        static LONG: Program = Program { name: "postfix", start: &["sh", "-c", STANDS, "sh", "30"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        let _one = one();
+        for (program, finishes) in [(&SHORT, true), (&LONG, false)] {
+            let mut agent = volume_of(program);
+            agent.until = monotonic_ms() + 4_000;
+            assert!(agent.start());
+            let waited = Instant::now();
+            while at_work(&["master"]).is_empty() || at_work(&CARRIES).is_empty() { assert!(waited.elapsed() < Duration::from_secs(3), "the transport's stand-in did not start"); std::thread::sleep(Duration::from_millis(5)); }
+            let until = agent.until;
+            agent.stops();
+            let over = monotonic_ms();
+            assert!(agent.child.is_none() && at_work(&["master"]).is_empty(), "the transport still runs");
+            assert_eq!(at_work(&CARRIES).is_empty(), finishes, "finishes: {finishes}");
+            if finishes { assert!(over < until, "the delivery finished only after the lease") } else { assert!((until..until + 500).contains(&over), "{over} is not the end of the lease, {until}") }
+            for pid in at_work(&CARRIES) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); } }
+            end(&mut agent);
+        }
+        let _ = fs::remove_dir_all("/tmp/fp-agent-test-stop");
     }
 
     /// Review of pull request 84. A list of the queue that takes longer than a lease does not hold up the renewals: its

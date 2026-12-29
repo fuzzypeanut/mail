@@ -74,9 +74,11 @@ checked_again() { # before pods start: the same admission and hardening check on
   tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml >/dev/null \
     && tool definitions.py hardening /mail --manifests /work/manifests.yaml >/dev/null
 }
-emptied() { # no pod of the engine is left
-  kube -n "$namespace" scale statefulset mail-engine-a-postfix mail-engine-a-dovecot mail-engine-a-rspamd --replicas=0 >/dev/null \
-    && kube -n "$namespace" wait --for=delete pod/mail-engine-a-postfix-0 pod/mail-engine-a-dovecot-0 pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
+emptied() { # no pod of the engine is left; the transport ends first, as the operator's guide says ("Taking a backup")
+  kube -n "$namespace" scale statefulset mail-engine-a-postfix --replicas=0 >/dev/null \
+    && kube -n "$namespace" wait --for=delete pod/mail-engine-a-postfix-0 --timeout=120s >/dev/null \
+    && kube -n "$namespace" scale statefulset mail-engine-a-dovecot mail-engine-a-rspamd --replicas=0 >/dev/null \
+    && kube -n "$namespace" wait --for=delete pod/mail-engine-a-dovecot-0 pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
 }
 filled() { # a new pod of each, which runs
   local program

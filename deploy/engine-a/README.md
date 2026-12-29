@@ -43,6 +43,26 @@ The admission check admits the agent image only as the install step, by the repo
 
 **The chart expects**, created by the operator in the release's namespace: five PersistentVolumeClaims, `mail-engine-a-postfix-queue`, `mail-engine-a-dovecot-mail` and one `mail-engine-a-<program>-revision` for each of the three programs; and six Secrets, `mail-engine-a-postfix-tls`, `mail-engine-a-dovecot-tls`, `mail-engine-a-rspamd-dkim` and one `mail-engine-a-<program>-agent` for each of the three programs, with the file names above as keys. The revision claims are mounted for writing. The queue claim needs at least 225 MiB free (`min_free_mib` in the profile): Postfix takes no mail with less than one and a half times the largest message size.
 
+## Taking a backup
+
+**Nothing shipped takes this backup.** A backup is one set of three things: Mail's database, the queue volume and the
+mailbox volume. Copied while the programs run, they do not fit together. A message that is delivered between the
+copies is lost if the mailboxes were copied first, and arrives twice if the queue was.
+
+1. Stop Mail.
+2. Stop the transport (`postfix`), and wait until it has ended. It finishes the deliveries that are under way first.
+3. Stop the store (`dovecot`) and the filter (`rspamd`).
+4. Copy the queue volume, the mailbox volume and Mail's database. The order does not matter now.
+5. Start the engine and Mail again.
+
+On Compose, `docker compose stop postfix` returns when the transport has ended. In a cluster, scale the StatefulSet
+`mail-engine-a-postfix` to 0 and wait until its pod is gone, before the other two.
+
+**What can still arrive twice.** A message whose delivery is cut off after the receiver took it and before the
+transport noted that: in a crash, when all containers are stopped at once, or when the receiver needs longer for its
+answer than the transport may still run (at most 3 seconds). This is so at every such stop, with a backup or without
+one. The transport keeps the message then and delivers it again. It is never lost.
+
 ## After a restore
 
 **Before the first step: Mail sends again.** As soon as Mail runs on the restored database it sends what that database lists

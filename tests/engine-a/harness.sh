@@ -390,8 +390,14 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
   backup)
     # What an operator backs up, as one set (PRD 0093, E-22): the queue volume, the mailbox volume and Mail's database.
     # The workloads are stopped while the volumes are read, so that the set is of one moment. They start again after it.
+    # The transport first and by itself, in the order of the operator's guide (deploy/engine-a/README.md, "Taking a
+    # backup"): a delivery that is under way is finished by both sides, and is not in the queue and in a mailbox.
+    stopping=$(date +%s)
+    docker stop "$(containers transport)" >/dev/null
+    docker logs --since "$stopping" "$(containers transport)" >"$state/transport-stopped.log" 2>&1
+    grep 'postfix/master\[[0-9]*\]: terminating on signal 15' "$state/transport-stopped.log" >/dev/null || fail "the transport was not told to stop, it was cut off: $(tail -5 "$state/transport-stopped.log")"
     # shellcheck disable=SC2046
-    docker stop $(containers all) >/dev/null
+    docker stop $(containers store) $(containers filter) >/dev/null
     backup_files "${id}_"
     admit >/dev/null
     # shellcheck disable=SC2046
