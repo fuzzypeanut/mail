@@ -944,15 +944,26 @@ docker kill "$project-mail" >/dev/null
 expect 'the account of a killed synchronization' "$(crash_account "status, sync_claim IS NOT NULL")" 'syncing|t'
 docker start "$project-mail" >/dev/null
 run_phase sync_crashed
-rules_blocked 20 &
+# The rules stay locked until the check is done, however long the steps take on a loaded machine.
+as_owner >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
+SELECT pg_sleep(600);
+SQL
 holder=$!
-sleep 1
+rules_locked() { [ "$(level_locks rule_set "l.mode='AccessExclusiveLock' AND l.granted")" = 1 ]; }
+sync_waits() { [ "$(level_locks rule_set 'NOT l.granted')" != 0 ] && [ -n "$(crash_account sync_claim)" ]; }
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
-sleep 3
+await_state 'the synchronization to wait for the rules' sync_waits
 claim=$(crash_account sync_claim)
 sleep 12
 expect 'the claim of a long synchronization' "$(crash_account "sync_claim='$claim', sync_lease_until > clock_timestamp()")" 't|t'
-wait "$holder"
+as_owner >/dev/null <<'SQL'
+SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE c.relname='rule_set' AND l.mode='AccessExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid();
+SQL
+wait "$holder" || true
 run_phase sync_kept
 rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
