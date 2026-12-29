@@ -145,6 +145,8 @@ fi
 if [[ "$suites" == all || "$suites" == performance ]]; then
     step "Performance suite (Dovecot) with the Shell's browser fixture at $commit"
     FP_TEST_SUITE=performance FP_TEST_BROWSER_IMAGE="$tag-browser" bash tests/run.sh
+    step "Received messages that the database refuses"
+    FP_TEST_SUITE=received bash tests/run.sh
 fi
 
 step "Regression tests (tests/compat)"

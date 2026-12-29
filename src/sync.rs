@@ -299,46 +299,92 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     Ok((more, selected.keywords, taken))
 }
 
+/// What is stored of a new message before its content is downloaded.
+struct Header { id: Uuid, uid: i64, message_id: Option<String>, thread: String, subject: String, from_name: String, from_address: String,
+    recipients: serde_json::Value, sent_at: chrono::DateTime<chrono::Utc>, size: i32, seen: bool, flagged: bool, answered: bool,
+    keywords: serde_json::Value, attachments: bool, modseq: Option<i64>, state: &'static str, blocked: bool }
+
+impl Header {
+    /// The same message without anything that its sender wrote. It is listed without a subject and a sender, and read from
+    /// the mail server when a member opens it.
+    fn bare(&self) -> Header {
+        Header { id: self.id, uid: self.uid, message_id: None, thread: self.id.to_string(), subject: String::new(), from_name: String::new(),
+            from_address: String::new(), recipients: json!({"to": [], "cc": []}), sent_at: self.sent_at, size: self.size, seen: self.seen,
+            flagged: self.flagged, answered: self.answered, keywords: json!([]), attachments: self.attachments, modseq: self.modseq,
+            state: "failed", blocked: self.blocked }
+    }
+}
+
+/// The database refused a value: it can't hold it (class 22), a constraint forbids it (23), or it is too large (54). Trying
+/// again gives the same answer. Every other error says nothing about the value.
+pub fn refuses(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(|e| e.code()).is_some_and(|code| ["22", "23", "54"].iter().any(|class| code.starts_with(class)))
+}
+
 /// Store the headers of new messages. The number of messages stored.
 async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], pending_rules: bool,
     lists: &crate::blocking::Lists) -> Result<u64, Failure>
 {
-    let mut ids = Vec::new(); let mut uids = Vec::new(); let mut message_ids: Vec<Option<String>> = Vec::new();
-    let mut threads = Vec::new(); let mut subjects = Vec::new(); let mut from_names = Vec::new(); let mut from_addresses = Vec::new();
-    let mut recipients = Vec::new(); let mut dates = Vec::new(); let mut sizes = Vec::new(); let mut seen = Vec::new();
-    let mut flagged = Vec::new(); let mut answered = Vec::new(); let mut keywords = Vec::new(); let mut attachments = Vec::new();
-    let mut modseqs: Vec<Option<i64>> = Vec::new(); let mut states = Vec::new(); let mut blocked = Vec::new();
-    for item in fetched {
-        let Some(uid) = item.uid else { continue };
+    let headers: Vec<Header> = fetched.iter().filter_map(|item| {
         let header = item.header().unwrap_or_default();
         let summary = mime::summarize(header);
         let id = Uuid::new_v4();
-        let (is_seen, is_flagged, is_answered, words) = imap::flags(item);
-        let size = item.size.unwrap_or(0) as i32;
-        threads.push(mime::thread_key(&summary, &id.to_string()));
-        ids.push(id); uids.push(uid as i64); message_ids.push(summary.message_id.clone());
-        subjects.push(summary.subject.clone()); from_names.push(summary.from.name.clone()); from_addresses.push(summary.from.address.clone());
-        recipients.push(summary.recipients.clone());
-        dates.push(summary.sent_at.or_else(|| item.internal_date().map(|d| d.with_timezone(&chrono::Utc))).unwrap_or_else(chrono::Utc::now));
-        sizes.push(size); seen.push(is_seen); flagged.push(is_flagged); answered.push(is_answered); keywords.push(json!(words));
-        attachments.push(summary.has_attachments); modseqs.push(item.modseq.map(|m| m as i64));
-        states.push(if size > BODY_CACHE_LIMIT { "large" } else { "pending" });
-        // Any From address on a list blocks the message (B-2).
-        blocked.push(pending_rules && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty());
-    }
-    if ids.is_empty() { return Ok(0) }
+        let (seen, flagged, answered, words) = imap::flags(item);
+        let size = item.size.unwrap_or(0).min(i32::MAX as u32) as i32;
+        Some(Header { id, uid: item.uid? as i64, thread: mime::thread_key(&summary, &id.to_string()), message_id: summary.message_id, subject: summary.subject,
+            from_name: summary.from.name, from_address: summary.from.address, recipients: summary.recipients,
+            sent_at: summary.sent_at.or_else(|| item.internal_date().map(|d| d.with_timezone(&chrono::Utc))).unwrap_or_else(chrono::Utc::now),
+            size, seen, flagged, answered, keywords: json!(words), attachments: summary.has_attachments, modseq: item.modseq.map(|m| m as i64),
+            state: if size > BODY_CACHE_LIMIT { "large" } else { "pending" },
+            // Any From address on a list blocks the message (B-2).
+            blocked: pending_rules && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty() })
+    }).collect();
+    store_headers(app, held, folder, uidvalidity, &headers, pending_rules).await
+}
+
+/// All headers together. If the database refuses one, each by itself, so that no message keeps the others from being stored;
+/// the refused one is stored without what its sender wrote.
+async fn store_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, headers: &[Header], pending_rules: bool) -> Result<u64, Failure> {
+    if headers.is_empty() { return Ok(0) }
     let mut tx = held.begin(app).await?;
-    let stored = sqlx::query("INSERT INTO message (account_id,folder_id,uidvalidity,id,uid,message_id,thread_key,subject,from_name,from_address,recipients,
+    match write_headers(&mut tx, held.account.id, folder, uidvalidity, headers, pending_rules).await {
+        Ok(stored) => { tx.commit().await.map_err(database)?; return Ok(stored) }
+        Err(error) if refuses(&error) => tx.rollback().await.map_err(database)?,
+        Err(error) => return Err(database(error)),
+    }
+    let mut stored = 0;
+    for header in headers {
+        for header in [header, &header.bare()] {
+            let mut tx = held.begin(app).await?;
+            match write_headers(&mut tx, held.account.id, folder, uidvalidity, std::slice::from_ref(header), pending_rules).await {
+                Ok(count) => { tx.commit().await.map_err(database)?; stored += count; break }
+                Err(error) if refuses(&error) => { eprintln!("mail sync: a message header could not be stored as it is"); tx.rollback().await.map_err(database)? }
+                Err(error) => return Err(database(error)),
+            }
+        }
+    }
+    Ok(stored)
+}
+
+/// SQL: what the search finds of a message without its content. The database limits what one message may add to the search.
+const SEARCH: &str = "setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||left(recipients::text, 65536)),'B')";
+
+async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid, uidvalidity: i64, headers: &[Header], pending_rules: bool) -> Result<u64, sqlx::Error> {
+    fn column<T>(headers: &[Header], value: impl Fn(&Header) -> T) -> Vec<T> { headers.iter().map(value).collect() }
+    let h = headers;
+    let stored = sqlx::query(&format!("INSERT INTO message (account_id,folder_id,uidvalidity,id,uid,message_id,thread_key,subject,from_name,from_address,recipients,
             sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked,search,rules_applied)
-        SELECT $1,$2,$3,u.*, setweight(to_tsvector('simple', coalesce(u.subject,'')),'A') || setweight(to_tsvector('simple', u.from_name||' '||u.from_address||' '||u.recipients::text),'B'), NOT $21
+        SELECT $1,$2,$3,u.*, {SEARCH}, NOT $21
         FROM UNNEST($4::uuid[],$5::int8[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::timestamptz[],$13::int4[],
             $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[],$22::bool[])
             AS u(id,uid,message_id,thread_key,subject,from_name,from_address,recipients,sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked)
-        ON CONFLICT (folder_id,uidvalidity,uid) DO NOTHING")
-        .bind(held.account.id).bind(folder).bind(uidvalidity).bind(&ids).bind(&uids).bind(&message_ids).bind(&threads).bind(&subjects)
-        .bind(&from_names).bind(&from_addresses).bind(&recipients).bind(&dates).bind(&sizes).bind(&seen).bind(&flagged).bind(&answered)
-        .bind(&keywords).bind(&attachments).bind(&modseqs).bind(&states).bind(pending_rules).bind(&blocked).execute(&mut *tx).await.map_err(database)?;
-    tx.commit().await.map_err(database)?;
+        ON CONFLICT (folder_id,uidvalidity,uid) DO NOTHING"))
+        .bind(account).bind(folder).bind(uidvalidity).bind(column(h, |m| m.id)).bind(column(h, |m| m.uid)).bind(column(h, |m| m.message_id.clone()))
+        .bind(column(h, |m| m.thread.clone())).bind(column(h, |m| m.subject.clone())).bind(column(h, |m| m.from_name.clone()))
+        .bind(column(h, |m| m.from_address.clone())).bind(column(h, |m| m.recipients.clone())).bind(column(h, |m| m.sent_at))
+        .bind(column(h, |m| m.size)).bind(column(h, |m| m.seen)).bind(column(h, |m| m.flagged)).bind(column(h, |m| m.answered))
+        .bind(column(h, |m| m.keywords.clone())).bind(column(h, |m| m.attachments)).bind(column(h, |m| m.modseq))
+        .bind(column(h, |m| m.state)).bind(pending_rules).bind(column(h, |m| m.blocked)).execute(db).await?;
     Ok(stored.rows_affected())
 }
 
@@ -365,11 +411,15 @@ pub async fn store_body(mut tx: sqlx::Transaction<'static, sqlx::Postgres>, mess
     let preview = mime::preview(&text);
     sqlx::query("INSERT INTO message_body (message_id,raw) VALUES ($1,$2) ON CONFLICT (message_id) DO UPDATE SET raw=excluded.raw, cached_at=clock_timestamp()")
         .bind(message).bind(raw).execute(&mut *tx).await?;
-    sqlx::query("UPDATE message SET body_state='cached', body_text=$2, preview=$3, has_attachments=$4,
-        search=setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||recipients::text),'B')
-            || setweight(to_tsvector('simple', $2),'C') WHERE id=$1")
+    sqlx::query(&format!("UPDATE message SET body_state='cached', body_text=$2, preview=$3, has_attachments=$4,
+        search={SEARCH} || setweight(to_tsvector('simple', $2),'C') WHERE id=$1"))
         .bind(message).bind(text).bind(preview).bind(has_attachments).execute(&mut *tx).await?;
-    crate::scheduling::record(&mut *tx, message, raw).await?;
+    // An answer to an invitation that can't be stored doesn't keep the message from being read.
+    let mut answers = sqlx::Acquire::begin(&mut *tx).await?;
+    match crate::scheduling::record(&mut answers, message, raw).await {
+        Err(error) if refuses(&error) => { eprintln!("mail sync: an answer to an invitation could not be stored"); answers.rollback().await? }
+        recorded => { recorded?; answers.commit().await? }
+    }
     tx.commit().await
 }
 
@@ -428,7 +478,11 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
                         if raw.len() > BODY_CACHE_LIMIT as usize {
                             set_body_state(app, held, *id, "large").await?;
                         } else {
-                            store_body(held.begin(app).await?, *id, raw).await.map_err(database)?;
+                            match store_body(held.begin(app).await?, *id, raw).await {
+                                // It is read from the mail server when a member opens it.
+                                Err(error) if refuses(&error) => { eprintln!("mail sync: the content of a message could not be stored"); set_body_state(app, held, *id, "failed").await? }
+                                stored => stored.map_err(database)?,
+                            }
                         }
                     }
                 }
@@ -483,16 +537,15 @@ async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<()> {
 /// for as long as those levels allow. Headers stay listed and content is fetched again from the server on demand; nothing
 /// is ever removed from the mail server.
 async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
-    sqlx::query("WITH expired AS (
+    sqlx::query(&format!("WITH expired AS (
             DELETE FROM message_body b USING message m, account a
                 LEFT JOIN level_setting s ON s.level='server' AND s.organization=''
                 LEFT JOIN level_setting o ON o.level='organization' AND o.organization=a.organization
             WHERE b.message_id=m.id AND m.account_id=a.id
               AND m.sent_at < clock_timestamp() - make_interval(days => least(a.retention_days, s.retention_max, o.retention_max))
             RETURNING b.message_id)
-        UPDATE message SET body_state='expired', body_text=NULL,
-            search=setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||recipients::text),'B')
-        WHERE id IN (SELECT message_id FROM expired)").execute(&app.db).await?;
+        UPDATE message SET body_state='expired', body_text=NULL, search={SEARCH}
+        WHERE id IN (SELECT message_id FROM expired)")).execute(&app.db).await?;
     sqlx::query("DELETE FROM scheduling_reply WHERE received_at < clock_timestamp() - interval '180 days'").execute(&app.db).await?;
     // A settings write retried after a week is checked against the revision alone.
     sqlx::query("DELETE FROM setting_request WHERE created_at < clock_timestamp() - interval '7 days'").execute(&app.db).await?;

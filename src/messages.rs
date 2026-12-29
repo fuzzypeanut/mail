@@ -150,7 +150,11 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Vec<u8>),
     imap::logout(connection).await;
     let raw = result.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
     if raw.len() > mime::MAX_MESSAGE_BYTES { return Err(TOO_LARGE) }
-    sync::store_body(app.db.begin().await?, id, &raw).await?;
+    // A message that the database can't keep is shown all the same.
+    match sync::store_body(app.db.begin().await?, id, &raw).await {
+        Err(error) if sync::refuses(&error) => eprintln!("mail: the content of a message could not be stored"),
+        stored => stored?,
+    }
     Ok((located, raw))
 }
 

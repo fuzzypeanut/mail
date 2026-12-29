@@ -239,6 +239,11 @@ if [ "${FP_TEST_SUITE:-api}" = access ]; then
     . "$tests/background-access.sh"
     exit 0
 fi
+if [ "${FP_TEST_SUITE:-api}" = received ]; then
+    run_phase setup
+    . "$tests/received-bounds.sh"
+    exit 0
+fi
 # PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
 # double as the engine; and migrations 0016 to 0021 over the schema before them, as the migration role in a schema of its own.
 # The image is the Dockerfile's test target, which holds the compiled tests.

@@ -25,11 +25,40 @@ fn mailboxes(list: Option<mail_parser::AddressList<'_>>) -> Vec<Mailbox> {
     })).take(500).collect()).unwrap_or_default()
 }
 
+/// An identifier as Mail stores it. Every value that comes from a message goes through this function, `clean_line` or
+/// `clean_text` before it is stored: the database takes no null character, and an index takes no more than 2704 bytes.
+fn clean_id(id: &str) -> String {
+    let id = clean_line(id.trim_matches(['<', '>', ' ']), ID);
+    id[..id.floor_char_boundary(ID)].to_owned()
+}
+
+/// The most bytes of a Message-ID, and so of what names a conversation.
+const ID: usize = 900;
+/// The most bytes of the recipients of one message that are kept for lists, rules and the search. Reading the message shows all.
+const RECIPIENTS: usize = 64 * 1024;
+
+/// Text of several lines without null characters, in at most `max` bytes.
+fn clean_text(text: &str, max: usize) -> String {
+    text[..text.floor_char_boundary(max)].replace('\0', "")
+}
+
+/// The first recipients, To before Cc, as far as there is room for them.
+fn recipients(to: Vec<Mailbox>, cc: Vec<Mailbox>) -> Value {
+    let mut left = RECIPIENTS;
+    let mut fitting = |list: Vec<Mailbox>| list.into_iter().take_while(|m| {
+        // As the database writes it, with quotation marks and backslashes marked.
+        let size = serde_json::to_string(m).map_or(usize::MAX, |text| text.len() + 8);
+        let fits = size <= left;
+        left = if fits { left - size } else { 0 };
+        fits
+    }).collect::<Vec<_>>();
+    let to = fitting(to);
+    json!({"to": to, "cc": fitting(cc)})
+}
+
 pub fn clean_line(value: &str, max: usize) -> String {
     value.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_owned()
 }
-
-fn bracketed(id: &str) -> String { clean_line(id.trim_matches(['<', '>', ' ']), 900) }
 
 pub struct Summary {
     pub message_id: Option<String>,
@@ -53,16 +82,16 @@ pub fn summarize(raw: &[u8]) -> Summary {
     let authors = authors(message);
     let from = authors.iter().find_map(|(name, text)| first_address(text).map(|address| Mailbox { name: clean_line(name, 200), address }))
         .or_else(|| authors.first().map(|(name, text)| Mailbox { name: clean_line(name, 200), address: clean_line(text, 254) })).unwrap_or_default();
-    let refs: Vec<String> = message.references().map(|list| list.iter().map(bracketed).filter(|s| !s.is_empty()).take(50).collect()).unwrap_or_default();
+    let refs: Vec<String> = message.references().map(|list| list.iter().map(clean_id).filter(|s| !s.is_empty()).take(50).collect()).unwrap_or_default();
     let has_attachments = message.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart")
         && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("mixed")));
     Summary {
-        message_id: message.message_id().map(bracketed).filter(|s| !s.is_empty()),
-        in_reply_to: message.in_reply_to().and_then(|list| list.first().map(bracketed)).filter(|s| !s.is_empty()),
+        message_id: message.message_id().map(clean_id).filter(|s| !s.is_empty()),
+        in_reply_to: message.in_reply_to().and_then(|list| list.first().map(clean_id)).filter(|s| !s.is_empty()),
         refs,
         subject: clean_line(message.subject().unwrap_or_default(), 998),
         from,
-        recipients: json!({"to": mailboxes(message.to()), "cc": mailboxes(message.cc())}),
+        recipients: recipients(mailboxes(message.to()), mailboxes(message.cc())),
         sent_at: message.date().and_then(|d| chrono::DateTime::parse_from_rfc3339(&d.to_rfc3339()).ok()).map(|d| d.with_timezone(&chrono::Utc)),
         has_attachments,
     }
@@ -368,7 +397,7 @@ pub fn attachments(message: &Message<'_>) -> Vec<Attachment> {
             if part.is_message() { "message.eml".into() } else { format!("attachment-{}", index + 1) }
         });
         Attachment { index, name, content_type, size: part.decoded_len(), inline: part.is_inline() && part.content_id().is_some(),
-            content_id: part.content_id().map(|c| bracketed(c)) }
+            content_id: part.content_id().map(|c| clean_id(c)) }
     }).collect()
 }
 
@@ -429,7 +458,7 @@ pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
                     if index >= 200 { return None }
                     let trimmed = value.trim();
                     if let Some(cid) = trimmed.strip_prefix("cid:") {
-                        let attachment = inline.get(&bracketed(cid)).copied();
+                        let attachment = inline.get(&clean_id(cid)).copied();
                         guard.0.push(Image { index, source: if attachment.is_some() { "inline" } else { "missing" }, attachment });
                     } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
                         guard.0.push(Image { index, source: "remote", attachment: None });
@@ -504,8 +533,7 @@ pub fn all_attachments(raw: &[u8]) -> Vec<Attachment> { parse(raw).map(|m| attac
 
 pub fn index_text(raw: &[u8]) -> (String, bool) {
     let Some(message) = parse(raw) else { return (String::new(), false) };
-    let mut text: String = message.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
-    if text.len() > MAX_INDEX_TEXT { text.truncate(text.floor_char_boundary(MAX_INDEX_TEXT)) }
+    let text = message.body_text(0).map(|t| clean_text(&t, MAX_INDEX_TEXT)).unwrap_or_default();
     let has = message.attachments().any(|p| !(p.is_inline() && p.content_id().is_some()));
     (text, has)
 }
