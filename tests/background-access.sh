@@ -88,7 +88,7 @@ access_policy current
 soon
 until_relayed 'Access held' 60
 run_phase background_received held
-echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body and the synchronization at once'
+echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body, and the synchronization, once the five seconds are over'
 
 # The other way in which a held delivery ends: its connection is lost. Then the attempt counts, and the message waits as after
 # any failed connection. Put back for want of an answer, it has 0 attempts (above).
