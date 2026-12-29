@@ -146,6 +146,167 @@ try {
   await compose.waitFor({state: 'detached'})
   pass('reply prefilled recipient, subject and quote and sent with Ctrl+Enter')
 
+  // A note to oneself is in Inbox and in Sent, and the conversation shows it once.
+  await tab.getByRole('button', {name: 'New message'}).click()
+  await compose.getByLabel('To', {exact: true}).fill('alice@example.test')
+  await compose.getByPlaceholder('Subject').fill('Browser note to self')
+  await compose.getByText(/^Saved /).waitFor({timeout: 15000})
+  await compose.getByRole('button', {name: 'Send', exact: true}).click()
+  const place = name => tab.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name}).first().click()
+  // The second round finds both copies with their content in Mail.
+  for (const name of [/^Sent/, /^Inbox/, /^Sent/, /^Inbox/]) {
+    await place(name)
+    await (await reveal(tab, 'Browser note to self', 120)).click()
+    await tab.getByRole('heading', {name: 'Browser note to self'}).waitFor()
+    await tab.locator('.mail-reply-bar').waitFor()
+    await tab.locator('.mail-message-meta').first().waitFor()
+  }
+  assert.equal(await tab.locator('.mail-message').count(), 1, 'one message for the two copies')
+  // Starred from Sent, the copy in Inbox gets the star, so that Starred lists the note once.
+  const starredFromSent = async button => {
+    await place(/^Sent/)
+    await (await reveal(tab, 'Browser note to self')).click()
+    await tab.locator('.mail-reply-bar').waitFor()
+    const saved = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+    await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: button, exact: true}).click()
+    await saved
+    await place(/^Starred/)
+    await tab.getByRole('heading', {name: 'Starred'}).waitFor()
+    return tab.locator('.mail-row', {hasText: 'Browser note to self'})
+  }
+  const starred = await starredFromSent('Star')
+  await starred.first().waitFor()
+  assert.equal(await starred.count(), 1, 'the note is under Starred once')
+  await (await starredFromSent('Remove star')).waitFor({state: 'detached'})
+  const bar = tab.getByRole('toolbar', {name: 'Conversation actions'})
+  const threads = '**/api/v1/plugins/org.fuzzypeanut.mail/thread?*', flagging = '**/api/v1/plugins/org.fuzzypeanut.mail/messages/flags'
+  const nextFlags = () => tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.request().postDataJSON().flagged !== undefined)
+  // A change that is not saved goes back, in the reader and in the list, with a notice.
+  const unsaved = async () => {
+    const notice = tab.locator('.mail-toast', {hasText: 'The change could not be saved on the server.'})
+    // The notice of an earlier failure goes first, so that this one has to show its own.
+    await notice.waitFor({state: 'detached'})
+    await tab.route(flagging, route => route.request().postDataJSON().flagged === undefined ? route.continue() : route.fulfill({status: 503, body: ''}))
+    const failed = nextFlags()
+    const button = bar.locator('button[aria-pressed]'), before = await button.getAttribute('aria-label')
+    await button.click()
+    assert.equal((await failed).status(), 503)
+    await notice.waitFor()
+    await bar.getByRole('button', {name: before, exact: true}).waitFor()
+    await tab.waitForTimeout(500)
+    assert.equal(await button.getAttribute('aria-label'), before, 'a star that was not saved goes back')
+    await tab.unroute(flagging)
+  }
+  // A star on the other copy only: the conversation shows it, whichever copy is opened, and the first click removes it.
+  for (const [starredIn, openedIn] of [[/^Sent/, /^Inbox/], [/^Inbox/, /^Sent/]]) {
+    await place(starredIn)
+    const saved = tab.waitForResponse(response => response.url().endsWith('/messages/flags') && response.ok())
+    await (await reveal(tab, 'Browser note to self')).getByRole('button', {name: 'Star', exact: true}).click()
+    await saved
+    await place(openedIn)
+    const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
+    await (await reveal(tab, 'Browser note to self')).click()
+    await loaded
+    const actions = bar
+    await actions.getByRole('button', {name: 'Remove star', exact: true}).waitFor()
+    await unsaved()
+    const removed = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
+    await actions.getByRole('button', {name: 'Remove star', exact: true}).click()
+    const request = (await removed).postDataJSON()
+    assert.ok(request.flagged === false && request.ids.length === 2, 'the star is removed from both copies')
+    assert.ok((await (await removed).response()).ok())
+    await actions.getByRole('button', {name: 'Star', exact: true}).waitFor()
+    await place(starredIn)
+    await (await reveal(tab, 'Browser note to self')).getByRole('button', {name: 'Star', exact: true}).waitFor()
+  }
+  pass('a star on the copy in Sent or in Inbox is shown and removed from the conversation of the other copy')
+  // The copy in Sent is there already: moving the one in Inbox to Sent leaves it where it is, and says so.
+  await place(/^Inbox/)
+  await (await reveal(tab, 'Browser note to self')).click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Move to folder'}).click()
+  await tab.getByRole('dialog').getByLabel('Folder').selectOption({label: 'Sent'})
+  await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click()
+  await tab.locator('.mail-toast', {hasText: 'Already in Sent. The message you chose stays where it is.'}).waitFor()
+  for (const name of [/^Sent/, /^Inbox/]) {
+    await place(name)
+    await reveal(tab, 'Browser note to self')
+    assert.equal(await tab.locator('.mail-row', {hasText: 'Browser note to self'}).count(), 1, 'one copy in each folder')
+  }
+  pass('a message is not moved to a folder that has a copy of it')
+  // Snoozed from Sent, the copy in Inbox waits, and only that one.
+  await place(/^Sent/)
+  await (await reveal(tab, 'Browser note to self')).click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('toolbar', {name: 'Conversation actions'}).getByRole('button', {name: 'Snooze'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Tomorrow'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Snooze', exact: true}).click()
+  await tab.locator('.mail-toast', {hasText: 'Snoozed until'}).waitFor()
+  await place(/^Inbox/)
+  await tab.locator('.mail-row').first().waitFor()
+  assert.equal(await row(tab, 'Browser note to self').count(), 0, 'the copy in Inbox is snoozed')
+  await place(/^Snoozed/)
+  await row(tab, 'Browser note to self').waitFor()
+  assert.equal(await tab.locator('.mail-row', {hasText: 'Browser note to self'}).count(), 1, 'the copy in Sent is not snoozed')
+  await row(tab, 'Browser note to self').click()
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.getByRole('button', {name: 'Move to Trash'}).click()
+  await tab.locator('.mail-toast', {hasText: 'Moved to Trash.'}).waitFor()
+  for (const name of [/^Sent/, /^Inbox/]) {
+    await place(name)
+    await tab.locator('.mail-row').first().waitFor()
+    assert.equal(await row(tab, 'Browser note to self').count(), 0, 'no copy stays behind')
+  }
+  pass('a note to oneself is shown once, Star and Snooze take the copy in Inbox only, and Move to Trash takes the copies in Inbox and in Sent')
+
+  // The star of the opened message, set and removed without leaving it. The conversation isn't loaded again for it.
+  await tab.getByRole('button', {name: /Inbox/}).first().click()
+  const loaded = tab.waitForResponse(response => response.url().includes('/thread?') && response.ok())
+  await (await reveal(tab, 'Rich newsletter')).click()
+  await loaded
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.locator('.mail-message-meta').first().waitFor()
+  let reloads = 0
+  const count = request => { if (request.url().includes('/thread?')) reloads++ }
+  tab.on('request', count)
+  for (const [button, next, flagged] of [['Star', 'Remove star', true], ['Remove star', 'Star', false]]) {
+    const saved = tab.waitForRequest(request => request.url().endsWith('/messages/flags') && request.method() === 'POST')
+    await bar.getByRole('button', {name: button, exact: true}).click()
+    assert.equal((await saved).postDataJSON().flagged, flagged)
+    assert.ok((await (await saved).response()).ok())
+    await tab.waitForTimeout(1000)
+    assert.equal(await bar.getByRole('button', {name: next, exact: true}).count(), 1, `the button says "${next}" after "${button}"`)
+  }
+  tab.off('request', count)
+  assert.equal(reloads, 0, 'the conversation was not loaded again for a star')
+  pass('the star of the opened message was set and removed without leaving it')
+  // Set while the conversation is still loading: the older answer does not take it back.
+  await tab.getByRole('button', {name: /Inbox/}).first().click()
+  let answer
+  const answered = new Promise(resolve => { answer = resolve })
+  await tab.route(threads, async route => { const response = await route.fetch(); await answered; await route.fulfill({response}) })
+  const asked = tab.waitForRequest(request => request.url().includes('/thread?'))
+  await (await reveal(tab, 'Rich newsletter')).click()
+  await asked
+  await tab.waitForTimeout(1000)
+  const early = nextFlags()
+  await bar.getByRole('button', {name: 'Star', exact: true}).click()
+  assert.ok((await early).ok())
+  const late = tab.waitForResponse(response => response.url().includes('/thread?'))
+  answer()
+  await late
+  await tab.locator('.mail-reply-bar').waitFor()
+  await tab.waitForTimeout(1000)
+  assert.equal(await bar.getByRole('button', {name: 'Remove star', exact: true}).count(), 1, 'a star set during loading is still shown')
+  await tab.unroute(threads)
+  await unsaved()
+  const taken = nextFlags()
+  await bar.getByRole('button', {name: 'Remove star', exact: true}).click()
+  assert.ok((await taken).ok())
+  await unsaved()
+  await (await reveal(tab, 'Rich newsletter')).getByRole('button', {name: 'Star', exact: true}).waitFor()
+  pass('a star set while the conversation loads stays, and one that could not be saved goes back')
+
   const bulkSubjects = async () => (await tab.locator('.mail-row .mail-row-subject').allInnerTexts()).map(t => t.replace(/^Unread\.\s*/, '').trim()).filter(t => t.startsWith('Bulk'))
   const [target] = await bulkSubjects()
   await row(tab, target).click()

@@ -8,7 +8,7 @@
   import Reader from './Reader.svelte'
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
-  import type {Account, Context, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
+  import type {Account, Context, Copy, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
   import {PreferenceConflict, PreferenceStore, signatureText, unloaded, type Loaded, type Preferences} from './preferences'
   import {BlockedSenders} from './blocking'
   import {modal, restore, returnsFocus} from './modal'
@@ -70,7 +70,7 @@
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
   let filtersOpen = $state(false)
   let searchInput = $state<HTMLInputElement>()
-  let dialog = $state<{kind: 'move'; ids: string[]} | {kind: 'snooze'; ids: string[]} | {kind: 'label'; ids: string[]} | {kind: 'folder'; account: string; folder?: Folder; mode: 'create' | 'rename' | 'delete'} | {kind: 'help'} | {kind: 'confirm-delete'; ids: string[]} | {kind: 'resend'; submission: Submission}>()
+  let dialog = $state<{kind: 'move'; ids: string[]; note: string} | {kind: 'snooze'; ids: string[]} | {kind: 'label'; ids: string[]} | {kind: 'folder'; account: string; folder?: Folder; mode: 'create' | 'rename' | 'delete'} | {kind: 'help'} | {kind: 'confirm-delete'; ids: string[]} | {kind: 'resend'; submission: Submission}>()
   let dialogValue = $state('')
   let dialogParent = $state('')
   let contactsLookup = $state(false)
@@ -262,8 +262,8 @@
   } : undefined)
 
   // ---- Message operations ----
-  async function flags(ids: string[], change: Record<string, unknown>, message?: string) {
-    if (!ids.length) return
+  async function flags(ids: string[], change: Record<string, unknown>, message?: string): Promise<boolean> {
+    if (!ids.length) return true
     const before = items
     items = items.map(i => ids.includes(i.id) ? {...i, ...('seen' in change ? {seen: change.seen as boolean} : {}),
       ...('flagged' in change ? {flagged: change.flagged as boolean} : {})} : i)
@@ -272,7 +272,17 @@
       if (message) notice(message)
       void refreshAccounts()
       if ('snoozeUntil' in change || 'addLabel' in change || 'removeLabel' in change) void refreshList()
-    } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')) }
+      return true
+    } catch (e) { items = before; notice(explain(e, 'The change could not be saved on the server.')); return false }
+  }
+
+  /** Star or unstar messages. If that cannot be saved, the opened message goes back to what it was. */
+  async function star(ids: string[], on: boolean): Promise<boolean> {
+    const before = opened && ids.includes(opened.id) ? opened : undefined
+    if (before) opened = {...before, flagged: on}
+    const saved = await flags(ids, {flagged: on})
+    if (!saved && before && opened?.id === before.id) opened = {...opened, flagged: before.flagged}
+    return saved
   }
 
   function removeFromList(ids: string[]) {
@@ -289,9 +299,14 @@
   async function move(ids: string[], target: {role?: Role; folder?: string}, message: string) {
     if (!ids.length) return
     try {
-      const result = await api.send<{moved: string[]}>('POST', '/messages/move', {ids, ...target})
-      removeFromList(result.moved)
-      notice(result.moved.length < ids.length ? `${message} Some messages were not moved.` : message)
+      // "present" are messages with a copy in the destination already. They stay, so that it does not get them twice.
+      const {moved, present} = await api.send<{moved: string[]; present: string[]}>('POST', '/messages/move', {ids, ...target})
+      removeFromList(moved)
+      const folder = target.folder ? folderById.get(target.folder) : undefined
+      const place = target.role ? roleNames[target.role] : folder?.role ? roleNames[folder.role] : folder?.name
+      notice(present.length === ids.length ? `Already in ${place}. ${ids.length === 1 ? 'The message you chose stays' : 'The messages you chose stay'} where ${ids.length === 1 ? 'it is' : 'they are'}.`
+        : present.length ? `${moved.length} of ${ids.length} messages moved. ${present.length} already in ${place} stayed where ${present.length === 1 ? 'it was' : 'they were'}.`
+        : moved.length < ids.length ? `${message} Some messages were not moved.` : message)
       void refreshAccounts()
     } catch (e) { notice(explain(e, 'The messages could not be moved.')) }
   }
@@ -305,28 +320,34 @@
     } catch (e) { notice(explain(e, 'The messages could not be deleted.')) }
   }
 
-  function trash(ids: string[]) {
-    const inTrash = ids.every(id => items.find(i => i.id === id)?.folderRole === 'trash')
-    if (inTrash) { dialog = {kind: 'confirm-delete', ids}; return }
-    void move(ids, {role: 'trash'}, ids.length === 1 ? 'Moved to Trash.' : `${ids.length} messages moved to Trash.`)
+  /** Says where the copies stay that an action on a conversation does not move. */
+  function staying(copies: Copy[]) {
+    const names = [...new Set(copies.map(c => { const folder = folderById.get(c.folderId); return folder ? (folder.role ? roleNames[folder.role] : folder.name) : '' }).filter(Boolean))]
+    return names.length ? ` The copy in ${names.join(' and in ')} stays there.` : ''
   }
 
-  function action(kind: string, ids: string[]) {
+  function trash(ids: string[], shown = ids.length) {
+    const inTrash = ids.every(id => items.find(i => i.id === id)?.folderRole === 'trash')
+    if (inTrash) { dialog = {kind: 'confirm-delete', ids}; return }
+    void move(ids, {role: 'trash'}, shown === 1 ? 'Moved to Trash.' : `${shown} messages moved to Trash.`)
+  }
+
+  function action(kind: string, ids: string[], about?: {shown: number; elsewhere: Copy[]}): void | Promise<boolean> {
     if (!ids.length) return
     // Read-only shared mailboxes cannot be organized.
-    const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? (opened?.id === id ? opened : undefined)
+    const writable = ids.filter(id => { const item = items.find(i => i.id === id) ?? opened
       return !item || accountById.get(item.accountId)?.access !== 'read' })
     if (!writable.length) { notice('This shared mailbox is read-only.'); return }
     ids = writable
     switch (kind) {
-      case 'archive': void move(ids, {role: 'archive'}, ids.length === 1 ? 'Archived.' : `${ids.length} messages archived.`); break
-      case 'trash': trash(ids); break
+      case 'archive': void move(ids, {role: 'archive'}, (ids.length === 1 ? 'Archived.' : `${ids.length} messages archived.`) + staying(about?.elsewhere ?? [])); break
+      case 'trash': trash(ids, about?.shown); break
       case 'delete': dialog = {kind: 'confirm-delete', ids}; break
       case 'unread': void flags(ids, {seen: false}); opened = undefined; break
       case 'read': void flags(ids, {seen: true}); break
-      case 'star': void flags(ids, {flagged: true}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: true}; break
-      case 'unstar': void flags(ids, {flagged: false}); if (opened && ids.includes(opened.id)) opened = {...opened, flagged: false}; break
-      case 'move': dialogValue = ''; dialog = {kind: 'move', ids}; break
+      case 'star': return star(ids, true)
+      case 'unstar': return star(ids, false)
+      case 'move': dialogValue = ''; dialog = {kind: 'move', ids, note: staying(about?.elsewhere ?? [])}; break
       case 'snooze': dialogValue = ''; dialog = {kind: 'snooze', ids}; break
       case 'label': dialogValue = ''; dialog = {kind: 'label', ids}; break
       case 'inbox': void move(ids, {role: 'inbox'}, 'Moved to Inbox.'); break
@@ -421,7 +442,7 @@
     dialog = undefined
     if (current.kind === 'move') {
       const folder = folderById.get(dialogValue)
-      if (folder) await move(current.ids, {folder: folder.id}, `Moved to ${folder.role ? roleNames[folder.role] : folder.name}.`)
+      if (folder) await move(current.ids, {folder: folder.id}, `Moved to ${folder.role ? roleNames[folder.role] : folder.name}.${current.note}`)
     } else if (current.kind === 'snooze') {
       const until = new Date(dialogValue)
       if (!isNaN(until.getTime())) {
