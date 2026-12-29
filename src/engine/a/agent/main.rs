@@ -1964,7 +1964,12 @@ mod tests {
         forget(&agent);
         assert_eq!(exchange(&mut agent, renew(), nothing).refused, Some(Why::NotNoted));
         drop(reading);
-        assert_eq!(exchange(&mut agent, renew(), nothing).refused, None);
+        // Nor for the thread that notes the queue after a switch, which may read it right now: then the next renewal is taken.
+        let waited = Instant::now();
+        while let Some(refused) = exchange(&mut agent, renew(), nothing).refused {
+            assert!(refused == Why::NotNoted && waited.elapsed() < Duration::from_secs(10), "{refused:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(agent.child.is_some() && noted(&agent).contains("4B2 "), "{}", noted(&agent));
         end(&mut agent);
     }
