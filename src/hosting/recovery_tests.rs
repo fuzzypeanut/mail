@@ -183,8 +183,12 @@ async fn a_change_does_not_conflict_with_itself_when_a_move_raises_the_number_in
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes_that_wait() {
+    // Alone: it holds the turn, and a test of a move that raised the number just before the settings update would make the
+    // adapter take that update from the tables, at once and without the delay (`EngineA::ready`).
+    let alone = alone().await;
     let (db, sealer, agents) = (database().await, sealer(), Agents::new());
-    let (first, second, third, fourth) = (organization(&db, "example.test").await, organization(&db, "example.test").await, organization(&db, "example.test").await, organization(&db, "example.test").await);
+    let own = async || organization_alone(&db, "example.test", &alone).await;
+    let (first, second, third, fourth) = (own().await, own().await, own().await, own().await);
     let engine = Arc::new(agents.engine().confined(&[&first.name, &second.name, &third.name, &fourth.name]));
     engine.attach(&db);
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
@@ -249,11 +253,19 @@ async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes
     }
     // The slow change gave way: recorded, not in force, to be asked again.
     assert_eq!(slow.await.expect("the slow change ends"), Ok(Changed { revision: 5, state: RevisionState::Pending }));
-    // The changes that waited before the revocation were asked after it: the engine took each (asked while the
-    // withdrawal was owed it would have deferred them), and Mail settled each after it had the confirmation.
+    // The changes that waited before the revocation were made after it: Mail settled each after it had the confirmation.
+    // One of them can get the turn while the revocation is being committed: the slow change gives way as soon as the
+    // withdrawal is owed, and the revocation takes its place in the line after its commit. The engine then defers that
+    // change without asking an agent. It is pending, and made when it is asked again.
     let confirmed_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT confirmed_at FROM hosted_credential WHERE id=$1").bind(issued.credential.0).fetch_one(&db).await.unwrap();
     for (task, organization) in waiting.into_iter().zip([&third, &fourth]) {
-        assert_eq!(task.await.expect("a change that waited ends"), Ok(Changed { revision: 1, state: RevisionState::Active }));
+        let changed = task.await.expect("a change that waited ends").expect("a change that waited is not refused");
+        assert_eq!(changed.revision, 1);
+        let began = Instant::now();
+        while changed.state != RevisionState::Active && hosting.reconcile_of(&organization.name).await != Ok(Reconciled { organizations: 1, remaining: 0 }) {
+            assert!(began.elapsed() < Duration::from_secs(30), "a change that gave way to the revocation was not made afterwards");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let settled_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT settled_at FROM hosting_intent WHERE organization=$1").bind(&organization.name).fetch_one(&db).await.unwrap();
         assert!(settled_at > confirmed_at, "a change that waited was settled before the revocation was confirmed");
     }
@@ -275,10 +287,12 @@ async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn every_withdrawal_of_access_is_owed_at_once_and_asked_before_the_older_change_of_its_organization() {
+    // Alone, for the reason of the test before.
+    let alone = alone().await;
     let (db, sealer, agents) = (database().await, sealer(), Agents::new());
     let kinds = ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"];
     let mut organizations = Vec::new();
-    for _ in 0..kinds.len() * 2 { organizations.push(organization(&db, "example.test").await); }
+    for _ in 0..kinds.len() * 2 { organizations.push(organization_alone(&db, "example.test", &alone).await); }
     let engine = Arc::new(agents.engine().confined(&organizations.iter().map(|organization| organization.name.as_str()).collect::<Vec<_>>()));
     engine.attach(&db);
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
