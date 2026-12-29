@@ -975,15 +975,18 @@ crash_account() { as_owner <<SQL
 SELECT $1 FROM account WHERE email='crash@example.test';
 SQL
 }
-# rules_blocked SECONDS: a synchronization that has found new mail waits before it reads the rules.
-rules_blocked() { as_owner >/dev/null <<SQL
+# rules_blocked: a synchronization that has found new mail waits before it reads the rules, until rules_released.
+rules_blocked() { as_owner >/dev/null 2>&1 <<'SQL'
 BEGIN;
 LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
-SELECT pg_sleep($1);
-COMMIT;
+SELECT pg_sleep(300);
 SQL
 }
-# rules_blocked_for SUBJECT SQL: the same, until the synchronization has stored the message with this subject and waits for
+rules_released() { as_owner >/dev/null <<'SQL'
+SELECT pg_terminate_backend(pid) FROM pg_locks WHERE relation='rule_set'::regclass AND mode='AccessExclusiveLock' AND granted;
+SQL
+}
+# rules_blocked_for SUBJECT SQL: the same until the synchronization has stored the message with this subject and waits for
 # the rules. Then the statement runs, which must change a row. After a fixed time it would change nothing on a slow machine,
 # and the phases after it would test something else.
 rules_blocked_for() { as_owner >/dev/null <<SQL
@@ -1011,15 +1014,18 @@ docker kill "$project-mail" >/dev/null
 expect 'the account of a killed synchronization' "$(crash_account "status, sync_claim IS NOT NULL")" 'syncing|t'
 docker start "$project-mail" >/dev/null
 run_phase sync_crashed
-rules_blocked 20 &
+rules_blocked &
 holder=$!
 rules_held
 run_phase sync_request
-sleep 3
+# From here on its IMAP session says nothing. The claim lasts nine seconds; what is held for longer than that is looked at after twelve.
+eventually 'a synchronization that waits for the rules' "EXISTS (SELECT FROM account WHERE email='crash@example.test' AND sync_claim IS NOT NULL)
+    AND EXISTS (SELECT FROM pg_locks WHERE relation='rule_set'::regclass AND NOT granted)"
 claim=$(crash_account sync_claim)
 sleep 12
 expect 'the claim of a long synchronization' "$(crash_account "sync_claim='$claim', sync_lease_until > clock_timestamp()")" 't|t'
-wait "$holder"
+rules_released
+wait "$holder" || true
 run_phase sync_kept
 rules_blocked_for 'Sync rule lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
