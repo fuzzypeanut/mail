@@ -502,7 +502,11 @@
     selection = new Set([...selection, ...items.slice(Math.min(a, b), Math.max(a, b) + 1).map(i => i.id)])
   }
   function selectAll(checked: boolean) { selection = checked ? new Set(items.map(i => i.id)) : new Set() }
-  function open(item: Summary) { sheet = undefined; opened = item; active = item.id }
+  function open(item: Summary) {
+    // The message that is open already is not loaded again. It only takes the focus.
+    if (!sheet && opened?.id === item.id) document.getElementById('mail-reader-subject')?.focus()
+    sheet = undefined; opened = item; active = item.id
+  }
 
   // ---- Keyboard ----
   let goPrefix = false

@@ -431,6 +431,14 @@ try {
     await tab.unroute(thread)
     pass('closing a message gives the focus to the list, and archiving one to the next message, also while that loads')
 
+    // Chosen again in the list, the message that is open already takes the focus.
+    for (const choose of [() => tab.keyboard.press('Enter'), () => tab.locator('.mail-row.active .mail-row-main').click()]) {
+      await tab.locator('.mail-list').focus()
+      await choose()
+      await headingFocused()
+    }
+    pass('the open message takes the focus when it is chosen again in the list')
+
     // Opened with Enter: the message takes the focus, unless the member has gone on in the list in the meantime.
     await tab.keyboard.press('Escape')
     await listFocused('the list has the focus')
