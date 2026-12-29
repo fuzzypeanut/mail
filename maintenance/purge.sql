@@ -87,7 +87,7 @@ BEGIN
 
     -- The Registry's withdrawal and cleanup come before the owner's authorization. Fail, to be tried again, when another
     -- transaction is writing. The locks are held through the commit.
-    FOREACH relation IN ARRAY by_organization || by_cascade || by_submission || hosting LOOP
+    FOREACH relation IN ARRAY by_organization || by_cascade || by_submission || hosting || ARRAY['hosting_server_intent'] LOOP
         EXECUTE format('LOCK TABLE public.%I IN SHARE ROW EXCLUSIVE MODE NOWAIT', relation);
     END LOOP;
 
@@ -97,6 +97,10 @@ BEGIN
             RAISE EXCEPTION 'the organization has hosted mail, which this purge does not delete: %', relation;
         END IF;
     END LOOP;
+    -- The server's journal is kept, and names the organization of the administrator who made each change.
+    IF EXISTS (SELECT 1 FROM public.hosting_server_intent WHERE administrator = org) THEN
+        RAISE EXCEPTION 'the journal of the server''s hosting settings names the organization: hosting_server_intent';
+    END IF;
 
     DELETE FROM public.content_part WHERE submission_id IN (SELECT id FROM public.submission WHERE organization = org);
     FOREACH relation IN ARRAY by_organization LOOP

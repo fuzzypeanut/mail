@@ -22,11 +22,14 @@ The operation deletes everything or nothing. It stops when:
   add it to one of the lists in `purge.sql`; `tests/purge.sh` fails until it does. An installation that applied an earlier
   `purge.sql` applies the function of the new one;
 - the organization has hosted domains, mailboxes or other hosting rows (PRD 0093). Their messages are in the engine's mail
-  store, which this operation cannot reach. A receipt must not say that they are deleted.
+  store, which this operation cannot reach. A receipt must not say that they are deleted;
+- an administrator of the organization has changed the server's hosting settings. The journal of these changes
+  (`hosting_server_intent`) belongs to the installation and names the administrator's organization.
 
 It keeps the rows of the whole installation: the server's settings, the server's hosting settings and their journals.
 
 It does not delete backups, the platform's audit records, or anything on the members' mail servers.
 
 **Provisional, for the owner to decide:** Mail's own audit records of the organization (`mail_audit`) are deleted with the
-rest. They hold identifiers and outcomes, no content.
+rest. They hold identifiers and outcomes, no content. An organization that the journal of the server's hosting settings names is
+not purged; the alternative is to replace the name in the journal once a change is settled.

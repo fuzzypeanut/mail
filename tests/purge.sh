@@ -106,6 +106,15 @@ refused 'does not know these tables: added_later' purge "$first" org-first scope
 as fp_mail_m <<<'DROP TABLE added_later'
 grant "$second" org-second scope-second
 refused 'has hosted mail' purge "$second" org-second scope-second
+# The server's own journal names an organization in a column with another name.
+as fp_mail_m <<'SQL'
+INSERT INTO hosting_server_revision (revision, state, content_hash, operation)
+    VALUES (1, 'target', decode(repeat('00', 32), 'hex'), 'hosting.sensitivity.set');
+INSERT INTO hosting_server_intent (id, revision, operation, actor, administrator)
+    VALUES (gen_random_uuid(), 1, 'hosting.sensitivity.set', gen_random_uuid(), 'org-first');
+SQL
+refused 'names the organization: hosting_server_intent' purge "$first" org-first scope-first
+as fp_mail_m <<<'DELETE FROM hosting_server_intent; DELETE FROM hosting_server_revision'
 # A part whose submission is gone could belong to anyone.
 as fp_mail_m <<<"INSERT INTO content_part VALUES ('00000000-0000-4000-8009-000000000001', 0, 'part')"
 refused 'complete scope: content_part' purge "$first" org-first scope-first
