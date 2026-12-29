@@ -54,6 +54,19 @@
     else if (/^(https?:\/\/|mailto:)/i.test(value)) editor?.chain().focus().extendMarkRange('link').setLink({href: value}).run()
     linkOpen = false
   }
+  function closeLink() {
+    linkOpen = false
+    editor?.commands.focus()
+  }
+  // Compose sends with Ctrl+Enter and closes with Escape. In the link address the same keys apply the link and close this form.
+  function linkKeys(event: KeyboardEvent & {currentTarget: HTMLFormElement}) {
+    const apply = (event.ctrlKey || event.metaKey) && event.key === 'Enter'
+    if (!apply && event.key !== 'Escape') return
+    event.preventDefault()
+    event.stopPropagation()
+    if (apply) event.currentTarget.requestSubmit()
+    else closeLink()
+  }
   function keys(event: KeyboardEvent) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openLink() }
   }
@@ -69,10 +82,11 @@
     {/each}
   </div>
   {#if linkOpen}
-    <form class="mail-link-form" onsubmit={applyLink}>
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <form class="mail-link-form" onsubmit={applyLink} onkeydown={linkKeys}>
       <label>Link address <input type="url" bind:value={linkValue} placeholder="https://example.com" /></label>
       <button type="submit" class="fp-button mail-button primary" data-variant="primary">Apply</button>
-      <button type="button" class="fp-button mail-button" onclick={() => linkOpen = false}>Cancel</button>
+      <button type="button" class="fp-button mail-button" onclick={closeLink}>Cancel</button>
     </form>
   {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->

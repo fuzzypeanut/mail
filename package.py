@@ -74,6 +74,7 @@ settings = [
     setting("mark-read", "Mark as read", "Mark a message as read when it is opened.", "boolean"),
     setting("advance-after-action", "Next message after an action", "Open the next message after archiving, moving or deleting one.", "boolean"),
     setting("undo-seconds", "Undo time", "Seconds during which sending or an action can be undone.", "number"),
+    setting("keyboard-shortcuts", "Keyboard shortcuts", "Use shortcuts of a single key, such as e to archive a message.", "boolean"),
     setting("default-account", "Default account", "The account that new messages are written from.", "text", referenceType=plugin + ".account"),
     setting("rules", "Rules", "The rules for new mail in each account, in the order they are applied.", "list",
             referenceType=plugin + ".rule", perResource=plugin + ".account"),

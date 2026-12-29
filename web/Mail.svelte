@@ -57,6 +57,12 @@
   })
   let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
+  // The same for the settings and the account forms.
+  $effect.pre(() => {
+    if (!sheet) return
+    const opener = document.activeElement
+    return () => void tick().then(() => { if (!sheet) restore(opener) })
+  })
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
   const store = new PreferenceStore(api)
@@ -65,6 +71,8 @@
   // its own copy of this when it opens.
   let current = $state.raw<Loaded>(unloaded)
   const prefs = $derived(current.value)
+  // The shortcuts of a single key (WCAG 2.1.4). Until the member's choice is known they do nothing.
+  const letters = $derived(current !== unloaded && prefs.keyboardShortcuts)
   // The effective new-mail notifications: the member's choice, or what the organization or the server set.
   const notify = $derived(current.notifications)
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
@@ -356,7 +364,14 @@
   }
 
   // ---- Compose ----
-  async function compose(options: {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string} = {}) {
+  type Start = {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string}
+  // While the message window is on its way, what the member types is meant for it and not for the messages.
+  let starting = 0
+  async function compose(options: Start = {}) {
+    starting++
+    try { await start(options) } finally { starting-- }
+  }
+  async function start(options: Start) {
     // Before the account list arrives, "no accounts" is unknown: wait rather than offer to connect a mailbox.
     if (!loaded) await initialAccounts?.catch(() => undefined)
     const writable = accounts.filter(a => a.access !== 'read' && a.send !== false)
@@ -509,15 +524,17 @@
   }
 
   // ---- Keyboard ----
-  let goPrefix = false
+  let goPrefix = $state(false)
   function shortcuts(event: KeyboardEvent) {
     const target = event.target as HTMLElement
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
     if (target.closest('input, textarea, select, [contenteditable=true], .mail-compose')) return
     // A dialog, the Files picker and the settings lie over the messages. A key pressed there must not change what is below.
     const key = event.key
+    if (starting || (!letters && key.length === 1)) return
     if (sheet && !target.closest('.mail-list-pane')) return
-    if (key === 'Escape' ? !dialog && document.querySelector('[aria-modal=true]') : target.closest('[role=dialog], [role=alertdialog]') || document.querySelector('[aria-modal=true]')) return
+    const over = document.querySelector('[aria-modal=true], dialog[open]')
+    if (key === 'Escape' ? !dialog && over : over || target.closest('dialog, [role=dialog], [role=alertdialog]')) return
     const shown = sheet ? undefined : opened
     const ids = selection.size ? selectedIds : shown ? [shown.id] : active ? [active] : []
     if (goPrefix) {
@@ -763,7 +780,7 @@
       {/if}
       <MessageList {items} active={active} {selection} hasMore={!!cursor} loading={listLoading} showAccount={accounts.length > 1 && view.kind !== 'folder'}
         {accountLabel} emptyText={view.kind === 'search' ? 'No messages match this search.' : accounts.some(a => a.syncPending) ? 'Checking for mail…' : 'No messages here.'}
-        onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
+        letters={letters && !goPrefix} onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
         onstar={item => action(item.flagged ? 'unstar' : 'star', [item.id])} />
     {/if}
   </section>
@@ -798,7 +815,7 @@
       <div class="mail-reader-empty">
         <Icon name="open" size={44} />
         <p>{selection.size ? `${selection.size} selected` : 'Select a message to read it.'}</p>
-        <p class="mail-muted">Press <kbd>?</kbd> for keyboard shortcuts.</p>
+        {#if letters}<p class="mail-muted">Press <kbd>?</kbd> for keyboard shortcuts.</p>{/if}
       </div>
     {/if}
   </section>
@@ -856,10 +873,12 @@
             Sending again could deliver a duplicate.</p>
         {:else if dialog.kind === 'help'}
           <h2 id="mail-dialog-title">Keyboard shortcuts</h2>
+          {#if !letters}<p>Shortcuts of a single key are off. You can turn them on in Mail settings.</p>{/if}
           <dl class="mail-shortcuts">
-            {#each [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['Enter', 'Open'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
+            {#each [...letters ? [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
               ['s', 'Star'], ['u', 'Mark unread'], ['Shift+I', 'Mark read'], ['r', 'Reply'], ['a', 'Reply all'], ['f', 'Forward'], ['v', 'Move'],
-              ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
+              ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox']] : [],
+              ['Enter', 'Open'], ['Delete', 'Move to Trash'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
               <dt><kbd>{key}</kbd></dt><dd>{text}</dd>
             {/each}
           </dl>

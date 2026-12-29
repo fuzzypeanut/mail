@@ -3361,10 +3361,10 @@ def levels_inherited():
     assert effective(NOTIFY, **olivia) is None and preferences(**olivia)["effective"]["notifications"] == {"value": False, "source": None, "locked": False, "default": False}
     print("PASS clearing the choice returned the member to the inherited value, and a later change above reached them again")
 
-MARK, ADVANCE, UNDO = (f"org.fuzzypeanut.mail.{name}" for name in ("mark-read", "advance-after-action", "undo-seconds"))
+MARK, ADVANCE, UNDO, KEYS = (f"org.fuzzypeanut.mail.{name}" for name in ("mark-read", "advance-after-action", "undo-seconds", "keyboard-shortcuts"))
 MINE = "/settings/personal"
 # The settings a generic editor of personal settings handles, with their names in the preferences document.
-DOCUMENT = {MARK: "markRead", ADVANCE: "advanceAfterAction", UNDO: "undoSeconds", NOTIFY: "notifications"}
+DOCUMENT = {MARK: "markRead", ADVANCE: "advanceAfterAction", UNDO: "undoSeconds", KEYS: "keyboardShortcuts", NOTIFY: "notifications"}
 
 def both_routes(**who):
     """Every editable personal setting read through the settings routes and through the preferences route: the same value.
@@ -3373,7 +3373,7 @@ def both_routes(**who):
     assert set(mine) == {"revision", "values"} and set(mine["values"]) <= {BLOCKED, *DOCUMENT}, mine
     assert {BLOCKED, *DOCUMENT} <= set(applied), applied
     value = document["value"]
-    for setting in (MARK, ADVANCE, UNDO):
+    for setting in (MARK, ADVANCE, UNDO, KEYS):
         stored = value.get(DOCUMENT[setting])
         assert mine["values"].get(setting) == stored, (setting, mine, value)
         assert applied[setting] == (None if stored is None else {"value": stored, "source": "personal"}), (setting, applied[setting])
@@ -3390,7 +3390,7 @@ def levels_personal():
         change(MINE, {setting: None})
     start, _ = both_routes()
     assert set(start["values"]) <= {BLOCKED}, start
-    for setting, value in ((MARK, False), (ADVANCE, False), (UNDO, 5), (NOTIFY, {"value": True, "locked": False}), (UNDO, 0), (UNDO, 30), (MARK, True)):
+    for setting, value in ((MARK, False), (ADVANCE, False), (UNDO, 5), (NOTIFY, {"value": True, "locked": False}), (UNDO, 0), (UNDO, 30), (MARK, True), (KEYS, False)):
         before, document = both_routes()
         saved = change(MINE, {setting: value})
         assert saved == {"revision": before["revision"] + 1, "values": dict(before["values"], **{setting: value})}, saved
@@ -3434,7 +3434,7 @@ def levels_personal():
     account = load_state()["account"]
     plugin = "org.fuzzypeanut.mail."
     refused = [{UNDO: 31}, {UNDO: -1}, {UNDO: 2.5}, {UNDO: "5"}, {UNDO: 300}, {UNDO: {"max": 5}}, {MARK: "yes"}, {MARK: 1}, {MARK: {"value": True}},
-               {ADVANCE: []}, {NOTIFY: True}, {NOTIFY: {"value": True, "locked": True}}, {NOTIFY: {"value": "on"}}, {NOTIFY: {"locked": False}},
+               {ADVANCE: []}, {KEYS: "off"}, {NOTIFY: True}, {NOTIFY: {"value": True, "locked": True}}, {NOTIFY: {"value": "on"}}, {NOTIFY: {"locked": False}},
                {NOTIFY: {"value": True, "source": "personal"}},
                # Kept for each account, a reference, private, of the levels above only, and unknown.
                {RETENTION: 30}, {RETENTION: {"byResource": {account: 30}}}, {RETENTION: None}, {plugin + "rules": []}, {plugin + "rules": None},
@@ -3801,7 +3801,7 @@ def levels_conformance():
     assert (listed[account] or {"value": [], "source": "personal"}) == {"value": rules, "source": "personal"}, (listed, rules)
     for setting in sorted(table):
         print(f"SHAPE {setting} {json.dumps(table[setting])[:160]}")
-    print("PASS a diagnosis holds every one of the 11 declared settings in the shape of its declaration: a private one only as a marker, one"
+    print("PASS a diagnosis holds every one of the 12 declared settings in the shape of its declaration: a private one only as a marker, one"
           " kept for each account by account, a setting without a rule as a value with its source or null, never a bare value")
 
     preferences(value=dict(preferences()["value"], defaultAccount=mine["value"].get("defaultAccount")), revision=preferences()["revision"])

@@ -3,9 +3,11 @@
   import {shortDate} from './api'
   import type {Summary} from './types'
 
-  let {items, active, selection, hasMore, loading, showAccount, accountLabel, emptyText, onopen, onloadmore, ontoggle, onrange, onactive, onstar}: {
+  let {items, active, selection, hasMore, loading, showAccount, accountLabel, emptyText, letters, onopen, onloadmore, ontoggle, onrange, onactive, onstar}: {
     items: Summary[]; active?: string; selection: Set<string>; hasMore: boolean; loading: boolean; showAccount: boolean
     accountLabel: (id: string) => string; emptyText: string
+    /** False while single letters are not for the list: the member turned them off, or pressed g and Mail waits for the next key. */
+    letters: boolean
     onopen: (item: Summary) => void; onloadmore: () => void; ontoggle: (id: string) => void
     onrange: (from: string, to: string) => void; onactive: (id: string) => void; onstar: (item: Summary) => void
   } = $props()
@@ -43,6 +45,7 @@
     if (!items.length) return
     // The checkbox and the star of a row answer these keys themselves.
     if ((event.key === ' ' || event.key === 'Enter') && (event.target as Element).closest('button, input')) return
+    if (!letters && event.key.length === 1 && event.key !== ' ') return
     const index = activeIndex < 0 ? 0 : activeIndex
     const move = (to: number) => {
       event.preventDefault()

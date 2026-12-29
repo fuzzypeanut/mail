@@ -61,6 +61,13 @@
   "type": "number"
  },
  {
+  "id": "org.fuzzypeanut.mail.keyboard-shortcuts",
+  "levels": [
+   "personal"
+  ],
+  "type": "boolean"
+ },
+ {
   "id": "org.fuzzypeanut.mail.default-account",
   "levels": [
    "personal"

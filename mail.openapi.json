@@ -1398,6 +1398,10 @@
              "minimum": 0,
              "maximum": 30,
              "description": "Absent while the member has made no choice"
+            },
+            "keyboardShortcuts": {
+             "type": "boolean",
+             "description": "Absent while the member has made no choice"
             }
            }
           },
@@ -1461,7 +1465,7 @@
    },
    "put": {
     "operationId": "writePreferences",
-    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction or undoSeconds also advances the revision of the personal settings. defaultAccount must be null or an account the member can use now (their own, one shared with the organization or one granted to them); any other value is refused with 400 INVALID_REQUEST, the same answer whether or not the account exists. The value that is already stored may be sent again unchanged",
+    "summary": "Replace preferences; revision 0 creates them. notifications is stored as sent: null or absent means no choice of the member's own, and is kept as stored while a level above locks it. A change of notifications, markRead, advanceAfterAction, undoSeconds or keyboardShortcuts also advances the revision of the personal settings. defaultAccount must be null or an account the member can use now (their own, one shared with the organization or one granted to them); any other value is refused with 400 INVALID_REQUEST, the same answer whether or not the account exists. The value that is already stored may be sent again unchanged",
     "security": [
      {
       "platformDelegation": []
@@ -1506,6 +1510,10 @@
              "type": "integer",
              "minimum": 0,
              "maximum": 30,
+             "description": "Absent while the member has made no choice"
+            },
+            "keyboardShortcuts": {
+             "type": "boolean",
              "description": "Absent while the member has made no choice"
             }
            }
@@ -1593,6 +1601,10 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 30,
+          "description": "Absent while the member has made no choice"
+         },
+         "keyboardShortcuts": {
+          "type": "boolean",
           "description": "Absent while the member has made no choice"
          }
         }
@@ -2135,7 +2147,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and five values of the preferences document: notifications, mark as read, next message after an action, undo time and keyboard shortcuts. Those five are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -2184,6 +2196,9 @@
              "type": "integer",
              "minimum": 0,
              "maximum": 30
+            },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "type": "boolean"
             }
            },
            "additionalProperties": false
@@ -2309,6 +2324,16 @@
               "type": "null"
              }
             ]
+           },
+           "org.fuzzypeanut.mail.keyboard-shortcuts": {
+            "oneOf": [
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
            }
           }
          }
@@ -2329,7 +2354,7 @@
           "revision",
           "values"
          ],
-         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and four values of the preferences document: notifications, mark as read, next message after an action and undo time. Those four are stored only in the preferences document; this route and the preferences route read and write the same values.",
+         "description": "Settings v1 Snapshot of the member's personal level: only explicitly stored values. Blocked senders, and five values of the preferences document: notifications, mark as read, next message after an action, undo time and keyboard shortcuts. Those five are stored only in the preferences document; this route and the preferences route read and write the same values.",
          "properties": {
           "revision": {
            "type": "integer",
@@ -2378,6 +2403,9 @@
              "type": "integer",
              "minimum": 0,
              "maximum": 30
+            },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "type": "boolean"
             }
            },
            "additionalProperties": false
@@ -2673,6 +2701,30 @@
               }
              ]
             },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
             "org.fuzzypeanut.mail.default-account": {
              "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended).",
              "oneOf": [
@@ -2745,6 +2797,7 @@
             "org.fuzzypeanut.mail.blocked-senders",
             "org.fuzzypeanut.mail.default-account",
             "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.keyboard-shortcuts",
             "org.fuzzypeanut.mail.mark-read",
             "org.fuzzypeanut.mail.notifications",
             "org.fuzzypeanut.mail.retention-days",
@@ -3859,6 +3912,30 @@
               }
              ]
             },
+            "org.fuzzypeanut.mail.keyboard-shortcuts": {
+             "description": "A setting of the personal level only: the member's choice, or null without one",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "value",
+                "source"
+               ],
+               "properties": {
+                "value": {
+                 "type": "boolean"
+                },
+                "source": {
+                 "const": "personal"
+                }
+               }
+              },
+              {
+               "type": "null"
+              }
+             ]
+            },
             "org.fuzzypeanut.mail.default-account": {
              "description": "A reference: the ID of the member's default account, if it is an account the member can use now; null without one, and null when the stored reference no longer resolves (account removed or access ended). Access through a group is not known for another member and reads as null here.",
              "oneOf": [
@@ -3931,6 +4008,7 @@
             "org.fuzzypeanut.mail.blocked-senders",
             "org.fuzzypeanut.mail.default-account",
             "org.fuzzypeanut.mail.domains",
+            "org.fuzzypeanut.mail.keyboard-shortcuts",
             "org.fuzzypeanut.mail.mark-read",
             "org.fuzzypeanut.mail.notifications",
             "org.fuzzypeanut.mail.retention-days",

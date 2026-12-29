@@ -149,6 +149,7 @@
       <legend>Reading</legend>
       <label class="mail-check"><input type="checkbox" bind:checked={draft.markRead} /> Mark messages as read when opened</label>
       <label class="mail-check"><input type="checkbox" bind:checked={draft.advanceAfterAction} /> Open the next message after archiving or deleting</label>
+      <label class="mail-check"><input type="checkbox" bind:checked={draft.keyboardShortcuts} /> Keyboard shortcuts of a single key, such as e to archive</label>
     </fieldset>
     <fieldset>
       <legend>Sending</legend>
