@@ -10,12 +10,14 @@ const browser = await chromium.launch({args: ['--no-sandbox']})
 const failures = []
 const external = []
 const pass = text => console.log('PASS ' + text)
+// Written down when it happens, so that the log shows after which check. The suite fails at its end if there was one.
+const pageError = error => { failures.push(error.message); console.log('DIAGNOSTIC page error', error.stack || error.message) }
 let current
 
 async function page(viewport) {
   const context = await browser.newContext({viewport, acceptDownloads: true, reducedMotion: 'reduce'})
   const tab = await context.newPage()
-  tab.on('pageerror', error => failures.push(error.message))
+  tab.on('pageerror', pageError)
   tab.on('request', request => { if (!request.url().startsWith(origin) && !request.url().startsWith('blob:') && !request.url().startsWith('data:')) external.push(request.url()) })
   await tab.goto(origin + '/')
   await tab.locator('html[data-mounted=true]').waitFor()
@@ -523,7 +525,7 @@ try {
     // (verified against Dovecot in the performance suite); the module must then offer no labels.
     const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
     const hidden = await context.newPage()
-    hidden.on('pageerror', error => failures.push(error.message))
+    hidden.on('pageerror', pageError)
     await hidden.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => {
       const response = await route.fetch()
       const body = await response.json()
@@ -615,7 +617,7 @@ try {
   {
     const context = await browser.newContext({viewport: {width: 1280, height: 860}, reducedMotion: 'reduce'})
     const early = await context.newPage()
-    early.on('pageerror', error => failures.push(error.message))
+    early.on('pageerror', pageError)
     await early.route('**/api/v1/plugins/org.fuzzypeanut.mail/accounts', async route => { await new Promise(r => setTimeout(r, 2000)); await route.continue() })
     await early.goto(origin + '/')
     await early.getByRole('button', {name: 'New message'}).click()
@@ -989,7 +991,7 @@ try {
       for (const text of await unbound.locator('.mail-row .mail-row-subject').allInnerTexts()) seen.add(text.replace(/^Unread\.\s*/, '').trim())
       const end = await list.evaluate(el => { el.scrollBy(0, el.clientHeight * 0.8); return el.scrollTop + el.clientHeight >= el.scrollHeight - 2 })
       await unbound.waitForTimeout(80)
-      if (end && await unbound.locator('.mail-row').last().getAttribute('aria-setsize') !== '-1') break
+      if (end && await list.getAttribute('aria-rowcount') !== '-1') break
     }
     return seen
   }
@@ -1515,7 +1517,7 @@ try {
       Object.defineProperty(document, 'hidden', {get: () => state.hidden, configurable: true})
     })
     const watch = await context.newPage()
-    watch.on('pageerror', error => failures.push(error.message))
+    watch.on('pageerror', pageError)
     watch.on('request', request => { if (!/^(blob|data):/.test(request.url()) && !request.url().startsWith(origin)) external.push(request.url()) })
     await watch.goto(origin + '/')
     await watch.locator('html[data-mounted=true]').waitFor()
@@ -1841,11 +1843,12 @@ try {
   assert.deepEqual(external, [], 'no external requests')
   pass('no page errors, no CSP violations and no external requests')
 } catch (error) {
+  // First what went wrong: the page may be closed already, and then nothing can be read from it.
+  console.log('DIAGNOSTIC errors', JSON.stringify(failures), 'external', JSON.stringify(external))
   if (current) {
     await current.screenshot({path: `${shots}/failure.png`}).catch(() => {})
     console.log('DIAGNOSTIC csp', JSON.stringify(await current.evaluate(() => window.__csp).catch(() => null)))
-    console.log('DIAGNOSTIC rows', await current.locator('.mail-row').count(), 'text', JSON.stringify((await current.locator('.mail-app').innerText().catch(() => '')).slice(0, 600)))
-    console.log('DIAGNOSTIC errors', JSON.stringify(failures))
+    console.log('DIAGNOSTIC rows', await current.locator('.mail-row').count().catch(() => null), 'text', JSON.stringify((await current.locator('.mail-app').innerText().catch(() => '')).slice(0, 600)))
   }
   throw error
 } finally {
