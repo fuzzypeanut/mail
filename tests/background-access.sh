@@ -7,7 +7,6 @@ committed() { as_authority <<<"SELECT extract(epoch FROM max(occurred_at)) FROM 
 clock() { sql 'SELECT extract(epoch FROM clock_timestamp())'; }
 policy_revision() { as_authority <<<"SELECT revision FROM organization_policy WHERE organization_id='org-first'"; }
 access_policy() { run_authority install-policy mail-test org-first "$(policy_revision)" "/fixture/policy-access-$1" >/dev/null; }
-alice=$(sql 'SELECT actor FROM account ORDER BY created_at LIMIT 1')
 member() { sql "SELECT $1 FROM actor_access WHERE organization='org-first' AND actor='$alice'"; }
 mailbox() { sql "SELECT $1 FROM account WHERE email='access-sync@example.test'"; }
 waiting() { sql "SELECT count(*) FROM submission WHERE subject LIKE '$1' AND status IN ('queued','scheduled') AND attempts=0 AND error_code IS NULL"; }
@@ -36,6 +35,8 @@ run_phase background_policies
 access_policy current
 start_mail replica
 run_phase background_setup
+# Other suites on this database leave accounts of other members and organizations.
+alice=$(sql "SELECT actor FROM account WHERE email='access-sync@example.test'")
 for reason in grant member denied organization account; do
     run_phase background_sends "$reason"
     start_sending "Access $reason %"
