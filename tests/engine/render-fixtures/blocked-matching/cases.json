@@ -229,7 +229,7 @@
  {"entry":"spammer.test","header":"<a@mail.spammer.test_>"},
  {"entry":"spammer.test","header":"<a@other.test_>"},
  {"entry":"spammer.test","header":"<a@good_host.other.test>"},
- {"entry":"spammer.test","header":"<a@spammer.test-x.org>"},
+ {"entry":"spammer.test","header":"<a@spammer.test-x.test>"},
  {"entry":"spammer.test","header":"<a@spammer.test\u200d>"},
  {"entry":"spammer.test","header":"<a@spammer.test\u200c>"},
  {"entry":"spammer.test","header":"<a@spammer.test\u202e>"},
