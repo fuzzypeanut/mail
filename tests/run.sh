@@ -597,6 +597,8 @@ SELECT (SELECT count(*) FROM mail_audit WHERE action IN ('settings.server.update
 SQL
 )" "0|t|t|0|$diagnosed|0|0|t"
 echo 'PASS each server and organization write, each diagnosis and each lookup of a sender was audited with its actor, a diagnosis and a lookup with the member it looked at, never a value, a mailbox or a sender'
+# holds CONDITION: whether the database says so, for await_state.
+holds() { [ "$(echo "SELECT ($1)::int;" | as_owner)" = 1 ]; }
 # PRD 0062: a Sent-copy search has its own clock and always ends. The database shows what the API does not: the stored
 # content and the search's schedule. close_window moves a submission's clock past the ten-minute window.
 submission_row() { as_owner <<SQL
@@ -672,7 +674,12 @@ as_owner <<'SQL'
 UPDATE draft SET state='editing' WHERE subject='Retry editing';
 SQL
 docker unpause "$project-server" >/dev/null
-sleep 5
+# Only a message whose attempt has ended is queued again, and the paused server decides how long that takes: a few seconds.
+# A minute is far more than a loaded machine needs, and longer is a fault of Mail.
+unpaused=$SECONDS
+await_state 'the attempts at the paused server to end' holds "NOT EXISTS (SELECT FROM submission WHERE subject LIKE 'Retry %' AND status='sending')"
+echo "WAITED $((SECONDS - unpaused)) s for the attempts at the paused server to end"
+[ "$((SECONDS - unpaused))" -le 60 ] || { echo 'FAIL the attempts at the paused server ended more than a minute after it was back'; exit 1; }
 as_owner <<'SQL'
 UPDATE submission SET not_before=clock_timestamp() WHERE status='queued';
 SQL
@@ -879,9 +886,10 @@ END $$;
 COMMIT;
 SQL
 holder=$!
-sleep 1
+await_state 'the held row of the account' holds "NOT EXISTS (SELECT FROM account WHERE email='grace@example.test' FOR UPDATE SKIP LOCKED)"
 run_phase isolation_superseded_refuse
 sleep 2
+await_state 'a worker to wait for the held row' holds "EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','tuple'))"
 as_owner <<'SQL'
 UPDATE submission SET claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '25 seconds' WHERE subject='Isolation superseded' AND status='sending';
 SQL
@@ -976,12 +984,25 @@ crash_account() { as_owner <<SQL
 SELECT $1 FROM account WHERE email='crash@example.test';
 SQL
 }
-# rules_blocked SECONDS [SQL]: a synchronization that has found new mail waits before it reads the rules.
-rules_blocked() { as_owner >/dev/null <<SQL
+# rules_blocked_for SUBJECT SQL: the rules are locked until a synchronization has stored the message with this subject and
+# waits for them. Then the statement runs, which must change a row. After a fixed time it would change nothing on a slow
+# machine, and the phases after it would test something else.
+rules_blocked_for() { as_owner >/dev/null <<SQL
 BEGIN;
 LOCK TABLE rule_set IN ACCESS EXCLUSIVE MODE;
-SELECT pg_sleep($1);
-${2:-}
+DO \$\$ BEGIN
+    FOR i IN 1..450 LOOP
+        IF EXISTS (SELECT FROM message m JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=m.account_id
+                WHERE a.email='crash@example.test' AND f.role='inbox' AND m.subject='$1' AND NOT m.rules_applied)
+            AND EXISTS (SELECT FROM pg_locks WHERE relation='rule_set'::regclass AND NOT granted) THEN
+            $2
+            IF NOT FOUND THEN RAISE EXCEPTION 'FAIL the statement for "$1" changed no row'; END IF;
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+    RAISE EXCEPTION 'FAIL no synchronization stored "$1" and waited for the rules within 90 seconds';
+END \$\$;
 COMMIT;
 SQL
 }
@@ -1011,9 +1032,9 @@ SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid=l.re
 SQL
 wait "$holder" || true
 run_phase sync_kept
-rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
+rules_blocked_for 'Sync rule lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
 wait "$holder"
 sleep 5
@@ -1030,25 +1051,25 @@ run_phase sync_move_lost
 run_phase sync_move_revalidated
 run_phase sync_move_finished
 # A pass recorded its move and stopped before the COPY.
-rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
+rules_blocked_for 'Sync move twin' "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move twin';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_twin_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_twin_kept
-rules_blocked 8 "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
+rules_blocked_for 'Sync move crowd' "UPDATE message SET move_target=(SELECT id FROM folder WHERE name='Moved' AND account_id=message.account_id) WHERE subject='Sync move crowd';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_crowd_start
 run_phase sync_request
 wait "$holder"
 run_phase sync_crowd_kept
 # PRD 0067: blocked mail is moved, and Junk created, only by the holder of the claim.
 run_phase blocking_lost_send
-rules_blocked 12 "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
+rules_blocked_for 'Blocked claim lost' "UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + interval '25 seconds' WHERE email='crash@example.test';" &
 holder=$!
-sleep 1
+await_state 'the lock on the rules' rules_locked
 run_phase sync_request
 wait "$holder"
 sleep 5

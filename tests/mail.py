@@ -249,11 +249,15 @@ def fetched_messages(connection, uids):
     has no answer (imaplib gives [None]) and is left out: it is no longer in the folder."""
     messages = []
     for uid in uids:
-        _, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
-        if not fetched or not isinstance(fetched[0], tuple):
+        status, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
+        # Without this a refused FETCH would look like a message that is not there.
+        assert status == "OK", (uid, status, fetched)
+        # A flag change that the server reported during the SEARCH comes first, as bytes and not as a tuple: imaplib
+        # keeps every untagged FETCH response until the next FETCH command.
+        answer = next((part for part in fetched if isinstance(part, tuple)), None)
+        if answer is None:
             continue
-        raw = fetched[0][1]
-        flags = fetched[0][0].decode()
+        flags, raw = answer[0].decode(), answer[1]
         messages.append((uid.decode(), flags, email.message_from_bytes(raw, policy=email.policy.default), raw))
     return messages
 
@@ -1862,14 +1866,6 @@ def isolation_refused():
         wait_submission(identifier, {"relayed"})
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
-def taken_at(message):
-    """When Engine A's transport took the message, in seconds, from the line it writes into it. The place in the mailbox does not
-    say it: the store can give messages that were delivered at the same moment their UIDs later, after those of mail that
-    came seconds afterwards (seen on 2026-12-27). The messages of one account here are at least six seconds apart."""
-    lines = [r for r in message.get_all("Received") if "with ESMTPSA" in r]
-    assert len(lines) == 1, message.get_all("Received")
-    return email.utils.parsedate_to_datetime(lines[0].rsplit(";", 1)[1].strip()).timestamp()
-
 def isolation_limits():
     """R-4: twelve accounts on three stalled hosts, with two messages each. The first ones wait until as many as may run do, and
     two seconds more for any that may not. Three groups are due five seconds apart, because Mail takes any of the messages
@@ -1901,8 +1897,17 @@ def isolation_limits():
             hosts[host(s)] = hosts.get(host(s), 0) + n
         peaks = dict(total=max(peaks["total"], sum(running.values())), host=max(peaks["host"], *hosts.values()), account=max(peaks["account"], *running.values()))
     assert peaks == dict(total=8, host=4, account=1), peaks
-    by_subject = {m[2]["Subject"]: i if PROVIDER == "greenmail" else taken_at(m[2]) for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
-    assert len(by_subject) == 24 and all(by_subject[f"Isolation limit {n}a"] < by_subject[f"Isolation limit {n}b"] for n in range(1, 13)), by_subject
+    # The relay says in which order an account's messages went out: all sessions pass through it, and those of one account
+    # never overlap, as just shown. The mail server does not: the store can give messages delivered at the same moment
+    # their UIDs in another order, and the time in Postfix's Received line is that of MAIL FROM, in whole seconds, so that the
+    # second message can have the first one's time (seen on 2026-12-29).
+    order = {}
+    for moment, sender, recipients in relay_control("/taken"):
+        if moment >= at - 1 and sender.startswith("lane"):
+            order.setdefault(sender.split("@")[0], []).append(recipients)
+    assert order == {f"lane{n}": [[f"{r}@example.test", "bob@example.test"] for r in ("gate-a", "slow6-b")] for n in range(1, 13)}, order
+    arrived = sorted(m[2]["Subject"] for m in server_messages("bob") if m[2]["Subject"].startswith("Isolation limit"))
+    assert arrived == sorted(f"Isolation limit {n}{turn}" for n in range(1, 13) for turn in ("a", "b")), arrived
     print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
 
 def isolation_claims_send():
@@ -2244,6 +2249,27 @@ def harness():
     kept = fetched_messages(Expunging(), [b"1", b"2", b"3"])
     assert [(uid, message["Subject"]) for uid, _, message, _ in kept] == [("1", "Kept 1"), ("3", "Kept 3")], kept
     print("PASS a message that is expunged between the search and its FETCH is left out of the listing of a server folder")
+    # A refused FETCH can still carry a message: the server refuses after it sent one.
+    class Refusing:
+        def __init__(self, *parts):
+            self.parts = list(parts)
+        def uid(self, *_):
+            return "NO", self.parts
+    for parts, taken in (((b"not now",), "a missing message"), (((b"1 (UID 1 FLAGS () BODY[] {22}", b"Subject: Refused\r\n\r\n"), b")"), "an answer")):
+        try:
+            fetched_messages(Refusing(*parts), [b"1"])
+        except AssertionError:
+            continue
+        raise AssertionError(f"a refused FETCH was taken for {taken}")
+    print("PASS a refused FETCH stops the test, with a message in its answer and without one")
+    # A flag that changes before the UID SEARCH: its untagged response, bytes, comes before the message in the next FETCH.
+    class Flagged:
+        def uid(self, command, uid, *_):
+            assert command == "FETCH"
+            return "OK", [b"1 (FLAGS (\\Flagged))", (b"1 (UID %s FLAGS (\\Flagged) BODY[] {22}" % uid, b"Subject: Flagged\r\n\r\n"), b")"]
+    kept = fetched_messages(Flagged(), [b"1"])
+    assert [(uid, flags.count("Flagged"), message["Subject"]) for uid, flags, message, _ in kept] == [("1", 1, "Flagged")], kept
+    print("PASS a message whose flags changed before the search is listed with its content")
     late_refusals()
 
 def late_refusals():
