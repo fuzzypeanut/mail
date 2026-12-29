@@ -299,8 +299,10 @@ for port in "$PLAN_SMTP_PORT" "$PLAN_SUBMISSION_PORT"; do unleased=$((unleased +
 for port in "$PLAN_IMAPS_PORT" 2424 12345; do unleased=$((unleased + 1)); closed_to "dovecot listens on $port on K3s although nobody renewed a lease" within dovecot 127.0.0.1 "$port"; done
 unleased=$((unleased + 1)); closed_to "rspamd listens on 11332 on K3s although nobody renewed a lease" within rspamd 127.0.0.1 11332
 for program in postfix dovecot rspamd; do
-  kube -n "$namespace" logs "mail-engine-a-$program-0" 2>&1 | grep -q "starts when Mail renews its lease" || fail "the agent of $program on K3s did not say that its program waits for a lease"
-  ! kube -n "$namespace" logs "mail-engine-a-$program-0" 2>&1 | grep -q "fp-mail-engine-agent: started " || fail "the agent of $program on K3s started its program without a lease"
+  # Read whole, and not through a pipe: grep -q stops at the match, the writer fails on that, and pipefail would call it none.
+  agent_log=$(kube -n "$namespace" logs "mail-engine-a-$program-0" 2>&1) || fail "the log of the agent of $program on K3s can not be read"
+  grep -q "starts when Mail renews its lease" <<<"$agent_log" || fail "the agent of $program on K3s did not say that its program waits for a lease"
+  ! grep -q "fp-mail-engine-agent: started " <<<"$agent_log" || fail "the agent of $program on K3s started its program without a lease"
 done
 note "PASS with the shipped chart alone, which opens no route to the agents' control port, each agent on K3s runs, holds the staged revision and has started no program: none of the engine's $unleased ports takes a connection, inside its own pod either (E-29: no lease, no program)"
 

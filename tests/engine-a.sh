@@ -332,7 +332,7 @@ mkdir -p "$work/state/out/live"
           for _ in $(seq 40); do
             docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA || true
             sleep 3
-            if docker logs "$id-postfix-1" 2>&1 | grep -F "orig_to=<${name#returned-}>" | grep -F '@mailbox.invalid>' | grep -q 'status=bounced (host .* said: 550 5\.1\.1 '; then returned=0; break; fi
+            if docker logs "$id-postfix-1" 2>&1 | grep -F "orig_to=<${name#returned-}>" | grep -F '@mailbox.invalid>' | grep 'status=bounced (host .* said: 550 5\.1\.1 ' >/dev/null; then returned=0; break; fi
           done
           [ "$returned" = 0 ] ;;
       esac >>"$work/state/out/live-requests.txt" 2>&1 || echo "FAIL $name" >>"$work/state/out/live-requests.txt"

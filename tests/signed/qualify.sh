@@ -223,7 +223,9 @@ jq -e --arg root "$FP_SECRETS_DIR/application-inputs/$scope" --arg mailnet "$mai
     and ([$c.NetworkSettings.Networks[].NetworkID] | sort) == ([$mailnet, $connected] | sort)
     and $c.HostConfig.ReadonlyRootfs and $c.Config.User == "999:999"' <<<"$inspection" >/dev/null
 key_value=$(od -An -tx1 "$FP_SECRETS_DIR/application-inputs/$scope/secret.mail-credential-key" | tr -d ' \n')
-if dc logs --no-color controller activator 2>&1 | grep -q "$key_value"; then echo "Secret value appeared in controller logs" >&2; exit 1; fi
+# Read whole, and not through a pipe: grep -q stops at the match, the writer fails on that, and pipefail would call it none.
+controller_logs=$(dc logs --no-color controller activator 2>&1)
+if grep -qF -- "$key_value" <<<"$controller_logs"; then echo "Secret value appeared in controller logs" >&2; exit 1; fi
 if grep -rq "$key_value" "$state/intent-$org.json" "$FP_SECRETS_DIR/packages" "$FP_SECRETS_DIR/operator/mail-manifest.json"; then echo "Secret value in package or intent" >&2; exit 1; fi
 pass "approved inputs mounted read-only at /run/fp/application, exactly the connected and approved egress networks attached, and the key absent from manifest, intent and controller logs"
 for attempt in $(seq 1 30); do
