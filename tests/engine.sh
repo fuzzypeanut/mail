@@ -45,6 +45,8 @@ definitions=deploy/engine-a
 # the resolver the Mail settings name. Synthetic values; nothing is installed here.
 chosen=(--set engine=a --set addresses.dovecot=10.43.24.24 --set addresses.rspamd=10.43.113.32 --set resolver=192.0.2.53)
 
+# First, because the self-tests below read the same file and would all fail: the agent's build inputs are the recorded ones.
+bash tools/engine-agent-inputs.sh --check || { echo "FAIL a file the engine's agent is built from has changed (a dependency or Mail's version counts): run bash tools/engine-agent-inputs.sh and commit parity/engine-images.json" >&2; exit 1; }
 tool test_images.py
 echo "PASS image lock self-tests: a tag, a digest or a repository that is not in the lock, a version that differs from the baseline, a changed source file of the agent, and the agent image anywhere but in the install step, are refused"
 # E-24: the conformance harness against a target that is deliberately different. It listens on the loopback interface only.
