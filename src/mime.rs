@@ -276,6 +276,60 @@ pub fn first_address(text: &str) -> Option<String> {
     Some(format!("{local}@{host}"))
 }
 
+/// The fields in which copies of one message must agree: everything about it that Mail shows or acts on. Not among them are
+/// Bcc, which only the sender's copy has, and what servers add on delivery.
+const COMPARED: [&str; 16] = ["from", "sender", "reply-to", "to", "cc", "subject", "date", "message-id", "in-reply-to", "references", "list-unsubscribe",
+    "content-type", "content-transfer-encoding", "content-disposition", "content-id", "mime-version"];
+
+/// A digest of what a message says, equal for the copies of one message in different folders. It is taken from the parts as
+/// they are read for showing them, so two messages that show something else have another digest. A copy in Sent lacks the
+/// fields that servers add on delivery and has its own multipart boundaries, so neither counts, nor do line endings and
+/// empty lines at the end of the text that is shown. Of everything else, such as an attachment, every decoded byte counts.
+/// None if the message is damaged: then what it says is not certain enough to compare.
+pub fn digest(raw: &[u8]) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    let message = parse(raw)?;
+    let mut hash = sha2::Sha256::new();
+    let mut add = |kind: u8, bytes: &[u8]| { hash.update([kind]); hash.update((bytes.len() as u64).to_be_bytes()); hash.update(bytes) };
+    for (index, part) in message.parts().enumerate() {
+        if part.has_problems() { return None }
+        add(b'p', format!("{:?} {:?} {}", part.id(), part.parent().map(|p| p.id()), part.is_multipart()).as_bytes());
+        let mut fields: Vec<(String, Vec<u8>)> = part.headers().iter().map(|field| {
+            let words: Vec<&[u8]> = field.raw_value().split(u8::is_ascii_whitespace).filter(|word| !word.is_empty()).collect();
+            (field.raw_name().trim().to_ascii_lowercase(), words.join(&b' '))
+        }).collect();
+        if index == 0 {
+            fields.retain(|(name, _)| COMPARED.contains(&name.as_str()));
+            // Servers may write the fields in another order. Fields of one name keep theirs.
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        for (name, mut value) in fields {
+            // A boundary has at most 70 characters (RFC 2046, section 5.1.1). A longer one counts as written: looking for it would
+            // take time in proportion to both lengths.
+            if let Some(boundary) = part.boundary().filter(|b| (1..=70).contains(&b.len()) && name == "content-type") {
+                // Only if there is no doubt which text the boundary is; otherwise it counts as written.
+                let places: Vec<usize> = value.windows(boundary.len()).enumerate().filter(|(_, w)| *w == boundary.as_bytes()).map(|(at, _)| at).take(2).collect();
+                if let [at] = places[..] { value.splice(at..at + boundary.len(), *b"\0"); }
+            }
+            add(b'n', name.as_bytes());
+            add(b'v', &value);
+        }
+        if part.is_multipart() { continue }
+        if !(part.is_text() && (part.in_text_body() || part.in_html_body()) && part.message().id() == message.root().id()) {
+            if part.is_message() { add(b'm', part.raw_body()) } else { add(b'a', &part.decoded()) }
+            continue;
+        }
+        let mut empty = 0u64;
+        for line in part.raw_body().split(|b| *b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() { empty += 1; continue }
+            if empty > 0 { add(b'e', &std::mem::take(&mut empty).to_be_bytes()) }
+            add(b'l', line);
+        }
+    }
+    Some(hash.finalize().into())
+}
+
 /// Thread key from the root of the reference chain within an account.
 pub fn thread_key(summary: &Summary, fallback: &str) -> String {
     summary.refs.first().cloned().or_else(|| summary.in_reply_to.clone()).or_else(|| summary.message_id.clone())
@@ -544,6 +598,54 @@ pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copies_of_a_message_have_one_digest_and_other_content_another() {
+        let mixed = |b: &str, body: &str, name: &str| format!("From: A <a@one.example>\r\nTo: a@one.example\r\nSubject: Note\r\nMessage-ID: <n@one.example>\r\n\
+            MIME-Version: 1.0\r\nContent-Type: multipart/mixed;\r\n boundary=\"{b}\"\r\n\r\n--{b}\r\nContent-Type: text/plain\r\n\r\n{body}\r\n--{b}\r\n\
+            Content-Type: application/pdf; name=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--{b}--\r\n");
+        let sent = mixed("one", "Hello", "a.pdf");
+        let own = digest(sent.as_bytes()).unwrap();
+        // The received copy: delivery fields, another order, another boundary, other line endings, no Bcc.
+        assert_eq!(digest(format!("Bcc: b@one.example\r\n{sent}").as_bytes()), Some(own));
+        assert_eq!(digest(format!("Received: by mx.example\r\nReturn-Path: <a@one.example>\r\n{}", mixed("two", "Hello", "a.pdf")).as_bytes()), Some(own));
+        assert_eq!(digest(sent.replace("\r\n", "\n").as_bytes()), Some(own));
+        assert_eq!(digest(format!("{sent}\r\n\r\n").as_bytes()), Some(own));
+        assert_eq!(digest(format!("Subject: Note\r\n{}", sent.replace("Subject: Note\r\n", "")).as_bytes()), Some(own));
+        // Everything that is shown counts.
+        for other in [mixed("one", "Hello!", "a.pdf"), mixed("one", "Hello", "b.pdf"), mixed("one", "\r\nHello", "a.pdf"), sent.replace("QUJD", "QUJE"),
+                      sent.replace("To: a@", "To: c@"), sent.replace("From: A", "From: B"), sent.replace("Subject: Note", "Subject: Other"),
+                      format!("Reply-To: x@evil.example\r\n{sent}"), format!("From: x@evil.example\r\n{sent}"), sent.replace("text/plain", "text/html")] {
+            assert_ne!(digest(other.as_bytes()), Some(own), "{other}");
+        }
+        // In an attachment every byte counts, also a line ending or an empty line at its end, in whatever way it is encoded.
+        let attached = |kind: &str, encoding: &str, bytes: &str| format!("Message-ID: <n@one.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nHello\r\n--b\r\nContent-Type: {kind}\r\nContent-Disposition: attachment; filename=a\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{bytes}\r\n--b--\r\n");
+        for kind in ["application/octet-stream", "text/plain", "text/csv", "message/rfc822"] {
+            for encoding in ["7bit", "binary"] {
+                let all: Vec<_> = ["x: 1\n\na\nb", "x: 1\n\na\r\nb", "x: 1\n\na\nb\n", "x: 1\n\na\nb\r", "x: 1\n\na\nb\r\n", "x: 1\n\na\nb\n\n"].iter()
+                    .map(|bytes| digest(attached(kind, encoding, bytes).as_bytes())).collect();
+                assert!(all.iter().flatten().count() == all.len() && (1..all.len()).all(|n| !all[..n].contains(&all[n])), "{kind} {encoding}");
+            }
+        }
+        let encoded = |bytes: &str| digest(attached("application/octet-stream", "base64", bytes).as_bytes()).unwrap();
+        // a, a LF, a CR and a CR LF; the last one twice, with the text of the encoding broken in another place.
+        let all = [encoded("YQ=="), encoded("YQo="), encoded("YQ0="), encoded("YQ0K")];
+        assert!((1..4).all(|n| !all[..n].contains(&all[n])));
+        assert_eq!(encoded("YQ\r\n0K\r\n"), all[3]);
+        // A boundary longer than the standard allows is not looked for: with this one, that took more than ten seconds.
+        for length in [70, 71, 1_000_000, 2_000_000] {
+            let boundary = "a".repeat(length);
+            let raw = format!("Message-ID: <n@one.example>\r\nContent-Type: multipart/mixed; x=\"{}b\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n\r\nHello\r\n--{boundary}--\r\n",
+                "a".repeat(length.saturating_sub(1)));
+            let started = std::time::Instant::now();
+            digest(raw.as_bytes());
+            println!("MEASURE a digest with a boundary of {length} characters took {:?}", started.elapsed());
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "{length}: {:?}", started.elapsed());
+        }
+        // Text that reads as a delimiter with one boundary only.
+        let hidden = |b: &str| mixed(b, "Hello\r\n--two\r\n\r\nHidden", "a.pdf");
+        assert_ne!(digest(hidden("one").as_bytes()), digest(hidden("two").as_bytes()));
+    }
     #[test]
     fn senders_are_every_from_address() {
         assert_eq!(senders(b"From: A <a@one.example>, b@two.example\r\nFrom: =?utf-8?q?C?= <c@three.example>\r\nTo: d@four.example\r\n\r\n"),

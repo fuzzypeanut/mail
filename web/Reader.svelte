@@ -1,22 +1,25 @@
 <script lang="ts">
+  import {onDestroy, tick, untrack} from 'svelte'
   import Icon from './Icon.svelte'
   import MessageBody from './MessageBody.svelte'
   import FilesPicker, {type Destination} from './FilesPicker.svelte'
   import {type Api, base64ToBytes, codeText, explain, failure, longDate, person, size} from './api'
   import {FILES_CHUNK, Files, rechunk, transferError, type Remote} from './files'
-  import type {Context, Detail, Mailbox, Summary} from './types'
+  import type {Context, Copy, Detail, Mailbox, Summary} from './types'
   import {asked, BlockedFull, type BlockedSenders, domainEntry, senderEntry} from './blocking'
   import BlockConfirm from './BlockConfirm.svelte'
 
-  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
+  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, current, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
     api: Api; context: Context; filesBound?: boolean; canSend: (account: string) => boolean; seed: Summary; markRead: boolean
     // Whether the member's own blocked senders apply to this mailbox: they own it (PRD 0067 B-5).
     canBlock: (account: string) => boolean; blocked: BlockedSenders
     // Show one of the member's own blocked senders in the settings.
     onentry: (entry: string) => void
+    // Whether the list still stands on this message.
+    current: boolean
     onread: (ids: string[]) => void
     onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
-    onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[]) => void
+    onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[], about?: {shown: number; elsewhere: Copy[]}) => void | Promise<boolean>
     onback: () => void; onmailto: (address: string) => void; onnotice: (text: string) => void
   } = $props()
 
@@ -42,27 +45,35 @@
     } catch (e) { errors = {...errors, [id]: explain(e, 'This message could not be loaded.')} }
   }
 
+  // The opened message is replaced when its star changes. Only another message loads another conversation: a reload would
+  // bring back the state from before the change is saved.
+  const seedId = $derived(seed.id)
   $effect(() => {
-    const id = seed.id
+    const id = seedId
     let stale = false
     loadingThread = true
     thread = []
     details = {}
     errors = {}
     expanded = new Set([id])
+    const focused = document.activeElement
     void (async () => {
       try {
         const result = await api.get<{items: Summary[]}>('/thread', {id})
         if (stale) return
         thread = result.items
+        starLoaded()
         // Expand the opened message and any unread messages in the conversation.
         expanded = new Set([id, ...result.items.filter(m => !m.seen).map(m => m.id)])
       } catch { if (!stale) thread = [seed] }
       loadingThread = false
       await Promise.all([...expanded].map(detail))
-      heading?.focus()
-      const unread = thread.filter(m => !m.seen && expanded.has(m.id)).map(m => m.id)
-      if (markRead && unread.length && !stale) {
+      // The member closed the message meanwhile. Then there is no message, and what comes from it can't be read.
+      if (stale) return
+      // Loading takes time. A member who went on to another row of the list, the search field or Compose keeps the focus there.
+      if (document.activeElement === document.body || current && document.activeElement === focused) heading?.focus()
+      const unread = thread.filter(m => !m.seen && expanded.has(m.id)).flatMap(every)
+      if (markRead && unread.length) {
         try {
           await api.send('POST', '/messages/flags', {ids: unread, seen: true})
           thread = thread.map(m => unread.includes(m.id) ? {...m, seen: true} : m)
@@ -236,22 +247,70 @@
     const targets = [...value.matchAll(/<([^>]+)>/g)].map(m => m[1])
     return targets.find(t => t.startsWith('https://')) ?? targets.find(t => t.startsWith('mailto:')) ?? null
   }
-  const ids = $derived(thread.length ? thread.map(m => m.id) : [seed.id])
+  // The conversation shows a message once that is in several folders. Moving to Trash, read state, labels and
+  // removing a star reach every copy. Snoozing and starring list a message under Snoozed or Starred, where one copy is enough:
+  // they act on the copy in Inbox, or else on the shown one. Archiving and moving act on the shown one, so that a folder does
+  // not get the message twice, and the service leaves it where it is if another copy is in the destination already; the notice
+  // names where the others stay.
+  function every(message: Summary) { return [message.id, ...(message.copies ?? []).map(c => c.id)] }
+  const shown = $derived(thread.length ? thread : [seed])
+  const ids = $derived(shown.map(m => m.id))
+  const all = $derived(shown.flatMap(every))
+  const opened = $derived(every(shown.find(m => m.id === seed.id) ?? seed))
+  const listed = $derived.by(() => {
+    const message = shown.find(m => m.id === seed.id) ?? seed
+    return message.folderRole === 'inbox' ? [message.id] : [(message.copies ?? []).find(c => c.folderRole === 'inbox')?.id ?? message.id]
+  })
+  // In the conversation, a message has a star if any copy has one.
+  const flagged = $derived((shown.find(m => m.id === seed.id) ?? seed).flagged)
+  function mark(on: boolean) { changed = on; thread = thread.map(m => m.id === seed.id ? {...m, flagged: on} : m) }
+  // What was chosen here, which counts more than an answer that was asked for before it, and what the server has: a star
+  // that could not be saved goes back to that.
+  let changed: boolean | undefined
+  let saved = false, savedTurn = 0, turns = 0, pending = 0
+  const seedFlagged = $derived(seed.flagged)
+  let known = untrack(() => seed.flagged)
+  // Changed with the keyboard, or put back after an error there.
+  $effect(() => { const on = seedFlagged; if (on !== known) { known = on; if (!pending) untrack(() => mark(on)) } })
+  let closed = false
+  onDestroy(() => closed = true)
+  async function setStar(on: boolean) {
+    const turn = ++turns
+    if (!pending++) saved = flagged
+    const result = onaction(on ? 'star' : 'unstar', on ? listed : opened)
+    mark(on)
+    if (await result && turn > savedTurn) { saved = on; savedTurn = turn }
+    await tick()
+    if (closed) return
+    if (--pending || flagged === saved) return
+    mark(saved)
+    if (!savedTurn) changed = undefined
+  }
+  function star() { void setStar(!flagged) }
+  /** The conversation has arrived: keep a star that was changed while it was loading. */
+  function starLoaded() {
+    if (changed === undefined) return
+    const on = changed
+    if (!savedTurn) saved = flagged
+    mark(on)
+    // The other copies were not known yet when the star was removed.
+    if (!on && opened.length > 1) void setStar(false)
+  }
+  const about = $derived({shown: shown.length, elsewhere: shown.flatMap(m => m.copies ?? [])})
   const last = $derived(thread.at(-1) ?? seed)
 </script>
 
 <article class="mail-reader" aria-labelledby="mail-reader-subject">
   <div class="mail-reader-bar" role="toolbar" aria-label="Conversation actions">
     <button type="button" class="mail-icon-button mail-only-narrow" aria-label="Back to messages" onclick={onback}><Icon name="back" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Archive" title="Archive (e)" onclick={() => onaction('archive', ids)}><Icon name="archive" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Move to Trash" title="Delete (#)" onclick={() => onaction('trash', ids)}><Icon name="trash" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark unread (u)" onclick={() => onaction('unread', ids)}><Icon name="mail" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Move to folder" title="Move (v)" onclick={() => onaction('move', ids)}><Icon name="move" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Snooze" title="Snooze (b)" onclick={() => onaction('snooze', [seed.id])}><Icon name="clock" /></button>
-    <button type="button" class="mail-icon-button" aria-label="Labels" title="Labels (l)" onclick={() => onaction('label', ids)}><Icon name="label" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Archive" title="Archive (e)" onclick={() => onaction('archive', ids, about)}><Icon name="archive" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Move to Trash" title="Delete (#)" onclick={() => onaction('trash', all, about)}><Icon name="trash" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Mark as unread" title="Mark unread (u)" onclick={() => onaction('unread', all)}><Icon name="mail" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Move to folder" title="Move (v)" onclick={() => onaction('move', ids, about)}><Icon name="move" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Snooze" title="Snooze (b)" onclick={() => onaction('snooze', listed)}><Icon name="clock" /></button>
+    <button type="button" class="mail-icon-button" aria-label="Labels" title="Labels (l)" onclick={() => onaction('label', all)}><Icon name="label" /></button>
     <span class="mail-grow"></span>
-    <button type="button" class="mail-icon-button" aria-label={seed.flagged ? 'Remove star' : 'Star'} aria-pressed={seed.flagged}
-      onclick={() => onaction(seed.flagged ? 'unstar' : 'star', [seed.id])}><Icon name="star" /></button>
+    <button type="button" class="mail-icon-button" aria-label={flagged ? 'Remove star' : 'Star'} aria-pressed={flagged} onclick={star}><Icon name="star" /></button>
   </div>
   <h2 id="mail-reader-subject" class="mail-reader-subject" tabindex="-1" bind:this={heading}>{seed.subject || '(no subject)'}</h2>
   {#if loadingThread}<p class="mail-muted mail-pad">Loading conversation…</p>{/if}
