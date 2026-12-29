@@ -148,9 +148,11 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     if let Some(source) = request.source {
         let (_, raw) = messages::raw(&app, &who, source).await?;
         let (raw, summary, view, quoted) = crate::html::apart(who.id, move || {
+            // The quotation goes inside of other elements, here and in the replies to this one.
+            let fits = |quoted: &String| quoted.len() + 64 * 1024 <= HTML_LIMIT && crate::html::bounded(&format!("{}{quoted}", "<blockquote>".repeat(8)));
             let summary = mime::summarize(&raw);
             let (mut view, _) = mime::view(&raw)?;
-            let quoted = view.html.take().and_then(|html| clean_html(&html.replace(" data-fp-style=\"", " style=\"")))
+            let quoted = view.html.take().and_then(|html| clean_html(&html.replace(" data-fp-style=\"", " style=\""))).filter(fits)
                 .unwrap_or_else(|| format!("<pre>{}</pre>", escape(&view.text)));
             Some((raw, summary, view, quoted))
         }).await?.ok_or(INVALID)?;
