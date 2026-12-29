@@ -1,4 +1,4 @@
-"""Messages whose values the database can not take (tests/received-bounds.sh)."""
+"""Messages whose values the database or the cleaner can not take (tests/received-bounds.sh)."""
 import base64
 import concurrent.futures
 import random
@@ -72,4 +72,26 @@ def values():
     settled(account)
     wait(lambda: "Received after" in [m["subject"] for m in listed(account)], "a message after all of them", 60)
 
-{f.__name__: f for f in (values,)}[sys.argv[1]]()
+def costly():
+    account = load_state()["account"]
+    html = "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Readable</p>"
+    append([header("Received costly", "Message-ID: <costly@example.test>") + html + "<div>\r\n" * 150_000,
+            header("Received layout", "Message-ID: <layout@example.test>") + html + "<table><tr><td>" * 10 + "<b>Cell</b>" + "</td></tr></table>" * 10])
+    settled(account)
+    by = {m["subject"]: m["id"] for m in listed(account)}
+    read = lambda subject: api("GET", "/message", params={"id": by[subject]})["body"]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        started = time.time()
+        answers = [pool.submit(read, "Received costly") for _ in range(4)]
+        slowest = 0
+        while not all(a.done() for a in answers):
+            _, took = health_answers()
+            slowest = max(slowest, took)
+        assert slowest < 1, slowest
+        for answer in answers:
+            body = answer.result()
+            assert body["html"] is None and "Readable" in body["text"] and "<div>" not in body["text"], body["text"][:200]
+        print(f"MEASURED four costly messages at once: {time.time() - started:.1f} s, the slowest answer to another request {slowest:.2f} s")
+    assert "<b>Cell</b>" in read("Received layout")["html"]
+
+{f.__name__: f for f in (values, costly)}[sys.argv[1]]()

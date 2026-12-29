@@ -433,9 +433,11 @@ fn sanitize_css(css: &str) -> Option<String> {
 pub struct Sanitized { pub html: String, pub images: Vec<Image>, pub remote_blocked: usize, pub remote_urls: Vec<String> }
 
 /// Sanitize untrusted HTML into an inert fragment. Styles move to `data-fp-style` for CSSOM application,
-/// images lose their sources and receive `data-fp-image` indexes resolved by the client on demand.
-pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
+/// images lose their sources and receive `data-fp-image` indexes resolved by the client on demand. None if it exceeds the
+/// bounds (`html::bounded`): then the message is shown as text.
+pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Option<Sanitized> {
     let html = if html.len() > MAX_HTML { &html[..html.floor_char_boundary(MAX_HTML)] } else { html };
+    if !crate::html::bounded(html) { return None }
     let state = Arc::new(Mutex::new((Vec::<Image>::new(), Vec::<String>::new(), 0usize)));
     // First pass: ammonia with styles and image sources captured by the attribute filter.
     let capture = state.clone();
@@ -481,7 +483,7 @@ pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
     // Second pass: rename the remaining dangerous-in-CSP attributes to inert data attributes.
     let cleaned = rename_in_tags(&cleaned);
     let (images, remote_urls, remote_blocked) = std::mem::take(&mut *state.lock().expect("sanitizer state"));
-    Sanitized { html: cleaned, images, remote_blocked, remote_urls }
+    Some(Sanitized { html: cleaned, images, remote_blocked, remote_urls })
 }
 
 /// Rename `style` and image `src` attributes only inside start tags. Serialized attribute values
@@ -513,8 +515,8 @@ pub fn view(raw: &[u8]) -> Option<(View, Vec<String>)> {
     let inline: HashMap<String, usize> = attachments.iter().filter_map(|a| a.content_id.clone().map(|c| (c, a.index))).collect();
     let text = message.body_text(0).map(|t| t.chars().take(1_000_000).collect()).unwrap_or_default();
     let html_source = message.html_body().next().filter(|part| part.is_content_type("text", "html")).and_then(|p| p.text());
-    let (html, images, remote_blocked, urls) = match html_source {
-        Some(source) => { let s = sanitize(&source, &inline); (Some(s.html), s.images, s.remote_blocked, s.remote_urls) }
+    let (html, images, remote_blocked, urls) = match html_source.and_then(|source| sanitize(&source, &inline)) {
+        Some(s) => (Some(s.html), s.images, s.remote_blocked, s.remote_urls),
         None => (None, Vec::new(), 0, Vec::new()),
     };
     let invitation = message.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text())
@@ -768,7 +770,7 @@ mod tests {
             <img src="https://tracker.example/o.gif" width="1"><img src="cid:logo@x"><a href="javascript:alert(1)">bad</a>
             <a href="https://ok.example/">ok</a><iframe src="https://e.example"></iframe><form><input></form><style>body{}</style>"#;
         let inline = HashMap::from([("logo@x".to_owned(), 0)]);
-        let out = sanitize(html, &inline);
+        let out = sanitize(html, &inline).unwrap();
         for bad in ["onclick", "<script", "alert", "url(", "<iframe", "<form", "<input", "<style", "tracker.example", "javascript"] {
             assert!(!out.html.contains(bad), "{bad} in {}", out.html);
         }
@@ -776,7 +778,7 @@ mod tests {
         assert!(out.html.contains("data-fp-image=\"0\"") && out.html.contains("data-fp-image=\"1\""));
         assert!(!out.html.contains(" src="));
         assert!(out.html.contains("rel=\"noopener noreferrer\""));
-        let text = sanitize(r#"<p>literal  style="x" text</p>"#, &HashMap::new());
+        let text = sanitize(r#"<p>literal  style="x" text</p>"#, &HashMap::new()).unwrap();
         assert!(text.html.contains(r#"literal  style="x" text"#), "{}", text.html);
         assert_eq!(out.remote_blocked, 1);
         assert_eq!(out.images[1].attachment, Some(0));

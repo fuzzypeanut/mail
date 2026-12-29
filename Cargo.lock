@@ -651,6 +651,7 @@ dependencies = [
  "chrono",
  "futures",
  "fuzzypeanut-sdk",
+ "html5ever",
  "http-body-util",
  "hyper",
  "hyper-util",

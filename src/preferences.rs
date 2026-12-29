@@ -83,7 +83,7 @@ impl Preferences {
         }
         for template in &mut self.templates {
             if !named(&template.name) || !mime::header_safe(&template.subject, 900) || template.html.len() > 64 * 1024 { return None }
-            template.html = drafts::clean_html(&template.html);
+            template.html = drafts::clean_html(&template.html)?;
         }
         let ids: Vec<Uuid> = self.signatures.iter().map(|s| s.id).collect();
         if self.account_signatures.iter().any(|(key, id)| !ids.contains(id) || (key != "*" && Uuid::parse_str(key).is_err())) { return None }
@@ -134,7 +134,8 @@ pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     let who = actor(&app, &headers).await?;
     let revision = crate::single(&headers, "if-match").and_then(|v| v.trim_matches('"').parse::<i64>().ok()).filter(|v| *v >= 0)
         .ok_or(crate::REVISION)?;
-    let mut value: Preferences = body::<Preferences>(&headers, &bytes)?.validate().ok_or(INVALID)?;
+    let value = body::<Preferences>(&headers, &bytes)?;
+    let mut value: Preferences = crate::html::apart(move || value.validate()).await?.ok_or(INVALID)?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
     // The member's settings row first, as a settings write takes it: the two kinds of write wait for each other here.

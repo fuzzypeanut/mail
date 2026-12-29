@@ -29,14 +29,16 @@ pub fn valid_mailboxes(list: &[Mailbox]) -> bool {
     list.len() <= 100 && list.iter().all(|m| mime::valid_address(&m.address) && mime::header_safe(&m.name, 200))
 }
 
-/// Strip active content from composed HTML; recipients get the same inert markup.
-pub fn clean_html(html: &str) -> String {
-    ammonia::Builder::default().add_generic_attributes(["style"]).url_schemes(["http", "https", "mailto"].into_iter().collect())
-        .link_rel(Some("noopener noreferrer")).clean(html).to_string()
+/// Strip active content from composed HTML; recipients get the same inert markup. None if it exceeds the bounds
+/// (`html::bounded`).
+pub fn clean_html(html: &str) -> Option<String> {
+    if !crate::html::bounded(html) { return None }
+    Some(ammonia::Builder::default().add_generic_attributes(["style"]).url_schemes(["http", "https", "mailto"].into_iter().collect())
+        .link_rel(Some("noopener noreferrer")).clean(html).to_string())
 }
 
 impl Fields {
-    fn validate(mut self) -> Result<Self, Fault> {
+    async fn validate(mut self) -> Result<Self, Fault> {
         if !valid_mailboxes(&self.to) || !valid_mailboxes(&self.cc) || !valid_mailboxes(&self.bcc)
             || !mime::header_safe(&self.subject, 998) || self.html.len() > HTML_LIMIT {
             return Err(INVALID);
@@ -44,7 +46,8 @@ impl Fields {
         for list in [&mut self.to, &mut self.cc, &mut self.bcc] {
             for m in list.iter_mut() { m.address = m.address.trim().to_owned(); m.name = m.name.trim().to_owned(); }
         }
-        self.html = clean_html(&self.html);
+        let html = std::mem::take(&mut self.html);
+        self.html = crate::html::apart(move || clean_html(&html)).await?.ok_or(TOO_LARGE)?;
         Ok(self)
     }
 }
@@ -137,17 +140,21 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let request: Create = body(&headers, &bytes)?;
     let account = crate::access::account(&app, &who, request.account, crate::access::Level::Full).await?;
-    let mut fields = request.fields.unwrap_or_default().validate()?;
+    let mut fields = request.fields.unwrap_or_default().validate().await?;
     let mut in_reply_to = None;
     let mut refs: Vec<String> = Vec::new();
     let mut copy_from: Option<Vec<u8>> = None;
     let mode = request.mode.as_deref();
     if let Some(source) = request.source {
         let (_, raw) = messages::raw(&app, &who, source).await?;
-        let summary = mime::summarize(&raw);
-        let (view, _) = mime::view(&raw).ok_or(INVALID)?;
+        let (raw, summary, view, quoted) = crate::html::apart(move || {
+            let summary = mime::summarize(&raw);
+            let (mut view, _) = mime::view(&raw)?;
+            let quoted = view.html.take().and_then(|html| clean_html(&html.replace(" data-fp-style=\"", " style=\"")))
+                .unwrap_or_else(|| format!("<pre>{}</pre>", escape(&view.text)));
+            Some((raw, summary, view, quoted))
+        }).await?.ok_or(INVALID)?;
         let date = summary.sent_at.map(|d| d.format("%a, %d %b %Y %H:%M UTC").to_string()).unwrap_or_default();
-        let quoted = view.html.clone().map(|h| h.replace(" data-fp-style=\"", " style=\"")).unwrap_or_else(|| format!("<pre>{}</pre>", escape(&view.text)));
         let me = account.email.to_ascii_lowercase();
         match mode {
             Some(m @ ("reply" | "reply-all")) => {
@@ -162,7 +169,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
                 }
                 fields.to.retain(|t| !t.address.eq_ignore_ascii_case(&me) || m == "reply");
                 fields.subject = prefixed(&summary.subject, "Re:");
-                fields.html = format!("<p></p><p>On {date}, {} wrote:</p><blockquote>{}</blockquote>", person(&summary.from), clean_html(&quoted));
+                fields.html = format!("<p></p><p>On {date}, {} wrote:</p><blockquote>{}</blockquote>", person(&summary.from), quoted);
                 in_reply_to = summary.message_id.clone();
                 refs = summary.refs.clone();
                 if let Some(id) = &summary.message_id { refs.push(id.clone()) }
@@ -172,12 +179,12 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
                 fields.subject = prefixed(&summary.subject, "Fwd:");
                 let to = view.to.iter().map(person).collect::<Vec<_>>().join(", ");
                 fields.html = format!("<p></p><p>---------- Forwarded message ----------<br>From: {}<br>Date: {date}<br>Subject: {}<br>To: {to}</p>{}",
-                    person(&summary.from), escape(&summary.subject), clean_html(&quoted));
+                    person(&summary.from), escape(&summary.subject), quoted);
                 copy_from = Some(raw);
             }
             _ => return Err(INVALID),
         }
-        fields = fields.validate()?;
+        fields = fields.validate().await?;
     } else if mode.is_some() {
         return Err(INVALID);
     }
@@ -212,7 +219,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 pub async fn save(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let revision = if_match(&headers)?;
-    let fields: Fields = body::<Fields>(&headers, &bytes)?.validate()?;
+    let fields: Fields = body::<Fields>(&headers, &bytes)?.validate().await?;
     let mut tx = app.db.begin().await?;
     let draft = owned(&mut *tx, &who, target.id, true).await?;
     if draft.state != "editing" { return Err(SUBMITTED) }

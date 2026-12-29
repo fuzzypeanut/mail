@@ -245,7 +245,7 @@ pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap,
     if !mime::valid_address(&organizer) { return Err(INVALID) }
     let label = match partstat { "ACCEPTED" => "Accepted", "TENTATIVE" => "Tentative", _ => "Declined" };
     let subject = mime::clean_line(&format!("{label}: {summary}"), 900);
-    let html = format!("<p>{} has {} this invitation.</p>", drafts::clean_html(&account.display_name),
+    let html = format!("<p>{} has {} this invitation.</p>", drafts::clean_html(&account.display_name).unwrap_or_default(),
         match partstat { "ACCEPTED" => "accepted", "TENTATIVE" => "tentatively accepted", _ => "declined" });
     let message_id = drafts::new_message_id(&account.email);
     let to = [Mailbox { name: String::new(), address: organizer.clone() }];

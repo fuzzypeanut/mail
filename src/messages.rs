@@ -169,14 +169,17 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     scope(&mut query, &who);
     query.push(" WHERE m.id=").push_bind(target.id);
     let row = query.build().fetch_optional(&app.db).await?.ok_or(MISSING)?;
-    let Some((view, _)) = mime::view(&raw) else {
+    let (raw, view, summary, attachments) = crate::html::apart(move || {
+        let (view, summary, attachments) = (mime::view(&raw), mime::summarize(&raw), mime::all_attachments(&raw));
+        (raw, view, summary, attachments)
+    }).await?;
+    let Some((view, _)) = view else {
         return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "MALFORMED_MESSAGE", "This message could not be read safely."));
     };
-    let summary = mime::summarize(&raw);
     let mut value = item(&row);
     value["body"] = serde_json::to_value(view).map_err(|_| crate::UNAVAILABLE)?;
     value["messageId"] = json!(summary.message_id);
-    value["allAttachments"] = json!(mime::all_attachments(&raw));
+    value["allAttachments"] = json!(attachments);
     if row.get::<Option<String>, _>(16).as_deref() == Some("junk") {
         value["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
     }
@@ -214,7 +217,7 @@ async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fa
                 left -= size as i64;
                 if left < 0 { break }
                 let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>("SELECT raw FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await? else { continue };
-                let digest = tokio::task::spawn_blocking(move || mime::digest(&raw)).await.map_err(|_| crate::UNAVAILABLE)?;
+                let digest = crate::html::apart(move || mime::digest(&raw)).await?;
                 let mut kept = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?;
                 if kept.len() >= 50_000 { kept.clear() }
                 kept.insert(id, digest);
@@ -301,12 +304,15 @@ pub struct Part { message: Uuid, index: usize, #[serde(default)] offset: usize }
 pub async fn attachment(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>) -> Reply {
     let who = actor(&app, &headers).await?;
     let (_, raw) = raw(&app, &who, part.message).await?;
-    let message = mime::parse(&raw).ok_or(MISSING)?;
-    let (info, bytes) = mime::attachment_bytes(&message, part.index).ok_or(MISSING)?;
-    if part.offset > bytes.len() { return Err(INVALID) }
-    let end = (part.offset + CHUNK).min(bytes.len());
-    ok(json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
-        "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()}))
+    let answer = crate::html::apart(move || {
+        let message = mime::parse(&raw).ok_or(MISSING)?;
+        let (info, bytes) = mime::attachment_bytes(&message, part.index).ok_or(MISSING)?;
+        if part.offset > bytes.len() { return Err(INVALID) }
+        let end = part.offset.saturating_add(CHUNK).min(bytes.len());
+        Ok(json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
+            "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()}))
+    }).await??;
+    ok(answer)
 }
 
 #[derive(Deserialize)]
