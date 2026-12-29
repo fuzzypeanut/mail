@@ -20,7 +20,8 @@ The operation deletes everything or nothing. It stops when:
 - another transaction is writing to Mail's tables;
 - the database has a table that `purge.sql` does not name, or misses one that it names. A migration that adds a table must
   add it to one of the lists in `purge.sql`; `tests/purge.sh` fails until it does. An installation that applied an earlier
-  `purge.sql` applies the function of the new one;
+  `purge.sql` applies only the function of the new one, from `CREATE OR REPLACE FUNCTION` to `$$;`. The rights given in
+  step 2 stay;
 - the organization has hosted domains, mailboxes or other hosting rows (PRD 0093). Their messages are in the engine's mail
   store, which this operation cannot reach. A receipt must not say that they are deleted;
 - an administrator of the organization has changed the server's hosting settings. The journal of these changes
@@ -30,6 +31,11 @@ It keeps the rows of the whole installation: the server's settings, the server's
 
 It does not delete backups, the platform's audit records, or anything on the members' mail servers.
 
-**Provisional, for the owner to decide:** Mail's own audit records of the organization (`mail_audit`) are deleted with the
-rest. They hold identifiers and outcomes, no content. An organization that the journal of the server's hosting settings names is
-not purged; the alternative is to replace the name in the journal once a change is settled.
+**Provisional, for the owner to decide:**
+
+- Mail's own audit records of the organization (`mail_audit`) are deleted with the rest. They hold identifiers and outcomes,
+  no content.
+- An organization that ever hosted mail can not be purged, also after its mailboxes and domains are removed: their rows stay.
+  This is permanent until Mail has an operation that deletes them and the messages in the engine's mail store.
+- An organization whose administrator ever changed the server's hosting settings can not be purged. This is permanent too. The
+  alternative is to replace the name in the journal once a change is settled.

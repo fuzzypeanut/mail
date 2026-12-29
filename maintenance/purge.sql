@@ -25,7 +25,7 @@ CREATE TABLE fp_retained.mail_purge_grant (
 );
 REVOKE ALL ON ALL TABLES IN SCHEMA fp_retained FROM PUBLIC;
 
-CREATE FUNCTION fp_retained.purge(plan text, org text, plugin text, scope text)
+CREATE OR REPLACE FUNCTION fp_retained.purge(plan text, org text, plugin text, scope text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     -- Every table of Mail is in exactly one of these lists. A migration that adds a table adds it here too.
@@ -103,6 +103,9 @@ BEGIN
     END IF;
 
     DELETE FROM public.content_part WHERE submission_id IN (SELECT id FROM public.submission WHERE organization = org);
+    -- The stored answers to writes of the server's settings name no organization, only the administrator. One who is a member
+    -- of another organization too loses only the exact retry of a write of the last seven days.
+    DELETE FROM public.setting_request WHERE organization = '' AND actor IN (SELECT actor FROM public.actor_access WHERE organization = org);
     FOREACH relation IN ARRAY by_organization LOOP
         EXECUTE format('DELETE FROM public.%I WHERE organization = $1', relation) USING org;
     END LOOP;

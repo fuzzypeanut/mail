@@ -59,6 +59,7 @@ INSERT INTO preference (organization, actor, value) VALUES (:'org', :'actor', '{
 INSERT INTO personal_setting (organization, actor) VALUES (:'org', :'actor');
 INSERT INTO personal_blocked_sender (organization, actor, position, entry) VALUES (:'org', :'actor', 0, 'x@example.test');
 INSERT INTO setting_request (organization, actor, route, request_id, digest, response) VALUES (:'org', :'actor', 'route', gen_random_uuid(), 'digest', '{}');
+INSERT INTO setting_request (organization, actor, route, request_id, digest, response) VALUES ('', :'actor', 'server', gen_random_uuid(), 'digest', '{}');
 INSERT INTO level_setting (level, organization) VALUES ('organization', :'org');
 INSERT INTO level_entry (level, organization, list, position, entry) VALUES ('organization', :'org', 'blocked', 0, 'x@example.test');
 INSERT INTO actor_access (organization, actor, authorized_at) VALUES (:'org', :'actor', now());
@@ -79,6 +80,9 @@ refused() {
     [[ $said == *"$text"* ]] || fail "expected '$text', got: $said"
     rows | cmp -s - "$work/before" || fail "rows changed although it was refused: $text"
 }
+# The function of a newer file goes over an installed one, and the maintenance login keeps its right to call it.
+sed -n '/^CREATE OR REPLACE FUNCTION/,/^\$\$;/p' maintenance/purge.sql >"$work/function.sql"
+as fp_mail_m <"$work/function.sql"
 first=$(printf 'a%.0s' {1..43}) second=$(printf 'b%.0s' {1..43})
 
 fill org-second 2
