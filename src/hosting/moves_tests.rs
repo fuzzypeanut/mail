@@ -603,6 +603,8 @@ async fn a_recipient_under_way_when_mail_dies_is_unknown_and_the_operator_sends_
         assert_eq!((after.step, after.carried, after.unknown.len(), after.pending.len()), (Step::Done, if decision == Decision::Send { 2 } else { 1 }, 0, 0), "{case}");
         assert_eq!(next.advance(&organization.name, id).await.unwrap(), after, "{case}");
         { let world = two.world(); assert_eq!((world.outside.taken.clone(), world.sides[FROM].queue.len()), (taken, 0), "{case}"); }
+        // A turn that has ended holds nothing: the next call, however soon, is not told that the move is busy.
+        for _ in 0..50 { assert_eq!(next.advance(&organization.name, id).await.as_ref(), Ok(&after), "{case}"); }
         // The word was the last one, and each is on record.
         for again in [Decision::Send, Decision::Drop] { assert_eq!(next.resolve(&organization.name, ids[0], again).await, Err(Stopped::Refused(because(Refusal::NotFound))), "{case}"); }
         let records: Vec<(String, Option<Uuid>)> = audits(&db, &organization.name).await.into_iter().filter(|record| record.1.starts_with("hosting.move.recipient.")).map(|record| (record.1, record.2)).collect();
