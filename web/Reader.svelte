@@ -8,12 +8,14 @@
   import {asked, BlockedFull, type BlockedSenders, domainEntry, senderEntry} from './blocking'
   import BlockConfirm from './BlockConfirm.svelte'
 
-  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
+  let {api, context, filesBound = false, canSend, canBlock, blocked, onentry, seed, current, markRead, onreply, onaction, onread, onback, onmailto, onnotice}: {
     api: Api; context: Context; filesBound?: boolean; canSend: (account: string) => boolean; seed: Summary; markRead: boolean
     // Whether the member's own blocked senders apply to this mailbox: they own it (PRD 0067 B-5).
     canBlock: (account: string) => boolean; blocked: BlockedSenders
     // Show one of the member's own blocked senders in the settings.
     onentry: (entry: string) => void
+    // Whether the list still stands on this message.
+    current: boolean
     onread: (ids: string[]) => void
     onreply: (mode: 'reply' | 'reply-all' | 'forward', id: string) => void
     onaction: (action: 'archive' | 'trash' | 'unread' | 'star' | 'unstar' | 'move' | 'snooze' | 'label' | 'delete', ids: string[]) => void
@@ -61,8 +63,8 @@
       } catch { if (!stale) thread = [seed] }
       loadingThread = false
       await Promise.all([...expanded].map(detail))
-      // Loading takes time. A reader who went on in the list, the search field or Compose keeps the focus there.
-      if (document.activeElement === focused || document.activeElement === document.body) heading?.focus()
+      // Loading takes time. A member who went on to another row of the list, the search field or Compose keeps the focus there.
+      if (document.activeElement === document.body || current && document.activeElement === focused) heading?.focus()
       const unread = thread.filter(m => !m.seen && expanded.has(m.id)).map(m => m.id)
       if (markRead && unread.length && !stale) {
         try {

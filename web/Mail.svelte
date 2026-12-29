@@ -43,6 +43,18 @@
     const opener = document.activeElement
     return () => void tick().then(() => restore(opener))
   })
+  // Closing the reader gives the focus to the list. When the next message takes its place, that one gets the focus, if it was
+  // in the reader: the button that archived or deleted the message is gone.
+  const openedId = $derived(opened?.id)
+  let earlier: string | undefined
+  $effect.pre(() => {
+    const next = openedId, inReader = !!document.activeElement?.closest('.mail-reader')
+    if (earlier) void tick().then(() => {
+      if (!next) restore()
+      else if (inReader && document.activeElement === document.body) document.getElementById('mail-reader-subject')?.focus()
+    })
+    earlier = next
+  })
   let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
   let navOpen = $state(false)
@@ -476,9 +488,13 @@
   function shortcuts(event: KeyboardEvent) {
     const target = event.target as HTMLElement
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
-    if (target.closest('input, textarea, select, [contenteditable=true], .mail-compose, dialog')) return
-    const ids = selection.size ? selectedIds : opened ? [opened.id] : active ? [active] : []
+    if (target.closest('input, textarea, select, [contenteditable=true], .mail-compose')) return
+    // A dialog, the Files picker and the settings lie over the messages. A key pressed there must not change what is below.
     const key = event.key
+    if (sheet && !target.closest('.mail-list-pane')) return
+    if (key === 'Escape' ? !dialog && document.querySelector('[aria-modal=true]') : target.closest('[role=dialog], [role=alertdialog]') || document.querySelector('[aria-modal=true]')) return
+    const shown = sheet ? undefined : opened
+    const ids = selection.size ? selectedIds : shown ? [shown.id] : active ? [active] : []
     if (goPrefix) {
       goPrefix = false
       if (key === 'i') void select({kind: 'unified', name: 'inbox'})
@@ -501,10 +517,10 @@
         case 'v': action('move', ids); return true
         case 'b': action('snooze', ids); return true
         case 'l': action('label', ids); return true
-        case 'r': if (opened) void compose({mode: 'reply', source: opened.id}); return !!opened
-        case 'a': if (opened) void compose({mode: 'reply-all', source: opened.id}); return !!opened
-        case 'f': if (opened) void compose({mode: 'forward', source: opened.id}); return !!opened
-        case 'Escape': if (dialog) { dialog = undefined; return true } if (opened) { opened = undefined; return true } if (selection.size) { selection = new Set(); return true } return false
+        case 'r': if (shown) void compose({mode: 'reply', source: shown.id}); return !!shown
+        case 'a': if (shown) void compose({mode: 'reply-all', source: shown.id}); return !!shown
+        case 'f': if (shown) void compose({mode: 'forward', source: shown.id}); return !!shown
+        case 'Escape': if (dialog) { dialog = undefined; return true } if (shown) { opened = undefined; return true } if (selection.size) { selection = new Set(); return true } return false
         default: return false
       }
     })()
@@ -748,7 +764,7 @@
     {:else if opened}
       {#key opened.id}
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened}
-          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} onentry={entry => sheet = {kind: 'settings', entry}} markRead={prefs.markRead}
+          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
           onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void refreshAccounts() }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />

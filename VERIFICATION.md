@@ -312,7 +312,7 @@ The K3s leg reached the Compose authorities and mail server through private Serv
 
 | ID | Status | Evidence |
 |---|---|---|
-| M1-01 | Browser | Four-column grid at 1440 px; single-pane list → reader → back at 390 px with navigation drawer and no page scrolling; keyboard j/k/Enter/e; dark theme token check. Manual screen-reader verification not yet performed. |
+| M1-01 | Browser | Four-column grid at 1440 px; single-pane list → reader → back at 390 px with navigation drawer and no page scrolling; keyboard j/k/Enter/e; no shortcut pressed in a dialog, the Files picker or the settings changes a message; Ctrl+Enter sends nothing while a time to send is chosen or Mail asks whether to discard the draft; a closed message gives the focus to the list; dark theme token check. Manual screen-reader verification not yet performed. |
 | M1-02 | Service, Browser | Per-step results for IMAP and SMTP; failed tests save nothing; wizard detects the provider from the email domain. |
 | M1-03 | Service | Private user-entered host denied before connecting; missing STARTTLS, certificate name mismatch and untrusted CA fail with `TLS_FAILED`. Unit: address classes incl. IPv4-mapped, NAT64, CGNAT, link-local. |
 | M1-04 | Service | Responses never contain the password; database check finds no plaintext credential; audit contains no addresses or secrets. |

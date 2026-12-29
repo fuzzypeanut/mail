@@ -312,7 +312,8 @@
   }
   function keydown(event: KeyboardEvent) {
     // The keys of the Files picker arrive here too. The draft under it is not sent, and no button of the picker is pressed.
-    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (!picking) void send() }
+    // Nor is it sent at once while a time to send it is being chosen, or while Mail asks whether to discard it.
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (!picking && !scheduleOpen && !confirmDiscard) void send() }
     if (event.key === 'Escape' && !confirmDiscard && !scheduleOpen) { event.preventDefault(); void close() }
   }
   const status = $derived(saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes'
