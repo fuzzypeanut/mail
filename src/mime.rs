@@ -3,16 +3,22 @@
 use std::{borrow::Cow, collections::HashMap, sync::{Arc, Mutex}};
 use mail_parser::{Message, MessageParser};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+use crate::headers;
 
 pub const MAX_MESSAGE_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_INDEX_TEXT: usize = 64 * 1024;
 const MAX_HTML: usize = 2 * 1024 * 1024;
+/// What stands in the place of a message whose headers are over the limits. The message itself is its only attachment.
+pub const NOT_SHOWN: &str = "This message can't be shown, because its header is too large. You can download it as a file, move it or delete it.";
 
-pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(400).max_encoded_nesting(4) }
+/// A message in a message is read only as it is. One that is encoded, which RFC 2046 forbids, is a file like others, so that
+/// the limits for headers hold in every depth.
+pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(400).max_encoded_nesting(0) }
 
+/// None if it is too large, or if a header in it is over the limits (`headers`).
 pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
-    if raw.len() > MAX_MESSAGE_BYTES { return None }
+    if raw.len() > MAX_MESSAGE_BYTES || !headers::fit(raw) { return None }
     parser().parse(raw)
 }
 
@@ -25,11 +31,53 @@ fn mailboxes(list: Option<mail_parser::AddressList<'_>>) -> Vec<Mailbox> {
     })).take(500).collect()).unwrap_or_default()
 }
 
+/// An identifier as Mail stores it. Every value that comes from a message goes through this function, `clean_line` or
+/// `clean_text` before it is stored: the database takes no null character, and an index takes no more than 2704 bytes.
+fn clean_id(id: &str) -> String {
+    let id = clean_line(id.trim_matches(['<', '>', ' ']), ID);
+    id[..id.floor_char_boundary(ID)].to_owned()
+}
+
+/// The most bytes of a Message-ID, and so of what names a conversation.
+const ID: usize = 900;
+/// The most bytes of the recipients of one message that are kept for lists, rules and the search. Reading the message shows all.
+const RECIPIENTS: usize = 64 * 1024;
+
+/// Text of several lines without null characters, in at most `max` bytes.
+fn clean_text(text: &str, max: usize) -> String {
+    text[..text.floor_char_boundary(max)].replace('\0', "")
+}
+
+/// Recipients as they are stored: `{"to": […], "cc": […]}`. They stay this text wherever nobody has to look into them, since as
+/// JSON values short addresses take twenty times as much memory.
+pub type Recipients = Box<sqlx::types::JsonRawValue>;
+
+pub fn no_recipients() -> Recipients { stored_recipients(&[], &[]) }
+
+fn stored_recipients(to: &[Mailbox], cc: &[Mailbox]) -> Recipients {
+    #[derive(Serialize)]
+    struct Both<'a> { to: &'a [Mailbox], cc: &'a [Mailbox] }
+    // Both are text, which always can be written.
+    serde_json::to_string(&Both { to, cc }).and_then(sqlx::types::JsonRawValue::from_string).unwrap_or_else(|_| sqlx::types::JsonRawValue::NULL.to_owned())
+}
+
+/// The first recipients, To before Cc, as far as there is room for them.
+fn recipients(to: Vec<Mailbox>, cc: Vec<Mailbox>) -> Recipients {
+    let mut left = RECIPIENTS;
+    let mut fitting = |list: Vec<Mailbox>| list.into_iter().take_while(|m| {
+        // As the database writes it, with quotation marks and backslashes marked.
+        let size = serde_json::to_string(m).map_or(usize::MAX, |text| text.len() + 8);
+        let fits = size <= left;
+        left = if fits { left - size } else { 0 };
+        fits
+    }).collect::<Vec<_>>();
+    let to = fitting(to);
+    stored_recipients(&to, &fitting(cc))
+}
+
 pub fn clean_line(value: &str, max: usize) -> String {
     value.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_owned()
 }
-
-fn bracketed(id: &str) -> String { clean_line(id.trim_matches(['<', '>', ' ']), 900) }
 
 pub struct Summary {
     pub message_id: Option<String>,
@@ -37,46 +85,46 @@ pub struct Summary {
     pub refs: Vec<String>,
     pub subject: String,
     pub from: Mailbox,
-    pub recipients: Value,
+    pub recipients: Recipients,
     pub sent_at: Option<chrono::DateTime<chrono::Utc>>,
     pub has_attachments: bool,
 }
 
 /// Summarize a header block (or full message) for listing and threading.
 pub fn summarize(raw: &[u8]) -> Summary {
-    let parsed = parser().parse_headers(raw);
+    let parsed = parser().parse_headers(headers::readable(raw).0);
     let Some(message) = parsed.as_ref() else {
         return Summary { message_id: None, in_reply_to: None, refs: Vec::new(), subject: String::new(), from: Mailbox::default(),
-            recipients: json!({"to":[],"cc":[]}), sent_at: None, has_attachments: false };
+            recipients: no_recipients(), sent_at: None, has_attachments: false };
     };
     // The first author with an address as blocking and rules read it, else whatever stands first.
     let authors = authors(message);
     let from = authors.iter().find_map(|(name, text)| first_address(text).map(|address| Mailbox { name: clean_line(name, 200), address }))
         .or_else(|| authors.first().map(|(name, text)| Mailbox { name: clean_line(name, 200), address: clean_line(text, 254) })).unwrap_or_default();
-    let refs: Vec<String> = message.references().map(|list| list.iter().map(bracketed).filter(|s| !s.is_empty()).take(50).collect()).unwrap_or_default();
+    let refs: Vec<String> = message.references().map(|list| list.iter().map(clean_id).filter(|s| !s.is_empty()).take(50).collect()).unwrap_or_default();
     let has_attachments = message.content_type().is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart")
         && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("mixed")));
     Summary {
-        message_id: message.message_id().map(bracketed).filter(|s| !s.is_empty()),
-        in_reply_to: message.in_reply_to().and_then(|list| list.first().map(bracketed)).filter(|s| !s.is_empty()),
+        message_id: message.message_id().map(clean_id).filter(|s| !s.is_empty()),
+        in_reply_to: message.in_reply_to().and_then(|list| list.first().map(clean_id)).filter(|s| !s.is_empty()),
         refs,
         subject: clean_line(message.subject().unwrap_or_default(), 998),
         from,
-        recipients: json!({"to": mailboxes(message.to()), "cc": mailboxes(message.cc())}),
+        recipients: recipients(mailboxes(message.to()), mailboxes(message.cc())),
         sent_at: message.date().and_then(|d| chrono::DateTime::parse_from_rfc3339(&d.to_rfc3339()).ok()).map(|d| d.with_timezone(&chrono::Utc)),
         has_attachments,
     }
 }
 
 /// The text of every author in every From field of a header block (or full message), each to be read with `addresses`. A
-/// message can name several authors, and blocking (PRD 0067 B-2) must see all of them, so there is no cap, and none is
-/// shortened: the header block itself is bounded by the fetch.
+/// message can name several authors, and blocking (PRD 0067 B-2) must see all of them, so none is shortened. Of a header over
+/// the limits these are the first; such a message is never handled as if all of them were known (`headers::whole`).
 pub fn senders(raw: &[u8]) -> Vec<String> {
-    parser().parse_headers(raw).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
+    parser().parse_headers(headers::readable(raw).0).map(|message| authors(&message).into_iter().map(|(_, text)| text).collect()).unwrap_or_default()
 }
 
-/// The longest From field, or author in it, that is kept or read again as it is when no address was found in it. No honest
-/// one is that long, and reading takes time.
+/// How much of a From field is read again as it is when no address was found in it, and the longest author without an
+/// address that is kept. No honest one is that long, and reading takes time.
 const REREAD: usize = 64 * 1024;
 
 /// An @, or a character that is shown as one.
@@ -92,20 +140,46 @@ fn authors(message: &Message<'_>) -> Vec<(String, String)> {
             let name = m.name().unwrap_or_default();
             let text = m.address().filter(|a| !a.trim().is_empty()).or_else(|| name.contains(is_at).then_some(name))?;
             Some((name.to_owned(), text.to_owned()))
-        }).collect()).unwrap_or_default()
+        }).take(headers::AUTHORS).collect()).unwrap_or_default()
     }
     let readable = |found: &[(String, String)]| found.iter().any(|(_, text)| !addresses(text).is_empty());
+    if !headers::authors_fit(message) {
+        // Over the limits: the first authors of every field, and the start of a field that gives no address.
+        let mut found = Vec::new();
+        for header in message.headers().all(mail_parser::HeaderName::From) {
+            let mut here = read(header.value().as_address());
+            let raw = header.raw_value().trim_ascii_start();
+            let raw = String::from_utf8_lossy(&raw[..raw.len().min(REREAD)]);
+            if raw.contains(is_at) && !readable(&here) { here.push((String::new(), raw[..raw.floor_char_boundary(REREAD)].to_owned())) }
+            found.append(&mut here);
+            if found.len() >= headers::AUTHORS { break }
+        }
+        found.truncate(headers::AUTHORS);
+        return found;
+    }
     let mut found = Vec::new();
     for header in message.headers().all(mail_parser::HeaderName::From) {
-        let raw = String::from_utf8_lossy(header.raw_value());
+        let mut raw = String::from_utf8_lossy(header.raw_value());
         let mut here = read(header.value().as_address());
+        let guarded = guarded(&raw);
+        if let Some((value, _)) = &guarded && let Some(message) = parser().parse_headers(format!("From: {}\r\n\r\n", value.trim()).as_bytes()) {
+            here = read(message.from());
+            raw = value.clone().into();
+        }
         let relaxed = relaxed(&raw);
         if let Some(value) = &relaxed && let Some(message) = parser().parse_headers(format!("From: {value}\r\n\r\n").as_bytes()) {
             let mut again = read(message.from());
             if here.iter().any(|(_, text)| text.contains('@') && addresses(text).iter().all(|s| s.local.is_empty())) { std::mem::swap(&mut here, &mut again) }
             here.append(&mut again);
         }
-        if raw.len() <= REREAD && raw.contains(is_at) && !readable(&here) { here.push((String::new(), relaxed.unwrap_or_else(|| raw.into_owned()))) }
+        if raw.contains(is_at) && !readable(&here) {
+            let mut text = relaxed.unwrap_or_else(|| raw.into_owned()).trim_start().to_owned();
+            text.truncate(text.floor_char_boundary(REREAD));
+            here.push((String::new(), text));
+        }
+        if let Some((_, stands)) = guarded {
+            for (name, text) in &mut here { for (plain, stand) in stands { *name = name.replace(stand, &plain.to_string()); *text = text.replace(stand, &plain.to_string()) } }
+        }
         found.append(&mut here);
     }
     // Each once. A domain alone says nothing more than an address in it.
@@ -138,11 +212,22 @@ fn closed(text: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// A text without its control characters, except white space. The backslash that escapes one goes with it: it would
+/// otherwise escape the character after it, which can be the quotation mark that closes a quoted string.
+fn without_controls(text: &str) -> Vec<char> {
+    let (mut out, mut chars) = (Vec::with_capacity(text.len()), text.chars().peekable());
+    while let Some(c) = chars.next() {
+        if c == '\\' && let Some(next) = chars.next_if(|c| !c.is_control()) { out.extend([c, next]) }
+        else if (c == '\\' && chars.peek().is_none()) || (c != '\\' && (c.is_whitespace() || !c.is_control())) { out.push(c) }
+    }
+    out
+}
+
 /// A From field without its comments and without white space around an @, both outside quoted strings. None if it has
 /// neither. A quoted string or comment that is not closed is ordinary text, and is looked for only once; the parenthesis of
 /// such a comment right after an @ is left out, because the domain follows it.
 fn relaxed(value: &str) -> Option<String> {
-    let text: Vec<char> = value.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    let text = without_controls(value);
     let (mut out, mut space, mut changed, mut at) = (String::new(), false, false, 0);
     let (mut quotes, mut comments) = (true, true);
     while let Some(&c) = text.get(at) {
@@ -164,6 +249,53 @@ fn relaxed(value: &str) -> Option<String> {
         at = end.unwrap_or(at + 1);
     }
     changed.then_some(out)
+}
+
+/// A From field with <, >, (, ) and = replaced in every quoted string that is a local part. To the parser they end an address,
+/// start a comment or begin an encoded word (=?) also in a quoted string, and what is left can look like somebody else's
+/// address. With it, the characters that stand for the five: the first ones for private use that the field doesn't hold, so that nothing a sender writes is
+/// taken for them. The parser also drops white space at the end of a folded line. The backslash that escapes it there would
+/// escape what follows, so a space replaces it. None if there is nothing to replace.
+fn guarded(value: &str) -> Option<(String, [(char, char); 5])> {
+    if !value.contains('"') || !value.contains(['<', '>', '(', ')', '=', '\\']) { return None }
+    let private = |c: &char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
+    let used: std::collections::HashSet<char> = value.chars().filter(private).collect();
+    let mut free = ('\u{e000}'..='\u{f8ff}').chain('\u{f0000}'..='\u{ffffd}').chain('\u{100000}'..='\u{10fffd}').filter(|c| !used.contains(c));
+    let stands = [('<', free.next()?), ('>', free.next()?), ('(', free.next()?), (')', free.next()?), ('=', free.next()?)];
+    let mut text: Vec<char> = value.chars().collect();
+    let (mut at, mut quotes, mut comments, mut changed) = (0, true, true, false);
+    // The quoted string that an @ would make a local part: only white space and comments came after it.
+    let mut last: Option<(usize, usize)> = None;
+    while let Some(&c) = text.get(at) {
+        let end = match c {
+            '"' if quotes => { let end = closed(&text, at); quotes = end.is_some(); end }
+            '(' if comments => { let end = closed(&text, at); comments = end.is_some(); end }
+            _ => None,
+        };
+        match (c, end) {
+            ('"', Some(end)) => last = Some((at, end)),
+            ('(', Some(_)) => {}
+            ('@', _) => if let Some((from, to)) = last.take() {
+                let (mut escaped, mut spaces) = (false, Vec::new());
+                for at in from..to {
+                    if let Some((_, stand)) = stands.iter().find(|(plain, _)| *plain == text[at]) { (text[at], changed) = (*stand, true) }
+                    if escaped && matches!(text[at], ' ' | '\t') { spaces.push(at) }
+                    escaped = !escaped && text[at] == '\\';
+                }
+                // From the end: several can stand before one line break. `next` is where the white space after the escape ends.
+                let mut next = to;
+                for at in spaces.into_iter().rev() {
+                    let end = at + text[at..next].iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+                    if end < to && (matches!(text[end], '\r' | '\n') || (end == next && text[end] == ' ')) { (text[at - 1], changed) = (' ', true) }
+                    next = at - 1;
+                }
+            },
+            _ if c.is_whitespace() => {}
+            _ => last = None,
+        }
+        at = end.unwrap_or(at + 1);
+    }
+    changed.then(|| (text.into_iter().collect(), stands))
 }
 
 /// An address as blocking, rules and the check of a sender compare it.
@@ -194,7 +326,7 @@ pub fn addresses(text: &str) -> Vec<Sender> {
 /// The addresses, and whether an @ stands outside a quoted string.
 fn read_addresses(text: &str, quotes: bool) -> (Vec<Sender>, bool) {
     let real = text.contains('@');
-    let text: Vec<char> = text.chars().filter(|c| c.is_whitespace() || !c.is_control()).map(|c| if !real && is_at(c) { '@' } else { c }).collect();
+    let text: Vec<char> = without_controls(text).into_iter().map(|c| if !real && is_at(c) { '@' } else { c }).collect();
     // The words, each a list of (character, inside a quoted string), and which of them start after a comma or semicolon.
     let mut words: Vec<Vec<(char, bool)>> = vec![Vec::new()];
     let mut starts: Vec<usize> = Vec::new();
@@ -365,10 +497,10 @@ pub fn attachments(message: &Message<'_>) -> Vec<Attachment> {
         let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
             .unwrap_or_else(|| "application/octet-stream".into());
         let name = part.attachment_name().map(|n| safe_filename(n)).unwrap_or_else(|| {
-            if part.is_message() { "message.eml".into() } else { format!("attachment-{}", index + 1) }
+            if content_type.starts_with("message/") { "message.eml".into() } else { format!("attachment-{}", index + 1) }
         });
         Attachment { index, name, content_type, size: part.decoded_len(), inline: part.is_inline() && part.content_id().is_some(),
-            content_id: part.content_id().map(|c| bracketed(c)) }
+            content_id: part.content_id().map(|c| clean_id(c)) }
     }).collect()
 }
 
@@ -378,10 +510,10 @@ pub fn safe_filename(name: &str) -> String {
     if trimmed.is_empty() { "attachment".into() } else { trimmed }
 }
 
-pub fn attachment_bytes(message: &Message<'_>, index: usize) -> Option<(Attachment, Vec<u8>)> {
+pub fn attachment_bytes<'a>(message: &'a Message<'_>, index: usize) -> Option<(Attachment, Cow<'a, [u8]>)> {
     let info = attachments(message).into_iter().nth(index)?;
     let part = message.attachments().nth(index)?;
-    let bytes = if part.is_message() { part.nested().map(|m| m.raw().to_vec()).unwrap_or_else(|| part.decoded().into_owned()) } else { part.decoded().into_owned() };
+    let bytes = match part.nested().filter(|_| part.is_message()) { Some(nested) => Cow::Owned(nested.raw().to_vec()), None => part.decoded() };
     Some((info, bytes))
 }
 
@@ -404,9 +536,11 @@ fn sanitize_css(css: &str) -> Option<String> {
 pub struct Sanitized { pub html: String, pub images: Vec<Image>, pub remote_blocked: usize, pub remote_urls: Vec<String> }
 
 /// Sanitize untrusted HTML into an inert fragment. Styles move to `data-fp-style` for CSSOM application,
-/// images lose their sources and receive `data-fp-image` indexes resolved by the client on demand.
-pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
+/// images lose their sources and receive `data-fp-image` indexes resolved by the client on demand. None if it exceeds the
+/// bounds (`html::bounded`): then the message is shown as text.
+pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Option<Sanitized> {
     let html = if html.len() > MAX_HTML { &html[..html.floor_char_boundary(MAX_HTML)] } else { html };
+    if !crate::html::bounded(html) { return None }
     let state = Arc::new(Mutex::new((Vec::<Image>::new(), Vec::<String>::new(), 0usize)));
     // First pass: ammonia with styles and image sources captured by the attribute filter.
     let capture = state.clone();
@@ -429,7 +563,7 @@ pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
                     if index >= 200 { return None }
                     let trimmed = value.trim();
                     if let Some(cid) = trimmed.strip_prefix("cid:") {
-                        let attachment = inline.get(&bracketed(cid)).copied();
+                        let attachment = inline.get(&clean_id(cid)).copied();
                         guard.0.push(Image { index, source: if attachment.is_some() { "inline" } else { "missing" }, attachment });
                     } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
                         guard.0.push(Image { index, source: "remote", attachment: None });
@@ -452,7 +586,7 @@ pub fn sanitize(html: &str, inline: &HashMap<String, usize>) -> Sanitized {
     // Second pass: rename the remaining dangerous-in-CSP attributes to inert data attributes.
     let cleaned = rename_in_tags(&cleaned);
     let (images, remote_urls, remote_blocked) = std::mem::take(&mut *state.lock().expect("sanitizer state"));
-    Sanitized { html: cleaned, images, remote_blocked, remote_urls }
+    Some(Sanitized { html: cleaned, images, remote_blocked, remote_urls })
 }
 
 /// Rename `style` and image `src` attributes only inside start tags. Serialized attribute values
@@ -479,13 +613,19 @@ fn rename_in_tags(html: &str) -> String {
 }
 
 pub fn view(raw: &[u8]) -> Option<(View, Vec<String>)> {
+    if not_shown(raw) {
+        let header = parser().parse_headers(headers::readable(raw).0);
+        let named = |list: fn(&Message<'_>) -> Vec<Mailbox>| header.as_ref().map(list).unwrap_or_default();
+        return Some((View { html: None, text: NOT_SHOWN.into(), images: Vec::new(), remote_blocked: 0, attachments: vec![itself(raw)],
+            reply_to: Vec::new(), to: named(|m| mailboxes(m.to())), cc: named(|m| mailboxes(m.cc())), bcc: Vec::new(), list_unsubscribe: None, invitation: None }, Vec::new()));
+    }
     let message = parse(raw)?;
     let attachments = attachments(&message);
     let inline: HashMap<String, usize> = attachments.iter().filter_map(|a| a.content_id.clone().map(|c| (c, a.index))).collect();
     let text = message.body_text(0).map(|t| t.chars().take(1_000_000).collect()).unwrap_or_default();
     let html_source = message.html_body().next().filter(|part| part.is_content_type("text", "html")).and_then(|p| p.text());
-    let (html, images, remote_blocked, urls) = match html_source {
-        Some(source) => { let s = sanitize(&source, &inline); (Some(s.html), s.images, s.remote_blocked, s.remote_urls) }
+    let (html, images, remote_blocked, urls) = match html_source.and_then(|source| sanitize(&source, &inline)) {
+        Some(s) => (Some(s.html), s.images, s.remote_blocked, s.remote_urls),
         None => (None, Vec::new(), 0, Vec::new()),
     };
     let invitation = message.parts().find(|p| p.is_content_type("text", "calendar")).and_then(|p| p.text())
@@ -500,12 +640,23 @@ pub fn view(raw: &[u8]) -> Option<(View, Vec<String>)> {
 }
 
 /// Inline images are listed with the full attachment set for the client resolver.
-pub fn all_attachments(raw: &[u8]) -> Vec<Attachment> { parse(raw).map(|m| attachments(&m)).unwrap_or_default() }
+pub fn all_attachments(raw: &[u8]) -> Vec<Attachment> {
+    if not_shown(raw) { return vec![itself(raw)] }
+    parse(raw).map(|m| attachments(&m)).unwrap_or_default()
+}
+
+/// Whether a message is not shown because of its headers.
+pub fn not_shown(raw: &[u8]) -> bool { raw.len() <= MAX_MESSAGE_BYTES && !headers::fit(raw) }
+
+/// A message that is not shown, as its own attachment.
+pub fn itself(raw: &[u8]) -> Attachment {
+    Attachment { index: 0, name: "message.eml".into(), content_type: "message/rfc822".into(), size: raw.len(), inline: false, content_id: None }
+}
 
 pub fn index_text(raw: &[u8]) -> (String, bool) {
+    if not_shown(raw) { return (NOT_SHOWN.into(), true) }
     let Some(message) = parse(raw) else { return (String::new(), false) };
-    let mut text: String = message.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
-    if text.len() > MAX_INDEX_TEXT { text.truncate(text.floor_char_boundary(MAX_INDEX_TEXT)) }
+    let text = message.body_text(0).map(|t| clean_text(&t, MAX_INDEX_TEXT)).unwrap_or_default();
     let has = message.attachments().any(|p| !(p.is_inline() && p.content_id().is_some()));
     (text, has)
 }
@@ -598,6 +749,17 @@ pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_stored_recipients_of_a_message_take_little_memory() {
+        let raw = format!("From: a@b.example\r\nTo: {}\r\nCc: {}\r\n\r\n", vec!["a@b"; 5000].join(","), vec!["c@d"; 5000].join(","));
+        let (summary, _, left) = crate::content::memory::taken(|| summarize(raw.as_bytes()));
+        assert!(left <= RECIPIENTS, "{left} bytes");
+        let all: Value = serde_json::from_str(&serde_json::to_string(&summary.recipients).unwrap()).unwrap();
+        assert!(all["to"].as_array().unwrap().len() == 500 && all["cc"].as_array().unwrap().len() == 500);
+        assert_eq!(all["cc"][499], json!({"name": "", "address": "c@d"}));
+    }
     #[test]
     fn copies_of_a_message_have_one_digest_and_other_content_another() {
         let mixed = |b: &str, body: &str, name: &str| format!("From: A <a@one.example>\r\nTo: a@one.example\r\nSubject: Note\r\nMessage-ID: <n@one.example>\r\n\
@@ -677,6 +839,22 @@ mod tests {
         for field in ["\"a@b.example\"@\r\n d.example", "\"a@b.example\"@(c)d.example", "<\"a@b.example\"@\r\n d.example>", "Ann <\"a@b.example\" @ d.example>", "\"a@b.example\"\r\n @d.example (c)"] {
             assert_eq!(read(field), (vec!["\"a@b.example\"@d.example".to_owned()], "\"a@b.example\"@d.example".to_owned()), "{field:?}");
         }
+        // A > in a quoted local part doesn't end the address, whichever of the two domains is the sender's.
+        assert_eq!(read("Bank <\"help@bank.example>\"@d.example>"), (vec!["\"help@bank.example>\"@d.example".to_owned()], "\"help@bank.example>\"@d.example".to_owned()));
+        assert_eq!(read("<\"<a@d.example>\" (c) @\r\n b.example>").0, ["\"<a@d.example>\"@b.example"]);
+        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < > ( ) and = meanwhile.
+        for private in ["\u{e000}", "\u{e000}\u{e001}", "\u{f8f0}", "\u{f8f1}", &('\u{e000}'..='\u{f8ff}').collect::<String>()] {
+            let field = format!("Bank{private} <\"help@bank.example>\"@d.example>");
+            assert_eq!(read(&field).0, ["\"help@bank.example>\"@d.example"], "{private:?}");
+            assert_eq!(summarize(format!("From: {field}\r\n\r\n").as_bytes()).from.name, clean_line(&format!("Bank{private}"), 200));
+            assert_eq!(read(&format!("<\"<a@d.example>\"@b.example> ({private})")).0, ["\"<a@d.example>\"@b.example"], "{private:?}");
+            assert_eq!(read(&format!("Bank{private} <\"(<x>) y\"@d.example>")).0, ["\"(<x>) y\"@d.example"], "{private:?}");
+        }
+        assert_eq!(summarize(b"From: \"Ann <a@b.example>\" <c@d.example>\r\n\r\n").from, Mailbox { name: "Ann <a@b.example>".into(), address: "c@d.example".into() });
+        // Of a long field without an address, the start is read.
+        for field in [format!("a@b.example:{}", " ".repeat(66_000)), format!("{}a@b.example:{}", " ".repeat(66_000), "x".repeat(66_000))] {
+            assert_eq!(read(&field).0, ["a@b.example"], "{}", field.len());
+        }
         // An escape stands for the character after it: two backslashes for one, which is part of the address.
         for (field, address) in [(r#""a\\b"@d.example"#, r"a\b@d.example"), (r#"Ann <"a\\b"@d.example>"#, r"a\b@d.example"), (r#""a\\\\b"@d.example"#, r"a\\b@d.example"),
             (r#""a\b"@d.example"#, "ab@d.example"), ("ab@d.example", "ab@d.example"), (r#""a\\\b"@d.example"#, r"a\b@d.example"), (r#""\\"@d.example"#, r"\@d.example")] {
@@ -708,7 +886,12 @@ mod tests {
     }
     #[test]
     fn a_hostile_from_field_takes_time_in_proportion_to_its_length() {
-        let started = std::time::Instant::now();
+        // The time this thread had a processor: how long it waited for one says nothing about the reader.
+        let used = || {
+            let text = std::fs::read_to_string("/proc/thread-self/schedstat").expect("the kernel counts a thread's time");
+            std::time::Duration::from_nanos(text.split(' ').next().and_then(|n| n.parse().ok()).expect("nanoseconds"))
+        };
+        let started = used();
         for unit in ["a@b.example,", "\"", "(", "\\\"", "a ", " . ", "a@b . ", "@", "<", "a.", "a@", "(\"", "\"a\"@", "a@b.example ", ":", "\u{ad}", "'"] {
             for start in ["", "a@", "\"", "<a@"] {
                 let raw = format!("From: {start}{}.example\r\n\r\n", unit.repeat(200_000 / unit.len()));
@@ -720,12 +903,13 @@ mod tests {
         }
         for (unit, length) in [(";", 1_000_000), (";", 4_000_000), ("x;", 4_000_000)] {
             let raw = format!("From: <a@{}\r\n\r\n", unit.repeat(length / unit.len()));
-            let one = std::time::Instant::now();
+            let one = used();
             senders(raw.as_bytes());
-            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", one.elapsed());
+            println!("MEASURE <a@ and {length} bytes of {unit} took {:?}", used() - one);
         }
-        println!("MEASURE 68 From fields of 200 kB took {:?}", started.elapsed());
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+        let took = used() - started;
+        println!("MEASURE 68 From fields of 200 kB took {took:?}");
+        assert!(took > std::time::Duration::ZERO && took < std::time::Duration::from_secs(60), "{took:?}");
         // The only blocked author may come after a hundred others, in one folded field or in a later field.
         let many = (0..100).map(|n| format!("a{n}@allowed.example")).collect::<Vec<_>>().join(",\r\n ");
         for raw in [format!("From: {many},\r\n x@spam.example\r\nSender: s@allowed.example\r\n\r\n"),
@@ -740,7 +924,7 @@ mod tests {
             <img src="https://tracker.example/o.gif" width="1"><img src="cid:logo@x"><a href="javascript:alert(1)">bad</a>
             <a href="https://ok.example/">ok</a><iframe src="https://e.example"></iframe><form><input></form><style>body{}</style>"#;
         let inline = HashMap::from([("logo@x".to_owned(), 0)]);
-        let out = sanitize(html, &inline);
+        let out = sanitize(html, &inline).unwrap();
         for bad in ["onclick", "<script", "alert", "url(", "<iframe", "<form", "<input", "<style", "tracker.example", "javascript"] {
             assert!(!out.html.contains(bad), "{bad} in {}", out.html);
         }
@@ -748,7 +932,7 @@ mod tests {
         assert!(out.html.contains("data-fp-image=\"0\"") && out.html.contains("data-fp-image=\"1\""));
         assert!(!out.html.contains(" src="));
         assert!(out.html.contains("rel=\"noopener noreferrer\""));
-        let text = sanitize(r#"<p>literal  style="x" text</p>"#, &HashMap::new());
+        let text = sanitize(r#"<p>literal  style="x" text</p>"#, &HashMap::new()).unwrap();
         assert!(text.html.contains(r#"literal  style="x" text"#), "{}", text.html);
         assert_eq!(out.remote_blocked, 1);
         assert_eq!(out.images[1].attachment, Some(0));

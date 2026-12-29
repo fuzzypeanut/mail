@@ -8,10 +8,11 @@
 //! keep downloaded content (rule limit) and new-mail notifications (rule override, with a lock). The personal choice of
 //! the last two stays where it always was: an account's retention period and the member's preferences.
 //!
-//! The personal route serves the settings that a generic editor can handle: blocked senders, and four values of the
-//! member's preferences document (notifications, mark as read, next message after an action, undo time). Those four are
+//! The personal route serves the settings that a generic editor can handle: blocked senders, and five values of the
+//! member's preferences document (notifications, mark as read, next message after an action, undo time, keyboard
+//! shortcuts). Those five are
 //! stored only in that document (`preferences::Own`); this route and the preferences route read and write the same row.
-//! The personal settings have one revision, which a change of any of the five advances, through either route. The
+//! The personal settings have one revision, which a change of any of the six advances, through either route. The
 //! document has its own revision, which any change of the document advances, through either route. So a stale write is
 //! refused on both. Settings that are private, a reference or kept for each account are not served here.
 
@@ -20,11 +21,11 @@ use axum::{body::Bytes, extract::{Path, State}, http::{HeaderMap, StatusCode}, r
 use fuzzypeanut_sdk::{AuthorizationCheck, Decision, DiagnosisGroupAccessCheck, SettingsPermission, SettingsPermissionCheck};
 use fuzzypeanut_sdk::settings::{Bounds, Layers, LimitProposal, OverrideLayer, OverrideResult, affected_organizations, limit_conflict,
     merge_lists, resolve_limit, resolve_override};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use crate::{ACTION, Actor, App, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, ok};
+use crate::{ACTION, Actor, App, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, content::{OBJECT, Space, TEXT, UNCOUNTED, answer, answering, beside}, ok};
 use crate::preferences::{self, Own};
 
 /// The ID of the blocked senders. A settings declaration must give it the levels server, organization and personal, the
@@ -36,10 +37,11 @@ pub const DOMAINS: &str = "org.fuzzypeanut.mail.domains";
 pub const RETENTION: &str = "org.fuzzypeanut.mail.retention-days";
 /// New-mail notifications: all three levels, type boolean, rule override.
 pub const NOTIFICATIONS: &str = "org.fuzzypeanut.mail.notifications";
-/// Personal only, type boolean, boolean and number: values of the member's preferences document.
+/// Personal only, type boolean, boolean, number and boolean: values of the member's preferences document.
 pub const MARK_READ: &str = "org.fuzzypeanut.mail.mark-read";
 pub const ADVANCE: &str = "org.fuzzypeanut.mail.advance-after-action";
 pub const UNDO: &str = "org.fuzzypeanut.mail.undo-seconds";
+pub const SHORTCUTS: &str = "org.fuzzypeanut.mail.keyboard-shortcuts";
 /// Personal only and references to the member's own records, which are edited through Mail's API: the default account
 /// (type text, an account ID) and, for each account, its rules in their order (type list, rule IDs).
 pub const DEFAULT_ACCOUNT: &str = "org.fuzzypeanut.mail.default-account";
@@ -71,6 +73,7 @@ fn snapshot(revision: i64, blocked: Option<Vec<String>>, own: Own) -> Value {
     if let Some(value) = own.mark_read { values.insert(MARK_READ.into(), json!(value)); }
     if let Some(value) = own.advance_after_action { values.insert(ADVANCE.into(), json!(value)); }
     if let Some(value) = own.undo_seconds { values.insert(UNDO.into(), json!(value)); }
+    if let Some(value) = own.keyboard_shortcuts { values.insert(SHORTCUTS.into(), json!(value)); }
     json!({"revision": revision, "values": values})
 }
 
@@ -136,17 +139,123 @@ pub async fn consistent(db: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, 
     Ok(tx)
 }
 
+/// Room for the lists of the levels that an answer can have: the member's own, the organization's and the server's.
+async fn room(app: &App, who: &Actor, member: Uuid) -> Result<Option<Space>, Fault> {
+    let (size, entries) = entries(app, who, member).await?;
+    // In effective settings each entry is an object with its source.
+    answering(who.id, size, entries, OBJECT).await
+}
+
+/// How many bytes and entries those lists have.
+async fn entries(app: &App, who: &Actor, member: Uuid) -> Result<(i64, i64), Fault> {
+    Ok(sqlx::query_as("SELECT coalesce(sum(octet_length(entry)),0)::int8, count(*) FROM (
+            SELECT entry FROM personal_blocked_sender WHERE organization=$1 AND actor=$2
+            UNION ALL SELECT entry FROM level_entry WHERE (level='server' AND organization='') OR (level='organization' AND organization=$1)) e")
+        .bind(&who.organization).bind(member).fetch_one(&app.db).await?)
+}
+
+/// The same for a write, whose answer has all entries of the level, also those of lists that it does not change. Beside the
+/// body that is in memory, there are its entries as they were sent and as they are stored, and the answer.
+async fn room_to_write(app: &App, who: &Actor, bytes: &[u8]) -> Result<Option<Space>, Fault> {
+    if bytes.len() <= UNCOUNTED { return room(app, who, who.id).await }
+    let (size, entries) = entries(app, who, who.id).await?;
+    beside(who.id, size + bytes.len() as i64, entries + crate::content::values(bytes) as i64, 4 * TEXT).await.map(Some)
+}
+
+/// A setting as a request can have it: one value, a list of texts, or an object of a few single values. Anything else is
+/// refused while it is read, because nested values take many times the memory of their text.
+struct Setting(Value);
+
+impl<'de> Deserialize<'de> for Setting {
+    fn deserialize<D: Deserializer<'de>>(source: D) -> Result<Self, D::Error> { source.deserialize_any(Shape { nested: false }).map(Setting) }
+}
+
+/// Reads a setting, or a single value in one.
+struct Shape { nested: bool }
+
+impl<'de> DeserializeSeed<'de> for Shape {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, source: D) -> Result<Value, D::Error> { source.deserialize_any(self) }
+}
+
+impl<'de> Visitor<'de> for Shape {
+    type Value = Value;
+    fn expecting(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { to.write_str("the value of a setting") }
+    fn visit_unit<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> { Ok(value.into()) }
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> { Ok(value.into()) }
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> { Ok(value.into()) }
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> { Ok(value.into()) }
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> { Ok(value.into()) }
+    fn visit_string<E>(self, value: String) -> Result<Value, E> { Ok(value.into()) }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut source: A) -> Result<Value, A::Error> {
+        if self.nested { return Err(Error::custom("a list in a value")) }
+        let mut entries = Vec::new();
+        while let Some(entry) = source.next_element::<String>()? {
+            if entries.len() == MAX_ENTRIES { return Err(Error::custom("too many entries")) }
+            entries.push(Value::String(entry));
+        }
+        Ok(Value::Array(entries))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Value, A::Error> {
+        if self.nested { return Err(Error::custom("an object in a value")) }
+        let mut fields = Map::new();
+        while let Some(name) = source.next_key::<String>()? {
+            if fields.len() == 4 { return Err(Error::custom("too many fields")) }
+            fields.insert(name, source.next_value_seed(Shape { nested: true })?);
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+/// The settings that a write names. No level has as many.
+fn few_settings<'de, D: Deserializer<'de>>(source: D) -> Result<Map<String, Value>, D::Error> {
+    struct Few;
+    impl<'de> Visitor<'de> for Few {
+        type Value = Map<String, Value>;
+        fn expecting(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { to.write_str("settings by their names") }
+        fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Self::Value, A::Error> {
+            let mut settings = Map::new();
+            while let Some(name) = source.next_key::<String>()? {
+                if settings.len() == 32 { return Err(Error::custom("too many settings")) }
+                settings.insert(name, source.next_value::<Setting>()?.0);
+            }
+            Ok(settings)
+        }
+    }
+    source.deserialize_map(Few)
+}
+
+/// SHA-256 of a value's JSON, without a copy of it.
+fn digest_of(value: &impl Serialize) -> Result<Vec<u8>, Fault> {
+    struct Hashed(Sha256);
+    impl std::io::Write for Hashed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.update(bytes); Ok(bytes.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut hashed = Hashed(Sha256::new());
+    serde_json::to_writer(&mut hashed, value).map_err(|_| INVALID)?;
+    Ok(hashed.0.finalize().to_vec())
+}
+
+/// What a retry has to repeat exactly. The fields are in the order of their names, as in the digests that are stored.
+#[derive(Serialize)]
+struct Payload<'a> { #[serde(skip_serializing_if = "Option::is_none")] confirmation: Option<&'a str>, revision: i64, values: &'a Map<String, Value> }
+
 pub async fn personal(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    let space = room(&app, &who, who.id).await?;
     let mut tx = consistent(&app.db).await?;
     let stored = personal_snapshot(&mut tx, &who.organization, who.id).await?;
     tx.commit().await?;
-    ok(stored)
+    answer(space, ok(stored))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Write { revision: i64, request_id: String, values: Map<String, Value>, #[serde(default)] confirmation: Option<Value> }
+pub struct Write { revision: i64, request_id: String, #[serde(deserialize_with = "few_settings")] values: Map<String, Value>, #[serde(default)] confirmation: Option<String> }
 
 /// Change the member's own personal settings. Only the named settings change, atomically; null clears the member's
 /// choice. An exact retry under the same request ID returns the stored answer; a different payload under it is refused. A
@@ -154,11 +263,12 @@ pub struct Write { revision: i64, request_id: String, values: Map<String, Value>
 /// clearing one: the stored choice stays as it is for the time after the lock.
 pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
+    let space = room_to_write(&app, &who, &bytes).await?;
     let input: Write = body(&headers, &bytes)?;
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     // A personal write never needs a confirmation: only a higher level's conflicting limit does.
     if !(0..=MAX_REVISION).contains(&input.revision) || input.confirmation.is_some() || input.values.is_empty() { return Err(INVALID) }
-    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo) = (None, None, None, None, None);
+    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo, mut shortcuts) = (None, None, None, None, None, None);
     for (setting, value) in &input.values {
         match setting.as_str() {
             BLOCKED_SENDERS => blocked = Some(blocked_senders(value).ok_or(INVALID)?),
@@ -166,12 +276,13 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
             MARK_READ => mark_read = Some(flag(value).ok_or(INVALID)?),
             ADVANCE => advance = Some(flag(value).ok_or(INVALID)?),
             UNDO => undo = Some(seconds(value).ok_or(INVALID)?),
+            SHORTCUTS => shortcuts = Some(flag(value).ok_or(INVALID)?),
             // Not served here: a setting of the levels above only, one kept for each account (days to keep content,
             // rules), a reference (default account) or a private one (signatures, templates), and anything unknown.
             _ => return Err(INVALID),
         }
     }
-    let digest = Sha256::digest(serde_json::to_vec(&json!({"revision": input.revision, "values": input.values})).map_err(|_| INVALID)?).to_vec();
+    let digest = digest_of(&Payload { confirmation: None, revision: input.revision, values: &input.values })?;
 
     let mut tx = app.db.begin().await?;
     // The member's row serializes their writes: the replay record, the revision and the update are checked and made together.
@@ -183,7 +294,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
         WHERE organization=$1 AND actor=$2 AND route=$3 AND request_id=$4")
         .bind(&who.organization).bind(who.id).bind(PERSONAL).bind(id).fetch_optional(&mut *tx).await?;
     if let Some((stored, response)) = replay {
-        return if stored == digest { ok(response.0) } else { conflict("REQUEST_ID_REUSED") };
+        return if stored == digest { answer(space, ok(response.0)) } else { conflict("REQUEST_ID_REUSED") };
     }
     // A stale write changes nothing: the transaction is dropped.
     if input.revision != current { return conflict("STALE_REVISION") }
@@ -205,7 +316,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     }
     sqlx::query("UPDATE personal_setting SET revision=$3, blocked_senders_set=coalesce($4, blocked_senders_set) WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).bind(next).bind(blocked.as_ref().map(Option::is_some)).execute(&mut *tx).await?;
-    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() {
+    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() || shortcuts.is_some() {
         if notifications.is_some() {
             // Both levels stay as they are until this write is complete: a lock can't appear beside it.
             let (server, own) = held(&mut tx, &who.organization).await?;
@@ -216,6 +327,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
         if let Some(value) = mark_read { own.mark_read = value }
         if let Some(value) = advance { own.advance_after_action = value }
         if let Some(value) = undo { own.undo_seconds = value }
+        if let Some(value) = shortcuts { own.keyboard_shortcuts = value }
         preferences::set_own(&mut tx, &who.organization, who.id, own).await?;
     }
     let response = personal_snapshot(&mut tx, &who.organization, who.id).await?;
@@ -225,16 +337,17 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     // Content-free, like the rest of Mail's audit: neither the entries nor their number.
     audit(&mut *tx, &who, "settings.personal.update", None, "success").await?;
     tx.commit().await?;
-    ok(response)
+    answer(space, ok(response))
 }
 
 /// The member's own effective settings: every level combined by the SDK's rules, each value with the level it comes from.
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    let space = room(&app, &who, who.id).await?;
     let mut tx = consistent(&app.db).await?;
     let (server, organization, member) = levels(&mut tx, &who.organization, who.id, &who.groups).await?;
     tx.commit().await?;
-    ok(json!({"values": resolve(&server, &organization, &member)}))
+    answer(space, ok(json!({"values": resolve(&server, &organization, &member)})))
 }
 
 /// The actor of a request that needs one of the platform's settings permissions: managing the server's or the
@@ -380,13 +493,14 @@ fn with_inherited(organization: &Stored, server: &Stored) -> Value {
 
 async fn read_upper(app: &App, headers: &HeaderMap, level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
+    let space = room(app, &who, who.id).await?;
     let asked = level == Upper::Organization && headers.get(INHERITED).is_some_and(|value| value == "server");
     // One view of both levels: the values shown together were in effect together.
     let mut tx = consistent(&app.db).await?;
     let current = stored(&mut tx, level, level.scope(&who), "").await?;
     let server = if asked { Some(stored(&mut tx, Upper::Server, "", "").await?) } else { None };
     tx.commit().await?;
-    ok(server.map_or_else(|| current.snapshot(), |server| with_inherited(&current, &server)))
+    answer(space, ok(server.map_or_else(|| current.snapshot(), |server| with_inherited(&current, &server))))
 }
 
 pub async fn server(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply { read_upper(&app, &headers, Upper::Server).await }
@@ -412,20 +526,19 @@ async fn save_list(db: &mut sqlx::PgConnection, level: Upper, scope: &str, list:
 /// from the verified delegation, never from the request.
 async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
+    let space = room_to_write(app, &who, bytes).await?;
     let input: Write = body(headers, bytes)?;
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     if !(0..=MAX_REVISION).contains(&input.revision) || input.values.is_empty() { return Err(INVALID) }
     // Only a server write can carry a confirmation: only the server's limit can need one.
     let confirmation = match (&input.confirmation, level) {
         (None, _) => None,
-        (Some(Value::String(text)), Upper::Server) if !text.is_empty() && text.len() <= 128 => Some(text.as_str()),
+        (Some(text), Upper::Server) if !text.is_empty() && text.len() <= 128 => Some(text.as_str()),
         _ => return Err(INVALID),
     };
     let changes: Vec<Change> = input.values.iter().map(|(setting, value)| change(setting, value)).collect::<Option<_>>().ok_or(INVALID)?;
     // The confirmation is part of the payload: a retry is exact only with the same one.
-    let mut payload = json!({"revision": input.revision, "values": input.values});
-    if let Some(confirmation) = confirmation { payload["confirmation"] = json!(confirmation) }
-    let digest = Sha256::digest(serde_json::to_vec(&payload).map_err(|_| INVALID)?).to_vec();
+    let digest = digest_of(&Payload { confirmation, revision: input.revision, values: &input.values })?;
     let scope = level.scope(&who);
 
     let mut tx = app.db.begin().await?;
@@ -443,7 +556,7 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
         WHERE organization=$1 AND actor=$2 AND route=$3 AND request_id=$4")
         .bind(scope).bind(who.id).bind(level.name()).bind(id).fetch_optional(&mut *tx).await?;
     if let Some((stored, response)) = replay {
-        return if stored == digest { ok(response.0) } else { conflict("REQUEST_ID_REUSED") };
+        return if stored == digest { answer(space, ok(response.0)) } else { conflict("REQUEST_ID_REUSED") };
     }
     // A stale or refused write changes nothing: the transaction is dropped.
     if input.revision != current.revision { return conflict("STALE_REVISION") }
@@ -513,7 +626,7 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
     // Content-free: who changed which level, never a value.
     audit(&mut *tx, &who, level.audited(), None, "success").await?;
     tx.commit().await?;
-    ok(response)
+    answer(space, ok(response))
 }
 
 /// What a member has chosen, for the settings that have levels above, and whether the private settings are set.
@@ -599,6 +712,7 @@ fn resolve(server: &Stored, organization: &Stored, member: &Member) -> Map<Strin
     values.insert(MARK_READ.into(), single(member.own.mark_read.map(Value::from)));
     values.insert(ADVANCE.into(), single(member.own.advance_after_action.map(Value::from)));
     values.insert(UNDO.into(), single(member.own.undo_seconds.map(Value::from)));
+    values.insert(SHORTCUTS.into(), single(member.own.keyboard_shortcuts.map(Value::from)));
     // References to the member's own records: which account, and for each account which rules in which order. The
     // records themselves are read through Mail's API by those who have access to them.
     values.insert(DEFAULT_ACCOUNT.into(), single(member.default_account.map(|id| json!(id.to_string()))));
@@ -702,6 +816,7 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
             None => (Vec::new(), None),
         }
     };
+    let space = room(&app, &who, member).await?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
     // What Authorization allowed is about one account and one set of groups, as they were when it was asked. It counts
@@ -720,7 +835,7 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     let (server, organization, target) = levels(&mut tx, &who.organization, member, &groups).await?;
     audit(&mut *tx, &who, DIAGNOSED, Some(member), "success").await?;
     tx.commit().await?;
-    ok(json!({"values": diagnosed(&server, &organization, &target)}))
+    answer(space, ok(json!({"values": diagnosed(&server, &organization, &target)})))
 }
 
 /// The body of a diagnostic test (settings v1, "Diagnostic tests").
@@ -864,6 +979,43 @@ pub async fn viewed(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_settings_write_takes_no_more_memory_than_its_body_has_room_for() {
+        const LONGEST: usize = 4 * 1024 * 1024 - 1024;
+        let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"))]);
+        let write = |values: String, confirmation: &str| format!(r#"{{"revision":0,"requestId":"{}","values":{{{values}}}{confirmation}}}"#, Uuid::new_v4());
+        let list = |one: &str| format!(r#""{BLOCKED_SENDERS}":[{}]"#, vec![one; (LONGEST - 200) / (one.len() + 1)].join(","));
+        let deep = |open: &str, close: &str| open.repeat(100) + "0" + &close.repeat(100);
+        let nested = [deep("[", "]"), deep(r#"{"":"#, "}"), r#"{"":0}"#.into(), "[]".into(), "0".into(), r#""""#.into(), r#""a""#.into()];
+        let mut bodies: Vec<String> = nested.iter().map(|one| write(list(one), "")).collect();
+        for one in &nested { bodies.push(write(format!(r#""{MARK_READ}":true"#), &format!(r#","confirmation":[{}]"#, vec![one.as_str(); (LONGEST - 300) / (one.len() + 1)].join(",")))) }
+        bodies.push(write((0..LONGEST / 14).map(|n| format!(r#""{n:06}":{{}}"#)).collect::<Vec<_>>().join(","), ""));
+        for bytes in bodies {
+            let (read, most, _) = crate::content::memory::taken(|| body::<Write>(&headers, bytes.as_bytes()).is_ok());
+            assert!(!read && most <= bytes.len() * 3 / 2, "{} MiB for {}…", most >> 20, &bytes[60..140]);
+        }
+        // Two full lists of the longest entries that fit are read.
+        let entries = |of: &str| (0..MAX_ENTRIES).map(|n| format!(r#""{of}{n:05}{}.example""#, "x".repeat(165))).collect::<Vec<_>>().join(",");
+        let full = write(format!(r#""{BLOCKED_SENDERS}":[{}],"{DOMAINS}":[{}]"#, entries("a"), entries("b")), "");
+        assert!((LONGEST / 5 * 4..LONGEST).contains(&full.len()), "{}", full.len());
+        let (read, most, _) = crate::content::memory::taken(|| body::<Write>(&headers, full.as_bytes()));
+        let read = read.ok().unwrap();
+        assert!(read.values.values().all(|list| list.as_array().unwrap().len() == MAX_ENTRIES) && most <= full.len() * 3 / 2, "{} MiB", most >> 20);
+        // What a retry has to repeat is the same as before.
+        let written = |confirmation: Option<&str>| digest_of(&Payload { confirmation, revision: 7, values: &read.values }).ok().unwrap();
+        assert_eq!(written(None), Sha256::digest(json!({"revision": 7, "values": read.values}).to_string()).to_vec());
+        assert_eq!(written(Some("x")), Sha256::digest(json!({"values": read.values, "revision": 7, "confirmation": "x"}).to_string()).to_vec());
+    }
+
+    #[test]
+    fn a_setting_is_one_value_a_list_of_texts_or_a_few_fields() {
+        let read = |text: &str| serde_json::from_str::<Setting>(text).ok().map(|setting| setting.0);
+        for text in ["null", "true", "7", "-7", "1.5", r#""x""#, r#"["a","b"]"#, "[]", "{}", r#"{"value":true,"locked":false}"#, r#"{"min":null,"max":30}"#] {
+            assert_eq!(read(text), serde_json::from_str(text).ok(), "{text}");
+        }
+        for text in ["[1]", "[[]]", r#"[{"a":1}]"#, r#"{"a":{}}"#, r#"{"a":["b"]}"#, r#"{"a":1,"b":1,"c":1,"d":1,"e":1}"#] { assert!(read(text).is_none(), "{text}") }
+    }
+
     /// Authorization takes one to 32 groups in a check of a diagnosis; Mail asks about no other number, and then the
     /// reference stays hidden.
     #[test]
@@ -999,14 +1151,15 @@ mod tests {
 
     #[test]
     fn personal_snapshot_and_effective_values_of_the_preferences() {
-        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), notifications: Some(true) };
+        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), keyboard_shortcuts: Some(false), notifications: Some(true) };
         assert_eq!(snapshot(3, None, Own::default()), json!({"revision": 3, "values": {}}));
         assert_eq!(snapshot(4, Some(vec!["a@b.test".into()]), own), json!({"revision": 4, "values": {BLOCKED_SENDERS: ["a@b.test"],
-            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5}}));
+            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5, SHORTCUTS: false}}));
         let values = resolve(&Stored::default(), &Stored::default(), &Member { own, notifications: own.notifications, ..Member::default() });
         assert_eq!(values[MARK_READ], json!({"value": false, "source": "personal"}));
         assert_eq!(values[ADVANCE], json!(null));
         assert_eq!(values[UNDO], json!({"value": 5, "source": "personal"}));
+        assert_eq!(values[SHORTCUTS], json!({"value": false, "source": "personal"}));
         assert_eq!(values[NOTIFICATIONS]["source"], json!("personal"));
     }
 
@@ -1128,7 +1281,7 @@ mod tests {
         let values = diagnosed(&Stored::default(), &Stored::default(), &who);
         assert_eq!(values[SIGNATURES], json!({"private": true, "set": true}));
         assert_eq!(values[TEMPLATES], json!({"private": true, "set": false}));
-        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
+        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, SHORTCUTS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
         // A reference is a value of the declared type with its source, and rules are listed for each account.
         who.default_account = Some(Uuid::nil());
         who.rules.insert(Uuid::nil(), vec!["rule-1".into(), "rule-2".into()]);

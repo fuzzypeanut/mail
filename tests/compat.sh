@@ -25,7 +25,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fp-mail-compat.XXXXXXXX")
 tag="fp-mail-compat-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 built=()
 cleanup() {
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work" 2>/dev/null || docker run --rm --network none -v "$work:/work" --entrypoint sh "$rust" -c 'rm -rf /work/* /work/.[!.]*' || true
     rm -rf -- "$work" 2>/dev/null || true
 }
@@ -145,6 +145,8 @@ fi
 if [[ "$suites" == all || "$suites" == performance ]]; then
     step "Performance suite (Dovecot) with the Shell's browser fixture at $commit"
     FP_TEST_SUITE=performance FP_TEST_BROWSER_IMAGE="$tag-browser" bash tests/run.sh
+    step "Received messages that the database, the cleaner or the memory has no room for"
+    FP_TEST_SUITE=received bash tests/run.sh
 fi
 
 step "Regression tests (tests/compat)"

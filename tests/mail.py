@@ -204,17 +204,19 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
     assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
-    # Authorization takes a delegation for five seconds at most. One whose signing took long is replaced before it is sent.
+    target = base + path + ("?" + urlencode(params) if params else "")
+    data = json.dumps(body).encode() if body is not None else None
+    # Authorization takes a delegation for five seconds at most. It is signed last, when the body is ready, and one whose
+    # signing took long is replaced before it is sent. A large body needs more of the five seconds to arrive.
+    fresh = 1 if data and len(data) > 1024 * 1024 else 2
     for _ in range(10):
         asked = int(time.time())
         all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
-        if time.time() < asked + 2:
+        if time.time() < asked + fresh:
             break
     if body is not None:
         all_headers["Content-Type"] = "application/json"
     all_headers.update(headers or {})
-    target = base + path + ("?" + urlencode(params) if params else "")
-    data = json.dumps(body).encode() if body is not None else None
     try:
         answer = urlopen(Request(target, method=method, headers=all_headers, data=data), context=tls, timeout=120)
     except HTTPError as error:
@@ -245,14 +247,19 @@ def smtp_send(user, message):
         smtp.login(f"{user}@example.test", PASSWORDS[user])
         smtp.send_message(message)
 
+def answered(result):
+    """The data of an imaplib answer. Without this, a refused command would look like an empty folder or a change that was made."""
+    status, data = result
+    assert status == "OK", (status, data)
+    return data
+
 def fetched_messages(connection, uids):
     """The messages with these UIDs that are still there. One that was expunged or moved between the search and its FETCH
-    has no answer (imaplib gives [None]) and is left out: it is no longer in the folder."""
+    has no answer (imaplib gives [None], or Dovecot BODY[] NIL) and is left out: it is no longer in the folder. Neither GreenMail
+    nor Dovecot refuses the FETCH for it, so a refusal is always a fault."""
     messages = []
     for uid in uids:
-        status, fetched = connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])")
-        # Without this a refused FETCH would look like a message that is not there.
-        assert status == "OK", (uid, status, fetched)
+        fetched = answered(connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])"))
         # A flag change that the server reported during the SEARCH comes first, as bytes and not as a tuple: imaplib
         # keeps every untagged FETCH response until the next FETCH command.
         answer = next((part for part in fetched if isinstance(part, tuple)), None)
@@ -267,7 +274,7 @@ def server_messages(user, folder="INBOX", search="ALL"):
     try:
         status, _ = connection.select(f'"{folder}"')
         assert status == "OK", folder
-        _, data = connection.uid("SEARCH", None, search)
+        data = answered(connection.uid("SEARCH", None, search))
         return fetched_messages(connection, data[0].split())
     finally:
         try:
@@ -558,10 +565,10 @@ def conversation_copies(account, note):
     # next regular time, a minute after the last one.
     settled(account)
     connection = imap_login("alice")
-    connection.select("Archive")
-    for uid in connection.uid("SEARCH", "SUBJECT", f'"{subject}"')[1][0].split():
-        connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-    connection.expunge()
+    answered(connection.select("Archive"))
+    for uid in answered(connection.uid("SEARCH", "SUBJECT", f'"{subject}"'))[0].split():
+        answered(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+    answered(connection.expunge())
     connection.logout()
     assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": [], "present": here}
     wait(lambda: not [i for i in all_pages({"folder": boxes["archive"]}) if i["subject"] == subject], "the synchronization after a refused move", 30)
@@ -578,7 +585,7 @@ def conversation_copies(account, note):
     print("PASS a message with a copy in the destination was not moved there a second time, from Inbox to Archive and to Sent and back; to Trash went every copy")
     # The conversation is limited to 200 messages. The opened one is always among them, also as the last of 201.
     connection = imap_login("alice")
-    connection.create("Long conversation")
+    answered(connection.create("Long conversation"))
     root, start = f"<{uuid4()}@example.test>", time.time() - 86400
     for n in range(201):
         entry = message(f"Long {n:03d}", headers={"Date": email.utils.formatdate(start + n), "References": root})
@@ -762,13 +769,13 @@ def increment1():
     # so deletion is verified on a folder that has not been synchronized yet.
     temporary = api("POST", "/folders", dict(account=account, name="Temporary"))
     api("DELETE", "/folders", params={"id": temporary["id"]})
-    assert not [m for m in imap_login("alice").list()[1] if b"Temporary" in m]
+    assert not [m for m in answered(imap_login("alice").list()) if b"Temporary" in m]
     api("DELETE", "/folders", params={"id": inbox["id"]}, expected=400)
     print("PASS folder creation, rename and deletion with standard folders protected")
     connection = imap_login("alice")
-    connection.create("Reset")
+    answered(connection.create("Reset"))
     for n in range(3):
-        connection.append("Reset", None, None, message(f"Epoch one {n}").as_bytes())
+        answered(connection.append("Reset", None, None, message(f"Epoch one {n}").as_bytes()))
     connection.logout()
     settled(account)
     reset = folder(account, name="Reset")
@@ -777,9 +784,9 @@ def increment1():
     connection = imap_login("alice")
     # Replace the mailbox under the same name (GreenMail cannot DELETE a previously selected mailbox).
     assert connection.rename("Reset", "Reset-retired")[0] == "OK"
-    connection.create("Reset")
+    answered(connection.create("Reset"))
     for n in range(2):
-        connection.append("Reset", None, None, message(f"Epoch two {n}").as_bytes())
+        answered(connection.append("Reset", None, None, message(f"Epoch two {n}").as_bytes()))
     connection.logout()
     settled(account)
     settled(account)
@@ -2426,6 +2433,24 @@ def harness():
             continue
         raise AssertionError(f"a refused FETCH was taken for {taken}")
     print("PASS a refused FETCH stops the test, with a message in its answer and without one")
+    # The same for the subjects of a folder. A refused SEARCH or FETCH is not an empty folder.
+    class Folder:
+        def __init__(self, refused=None, found=b"1"):
+            self.refused, self.found = refused, found
+        def select(self, _):
+            return "NO" if self.refused == "SELECT" else "OK", [b"1"]
+        def uid(self, command, *_):
+            status = "NO" if self.refused == command else "OK"
+            return status, [self.found] if command == "SEARCH" else [(b"1 (UID 1 BODY[HEADER.FIELDS (SUBJECT)] {17}", b"Subject: Kept\r\n\r\n"), b")"]
+    assert subjects_in(Folder(), "INBOX") == ["Kept"] and subjects_in(Folder(found=b""), "INBOX") == []
+    assert subjects_in(Folder("SELECT"), "INBOX") is None
+    for refused, found in (("SEARCH", b""), ("SEARCH", b"1"), ("FETCH", b"1")):
+        try:
+            listed = subjects_in(Folder(refused, found), "INBOX")
+        except AssertionError:
+            continue
+        raise AssertionError(f"a refused {refused} was taken for {listed}")
+    print("PASS a refused SEARCH or FETCH stops the test instead of looking like an empty folder")
     # A flag that changes before the UID SEARCH: its untagged response, bytes, comes before the message in the next FETCH.
     class Flagged:
         def uid(self, command, uid, *_):
@@ -2489,21 +2514,21 @@ def performance():
         return connection
     wait(lambda: (lambda c: c.logout() or True)(dovecot()) if True else None, "Dovecot", 60)
     connection = dovecot()
-    _, listing = connection.list()
+    listing = answered(connection.list())
     started = time.time()
     body = ("Quarterly planning notes with searchable words like aurora, granite and lantern. " * 12).encode()
     for n in range(10000):
         raw = (f"From: Sender {n % 97} <sender{n % 97}@example.test>\r\nTo: perf@example.test\r\nSubject: Load {n:05d} quarterly\r\n"
                f"Message-ID: <load-{n}@example.test>\r\nDate: {email.utils.format_datetime(email.utils.localtime() - __import__('datetime').timedelta(minutes=n))}\r\n"
                "Content-Type: text/plain; charset=utf-8\r\n\r\n").encode() + body + f" token{n}\r\n".encode()
-        connection.append("INBOX", "(\\Seen)" if n % 3 else None, None, raw)
+        answered(connection.append("INBOX", "(\\Seen)" if n % 3 else None, None, raw))
     attachment = os.urandom(200_000)
     has_archive = any(b"\\Archive" in l for l in listing)
     archive_name = next((l.split(b'"/" ')[-1].strip(b'"').decode() for l in listing if b"\\Archive" in l), "INBOX")
     expected_inbox = 10000 if has_archive else 10200
     for n in range(200):
         m = message(f"Attachment {n:03d}", sender="bob", to=("perf",), body="With attachment", attachments=[(f"file{n}.bin", "application/octet-stream", attachment)])
-        connection.append(archive_name, None, None, m.as_bytes())
+        answered(connection.append(archive_name, None, None, m.as_bytes()))
     connection.logout()
     seeded = time.time() - started
     started = time.time()
@@ -2558,9 +2583,9 @@ def performance():
     cached_bodies = len(all_pages({"view": "all", "q": "lantern", "account": account}, **perf))
     # CONDSTORE: a flag set by another client arrives as a delta.
     connection = dovecot()
-    connection.select("INBOX")
-    _, found = connection.uid("SEARCH", None, "HEADER Message-ID <load-7@example.test>")
-    connection.uid("STORE", found[0].split()[0], "+FLAGS", "(\\Flagged)")
+    answered(connection.select("INBOX"))
+    found = answered(connection.uid("SEARCH", None, "HEADER Message-ID <load-7@example.test>"))
+    answered(connection.uid("STORE", found[0].split()[0], "+FLAGS", "(\\Flagged)"))
     connection.logout()
     settled(account, **perf)
     flagged = [i for i in api("GET", "/messages", params={"view": "flagged", "account": account}, **perf)["items"] if i["subject"] == "Load 00007 quarterly"]
@@ -2570,15 +2595,15 @@ def performance():
     target = next(i for i in api("GET", "/messages", params={"folder": inbox["id"], "limit": 5}, **perf)["items"])
     api("POST", "/messages/move", dict(ids=[target["id"]], role="archive"), **perf)
     connection = dovecot()
-    connection.select("Saved")
-    _, moved = connection.uid("SEARCH", None, f'HEADER Subject "{target["subject"]}"')
+    answered(connection.select("Saved"))
+    moved = answered(connection.uid("SEARCH", None, f'HEADER Subject "{target["subject"]}"'))
     connection.logout()
     assert moved[0].split(), "message not moved into the special-use archive"
     settled(account, **perf)
     assert any(i["subject"] == target["subject"] for i in all_pages({"folder": folder(account, role="archive", **perf)["id"]}, **perf))
     # Refill the Inbox to 10,000 messages for the browser scrolling measurement (M2-09).
     connection = dovecot()
-    connection.append("INBOX", "(\\Seen)", None, message("Load refill", sender="bob", to=("perf",)).as_bytes())
+    answered(connection.append("INBOX", "(\\Seen)", None, message("Load refill", sender="bob", to=("perf",)).as_bytes()))
     connection.logout()
     settled(account, **perf)
     assert folder(account, role="inbox", **perf)["cached"] == 10000
@@ -2605,7 +2630,7 @@ def percentiles(values):
 
 def uid_for_subject(connection, subject):
     """Find a message by exact Subject without SEARCH, which Dovecot answers through its FTS tokenizer."""
-    _, fetched = connection.uid("FETCH", "1:*", "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+    fetched = answered(connection.uid("FETCH", "1:*", "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])"))
     for item in fetched:
         if isinstance(item, tuple) and email.message_from_bytes(item[1])["Subject"] == subject:
             return item[0].split(b"UID ")[1].split()[0]
@@ -2614,8 +2639,8 @@ def uid_for_subject(connection, subject):
 def server_keywords(user, subject):
     connection = dovecot_login(user)
     try:
-        connection.select("INBOX")
-        _, fetched = connection.uid("FETCH", uid_for_subject(connection, subject), "(FLAGS)")
+        answered(connection.select("INBOX"))
+        fetched = answered(connection.uid("FETCH", uid_for_subject(connection, subject), "(FLAGS)"))
         # System flags and Dovecot's automatic $HasAttachment/$HasNoAttachment keywords are not labels.
         return {f for f in imaplib.ParseFlags(fetched[0]) if not f.startswith((b"\\", b"$"))}
     finally:
@@ -2624,11 +2649,11 @@ def server_keywords(user, subject):
 def labels():
     """M2-07: labels as IMAP keywords against Dovecot, which advertises \\* in PERMANENTFLAGS; hidden on GreenMail, which does not."""
     connection = dovecot_login("labels@example.test")
-    connection.select("INBOX")
+    answered(connection.select("INBOX"))
     permanent = connection.response("PERMANENTFLAGS")[1]
     assert permanent and b"\\*" in permanent[0], permanent
     for n in range(3):
-        connection.append("INBOX", None, None, message(f"Label {n}", to=("labels",)).as_bytes())
+        answered(connection.append("INBOX", None, None, message(f"Label {n}", to=("labels",)).as_bytes()))
     connection.logout()
     created = api("POST", "/accounts", dict(displayName="Labels Example", email="labels@example.test", provider="dovecot",
                   username="labels@example.test", password="perf-secret"), expected=201)
@@ -2647,8 +2672,8 @@ def labels():
     print("PASS label stored on Dovecot as an IMAP keyword and listed by the label filter")
     # Another mail client adds a keyword; synchronization brings it into Mail.
     connection = dovecot_login("labels@example.test")
-    connection.select("INBOX")
-    connection.uid("STORE", uid_for_subject(connection, "Label 2"), "+FLAGS", "(Followup)")
+    answered(connection.select("INBOX"))
+    answered(connection.uid("STORE", uid_for_subject(connection, "Label 2"), "+FLAGS", "(Followup)"))
     connection.logout()
     settled(account)
     assert server_ids("Followup") == {"Label 2"}
@@ -2661,8 +2686,8 @@ def labels():
     print("PASS keyword set by another client synchronized; label removal round-tripped; system flags and invalid keywords refused")
     # A server that does not permit custom keywords: Dovecot without the ACL write right omits \* (test-only ACL).
     connection = dovecot_login("nokeywords@example.test")
-    connection.append("INBOX", None, None, message("No labels here", to=("nokeywords",)).as_bytes())
-    connection.select("INBOX")
+    answered(connection.append("INBOX", None, None, message("No labels here", to=("nokeywords",)).as_bytes()))
+    answered(connection.select("INBOX"))
     permanent = connection.response("PERMANENTFLAGS")[1]
     connection.logout()
     assert permanent[0] and b"\\*" not in permanent[0], permanent
@@ -2674,8 +2699,8 @@ def labels():
 
 def labels_verify():
     connection = dovecot_login("perf@example.test")
-    connection.select("INBOX")
-    _, found = connection.uid("SEARCH", None, "KEYWORD Browser-label")
+    answered(connection.select("INBOX"))
+    found = answered(connection.uid("SEARCH", None, "KEYWORD Browser-label"))
     connection.logout()
     assert len(found[0].split()) == 1, found
     print("PASS label added in the browser stored on Dovecot as an IMAP keyword")
@@ -2691,7 +2716,7 @@ def accounts_load():
             raw = (f"From: Sender {m % 13} <sender{m % 13}@example.test>\r\nTo: load{n:02d}@example.test\r\nSubject: Account {n:02d} item {m:03d}\r\n"
                    f"Message-ID: <load{n:02d}-{m}@example.test>\r\nDate: {email.utils.format_datetime(email.utils.localtime() - __import__('datetime').timedelta(minutes=m))}\r\n"
                    "Content-Type: text/plain; charset=utf-8\r\n\r\n").encode() + body + f" acct{n:02d}word{m}\r\n".encode()
-            connection.append("INBOX", "(\\Seen)" if m % 4 else None, None, raw)
+            answered(connection.append("INBOX", "(\\Seen)" if m % 4 else None, None, raw))
         connection.logout()
     started = time.time()
     threads = [threading.Thread(target=seed, args=(n,)) for n in range(len(LOAD_ACTORS))]
@@ -2803,17 +2828,21 @@ def reply_from(sender, subject, organizer, uid):
     m.replace_header("From", sender)
     return m.as_bytes()
 
-def folder_subjects(user, folder="INBOX"):
+def subjects_in(connection, folder):
     """Subjects in a server folder, as a list so that a copy shows twice. None if the folder does not exist."""
+    if connection.select(f'"{folder}"')[0] != "OK":
+        return None
+    found = answered(connection.uid("SEARCH", None, "ALL"))[0]
+    if not found:
+        return []
+    fetched = answered(connection.uid("FETCH", b",".join(found.split()), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])"))
+    return [email.message_from_bytes(part[1], policy=email.policy.default)["Subject"] for part in fetched if isinstance(part, tuple)]
+
+def folder_subjects(user, folder="INBOX"):
+    """subjects_in for USER."""
     connection = imap_login(user)
     try:
-        if connection.select(f'"{folder}"')[0] != "OK":
-            return None
-        _, data = connection.uid("SEARCH", None, "ALL")
-        if not data[0]:
-            return []
-        _, fetched = connection.uid("FETCH", b",".join(data[0].split()), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
-        return [email.message_from_bytes(part[1], policy=email.policy.default)["Subject"] for part in fetched if isinstance(part, tuple)]
+        return subjects_in(connection, folder)
     finally:
         try:
             connection.logout()
@@ -2935,8 +2964,8 @@ def sync_stuck():
     for name in ("Stuck", "Zlast"):
         assert connection.create(name)[0] == "OK"
     for n in range(450):
-        connection.append("Stuck", None, None, (f"From: Bob Example <bob@example.test>\r\nTo: {login}\r\nSubject: Stuck {n:03d}\r\n"
-                          f"Message-ID: <{uuid4()}@example.test>\r\nDate: {email.utils.formatdate()}\r\n\r\nSynthetic\r\n").encode())
+        answered(connection.append("Stuck", None, None, (f"From: Bob Example <bob@example.test>\r\nTo: {login}\r\nSubject: Stuck {n:03d}\r\n"
+                          f"Message-ID: <{uuid4()}@example.test>\r\nDate: {email.utils.formatdate()}\r\n\r\nSynthetic\r\n").encode()))
     connection.logout()
     relay_control("/imap/stuck/" + login)
     account = api("POST", "/accounts", dict(displayName="Stuck", email=login, provider="counted", username=login, password=password), expected=201)["id"]
@@ -3093,8 +3122,8 @@ def blocking_untargeted():
     settled(account)
     connection = imap_login("junk")
     try:
-        connection.select("INBOX")
-        _, data = connection.uid("SEARCH", None, 'SUBJECT "Marked elsewhere"')
+        answered(connection.select("INBOX"))
+        data = answered(connection.uid("SEARCH", None, 'SUBJECT "Marked elsewhere"'))
         assert len(data[0].split()) == 1, data
         assert connection.uid("STORE", data[0].split()[0], "+FLAGS", "(\\Deleted)")[0] == "OK"
     finally:
@@ -3197,8 +3226,8 @@ def append_load(mailbox, subject, count=500, blocked=()):
     connection = dovecot_login(mailbox)
     for m in range(count):
         sender = blocked[m] if m < len(blocked) else f"sender{m % 13}@example.test"
-        connection.append("INBOX", None, None, (f"From: Sender {m % 13} <{sender}>\r\nTo: {mailbox}\r\n"
-            f"Subject: {subject} {m:03d}\r\nMessage-ID: <{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode())
+        answered(connection.append("INBOX", None, None, (f"From: Sender {m % 13} <{sender}>\r\nTo: {mailbox}\r\n"
+            f"Subject: {subject} {m:03d}\r\nMessage-ID: <{uuid4()}@example.test>\r\n\r\nSynthetic\r\n").encode()))
     connection.logout()
 
 def unsynchronized_load(account, mailbox, subject, who, inbox, blocked=(), junk=None, org="org-second"):  # noqa: PLR0913
@@ -3445,13 +3474,7 @@ def subjects_at(address, password, folder="INBOX"):
     connection = imaplib.IMAP4_SSL("mail", 3993, ssl_context=server_tls())
     connection.login(address, password)
     try:
-        if connection.select(f'"{folder}"')[0] != "OK":
-            return None
-        _, data = connection.uid("SEARCH", None, "ALL")
-        if not data[0]:
-            return []
-        _, fetched = connection.uid("FETCH", b",".join(data[0].split()), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
-        return [email.message_from_bytes(part[1], policy=email.policy.default)["Subject"] for part in fetched if isinstance(part, tuple)]
+        return subjects_in(connection, folder)
     finally:
         try:
             connection.logout()
@@ -3594,7 +3617,7 @@ def levels_limit():
         connection.login(address, password)
         try:
             assert connection.select("INBOX", readonly=True)[0] == "OK"
-            _, fetched = connection.uid("FETCH", "1:*", "(FLAGS RFC822.SIZE)")
+            fetched = answered(connection.uid("FETCH", "1:*", "(FLAGS RFC822.SIZE)"))
             # \Recent belongs to an IMAP session, not to the message.
             return sorted(part.decode().replace("\\Recent", "").replace("( ", "(").replace(" )", ")") for part in fetched if part)
         finally:
@@ -3709,10 +3732,10 @@ def levels_inherited():
     assert effective(NOTIFY, **olivia) is None and preferences(**olivia)["effective"]["notifications"] == {"value": False, "source": None, "locked": False, "default": False}
     print("PASS clearing the choice returned the member to the inherited value, and a later change above reached them again")
 
-MARK, ADVANCE, UNDO = (f"org.fuzzypeanut.mail.{name}" for name in ("mark-read", "advance-after-action", "undo-seconds"))
+MARK, ADVANCE, UNDO, KEYS = (f"org.fuzzypeanut.mail.{name}" for name in ("mark-read", "advance-after-action", "undo-seconds", "keyboard-shortcuts"))
 MINE = "/settings/personal"
 # The settings a generic editor of personal settings handles, with their names in the preferences document.
-DOCUMENT = {MARK: "markRead", ADVANCE: "advanceAfterAction", UNDO: "undoSeconds", NOTIFY: "notifications"}
+DOCUMENT = {MARK: "markRead", ADVANCE: "advanceAfterAction", UNDO: "undoSeconds", KEYS: "keyboardShortcuts", NOTIFY: "notifications"}
 
 def both_routes(**who):
     """Every editable personal setting read through the settings routes and through the preferences route: the same value.
@@ -3721,7 +3744,7 @@ def both_routes(**who):
     assert set(mine) == {"revision", "values"} and set(mine["values"]) <= {BLOCKED, *DOCUMENT}, mine
     assert {BLOCKED, *DOCUMENT} <= set(applied), applied
     value = document["value"]
-    for setting in (MARK, ADVANCE, UNDO):
+    for setting in (MARK, ADVANCE, UNDO, KEYS):
         stored = value.get(DOCUMENT[setting])
         assert mine["values"].get(setting) == stored, (setting, mine, value)
         assert applied[setting] == (None if stored is None else {"value": stored, "source": "personal"}), (setting, applied[setting])
@@ -3738,7 +3761,7 @@ def levels_personal():
         change(MINE, {setting: None})
     start, _ = both_routes()
     assert set(start["values"]) <= {BLOCKED}, start
-    for setting, value in ((MARK, False), (ADVANCE, False), (UNDO, 5), (NOTIFY, {"value": True, "locked": False}), (UNDO, 0), (UNDO, 30), (MARK, True)):
+    for setting, value in ((MARK, False), (ADVANCE, False), (UNDO, 5), (NOTIFY, {"value": True, "locked": False}), (UNDO, 0), (UNDO, 30), (MARK, True), (KEYS, False)):
         before, document = both_routes()
         saved = change(MINE, {setting: value})
         assert saved == {"revision": before["revision"] + 1, "values": dict(before["values"], **{setting: value})}, saved
@@ -3782,7 +3805,7 @@ def levels_personal():
     account = load_state()["account"]
     plugin = "org.fuzzypeanut.mail."
     refused = [{UNDO: 31}, {UNDO: -1}, {UNDO: 2.5}, {UNDO: "5"}, {UNDO: 300}, {UNDO: {"max": 5}}, {MARK: "yes"}, {MARK: 1}, {MARK: {"value": True}},
-               {ADVANCE: []}, {NOTIFY: True}, {NOTIFY: {"value": True, "locked": True}}, {NOTIFY: {"value": "on"}}, {NOTIFY: {"locked": False}},
+               {ADVANCE: []}, {KEYS: "off"}, {NOTIFY: True}, {NOTIFY: {"value": True, "locked": True}}, {NOTIFY: {"value": "on"}}, {NOTIFY: {"locked": False}},
                {NOTIFY: {"value": True, "source": "personal"}},
                # Kept for each account, a reference, private, of the levels above only, and unknown.
                {RETENTION: 30}, {RETENTION: {"byResource": {account: 30}}}, {RETENTION: None}, {plugin + "rules": []}, {plugin + "rules": None},
@@ -4089,7 +4112,7 @@ def levels_conformance():
     """Mail's settings answers in exactly the shapes that the platform's administrative Gateway passes on."""
     account = load_state()["account"]
     by_id = {field["id"]: field for field in declared()}
-    assert len(by_id) == 11
+    assert len(by_id) == 12
     # The checks themselves refuse what must not pass.
     assert not gw_diagnostic_value(by_id[MARK], True) and gw_diagnostic_value(by_id[MARK], {"value": True, "source": "personal"})
     assert not gw_diagnostic_value(by_id[MARK], {"value": True, "source": "server"}) and not gw_diagnostic_value(by_id[UNDO], {"value": "5", "source": "personal"})
@@ -4165,7 +4188,7 @@ def levels_conformance():
     assert (listed[account] or {"value": [], "source": "personal"}) == {"value": rules, "source": "personal"}, (listed, rules)
     for setting in sorted(table):
         print(f"SHAPE {setting} {json.dumps(table[setting])[:160]}")
-    print("PASS a diagnosis holds every one of the 11 declared settings in the shape of its declaration: a private one only as a marker, one"
+    print("PASS a diagnosis holds every one of the 12 declared settings in the shape of its declaration: a private one only as a marker, one"
           " kept for each account by account, a setting without a rule as a value with its source or null, never a bare value")
 
     preferences(value=dict(preferences()["value"], defaultAccount=mine["value"].get("defaultAccount")), revision=preferences()["revision"])
@@ -4565,6 +4588,50 @@ def levels_cleared():
     assert values[RETENTION]["byResource"][state["home"]] is None and values[RETENTION]["byResource"][state["account"]]["max"] is None, values
     print("PASS null cleared every setting of the server and of both organizations, and only the member's own choices remained")
 
+def levels_applied():
+    """0066 S-10: a changed setting applies to new requests and new background work within five seconds, at every level. For
+    the background work that is the time until the synchronization is asked for: how long it then takes, with the move at
+    the mail server, depends on the load of the machine, and Mail decides about the message only once.
+    Each round names a new sender, so what an earlier round left can't pass for the change of this one."""
+    account, limit = load_state()["account"], 5
+    change(ORGANIZATION, {DOMAINS: ["example.test"]}, **olivia)
+    levels = [("server", SERVER, {}), ("organization", ORGANIZATION, olivia), ("personal", MINE, {})]
+    earlier = {path: api("GET", path, **who)["values"].get(BLOCKED) for _, path, who in levels}
+    requests, steps = {}, {}
+    for level, path, who in levels:
+        sender, subject = f"{level}applied.test", f"Applied {level}"
+        entry = {"value": sender, "source": level}
+        # The message is at the mail server before the change, and Mail has not seen it yet: after the synchronization that
+        # ends here the next one is due in a minute.
+        settled(account)
+        submit_raw(raw_message(subject, [f"Sender <a@{sender}>"]), "alice@example.test")
+        wait(lambda: on_server("alice", {subject}), "the message at the server", interval=0.2)
+        assert entry not in effective(BLOCKED) and find(account, subject) is None, "Mail took the message before the change"
+        started = time.monotonic()
+        change(path, {BLOCKED: (earlier[path] or []) + [sender]}, **who)
+        assert entry in effective(BLOCKED), f"the first request after the change did not use it ({level})"
+        requests[level] = time.monotonic() - started
+        # The next step of the background work. Mail decides once about a message, so one that used the old lists would
+        # leave it in Inbox for good.
+        sync(account)
+        steps[level] = time.monotonic() - started
+        wait(lambda: on_server("alice", {subject}, "Junk"), f"a synchronization that uses the change ({level})", 180, interval=0.1)
+        steps[f"{level}, moved"] = time.monotonic() - started
+        # Removed again: for the next request and for the next mail.
+        started = time.monotonic()
+        change(path, {BLOCKED: earlier[path]}, **who)
+        assert entry not in effective(BLOCKED), f"the first request after the removal still used the entry ({level})"
+        requests[f"{level}, removed"] = time.monotonic() - started
+        submit_raw(raw_message(f"{subject} no more", [f"Sender <a@{sender}>"]), "alice@example.test")
+        wait(lambda: find(account, f"{subject} no more") or settled(account) and None, "mail from a sender who is no longer blocked", 120)
+        assert f"{subject} no more" in folder_subjects("alice")
+    print("     seconds from the start of the change:", {k: round(v, 2) for k, v in (requests | {f"{k}, synchronization": v for k, v in steps.items()}).items()})
+    assert max(requests.values()) < limit, requests
+    assert max(steps[level] for level, *_ in levels) < limit, steps
+    assert change(ORGANIZATION, {DOMAINS: None}, **olivia)["values"] == {} and api("GET", SERVER)["values"] == {}
+    print("PASS a sender blocked at the server, by the organization or by the member applied to the next request and to a synchronization"
+          " asked for within five seconds, and so did the removal to the next request (0066 S-10)")
+
 
 # ---- PRD 0067 B-9 and B-10: the administrator's check of a sender, and the member's view of who looked ----
 
@@ -4784,6 +4851,7 @@ phases = dict(answering=answering, harness=harness, levels_lookup_unreadable=lev
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
               levels_lookup=levels_lookup, levels_diagnosis=levels_diagnosis, levels_unavailable=levels_unavailable, levels_available=levels_available,
-              levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared)
+              levels_withdrawn=levels_withdrawn, levels_cleared=levels_cleared,
+              levels_applied=levels_applied)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

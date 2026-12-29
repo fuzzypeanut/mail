@@ -77,14 +77,13 @@ fn cache() -> i64 {
 /// Before more mail is downloaded: the member's newest messages keep, or get, their content, as many as there is room for.
 /// The others are treated as after the retention period: they stay listed, and are read from the server when opened.
 pub async fn trim_cache(tx: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("WITH ranked AS (
+    sqlx::query(&format!("WITH ranked AS (
             SELECT m.id, sum(coalesce(octet_length(b.raw), m.size)::int8) OVER (ORDER BY m.sent_at DESC, m.id) AS bytes
             FROM message m JOIN account a ON a.id=m.account_id LEFT JOIN message_body b ON b.message_id=m.id
             WHERE a.organization=$1 AND a.actor=$2 AND m.body_state IN ('pending','cached')),
         removed AS (DELETE FROM message_body WHERE message_id IN (SELECT id FROM ranked WHERE bytes > $3))
-        UPDATE message SET body_state='expired', body_text=NULL,
-            search=setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||recipients::text),'B')
-        WHERE id IN (SELECT id FROM ranked WHERE bytes > $3)")
+        UPDATE message SET body_state='expired', body_text=NULL, search={}
+        WHERE id IN (SELECT id FROM ranked WHERE bytes > $3)", crate::sync::SEARCH))
         .bind(organization).bind(member).bind(cache()).execute(tx).await?;
     Ok(())
 }

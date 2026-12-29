@@ -828,7 +828,7 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let unreachable = crate::accounts::connect_imap(&app, &account).await.err().expect("Mail's client signed in to a store that does not run");
     assert!(!matches!(unreachable, Failure::Authentication | Failure::Policy), "{unreachable:?}");
     let (_, again) = crate::messages::raw(&app, &actor, read.0).await.expect("a message Mail had read is read while the store is stopped");
-    assert_eq!(again, raw);
+    assert_eq!(*again, *raw);
     // A message sent now waits: not relayed, not failed, not of unknown outcome, and no copy is claimed.
     let second = format!("E-11 sent while stopped {tag}");
     let waiting = queued(&app, &account, &second).await;

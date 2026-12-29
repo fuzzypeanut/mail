@@ -80,6 +80,17 @@ export class Api {
   }
 }
 
+/** Ask again when Mail has no room at the moment. Only for requests that may arrive twice. */
+export async function patiently<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let wait = 1000; ; wait *= 2) {
+    try { return await request() } catch (error) {
+      if (failure(error).status !== 503 || wait > 16_000 || signal?.aborted) throw error
+    }
+    await new Promise(resolve => setTimeout(resolve, wait * (1 + Math.random() / 2)))
+    signal?.throwIfAborted()
+  }
+}
+
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = ''
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
