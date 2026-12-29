@@ -62,7 +62,7 @@ A security review found more places where one member or one mail server could ta
 
 At a limit only adding more is refused. What is stored stays readable and can be deleted.
 
-**What was in the Inbox before Mail stays where it is.** Its first synchronization can take several passes (more than 5,000 messages, or longer than 90 seconds). Mail remembers the highest UID of the Inbox when that synchronization begins, before it stores a message, and does so again when the server renumbers the Inbox. Rules and blocked senders apply only to messages above it, also after an interruption. An Inbox from an earlier version gets the UIDNEXT of its last finished synchronization: what was not taken in by then counts as old.
+**What was in the Inbox before Mail stays where it is.** Its first synchronization can take several passes (more than 5,000 messages, or longer than 90 seconds). Mail remembers the highest UID of the Inbox when that synchronization begins, before it stores a message, and does so again when the server renumbers the Inbox. Rules and blocked senders apply only to messages above it, also after an interruption. An Inbox from an earlier version gets the UIDNEXT of its last finished synchronization: what was not taken in by then counts as old. Old mail that the earlier version had already stored as new and that still waits for rules at the update (Mail applies them to 500 messages in each synchronization) still gets them.
 
 **After 1.0:**
 
