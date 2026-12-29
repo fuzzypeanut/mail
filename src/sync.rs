@@ -48,6 +48,9 @@ impl Held {
 
 pub const BODY_CACHE_LIMIT: i32 = 4 * 1024 * 1024;
 const HEADER_BATCH: usize = 250;
+/// How much of a message's header is read, and how much all headers of one request may take together.
+const HEADER_LIMIT: usize = 256 * 1024;
+const HEADER_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const NEW_PER_CYCLE: usize = 5000;
 const BODIES_PER_CYCLE: i64 = 400;
 /// Bound the bytes fetched in one body request so memory stays flat for large messages.
@@ -271,24 +274,30 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     };
     let mut taken = 0;
     for batch in new.chunks(HEADER_BATCH) {
-        let fetched = imap::fetch(connection, batch, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?;
-        taken += insert_headers(app, held, folder.id, uidvalidity, &fetched, pending_rules, &blocked).await?;
+        let sizes: HashMap<u32, u32> = imap::fetch_batch(connection, batch, "(UID RFC822.SIZE)").await?.iter().filter_map(|f| Some((f.uid?, f.size?))).collect();
+        for part in header_batches(batch, &sizes) {
+            let fetched = imap::fetch_batch(connection, part, &format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER]<0.{HEADER_LIMIT}>)")).await?;
+            taken += insert_headers(app, held, folder.id, uidvalidity, &fetched, pending_rules, &blocked).await?;
+        }
     }
     // Flag changes: CONDSTORE deltas when available, otherwise a bounded recent window plus an hourly full pass.
     let previous_modseq = if reset { None } else { folder.highest_modseq };
     let mut full_pass = false;
-    let flag_updates = match (connection.condstore, previous_modseq) {
-        (true, Some(since)) => imap::changed_flags(connection, since as u64).await?,
-        _ => {
-            let mut known: Vec<u32> = server.intersection(&cached).copied().collect();
-            known.sort_unstable_by(|a, b| b.cmp(a));
-            if !folder.full_flags_due { known.truncate(2000) } else { full_pass = true }
-            let mut out = Vec::new();
-            for batch in known.chunks(2000) { out.extend(imap::fetch(connection, batch, "(UID FLAGS)").await?) }
-            out
+    let mut known: Vec<u32> = server.intersection(&cached).copied().collect();
+    known.sort_unstable_by(|a, b| b.cmp(a));
+    // Each batch is stored before the next one is asked for.
+    if let (true, Some(since)) = (connection.condstore, previous_modseq) {
+        for batch in known.chunks(imap::CHANGED_BATCH) {
+            let changed = imap::changed_flags(connection, batch, since as u64).await?;
+            apply_flags(app, held, folder.id, uidvalidity, &changed).await?;
         }
-    };
-    apply_flags(app, held, folder.id, uidvalidity, &flag_updates).await?;
+    } else {
+        if !folder.full_flags_due { known.truncate(imap::FLAG_BATCH) } else { full_pass = true }
+        for batch in known.chunks(imap::FLAG_BATCH) {
+            let current = imap::current_flags(connection, batch).await?;
+            apply_flags(app, held, folder.id, uidvalidity, &current).await?;
+        }
+    }
     if folder.role.as_deref() == Some("inbox") { crate::rules::apply(app, held, folder.id, uidvalidity, connection).await?; }
     let mut tx = held.begin(app).await?;
     sqlx::query("UPDATE folder SET uidvalidity=$2, uidnext=$3, highest_modseq=$4, total=$5, unread=$6, last_sync_at=clock_timestamp(),
@@ -297,6 +306,18 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
         .bind(status.messages as i32).bind(status.unseen as i32).bind(full_pass || connection.condstore).execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)?;
     Ok((more, selected.keywords, taken))
+}
+
+/// Parts of the batch whose headers fit into one answer, whatever part of a message its header is.
+fn header_batches<'a>(batch: &'a [u32], sizes: &HashMap<u32, u32>) -> Vec<&'a [u32]> {
+    let (mut parts, mut start, mut bytes) = (Vec::new(), 0, 0);
+    for (at, uid) in batch.iter().enumerate() {
+        let size = sizes.get(uid).map_or(HEADER_LIMIT, |size| (*size as usize).min(HEADER_LIMIT));
+        if at > start && bytes + size > HEADER_BATCH_BYTES { parts.push(&batch[start..at]); start = at; bytes = 0; }
+        bytes += size;
+    }
+    if start < batch.len() { parts.push(&batch[start..]) }
+    parts
 }
 
 /// Store the headers of new messages. The number of messages stored.
@@ -342,12 +363,10 @@ async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, 
     Ok(stored.rows_affected())
 }
 
-async fn apply_flags(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch]) -> Result<(), Failure> {
+async fn apply_flags(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, updates: &[imap::Flags]) -> Result<(), Failure> {
     let mut uids = Vec::new(); let mut seen = Vec::new(); let mut flagged = Vec::new(); let mut answered = Vec::new(); let mut keywords = Vec::new();
-    for item in fetched {
-        let Some(uid) = item.uid else { continue };
-        let (s, f, a, k) = imap::flags(item);
-        uids.push(uid as i64); seen.push(s); flagged.push(f); answered.push(a); keywords.push(json!(k));
+    for item in updates {
+        uids.push(item.uid as i64); seen.push(item.seen); flagged.push(item.flagged); answered.push(item.answered); keywords.push(json!(item.keywords));
     }
     if uids.is_empty() { return Ok(()) }
     let mut tx = held.begin(app).await?;
@@ -419,7 +438,17 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
                 // A message of an earlier validity epoch is left as it is: the folder's next synchronization removes it.
                 let current: Vec<_> = batch.iter().filter(|(_, _, v, _)| *v == selected.uidvalidity as i64).collect();
                 let uids: Vec<u32> = current.iter().map(|(_, uid, _, _)| *uid).collect();
-                let fetched = imap::fetch(connection, &uids, "(UID BODY.PEEK[])").await?;
+                // One byte more than the limit tells a message that is larger, whatever size the server reported.
+                let fetched = match imap::fetch_batch(connection, &uids, &format!("(UID BODY.PEEK[]<0.{}>)", BODY_CACHE_LIMIT + 1)).await {
+                    Ok(fetched) => fetched,
+                    // Together they are far larger than reported. They are downloaded when somebody opens them, so that
+                    // the next pass goes on with the others.
+                    Err(Failure::Answer) => {
+                        for (id, _, _, _) in &current { set_body_state(app, held, *id, "failed").await? }
+                        return Err(Failure::Answer);
+                    }
+                    Err(other) => return Err(other),
+                };
                 let mut seen_ids = HashSet::new();
                 for item in &fetched {
                     let (Some(uid), Some(raw)) = (item.uid, item.body()) else { continue };
@@ -497,4 +526,23 @@ async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
     // A settings write retried after a week is checked against the revision alone.
     sqlx::query("DELETE FROM setting_request WHERE created_at < clock_timestamp() - interval '7 days'").execute(&app.db).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_that_are_asked_for_together_fit_into_one_answer() {
+        let batch: Vec<u32> = (1..=250).collect();
+        let small = batch.iter().map(|uid| (*uid, 3000)).collect();
+        assert_eq!(header_batches(&batch, &small), [&batch[..]]);
+        // Large messages, and messages without a size, count as if all of what is read were header.
+        for sizes in [batch.iter().map(|uid| (*uid, u32::MAX)).collect(), HashMap::new()] {
+            let parts = header_batches(&batch, &sizes);
+            assert!(parts.iter().all(|part| !part.is_empty() && part.len() * HEADER_LIMIT <= HEADER_BATCH_BYTES));
+            assert_eq!(parts.concat(), batch, "every message once, in order");
+        }
+        assert!(header_batches(&[], &HashMap::new()).is_empty());
+    }
 }

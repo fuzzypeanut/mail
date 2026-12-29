@@ -12,6 +12,7 @@ const messages: Record<string, string> = {
   CONNECTION_FAILED: 'The mail server could not be reached.',
   TLS_FAILED: 'A secure connection could not be verified. Check the server name and security setting.',
   PROTOCOL_ERROR: 'The mail server returned an unexpected response.',
+  ANSWER_TOO_LARGE: 'The mail server sent more than Mail accepts.',
   AUTHENTICATION_FAILED: 'The mail server rejected the user name or password.',
   SERVER_TIMEOUT: 'The mail server did not respond in time.',
   SERVER_UNAVAILABLE: 'The mail server is not available at the moment.',

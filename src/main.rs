@@ -1,6 +1,7 @@
 mod access;
 mod accounts;
 mod blocking;
+mod bounded;
 mod content;
 mod drafts;
 mod engine;
@@ -114,6 +115,7 @@ impl Fault {
             Connect => Fault(StatusCode::BAD_GATEWAY, "CONNECTION_FAILED", "The mail server could not be reached."),
             Tls => Fault(StatusCode::BAD_GATEWAY, "TLS_FAILED", "A secure connection to the mail server could not be verified."),
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
+            Answer => Fault(StatusCode::BAD_GATEWAY, "ANSWER_TOO_LARGE", "The mail server sent more than Mail accepts."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
             Access => DENIED,
