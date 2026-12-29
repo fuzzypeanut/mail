@@ -125,7 +125,7 @@ answer() { # one request, in a subshell: every step must succeed ("set -e" does 
     hang-*) program=$(part "${1#hang-}") && agent_signal "$program" STOP ;;
     unhang-*) program=$(part "${1#unhang-}") && agent_signal "$program" CONT ;;
     backup-all) emptied && h backup-files "${id}_k3s-" && filled ;;
-    flush-transport) kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA ;;
+    flush-transport) kicked kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA ;;
     peer-accepts-later) touch "$state/k3s-run/peer/accepts-later" ;;
     command-*) command_of_mail "${1#command-}" ;;
     *) echo "unknown request"; return 1 ;;

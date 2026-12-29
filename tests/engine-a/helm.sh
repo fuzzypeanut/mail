@@ -856,5 +856,7 @@ cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone, and with the resolver gone, mail is deferred, and delivered again when each is back; nothing is queued (E-23, protocol level)"
 
 # ---- Mail's own code on K3s (E-7, E-8, E-22), after every case that needs the fixture's revision and accounts.
+# shellcheck source=tests/engine-a/kick.sh
+. "$here/kick.sh"
 # shellcheck source=tests/engine-a/helm-mail.sh
 . "$here/helm-mail.sh"
