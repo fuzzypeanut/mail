@@ -202,7 +202,7 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
     }
 }
 /// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
-const MATCH_MISSES: usize = 4;
+const MATCH_MISSES: usize = 3;
 const MATCH_FILES: usize = 10;
 
 #[test]
@@ -377,7 +377,10 @@ fn a_blocked_sender_with_signs_of_a_script_stays_a_string() {
     assert_eq!(scripts, 3);
     // An address entry is compared as a whole and never as a pattern; only a domain entry gets the one wildcard the template writes.
     let server = text(&signs, "dovecot/sieve/server.sieve");
-    assert!(server.contains("address :is :all \"from\" [") && !server.contains(":matches :domain \"from\" ["), "{server}");
+    // The other pattern on a domain is the fixed line for what a domain does not end in, which holds no entry.
+    let fixed = " address :matches :domain \"from\" [\"*_\", \"*-\"],";
+    assert_eq!(server.matches(fixed).count(), 1, "{server}");
+    assert!(server.contains("address :is :all \"from\" [") && !server.replacen(fixed, "", 1).contains(":matches :domain \"from\" ["), "{server}");
 }
 
 #[test]
