@@ -83,7 +83,7 @@ cleanup() {
     [ -d "$refusal" ] && ENGINE_A_ID="$id$(basename "$refusal" | tr -d -)" ENGINE_A_STATE=$refusal ENGINE_A_OVERRIDE='' bash "$harness" down || true
   done
   docker rm -f "$id-rendered" >/dev/null 2>&1 || true
-  docker image rm "$id-rendered:test" "$id-live:test" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$id-rendered:test" "$id-live:test" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -104,9 +104,9 @@ smoke() { client smoke.py "$@"; } # the smoke cases, or the ones named
 if [ -z "$only" ]; then
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tests/engine-a/test_harness.py
 echo "PASS harness self-tests: the test resolver answers only for its zones, the DKIM verifier refuses a changed message and takes what the signer signed, and a revision outside the harness's limits is refused"
-bash tests/engine-a/unsettled-test.sh
 bash tests/engine-a/kick-test.sh
 echo "PASS a request to the transport that ends because the queue manager closed the connection first (SIGPIPE), or because it has no socket yet, is made again, at most 20 times and printed; every other failure is a failure at once"
+bash tests/engine-a/unsettled-test.sh
 fi
 
 # The revision under test: what Mail's renderer returns for the settings fixture, written by the test entry point
@@ -122,7 +122,7 @@ else
   mkdir "$work/rendered"
   docker cp -q "$id-rendered:/rendered/." "$work/rendered/"
   docker rm -f "$id-rendered" >/dev/null
-  docker image rm "$id-rendered:test" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$id-rendered:test" >/dev/null 2>&1 || true
   ENGINE_A_REVISION=$work/rendered
   diff -r "$ENGINE_A_REVISION" "tests/engine/render-fixtures/$fixture/expected" >&2 \
     || fail "the revision the renderer wrote is not the expected tree of the fixture $fixture"
@@ -297,10 +297,23 @@ left=$(bash "$harness" settle) || fail "the transport still holds $left messages
 bash "$harness" control
 docker build -q --target engine-a-live -t "$id-live:test" . >"$work/live.txt" 2>&1 || { tail -40 "$work/live.txt" >&2; fail "Mail's test binary could not be built"; }
 export ENGINE_A_MAIL_IMAGE=$id-live:test
+partial=a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+second_copy() { # second-copy.py's word on why that case found a message in both folders; the case has failed either way
+  local logs=$work/state/out/second-copy program
+  mkdir -p "$logs"
+  for program in dovecot postfix; do docker logs --timestamps "$id-$program-1" >"$logs/$program.log" 2>&1 || true; done
+  touch "$work/state/out/cuts.txt"
+  docker run --rm --network none --user "$user" -v "$PWD/tests/engine-a:/harness:ro" -v "$work/state/out:/out:ro" "$python" python -I -B /harness/second-copy.py \
+    /out/second-copy/dovecot.log /out/second-copy/postfix.log /out/cuts.txt "/out/live-$partial.txt" "$1" || true
+}
 live() { # one live case of src/engine/a/live.rs, then NAME=value settings for it
+  local began
+  began=$(date +%s.%N)
   bash "$harness" mail "engine::a::live::$1" "${@:2}" >"$work/state/out/live-$1.txt" 2>&1 \
-    || { tail -60 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 failed"; }
+    || { tail -60 "$work/state/out/live-$1.txt" >&2; [ "$1" != "$partial" ] || second_copy "$began" >&2; fail "the live case $1 failed"; }
   grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$work/state/out/live-$1.txt" || { tail -20 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 did not run"; }
+  # A case that passed although a change was first answered "pending": which program it was, for whoever reads the run.
+  if grep -q 'the change after the restore was answered' "$work/state/out/live-$1.txt"; then grep -E 'engine a: |the change after the restore was answered' "$work/state/out/live-$1.txt" >&2; fi
 }
 value() { # value FILE KEY...: one value of a live case's result
   docker run --rm --network none --user "$user" -v "$work/state/out/live:/live:ro" "$python" python -I -c '
@@ -343,7 +356,7 @@ mkdir -p "$work/state/out/live"
           for _ in $(seq 40); do
             docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA || true
             sleep 3
-            if docker logs "$id-postfix-1" 2>&1 | grep -F "orig_to=<${name#returned-}>" | grep -F '@mailbox.invalid>' | grep -q 'status=bounced (host .* said: 550 5\.1\.1 '; then returned=0; break; fi
+            if docker logs "$id-postfix-1" 2>&1 | grep -F "orig_to=<${name#returned-}>" | grep -F '@mailbox.invalid>' | grep 'status=bounced (host .* said: 550 5\.1\.1 ' >/dev/null; then returned=0; break; fi
           done
           [ "$returned" = 0 ] ;;
       esac >>"$work/state/out/live-requests.txt" 2>&1 || echo "FAIL $name" >>"$work/state/out/live-requests.txt"
@@ -356,6 +369,7 @@ mkdir -p "$work/state/out/live"
 requests=$!
 (for _ in $(seq 50); do kicked docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA 9>/dev/null || fail "the running transport did not take a request"; done) >"$work/kicked.txt" 2>&1 \
   || { cat "$work/kicked.txt" >&2; exit 1; }
+! grep -q '^KICKED AGAIN after exit code 1 ' "$work/kicked.txt" || { cat "$work/kicked.txt" >&2; fail "the running transport had no socket for a request"; }
 echo "PASS the running transport took 50 of 50 requests to try its queue again; $(grep -c '^KICKED AGAIN after exit code 141' "$work/kicked.txt" || true) times the queue manager had closed the connection before postkick was done, and the request was made again"
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
@@ -390,9 +404,9 @@ live the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailb
 echo "PASS the match table of blocked senders gives on a hosted mailbox the answers Mail gives on an external one, but for the differences the table names, and a message with two From addresses is filed when either is blocked; the From headers that are no address are judged by the pinned store alone (tests/engine-render.sh): $(value match-table) (E-13; 0067 B-1 and B-2)"
 live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
 echo "PASS a sender newly blocked at the server's, an organization's and a member's level, and a sender whose mail became spam when the sensitivity went from low to medium, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
-( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+( while sleep 2; do docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; done ) &
 flusher=$!
-live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+live "$partial"
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=
@@ -419,7 +433,7 @@ echo "PASS Mail's hosting layer answered Engine A as it answers the test double:
 live a_switch_reloads_only_the_program_whose_part_changed
 echo "PASS a switch makes a program read its configuration again only when its own part of the revision changed: $(value reloads) (the same bytes under a new number reload nothing; another sensitivity reloads the filter alone; all three report the new number and hash each time)"
 # The transport retries what a part did not take while it reloaded; the queue is flushed while the burst runs.
-( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
+( while sleep 2; do docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; done ) &
 flusher=$!
 live a_switch_during_a_delivery_burst_loses_no_acknowledged_mail
 echo "PASS revisions that change the filter's part were switched while mail kept arriving: $(value burst) (the store was not made to read its configuration again; no acknowledged message is missing and none is in the mailbox twice; lapses: no program was stopped for its lease while Mail renewed, E-29)"

@@ -206,9 +206,10 @@ def profile_errors(profile):
                 or not any(c.startswith("/revision/current/") for c in command) or command[0].startswith(AGENT_DIRECTORY + "/")):
             error("the program must take the configuration from /revision/current/")
         limits = workload["limits"]
-        if (not isinstance(limits, dict) or set(limits) != {"cpu_millis", "memory_mib", "pids"}
-                or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits.values())):
-            error("limits holds a positive cpu_millis, memory_mib and pids")
+        if (not isinstance(limits, dict) or set(limits) != {"cpu_millis", "cpu_reserved_millis", "memory_mib", "pids"}
+                or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits.values())
+                or limits["cpu_reserved_millis"] > limits["cpu_millis"]):
+            error("limits holds a positive cpu_millis, cpu_reserved_millis (at most as much), memory_mib and pids")
         mounts, paths, revisions, secrets, free, agents = workload["mounts"], [], 0, {}, {}, 0
         for mount in mounts if isinstance(mounts, list) and mounts else [None]:
             kind = mount.get("kind") if isinstance(mount, dict) else None
@@ -456,7 +457,7 @@ def manifests(profile, references):
                         "name": program, "image": references[program], "command": workload["command"],
                         "securityContext": {"allowPrivilegeEscalation": False, "privileged": False,
                                             "readOnlyRootFilesystem": True, "capabilities": capabilities},
-                        "resources": {"limits": limits, "requests": dict(limits)},
+                        "resources": {"limits": limits, "requests": dict(limits, cpu="%dm" % workload["limits"]["cpu_reserved_millis"])},
                         "volumeMounts": mounts}],
                     "volumes": volumes}}},
         })

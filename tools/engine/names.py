@@ -20,8 +20,9 @@ ENDINGS = {"rs", "sh", "py", "md", "cf", "db", "id", "is", "as", "in", "to", "no
 LONGER = {"com", "org", "net", "edu", "gov", "info", "biz", "dev", "app", "cloud", "online", "site", "xyz", "tech", "shop", "page"}
 INTERNAL = {"mailbox.invalid", "sender.mailbox.invalid"}
 # Names the match table of blocked senders needs because they are not under .test: beside a blocked spammer.test, a
-# longer name and a cut-off one, and forms no registry gives out. Lower case; in addresses only.
-ODD = {"spammer.test.example", "spammer.tes", "news.b", "xn--a.b", "xn--a.notb"}
+# longer name and a cut-off one, and forms no registry gives out (such as a label that ends in a hyphen). Lower case;
+# in addresses only.
+ODD = {"spammer.test.example", "spammer.tes", "news.b", "xn--a.b", "xn--a.notb", "spammer.test-", "notspammer.test-", "spammer.test.-"}
 # (what may stand there, as a pattern of the whole name with what follows it; why)
 ALLOWED = [
     (r"(CR)?LF\.(CR|LF)\b", "bytes of a line ending around the dot that ends a message"),

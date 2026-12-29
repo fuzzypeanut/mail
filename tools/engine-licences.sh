@@ -27,7 +27,7 @@ postfix="fp-engine-licences-postfix:$(basename "$work" | tr 'A-Z.' 'a-z-')"
 cleanup() {
   # -v also removes the anonymous volumes that the Dovecot and Rspamd images declare.
   [ -n "$container" ] && docker rm -fv "$container" >/dev/null 2>&1 || true
-  docker image rm "$postfix" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$postfix" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT

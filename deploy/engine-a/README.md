@@ -43,6 +43,37 @@ The admission check admits the agent image only as the install step, by the repo
 
 **The chart expects**, created by the operator in the release's namespace: five PersistentVolumeClaims, `mail-engine-a-postfix-queue`, `mail-engine-a-dovecot-mail` and one `mail-engine-a-<program>-revision` for each of the three programs; and six Secrets, `mail-engine-a-postfix-tls`, `mail-engine-a-dovecot-tls`, `mail-engine-a-rspamd-dkim` and one `mail-engine-a-<program>-agent` for each of the three programs, with the file names above as keys. The revision claims are mounted for writing. The queue claim needs at least 225 MiB free (`min_free_mib` in the profile): Postfix takes no mail with less than one and a half times the largest message size.
 
+## Taking a backup
+
+**Nothing shipped takes this backup.** A backup is one set of three things: Mail's database, the queue volume and the
+mailbox volume. Copied while the programs run, they do not fit together. A message that is delivered between the
+copies is lost if the mailboxes were copied first, and arrives twice if the queue was.
+
+1. Stop the transport (`postfix`), and wait until it has ended. It finishes the deliveries that are under way first.
+2. Stop Mail.
+3. Stop the store (`dovecot`) and the filter (`rspamd`).
+4. Copy the queue volume, the mailbox volume and Mail's database. The order does not matter now.
+5. Start the engine and Mail again.
+
+The transport comes first because Mail is what allows the three programs to run, for 3 seconds at a time. When Mail
+stops, all three are ended about 3 seconds later, the store possibly while it takes a message. While Mail runs, the
+store keeps running and can finish what the transport is delivering.
+
+On Compose, `docker compose stop postfix` returns when the transport has ended. In a cluster, scale the StatefulSet
+`mail-engine-a-postfix` to 0 and wait until its pod is gone. The transport's log then says "postfix ended in order, no
+delivery was cut off". If it does not, a message can arrive twice.
+
+**What can still arrive twice.**
+
+- A message whose delivery is cut off after the receiver took it and before the transport noted that. This happens
+  in a crash, when all containers are stopped at once, when the transport's permission to run ends in the middle of a
+  delivery, or when the receiver takes longer to answer than the transport may still run (at most 3 seconds).
+- A message whose sender asked for a notice of success, if the receiver does not offer such notices (DSN). The transport
+  has to write the notice itself, which it can not do any more while it stops.
+
+This is so at every such stop, with a backup or without one. The transport keeps the message and delivers it again. It
+is never lost.
+
 ## After a restore
 
 **Before the first step: Mail sends again.** As soon as Mail runs on the restored database it sends what that database lists
@@ -58,8 +89,9 @@ itself. The agent's log says how many messages it put on hold.
 **The hold is of the transport's queue only.** Mail sends what its restored database lists as queued or scheduled, as
 soon as it runs and the time has come. That includes messages that were sent after the backup was taken: their recipients
 get them a second time. Mail has no switch that prevents this, and `engine-restored` does not list these messages.
-For a hosted account Mail sends only within 15 minutes after the member last used Mail, and a restored database has the
-time of the backup: such an account's messages may go only once the member uses Mail again.
+Mail sends for a member whose last allowed request, as the restored database has it, is less than 30 days old, and whose
+access the platform confirms. In a shared mailbox this must hold for the mailbox's owner and for the sender. Hosted accounts
+are no exception.
 
 With Mail running, in its container or with its configuration mounted:
 

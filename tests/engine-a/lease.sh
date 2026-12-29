@@ -7,6 +7,7 @@
 #      5 seconds the program and everything it started are gone, ended by the watcher of the lease alone; the store
 #      takes no sign-in and its open session is over, the transport greets nobody. Continued, the agent counts one
 #      lapse and starts its program again with the keeper's next renewal.
+#      An SMTP session that has already named its recipient by then is over too: its message is not taken.
 #   2. Nobody renews (the keeper is stopped: Mail out of reach of every agent). Within 5 seconds no program runs. An
 #      agent that is killed and starts again meanwhile starts nothing. With the keeper back, all three run again.
 #   3. A renewal that is slow (1 second between the connection and the request, every time) stops nothing. The lease
@@ -72,7 +73,7 @@ all_leased() { [ "$(h leases | grep -c 'running=True leased=True')" = 3 ]; }
 mkdir -p "$state/out/live"
 read -r address secret _ < <(grep -v -e '^#' -e '^[[:space:]]*$' "$accounts")
 printf '{"address": "%s", "secret": "%s"}\n' "$address" "$secret" >"$state/out/live/probe-account-lease.json"
-trap 'h probe stop lease >/dev/null 2>&1 || true; docker rm -f "$id-keeper-slow" >/dev/null 2>&1 || true' EXIT
+trap 'h probe stop lease >/dev/null 2>&1 || true; docker rm -f "$id-keeper-slow" "$id-under-way" >/dev/null 2>&1 || true' EXIT
 h probe start lease probe-account-lease.json
 for _ in $(seq 150); do
   taken=$(grep -c -e '"got": "greeted"' -e '"got": "taken"' -e '"got": "open"' "$state/out/live/probe-lease.jsonl" 2>/dev/null || true)
@@ -84,10 +85,23 @@ all_leased || { h leases >&2; fail "a program does not run under a lease althoug
 # 1. A hung agent.
 for part in store transport filter; do
   read -r t0 s0 f0 <<<"$(lapses)"
+  if [ "$part" = transport ]; then
+    rm -f "$state/out/live/under-way".*
+    docker run -d --name "$id-under-way" --network "${id}_engine" --user "$user" --cap-drop ALL --security-opt no-new-privileges:true --read-only --env-file "$state/target.env" \
+      -v "$here:/harness:ro" -v "$state/out/live:/out" "$python" python -I -B /harness/under-way.py "$address" /out/under-way.open /out/under-way.go >/dev/null
+    for _ in $(seq 100); do [ ! -e "$state/out/live/under-way.open" ] || break; sleep 0.1; done
+    [ -e "$state/out/live/under-way.open" ] || { docker logs "$id-under-way" >&2; fail "no session was under way"; }
+  fi
   h hang "$part"
   moment=$(now)
   took=$(gone_within "$part" "$moment") || { h unhang "$part"; exit 1; }
   until_after "$moment" $((bound + 1))
+  if [ "$part" = transport ]; then
+    touch "$state/out/live/under-way.go"
+    code=$(docker wait "$id-under-way") session=$(docker logs "$id-under-way" 2>&1)
+    docker rm -f "$id-under-way" >/dev/null
+    [ "$code" = 0 ] || { h unhang "$part"; fail "an SMTP session that had named its recipient when the lease ended: $session"; }
+  fi
   case $part in store) asked "$moment" sign-in session ;; transport) asked "$moment" smtp ;; esac
   [ -z "$(h programs "$part")" ] || { h unhang "$part"; fail "the $part runs again although its agent hangs"; }
   h unhang "$part"
@@ -96,7 +110,7 @@ for part in store transport filter; do
   read -r t1 s1 f1 <<<"$(lapses)"
   case $part in
     store) again "$end" sign-in session; seen=$(checked "$moment" "$end" sign-in session); expected="$t0 $((s0 + 1)) $f0" ;;
-    transport) again "$end" smtp; seen=$(checked "$moment" "$end" smtp); expected="$((t0 + 1)) $s0 $f0" ;;
+    transport) again "$end" smtp; seen="$(checked "$moment" "$end" smtp); an SMTP session that had named its recipient was over and its message was not taken"; expected="$((t0 + 1)) $s0 $f0" ;;
     filter) seen="the transport and the store were left alone" expected="$t0 $s0 $((f0 + 1))" ;;
   esac
   [ "$t1 $s1 $f1" = "$expected" ] || fail "with the $part's agent hung the lapses went from $t0 $s0 $f0 to $t1 $s1 $f1 (transport, store, filter); only the $part's was to lapse, once"
