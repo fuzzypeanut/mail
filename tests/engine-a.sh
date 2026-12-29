@@ -50,6 +50,8 @@ for argument in "$@"; do
 done
 [ -z "$only" ] || [ -z "$measure" ] || { echo "FAIL --measure measures on Compose, whose cases --helm-only leaves out" >&2; exit 2; }
 harness=tests/engine-a/harness.sh
+# shellcheck source=tests/engine-a/kick.sh
+. tests/engine-a/kick.sh
 fixture=${ENGINE_A_FIXTURE:-two-organizations}
 [[ $fixture =~ ^[a-z0-9-]+$ ]] && [ -f "tests/engine/render-fixtures/$fixture/settings.json" ] || { echo "FAIL no settings fixture named $fixture" >&2; exit 2; }
 accounts=$(realpath "${ENGINE_A_ACCOUNTS:-tests/engine/render-fixtures/$fixture/accounts.txt}")
@@ -64,7 +66,14 @@ cleanup() {
   code=$?
   [ -z "$flusher" ] || kill "$flusher" 2>/dev/null || true
   [ -z "$requests" ] || kill "$requests" 2>/dev/null || true
-  if [ -n "$started" ] && [ "$code" != 0 ]; then bash "$harness" logs 30 2>&1 | grep -v 'no score registered' | tail -120 >&2 || true; fi
+  if [ -n "$started" ] && [ "$code" != 0 ]; then bash "$harness" logs 30 2>&1 | grep -v 'no score registered' | tail -120 >&2 || true
+    { echo "--- the transport's lines about messages it did not simply deliver, and about those a case missed (none when nothing follows)"
+      docker logs "$id-postfix-1" 2>&1 | awk -v missing="$work/state/out/live/missing.txt" -f tests/engine-a/unsettled.awk | tail -200
+      echo "--- the store's lines about the messages a case missed"
+      docker logs "$id-dovecot-1" 2>&1 | awk -v missing="$work/state/out/live/missing.txt" -f tests/engine-a/unsettled.awk | tail -200
+      for program in postfix dovecot rspamd; do echo "--- $program: its agent's last lines"; docker logs "$id-$program-1" 2>&1 | grep '^fp-mail-engine-agent' | tail -20; done
+      echo "--- the store without its sign-ins and sessions"; docker logs "$id-dovecot-1" 2>&1 | grep -vE ' imap(-login)?[:(]| (Connect|Disconnect) from |^fp-mail-engine-agent' | tail -200; } >&2 || true
+  fi
   if [ -n "$keep" ]; then
     echo "KEPT the harness is still up. Stop it with: ENGINE_A_ID=$id ENGINE_A_STATE=$work/state bash $harness down && rm -rf $work"
     return
@@ -95,6 +104,9 @@ smoke() { client smoke.py "$@"; } # the smoke cases, or the ones named
 if [ -z "$only" ]; then
 docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/tests/engine-a/test_harness.py
 echo "PASS harness self-tests: the test resolver answers only for its zones, the DKIM verifier refuses a changed message and takes what the signer signed, and a revision outside the harness's limits is refused"
+bash tests/engine-a/unsettled-test.sh
+bash tests/engine-a/kick-test.sh
+echo "PASS a request to the transport that ends because the queue manager closed the connection first (SIGPIPE), or because it has no socket yet, is made again, at most 20 times and printed; every other failure is a failure at once"
 fi
 
 # The revision under test: what Mail's renderer returns for the settings fixture, written by the test entry point
@@ -301,14 +313,14 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 # agent and its program together, and its start), kill-staging-PART (the same, when its volume holds a revision that is not
 # staged yet), partition-PART and heal-PART (PART, or mail, leaves the test network
 # and joins it again), hang-PART and unhang-PART (the agent of PART is stopped where it stands, and goes on), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
-# put-off (waits until the transport has tried everything it holds), flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
+# put-off (waits until the transport has tried everything it holds), show-queue (what the transport holds, as it says it, in queue.jsonl), flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
 # again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
 # identifier; a failure after two minutes). This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
 . tests/engine-a/put-off.sh
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-* "$work/state/out/live"/put-off; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-* "$work/state/out/live"/put-off "$work/state/out/live"/show-queue; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
@@ -320,11 +332,12 @@ mkdir -p "$work/state/out/live"
         # The synthetic peer takes the recipients it put off until now (peer-accepts-later).
         peer-accepts-later) touch "$work/state/peer/accepts-later" ;;
         put-off) put_off docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -j ;;
+        show-queue) docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -j >"$work/state/out/live/queue.jsonl" || { rm -f "$work/state/out/live/queue.jsonl"; false; } ;;
         backup-all) bash "$harness" backup ;;
         replace-revisions-*) bash "$harness" replace-revisions "${name#replace-revisions-}" ;;
         # The transport tries again at once what it holds (flush-transport).
         # The rendered transport has no pickup service, which postqueue -f also wakes, so the queue manager is woken itself.
-        flush-*) docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA ;;
+        flush-*) kicked docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA ;;
         returned-*)
           returned=1
           for _ in $(seq 40); do
@@ -341,6 +354,9 @@ mkdir -p "$work/state/out/live"
   done
 ) &
 requests=$!
+(for _ in $(seq 50); do kicked docker exec "$id-postfix-1" postkick -c /revision/current/postfix public qmgr DFA 9>/dev/null || fail "the running transport did not take a request"; done) >"$work/kicked.txt" 2>&1 \
+  || { cat "$work/kicked.txt" >&2; exit 1; }
+echo "PASS the running transport took 50 of 50 requests to try its queue again; $(grep -c '^KICKED AGAIN after exit code 141' "$work/kicked.txt" || true) times the queue manager had closed the connection before postkick was done, and the request was made again"
 live mail_enables_a_domain_and_the_mailbox_receives_and_is_read
 echo "PASS Mail's own code path with a real PostgreSQL: the hosting layer and the Engine A adapter added and verified a domain, created a mailbox and issued a credential; each change was rendered, staged and switched by the three agents and recorded as active only then (revision $(value mail-path activeRevision), hash $(value mail-path hash)); mail handed to the transport was read over IMAP with that credential, in $(value mail-path folder); a second start of Mail found the engine running what the tables say (first-slice step 1; E-2, E-7)"
 # E-15 through Mail's own code and the running programs (written 2026-12-26 and NOT yet run when it was added).

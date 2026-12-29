@@ -13,6 +13,8 @@ waiting() { sql "SELECT count(*) FROM submission WHERE subject LIKE '$1' AND sta
 unfinished() { sql "SELECT count(*) FROM submission WHERE subject LIKE '$1' AND status<>'relayed'"; }
 start_sending() { sql "UPDATE submission s SET not_before=clock_timestamp() + make_interval(secs => n)
     FROM (SELECT id, row_number() OVER (ORDER BY subject) AS n FROM submission WHERE subject LIKE '$1') x WHERE x.id=s.id"; }
+# Access is withdrawn, and the five seconds in which Mail may still send on the platform's last answer are over.
+withdrawn() { access_policy grant; sleep 5; }
 # The minute between two questions about a denied member is over.
 soon() { sql "UPDATE actor_access SET denied_at=denied_at - interval '1 minute', checked_at=checked_at - interval '1 minute' WHERE denied_at IS NOT NULL"; }
 # keep_syncing SECONDS: ask for a synchronization twice a second.
@@ -74,7 +76,7 @@ sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.tes
 for _ in $(seq 1 60); do [ "$(mailbox 'sync_claim IS NOT NULL')" != t ] || break; sleep .2; done
 expect 'the held synchronization' "$(mailbox 'sync_claim IS NOT NULL')" t
 run_phase background_held
-access_policy grant
+withdrawn
 run_phase authority_passed
 sleep 10
 run_phase background_not_sent
@@ -86,7 +88,7 @@ access_policy current
 soon
 until_relayed 'Access held' 60
 run_phase background_received held
-echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body and the synchronization at once'
+echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body, and the synchronization, once the five seconds are over'
 
 # The other way in which a held delivery ends: its connection is lost. Then the attempt counts, and the message waits as after
 # any failed connection. Put back for want of an answer, it has 0 attempts (above).
@@ -252,7 +254,7 @@ echo 'PASS a scheduled message of a hosted mailbox leaves while its owner has be
 
 # D-6: a day without access after a message was due. One message is an hour short of that.
 run_phase background_late
-access_policy grant
+withdrawn
 for subject in 'Access late' 'Access almost'; do sql "UPDATE submission SET not_before=clock_timestamp() WHERE subject='$subject'"; done
 denied() {
     for _ in $(seq 1 60); do
@@ -334,18 +336,24 @@ echo 'PASS a denial recorded while late messages are returned stays, and the req
 
 # R-6: nobody looks for a Sent copy while access is withdrawn. After more than a week the search starts anew, and one failed
 # connection does not end it or delete the content. This mailbox is the one whose Sent copies Mail stores itself.
+# When access returns, the searches for all messages sent before start as well. Each would hang on the paused server, one
+# after the other, before this one has its turn. So another replica has claimed them until this is over.
 access_policy grant
 denied 'a week has passed'
+elsewhere=$(cat /proc/sys/kernel/random/uuid)
 docker pause "$project-server" >/dev/null
 sql "UPDATE submission SET sent_copy='pending', copy='\\x00', reconcile_since=clock_timestamp() - interval '8 days', reconcile_next=clock_timestamp() - interval '8 days',
-    reconcile_failures=0, claim=NULL, lease_until=NULL WHERE subject='Access healthy'"
+    reconcile_failures=0, claim=NULL, lease_until=NULL WHERE subject='Access healthy';
+    UPDATE submission SET claim='$elsewhere', lease_until=clock_timestamp() + interval '1 hour'
+    WHERE status IN ('relayed','unknown') AND sent_copy IN ('pending','appended') AND subject<>'Access healthy'"
 access_policy current
 soon
 search() { sql "SELECT sent_copy, copy IS NOT NULL, reconcile_since > clock_timestamp() - interval '10 minutes', reconcile_failures FROM submission WHERE subject='Access healthy'"; }
 for _ in $(seq 1 60); do case "$(search)" in pending*'|0') sleep 3 ;; *) break ;; esac; done
 expect 'the search for a Sent copy after a week without access and one failed connection' "$(search)" 'pending|t|t|1'
 docker unpause "$project-server" >/dev/null
-sql "UPDATE submission SET sent_copy='reconciled', copy=NULL WHERE subject='Access healthy'"
+sql "UPDATE submission SET sent_copy='reconciled', copy=NULL WHERE subject='Access healthy';
+    UPDATE submission SET claim=NULL, lease_until=NULL WHERE claim='$elsewhere'"
 echo 'PASS the search for a Sent copy starts anew when access returns after more than a week, and keeps the message'
 
 run_phase background_remove

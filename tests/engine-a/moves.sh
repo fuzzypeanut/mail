@@ -12,6 +12,8 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 harness=$here/harness.sh
+# shellcheck source=tests/engine-a/kick.sh
+. "$here/kick.sh"
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 user="$(id -u):$(id -g)"
 id=${ENGINE_A_ID:?} state=${ENGINE_A_STATE:?} work=${1:?a directory for the second installation}
@@ -110,7 +112,7 @@ mkdir -p "$live"
           kill-*) ask kill "${wanted#kill-}" agents ;;
           partition-*) ask partition "${wanted#partition-}" ;;
           heal-*) ask heal "${wanted#heal-}" ;;
-          flush-transport) docker exec "$of-postfix-1" postkick -c /revision/current/postfix public qmgr DFA ;;
+          flush-transport) kicked docker exec "$of-postfix-1" postkick -c /revision/current/postfix public qmgr DFA ;;
           peer-accepts-*) touch "$at/peer/${wanted#peer-}" ;;
           renumber-*) renumber "${wanted#renumber-}" ;;
           plant-*) rest=${wanted#plant-}; plant "${rest%%-*}" "${rest#*-}" ;;

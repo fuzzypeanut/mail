@@ -101,6 +101,13 @@ cleanup() { # this leg's own containers and routes; the rest of the run is the r
       kube -n "$tests" get pods -o wide || true
       echo "--- the peer on K3s"; kube -n "$tests" logs peer --tail 20 2>&1 || true
       for program in postfix dovecot rspamd; do echo "--- $program on K3s"; kube -n "$namespace" logs "mail-engine-a-$program-0" --tail 40 2>&1 | grep -v 'no score registered' || true; done
+      echo "--- the transport's lines about messages it did not simply deliver, and about those a case missed (none when nothing follows)"
+      kube -n "$namespace" logs mail-engine-a-postfix-0 2>&1 | awk -v missing="${live_out:-}/missing.txt" -f "$here/unsettled.awk" | tail -200 || true
+      echo "--- the store's lines about the messages a case missed"
+      kube -n "$namespace" logs mail-engine-a-dovecot-0 2>&1 | awk -v missing="${live_out:-}/missing.txt" -f "$here/unsettled.awk" | tail -200 || true
+      for program in postfix dovecot rspamd; do echo "--- $program on K3s: its agent's last lines"; kube -n "$namespace" logs "mail-engine-a-$program-0" 2>&1 | grep '^fp-mail-engine-agent' | tail -20 || true; done
+      echo "--- the store on K3s without its sign-ins and sessions"
+      kube -n "$namespace" logs mail-engine-a-dovecot-0 2>&1 | grep -vE ' imap(-login)?[:(]| (Connect|Disconnect) from |^fp-mail-engine-agent' | tail -200 || true
     } >&2
   fi
   docker rm -fv "$node" >/dev/null 2>&1 || true
@@ -856,5 +863,7 @@ cp "$state/k3s-run/out/smoke.json" "$state/out/smoke-k3s.json"
 note "PASS the $cases smoke cases pass on K3s with the same revision and the same case code as on Compose; the filter's own log gives the same causes; with the filter's pod gone, and with the resolver gone, mail is deferred, and delivered again when each is back; nothing is queued (E-23, protocol level)"
 
 # ---- Mail's own code on K3s (E-7, E-8, E-22), after every case that needs the fixture's revision and accounts.
+# shellcheck source=tests/engine-a/kick.sh
+. "$here/kick.sh"
 # shellcheck source=tests/engine-a/helm-mail.sh
 . "$here/helm-mail.sh"
