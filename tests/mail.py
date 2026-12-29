@@ -563,10 +563,10 @@ def conversation_copies(account, note):
     # next regular time, a minute after the last one.
     settled(account)
     connection = imap_login("alice")
-    connection.select("Archive")
-    for uid in connection.uid("SEARCH", "SUBJECT", f'"{subject}"')[1][0].split():
-        connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-    connection.expunge()
+    answered(connection.select("Archive"))
+    for uid in answered(connection.uid("SEARCH", "SUBJECT", f'"{subject}"'))[0].split():
+        answered(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+    answered(connection.expunge())
     connection.logout()
     assert api("POST", "/messages/move", dict(ids=here, role="archive")) == {"moved": [], "present": here}
     wait(lambda: not [i for i in all_pages({"folder": boxes["archive"]}) if i["subject"] == subject], "the synchronization after a refused move", 30)
@@ -583,7 +583,7 @@ def conversation_copies(account, note):
     print("PASS a message with a copy in the destination was not moved there a second time, from Inbox to Archive and to Sent and back; to Trash went every copy")
     # The conversation is limited to 200 messages. The opened one is always among them, also as the last of 201.
     connection = imap_login("alice")
-    connection.create("Long conversation")
+    answered(connection.create("Long conversation"))
     root, start = f"<{uuid4()}@example.test>", time.time() - 86400
     for n in range(201):
         entry = message(f"Long {n:03d}", headers={"Date": email.utils.formatdate(start + n), "References": root})

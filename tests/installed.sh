@@ -43,7 +43,7 @@ cleanup() {
     if [[ "${FP_INSTALLED_KEEP:-0}" == 1 ]]; then echo "Kept: $work"; return; fi
     docker rm -fv "$server" >/dev/null 2>&1 || true
     [[ ! -f "$FP_HOME/settings" ]] || bash "$platform/tools/installer/suite.sh" remove --delete-data || true
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
