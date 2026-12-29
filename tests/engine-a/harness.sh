@@ -66,6 +66,15 @@ containers() { # containers transport|store|filter|all, and for stop and start a
     *) echo "FAIL unknown part: $1" >&2; return 2 ;;
   esac
 }
+starts() { # docker start for those of containers: first the ones whose address "heal" has fixed
+  # A stopped container gives its address back, and one without a fixed address takes the lowest that is free. Started
+  # first it could take the fixed address of another, which then does not start ("Address already in use").
+  local c fixed=() free=()
+  for c in $(containers "$1"); do
+    if [ -n "$(docker inspect -f "{{with (index .NetworkSettings.Networks \"$net\").IPAMConfig}}{{.IPv4Address}}{{end}}" "$c")" ]; then fixed+=("$c"); else free+=("$c"); fi
+  done
+  docker start "${fixed[@]}" "${free[@]}" >/dev/null
+}
 queue() { docker exec "$(workload postfix)" postqueue -c /revision/current/postfix -j; }
 ready() { # every listener of the revision answers, asked from inside the test network
   # shellcheck disable=SC1091
@@ -331,8 +340,7 @@ EOF
     # shellcheck disable=SC2046
     docker kill -s KILL $(containers "${2:-}") >/dev/null
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers "$2") >/dev/null
+    starts "$2"
     if [ "${3:-}" = agents ]; then agents; else ready; fi
     publish >/dev/null
     ;;
@@ -401,8 +409,7 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     docker stop $(containers store) $(containers filter) >/dev/null
     backup_files "${id}_"
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers all) >/dev/null
+    starts all
     agents
     publish >/dev/null
     ;;
@@ -417,8 +424,7 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     docker kill -s KILL $(containers all) >/dev/null
     restore_files "${id}_"
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers all) >/dev/null
+    starts all
     agents
     publish >/dev/null
     ;;
@@ -510,8 +516,7 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     ;;
   start)
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers "${2:-}") >/dev/null
+    starts "${2:-}"
     ready
     publish >/dev/null
     ;;
