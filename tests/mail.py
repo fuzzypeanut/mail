@@ -3899,7 +3899,7 @@ def levels_conformance():
     """Mail's settings answers in exactly the shapes that the platform's administrative Gateway passes on."""
     account = load_state()["account"]
     by_id = {field["id"]: field for field in declared()}
-    assert len(by_id) == 11
+    assert len(by_id) == 12
     # The checks themselves refuse what must not pass.
     assert not gw_diagnostic_value(by_id[MARK], True) and gw_diagnostic_value(by_id[MARK], {"value": True, "source": "personal"})
     assert not gw_diagnostic_value(by_id[MARK], {"value": True, "source": "server"}) and not gw_diagnostic_value(by_id[UNDO], {"value": "5", "source": "personal"})
