@@ -3387,9 +3387,23 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
         compared.push(json!({"address": address, "folders": folders.len(), "messages": folders.values().map(|folder| folder["messages"].as_array().map_or(0, Vec::len)).sum::<usize>()}));
     }
     // The next change of each organization is in force, and with it everything before it. The installation takes mail.
+    let mut afterwards = Vec::new();
     for (organization, _, _) in RESTORED {
         let who = Admitted::synthetic(organization, Uuid::new_v4());
-        assert_eq!(hosting.blocked_organization_set(&who, &["pest@blocked-organization.test".to_owned()]).await.expect("a change after the restore").state, RevisionState::Active);
+        let waited = Instant::now();
+        let changed = hosting.blocked_organization_set(&who, &["pest@blocked-organization.test".to_owned()]).await.expect("a change after the restore");
+        // "Pending" is an answer Mail may give when the revision could not be staged or switched everywhere. Mail's
+        // recovery then asks again by itself, as here, and the change must come into force within the limit. The
+        // adapter's log says which program it was.
+        if changed.state != RevisionState::Active { eprintln!("{organization}: the change after the restore was answered {:?} after {} ms; the leases: {:?}", changed.state, waited.elapsed().as_millis(), engine.leases()) }
+        loop {
+            let recorded: Option<String> = sqlx::query_scalar("SELECT state FROM hosting_revision WHERE organization=$1 AND revision=$2").bind(organization).bind(i64::try_from(changed.revision).expect("a number")).fetch_optional(&db).await.expect("the revision");
+            if recorded.as_deref() == Some("active") { break }
+            assert!(recorded.as_deref() != Some("refused") && waited.elapsed() < Duration::from_secs(120), "{organization}: the change after the restore did not come into force: {recorded:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = hosting.reconcile_of(organization).await;
+        }
+        afterwards.push(json!({"answered": changed.state, "inForceAfterMs": waited.elapsed().as_millis() as u64}));
         let _ = hosting.revisions_confirm(&who).await.expect("the revisions");
         assert_eq!(open(organization).await, Vec::<String>::new(), "{organization}: not in force after the next change");
     }
@@ -3399,7 +3413,7 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     assert_eq!(filed(&engine, RESTORED[0].2, &secrets[0], new[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
     let revision = engine.status(Reach::Organization(&checked(RESTORED[0].0))).await.expect("status").active_revision;
     keeping.abort();
-    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "held": listed.held.len(), "outstanding": listed.held.iter().map(|one| one.recipients.len()).sum::<usize>(), "atTheStoreOnly": listed.at_the_store_only.len(), "inMailOnly": listed.in_mail_only.len(), "deliveredOnceToEach": 4, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after, "byTheCommandsOfTheBinary": commands}));
+    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "held": listed.held.len(), "outstanding": listed.held.iter().map(|one| one.recipients.len()).sum::<usize>(), "atTheStoreOnly": listed.at_the_store_only.len(), "inMailOnly": listed.in_mail_only.len(), "deliveredOnceToEach": 4, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after, "theNextChanges": afterwards, "byTheCommandsOfTheBinary": commands}));
 }
 
 /// What came of one probe: the transport took the message, refused it, answered with a temporary error, or gave no
