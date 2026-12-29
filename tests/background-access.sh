@@ -147,7 +147,8 @@ as_owner <<'SQL'
 CREATE TEMP TABLE stranger AS SELECT gen_random_uuid() AS actor FROM generate_series(1,150);
 INSERT INTO actor_access (organization, actor, authorized_at) SELECT 'org-first', actor, clock_timestamp() FROM stranger;
 INSERT INTO account SELECT (jsonb_populate_record(a, jsonb_build_object('id', gen_random_uuid(), 'actor', s.actor,
-    'email', 'stranger@example.test', 'next_sync_at', clock_timestamp() - interval '1 day', 'last_sync_at', NULL))).*
+    'email', 'stranger@example.test', 'next_sync_at', clock_timestamp() - interval '1 day', 'last_sync_at', NULL, 'status', 'connected',
+    'sync_claim', NULL, 'sync_lease_until', NULL))).*
     FROM account a, stranger s WHERE a.email='access-sync@example.test';
 SQL
 at=$(clock)
