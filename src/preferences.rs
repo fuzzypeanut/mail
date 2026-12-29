@@ -101,8 +101,10 @@ fn shown(revision: i64, value: &Preferences, (effective, inherited): (Option<Ove
     let on = |resolved: &Option<OverrideResult>| resolved.as_ref().and_then(|resolved| resolved.value.as_bool()).unwrap_or(false);
     let notifications = json!({"value": on(&effective), "source": effective.as_ref().map(|resolved| resolved.source),
         "locked": effective.as_ref().is_some_and(|resolved| resolved.locked), "default": on(&inherited)});
+    #[derive(Serialize)]
+    struct Shown<'a> { revision: i64, value: &'a Preferences, effective: serde_json::Value }
     Ok(([(header::ETAG, format!("\"{revision}\""))],
-        Json(json!({"revision": revision, "value": value, "effective": {"notifications": notifications}}))).into_response())
+        Json(Shown { revision, value, effective: json!({"notifications": notifications}) })).into_response())
 }
 
 /// Two writes of the same document at once: the later one is stale, as if it had named an old revision.
@@ -114,7 +116,7 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let size: Option<i64> = sqlx::query_scalar("SELECT octet_length(value::text)::int8 FROM preference WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
-    let space = crate::content::answering(who.id, size.unwrap_or(0)).await?;
+    let space = crate::content::answering(who.id, size.unwrap_or(0), 0, 0).await?;
     // The document and the levels above it, as they were at one moment.
     let mut tx = settings::consistent(&app.db).await?;
     let row: Option<(i64, sqlx::types::Json<Preferences>)> = sqlx::query_as("SELECT revision, value FROM preference WHERE organization=$1 AND actor=$2")

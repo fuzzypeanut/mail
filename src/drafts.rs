@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor, body, content::{answer, answering}, if_match, messages, mime::{self, Mailbox}, ok};
+use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor, body, content::{OBJECT, answer, answering}, if_match, messages, mime::{self, Mailbox}, ok};
 
 pub const ATTACHMENT_LIMIT: i64 = 20 * 1024 * 1024;
 pub const MESSAGE_LIMIT: i64 = 25 * 1024 * 1024;
@@ -96,12 +96,17 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let size = sqlx::query_scalar("SELECT coalesce(sum(size),0)::int8 FROM (SELECT octet_length(to_addresses::text) AS size FROM draft
         WHERE organization=$1 AND actor=$2 AND state='editing' ORDER BY updated_at DESC LIMIT 200) d").bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
-    let space = answering(who.id, size).await?;
+    let space = answering(who.id, size, 0, 0).await?;
     let rows = sqlx::query("SELECT id, account_id, revision, subject, to_addresses, updated_at, state FROM draft
         WHERE organization=$1 AND actor=$2 AND state='editing' ORDER BY updated_at DESC LIMIT 200")
         .bind(&who.organization).bind(who.id).fetch_all(&app.db).await?;
-    answer(space, ok(json!({"items": rows.iter().map(|r| json!({"id": r.get::<Uuid,_>(0), "accountId": r.get::<Uuid,_>(1), "revision": r.get::<i64,_>(2),
-        "subject": r.get::<String,_>(3), "to": r.get::<Value,_>(4), "updatedAt": r.get::<chrono::DateTime<chrono::Utc>,_>(5)})).collect::<Vec<_>>()})))
+    #[derive(Serialize)]
+    struct Item<'a> { #[serde(flatten)] head: Value, to: &'a sqlx::types::JsonRawValue }
+    #[derive(Serialize)]
+    struct Items<'a> { items: Vec<Item<'a>> }
+    answer(space, ok(Items { items: rows.iter().map(|r| Item { to: r.get::<sqlx::types::Json<_>,_>(4).0, head: json!({"id": r.get::<Uuid,_>(0),
+        "accountId": r.get::<Uuid,_>(1), "revision": r.get::<i64,_>(2), "subject": r.get::<String,_>(3),
+        "updatedAt": r.get::<chrono::DateTime<chrono::Utc>,_>(5)}) }).collect() }))
 }
 
 #[derive(Deserialize)]
@@ -110,10 +115,11 @@ pub struct Target { id: Uuid }
 
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
-    let size: Option<i64> = sqlx::query_scalar("SELECT octet_length(html)::int8 + octet_length(to_addresses::text) + octet_length(cc_addresses::text)
-        + octet_length(bcc_addresses::text) FROM draft WHERE id=$1 AND organization=$2 AND actor=$3").bind(target.id).bind(&who.organization).bind(who.id)
+    let size: Option<(i64, i64)> = sqlx::query_as("SELECT octet_length(html)::int8 + octet_length(to_addresses::text) + octet_length(cc_addresses::text)
+        + octet_length(bcc_addresses::text), (jsonb_array_length(to_addresses) + jsonb_array_length(cc_addresses) + jsonb_array_length(bcc_addresses))::int8 FROM draft WHERE id=$1 AND organization=$2 AND actor=$3").bind(target.id).bind(&who.organization).bind(who.id)
         .fetch_optional(&app.db).await?;
-    let space = answering(who.id, size.ok_or(MISSING)?).await?;
+    let (size, mailboxes) = size.ok_or(MISSING)?;
+    let space = answering(who.id, size, mailboxes, OBJECT).await?;
     let draft = owned(&app.db, &who, target.id, false).await?;
     let value = draft_json(&app, &draft).await?;
     answer(space, Ok(([(header::ETAG, format!("\"{}\"", draft.revision))], Json(value)).into_response()))

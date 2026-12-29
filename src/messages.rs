@@ -3,9 +3,9 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}, time::Duration};
 use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Postgres, QueryBuilder, Row, ValueRef};
+use sqlx::{Postgres, QueryBuilder, Row, ValueRef, types::{Json, JsonRawValue}};
 use uuid::Uuid;
 use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw, Space}, imap, mime, net::Failure, ok, sync};
 
@@ -50,31 +50,44 @@ fn decode_cursor(cursor: &str) -> Option<(chrono::DateTime<chrono::Utc>, Uuid)> 
 
 /// Many recipients are read apart (`long_recipients`).
 const ITEM: &str = "m.id, m.account_id, m.folder_id, m.subject, m.from_name, m.from_address,
-    CASE WHEN octet_length(m.recipients::text) <= 4096 THEN m.recipients END, m.sent_at, m.seen, m.flagged,
+    CASE WHEN octet_length(m.recipients::text) <= 1024 THEN m.recipients END, m.sent_at, m.seen, m.flagged,
     m.answered, m.has_attachments, m.keywords, m.preview, m.size, m.snoozed_until, f.role,
     (SELECT count(*) FROM message t WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key) AS thread_count";
 
+/// Rows of a message and its recipients, for messages with many of them.
+type Long = BTreeMap<Uuid, sqlx::postgres::PgRow>;
+
 /// The recipients of the messages that have more than fit in a list where each has few, and the room for the answer.
-async fn long_recipients(app: &App, member: Uuid, rows: &[sqlx::postgres::PgRow]) -> Result<(BTreeMap<Uuid, Value>, Option<Space>), Fault> {
+async fn long_recipients(app: &App, member: Uuid, rows: &[sqlx::postgres::PgRow]) -> Result<(Long, Option<Space>), Fault> {
     let ids: Vec<Uuid> = rows.iter().filter(|row| row.try_get_raw(6).is_ok_and(|value| value.is_null())).map(|row| row.get(0)).collect();
     if ids.is_empty() { return Ok((BTreeMap::new(), None)) }
     let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(octet_length(recipients::text)),0)::int8 FROM message WHERE id = ANY($1)").bind(&ids).fetch_one(&app.db).await?;
-    let space = content::answering(member, size).await?;
-    let long: Vec<(Uuid, Value)> = sqlx::query_as("SELECT id, recipients FROM message WHERE id = ANY($1)").bind(&ids).fetch_all(&app.db).await?;
-    Ok((long.into_iter().collect(), space))
+    // They stay the text that the database has, so their number does not matter.
+    let space = content::answering(member, size, 0, 0).await?;
+    let long = sqlx::query("SELECT id, recipients FROM message WHERE id = ANY($1)").bind(&ids).fetch_all(&app.db).await?;
+    Ok((long.into_iter().map(|row| (row.get(0), row)).collect(), space))
 }
 
-fn item(row: &sqlx::postgres::PgRow, long: &mut BTreeMap<Uuid, Value>) -> Value {
+/// A message in an answer.
+#[derive(Serialize)]
+struct Item<'a> { #[serde(flatten)] head: Value, recipients: &'a JsonRawValue, #[serde(skip_serializing_if = "Option::is_none")] body: Option<mime::View> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Items<'a> { items: Vec<Item<'a>>, #[serde(skip_serializing_if = "Option::is_none")] next_cursor: Option<Option<String>> }
+
+fn item<'a>(row: &'a sqlx::postgres::PgRow, long: &'a Long) -> Item<'a> {
+    static NONE: std::sync::LazyLock<mime::Recipients> = std::sync::LazyLock::new(mime::no_recipients);
+    let recipients = row.get::<Option<Json<&JsonRawValue>>,_>(6).or_else(|| long.get(&row.get::<Uuid,_>(0)).map(|row| row.get(1)));
     // A message with many recipients that is removed meanwhile is shown without them.
-    let recipients = row.get::<Option<Value>,_>(6).or_else(|| long.remove(&row.get::<Uuid,_>(0))).unwrap_or_else(|| json!({"to": [], "cc": []}));
-    json!({
+    Item { recipients: recipients.map_or(&**NONE, |all| all.0), body: None, head: json!({
         "id": row.get::<Uuid,_>(0), "accountId": row.get::<Uuid,_>(1), "folderId": row.get::<Uuid,_>(2), "subject": row.get::<String,_>(3),
-        "from": {"name": row.get::<String,_>(4), "address": row.get::<String,_>(5)}, "recipients": recipients,
+        "from": {"name": row.get::<String,_>(4), "address": row.get::<String,_>(5)},
         "sentAt": row.get::<chrono::DateTime<chrono::Utc>,_>(7), "seen": row.get::<bool,_>(8), "flagged": row.get::<bool,_>(9),
         "answered": row.get::<bool,_>(10), "hasAttachments": row.get::<bool,_>(11), "keywords": row.get::<Value,_>(12),
         "preview": row.get::<String,_>(13), "size": row.get::<i32,_>(14), "snoozedUntil": row.get::<Option<chrono::DateTime<chrono::Utc>>,_>(15),
         "folderRole": row.get::<Option<String>,_>(16), "threadCount": row.get::<i64,_>(17),
-    })
+    }) }
 }
 
 /// Restrict every query to accounts the actor may read in the current organization.
@@ -135,8 +148,8 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap, query: Result
         rows.truncate(limit as usize);
         rows.last().map(|r| format!("{}.{}", r.get::<chrono::DateTime<chrono::Utc>,_>(7).timestamp_micros(), r.get::<Uuid,_>(0)))
     }).flatten();
-    let (mut long, space) = long_recipients(&app, who.id, &rows).await?;
-    content::answer(space, ok(json!({"items": rows.iter().map(|row| item(row, &mut long)).collect::<Vec<_>>(), "nextCursor": next})))
+    let (long, space) = long_recipients(&app, who.id, &rows).await?;
+    content::answer(space, ok(Items { items: rows.iter().map(|row| item(row, &long)).collect(), next_cursor: Some(next) }))
 }
 
 #[derive(sqlx::FromRow)]
@@ -247,14 +260,13 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     let Some((view, _)) = view else {
         return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "MALFORMED_MESSAGE", "This message could not be read safely."));
     };
-    let mut long = sqlx::query_as("SELECT id, recipients FROM message WHERE id=$1 AND octet_length(recipients::text) > 4096").bind(target.id)
-        .fetch_optional(&app.db).await?.into_iter().collect();
-    let mut value = item(&row, &mut long);
-    value["body"] = serde_json::to_value(view).map_err(|_| crate::UNAVAILABLE)?;
-    value["messageId"] = json!(summary.message_id);
-    value["allAttachments"] = json!(attachments);
+    let long = sqlx::query("SELECT id, recipients FROM message WHERE id=$1 AND octet_length(recipients::text) > 1024").bind(target.id)
+        .fetch_optional(&app.db).await?.into_iter().map(|row| (row.get(0), row)).collect();
+    let mut value = Item { body: Some(view), ..item(&row, &long) };
+    value.head["messageId"] = json!(summary.message_id);
+    value.head["allAttachments"] = json!(attachments);
     if row.get::<Option<String>, _>(16).as_deref() == Some("junk") {
-        value["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
+        value.head["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
     }
     content::answer(Some(raw.done()), ok(value))
 }
@@ -363,16 +375,16 @@ pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let content = digests(&app, who.id, &candidates).await?;
     let mut shown = merged(&messages, &content);
     shown.sort_by_key(|(index, _)| (rows[*index].get::<chrono::DateTime<chrono::Utc>,_>(7), messages[*index].id));
-    let (mut long, space) = long_recipients(&app, who.id, &rows).await?;
-    content::answer(space, ok(json!({"items": shown.iter().map(|(index, copies)| {
-        let mut value = item(&rows[*index], &mut long);
+    let (long, space) = long_recipients(&app, who.id, &rows).await?;
+    content::answer(space, ok(Items { next_cursor: None, items: shown.iter().map(|(index, copies)| {
+        let mut value = item(&rows[*index], &long);
         // Unread or starred in one place is unread or starred here.
         let all = || std::iter::once(index).chain(copies);
-        value["seen"] = json!(all().all(|i| rows[*i].get::<bool,_>(8)));
-        value["flagged"] = json!(all().any(|i| rows[*i].get::<bool,_>(9)));
-        value["copies"] = json!(copies.iter().map(|i| json!({"id": messages[*i].id, "folderId": messages[*i].folder, "folderRole": messages[*i].role})).collect::<Vec<_>>());
+        value.head["seen"] = json!(all().all(|i| rows[*i].get::<bool,_>(8)));
+        value.head["flagged"] = json!(all().any(|i| rows[*i].get::<bool,_>(9)));
+        value.head["copies"] = json!(copies.iter().map(|i| json!({"id": messages[*i].id, "folderId": messages[*i].folder, "folderRole": messages[*i].role})).collect::<Vec<_>>());
         value
-    }).collect::<Vec<_>>()})))
+    }).collect() }))
 }
 
 #[derive(Deserialize)]

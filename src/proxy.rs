@@ -20,11 +20,13 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::{sync::Semaphore, time::timeout};
 use uuid::Uuid;
-use crate::{App, Fault, Reply, INVALID, MISSING, actor, content::{Space, UNCOUNTED, answer, answering}, messages, mime, net, ok};
+use crate::{App, Fault, Reply, INVALID, MISSING, actor, content::{Shares, Space, UNCOUNTED, answer, answering}, messages, mime, net, ok};
 
 const IMAGE_LIMIT: usize = 5 * 1024 * 1024;
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
 static FETCHES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(8));
+/// One member has at most three of them, so that images that wait for room don't keep the others from theirs.
+static OWN_FETCHES: Shares = Shares::new(3);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +44,7 @@ pub async fn image(State(app): State<Arc<App>>, headers: HeaderMap, target: Resu
     if image.source != "remote" || remote_index == 0 { return Err(INVALID) }
     let url = urls.get(remote_index - 1).ok_or(MISSING)?;
     let (content_type, data, room) = timeout(IMAGE_TIMEOUT, async {
+        let _share = OWN_FETCHES.take(who.id).await;
         let _permit = FETCHES.acquire().await.map_err(|_| blocked())?;
         let (content_type, bytes, room) = fetch(who.id, url).await?;
         Ok::<_, Fault>((content_type, STANDARD.encode(bytes), room))
@@ -90,7 +93,7 @@ async fn fetch(member: Uuid, start: &str) -> Result<(String, Vec<u8>, Option<Spa
             let Ok(part) = frame.map_err(|_| blocked())?.into_data() else { continue };
             if bytes.len() + part.len() > IMAGE_LIMIT { return Err(blocked()) }
             if room.is_none() && bytes.len() + part.len() > UNCOUNTED {
-                room = answering(member, named as i64).await?;
+                room = answering(member, named as i64, 0, 0).await?;
                 bytes.reserve_exact(named.saturating_sub(bytes.len()));
             }
             bytes.extend_from_slice(&part);

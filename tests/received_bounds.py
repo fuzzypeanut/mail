@@ -2,14 +2,16 @@
 import base64
 import concurrent.futures
 import http.client
+import json
 import random
 import ssl
 import sys
 import time
 from email.utils import formatdate
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
-from mail import (LOAD_ACTORS, alice_actor, api, account_status, base, dovecot_login, folder, gateway_of, health_answers, imap_login, load_state,  # noqa: F401
+from mail import (BLOCKED, LOAD_ACTORS, alice_actor, api, account_status, base, dovecot_login, folder, gateway_of, health_answers, imap_login, load_state,  # noqa: F401
                   policy, ready, save_state, root, settled, token, wait, write)
 
 LARGE = 48 * 1024 * 1024
@@ -153,6 +155,8 @@ def read_many():
     read(8)
 
 MEMBERS = LOAD_ACTORS[:10]
+# A page of ordinary messages, as the web client asks for it.
+PLAIN = {"limit": 100, "q": "Plain"}
 
 def unread(path, params, who):
     """Ask, and take nothing of the answer."""
@@ -167,16 +171,30 @@ def members():
     write("policy-org-first-members", policy("org-first", [alice_actor, *MEMBERS]))
 
 def mixed_prepare():
-    """Ten members share both mailboxes. One has 110 messages with very many recipients. Each member has a draft."""
+    """Ten members share both mailboxes. One has 100 messages with as many of the shortest recipients as Mail keeps, which take
+    the most memory for their size, 100 with long ones, and 100 ordinary ones. Each member has a draft."""
     account, letters = load_state()["account"], random.Random(5)
+    shortest = "To: " + ",".join(["a@b"] * 600), "Cc: " + ",".join(["c@d"] * 600)
     many = lambda: ", ".join(f"{letters.randbytes(24).hex()}@{letters.randbytes(8).hex()}.example.test" for _ in range(900))
-    # Newer than every other message, so that they are the first in the list.
-    append([header(f"Received many {n}", f"Message-ID: <many{n}@example.test>", f"Cc: {many()}").replace("Tue, 15 Dec 2026 10:00:00 +0000", formatdate())
-            + "\r\nMany\r\n" for n in range(110)])
+    # Newer than every other message, so that they are the first in the list, a page of each kind.
+    def dated(ago, subject, *fields):
+        lines = header(subject, *fields).replace("Tue, 15 Dec 2026 10:00:00 +0000", formatdate(time.time() - ago)).split("\r\n")
+        # One To field only, the last.
+        last = max((n for n, line in enumerate(lines) if line.startswith("To: ")), default=None)
+        return "\r\n".join(line for n, line in enumerate(lines) if n == last or not line.startswith("To: "))
+    append([dated(0, f"Received shortest {n}", f"Message-ID: <shortest{n}@example.test>", *shortest) + "\r\nMany\r\n" for n in range(100)])
+    append([dated(3600, f"Received many {n}", f"Message-ID: <many{n}@example.test>", f"Cc: {many()}") + "\r\nMany\r\n" for n in range(100)])
+    append([dated(7200, f"Plain {n}", f"Message-ID: <plain{n}@example.test>") + "\r\nPlain\r\n" for n in range(100)])
     settled(account)
     settled(account)
-    first = api("GET", "/messages", params={"folder": folder(account, role="inbox")["id"], "limit": 100})["items"]
-    assert all(m["subject"].startswith("Received many") and len(m["recipients"]["cc"]) > 300 for m in first), [(m["subject"], len(m["recipients"]["cc"])) for m in first]
+    inbox = folder(account, role="inbox")["id"]
+    first = api("GET", "/messages", params={"folder": inbox, "limit": 100})
+    second_page = api("GET", "/messages", params={"folder": inbox, "limit": 100, "cursor": first["nextCursor"]})
+    save_state(second_page=first["nextCursor"])
+    seen = lambda page: [(m["subject"], len(m["recipients"]["to"]), len(m["recipients"]["cc"])) for m in page["items"]]
+    assert all(subject.startswith("Received shortest") and to == cc == 500 for subject, to, cc in seen(first)), seen(first)
+    assert all(subject.startswith("Received many") and cc > 300 for subject, _, cc in seen(second_page)), seen(second_page)
+    assert len(api("GET", "/messages", params=dict(PLAIN, folder=inbox))["items"]) == 100
     large = next(a["id"] for a in api("GET", "/accounts")["items"] if a["email"] == "load00@example.test")
     for shared, level in ((account, "full"), (large, "read")):
         api("PUT", "/accounts/access", dict(shared=level), params={"account": shared})
@@ -187,10 +205,39 @@ def mixed_prepare():
                                 params={"draft": draft}, who=who)["id"] for n in range(2)]
     save_state(mixed=attachments)
 
+def shapes():
+    """What takes the most memory for its size, from ten members at once: settings whose values are only nesting, which are
+    refused, and pages of messages with the shortest recipients."""
+    wait(ready, "Mail")
+    state, again = load_state(), []
+    listing = {"folder": folder(state["account"], role="inbox")["id"], "limit": 100}
+    size = 4 * 1024 * 1024 - 1024
+    def nested(who, n):
+        value = 0
+        for _ in range(100):
+            value = {"": value} if n else [value]
+        # As `api` writes it, with a space after each separator.
+        body = dict(revision=0, requestId=str(uuid4()), values={BLOCKED: [value] * ((size - 200) // (len(json.dumps(value)) + 2))})
+        while True:
+            answer = api("PUT", "/settings/personal", body, who=who, expected={400, 503})
+            if answer["code"] == "INVALID_REQUEST":
+                return
+            assert answer["code"] == "MAIL_UNAVAILABLE" and time.time() < started + 480, answer
+            time.sleep(1)
+    def lists(who, n):
+        page = patiently(started, again, "GET", "/messages", params=listing, who=who)["items"]
+        assert len(page) == 100 and all(len(m["recipients"]["cc"]) == 500 for m in page)
+    started = time.time()
+    with concurrent.futures.ThreadPoolExecutor(len(MEMBERS) * 2) as pool:
+        for kind in (nested, lists):
+            for work in [pool.submit(kind, who, n) for n in range(2) for who in MEMBERS]:
+                work.result()
+    print(f"MEASURED twenty nested settings and twenty pages with the shortest recipients: {time.time() - started:.1f} s, {len(again)} lists refused for want of room and asked again")
+
 def mixed():
     """Everything that takes much memory at once: the eight messages of the largest size that the phase 'largest' of mail.py
-    queued leave while ten members upload attachments, list messages with very many recipients and read messages of almost
-    50 MiB, and some of them don't take their answers."""
+    queued leave while ten members upload attachments, list messages with very many recipients, save and read long lists of
+    settings and read messages of almost 50 MiB, and some of them don't take their answers."""
     wait(ready, "Mail")
     state, again, small = load_state(), [], []
     inbox = folder(state["account"], role="inbox")["id"]
@@ -202,7 +249,8 @@ def mixed():
                       params={"id": state["mixed"][who][n], "offset": offset})
     def lists(who, n):
         for _ in range(4):
-            page = patiently(started, again, "GET", "/messages", params=listing, who=who)["items"]
+            params = dict(listing, cursor=state["second_page"]) if n else listing
+            page = patiently(started, again, "GET", "/messages", params=params, who=who)["items"]
             assert len(page) == 100 and sum(len(m["recipients"]["cc"]) for m in page) > 30_000, (len(page), sum(len(m["recipients"]["cc"]) for m in page))
     def large(who, n):
         if n:
@@ -210,15 +258,21 @@ def mixed():
             assert len(base64.b64decode(data)) == 2 * 1024 * 1024
         else:
             assert patiently(started, again, "GET", "/message", params={"id": state["large_read"][0]}, who=who)["body"]["text"].strip() == "Large"
+    entries = [f"{n:05}{'x' * 50}.{'y' * 60}.{'z' * 60}.example" for n in range(10_000)]
+    def settings(who, n):
+        if n == 0:
+            saved = patiently(started, again, "PUT", "/settings/personal", dict(revision=0, requestId=str(uuid4()), values={BLOCKED: entries}), who=who)
+            assert saved["values"][BLOCKED] == entries
+        assert isinstance(patiently(started, again, "GET", "/settings/effective", who=who)["values"][BLOCKED], list)
     time.sleep(max(0, state["large_due"] + 1 - time.time()))
     started = time.time()
     stalled = [unread("/messages", listing, who) for who in MEMBERS[:3] for _ in range(2)]
-    with concurrent.futures.ThreadPoolExecutor(len(MEMBERS) * 6) as pool:
-        work = [pool.submit(kind, who, n) for n in range(2) for who in MEMBERS for kind in (upload, lists, large)]
+    with concurrent.futures.ThreadPoolExecutor(len(MEMBERS) * 8) as pool:
+        work = [pool.submit(kind, who, n) for n in range(2) for who in MEMBERS for kind in (upload, lists, large, settings)]
         while not all(w.done() for w in work):
-            # What is small is answered meanwhile, never refused.
+            # What is ordinary is answered meanwhile, never refused.
             asked = time.time()
-            api("GET", "/messages", params={"folder": inbox, "limit": 1, "q": "Ordinary"}, repeat=5)
+            assert len(api("GET", "/messages", params=dict(PLAIN, folder=inbox))["items"]) == 100
             small.append(time.time() - asked)
             time.sleep(0.2)
         for w in work:
@@ -226,6 +280,6 @@ def mixed():
     for connection in stalled:
         connection.close()
     print(f"MEASURED ten members' uploads, long lists and large messages while eight of the largest messages are sent: {time.time() - started:.1f} s, "
-          f"{len(again)} requests refused for want of room and asked again, a small request took {sorted(small)[len(small) // 2]:.2f} s in the middle, {max(small):.2f} s at most")
+          f"{len(again)} requests refused for want of room and asked again, an ordinary page took {sorted(small)[len(small) // 2]:.2f} s in the middle, {max(small):.2f} s at most")
 
-{f.__name__: f for f in (values, costly, large, read_one, read_many, members, mixed_prepare, mixed)}[sys.argv[1]]()
+{f.__name__: f for f in (values, costly, large, read_one, read_many, members, mixed_prepare, shapes, mixed)}[sys.argv[1]]()

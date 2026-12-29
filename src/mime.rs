@@ -42,8 +42,21 @@ fn clean_text(text: &str, max: usize) -> String {
     text[..text.floor_char_boundary(max)].replace('\0', "")
 }
 
+/// Recipients as they are stored: `{"to": […], "cc": […]}`. They stay this text wherever nobody has to look into them, since as
+/// JSON values short addresses take twenty times as much memory.
+pub type Recipients = Box<sqlx::types::JsonRawValue>;
+
+pub fn no_recipients() -> Recipients { stored_recipients(&[], &[]) }
+
+fn stored_recipients(to: &[Mailbox], cc: &[Mailbox]) -> Recipients {
+    #[derive(Serialize)]
+    struct Both<'a> { to: &'a [Mailbox], cc: &'a [Mailbox] }
+    // Both are text, which always can be written.
+    serde_json::to_string(&Both { to, cc }).and_then(sqlx::types::JsonRawValue::from_string).unwrap_or_else(|_| sqlx::types::JsonRawValue::NULL.to_owned())
+}
+
 /// The first recipients, To before Cc, as far as there is room for them.
-fn recipients(to: Vec<Mailbox>, cc: Vec<Mailbox>) -> Value {
+fn recipients(to: Vec<Mailbox>, cc: Vec<Mailbox>) -> Recipients {
     let mut left = RECIPIENTS;
     let mut fitting = |list: Vec<Mailbox>| list.into_iter().take_while(|m| {
         // As the database writes it, with quotation marks and backslashes marked.
@@ -53,7 +66,7 @@ fn recipients(to: Vec<Mailbox>, cc: Vec<Mailbox>) -> Value {
         fits
     }).collect::<Vec<_>>();
     let to = fitting(to);
-    json!({"to": to, "cc": fitting(cc)})
+    stored_recipients(&to, &fitting(cc))
 }
 
 pub fn clean_line(value: &str, max: usize) -> String {
@@ -66,7 +79,7 @@ pub struct Summary {
     pub refs: Vec<String>,
     pub subject: String,
     pub from: Mailbox,
-    pub recipients: Value,
+    pub recipients: Recipients,
     pub sent_at: Option<chrono::DateTime<chrono::Utc>>,
     pub has_attachments: bool,
 }
@@ -76,7 +89,7 @@ pub fn summarize(raw: &[u8]) -> Summary {
     let parsed = parser().parse_headers(raw);
     let Some(message) = parsed.as_ref() else {
         return Summary { message_id: None, in_reply_to: None, refs: Vec::new(), subject: String::new(), from: Mailbox::default(),
-            recipients: json!({"to":[],"cc":[]}), sent_at: None, has_attachments: false };
+            recipients: no_recipients(), sent_at: None, has_attachments: false };
     };
     // The first author with an address as blocking and rules read it, else whatever stands first.
     let authors = authors(message);
@@ -628,6 +641,16 @@ pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stored_recipients_of_a_message_take_little_memory() {
+        let raw = format!("From: a@b.example\r\nTo: {}\r\nCc: {}\r\n\r\n", vec!["a@b"; 5000].join(","), vec!["c@d"; 5000].join(","));
+        let (summary, _, left) = crate::content::memory::taken(|| summarize(raw.as_bytes()));
+        assert!(left <= RECIPIENTS, "{left} bytes");
+        let all: Value = serde_json::from_str(&serde_json::to_string(&summary.recipients).unwrap()).unwrap();
+        assert!(all["to"].as_array().unwrap().len() == 500 && all["cc"].as_array().unwrap().len() == 500);
+        assert_eq!(all["cc"][499], json!({"name": "", "address": "c@d"}));
+    }
     #[test]
     fn copies_of_a_message_have_one_digest_and_other_content_another() {
         let mixed = |b: &str, body: &str, name: &str| format!("From: A <a@one.example>\r\nTo: a@one.example\r\nSubject: Note\r\nMessage-ID: <n@one.example>\r\n\

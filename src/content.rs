@@ -1,7 +1,7 @@
 //! Large values are read from and written to the database in parts. The database client holds a whole value several times
 //! over (in the arguments, in the connection's buffer, which it keeps, and as the value), and Mail has little memory.
 
-use std::{collections::BTreeMap, ops::Deref, pin::Pin, sync::{Arc, Mutex}, task::{Context, Poll}, time::Duration};
+use std::{collections::BTreeMap, ops::Deref, pin::Pin, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, task::{Context, Poll}, time::{Duration, Instant}};
 use axum::{body::{Body, Bytes, HttpBody}, extract::Request, http::{Method, header}, middleware::Next, response::{IntoResponse, Response}};
 use http_body_util::BodyExt;
 use sqlx::PgConnection;
@@ -58,6 +58,13 @@ static SMALL_SHARES: Shares = Shares::new(2);
 static LARGE_SHARES: Shares = Shares::new(1);
 static EXCHANGE_SHARES: Shares = Shares::new(2);
 
+/// How many wait for room now.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+struct Waiting;
+
+impl Waiting { fn new() -> Waiting { WAITING.fetch_add(1, Ordering::Relaxed); Waiting } }
+impl Drop for Waiting { fn drop(&mut self) { WAITING.fetch_sub(1, Ordering::Relaxed); } }
+
 /// Memory that is reserved until this is dropped.
 pub struct Space { _permit: Option<SemaphorePermit<'static>>, _share: Option<Share> }
 
@@ -79,6 +86,7 @@ fn part(bytes: usize) -> (&'static Semaphore, u32) {
 /// for a second reservation while holding one: two that do so can wait for each other for ever.
 pub async fn reserve(bytes: usize) -> Space {
     let (pool, kib) = part(bytes);
+    let _waiting = Waiting::new();
     Space { _permit: pool.acquire_many(kib).await.ok(), _share: None }
 }
 
@@ -92,6 +100,7 @@ pub fn try_reserve(bytes: usize) -> Option<Space> {
 /// Room to read a message of this size for a member's request: the message, and its decoded content beside it.
 pub async fn reading(member: Uuid, size: usize) -> Result<Space, Fault> {
     let bytes = 2 * size + 64 * 1024;
+    let _waiting = Waiting::new();
     tokio::time::timeout(WAIT, async {
         // First the member's own share: who waits for that holds nothing that others wait for.
         let share = if bytes <= SMALL_MOST { &SMALL_SHARES } else { &LARGE_SHARES }.take(member).await;
@@ -105,22 +114,68 @@ pub const UNCOUNTED: usize = 64 * 1024;
 const MOST: usize = 4 * 1024 * 1024;
 /// A request waits for its turn only shortly before its body is read, because its proof is valid for a few seconds only.
 const TURN: Duration = Duration::from_secs(2);
-/// How long an answer may be on its way.
-const SENDING: Duration = Duration::from_secs(60);
+/// How long a client may take for an answer while others wait for room, in addition to the time that the answer needs at
+/// SLOWEST bytes a second (about 256 kbit/s). A slow line gets all of it. A client that takes nothing for PATIENCE loses it.
+/// While nobody waits, a client may be as slow as it likes.
+const PATIENCE: Duration = Duration::from_secs(30);
+const SLOWEST: usize = 32 * 1024;
 
 async fn exchange(member: Uuid, bytes: usize, wait: Duration) -> Result<Space, Fault> {
     let (pool, shares, most) = if bytes <= EXCHANGE_MOST { (&EXCHANGE, &EXCHANGE_SHARES, EXCHANGE_KIB) } else { (&LARGE, &LARGE_SHARES, LARGE_KIB) };
+    let _waiting = Waiting::new();
     tokio::time::timeout(wait, async {
         let share = shares.take(member).await;
         Space { _permit: pool.acquire_many(bytes.div_ceil(1024).clamp(1, most) as u32).await.ok(), _share: Some(share) }
     }).await.map_err(|_| UNAVAILABLE)
 }
 
-/// Room for an answer whose values take this many bytes in the database. They are held as they come from there, taken apart
-/// and as the answer. None for an ordinary one, which never waits. Not while holding a reservation of `reading`.
-pub async fn answering(member: Uuid, stored: i64) -> Result<Option<Space>, Fault> {
-    let stored = stored.max(0) as usize;
-    if stored <= UNCOUNTED { Ok(None) } else { exchange(member, 4 * stored, WAIT).await.map(Some) }
+/// Answers up to this size are not counted: a page of 100 ordinary messages is smaller.
+const UNCOUNTED_ANSWER: usize = 128 * 1024;
+/// What a small object of JSON takes as a value beside its text: a map of its own, its keys and its place.
+pub const OBJECT: usize = 900;
+/// The same for a text in a list.
+pub const TEXT: usize = 120;
+
+/// What an answer takes whose values are this many bytes in the database, and `values` in number of EACH bytes. The bytes are
+/// held as they come from there, taken apart, and as the answer, which grows by doubling.
+fn needed(stored: i64, values: i64, each: usize) -> usize {
+    (stored.max(0) as usize).saturating_mul(4).saturating_add((values.max(0) as usize).saturating_mul(each))
+}
+
+/// Room for such an answer. None for an ordinary one, which never waits. Not while holding a reservation of `reading`.
+pub async fn answering(member: Uuid, stored: i64, values: i64, each: usize) -> Result<Option<Space>, Fault> {
+    let bytes = needed(stored, values, each);
+    if bytes <= 4 * UNCOUNTED { Ok(None) } else { exchange(member, bytes, WAIT).await.map(Some) }
+}
+
+/// The same for the answer to a request whose body has room already. It is always in the large part, which may be asked for
+/// while the body is held.
+pub async fn beside(member: Uuid, stored: i64, values: i64, each: usize) -> Result<Space, Fault> {
+    let bytes = needed(stored, values, each);
+    let _waiting = Waiting::new();
+    tokio::time::timeout(WAIT, async {
+        let share = LARGE_SHARES.take(member).await;
+        Space { _permit: LARGE.acquire_many(bytes.div_ceil(1024).clamp(1, LARGE_KIB) as u32).await.ok(), _share: Some(share) }
+    }).await.map_err(|_| UNAVAILABLE)
+}
+
+/// The most values in the body of a request: two full lists of settings, and more than every other body needs. The room for
+/// a body is by its bytes, and a value can take many times its text.
+pub const VALUES: usize = 40_000;
+
+/// At least how many values a JSON text has: what begins a list or an object, and what separates values.
+pub fn values(json: &[u8]) -> usize {
+    let (mut count, mut text, mut marked) = (0, false, false);
+    for byte in json {
+        match byte {
+            _ if marked => marked = false,
+            b'\\' if text => marked = true,
+            b'"' => text = !text,
+            b',' | b'[' | b'{' if !text => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// The room that an answer has, for `counted`.
@@ -162,7 +217,7 @@ pub async fn counted(request: Request, next: Next) -> Response {
     }
     let mut response = next.run(request).await;
     let size = response.body().size_hint().exact().unwrap_or(u64::MAX) as usize;
-    if size <= UNCOUNTED { return response }
+    if size <= UNCOUNTED_ANSWER { return response }
     let own = response.extensions_mut().remove::<Room>().and_then(|room| room.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
     space = match (own, space, member) {
         (Some(own), _, _) => Some(own),
@@ -174,20 +229,31 @@ pub async fn counted(request: Request, next: Next) -> Response {
     let (head, body) = response.into_parts();
     // Every answer is in one piece already.
     let Ok(body) = body.collect().await else { return UNAVAILABLE.into_response() };
-    Response::from_parts(head, Body::new(sent(body.to_bytes(), space, SENDING)))
+    Response::from_parts(head, Body::new(sent(body.to_bytes(), space, PATIENCE)))
 }
 
 /// An answer that is sent in small copies, so that all of it can be dropped, with its room, when the client takes too long.
-struct Sent { rest: Arc<Mutex<Option<(Bytes, Option<Space>)>>>, left: usize, timer: tokio::task::AbortHandle }
+struct Sent { rest: Arc<Mutex<Option<Rest>>>, left: usize, timer: tokio::task::AbortHandle }
 
-fn sent(bytes: Bytes, mut space: Option<Space>, time: Duration) -> Sent {
+struct Rest { bytes: Bytes, moved: usize, since: Instant, last: Instant, _space: Option<Space> }
+
+impl Rest {
+    fn overdue(&self, patience: Duration) -> bool {
+        self.last.elapsed() > patience || self.since.elapsed() > patience + Duration::from_secs_f64(self.moved as f64 / SLOWEST as f64)
+    }
+}
+
+fn sent(bytes: Bytes, mut space: Option<Space>, patience: Duration) -> Sent {
     if let Some(space) = &mut space { space.keep(bytes.len()) }
-    let left = bytes.len();
-    let rest = Arc::new(Mutex::new(Some((bytes, space))));
-    let late = rest.clone();
+    let (left, now) = (bytes.len(), Instant::now());
+    let rest = Arc::new(Mutex::new(Some(Rest { bytes, moved: 0, since: now, last: now, _space: space })));
+    let held = rest.clone();
     let timer = tokio::spawn(async move {
-        tokio::time::sleep(time).await;
-        late.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        loop {
+            tokio::time::sleep(patience.min(Duration::from_millis(500))).await;
+            let mut rest = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if WAITING.load(Ordering::Relaxed) > 0 && rest.as_ref().is_none_or(|rest| rest.overdue(patience)) { *rest = None; return }
+        }
     }).abort_handle();
     Sent { rest, left, timer }
 }
@@ -199,8 +265,10 @@ impl HttpBody for Sent {
         if self.left == 0 { return Poll::Ready(None) }
         let part = {
             let mut rest = self.rest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some((bytes, _)) = rest.as_mut() else { return Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into()))) };
-            let part = bytes.split_to(bytes.len().min(UNCOUNTED));
+            let Some(rest) = rest.as_mut() else { return Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into()))) };
+            let part = rest.bytes.split_to(rest.bytes.len().min(UNCOUNTED));
+            rest.moved += part.len();
+            rest.last = Instant::now();
             Bytes::copy_from_slice(&part)
         };
         self.left -= part.len();
@@ -264,6 +332,40 @@ async fn store(db: &mut PgConnection, id: Uuid, statement: &str, value: &[u8]) -
     sqlx::query(&statement.replace("{}", "(SELECT string_agg(data, ''::bytea ORDER BY place) FROM content_part WHERE submission_id=$1)")).bind(id).execute(&mut *db).await?;
     sqlx::query("DELETE FROM content_part WHERE submission_id=$1").bind(id).execute(&mut *db).await?;
     Ok(())
+}
+
+/// What a test's own thread takes of the memory.
+#[cfg(test)]
+pub mod memory {
+    use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
+
+    struct Counted;
+    #[global_allocator]
+    static COUNTED: Counted = Counted;
+    thread_local! { static NOW: Cell<isize> = const { Cell::new(0) }; static MOST: Cell<isize> = const { Cell::new(0) }; }
+
+    fn add(bytes: isize) {
+        let _ = NOW.try_with(|now| { now.set(now.get() + bytes); MOST.with(|most| most.set(most.get().max(now.get()))) });
+    }
+    // The system's allocator does all the work, with the arguments that it is meant to get.
+    unsafe impl GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 { add(layout.size() as isize); unsafe { System.alloc(layout) } }
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) { add(-(layout.size() as isize)); unsafe { System.dealloc(at, layout) } }
+        unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            // Both exist while the content is copied.
+            add(size as isize);
+            add(-(layout.size() as isize));
+            unsafe { System.realloc(at, layout, size) }
+        }
+    }
+
+    /// What WORK takes at its worst moment, and what is left of it in its result, in bytes.
+    pub fn taken<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
+        let before = NOW.get();
+        MOST.set(before);
+        let result = work();
+        (result, (MOST.get() - before).max(0) as usize, (NOW.get() - before).max(0) as usize)
+    }
 }
 
 #[cfg(test)]
@@ -358,10 +460,25 @@ mod tests {
         assert!(given_back(EXCHANGE_KIB).await);
         assert_eq!(ask(one, Method::POST, 100_000).await.status(), 200);
 
-        // One that is not read is dropped after its time, also while the client does nothing.
-        let mut slow = sent(Bytes::from(vec![0; ANSWER]), Some(exchange(one, ANSWER, WAIT).await.unwrap()), Duration::from_millis(50));
+        // One that is not read is dropped after its time when somebody waits, also while the client does nothing.
+        let short = Duration::from_millis(50);
+        let mut slow = sent(Bytes::from(vec![0; ANSWER]), Some(exchange(one, ANSWER, WAIT).await.unwrap()), short);
         assert_eq!(slow.frame().await.unwrap().unwrap().into_data().unwrap().len(), UNCOUNTED);
+        tokio::time::sleep(6 * short).await;
+        assert_eq!(slow.frame().await.unwrap().unwrap().into_data().unwrap().len(), UNCOUNTED, "nobody waits");
+        let waiting = Waiting::new();
         assert!(given_back(EXCHANGE_KIB).await);
         assert!(slow.frame().await.unwrap().is_err());
+        drop(waiting);
+    }
+
+    #[test]
+    fn a_slow_client_keeps_its_answer_and_one_that_stands_still_does_not() {
+        let ago = |seconds| Instant::now() - Duration::from_secs(seconds);
+        let rest = |moved, since, last| Rest { bytes: Bytes::new(), moved, since: ago(since), last: ago(last), _space: None }.overdue(PATIENCE);
+        assert!(!rest(0, 29, 29) && rest(0, 31, 31));
+        assert!(!rest(60 * SLOWEST, 80, 5), "slow, but it goes on");
+        assert!(rest(60 * SLOWEST, 95, 5), "slower than that");
+        assert!(rest(600 * SLOWEST, 80, 31), "it stands still after much progress");
     }
 }

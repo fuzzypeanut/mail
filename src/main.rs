@@ -137,7 +137,7 @@ impl From<sqlx::Error> for Fault {
 
 pub type Reply = Result<Response, Fault>;
 
-pub fn ok(value: Value) -> Reply { Ok(Json(value).into_response()) }
+pub fn ok(value: impl serde::Serialize) -> Reply { Ok(Json(value).into_response()) }
 
 /// The Gateway's route delegation for this request.
 pub fn bearer(headers: &HeaderMap) -> Result<&str, Fault> {
@@ -220,6 +220,7 @@ pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -
     if !single(headers, "content-type").is_some_and(|v| v.split(';').next() == Some("application/json")) { return Err(INVALID) }
     // Every request is an object. Without this a list of the fields' values in their order would be read as one.
     if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') { return Err(INVALID) }
+    if content::values(bytes) > content::VALUES { return Err(INVALID) }
     serde_json::from_slice(bytes).map_err(|_| INVALID)
 }
 
@@ -270,7 +271,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/message"), get(messages::read))
         .route(&route("/thread"), get(messages::thread))
         .route(&route("/attachment"), get(messages::attachment))
-        .route(&route("/remote-image"), post(proxy::image))
+        .route(&route("/remote-image"), post(proxy::image).layer(DefaultBodyLimit::max(4096)))
         .route(&route("/messages/flags"), post(messages::flags))
         .route(&route("/messages/move"), post(messages::move_messages))
         .route(&route("/messages/delete"), post(messages::delete))

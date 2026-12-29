@@ -301,7 +301,7 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
 
 /// What is stored of a new message before its content is downloaded.
 struct Header { id: Uuid, uid: i64, message_id: Option<String>, thread: String, subject: String, from_name: String, from_address: String,
-    recipients: serde_json::Value, sent_at: chrono::DateTime<chrono::Utc>, size: i32, seen: bool, flagged: bool, answered: bool,
+    recipients: mime::Recipients, sent_at: chrono::DateTime<chrono::Utc>, size: i32, seen: bool, flagged: bool, answered: bool,
     keywords: serde_json::Value, attachments: bool, modseq: Option<i64>, state: &'static str, blocked: bool }
 
 impl Header {
@@ -309,7 +309,7 @@ impl Header {
     /// the mail server when a member opens it.
     fn bare(&self) -> Header {
         Header { id: self.id, uid: self.uid, message_id: None, thread: self.id.to_string(), subject: String::new(), from_name: String::new(),
-            from_address: String::new(), recipients: json!({"to": [], "cc": []}), sent_at: self.sent_at, size: self.size, seen: self.seen,
+            from_address: String::new(), recipients: mime::no_recipients(), sent_at: self.sent_at, size: self.size, seen: self.seen,
             flagged: self.flagged, answered: self.answered, keywords: json!([]), attachments: self.attachments, modseq: self.modseq,
             state: "failed", blocked: self.blocked }
     }
@@ -381,7 +381,7 @@ async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid,
         ON CONFLICT (folder_id,uidvalidity,uid) DO NOTHING"))
         .bind(account).bind(folder).bind(uidvalidity).bind(column(h, |m| m.id)).bind(column(h, |m| m.uid)).bind(column(h, |m| m.message_id.clone()))
         .bind(column(h, |m| m.thread.clone())).bind(column(h, |m| m.subject.clone())).bind(column(h, |m| m.from_name.clone()))
-        .bind(column(h, |m| m.from_address.clone())).bind(column(h, |m| m.recipients.clone())).bind(column(h, |m| m.sent_at))
+        .bind(column(h, |m| m.from_address.clone())).bind(column(h, |m| sqlx::types::Json(m.recipients.clone()))).bind(column(h, |m| m.sent_at))
         .bind(column(h, |m| m.size)).bind(column(h, |m| m.seen)).bind(column(h, |m| m.flagged)).bind(column(h, |m| m.answered))
         .bind(column(h, |m| m.keywords.clone())).bind(column(h, |m| m.attachments)).bind(column(h, |m| m.modseq))
         .bind(column(h, |m| m.state)).bind(pending_rules).bind(column(h, |m| m.blocked)).execute(db).await?;

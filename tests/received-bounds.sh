@@ -30,7 +30,7 @@ peak() {
 received members
 run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-members
 received mixed_prepare
-for kind in read_one read_many mixed; do
+for kind in read_one read_many shapes mixed; do
     # Restarted, so that the peak is that of this phase.
     [ "$kind" != mixed ] || run_phase largest
     docker restart "$project-mail" >/dev/null
