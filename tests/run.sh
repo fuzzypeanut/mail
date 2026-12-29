@@ -409,6 +409,7 @@ run_authority install-policy mail-test org-first "$((revision + 1))" /fixture/po
 run_phase levels_withdrawn
 run_authority install-policy mail-test org-first "$((revision + 2))" /fixture/policy-org-first-settings
 run_phase levels_cleared
+run_phase levels_applied
 # A synchronization decides about new mail on one consistent view of the levels. It is held between its reads while a
 # sender is unblocked at the server and then, in a second transaction, the mailbox's domain is added by the organization.
 # Nothing here depends on timing: each step waits for the lock state that the step before it produces.
@@ -1125,7 +1126,7 @@ echo 'PASS scheduling submissions and resubmissions audited with identifiers and
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM mail_audit WHERE action='settings.personal.update' AND target IS NULL AND outcome='success';
 SQL
-)" = 39 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
+)" = 44 ] || { echo "FAIL personal settings writes were not audited once each"; exit 1; }
 echo 'PASS each personal settings write audited once, without its entries; retries were not'
 if [ "$provider" = engine-a ]; then
     listed=$(sed -E '/^(#|[[:space:]]*$)/d; s/[[:space:]].*//' tests/engine-a/greenmail-only.txt | sort -u)

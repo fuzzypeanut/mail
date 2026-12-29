@@ -57,6 +57,12 @@
   })
   let composer = $state<{flush: () => Promise<boolean>}>()
   let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
+  // The same for the settings and the account forms.
+  $effect.pre(() => {
+    if (!sheet) return
+    const opener = document.activeElement
+    return () => void tick().then(() => { if (!sheet) restore(opener) })
+  })
   let navOpen = $state(false)
   let notices = $state<{id: number; text: string; action?: {label: string; run: () => void}}[]>([])
   const store = new PreferenceStore(api)
@@ -65,6 +71,19 @@
   // its own copy of this when it opens.
   let current = $state.raw<Loaded>(unloaded)
   const prefs = $derived(current.value)
+  // The shortcuts of a single key (WCAG 2.1.4). Until the member's choice is known they do nothing.
+  const letters = $derived(current !== unloaded && prefs.keyboardShortcuts)
+  let prefsFailed = $state(false)
+  // Read again when the member comes back to this tab: they may have changed the settings in another one.
+  // Answers can overtake each other: an older one never replaces what is known already.
+  function newest(answer: Loaded) { return current = current === unloaded || answer.revision > current.revision ? answer : current }
+  async function refreshPreferences() {
+    try {
+      newest(await store.load())
+      prefsFailed = false
+    } catch (error) { prefsFailed = current === unloaded; throw error }
+  }
+  function visible() { if (document.visibilityState === 'visible') void refreshPreferences().catch(() => undefined) }
   // The effective new-mail notifications: the member's choice, or what the organization or the server set.
   const notify = $derived(current.notifications)
   let filters = $state<Filters>({q: '', from: '', to: '', after: '', before: '', attachment: false, unread: false, account: '', label: ''})
@@ -197,6 +216,7 @@
   async function refreshAll() {
     try {
       await refreshAccounts()
+      if (current === unloaded) void refreshPreferences().catch(() => undefined)
       await Promise.all([refreshList(), refreshOutbox(), view.kind === 'drafts' ? refreshDrafts() : Promise.resolve()])
       loadError = ''
     } catch (e) { refused(e) }
@@ -208,8 +228,18 @@
   function orTell(work: Promise<unknown>, text: string) {
     return work.catch(e => { refused(e); if (failure(e).status !== 403) notice(explain(e, text)) })
   }
-  function check(ids: string[]) {
-    return orTell(Promise.all(ids.map(id => api.send('POST', `/accounts/sync?id=${id}`))).then(refreshAll), 'Mail could not check for new messages. Try again.')
+  /** Each mailbox is checked by itself. Only those that failed are named; a failed refresh is left to the next poll. */
+  async function check(ids: string[]) {
+    const results = await Promise.allSettled(ids.map(id => api.send('POST', `/accounts/sync?id=${id}`)))
+    const failed = ids.flatMap((id, i) => { const result = results[i]; return result.status === 'rejected' ? [{email: accountById.get(id)?.email, reason: result.reason}] : [] })
+    await refreshAll()
+    // Access to Mail itself has ended: the refresh has said so.
+    if (!failed.length || (loadError && failed.some(f => failure(f.reason).status === 403))) return
+    if (failed.length < ids.length) notice(`Mail could not check ${failed.map(f => f.email).join(', ')} for new messages. Try again.`)
+    else {
+      const text = 'Mail could not check for new messages. Try again.', reason = failed[0].reason
+      notice(failure(reason).status === 403 ? text : explain(reason, text))
+    }
   }
 
   onMount(() => {
@@ -221,7 +251,7 @@
     void (async () => {
       try {
         await (initialAccounts = refreshAccounts())
-        await Promise.all([refreshOutbox(), refreshDrafts(), store.load().then(value => current = value)])
+        await Promise.all([refreshOutbox(), refreshDrafts(), refreshPreferences()])
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
@@ -364,7 +394,18 @@
   }
 
   // ---- Compose ----
-  async function compose(options: {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string} = {}) {
+  type Start = {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string}
+  // While the message window is on its way, what the member types is meant for it and not for the messages.
+  let starting = $state(false)
+  let slow = $state(false)
+  async function compose(options: Start = {}) {
+    if (starting) return
+    starting = true
+    // Said only if it takes a moment.
+    const timer = setTimeout(() => slow = true, 400)
+    try { await start(options) } finally { clearTimeout(timer); starting = slow = false }
+  }
+  async function start(options: Start) {
     // Before the account list arrives, "no accounts" is unknown: wait rather than offer to connect a mailbox.
     if (!loaded) await initialAccounts?.catch(() => undefined)
     const writable = accounts.filter(a => a.access !== 'read' && a.send !== false)
@@ -438,7 +479,7 @@
           changedDrafts = [...changedDrafts, submission.id]
         }
       }
-      await refreshOutbox()
+      await quietly(refreshOutbox())
     } catch (e) { notice(explain(e)) }
   }
 
@@ -454,8 +495,8 @@
     } else if (current.kind === 'snooze') {
       const until = new Date(dialogValue)
       if (!isNaN(until.getTime())) {
-        await flags(current.ids, {snoozeUntil: until.toISOString()}, `Snoozed until ${longDate(until.toISOString())}.`)
-        if (view.kind === 'unified' && view.name === 'inbox' || currentFolder?.role === 'inbox') removeFromList(current.ids)
+        const snoozed = await flags(current.ids, {snoozeUntil: until.toISOString()}, `Snoozed until ${longDate(until.toISOString())}.`)
+        if (snoozed && (view.kind === 'unified' && view.name === 'inbox' || currentFolder?.role === 'inbox')) removeFromList(current.ids)
       }
     } else if (current.kind === 'label') {
       const label = dialogValue.trim()
@@ -469,7 +510,7 @@
           if (view.kind === 'folder' && view.folder === current.folder.id) await select({kind: 'unified', name: 'inbox'})
         }
         notice(current.mode === 'create' ? 'Folder created.' : current.mode === 'rename' ? 'Folder renamed.' : 'Folder deleted.')
-        await refreshAccounts()
+        await quietly(refreshAccounts())
       } catch (e) { notice(explain(e, 'The folder could not be changed.')) }
     } else if (current.kind === 'confirm-delete') {
       await destroy(current.ids)
@@ -517,15 +558,17 @@
   }
 
   // ---- Keyboard ----
-  let goPrefix = false
+  let goPrefix = $state(false)
   function shortcuts(event: KeyboardEvent) {
     const target = event.target as HTMLElement
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
     if (target.closest('input, textarea, select, [contenteditable=true], .mail-compose')) return
     // A dialog, the Files picker and the settings lie over the messages. A key pressed there must not change what is below.
     const key = event.key
+    if (starting || (!letters && key.length === 1)) return
     if (sheet && !target.closest('.mail-list-pane')) return
-    if (key === 'Escape' ? !dialog && document.querySelector('[aria-modal=true]') : target.closest('[role=dialog], [role=alertdialog]') || document.querySelector('[aria-modal=true]')) return
+    const over = document.querySelector('[aria-modal=true], dialog[open]')
+    if (key === 'Escape' ? !dialog && over : over || target.closest('dialog, [role=dialog], [role=alertdialog]')) return
     const shown = sheet ? undefined : opened
     const ids = selection.size ? selectedIds : shown ? [shown.id] : active ? [active] : []
     if (goPrefix) {
@@ -580,8 +623,11 @@
   // `baseline` is what the settings form was loaded with, document and revision. A conflict brings the latest stored
   // preferences with it. Any other failure changes nothing here or in the form.
   async function updatePrefs(next: Preferences, baseline: Loaded) {
-    try { return current = await store.save(next, baseline) }
-    catch (error) { if (error instanceof PreferenceConflict) current = error.latest; throw error }
+    try {
+      const saved = await store.save(next, baseline), stored = newest(saved)
+      return {stored, overtaken: stored.revision > saved.revision}
+    }
+    catch (error) { if (error instanceof PreferenceConflict) newest(error.latest); throw error }
   }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
   function statusText(account: Account) {
@@ -596,6 +642,7 @@
 </script>
 
 <svelte:window onkeydown={shortcuts} />
+<svelte:document onvisibilitychange={visible} />
 
 <div class="mail-app" bind:this={root} class:reading={!!opened} class:nav-open={navOpen} style:--mail-list-width={`${listWidth}px`}>
   <nav class="mail-nav" aria-label="Mailboxes">
@@ -772,7 +819,7 @@
       {/if}
       <MessageList {items} active={active} {selection} hasMore={!!cursor} loading={listLoading} showAccount={accounts.length > 1 && view.kind !== 'folder'}
         {accountLabel} emptyText={view.kind === 'search' ? 'No messages match this search.' : accounts.some(a => a.syncPending) ? 'Checking for mail…' : 'No messages here.'}
-        onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
+        letters={letters && !goPrefix} waiting={starting} onopen={open} onloadmore={() => loadList(false)} ontoggle={toggle} onrange={range} onactive={id => active = id}
         onstar={item => action(item.flagged ? 'unstar' : 'star', [item.id])} />
     {/if}
   </section>
@@ -793,12 +840,12 @@
       {/key}
     {:else if sheet?.kind === 'settings'}
       {#key sheet.entry}
-        <Settings {api} {accounts} {folders} {current} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
+        <Settings {api} {accounts} {folders} {current} failed={prefsFailed} onretry={refreshPreferences} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />
       {/key}
     {:else if opened}
       {#key opened.id}
         <Reader {api} {context} {filesBound} canSend={id => accountById.get(id)?.send !== false} seed={opened}
-          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} markRead={prefs.markRead}
+          canBlock={id => accountById.get(id)?.access === 'owner'} {blocked} current={active === opened.id} onentry={entry => sheet = {kind: 'settings', entry}} {letters} markRead={prefs.markRead}
           onreply={(mode, id) => compose({mode, source: id})}
           onaction={action} onread={ids => { items = items.map(i => ids.includes(i.id) ? {...i, seen: true} : i); void quietly(refreshAccounts()) }}
           onback={() => opened = undefined} onmailto={address => compose({to: [{address}]})} onnotice={text => notice(text)} />
@@ -807,7 +854,7 @@
       <div class="mail-reader-empty">
         <Icon name="open" size={44} />
         <p>{selection.size ? `${selection.size} selected` : 'Select a message to read it.'}</p>
-        <p class="mail-muted">Press <kbd>?</kbd> for keyboard shortcuts.</p>
+        {#if letters}<p class="mail-muted">Press <kbd>?</kbd> for keyboard shortcuts.</p>{/if}
       </div>
     {/if}
   </section>
@@ -865,10 +912,14 @@
             Sending again could deliver a duplicate.</p>
         {:else if dialog.kind === 'help'}
           <h2 id="mail-dialog-title">Keyboard shortcuts</h2>
+          {#if prefsFailed}<p role="status">Your settings could not be loaded. Until they are, shortcuts of a single key do nothing.</p>
+          {:else if current === unloaded}<p role="status">Your settings are still loading. Until then, shortcuts of a single key do nothing.</p>
+          {:else if !letters}<p>Shortcuts of a single key are off. You can turn them on in Mail settings.</p>{/if}
           <dl class="mail-shortcuts">
-            {#each [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['Enter', 'Open'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
+            {#each [...letters ? [['c', 'New message'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to Trash'],
               ['s', 'Star'], ['u', 'Mark unread'], ['Shift+I', 'Mark read'], ['r', 'Reply'], ['a', 'Reply all'], ['f', 'Forward'], ['v', 'Move'],
-              ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
+              ['b', 'Snooze'], ['l', 'Label'], ['g then i', 'Go to Inbox'], ['g then o', 'Go to Outbox']] : [],
+              ['↑ / ↓', 'Previous / next message'], ['Enter', 'Open'], ['Space', 'Select'], ['Delete', 'Move to Trash'], ['Ctrl+Enter', 'Send'], ['Esc', 'Close']] as [key, text] (key)}
               <dt><kbd>{key}</kbd></dt><dd>{text}</dd>
             {/each}
           </dl>
@@ -889,6 +940,7 @@
   {/if}
 
   <div class="mail-toasts" aria-live="polite">
+    {#if slow}<div class="mail-toast">Opening the message…</div>{/if}
     {#each notices as item (item.id)}
       <div class="mail-toast">{item.text}
         {#if item.action}<button type="button" class="mail-link-button" onclick={() => { item.action?.run(); notices = notices.filter(n => n.id !== item.id) }}>{item.action.label}</button>{/if}

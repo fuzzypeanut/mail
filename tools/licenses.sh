@@ -8,7 +8,19 @@ python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/cargo-home"
-docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -v "$work/cargo-home:/cargo" -v "$PWD:/src:ro" \
-    -w /src "$rust" cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-musl >"$work/cargo.json"
+# Cargo waits without end when a fetch from GitHub stalls. Normally this takes seconds. The limit runs in the container,
+# so that nothing is left running after it.
+metadata() {
+    docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -v "$work/cargo-home:/cargo" -v "$PWD:/src:ro" \
+        -w /src "$rust" timeout --kill-after=10 180 \
+        cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-musl >"$work/cargo.json"
+}
+metadata || {
+    status=$?
+    # 124 and 137: the time limit. Any other failure would only repeat itself.
+    [[ $status == 124 || $status == 137 ]] || exit "$status"
+    echo 'Fetching crate metadata stalled for 3 minutes. Trying once more.' >&2
+    metadata
+}
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/src" -v "$work:/work:ro" "$python" \
     python -B /src/tools/licenses.py /work/cargo.json

@@ -8,10 +8,11 @@
 //! keep downloaded content (rule limit) and new-mail notifications (rule override, with a lock). The personal choice of
 //! the last two stays where it always was: an account's retention period and the member's preferences.
 //!
-//! The personal route serves the settings that a generic editor can handle: blocked senders, and four values of the
-//! member's preferences document (notifications, mark as read, next message after an action, undo time). Those four are
+//! The personal route serves the settings that a generic editor can handle: blocked senders, and five values of the
+//! member's preferences document (notifications, mark as read, next message after an action, undo time, keyboard
+//! shortcuts). Those five are
 //! stored only in that document (`preferences::Own`); this route and the preferences route read and write the same row.
-//! The personal settings have one revision, which a change of any of the five advances, through either route. The
+//! The personal settings have one revision, which a change of any of the six advances, through either route. The
 //! document has its own revision, which any change of the document advances, through either route. So a stale write is
 //! refused on both. Settings that are private, a reference or kept for each account are not served here.
 
@@ -36,10 +37,11 @@ pub const DOMAINS: &str = "org.fuzzypeanut.mail.domains";
 pub const RETENTION: &str = "org.fuzzypeanut.mail.retention-days";
 /// New-mail notifications: all three levels, type boolean, rule override.
 pub const NOTIFICATIONS: &str = "org.fuzzypeanut.mail.notifications";
-/// Personal only, type boolean, boolean and number: values of the member's preferences document.
+/// Personal only, type boolean, boolean, number and boolean: values of the member's preferences document.
 pub const MARK_READ: &str = "org.fuzzypeanut.mail.mark-read";
 pub const ADVANCE: &str = "org.fuzzypeanut.mail.advance-after-action";
 pub const UNDO: &str = "org.fuzzypeanut.mail.undo-seconds";
+pub const SHORTCUTS: &str = "org.fuzzypeanut.mail.keyboard-shortcuts";
 /// Personal only and references to the member's own records, which are edited through Mail's API: the default account
 /// (type text, an account ID) and, for each account, its rules in their order (type list, rule IDs).
 pub const DEFAULT_ACCOUNT: &str = "org.fuzzypeanut.mail.default-account";
@@ -71,6 +73,7 @@ fn snapshot(revision: i64, blocked: Option<Vec<String>>, own: Own) -> Value {
     if let Some(value) = own.mark_read { values.insert(MARK_READ.into(), json!(value)); }
     if let Some(value) = own.advance_after_action { values.insert(ADVANCE.into(), json!(value)); }
     if let Some(value) = own.undo_seconds { values.insert(UNDO.into(), json!(value)); }
+    if let Some(value) = own.keyboard_shortcuts { values.insert(SHORTCUTS.into(), json!(value)); }
     json!({"revision": revision, "values": values})
 }
 
@@ -158,7 +161,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     // A personal write never needs a confirmation: only a higher level's conflicting limit does.
     if !(0..=MAX_REVISION).contains(&input.revision) || input.confirmation.is_some() || input.values.is_empty() { return Err(INVALID) }
-    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo) = (None, None, None, None, None);
+    let (mut blocked, mut notifications, mut mark_read, mut advance, mut undo, mut shortcuts) = (None, None, None, None, None, None);
     for (setting, value) in &input.values {
         match setting.as_str() {
             BLOCKED_SENDERS => blocked = Some(blocked_senders(value).ok_or(INVALID)?),
@@ -166,6 +169,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
             MARK_READ => mark_read = Some(flag(value).ok_or(INVALID)?),
             ADVANCE => advance = Some(flag(value).ok_or(INVALID)?),
             UNDO => undo = Some(seconds(value).ok_or(INVALID)?),
+            SHORTCUTS => shortcuts = Some(flag(value).ok_or(INVALID)?),
             // Not served here: a setting of the levels above only, one kept for each account (days to keep content,
             // rules), a reference (default account) or a private one (signatures, templates), and anything unknown.
             _ => return Err(INVALID),
@@ -205,7 +209,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     }
     sqlx::query("UPDATE personal_setting SET revision=$3, blocked_senders_set=coalesce($4, blocked_senders_set) WHERE organization=$1 AND actor=$2")
         .bind(&who.organization).bind(who.id).bind(next).bind(blocked.as_ref().map(Option::is_some)).execute(&mut *tx).await?;
-    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() {
+    if notifications.is_some() || mark_read.is_some() || advance.is_some() || undo.is_some() || shortcuts.is_some() {
         if notifications.is_some() {
             // Both levels stay as they are until this write is complete: a lock can't appear beside it.
             let (server, own) = held(&mut tx, &who.organization).await?;
@@ -216,6 +220,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
         if let Some(value) = mark_read { own.mark_read = value }
         if let Some(value) = advance { own.advance_after_action = value }
         if let Some(value) = undo { own.undo_seconds = value }
+        if let Some(value) = shortcuts { own.keyboard_shortcuts = value }
         preferences::set_own(&mut tx, &who.organization, who.id, own).await?;
     }
     let response = personal_snapshot(&mut tx, &who.organization, who.id).await?;
@@ -597,6 +602,7 @@ fn resolve(server: &Stored, organization: &Stored, member: &Member) -> Map<Strin
     values.insert(MARK_READ.into(), single(member.own.mark_read.map(Value::from)));
     values.insert(ADVANCE.into(), single(member.own.advance_after_action.map(Value::from)));
     values.insert(UNDO.into(), single(member.own.undo_seconds.map(Value::from)));
+    values.insert(SHORTCUTS.into(), single(member.own.keyboard_shortcuts.map(Value::from)));
     // References to the member's own records: which account, and for each account which rules in which order. The
     // records themselves are read through Mail's API by those who have access to them.
     values.insert(DEFAULT_ACCOUNT.into(), single(member.default_account.map(|id| json!(id.to_string()))));
@@ -997,14 +1003,15 @@ mod tests {
 
     #[test]
     fn personal_snapshot_and_effective_values_of_the_preferences() {
-        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), notifications: Some(true) };
+        let own = Own { mark_read: Some(false), advance_after_action: None, undo_seconds: Some(5), keyboard_shortcuts: Some(false), notifications: Some(true) };
         assert_eq!(snapshot(3, None, Own::default()), json!({"revision": 3, "values": {}}));
         assert_eq!(snapshot(4, Some(vec!["a@b.test".into()]), own), json!({"revision": 4, "values": {BLOCKED_SENDERS: ["a@b.test"],
-            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5}}));
+            NOTIFICATIONS: {"value": true, "locked": false}, MARK_READ: false, UNDO: 5, SHORTCUTS: false}}));
         let values = resolve(&Stored::default(), &Stored::default(), &Member { own, notifications: own.notifications, ..Member::default() });
         assert_eq!(values[MARK_READ], json!({"value": false, "source": "personal"}));
         assert_eq!(values[ADVANCE], json!(null));
         assert_eq!(values[UNDO], json!({"value": 5, "source": "personal"}));
+        assert_eq!(values[SHORTCUTS], json!({"value": false, "source": "personal"}));
         assert_eq!(values[NOTIFICATIONS]["source"], json!("personal"));
     }
 
@@ -1126,7 +1133,7 @@ mod tests {
         let values = diagnosed(&Stored::default(), &Stored::default(), &who);
         assert_eq!(values[SIGNATURES], json!({"private": true, "set": true}));
         assert_eq!(values[TEMPLATES], json!({"private": true, "set": false}));
-        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
+        assert_eq!(values.keys().map(String::as_str).collect::<Vec<_>>(), [ADVANCE, BLOCKED_SENDERS, DEFAULT_ACCOUNT, DOMAINS, SHORTCUTS, MARK_READ, NOTIFICATIONS, RETENTION, RULES, SIGNATURES, TEMPLATES, UNDO]);
         // A reference is a value of the declared type with its source, and rules are listed for each account.
         who.default_account = Some(Uuid::nil());
         who.rules.insert(Uuid::nil(), vec!["rule-1".into(), "rule-2".into()]);

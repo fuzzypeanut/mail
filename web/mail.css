@@ -152,7 +152,7 @@
 .mail-reader-bar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: .1rem; padding: .45rem 0; background: var(--canvas);
   border-bottom: 1px solid var(--divider); }
 .mail-reader-subject { margin: 1rem .25rem .75rem; font-size: 1.35rem; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
-.mail-reader-subject:focus { outline: none; }
+.mail-reader-subject:focus, .mail-sheet-head h2:focus { outline: none; }
 .mail-message { background: var(--surface); border: 1px solid var(--divider); border-radius: calc(var(--radius) * 1.5); margin-bottom: .6rem; overflow: hidden; }
 .mail-message-head { display: flex; align-items: center; gap: .65rem; width: 100%; padding: .65rem .85rem; border: 0; background: none; color: var(--text);
   text-align: start; cursor: pointer; }
