@@ -169,9 +169,13 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
         WHERE id=$1 AND organization=$2 AND actor=$3 AND status IN ('queued','scheduled') AND (lease_until IS NULL OR lease_until < clock_timestamp())
         RETURNING draft_id").bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
     let Some(row) = row else {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM submission WHERE id=$1 AND organization=$2 AND actor=$3)")
-            .bind(target.id).bind(&who.organization).bind(who.id).fetch_one(&mut *tx).await?;
-        return Err(if exists { Fault(StatusCode::CONFLICT, "ALREADY_SENDING", "This message is already being sent and can no longer be cancelled.") } else { MISSING });
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM submission WHERE id=$1 AND organization=$2 AND actor=$3")
+            .bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
+        return Err(match status.as_deref() {
+            None => MISSING,
+            Some("failed") => Fault(StatusCode::CONFLICT, "NOT_SENT", "This message was not sent. Its draft is open again."),
+            Some(_) => Fault(StatusCode::CONFLICT, "ALREADY_SENDING", "This message is already being sent and can no longer be cancelled."),
+        });
     };
     if let Some(draft) = row.get::<Option<Uuid>,_>(0) {
         sqlx::query("UPDATE draft SET state='editing', revision=revision+1, updated_at=clock_timestamp() WHERE id=$1").bind(draft).execute(&mut *tx).await?;
@@ -305,6 +309,10 @@ fn evidence() -> String {
 struct Job { id: Uuid, claim: Uuid, organization: String, actor: Uuid, account_id: Uuid, draft_id: Option<Uuid>,
     envelope_from: String, envelope_to: Vec<String>, attempts: i32 }
 
+impl Job {
+    fn sender(&self) -> Actor { Actor { organization: self.organization.clone(), id: self.actor, groups: Vec::new() } }
+}
+
 const JOB: &str = "id,claim,organization,actor,account_id,draft_id,envelope_from,envelope_to,attempts";
 
 /// Fail due submissions whose sender may no longer send from the account, before any connection is made. Waiting for
@@ -326,16 +334,33 @@ pub async fn refuse_late(app: &App, of: Option<(&str, &[Uuid])>) -> Result<(), s
     Ok(())
 }
 
-/// Fail up to 50 due submissions `s` on `account` that meet a condition, with their drafts reopened, and say how many.
+/// SQL: no message that `refuse_late` returns to its sender is left for the denied member `x`. A claim that ends without an
+/// outcome puts its message back in the queue, so one that is claimed counts too, unless its body has begun.
+pub const NONE_LATE: &str = "NOT EXISTS (SELECT FROM submission s JOIN account ON account.id=s.account_id
+    WHERE x.denied_at IS NOT NULL AND s.organization=x.organization AND x.actor IN (s.actor, account.actor)
+      AND (s.status IN ('queued','scheduled') OR (s.status='sending' AND s.phase <> 'data'))
+      AND greatest(x.denied_at, s.not_before) < clock_timestamp() - interval '24 hours')";
+
+/// Fail up to 50 due submissions `s` on `account` that meet a condition, with their drafts reopened, and say how many. Each
+/// is one transaction: whatever interrupts this leaves the others as they were, and nobody sees a message on its way.
 async fn fail(app: &App, condition: &str, code: &str, of: Option<(&str, &[Uuid])>) -> Result<usize, sqlx::Error> {
-    let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', claim=gen_random_uuid(), lease_until=clock_timestamp()+interval '1 minute'
-        WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
-            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {condition}
-              AND ($1::text IS NULL OR (s.organization=$1 AND (s.actor=ANY($2) OR account.actor=ANY($2))))
-            ORDER BY s.not_before LIMIT 50 FOR UPDATE OF s SKIP LOCKED)
-        RETURNING {JOB}")).bind(of.map(|(organization, _)| organization)).bind(of.map(|(_, actors)| actors)).fetch_all(&app.db).await?;
-    for job in &jobs { settle(app, job, "failed", Some(code), None).await?; }
-    Ok(jobs.len())
+    let due = format!("FROM submission s JOIN account ON account.id=s.account_id
+        WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {condition}");
+    let found: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!("SELECT s.id, s.draft_id {due}
+          AND ($1::text IS NULL OR (s.organization=$1 AND (s.actor=ANY($2) OR account.actor=ANY($2)))) ORDER BY s.not_before LIMIT 50"))
+        .bind(of.map(|(organization, _)| organization)).bind(of.map(|(_, actors)| actors)).fetch_all(&app.db).await?;
+    let mut failed = 0;
+    for (id, draft) in found {
+        let mut tx = app.db.begin().await?;
+        // The draft before the submission, in the order `send` uses. `cancel` has the other order, so a locked message is left
+        // for the next pass.
+        if let Some(draft) = draft { sqlx::query("SELECT FROM draft WHERE id=$1 FOR UPDATE").bind(draft).execute(&mut *tx).await?; }
+        let job: Option<Job> = sqlx::query_as(&format!("UPDATE submission SET claim=gen_random_uuid()
+            WHERE id IN (SELECT s.id {due} AND s.id=$1 FOR UPDATE OF s SKIP LOCKED) RETURNING {JOB}")).bind(id).fetch_optional(&mut *tx).await?;
+        let Some(job) = job else { continue };
+        if record(&mut tx, &job, "failed", Some(code), None).await? { tx.commit().await?; failed += 1 }
+    }
+    Ok(failed)
 }
 
 /// Recover expired claims and claim up to `free` due submissions.
@@ -402,6 +427,14 @@ pub async fn hold<F: Future<Output = Result<bool, sqlx::Error>>>(period: Duratio
 async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<(), sqlx::Error> {
     // Everything here is undone when the claim turns out to be lost.
     let mut tx = app.db.begin().await?;
+    if !record(&mut tx, job, status, code, retry_in).await? { return tx.rollback().await }
+    tx.commit().await?;
+    if status != "failed" { let _ = audit(&app.db, &job.sender(), "submission.outcome", Some(job.id), status).await; }
+    Ok(())
+}
+
+/// The part of `settle` that is one transaction. False when the claim has been lost: then the caller must undo it.
+async fn record(tx: &mut sqlx::PgConnection, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<bool, sqlx::Error> {
     let mut reopened: Option<i64> = None;
     if let Some(draft) = job.draft_id {
         match status {
@@ -415,13 +448,10 @@ async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in
     let settled = sqlx::query(&format!("UPDATE submission SET status=$2, error_code=$3, phase='none', updated_at=clock_timestamp(), draft_revision=$5,
         not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END, {RECONCILE_RESET} WHERE id=$1 AND claim=$6"))
         .bind(job.id).bind(status).bind(code).bind(retry_in).bind(reopened).bind(job.claim).execute(&mut *tx).await?;
-    if settled.rows_affected() == 0 { return tx.rollback().await }
-    let who = Actor { organization: job.organization.clone(), id: job.actor, groups: Vec::new() };
+    if settled.rows_affected() == 0 { return Ok(false) }
     // A failure is recorded together with its audit entry. Nothing may undo the record of a message that was sent.
-    if status == "failed" { audit(&mut *tx, &who, "submission.outcome", Some(job.id), status).await.map_err(|_| sqlx::Error::RowNotFound)?; }
-    tx.commit().await?;
-    if status != "failed" { let _ = audit(&app.db, &who, "submission.outcome", Some(job.id), status).await; }
-    Ok(())
+    if status == "failed" { audit(&mut *tx, &job.sender(), "submission.outcome", Some(job.id), status).await.map_err(|_| sqlx::Error::RowNotFound)?; }
+    Ok(true)
 }
 
 async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {

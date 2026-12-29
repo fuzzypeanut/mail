@@ -277,7 +277,8 @@ run_phase background_late_choice
 echo 'PASS after a day without access a message is not sent late but returned to the member, who can send it once; a shorter wait ends with sending'
 
 # The same when access returned while Mail was down: the member's own request, the first thing that Mail hears, does not make
-# the messages leave after all, however many there are.
+# the messages leave after all, however many there are. Two more are claimed, as Mail leaves them when it stops while it returns
+# or delivers them. Until these claims have ended the denial stays, because without it both would leave late.
 access_policy grant
 denied 'Mail stops'
 docker stop -t 5 "$project-mail" "$project-replica" >/dev/null
@@ -285,16 +286,23 @@ as_owner <<SQL
 INSERT INTO submission SELECT (jsonb_populate_record(s, jsonb_build_object('id', gen_random_uuid(), 'draft_id', NULL, 'message_id', 'late-' || n || '@access.example.test',
     'subject', 'Access many', 'status', 'queued', 'phase', 'none', 'claim', NULL, 'lease_until', NULL, 'attempts', 0, 'error_code', NULL,
     'not_before', clock_timestamp() - interval '25 hours'))).* FROM submission s, generate_series(1, 120) n WHERE s.subject='Access almost';
+UPDATE submission SET subject='Access left', status='sending', phase=left_as.phase, claim=gen_random_uuid(), lease_until=clock_timestamp() + interval '10 minutes'
+    FROM (VALUES ('late-1@access.example.test', 'none'), ('late-2@access.example.test', 'connecting')) left_as(message_id, phase) WHERE submission.message_id=left_as.message_id;
 UPDATE actor_access SET denied_at=denied_at - interval '30 hours', checked_at=checked_at - interval '1 hour' WHERE actor='$alice';
 SQL
 access_policy current
 docker start "$project-mail" "$project-replica" >/dev/null
 run_phase background_late_many
 for _ in $(seq 1 60); do [ "$(sql "SELECT count(*) FROM submission WHERE subject='Access many' AND status IN ('queued','scheduled','sending')")" != 0 ] || break; sleep .5; done
-expect 'messages that waited for more than a day while Mail was down' "$(sql "SELECT status, error_code, attempts, count(*) FROM submission WHERE subject='Access many' GROUP BY 1, 2, 3")" 'failed|ACCESS_PAUSED|0|120'
-expect 'the denial after the first request' "$(member 'denied_at IS NULL')" t
-sql "DELETE FROM submission WHERE subject='Access many'"
-echo 'PASS 120 messages that waited for more than a day were returned to the member, although access came back while Mail was down'
+expect 'messages that waited for more than a day while Mail was down' "$(sql "SELECT status, error_code, attempts, count(*) FROM submission WHERE subject='Access many' GROUP BY 1, 2, 3")" 'failed|ACCESS_PAUSED|0|118'
+expect 'the denial while two late messages are claimed' "$(member "denied_at IS NOT NULL, authorized_at > clock_timestamp() - interval '5 minutes'")" 't|t'
+expect 'the two claimed messages' "$(sql "SELECT count(*) FROM submission WHERE subject='Access left' AND status='sending'")" 2
+sql "UPDATE submission SET lease_until=clock_timestamp() WHERE subject='Access left'"
+for _ in $(seq 1 60); do [ "$(member 'denied_at IS NULL')" != t ] || break; sleep .5; done
+expect 'the denial after the last late message' "$(member 'denied_at IS NULL')" t
+expect 'the two messages whose claims ended' "$(sql "SELECT status, error_code, count(*) FROM submission WHERE subject='Access left' GROUP BY 1, 2")" 'failed|ACCESS_PAUSED|2'
+sql "DELETE FROM submission WHERE subject IN ('Access many', 'Access left')"
+echo 'PASS 120 messages that waited for more than a day were returned to the member, although access came back while Mail was down and two of them were still claimed'
 
 # R-6: nobody looks for a Sent copy while access is withdrawn. After more than a week the search starts anew, and one failed
 # connection does not end it or delete the content. This mailbox is the one whose Sent copies Mail stores itself.

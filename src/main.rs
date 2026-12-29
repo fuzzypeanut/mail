@@ -63,6 +63,7 @@ pub struct App {
     readiness: Arc<Ed25519KeyPair>,
     access: background::Platform,
     paused: background::Paused,
+    returning: background::Returning,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
     pub sync_slots: Arc<tokio::sync::Semaphore>,
@@ -153,7 +154,7 @@ pub fn route_resource(organization: &str) -> ResourceReference {
     }
 }
 
-pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+pub async fn actor(app: &Arc<App>, headers: &HeaderMap) -> Result<Actor, Fault> {
     let token = bearer(headers)?;
     let claims = claimed(token)?;
     let resource = route_resource(&claims.organization_id);
@@ -166,14 +167,14 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
             let known: Option<(bool, bool)> = sqlx::query_as("SELECT denied_at IS NOT NULL OR authorized_at <= clock_timestamp() - interval '30 days',
                     authorized_at < clock_timestamp() - interval '1 minute' FROM actor_access WHERE organization=$1 AND actor=$2")
                 .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
-            if let Some((true, _)) = known {
-                // The member's own request goes on in any case. Until this succeeds, the background work waits.
-                if let Err(error) = background::returned(app, &who.organization, &[who.id], 0.0).await { eprintln!("mail background access: access that returned was not recorded: {error}") }
-            }
-            if known.is_none_or(|(returned, old)| returned || old) {
-                sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
-                    ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at")
-                    .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+            match known {
+                Some((true, _)) => background::requested(app, &who.organization, who.id).await,
+                Some((false, false)) => {}
+                _ => {
+                    sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
+                        ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at")
+                        .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+                }
             }
             Ok(who)
         }
@@ -357,7 +358,7 @@ async fn main() -> Result<()> {
     let readiness_key = Arc::new(readiness_key);
     let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), policy, sealer,
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), returning: Default::default(), policy, sealer,
         sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());

@@ -4,7 +4,7 @@
 //! its explicit "no" is recorded as a denial. Without an answer Mail stops too, but records nothing about the member.
 //! Nothing is lost in either case: accounts, the cache and waiting messages stay for when access returns.
 
-use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap, HashMap, HashSet}, sync::{Arc, MutexGuard, PoisonError}, time::Duration};
 use ring::signature::Ed25519KeyPair;
 use fuzzypeanut_sdk::{Access, ApplicationAccess, Client, application_access::{Health, Route}};
 use serde_json::{Value, json};
@@ -94,27 +94,61 @@ pub async fn admit(app: &App, due: &str) -> Result<Members, sqlx::Error> {
             let back: Vec<Uuid> = sqlx::query_scalar("SELECT actor FROM actor_access WHERE organization=$1 AND actor=ANY($2)
                     AND denied_at IS NOT NULL AND greatest(denied_at, checked_at) < clock_timestamp() - interval '5 seconds'")
                 .bind(&organization).bind(&allowed).fetch_all(&app.db).await?;
-            if !back.is_empty() { returned(app, &organization, &back, 5.0).await? }
+            if !back.is_empty() { returned(app, &organization, &back, false).await? }
             for actor in allowed { admitted.organizations.push(organization.clone()); admitted.actors.push(actor) }
         }
     }
     Ok(admitted)
 }
 
-/// These members may use Mail again, after a denial that is at least `seconds` old or after 30 days without a request.
+/// These members may use Mail again: the platform allowed them after a denial, or allowed a request of their own
+/// (`requested`), which may also be the first in 30 days.
 ///
 /// First every message that waited for too long meanwhile goes back to its sender (`send::refuse_late`): once the denial is
-/// forgotten nothing tells them from messages that are merely due. Then the denial ends, and with it, in one statement, the
-/// time during which nobody looked for the Sent copies: that search starts anew, as if the messages had just been sent.
-pub async fn returned(app: &App, organization: &str, actors: &[Uuid], seconds: f64) -> Result<(), sqlx::Error> {
+/// forgotten nothing tells them from messages that are merely due. So the denial ends only when none is left. If one is, it
+/// stays, and the workers try again. With it ends, in one statement, the time during which nobody looked for the Sent copies:
+/// that search starts anew, as if the messages had just been sent.
+async fn returned(app: &App, organization: &str, actors: &[Uuid], requested: bool) -> Result<(), sqlx::Error> {
+    if requested {
+        // The workers ask about members with a recent request only. While the denial stands, this alone allows no work.
+        sqlx::query("UPDATE actor_access SET authorized_at=clock_timestamp() WHERE organization=$1 AND actor=ANY($2) AND denied_at IS NOT NULL")
+            .bind(organization).bind(actors).execute(&app.db).await?;
+    }
     crate::send::refuse_late(app, Some((organization, actors))).await?;
-    sqlx::query("WITH back AS (UPDATE actor_access SET denied_at=NULL WHERE organization=$1 AND actor=ANY($2)
-            AND (denied_at IS NULL OR greatest(denied_at, checked_at) <= clock_timestamp() - make_interval(secs => $3)) RETURNING actor)
+    // Without a request, a denial from the last seconds may be newer than the answer and stays.
+    sqlx::query(&format!("WITH back AS (UPDATE actor_access x SET denied_at=NULL, authorized_at=CASE WHEN $3 THEN clock_timestamp() ELSE x.authorized_at END
+            WHERE x.organization=$1 AND x.actor=ANY($2) AND {} AND ($3 OR greatest(x.denied_at, x.checked_at) < clock_timestamp() - interval '5 seconds')
+            RETURNING x.actor)
         UPDATE submission s SET reconcile_since=clock_timestamp(), reconcile_next=clock_timestamp(), reconcile_failures=0
         FROM account a WHERE a.id=s.account_id AND a.organization=$1 AND a.actor IN (SELECT actor FROM back)
-            AND s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')")
-        .bind(organization).bind(actors).bind(seconds).execute(&app.db).await?;
+            AND s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')", crate::send::NONE_LATE))
+        .bind(organization).bind(actors).bind(requested).execute(&app.db).await?;
     Ok(())
+}
+
+/// The members whose own request ends a denial just now, in this process.
+#[derive(Default)]
+pub struct Returning(std::sync::Mutex<HashSet<(String, Uuid)>>);
+
+impl Returning {
+    fn members(&self) -> MutexGuard<'_, HashSet<(String, Uuid)>> { self.0.lock().unwrap_or_else(PoisonError::into_inner) }
+}
+
+/// The platform allowed a request of a member whose background work stands still. Their late messages may be thousands, so
+/// this is a task of its own: the request waits for it for 2 seconds at most, and it goes on when the request is dropped.
+pub async fn requested(app: &Arc<App>, organization: &str, actor: Uuid) {
+    let member = (organization.to_owned(), actor);
+    if !app.returning.members().insert(member.clone()) { return }
+    let task = tokio::spawn({
+        let (app, member) = (app.clone(), member.clone());
+        async move {
+            if let Err(error) = returned(&app, &member.0, &[member.1], true).await {
+                eprintln!("mail background access: access that returned was not recorded: {error}");
+            }
+            app.returning.members().remove(&member);
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 }
 
 /// Those of the members who may use Mail now. A denial is recorded, which keeps every replica from claiming their work.
@@ -157,7 +191,7 @@ type Counted = (i64, Option<chrono::DateTime<chrono::Utc>>);
 /// What an administrator needs to notice work that stands still. It names no member and no mailbox. It asks neither the
 /// database nor the platform, because the check whether Mail is alive reads it every few seconds and must not wait.
 pub async fn state(app: &App) -> Value {
-    let counted = *app.paused.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let counted = *app.paused.0.lock().unwrap_or_else(PoisonError::into_inner);
     let platform = app.access.health().await;
     json!({"pausedMembers": counted.map(|(paused, _)| paused), "deniedSince": counted.and_then(|(_, since)| since),
         "unansweredChecks": platform.failures, "lastCheckStatus": platform.status})
@@ -173,7 +207,7 @@ impl Report {
         let counted: Counted = sqlx::query_as(&format!("SELECT count(DISTINCT (account.organization, account.actor)),
                 min(x.denied_at) FROM account LEFT JOIN actor_access x ON x.organization=account.organization AND x.actor=account.actor
             WHERE account.status <> 'disabled' AND NOT {BACKGROUND_AUTHORIZED}")).fetch_one(&app.db).await?;
-        *app.paused.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counted);
+        *app.paused.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(counted);
         let (state, paused) = (state(app).await, counted.0);
         // One failed check passes unnoticed; repeated ones mean that no background work runs in the organization with the
         // most failures. Others may have their answers.
