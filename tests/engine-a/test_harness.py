@@ -718,7 +718,7 @@ class SecondCopy(unittest.TestCase):
              (138.2, SAVED + "fileinto action: stored mail into mailbox 'Junk'")]
     TRANSPORT = [(67.3, "Dec 29 14:39:07 mail postfix/cleanup[3419]: A79BB322196D: message-id=<one@live.test>"),
                  (67.3, "Dec 29 14:39:07 mail postfix/qmgr[3402]: A79BB322196D: from=<probe-personal-2@peer.test>, size=594, nrcpt=1 (queue active)"),
-                 (137.0, "fp-mail-engine-agent: started postfix"),
+                 (70.2, "fp-mail-engine-agent: the lease is over: postfix was stopped"), (137.0, "fp-mail-engine-agent: started postfix"),
                  (138.3, "Dec 29 14:40:18 mail postfix/lmtp[3792]: A79BB322196D: to=<a@mailbox.invalid>, relay=dovecot[192.0.2.5]:2424, dsn=2.0.0, status=sent (250 2.0.0 Saved)"),
                  (138.3, "Dec 29 14:40:18 mail postfix/qmgr[3785]: A79BB322196D: removed")]
 
@@ -732,6 +732,7 @@ class SecondCopy(unittest.TestCase):
         known, said = self.said()
         self.assertTrue(known, said)
         self.assertIn("00:01:07.400 in INBOX under revision 16, 00:02:18.200 in Junk under revision 17; cuts of the transport: 00:01:07.450 to 00:01:07.700", said)
+        self.assertIn("the transport was stopped at the end of its lease: 00:01:10.200; the store was stopped at the end of its lease: not noted", said)
 
     def test_any_other_pattern_is_a_new_finding(self):
         def result(status):
@@ -739,6 +740,8 @@ class SecondCopy(unittest.TestCase):
         for name, changed in {
             "answered": {"transport": result("sent (250 2.0.0 Saved)")},
             "deferred": {"transport": result("deferred (lost connection)")},
+            "no result of the second save": {"transport": [entry for entry in self.TRANSPORT if "lmtp[" not in entry[1] and "removed" not in entry[1]]},
+            "before the case began": {"since": 100.0},
             "not started again": {"transport": [entry for entry in self.TRANSPORT if "started" not in entry[1]]},
             "no cut recorded": {"cuts": ""},
             "another part was cut": {"cuts": "filter 67.45 67.7\n"},

@@ -43,6 +43,8 @@ def explain(store, transport, cuts, case, since):
         if saved and at >= since:
             saves.setdefault(saved[1], []).append((at, saved[2], revision))
     noted = list(lines(transport))
+    stops = {part: [at for at, line in entries if at >= since and re.match(r"fp-mail-engine-agent: the lease is over: \w+ was stopped", line)]
+             for part, entries in (("transport", noted), ("store", list(lines(store))))}
     both = {message: found for message, found in saves.items() if {"INBOX", "Junk"} <= {folder for _, folder, _ in found}}
     said, known = [], len(both) == int(counted[1])
     if not known:
@@ -70,6 +72,7 @@ def explain(store, transport, cuts, case, since):
             wrong.append("no cut of the transport is recorded at the moment of the first save")
         said.append(f"message {message}: saved " + ", ".join(f"{clock(at)} in {folder} under revision {number}" for at, folder, number in found)
                     + "; cuts of the transport: " + (", ".join(f"{clock(began)} to {clock(ended)}" for began, ended in cut) or "none recorded")
+                    + "".join(f"; the {part} was stopped at the end of its lease: " + (", ".join(clock(at) for at in found_at) or "not noted") for part, found_at in stops.items())
                     + "; the transport started again: " + (", ".join(clock(at) for at in restarted) or "no")
                     + "; results noted by the transport: " + (", ".join(clock(at) for at in answers) or "none")
                     + ("; NOT the known cause: " + "; ".join(wrong) if wrong else "; no result of the first save reached the transport's queue before the cut and the end of its lease"))
