@@ -31,8 +31,10 @@ CREATE TABLE first_sync_pause (seconds float8 NOT NULL);
 INSERT INTO first_sync_pause VALUES (24);
 CREATE FUNCTION first_sync_pause() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS 'BEGIN PERFORM pg_sleep(seconds) FROM first_sync_pause; RETURN NEW; END';
 CREATE TRIGGER first_sync_pause BEFORE INSERT ON message FOR EACH ROW WHEN (NEW.subject ~ '^First sync [0-9]*(000|250|500|750)$') EXECUTE FUNCTION first_sync_pause();
-INSERT INTO personal_setting (organization, actor, blocked_senders_set) SELECT 'org-first', '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', true
-    WHERE NOT EXISTS (SELECT FROM personal_setting WHERE organization='org-first' AND actor='46de3c9a-04d8-41ce-a54e-dde67e4dcbac');
+-- What the member's list was before is put back at the end.
+CREATE TABLE first_sync_before AS SELECT * FROM personal_setting WHERE organization='org-first' AND actor='46de3c9a-04d8-41ce-a54e-dde67e4dcbac';
+INSERT INTO personal_setting (organization, actor, blocked_senders_set) VALUES ('org-first', '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', true)
+    ON CONFLICT (organization, actor) DO UPDATE SET blocked_senders_set=true;
 INSERT INTO personal_blocked_sender (organization, actor, position, entry) VALUES ('org-first', '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', 1000, 'pest@blocked.test');
 SQL
 
@@ -96,5 +98,7 @@ DROP TRIGGER first_sync_pause ON message;
 DROP FUNCTION first_sync_pause();
 DROP TABLE first_sync_pause;
 DELETE FROM personal_blocked_sender WHERE entry='pest@blocked.test' AND position=1000;
-DELETE FROM personal_setting s WHERE revision=0 AND NOT EXISTS (SELECT FROM personal_blocked_sender b WHERE b.organization=s.organization AND b.actor=s.actor);
+UPDATE personal_setting s SET blocked_senders_set=b.blocked_senders_set FROM first_sync_before b WHERE s.organization=b.organization AND s.actor=b.actor;
+DELETE FROM personal_setting WHERE organization='org-first' AND actor='46de3c9a-04d8-41ce-a54e-dde67e4dcbac' AND NOT EXISTS (SELECT FROM first_sync_before);
+DROP TABLE first_sync_before;
 SQL
