@@ -28,6 +28,19 @@ cleanup() {
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
+# build ARGUMENTS: docker build, silent unless it fails. Docker without BuildKit makes an untagged image for a FROM scratch
+# stage, and a docker image prune that runs on the machine meanwhile removes it: that failure is named, not retried.
+build() {
+    local output status=0
+    output=$(docker build -q "$@" 2>&1) || status=$?
+    if ((status)); then
+        printf '%s\n' "$output" >&2
+        if [[ "$output" == *'unable to find image'* ]]; then
+            echo 'An image prune running on this machine removed the placeholder the builder makes for FROM scratch: repeat the run when the prune has ended.' >&2
+        fi
+    fi
+    return "$status"
+}
 case "$suites" in all|service|browser|performance) ;; *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser|performance]" >&2; exit 2 ;; esac
 
 case "$mode" in
@@ -73,16 +86,16 @@ if [[ "$commit" != "$sdk_pin" ]]; then
     docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -v "$work/cargo-home:/cargo" -v "$work/src:/src" -w /src \
         "$rust" cargo update -q -p fuzzypeanut-sdk
 fi
-docker build -q -t "$tag-mail" "$work/src" >/dev/null
+build -t "$tag-mail" "$work/src"
 built+=("$tag-mail")
-docker build -q --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" -t "$tag-web" "$work/src" >/dev/null
+build --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" -t "$tag-web" "$work/src"
 built+=("$tag-web")
 cid=$(docker create "$tag-web" none)
 docker cp "$cid:/dist/." "$work/dist/"
 docker rm "$cid" >/dev/null
 # A disposable Dockerfile copy bounds the platform build's parallelism without changing its release build.
 awk '{print} /^FROM .* AS .*$/ {print "ENV CARGO_BUILD_JOBS=4"}' "$work/platform/components/authorization/Dockerfile" >"$work/authorization.Dockerfile"
-docker build -q -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$work/platform/components/authorization" >/dev/null
+build -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$work/platform/components/authorization"
 built+=("$tag-authorization")
 echo "PASS built the Mail service and module and the platform's Authorization at $commit"
 export FP_PLATFORM_DIR="$work/platform" FP_TEST_MAIL_IMAGE="$tag-mail" FP_TEST_AUTHORIZATION_IMAGE="$tag-authorization" \
@@ -90,18 +103,24 @@ export FP_PLATFORM_DIR="$work/platform" FP_TEST_MAIL_IMAGE="$tag-mail" FP_TEST_A
 
 if [[ "$suites" == all || "$suites" == service ]]; then
     step "Rust unit tests"
-    docker build -q --target test "$work/src" >/dev/null
+    build --target test -t "$tag-test" "$work/src"
+    built+=("$tag-test")
+    # The same image runs the tests that need PostgreSQL inside the service suite (tests/run.sh).
+    export FP_TEST_MAIL_UNIT_IMAGE="$tag-test"
     echo "PASS Mail unit tests with the SDK at $commit"
 
     step "Signed manifest against the platform's schema"
     bash tests/manifest.sh
+
+    step "No engine selected: the check itself (PRD 0093 E-1)"
+    bash tests/engine-none.sh self-test
 
     step "Service suite against Authorization and the PostgreSQL deployment at $commit (with group phases)"
     FP_TEST_GROUPS=1 bash tests/run.sh
 fi
 
 if [[ "$suites" == all || "$suites" == browser || "$suites" == performance ]]; then
-    docker build -q -t "$tag-browser" -f "$work/platform/components/shell/tests/Dockerfile" "$work/platform/components/shell" >/dev/null
+    build -t "$tag-browser" -f "$work/platform/components/shell/tests/Dockerfile" "$work/platform/components/shell"
     built+=("$tag-browser")
 fi
 if [[ "$suites" == all || "$suites" == browser ]]; then

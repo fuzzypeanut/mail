@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Mail's release logic (adapted from the plugin template), shared by the real release (.github/workflows/release.yml,
-# a v* tag) and its CI dry-run, so both run the same steps. Formats and trust follow the platform: PRD 0040 (a
+# Mail's release rehearsal (adapted from the plugin template), which CI runs with test-only keys. This repository
+# publishes nothing: the platform publishes Mail (platform PRD 0095, R-1). Formats and trust follow the platform: PRD 0040 (a
 # two-platform OCI index by digest with SBOM and provenance attestations, notice and Trivy referrers) and PRD 0031 (a
 # signed source index that operators add as a source). Everything runs in pinned containers; the host needs Docker
-# with buildx, bash and git. Nothing is published before the beta (PRD 0052 D-3): only the dry run runs.
+# with buildx, bash and git.
 #
 #   image ARCH OUT
 #       Build the workload image (Dockerfile) for linux/ARCH as an OCI archive with BuildKit SBOM and provenance, its
@@ -26,17 +26,16 @@
 #       local registry, check the published-version and re-signing rules, mirror the result and write
 #       OUT/install.json, the values an operator confirms, for tests/install.sh. No key leaves this command.
 #       The "dryrun" label keeps these versions apart from every real Mail version: stage accepts such a version
-#       only inside this rehearsal, pushing to its loopback registry, never from a tag.
-#   publishable TAG
-#       The first step of the real release, before any key or registry credential exists: print the version of the
-#       v* tag TAG, or fail if it may not be published (a rehearsal-only "dryrun" version, or, with the reduced
-#       scope below, anything but 0.Y.Z-dev.N).
-#   source-url
-#       Print where the source tree is served: FP_SOURCE_URL, else this GitHub repository's Pages address.
+#       only inside this rehearsal, pushing to its loopback registry.
+#   engine-gate [PATH...]
+#       The hosting engine gate (PRD 0093 E-26, E-34), which stage runs itself: fail if a file
+#       that goes into a release, an installation document, or a file under a PATH (release output) names an image
+#       of a hosting engine while the engine image lock holds a test-built entry or the licence review is not
+#       recorded and approved. tools/engine/images.py release-gate holds the list of files and the rules.
 #
 # stage reads FP_RELEASE_KEYS, a private directory holding publisher.key and index.key (Ed25519, PKCS#8 PEM), which
-# the caller creates and removes; resign needs only index.key. Optional: FP_PUSH_REPOSITORY (default: the image
-# repository below), FP_PLAIN_HTTP=1 for a plain-HTTP registry, FP_PREVIOUS_SOURCE (the published tree,
+# the caller creates and removes; resign needs only index.key. stage also needs FP_PUSH_REPOSITORY, a registry on localhost,
+# which dry-run starts. Optional: FP_PLAIN_HTTP=1 for a plain-HTTP registry, FP_PREVIOUS_SOURCE (the published tree,
 # tools/release.py fetch), FP_PUBLISHER_KEY_ID (default org.fuzzypeanut.release-1, the platform's official release
 # key ID), FP_SOURCE_DAYS (index validity, default 30) and FP_SOURCE_HOSTS (extra HTTPS hosts for registry
 # redirects, space-separated).
@@ -82,7 +81,7 @@ rehearsing() {
     [[ "${FP_RELEASE_REHEARSAL:-}" == 1 && "${FP_PLAIN_HTTP:-0}" == 1 &&
         "${FP_PUSH_REPOSITORY:-}" =~ ^localhost:[0-9]+/ ]]
 }
-# Checked by stage before it reads a key, and by publishable. A "dryrun" version exists only in a rehearsal,
+# Checked by stage before it reads a key. A "dryrun" version exists only in a rehearsal,
 # whatever the scope. The reduced scope is for a pre-1.0 development version only: 0.Y.Z-dev.N, or the rehearsal's
 # 1.0.0-dryrun.N (tools/release.py scope checks it again).
 scoped_version() {
@@ -96,13 +95,25 @@ scoped_version() {
     [[ "$release_arches" == amd64,arm64 || "$1" =~ $development ]] ||
         fail "Version $1 is not a pre-1.0 development release, so it needs both architectures; unset FP_RELEASE_ARCHITECTURES (fuzzypeanut/fuzzypeanut#246)"
 }
-publishable() {
-    [[ $# == 1 && "$1" == v?* ]] || fail 'Usage: release.sh publishable TAG (a v* tag)'
-    [[ -z "${FP_RELEASE_REHEARSAL:-}" ]] || fail 'FP_RELEASE_REHEARSAL is set: a rehearsal publishes nothing'
-    scoped_version "${1#v}"
-    printf '%s\n' "${1#v}"
-}
 py() { docker run --rm --network none --user "$(id -u):$(id -g)" "${mounts[@]}" -w "$PWD" "$python" python -B "$@"; }
+# PRD 0093 E-26 and E-34: no release carries, bundles or names an image of a hosting engine while the engine image
+# lock holds a test-built entry or the licence review is not recorded and approved. The check reads the files that go
+# into a release and the installation documents (its own list) and every PATH given, which is what a release
+# produced: a file as it is, an archive by the files in it, an OCI image layout by what the image holds with its layers
+# unpacked. stage asks three times: before a key is read, after the image is assembled and before it is copied
+# anywhere, and at the end with the package, the module, the index and the operator's values. It ends with 3 while the gate is closed and nothing names such an image: Mail is then released without
+# an engine, as every release so far. Anything else but 0 stops the release. Prints nothing unless it fails; gate
+# holds its last line.
+gate=
+engine_gate() {
+    local status=0 report
+    report=$(py -I tools/engine/images.py release-gate "$repo" "$@" 2>&1) || status=$?
+    case $status in
+        0 | 3) gate=$(tail -n 1 <<<"$report") ;;
+        *) printf '%s\n' "$report" >&2
+           fail 'A release file, an installation document or a release artifact names an image of a hosting engine, or could not be read, while the engine gate is closed (PRD 0093 E-26, E-34)' ;;
+    esac
+}
 field() { py -c 'import json, sys; value = json.load(open(sys.argv[1]))
 for key in sys.argv[2:]: value = value[int(key)] if isinstance(value, list) else value[key]
 print(value)' "$@"; }
@@ -217,13 +228,13 @@ stage() {
     [[ $# == 4 && "$3" =~ ^[1-9][0-9]*$ ]] || fail 'Usage: release.sh stage ARTIFACTS VERSION SERIAL OUT'
     local artifacts version=$2 serial=$3 push digest arch previous=() hosts=() host archives=() extra
     scoped_version "$version"
+    engine_gate
     artifacts=$(realpath "$1")
     mkdir -p "$4"
     out=$(realpath "$4")
     [[ ! -e "$out/site" ]] || fail "$out already holds a release"
     volume "$artifacts" ro; volume "$out"
     keys publisher.key index.key
-    push=${FP_PUSH_REPOSITORY:-$repository}
     for arch in "${architectures[@]}"; do
         for file in oci.tar notices.tar vulnerabilities.json; do
             [[ -s "$artifacts/$arch.$file" ]] || fail "Missing $arch.$file in $artifacts"
@@ -237,9 +248,19 @@ stage() {
             [[ ! -e "$extra" ]] || fail "$(basename "$extra") in $artifacts is outside FP_RELEASE_ARCHITECTURES=$release_arches"
         done
     done
+    push=${FP_PUSH_REPOSITORY:-}
+    [[ "$push" =~ ^localhost:[0-9]+/ ]] ||
+        fail 'This repository publishes nothing: FP_PUSH_REPOSITORY must name a registry on localhost (platform PRD 0095, R-1)'
 
     say "Merging $release_arches into one image index ($version)"
     digest=$(py tools/release.py --architectures "$release_arches" "${rehearsal[@]}" merge "${archives[@]}" "$out/layout" "$version")
+    # Before anything is copied anywhere: what this release would publish, read by its content. The assembled image
+    # with every layer unpacked, its manifests, configurations and attestations, and the notices and the reports
+    # that are attached to it. A layer that cannot be unpacked stops the release as a reference would.
+    local published=("$out/layout")
+    for arch in "${architectures[@]}"; do published+=("$artifacts/$arch.notices.tar" "$artifacts/$arch.vulnerabilities.json"); done
+    engine_gate "${published[@]}"
+    say "Hosting engine gate, with the assembled image's content and what is attached to it: $gate"
     printf '%s %s\n' "$push" "$digest" >"$out/image.txt"
     say "Pushing $push:$version ($digest) with its notice and Trivy referrers"
     if absent "$push:$version" "$digest"; then
@@ -293,6 +314,9 @@ stage() {
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
     cp LICENSE NOTICE THIRD_PARTY_LICENSES.md "$out/package/"
+    # What this release produced: the package files, the module, the source index and the operator's values.
+    engine_gate "$out/package" "$out/main.js" "$out/site/index.json" "$out/operator.json"
+    say "Hosting engine gate, with the release output: $gate"
     no_key_material "$out" "$artifacts"
     say "Staged $(field "$out/operator.json" pluginId) $version: $push@$digest"
 }
@@ -375,12 +399,17 @@ assert after["plugins"] == before["plugins"] and after["source"]["serial"] == be
 }
 
 case "${1:-}" in
-    image | stage | resign | mirror | publishable) command=$1; shift; "$command" "$@" ;;
+    image | stage | resign | mirror) command=$1; shift; "$command" "$@" ;;
     dry-run) shift; dry_run "$@" ;;
-    source-url)
-        if [[ -n "${FP_SOURCE_URL:-}" ]]; then echo "$FP_SOURCE_URL"; else
-            : "${GITHUB_REPOSITORY:?Set FP_SOURCE_URL}"
-            echo "https://${GITHUB_REPOSITORY%%/*}.github.io/${GITHUB_REPOSITORY#*/}/" | tr '[:upper:]' '[:lower:]'
-        fi ;;
+    engine-gate)
+        shift
+        paths=()
+        for path in "$@"; do
+            [[ -e "$path" ]] || fail "engine-gate: $path does not exist"
+            paths+=("$(realpath "$path")")
+            volume "${paths[-1]}" ro
+        done
+        engine_gate "${paths[@]}"
+        say "$gate" ;;
     *) sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac
