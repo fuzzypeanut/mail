@@ -1,0 +1,4 @@
+noah@second.test::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001
+olivia@example.test::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000002
+0b000000-0000-4000-8000-000000000001@mailbox.invalid::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000001::userdb_user=noah@second.test
+0b000000-0000-4000-8000-000000000002@mailbox.invalid::1000:1000::/srv/vmail/org-second/0b000000-0000-4000-8000-000000000002::userdb_user=olivia@example.test
