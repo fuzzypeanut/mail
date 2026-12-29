@@ -540,17 +540,20 @@ fn signalled(pids: &[u32], signal: libc::c_int) {
     }
 }
 
-/// How long `ended` goes on ending what still runs after the first SIGKILL.
-const GONE_WITHIN_MS: u64 = 2_000;
+/// How long `ended` goes on ending what still runs after the first SIGKILL. Even then everything is over within the
+/// 5 seconds of E-29: the lease (3 s), the time to stop (300 ms), this, and the agent's own last look (`LAST_LOOK_MS`).
+const GONE_WITHIN_MS: u64 = 1_000;
+/// The same, when the workload ends right after it, which ends whatever is left.
+const LAST_LOOK_MS: u64 = 100;
 /// Ends a program whose lease is over, with everything it started, in whatever group or session: it is told to stop,
 /// and after `within` milliseconds every process of it is ended, whether it stopped or not. Before they are ended
 /// they are held where they stand, so that none starts another that is not seen. A process that outlived its parent
 /// before it was first seen here is not found; the family is read every 10 ms while the program is told to stop.
 /// What carries a message to its recipient (`CARRIES`) is not told to stop, which would end it at once: it has the same
 /// `within` milliseconds at most to finish, so that a message its receiver took is not delivered again.
-/// Returns when none of them runs any more, or after `GONE_WITHIN_MS` with those that still do.
+/// Returns when none of them runs any more, or after `still` milliseconds with those that still do.
 #[must_use]
-fn ended(program: u32, within: u64) -> Vec<u32> {
+fn ended(program: u32, within: u64, still: u64) -> Vec<u32> {
     let group = -(program as libc::pid_t);
     let (mut known, mut told) = (std::collections::BTreeSet::from([program]), std::collections::BTreeSet::new());
     let stop = monotonic_ms() + within;
@@ -570,7 +573,7 @@ fn ended(program: u32, within: u64) -> Vec<u32> {
         if known.len() == before { break }
     }
     unsafe { libc::kill(group, libc::SIGKILL); }
-    let end = monotonic_ms() + GONE_WITHIN_MS;
+    let end = monotonic_ms() + still;
     loop {
         // Only what was there all the time: a number that is free again could be another process's.
         known.retain(|pid| runs(*pid));
@@ -600,7 +603,7 @@ fn watching(pipe: libc::c_int) {
                 let got = unsafe { libc::read(pipe, message[read..].as_mut_ptr().cast(), message.len() - read) };
                 if got < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue }
                 if got <= 0 {
-                    if program != 0 { let _ = ended(program, wire::STOPS_WITHIN_MS); }
+                    if program != 0 { let _ = ended(program, wire::STOPS_WITHIN_MS, GONE_WITHIN_MS); }
                     return
                 }
                 read += got as usize;
@@ -611,7 +614,7 @@ fn watching(pipe: libc::c_int) {
         }
         if program != 0 && monotonic_ms() >= until {
             // Something can not be ended from here. Without its watcher the agent ends the workload, and that ends it.
-            if !ended(program, wire::STOPS_WITHIN_MS).is_empty() { return }
+            if !ended(program, wire::STOPS_WITHIN_MS, GONE_WITHIN_MS).is_empty() { return }
             program = 0
         }
     }
@@ -759,6 +762,13 @@ impl Agent {
         if watch.pipe.write_all(&message).is_err() { self.alone = true }
     }
 
+    /// Ends the program and collects it. If something of it still runs afterwards the agent goes on as it does without its
+    /// watcher: it starts nothing any more, and `collect` ends the workload, and with it what is left. The program is
+    /// not waited for then: that could last for ever.
+    fn finish(&mut self, child: u32) {
+        if ended(child, 0, GONE_WITHIN_MS).is_empty() { unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } } else { self.alone = true }
+    }
+
     /// The lease is over and the program is still there, because the watcher is about to end it or is ending it:
     /// the agent ends it now, so that nothing it answers afterwards speaks of a program that is on its way out.
     fn lapsed(&mut self) {
@@ -766,8 +776,7 @@ impl Agent {
         // Without a watcher (the unit tests that are not about the lease) nothing ends a program, and neither does this.
         if self.leased() || self.watch.is_none() { return }
         self.clearing(self.until);
-        ended(child, 0);
-        unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+        self.finish(child);
         (self.child, self.loaded) = (None, None);
         self.lapses += 1;
         log(&format!("the lease is over: {} was stopped", self.program.name));
@@ -840,6 +849,7 @@ impl Agent {
     fn clearing(&mut self, over: u64) { self.clear = over + wire::STOPS_WITHIN_MS + 200; }
 
     fn start(&mut self) -> bool {
+        if self.alone { log(&format!("{} was not started: the workload is about to end", self.program.name)); return false }
         // A program is not started beside what is left of the one before: Postfix refuses to ("already running").
         while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
         // The lease the program was to start under can be over by now (the wait above, or whatever came before): no
@@ -877,8 +887,7 @@ impl Agent {
                 // Alive and not at work: it is not answered for as running, and it is not left running unanswered for.
                 log(&format!("{} took no connection on port {port} within {SETTLES_MS} ms of its start: it was stopped, and starts again when its lease is renewed", self.program.name));
                 (self.child, self.loaded) = (None, None);
-                ended(child, 0);
-                unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+                self.finish(child);
                 self.tell();
                 return false
             }
@@ -966,8 +975,8 @@ impl Agent {
             self.tell();
         }
         if self.alone {
-            if let Some(child) = self.child { let _ = ended(child, 0); }
-            return Err(format!("the lease watcher is gone: {} does not run without it", self.program.name))
+            if let Some(child) = self.child { let _ = ended(child, 0, LAST_LOOK_MS); }
+            return Err(format!("the lease watcher is gone, or something of {} could not be ended: it does not run like that", self.program.name))
         }
         Ok(())
     }
@@ -1120,7 +1129,7 @@ impl Agent {
             if over { self.clearing(self.until) }
             self.until = self.offered;
             if over {
-                if let Some(child) = self.child.take() { ended(child, 0); unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } }
+                if let Some(child) = self.child.take() { self.finish(child); }
                 let named = self.loaded.take();
                 self.lapses += 1;
                 log(&format!("the lease was over during the switch: {} was stopped and starts again with revision {revision}", self.program.name));
@@ -1326,8 +1335,7 @@ impl Agent {
         self.clearing(self.until);
         self.child = None;
         self.loaded = None;
-        ended(child, 0);
-        unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); }
+        self.finish(child);
         self.lapses += 1;
         log(&format!("the lease was over while {} was to read revision {revision}: it was stopped and starts again with that revision", self.program.name));
         self.until = self.offered;
@@ -1981,7 +1989,7 @@ mod tests {
             for (name, seconds, within, by) in [("smtpd", "600", 2_000, Some(libc::SIGTERM)), ("lmtp", "600", 300, Some(libc::SIGKILL)), ("lmtp", "0.5", 5_000, None)] {
                 let mut child = start(name, seconds);
                 let began = Instant::now();
-                assert_eq!(ended(child.id(), within), [0u32; 0]);
+                assert_eq!(ended(child.id(), within, GONE_WITHIN_MS), [0u32; 0]);
                 assert_eq!(child.wait().expect("it ended").signal(), by, "{name} {seconds}");
                 assert!(began.elapsed() < Duration::from_millis(within + 1_000), "{name} {seconds}: {:?}", began.elapsed());
             }
@@ -2016,9 +2024,17 @@ mod tests {
             // And without the right to change the user nothing can be ended: that is what is answered, in bounded time.
             without(7, rights);
             let began = Instant::now();
-            assert_eq!(ended(last.id(), 100), [last.id()]);
+            assert_eq!(ended(last.id(), 100, GONE_WITHIN_MS), [last.id()]);
             assert!(began.elapsed() < Duration::from_millis(100 + GONE_WITHIN_MS + 1_000), "{:?}", began.elapsed());
             assert!(last.try_wait().expect("it can be asked for").is_none());
+            // The agent that meets this itself does not wait for the program for ever and starts nothing: the workload ends.
+            let mut agent = volume_of(&STOPS);
+            agent.watch = Some(Watch { pipe: fs::File::options().write(true).open("/dev/null").expect("a pipe that nobody reads"), pid: 0 });
+            agent.child = Some(last.id());
+            let began = Instant::now();
+            agent.lapsed();
+            assert!(agent.alone && agent.child.is_none() && !agent.start() && agent.collect().is_err(), "the agent goes on beside a program it could not end");
+            assert!(began.elapsed() < Duration::from_millis(GONE_WITHIN_MS + 1_000), "{:?}", began.elapsed());
             last
         }).join().map(|mut last| { last.kill().expect("this thread has the right"); last.wait().expect("it ended"); }).expect("the thread without the right");
         let _ = fs::remove_dir_all(&directory);
