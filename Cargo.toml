@@ -46,5 +46,10 @@ webpki-roots = "=1.0.12"
 # static program beside each engine program. It is not part of the Mail image; the Dockerfile stage engine-a-agent
 # holds it, for tests only while the licence gate is closed.
 
+# sqlx-core 0.8.6 with two waits for a TLS connection corrected as in 0.9.1, from the platform repository
+# (third-party/README.md there). Without them a large statement, or closing a connection after an error, can wait for ever.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "bae858275b6a4452104481158291e9ec7065533c" }
+
 [profile.release]
 strip = true
