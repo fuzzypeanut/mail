@@ -374,7 +374,7 @@ fn drained(since: u64) -> Option<u32> {
         let fields: Vec<&str> = rest.split_whitespace().collect();
         let (state, began) = (*fields.first()?, fields.get(19)?.parse::<u64>().ok()?);
         if state == "Z" || began > since { continue }
-        if TAKES_MAIL.contains(&name) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); } left += 1 } else if DELIVERS.contains(&name) { left += 1 }
+        if TAKES_MAIL.contains(&name) { signalled(&[pid], libc::SIGTERM); left += 1 } else if DELIVERS.contains(&name) { left += 1 }
     }
     Some(left)
 }
@@ -506,29 +506,63 @@ fn runs(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, after)| !after.trim_start().starts_with('Z')))
 }
 
+/// The user a process runs as (its real one, which is what the right to signal it is decided by).
+fn user_of(pid: u32) -> Option<u32> {
+    fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find_map(|line| line.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()
+}
+/// Sends a signal to processes of the workload, whatever user they run as. The workload has no right to signal the
+/// processes of another user (CAP_KILL is not in the profile), and most of the transport's programs run as one. The
+/// refusal went unseen: a session that was open when the lease ended still handed in its message. The agent may change
+/// its user, as the programs do when they start; so a process that does nothing else becomes that user and sends it.
+/// It makes system calls only, as the agent has threads. What it holds of the agent's memory can not be read by that
+/// user: the change of user takes that right away. It is waited for for a moment and no longer, as that user could stop it.
+fn signalled(pids: &[u32], signal: libc::c_int) {
+    let mut others = std::collections::BTreeMap::<u32, Vec<libc::pid_t>>::new();
+    for pid in pids {
+        if unsafe { libc::kill(*pid as libc::pid_t, signal) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) { continue }
+        if let Some(user) = user_of(*pid) { others.entry(user).or_default().push(*pid as libc::pid_t) }
+    }
+    for (user, pids) in others {
+        let sender = unsafe { libc::fork() };
+        if sender == 0 {
+            unsafe {
+                if libc::syscall(libc::SYS_setresuid, user, user, user) == 0 { for pid in &pids { libc::kill(*pid, signal); } }
+                libc::_exit(0)
+            }
+        }
+        if sender < 0 { log("a process of another user could not be signalled: no process could be started for it"); continue }
+        let end = monotonic_ms() + 200;
+        while unsafe { libc::waitpid(sender, std::ptr::null_mut(), libc::WNOHANG) } == 0 && monotonic_ms() < end { std::thread::sleep(Duration::from_millis(1)); }
+    }
+}
+
 /// Ends a program whose lease is over, with everything it started, in whatever group or session: it is told to stop,
 /// and after `within` milliseconds every process of it is ended, whether it stopped or not. Before they are ended
 /// they are held where they stand, so that none starts another that is not seen. A process that outlived its parent
 /// before it was first seen here is not found; the family is read every 10 ms while the program is told to stop.
+/// What carries a message to its recipient (`CARRIES`) is not told to stop, which would end it at once: it has the same
+/// `within` milliseconds to finish, so that a message its receiver took is not delivered again.
 fn ended(program: u32, within: u64) {
     let group = -(program as libc::pid_t);
     let (mut known, mut told) = (std::collections::BTreeSet::from([program]), std::collections::BTreeSet::new());
     let stop = monotonic_ms() + within;
     while within > 0 {
         family(&mut known);
-        for pid in &known { if told.insert(*pid) { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM); } } }
+        let carries = at_work(&CARRIES);
+        let new: Vec<u32> = known.iter().copied().filter(|pid| !carries.contains(pid) && told.insert(*pid)).collect();
+        signalled(&new, libc::SIGTERM);
         if monotonic_ms() >= stop || !known.iter().any(|pid| runs(*pid)) { break }
         std::thread::sleep(Duration::from_millis(10));
     }
     loop {
         unsafe { libc::kill(group, libc::SIGSTOP); }
-        for pid in &known { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGSTOP); } }
+        signalled(&known.iter().copied().collect::<Vec<_>>(), libc::SIGSTOP);
         let before = known.len();
         family(&mut known);
         if known.len() == before { break }
     }
     unsafe { libc::kill(group, libc::SIGKILL); }
-    for pid in &known { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL); } }
+    signalled(&known.iter().copied().collect::<Vec<_>>(), libc::SIGKILL);
 }
 
 /// The watcher: reads what the agent tells it (16 bytes: when the lease is over, and the program's process), and ends
@@ -858,29 +892,40 @@ impl Agent {
 
     /// An ordinary stop of the workload: the program is told to end, and this process, with which everything in the
     /// workload ends, waits for it for at most `ENDS_WITHIN`. A withdrawal of access does not come here: it lets the
-    /// lease run out, and the watcher ends the program then, whatever it does.
-    /// The transport is told twice. What the agent started is a script; the program itself, `master`, is a process under it that a
-    /// signal to the script does not reach. When `master` ends, no delivery begins any more, and one that is under way
-    /// goes on by itself. It is waited for: cut off after the receiver took the message and before the queue has a
-    /// note of that, the message would be delivered again. Not longer than the lease, which nothing renews by now.
+    /// lease run out, and the watcher ends the program then, whatever it does (`ended`).
+    /// The transport is told twice. What the agent started is a script; the program itself, `master`, is a process under
+    /// it that a signal to the script does not reach. No delivery begins after `master` ended, and one that is under way
+    /// is waited for: cut off after the receiver took the message and before the queue has a note of that, the message
+    /// would be delivered again. `master` passes the signal on to its whole process group, and the deliveries survive that
+    /// only because they run as another user and the workload has no CAP_KILL. With that capability every ordinary stop
+    /// would cut them off (deploy/engine-a/hardening.json). For the same reason this uses `kill` and never `signalled`.
+    /// Nothing here is waited for beyond the lease, which nothing renews by now. The watcher could not see to that: once
+    /// the script is gone it no longer finds what the script started.
     fn stops(&mut self) {
-        let Some(child) = self.child else { return };
-        let (end, transport) = (Instant::now() + ENDS_WITHIN, self.program.name == "postfix");
+        let transport = self.program.name == "postfix";
+        let Some(child) = self.child else {
+            if transport { log("postfix was not running when the workload was stopped: its lease was over before, and a delivery may have been cut off then"); }
+            return
+        };
+        let end = monotonic_ms() + ENDS_WITHIN.as_millis() as u64;
         if transport {
             let mut known = std::collections::BTreeSet::from([child]);
             family(&mut known);
             for pid in at_work(&["master"]).into_iter().filter(|pid| known.contains(pid)) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); } }
         }
         unsafe { libc::kill(child as libc::pid_t, libc::SIGTERM); }
-        while self.child.is_some() && Instant::now() < end { self.reap(); std::thread::sleep(Duration::from_millis(20)); }
+        while self.child.is_some() && monotonic_ms() < end { self.reap(); std::thread::sleep(Duration::from_millis(20)); }
         if !transport { return }
-        while !at_work(&["master"]).is_empty() && Instant::now() < end { self.reap(); std::thread::sleep(Duration::from_millis(20)); }
-        let (began, mut left) = (monotonic_ms(), at_work(&CARRIES).len());
-        if left == 0 { return }
-        while left > 0 && Instant::now() < end && monotonic_ms() < self.until { self.reap(); std::thread::sleep(Duration::from_millis(20)); left = at_work(&CARRIES).len(); }
+        let end = end.min(self.until);
+        let left = loop {
+            self.reap();
+            let left = at_work(&["master"]).len() + at_work(&CARRIES).len();
+            if left == 0 || monotonic_ms() >= end { break left }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         log(&match left {
-            0 => format!("the last delivery under way was finished {} ms after postfix was stopped", monotonic_ms() - began),
-            _ => format!("{left} deliveries are cut off by the end of the lease: a message that its receiver took by now is delivered again"),
+            0 => "postfix ended in order, no delivery was cut off".to_owned(),
+            _ => format!("{left} processes of postfix are cut off, the lease or the time for a stop is over: a message that its receiver took by now can be delivered again"),
         });
     }
 
@@ -1191,7 +1236,7 @@ impl Agent {
         let Some(processes) = ran(listed, ("", "")).filter(|ran| ran.code == Some(0)).and_then(|ran| processes_in(&ran.output)) else { return false };
         // Never the program's first process, and never this one.
         let processes: Vec<u32> = processes.into_iter().filter(|pid| Some(*pid) != self.child && *pid != std::process::id()).collect();
-        for pid in &processes { unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM); } }
+        signalled(&processes, libc::SIGTERM);
         let end = Instant::now() + Duration::from_secs(2);
         while !processes.iter().all(|pid| gone(*pid)) {
             if Instant::now() >= end { return false }
@@ -1870,6 +1915,62 @@ mod tests {
             end(&mut agent);
         }
         let _ = fs::remove_dir_all("/tmp/fp-agent-test-stop");
+    }
+
+    /// E-29. The shipped workload has no right to signal the processes of another user, and its programs run as one.
+    /// Here a thread without that right (it is each thread's own) ends such processes: with one signal, at the end of a
+    /// lease, and at the end of a lease with a delivery that finishes in time and is not interrupted. An ordinary stop
+    /// under the same conditions signals no delivery at all.
+    #[test]
+    fn processes_of_another_user_are_ended_without_the_right_to_signal_them() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let _one = one();
+        let directory = PathBuf::from("/tmp/fp-agent-test-other");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("a directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).expect("a directory for another user");
+        // A shell under the name of the delivery program, in a directory of its own.
+        fs::create_dir_all(directory.join("shell")).expect("a directory");
+        assert!(Command::new("sh").args(["-c", "cp \"$(command -v sh)\" /tmp/fp-agent-test-other/shell/lmtp"]).status().expect("cp").success());
+        for name in ["smtpd", "lmtp"] { assert!(Command::new("sh").args(["-c", &format!("cp \"$(command -v sleep)\" /tmp/fp-agent-test-other/{name}")]).status().expect("cp").success()); }
+        std::thread::spawn(|| {
+            // Version 3 of the kernel's interface; the right to signal any process is the fifth bit of the first word.
+            let mut header = [0x2008_0522u32, 0];
+            let mut rights = [0u32; 6];
+            assert_eq!(unsafe { libc::syscall(libc::SYS_capget, header.as_mut_ptr(), rights.as_mut_ptr()) }, 0);
+            for word in &mut rights[..3] { *word &= !(1 << 5) }
+            assert_eq!(unsafe { libc::syscall(libc::SYS_capset, header.as_mut_ptr(), rights.as_ptr()) }, 0);
+            let start = |name: &str, seconds: &str| {
+                let child = Command::new(format!("/tmp/fp-agent-test-other/{name}")).arg(seconds).uid(995).spawn().expect("a process of another user");
+                assert_eq!((unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::EPERM)), "this thread may signal it, so this case shows nothing");
+                child
+            };
+            let mut session = start("smtpd", "600");
+            signalled(&[session.id()], libc::SIGTERM);
+            assert_eq!(session.wait().expect("it ended").signal(), Some(libc::SIGTERM));
+            for (name, seconds, within, by) in [("smtpd", "600", 2_000, Some(libc::SIGTERM)), ("lmtp", "600", 300, Some(libc::SIGKILL)), ("lmtp", "0.5", 5_000, None)] {
+                let mut child = start(name, seconds);
+                let began = Instant::now();
+                ended(child.id(), within);
+                assert_eq!(child.wait().expect("it ended").signal(), by, "{name} {seconds}");
+                assert!(began.elapsed() < Duration::from_millis(within + 1_000), "{name} {seconds}: {:?}", began.elapsed());
+            }
+            // An ordinary stop is the other way: the delivery of another user is waited for and is not interrupted.
+            static STOPS: Program = Program { name: "postfix", start: &["sh", "-c", "cp \"$(command -v sleep)\" /tmp/fp-agent-test-other/master; /tmp/fp-agent-test-other/master 600 & wait"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+            let mut agent = volume_of(&STOPS);
+            agent.until = monotonic_ms() + 20_000;
+            assert!(agent.start());
+            let waited = Instant::now();
+            while at_work(&["master"]).is_empty() { assert!(waited.elapsed() < Duration::from_secs(10), "the transport's stand-in did not start"); std::thread::sleep(Duration::from_millis(5)); }
+            // The agent collects every process that ended, so the delivery itself writes down that it finished.
+            Command::new("/tmp/fp-agent-test-other/shell/lmtp").args(["-c", "sleep 1.5; echo finished >/tmp/fp-agent-test-other/noted"]).uid(995).spawn().expect("a delivery of another user");
+            while at_work(&["lmtp"]).is_empty() { assert!(waited.elapsed() < Duration::from_secs(10), "the delivery did not start"); std::thread::sleep(Duration::from_millis(5)); }
+            agent.stops();
+            assert!(agent.child.is_none() && at_work(&["master"]).is_empty(), "the transport still runs");
+            assert_eq!(fs::read_to_string("/tmp/fp-agent-test-other/noted").unwrap_or_default(), "finished\n", "the delivery was interrupted");
+            end(&mut agent);
+        }).join().expect("the thread without the right");
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /// Review of pull request 84. A list of the queue that takes longer than a lease does not hold up the renewals: its

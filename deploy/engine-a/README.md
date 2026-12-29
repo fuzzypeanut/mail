@@ -49,19 +49,30 @@ The admission check admits the agent image only as the install step, by the repo
 mailbox volume. Copied while the programs run, they do not fit together. A message that is delivered between the
 copies is lost if the mailboxes were copied first, and arrives twice if the queue was.
 
-1. Stop Mail.
-2. Stop the transport (`postfix`), and wait until it has ended. It finishes the deliveries that are under way first.
+1. Stop the transport (`postfix`), and wait until it has ended. It finishes the deliveries that are under way first.
+2. Stop Mail.
 3. Stop the store (`dovecot`) and the filter (`rspamd`).
 4. Copy the queue volume, the mailbox volume and Mail's database. The order does not matter now.
 5. Start the engine and Mail again.
 
-On Compose, `docker compose stop postfix` returns when the transport has ended. In a cluster, scale the StatefulSet
-`mail-engine-a-postfix` to 0 and wait until its pod is gone, before the other two.
+The transport comes first because Mail is what allows the three programs to run, for 3 seconds at a time. When Mail
+stops, all three are ended about 3 seconds later, the store possibly while it takes a message. While Mail runs, the
+store keeps running and can finish what the transport is delivering.
 
-**What can still arrive twice.** A message whose delivery is cut off after the receiver took it and before the
-transport noted that: in a crash, when all containers are stopped at once, or when the receiver needs longer for its
-answer than the transport may still run (at most 3 seconds). This is so at every such stop, with a backup or without
-one. The transport keeps the message then and delivers it again. It is never lost.
+On Compose, `docker compose stop postfix` returns when the transport has ended. In a cluster, scale the StatefulSet
+`mail-engine-a-postfix` to 0 and wait until its pod is gone. The transport's log then says "postfix ended in order, no
+delivery was cut off". If it does not, a message can arrive twice.
+
+**What can still arrive twice.**
+
+- A message whose delivery is cut off after the receiver took it and before the transport noted that. This happens
+  in a crash, when all containers are stopped at once, when the transport's permission to run ends in the middle of a
+  delivery, or when the receiver takes longer to answer than the transport may still run (at most 3 seconds).
+- A message whose sender asked for a notice of success, if the receiver does not offer such notices (DSN). The transport
+  has to write the notice itself, which it can not do any more while it stops.
+
+This is so at every such stop, with a backup or without one. The transport keeps the message and delivers it again. It
+is never lost.
 
 ## After a restore
 

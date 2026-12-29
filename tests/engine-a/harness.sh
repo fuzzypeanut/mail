@@ -395,7 +395,8 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     stopping=$(date +%s)
     docker stop "$(containers transport)" >/dev/null
     docker logs --since "$stopping" "$(containers transport)" >"$state/transport-stopped.log" 2>&1
-    grep 'postfix/master\[[0-9]*\]: terminating on signal 15' "$state/transport-stopped.log" >/dev/null || fail "the transport was not told to stop, it was cut off: $(tail -5 "$state/transport-stopped.log")"
+    # The agent's own word: the transport's "terminating on signal 15" is there at the end of a lease as well.
+    grep 'postfix ended in order, no delivery was cut off' "$state/transport-stopped.log" >/dev/null || fail "the transport did not end in order: $(tail -5 "$state/transport-stopped.log")"
     # shellcheck disable=SC2046
     docker stop $(containers store) $(containers filter) >/dev/null
     backup_files "${id}_"
