@@ -71,6 +71,109 @@ fn the_recovery_waits_longer_each_time_up_to_a_bound() {
     assert!(PAUSES.first <= PAUSES.most && PAUSES.most <= Duration::from_secs(60));
 }
 
+/// The adapter reads Mail's tables again while the removal of a domain is committed and not settled, because the number
+/// of `hosting_fence` rose before it was asked (a move did that), or at Mail's start. The reading names the removal
+/// as one the engine may have, so it must not hold the domain. Until 2026-12-29 it held it: the removal was answered as
+/// done, the domain stayed in what the engine is configured from, and it could not be added again.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_domain_whose_removal_is_read_again_with_the_tables_is_gone_hosting() {
+    let (db, sealer) = (database().await, sealer());
+    let agents = Agents::new();
+    let first = organization(&db, "example.test").await;
+    let engine = agents.engine().confined(&[&first.name]);
+    engine.attach(&db);
+    let hosting = Hosting::new(&db, Some(&engine), &sealer);
+    // A test of a move can raise the number too. Then a change stays pending, and the reconciler finishes it.
+    let settled = async |what: &str| {
+        let began = Instant::now();
+        loop {
+            let states = intents(&db, &first.name).await;
+            assert!(states.iter().all(|(_, _, state, ..)| state != "refused"), "{what}: {states:?}");
+            if states.iter().all(|(_, _, state, ..)| state == "acknowledged") { return }
+            assert!(began.elapsed() < Duration::from_secs(30), "{what}: not settled: {states:?}");
+            let _ = hosting.reconcile_of(&first.name).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    hosting.domain_add(&first.who, &first.domain).await.expect("a domain");
+    settled("added").await;
+    hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.expect("a verified domain");
+    settled("verified").await;
+    sqlx::query("UPDATE hosting_fence SET fence=fence+1").execute(&db).await.expect("the number is raised");
+    hosting.domain_remove(&first.who, &first.domain).await.expect("a removed domain");
+    settled("removed").await;
+    hosting.domain_add(&first.who, &first.domain).await.expect("the domain can be added again");
+    settled("added again").await;
+}
+
+/// A move raises the number of `hosting_fence` while the adapter is in the middle of an organization's change: it has
+/// found that the change is new, and has not made it yet. The adapter then reads Mail's tables again, which hold the
+/// change already. It must not do so before the change is made: until 2026-12-29 it did, and answered the change with
+/// a conflict, with itself, and Mail took it back. Seen in the merge queue, when a test of a move ran beside another.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_change_does_not_conflict_with_itself_when_a_move_raises_the_number_in_its_middle_hosting() {
+    const CHANGES: [&str; 8] = ["a domain added", "a domain removed", "a domain verified", "a mailbox created", "a mailbox disabled", "a mailbox restored", "a credential issued", "a credential revoked"];
+    let (db, sealer) = (database().await, sealer());
+    // The tests of the moves raise the same number. One that does so just before a change makes the adapter read the
+    // change with the tables, and it is not new to it then. So all is done again until each change had its number
+    // raised in its middle.
+    let mut reached = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        if reached.len() == CHANGES.len() { break }
+        let agents = Agents::new();
+        let first = organization(&db, "example.test").await;
+        let engine = agents.engine().confined(&[&first.name]);
+        engine.attach(&db);
+        let hosting = Hosting::new(&db, Some(&engine), &sealer);
+        // A change that the agents could not take under the old number stays pending, and the reconciler finishes it.
+        // None is refused.
+        let mut finished = async |change: usize| {
+            let what = CHANGES[change];
+            if engine.raised() { reached.insert(change); }
+            let began = Instant::now();
+            loop {
+                let states = intents(&db, &first.name).await;
+                assert!(states.iter().all(|(_, _, state, ..)| state != "refused"), "{what}: {states:?}");
+                if states.iter().all(|(_, _, state, ..)| state == "acknowledged") { return }
+                assert!(began.elapsed() < Duration::from_secs(30), "{what}: not settled: {states:?}");
+                let _ = hosting.reconcile_of(&first.name).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let address = format!("olivia@{}", first.domain);
+        engine.raising().await;
+        hosting.domain_add(&first.who, &first.domain).await.expect("a domain");
+        finished(0).await;
+        engine.raising().await;
+        hosting.domain_remove(&first.who, &first.domain).await.expect("a removed domain");
+        finished(1).await;
+        hosting.domain_add(&first.who, &first.domain).await.expect("the domain again");
+        engine.raising().await;
+        hosting.domain_verify(&first.who, &DnsProof::synthetic(&first.domain)).await.expect("a verified domain");
+        finished(2).await;
+        engine.raising().await;
+        let (mailbox, _) = hosting.mailbox_create(&first.who, &address, first.member).await.expect("a mailbox");
+        finished(3).await;
+        engine.raising().await;
+        hosting.mailbox_disable(&first.who, mailbox.0).await.expect("a disabled mailbox");
+        finished(4).await;
+        engine.raising().await;
+        hosting.mailbox_restore(&first.who, mailbox.0).await.expect("a restored mailbox");
+        finished(5).await;
+        engine.raising().await;
+        let issued = hosting.credential_issue(&first.who, mailbox.0).await.expect("a credential");
+        finished(6).await;
+        assert!(agents.signs_in(&address), "the store takes no credential");
+        engine.raising().await;
+        let _ = hosting.credential_revoke(&first.who, mailbox.0, issued.credential.0).await.expect("the revocation is recorded");
+        finished(7).await;
+        assert!(!agents.signs_in(&address), "the store still takes the revoked credential");
+    }
+    assert_eq!(reached.len(), CHANGES.len(), "the number was raised in the middle of these changes only: {reached:?}");
+}
+
 /// "Revocation does not preempt actual hosting calls." A settings update that the engine is slow to take (12 seconds
 /// before it is staged) has the turn, asked through the hosting layer, and two more changes wait behind it. A
 /// revocation is then asked through the hosting layer too, with two sessions of the member open and the credential
@@ -80,8 +183,12 @@ fn the_recovery_waits_longer_each_time_up_to_a_bound() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes_that_wait() {
+    // Alone: it holds the turn, and a test of a move that raised the number just before the settings update would make the
+    // adapter take that update from the tables, at once and without the delay (`EngineA::ready`).
+    let alone = alone().await;
     let (db, sealer, agents) = (database().await, sealer(), Agents::new());
-    let (first, second, third, fourth) = (organization(&db, "example.test").await, organization(&db, "example.test").await, organization(&db, "example.test").await, organization(&db, "example.test").await);
+    let own = async || organization_alone(&db, "example.test", &alone).await;
+    let (first, second, third, fourth) = (own().await, own().await, own().await, own().await);
     let engine = Arc::new(agents.engine().confined(&[&first.name, &second.name, &third.name, &fourth.name]));
     engine.attach(&db);
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);
@@ -146,11 +253,19 @@ async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes
     }
     // The slow change gave way: recorded, not in force, to be asked again.
     assert_eq!(slow.await.expect("the slow change ends"), Ok(Changed { revision: 5, state: RevisionState::Pending }));
-    // The changes that waited before the revocation were asked after it: the engine took each (asked while the
-    // withdrawal was owed it would have deferred them), and Mail settled each after it had the confirmation.
+    // The changes that waited before the revocation were made after it: Mail settled each after it had the confirmation.
+    // One of them can get the turn while the revocation is being committed: the slow change gives way as soon as the
+    // withdrawal is owed, and the revocation takes its place in the line after its commit. The engine then defers that
+    // change without asking an agent. It is pending, and made when it is asked again.
     let confirmed_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT confirmed_at FROM hosted_credential WHERE id=$1").bind(issued.credential.0).fetch_one(&db).await.unwrap();
     for (task, organization) in waiting.into_iter().zip([&third, &fourth]) {
-        assert_eq!(task.await.expect("a change that waited ends"), Ok(Changed { revision: 1, state: RevisionState::Active }));
+        let changed = task.await.expect("a change that waited ends").expect("a change that waited is not refused");
+        assert_eq!(changed.revision, 1);
+        let began = Instant::now();
+        while changed.state != RevisionState::Active && hosting.reconcile_of(&organization.name).await != Ok(Reconciled { organizations: 1, remaining: 0 }) {
+            assert!(began.elapsed() < Duration::from_secs(30), "a change that gave way to the revocation was not made afterwards");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let settled_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT settled_at FROM hosting_intent WHERE organization=$1").bind(&organization.name).fetch_one(&db).await.unwrap();
         assert!(settled_at > confirmed_at, "a change that waited was settled before the revocation was confirmed");
     }
@@ -172,10 +287,12 @@ async fn a_revocation_is_owed_at_the_engine_at_once_and_asked_before_the_changes
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn every_withdrawal_of_access_is_owed_at_once_and_asked_before_the_older_change_of_its_organization() {
+    // Alone, for the reason of the test before.
+    let alone = alone().await;
     let (db, sealer, agents) = (database().await, sealer(), Agents::new());
     let kinds = ["a credential revoked", "a mailbox disabled", "a mailbox removed", "a domain disabled"];
     let mut organizations = Vec::new();
-    for _ in 0..kinds.len() * 2 { organizations.push(organization(&db, "example.test").await); }
+    for _ in 0..kinds.len() * 2 { organizations.push(organization_alone(&db, "example.test", &alone).await); }
     let engine = Arc::new(agents.engine().confined(&organizations.iter().map(|organization| organization.name.as_str()).collect::<Vec<_>>()));
     engine.attach(&db);
     let hosting = Hosting::new(&db, Some(&*engine), &sealer);

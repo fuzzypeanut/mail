@@ -80,7 +80,8 @@ class Profile(Case):
 
     def test_missing_limit_or_system_mount_fails(self):
         self.assert_error(self.changed("dovecot", limits={"cpu_millis": 1000, "memory_mib": 512}), "limits holds a positive")
-        self.assert_error(self.changed("dovecot", limits={"cpu_millis": 1000, "memory_mib": 0, "pids": 1}), "limits holds a positive")
+        self.assert_error(self.changed("dovecot", limits={"cpu_millis": 1000, "cpu_reserved_millis": 1000, "memory_mib": 0, "pids": 1}), "limits holds a positive")
+        self.assert_error(self.changed("dovecot", limits={"cpu_millis": 500, "cpu_reserved_millis": 1000, "memory_mib": 512, "pids": 1}), "limits holds a positive")
         mounts = copy.deepcopy(PROFILE["workloads"]["dovecot"]["mounts"])
         mounts[0]["path"] = "/etc/dovecot"
         self.assert_error(self.changed("dovecot", mounts=mounts), "outside the system directories")

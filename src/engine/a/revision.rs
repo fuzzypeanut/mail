@@ -200,7 +200,7 @@ impl Binding {
     /// The same, and why it is not staged (`Staged`). Staging switches nothing: whatever the answer, every program
     /// runs what it ran.
     pub async fn staging(&self, number: u64, revision: &Revision) -> Staged {
-        let hash = revision.hash();
+        let (hash, began) = (revision.hash(), std::time::Instant::now());
         // E-4: nothing that sets or names an identifier outside the rendering allow-list leaves Mail. The agents'
         // checkers and the reader of CI come after this, not instead of it.
         let outside = allowed::outside(revision);
@@ -211,8 +211,14 @@ impl Binding {
         }
         let answers = tokio::join!(self.stage_asked(Program::Postfix, number, &hash, revision), self.stage_asked(Program::Dovecot, number, &hash, revision),
             self.stage_asked(Program::Rspamd, number, &hash, revision));
-        let staged = staged_by([answers.0, answers.1, answers.2]);
-        if staged != Staged::Everywhere { self.discard(number, &hash).await; }
+        let answers = [answers.0, answers.1, answers.2];
+        let staged = staged_by(answers);
+        if staged != Staged::Everywhere {
+            // Content-free: each program and why. Without it nobody can tell afterwards which one kept a change pending.
+            stopped_at(number, &hash, "is not staged everywhere", began, answers.map(|answer| match answer {
+                None => "no answer".to_owned(), Some(None) => "staged".to_owned(), Some(Some(why)) => format!("{why:?}") }));
+            self.discard(number, &hash).await;
+        }
         staged
     }
 
@@ -228,11 +234,14 @@ impl Binding {
     pub async fn resume(&self, number: u64, revision: &Revision) -> Applied { self.resume_as(number, revision, false).await }
     /// `clears`: as for `switch_as`.
     pub async fn resume_as(&self, number: u64, revision: &Revision, clears: bool) -> Applied {
-        let hash = revision.hash();
+        let (hash, began) = (revision.hash(), std::time::Instant::now());
         if !allowed::outside(revision).is_empty() { return Applied::Pending }
         let (transport, store, filter) = tokio::join!(self.stage(Program::Postfix, number, &hash, revision), self.stage(Program::Dovecot, number, &hash, revision),
             self.stage(Program::Rspamd, number, &hash, revision));
-        if !(transport && store && filter) { return Applied::Pending }
+        if !(transport && store && filter) {
+            stopped_at(number, &hash, "could not be staged again", began, [transport, store, filter].map(|staged| if staged { "staged" } else { "not staged" }.to_owned()));
+            return Applied::Pending
+        }
         self.switch_as(number, &hash, false, clears).await
     }
 
@@ -263,9 +272,12 @@ impl Binding {
         // Nobody is asked to switch unless every agent answers now and holds the revision. A rollout that could only
         // reach some programs is not begun, and one that stopped half-way is not taken up for the programs that can
         // be reached alone: each such attempt would let them run, under the lease a switch gives, beside one that can not.
+        let asked = std::time::Instant::now();
         let reports = self.reports().await;
         let holds = |state: &State| state.current.iter().chain(&state.staged).any(|named| named.revision == number && named.hash == hash);
         if !reports.iter().all(|state| state.as_ref().is_some_and(holds)) {
+            stopped_at(number, hash, "is switched to nowhere now", asked, reports.each_ref().map(|state| match state {
+                None => "no answer".to_owned(), Some(state) => if holds(state) { "holds it" } else { "does not hold it" }.to_owned() }));
             if !untouched { return Done(Applied::Pending) }
             self.discard(number, hash).await;
             return Done(Applied::Refused)
@@ -292,18 +304,27 @@ impl Binding {
                     return Done(Applied::Refused)
                 }
                 Some(answer) if late(&answer, number, hash) => return Switched::Late,
-                _ => return Done(Applied::Pending),
+                other => {
+                    let said = match &other { None => "no answer to the switch".to_owned(), Some(Answer { refused: Some(why), .. }) => format!("{why:?}"), Some(_) => "does not run it after the switch".to_owned() };
+                    stopped_at(number, hash, "is switched to in part or nowhere", asked, [Program::Postfix, Program::Dovecot, Program::Rspamd].map(|one| if one == program { said.clone() } else { "-".to_owned() }));
+                    return Done(Applied::Pending)
+                }
             }
         }
         let reports = self.reports().await;
         if reports.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash))) {
             // Renewed only while nothing is owed (`Lease::renewable`), whatever happened meanwhile.
             self.grant(number, hash);
+            last().clear();
             Done(Applied::Active)
         } else if reports.iter().all(|state| state.as_ref().is_some_and(|state| runs(state, number, hash) || stopped(state, number, hash))) {
             // Every program took it, and one that took it first was stopped while the others were asked.
             Switched::Late
-        } else { Done(Applied::Pending) }
+        } else {
+            stopped_at(number, hash, "does not run everywhere after the switch", asked, reports.each_ref().map(|state| match state {
+                None => "no answer".to_owned(), Some(state) => if runs(state, number, hash) { "runs it" } else { "does not run it" }.to_owned() }));
+            Done(Applied::Pending)
+        }
     }
 
     /// All three programs run this revision: Mail renews it, in loops that start with the first one.
@@ -324,6 +345,19 @@ fn stopped(state: &State, number: u64, hash: &str) -> bool {
 /// stopped, or the switch reached it when the lease it brings was over and it moved nothing (`Why::NotInForce`).
 fn late(answer: &Answer, number: u64, hash: &str) -> bool {
     match answer.refused { None => stopped(&answer.state, number, hash), Some(why) => why == wire::Why::NotInForce }
+}
+
+/// The last line of `stopped_at`; empty once a revision is in force.
+static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+fn last() -> std::sync::MutexGuard<'static, String> { LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
+
+/// Writes which program kept a revision from going on, and how long that took. No address, no name, no content. Mail
+/// asks for a pending revision again every few seconds while an agent is out of reach: the same line is written once.
+/// A change that is staged anew has a number of its own, and a line of its own.
+fn stopped_at(number: u64, hash: &str, what: &str, since: std::time::Instant, [transport, store, filter]: [String; 3]) {
+    let line = format!("engine a: revision {number} {} {what}: transport: {transport}, store: {store}, filter: {filter}", hash.get(..8).unwrap_or(hash));
+    let mut last = last();
+    if *last != line { eprintln!("{line} (after {} ms)", since.elapsed().as_millis()); *last = line }
 }
 
 /// Where a program's report is in `Binding::reports`: transport, store, filter.

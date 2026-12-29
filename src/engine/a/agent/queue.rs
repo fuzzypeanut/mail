@@ -27,7 +27,7 @@ const SPOOL: &str = "/var/spool/postfix";
 /// For how long after it was begun a note allows a revision that closes a domain. A delivery that lost its answer
 /// since is not tried again for five minutes (the pinned transport's `minimal_backoff_time`), and by then the note
 /// that is made right after the switch is there. A note that takes longer than this to make allows nothing.
-const LATELY_MS: u64 = 60_000;
+pub const LATELY_MS: u64 = 60_000;
 /// The notes about the queue that the connections share. `begun`: when the last complete one was begun, on the clock of the
 /// lease; 0: there was none. `again`: a revision that closes a domain was put in force, and what was left uncertain
 /// up to that moment has to be noted.

@@ -65,6 +65,25 @@ const MAPPED_STOPS: [&str; 3] = ["\u{3002}", "\u{ff0e}", "\u{ff61}"];
 /// White space outside ASCII, which the store leaves where it is (it takes the ASCII kind out). A domain with one of them is compared with no entry.
 const UNREAD: [&str; 18] = ["\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}",
     "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}"];
+/// Signs that are not seen and that no domain has: marks of the writing direction and other format signs. Mail leaves them
+/// out before it compares (`blocking::ascii`). The store leaves them where they are when they make its conversion fail, so
+/// that a name that looks like an entry is another text, wherever in the name the sign stands. So every list that is not
+/// empty takes such a sender as blocked, one of another domain too: nobody can answer at such an address. A sign that the
+/// conversion takes out is gone before the comparison and files nothing. The variation selectors above U+E0100 are not listed.
+const UNSEEN: [&str; 48] = ["\u{ad}", "\u{34f}", "\u{180b}", "\u{180c}", "\u{180d}", "\u{180e}", "\u{180f}", "\u{200b}", "\u{200e}", "\u{200f}",
+    "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2060}", "\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}", "\u{2065}", "\u{2066}",
+    "\u{2067}", "\u{2068}", "\u{2069}", "\u{206a}", "\u{206b}", "\u{206c}", "\u{206d}", "\u{206e}", "\u{206f}", "\u{feff}", "\u{fe00}", "\u{fe01}",
+    "\u{fe02}", "\u{fe03}", "\u{fe04}", "\u{fe05}", "\u{fe06}", "\u{fe07}", "\u{fe08}", "\u{fe09}", "\u{fe0a}", "\u{fe0b}", "\u{fe0c}", "\u{fe0d}", "\u{fe0e}", "\u{fe0f}"];
+/// The two joiners are not seen either, but some valid names in other alphabets hold them: both after a virama, a sign of
+/// the Indic scripts, and U+200C also between two letters of a joined script such as Arabic (RFC 5892, appendix A). So a
+/// domain with one is compared as text, which finds an entry with a joiner after it. At the start of a domain or directly after an ASCII sign
+/// (`BEFORE_JOINER`) a joiner is never valid: such a domain is compared with no entry, as one with a sign of `UNSEEN`.
+/// A joiner after a sign outside ASCII is not told apart from a valid one, so a blocked domain written with one is missed,
+/// an entry in plain ASCII included (provisional, PRD 0093).
+const JOINERS: [char; 2] = ['\u{200c}', '\u{200d}'];
+const BEFORE_JOINER: &str = "abcdefghijklmnopqrstuvwxyz0123456789.-";
+/// What a domain does not end in. The underscore and the hyphen may stand inside a name; Mail leaves them out at its end.
+const NO_END: &str = r#""*_", "*-""#;
 /// Every printable ASCII sign that is in no domain a sender can have, the underscore and the hyphen left out.
 const NO_DOMAIN: &str = " !\"#$%&'()*+,/:;<=>?@[]^`{|}~";
 /// A From header that may name more than one author. Some of them the store may not have read: an address it can not
@@ -256,7 +275,8 @@ mod spelled {
 /// is run against both).
 ///
 /// A From header that the store may not have read as Mail does is compared as text. It is one in which the store finds
-/// no address, such as one whose domain ends in the root dot; one with a sign after or in the domain that no domain has;
+/// no address, such as one whose domain ends in the root dot; one with a sign after or in the domain that no domain has, a
+/// joiner in it, or an underscore or a hyphen at its end;
 /// or one that may name several authors (`SEVERAL`). It is blocked when it holds an entry's address, or an entry's
 /// domain anywhere after an @. One pattern for each
 /// spelling is all a list of the longest entries has room for within the script limit, so the text is not held to
@@ -264,7 +284,7 @@ mod spelled {
 /// with no address that names no entry is not blocked.
 ///
 /// Where the store leaves a domain unconverted that still holds a mapped full stop, which its conversion would have
-/// replaced had it succeeded, or a sign of `UNREAD`, or where an address holds a
+/// replaced had it succeeded, or a sign of `UNREAD` or `UNSEEN`, or a joiner where none is valid, or where an address holds a
 /// backslash (`ESCAPED`), the script can not compare, and a list that is not empty takes the sender as blocked.
 /// That is the more restrictive reading (PRD 0093 files such mail in Junk and loses nothing).
 fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
@@ -307,11 +327,13 @@ fn listed(entries: &[&str]) -> Result<Option<String>, RenderError> {
     let mut tests: Vec<String> = [("address :is :all \"from\"", &addresses), ("address :is :domain \"from\"", &domains), ("address :matches :domain \"from\"", &below)].into_iter()
         .filter(|(_, strings)| !strings.is_empty()).map(|(test, strings)| format!(" {test} {}", list(strings))).collect();
     tests.extend(placed);
-    let signs = NO_DOMAIN.chars().map(|sign| if sign == '"' { r#""\"""#.to_owned() } else { format!("\"{sign}\"") }).collect::<Vec<_>>().join(", ");
+    let signs = NO_DOMAIN.chars().map(|sign| if sign == '"' { r#""\"""#.to_owned() } else { format!("\"{sign}\"") }).chain(JOINERS.map(|sign| format!("\"{sign}\""))).collect::<Vec<_>>().join(", ");
     let several = SEVERAL.map(|pattern| format!("\"{pattern}\"")).join(", ");
-    tests.push(format!(" allof (exists \"from\", anyof (\n  not address :matches :domain \"from\" \"*\",\n  address :contains :domain \"from\" [{signs}],\n  header :matches \"from\" [{several}],
+    tests.push(format!(" allof (exists \"from\", anyof (\n  not address :matches :domain \"from\" \"*\",\n  address :contains :domain \"from\" [{signs}],\n  address :matches :domain \"from\" [{NO_END}],\n  header :matches \"from\" [{several}],
   allof (header :matches \"from\" [\"{TWO_ADDRESSES}\"], not header :matches \"from\" [\"*<*\"])\n ), header :matches \"from\" {})", list(&named)));
-    tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.iter().chain(&UNREAD).map(|sign| format!("\"{sign}\"")).collect::<Vec<_>>().join(", ")));
+    tests.push(format!(" address :contains :domain \"from\" [{}]", MAPPED_STOPS.iter().chain(&UNREAD).chain(&UNSEEN).map(|sign| format!("\"{sign}\""))
+        .chain(JOINERS.iter().flat_map(|sign| BEFORE_JOINER.chars().map(move |before| format!("\"{before}{sign}\"")))).collect::<Vec<_>>().join(", ")));
+    tests.push(format!(" address :matches :domain \"from\" [{}]", JOINERS.map(|sign| format!("\"{sign}*\"")).join(", ")));
     tests.push(format!(" header :matches \"from\" [\"{}\"]", ESCAPED[0]));
     tests.push(format!(" allof (header :matches \"from\" [\"{}\"], not header :matches \"from\" [\"*<*\"])", ESCAPED[1]));
     Ok(Some(format!("anyof (\n{}\n)", tests.join(",\n"))))

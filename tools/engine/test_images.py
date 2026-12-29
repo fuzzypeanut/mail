@@ -2,6 +2,8 @@
 a copy of the committed lock, baseline or licence inventory, or use synthetic definitions. Nothing is pulled or started.
 Run: python -I -B tools/engine/test_images.py."""
 import copy
+import hashlib
+import json
 import pathlib
 import sys
 import tempfile
@@ -639,6 +641,42 @@ class ReleaseGate(unittest.TestCase):
             (package / "manifest.json").write_text('{"services": [{"id": "transport", "image": "%s"}]}' % DATA["baseline"]["references"]["dovecot"]["image"])
             self.assertEqual(self.gate(str(package)), 1)
         self.assertEqual(self.gate(), 3)
+
+    def test_event_in_a_build_record_is_not_read_and_the_rest_of_the_record_is(self):
+        rspamd = images.references(DATA["lock"])["rspamd"]
+        named = {"commits": [{"message": "Merge the engine: %s and deploy/engine-a, see %s" % (rspamd, images.LOCK)}]}
+
+        def statement(event=None, kind="https://slsa.dev/provenance/v1", internal=None, **definition):
+            parameters = dict({"github_event_name": "push"}, **(internal or {}))
+            if event is not None:
+                parameters["github_event_payload"] = event
+            return {"_type": "https://in-toto.io/Statement/v1", "predicateType": kind, "subject": [], "predicate": {
+                "buildDefinition": dict({"externalParameters": {}, "resolvedDependencies": [], "internalParameters": parameters}, **definition),
+                "runDetails": {}}}
+
+        def gate(document):
+            content = document if isinstance(document, bytes) else json.dumps(document).encode()
+            with tempfile.TemporaryDirectory() as work:
+                blobs = pathlib.Path(work, "blobs", "sha256")
+                blobs.mkdir(parents=True)
+                pathlib.Path(work, "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+                (blobs / hashlib.sha256(content).hexdigest()).write_bytes(content)
+                return self.gate(work)
+        # What the run was started by: the messages of the pushed commits, the text of a pull request.
+        self.assertEqual(gate(statement()), 3)
+        self.assertEqual(gate(statement(named)), 3)
+        self.assertEqual(gate(statement({"pull_request": {"body": rspamd}})), 3)
+        # What the image was built from and with, beside such an event.
+        self.assertEqual(gate(statement(named, resolvedDependencies=[{"uri": "pkg:docker/" + rspamd}])), 1)
+        self.assertEqual(gate(statement(named, externalParameters={"request": {"args": {"build-arg:FILTER": rspamd}}})), 1)
+        self.assertEqual(gate(statement(named, internal={"buildConfig": {"source": "FROM " + rspamd}})), 1)
+        self.assertEqual(gate(statement(named, internal={"github_ref_name": rspamd})), 1)
+        # The same member anywhere else, in another kind of document, or in a record that gives a key twice.
+        self.assertEqual(gate(statement(externalParameters={"github_event_payload": named})), 1)
+        self.assertEqual(gate(statement(named, kind="https://spdx.dev/Document")), 1)
+        self.assertEqual(gate({"config": {"Labels": {"github_event_payload": rspamd}}}), 1)
+        twice = json.dumps(statement(named)).replace('"runDetails": {}', '"runDetails": {}, "runDetails": {}').encode()
+        self.assertEqual(gate(twice), 1)
 
     def gate(self, *paths):
         import contextlib, io

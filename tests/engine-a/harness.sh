@@ -66,6 +66,15 @@ containers() { # containers transport|store|filter|all, and for stop and start a
     *) echo "FAIL unknown part: $1" >&2; return 2 ;;
   esac
 }
+starts() { # docker start for those of containers: first the ones whose address "heal" has fixed
+  # A stopped container gives its address back, and one without a fixed address takes the lowest that is free. Started
+  # first it could take the fixed address of another, which then does not start ("Address already in use").
+  local c fixed=() free=()
+  for c in $(containers "$1"); do
+    if [ -n "$(docker inspect -f "{{with (index .NetworkSettings.Networks \"$net\").IPAMConfig}}{{.IPv4Address}}{{end}}" "$c")" ]; then fixed+=("$c"); else free+=("$c"); fi
+  done
+  docker start "${fixed[@]}" "${free[@]}" >/dev/null
+}
 queue() { docker exec "$(workload postfix)" postqueue -c /revision/current/postfix -j; }
 ready() { # every listener of the revision answers, asked from inside the test network
   # shellcheck disable=SC1091
@@ -318,12 +327,12 @@ EOF
     # Only what this run made, by its exact names. Must work after a failed "up".
     if [ -f "$state/generated/compose.yaml" ]; then compose down -v --remove-orphans >/dev/null 2>&1 || true; fi
     docker ps -aq --filter "name=^/$id-" | while read -r c; do docker rm -fv "$c" >/dev/null 2>&1 || true; done
-    docker image rm "$built_agent:build" >/dev/null 2>&1 || true
+    docker image rm --no-prune "$built_agent:build" >/dev/null 2>&1 || true
     docker volume ls -q --filter "name=^${id}_" | while read -r v; do docker volume rm "$v" >/dev/null 2>&1 || true; done
     docker network rm "$net" >/dev/null 2>&1 || true
     docker network rm "${id}_beyond" >/dev/null 2>&1 || true    # that of beyond.sh
     docker network rm "${id}_outside" >/dev/null 2>&1 || true   # the outside vantage point of reach.sh, if a run was cut off there
-    docker image rm "$built:build" >/dev/null 2>&1 || true
+    docker image rm --no-prune "$built:build" >/dev/null 2>&1 || true
     ;;
   kill)
     # "agents": only the agents are waited for. Their programs start when the revision in force is renewed, which
@@ -331,8 +340,7 @@ EOF
     # shellcheck disable=SC2046
     docker kill -s KILL $(containers "${2:-}") >/dev/null
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers "$2") >/dev/null
+    starts "$2"
     if [ "${3:-}" = agents ]; then agents; else ready; fi
     publish >/dev/null
     ;;
@@ -390,12 +398,18 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
   backup)
     # What an operator backs up, as one set (PRD 0093, E-22): the queue volume, the mailbox volume and Mail's database.
     # The workloads are stopped while the volumes are read, so that the set is of one moment. They start again after it.
+    # The transport first and by itself, in the order of the operator's guide (deploy/engine-a/README.md, "Taking a
+    # backup"): a delivery that is under way is finished by both sides, and is not in the queue and in a mailbox.
+    stopping=$(date +%s)
+    docker stop "$(containers transport)" >/dev/null
+    docker logs --since "$stopping" "$(containers transport)" >"$state/transport-stopped.log" 2>&1
+    # The agent's own word: the transport's "terminating on signal 15" is there at the end of a lease as well.
+    grep 'postfix ended in order, no delivery was cut off' "$state/transport-stopped.log" >/dev/null || fail "the transport did not end in order: $(tail -5 "$state/transport-stopped.log")"
     # shellcheck disable=SC2046
-    docker stop $(containers all) >/dev/null
+    docker stop $(containers store) $(containers filter) >/dev/null
     backup_files "${id}_"
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers all) >/dev/null
+    starts all
     agents
     publish >/dev/null
     ;;
@@ -410,8 +424,7 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     docker kill -s KILL $(containers all) >/dev/null
     restore_files "${id}_"
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers all) >/dev/null
+    starts all
     agents
     publish >/dev/null
     ;;
@@ -456,10 +469,13 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     ;;
   partition)
     # The control link is cut with the test network itself: Mail's container, or one workload, leaves the network.
+    # When it began and when it was done is written down (out/cuts.txt), for second-copy.py.
     if [ "${2:-}" = mail ]; then docker network disconnect "$net" "$id-mail"; else
       c=$(containers "${2:-}")
       docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$c" >"$state/partition-$2.address"
+      began=$(date +%s.%N)
       docker network disconnect "$net" "$c"
+      echo "$2 $began $(date +%s.%N)" >>"$state/out/cuts.txt"
     fi
     ;;
   heal)
@@ -503,8 +519,7 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     ;;
   start)
     admit >/dev/null
-    # shellcheck disable=SC2046
-    docker start $(containers "${2:-}") >/dev/null
+    starts "${2:-}"
     ready
     publish >/dev/null
     ;;
@@ -518,11 +533,12 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     docker logs "$(workload rspamd)" 2>&1 | helper verdict "${2:?subject}" "${@:3}"
     ;;
   settle)
+    # The queue manager is woken itself: "postqueue -f" also wakes the pickup service, which the rendered transport lacks.
     # Until the transport holds no message, for at most 120 seconds. Prints the number of messages still queued.
     for i in $(seq 240); do
       left=$(queue | grep -c . || true)
       [ "$left" = 0 ] && break
-      [ $((i % 30)) = 1 ] && { docker exec "$(workload postfix)" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; }
+      [ $((i % 30)) = 1 ] && { docker exec "$(workload postfix)" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; }
       sleep 0.5
     done
     echo "$left"

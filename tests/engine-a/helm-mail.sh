@@ -75,9 +75,11 @@ checked_again() { # before pods start: the same admission and hardening check on
   tool images.py admit /mail --image-record /work/record.json --manifests /work/manifests.yaml >/dev/null \
     && tool definitions.py hardening /mail --manifests /work/manifests.yaml >/dev/null
 }
-emptied() { # no pod of the engine is left
-  kube -n "$namespace" scale statefulset mail-engine-a-postfix mail-engine-a-dovecot mail-engine-a-rspamd --replicas=0 >/dev/null \
-    && kube -n "$namespace" wait --for=delete pod/mail-engine-a-postfix-0 pod/mail-engine-a-dovecot-0 pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
+emptied() { # no pod of the engine is left; the transport ends first, as the operator's guide says ("Taking a backup")
+  kube -n "$namespace" scale statefulset mail-engine-a-postfix --replicas=0 >/dev/null \
+    && kube -n "$namespace" wait --for=delete pod/mail-engine-a-postfix-0 --timeout=120s >/dev/null \
+    && kube -n "$namespace" scale statefulset mail-engine-a-dovecot mail-engine-a-rspamd --replicas=0 >/dev/null \
+    && kube -n "$namespace" wait --for=delete pod/mail-engine-a-dovecot-0 pod/mail-engine-a-rspamd-0 --timeout=120s >/dev/null
 }
 filled() { # a new pod of each, which runs
   local program
@@ -127,8 +129,8 @@ answer() { # one request, in a subshell: every step must succeed ("set -e" does 
     unhang-*) program=$(part "${1#unhang-}") && agent_signal "$program" CONT ;;
     backup-all) emptied && h backup-files "${id}_k3s-" && filled ;;
     put-off) put_off kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j ;;
-    show-queue) kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j >"$live_out/queue.jsonl" || { rm -f "$live_out/queue.jsonl"; return 1; } ;;
     flush-transport) kicked kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA ;;
+    show-queue) kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j >"$live_out/queue.jsonl" || { rm -f "$live_out/queue.jsonl"; return 1; } ;;
     peer-accepts-later) touch "$state/k3s-run/peer/accepts-later" ;;
     command-*) command_of_mail "${1#command-}" ;;
     *) echo "unknown request"; return 1 ;;
@@ -146,6 +148,8 @@ mail_case() { # one live case of src/engine/a/live.rs, then NAME=value settings 
     { tail -60 "$file"; echo "--- what the case asked for"; tail -40 "$state/out/live-k3s-requests.txt"; } >&2
     fail "the live case $name failed on K3s"
   fi
+  # A case that passed although a change was first answered "pending": which program it was, for whoever reads the run.
+  if grep -q 'the change after the restore was answered' "$file"; then grep -E 'engine a: |the change after the restore was answered' "$file" >&2; fi
   if grep -q '^FAIL' "$state/out/live-k3s-requests.txt"; then cat "$state/out/live-k3s-requests.txt" >&2; fail "the harness could not do on K3s what the live case $name asked of it"; fi
   keeper_start
   located       # the pods that were replaced meanwhile, for this shell
@@ -165,7 +169,7 @@ for stage in engine-a-live:/fp-mail-tests runtime:/usr/local/bin/fp-mail; do
   docker create --name "$id-k3s-binary" --network none "$id-k3s-${stage%%:*}:test" none >/dev/null
   docker cp -q "$id-k3s-binary:${stage#*:}" "$state/k3s-run/mail/bin/"
   docker rm -f "$id-k3s-binary" >/dev/null
-  docker image rm "$id-k3s-${stage%%:*}:test" >/dev/null 2>&1 || true
+  docker image rm --no-prune "$id-k3s-${stage%%:*}:test" >/dev/null 2>&1 || true
 done
 cp -r "$state/secrets/binding" "$state/k3s-run/mail/engine/engine-a"
 echo '{"version": 1, "engine": "engine-a"}' >"$state/k3s-run/mail/engine/mail-engine.json"

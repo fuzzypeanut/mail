@@ -3,7 +3,7 @@ signer the peer uses, the reading of a revision directory and of the filter's lo
 and judgement (E-20: a published port fails it). Each has a case that must fail. Run by tests/engine-a.sh in the pinned Python image.
 usage: python -I -B test_harness.py
 """
-import base64, contextlib, http.client, http.server, io, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, types, unittest
+import base64, contextlib, http.client, importlib, http.server, io, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -706,6 +706,60 @@ class Provider(unittest.TestCase):
             refuses.clear()
             self.assertEqual(self.asks(engine, "POST", "/api/user", grace)[0], 200)
             self.assertEqual(self.asks(engine, "GET", "/api/user"), (200, [{"email": "grace@example.test", "login": "grace@example.test"}]))
+
+
+class SecondCopy(unittest.TestCase):
+    """Lines as the pinned programs wrote them on 2026-12-29 (445b084), with a time in front as docker logs gives it."""
+    CASE = "assertion failed: blocked senders, personal, the rollout stopped by cutting off the transport: 1 messages are in the inbox and in Junk, filed under both values of the setting"
+    CUTS = "filter 30.0 30.2\ntransport 67.45 67.7\n"
+    SAVED = "Dec 29 14:39:07 lmtp(olivia@e8-partial.test)<2045><xE4>: Info: sieve: msgid=<one@live.test>: "
+    STORE = [(40, "fp-mail-engine-agent: revision 16 5c03 is in force"), (67.4, SAVED + "stored mail into mailbox 'INBOX'"),
+             (68.1, "fp-mail-engine-agent: revision 17 5c04 is in force; dovecot reads the files that changed at each use"),
+             (138.2, SAVED + "fileinto action: stored mail into mailbox 'Junk'")]
+    TRANSPORT = [(67.3, "Dec 29 14:39:07 mail postfix/cleanup[3419]: A79BB322196D: message-id=<one@live.test>"),
+                 (67.3, "Dec 29 14:39:07 mail postfix/qmgr[3402]: A79BB322196D: from=<probe-personal-2@peer.test>, size=594, nrcpt=1 (queue active)"),
+                 (70.2, "fp-mail-engine-agent: the lease is over: postfix was stopped"), (137.0, "fp-mail-engine-agent: started postfix"),
+                 (138.3, "Dec 29 14:40:18 mail postfix/lmtp[3792]: A79BB322196D: to=<a@mailbox.invalid>, relay=dovecot[192.0.2.5]:2424, dsn=2.0.0, status=sent (250 2.0.0 Saved)"),
+                 (138.3, "Dec 29 14:40:18 mail postfix/qmgr[3785]: A79BB322196D: removed")]
+
+    def said(self, store=STORE, transport=TRANSPORT, cuts=CUTS, case=CASE, since=50.0):
+        def log(entries):
+            return "\n".join(f"1970-01-01T00:{int(at) // 60:02}:{at % 60:012.9f}Z {line}" for at, line in sorted(entries, key=lambda entry: entry[0]))
+        known, said = importlib.import_module("second-copy").explain(log(store), log(transport), cuts, case, since)
+        return known, "\n".join(said)
+
+    def test_the_known_cause_is_named_with_the_time_of_the_cut(self):
+        known, said = self.said()
+        self.assertTrue(known, said)
+        self.assertIn("00:01:07.400 in INBOX under revision 16, 00:02:18.200 in Junk under revision 17; cuts of the transport: 00:01:07.450 to 00:01:07.700", said)
+        self.assertIn("the transport was stopped at the end of its lease: 00:01:10.200; the store was stopped at the end of its lease: not noted", said)
+
+    def test_any_other_pattern_is_a_new_finding(self):
+        def result(status):
+            return self.TRANSPORT + [(67.45, f"Dec 29 14:39:07 mail postfix/lmtp[3432]: A79BB322196D: to=<a@mailbox.invalid>, dsn=2.0.0, status={status}")]
+        for name, changed in {
+            "answered": {"transport": result("sent (250 2.0.0 Saved)")},
+            "deferred": {"transport": result("deferred (lost connection)")},
+            "no result of the second save": {"transport": [entry for entry in self.TRANSPORT if "lmtp[" not in entry[1] and "removed" not in entry[1]]},
+            "before the case began": {"since": 100.0},
+            "not started again": {"transport": [entry for entry in self.TRANSPORT if "started" not in entry[1]]},
+            "no cut recorded": {"cuts": ""},
+            "another part was cut": {"cuts": "filter 67.45 67.7\n"},
+            "saved long before the cut": {"cuts": "transport 69.0 69.2\n"},
+            "saved after the cut": {"cuts": "transport 66.0 66.2\n"},
+            "one revision": {"store": [entry for entry in self.STORE if "revision 17" not in entry[1]]},
+            "no revision known": {"store": [entry for entry in self.STORE if "in force" not in entry[1]]},
+            "Junk first": {"store": [(at, line.replace("INBOX", "x").replace("Junk", "INBOX").replace("'x'", "'Junk'")) for at, line in self.STORE]},
+            "a third save": {"store": self.STORE + [(139.0, self.SAVED + "fileinto action: stored mail into mailbox 'Junk'")]},
+            "handed over twice": {"transport": self.TRANSPORT + [(67.35, self.TRANSPORT[0][1].replace("A79BB322196D", "B79BB322196D"))]},
+            "not in the transport's log": {"transport": []},
+            "more were counted": {"case": self.CASE.replace("1 messages", "2 messages")},
+            "another failure": {"case": "the change is made: left: Pending right: Active"},
+            "nothing in the logs": {"store": [], "transport": []},
+        }.items():
+            with self.subTest(name):
+                known, said = self.said(**changed)
+                self.assertFalse(known, said)
 
 
 if __name__ == "__main__":
