@@ -167,6 +167,14 @@ run_phase background_crowd
 docker restart -t 1 "$project-identity" >/dev/null
 access_policy crowd
 crowd=$(fixture background_crowd_ids | tail -1)
+# The member's other mailboxes stay out of it: while two of them are synchronized, the requested one rightly waits.
+others="FROM account WHERE (organization, actor) IN (SELECT organization, actor FROM account WHERE email='access-sync@example.test') AND email<>'access-sync@example.test'"
+for _ in $(seq 1 300); do
+    sql "UPDATE account SET sync_requested=false, sync_continues=false, next_sync_at=clock_timestamp() + interval '1 hour' WHERE id IN (SELECT id $others)"
+    [ "$(sql "SELECT count(*) $others AND sync_claim IS NOT NULL")" != 0 ] || break
+    sleep .2
+done
+expect "the member's other mailboxes that are being synchronized" "$(sql "SELECT count(*) $others AND sync_claim IS NOT NULL")" 0
 as_owner >/dev/null <<SQL
 BEGIN;
 INSERT INTO actor_access (organization, actor, authorized_at) SELECT 'org-first', actor, clock_timestamp() FROM unnest('$crowd'::uuid[]) actor;
@@ -174,13 +182,20 @@ INSERT INTO account SELECT (jsonb_populate_record(a, jsonb_build_object('id', ge
     'email', 'crowd@example.test', 'next_sync_at', clock_timestamp() - interval '1 day', 'last_sync_at', NULL, 'sync_requested', false,
     'sync_claim', NULL, 'sync_lease_until', NULL))).*
     FROM account a, unnest('$crowd'::uuid[]) c(actor) WHERE a.email='access-send@example.test';
+-- Whose turn came when. The end of a synchronization says nothing about that: those of the 320 fail at once.
+CREATE TABLE access_turn (n bigserial, email text NOT NULL);
+CREATE FUNCTION access_turn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS 'BEGIN INSERT INTO access_turn (email) VALUES (NEW.email); RETURN NEW; END';
+CREATE TRIGGER access_turn AFTER UPDATE ON account FOR EACH ROW WHEN (OLD.sync_claim IS NULL AND NEW.sync_claim IS NOT NULL) EXECUTE FUNCTION access_turn();
 UPDATE account SET sync_requested=true, next_sync_at=clock_timestamp() + interval '1 hour', last_sync_at=NULL WHERE email='access-sync@example.test';
 COMMIT;
 SQL
 for _ in $(seq 1 150); do [ "$(mailbox 'last_sync_at IS NOT NULL')" != t ] || break; sleep .2; done
-untouched=$(sql "SELECT count(*) FROM account WHERE email='crowd@example.test' AND status='connected' AND sync_claim IS NULL AND next_sync_at < clock_timestamp()")
 expect 'the synchronization that a member asked for beside 320 allowed members' "$(mailbox 'last_sync_at IS NOT NULL')" t
-[ "$untouched" -ge 240 ] || { echo "FAIL the synchronization that a member asked for came after $((320 - untouched)) others"; on_failure; exit 1; }
+earlier=$(sql "SELECT count(*) FROM access_turn WHERE email='crowd@example.test' AND n < (SELECT min(n) FROM access_turn WHERE email='access-sync@example.test')")
+# Three can start with it at the same moment.
+[ "$earlier" -le 20 ] || { echo "FAIL the synchronization that a member asked for began after $earlier others"; on_failure; exit 1; }
+sql "UPDATE account SET next_sync_at=clock_timestamp() WHERE id IN (SELECT id $others)"
+sql 'DROP TRIGGER access_turn ON account; DROP FUNCTION access_turn(); DROP TABLE access_turn' >/dev/null
 # The platform needs longer for all of them than the four seconds for which an answer is valid. The member whom the SDK would
 # name first, by the ID, has waited longest and has a turn all the same.
 run_phase background_crowd_slow
@@ -206,7 +221,7 @@ run_phase background_healthy
 expect 'the messages for the server whose places are taken' "$(sql "SELECT count(*) FROM submission WHERE subject='Crowd' AND status='queued' AND attempts=0")" 316
 sql "DELETE FROM submission WHERE subject='Crowd'; DELETE FROM actor_access x USING account a WHERE a.email='crowd@example.test' AND x.actor=a.actor; DELETE FROM account WHERE email='crowd@example.test'"
 access_policy current
-echo "PASS with 320 allowed members waiting longer, a requested synchronization ran after at most $((320 - untouched)) others and a message for a healthy server was sent; with a slow platform the one who waited longest still had a turn"
+echo "PASS with 320 allowed members waiting longer, a requested synchronization began after $earlier others and a message for a healthy server was sent; with a slow platform the one who waited longest still had a turn"
 
 # The check whether Mail is alive does not count mailboxes: it answers while the table that the count needs is locked.
 locked() { sql "SELECT count(*) FROM pg_locks WHERE relation='actor_access'::regclass AND mode='AccessExclusiveLock' AND granted"; }
