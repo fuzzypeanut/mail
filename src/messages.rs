@@ -142,22 +142,20 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fau
     let size = stored.unwrap_or(located.size);
     // A size that the server gave wrongly as negative or too large.
     if !(0..=mime::MAX_MESSAGE_BYTES as i32).contains(&size) { return Err(TOO_LARGE) }
-    let space = content::reading(who.id, size as usize).await?;
+    let mut space = content::reading(who.id, size as usize).await?;
     if stored.is_some() && let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? {
         return Ok((located, Raw::new(raw, space)));
     }
     let account = access::account(app, who, located.account_id, Level::Read).await?;
-    // One limit for everything that is asked of the server, because the memory stays reserved meanwhile.
-    let raw = tokio::time::timeout(DOWNLOAD, async {
-        let mut connection = accounts::connect_imap(app, &account).await?;
-        let raw = async {
-            let selected = imap::select(&mut connection, &located.folder).await?;
-            if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
-            whole(&mut connection, located.uid as u32, size as usize).await
-        }.await;
-        tokio::spawn(imap::logout(connection));
-        raw
-    }).await.unwrap_or(Err(Failure::Timeout)).map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
+    let in_parts = size > sync::BODY_CACHE_LIMIT;
+    let mut raw = download(app, &account, &located, size as usize, in_parts).await;
+    if in_parts && size as usize <= WHOLE && matches!(raw, Err(Failure::Protocol)) {
+        // Some servers write the answer with a part so that it can't be read. In one piece it takes three times the size.
+        drop(space);
+        space = content::reading(who.id, size as usize * 3 / 2).await?;
+        raw = download(app, &account, &located, size as usize, false).await;
+    }
+    let raw = raw.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
     // A message that the database can't keep is shown all the same.
     match sync::store_body(app.db.begin().await?, id, &raw).await {
         Err(error) if sync::refuses(&error) => eprintln!("mail: the content of a message could not be stored"),
@@ -166,10 +164,28 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fau
     Ok((located, Raw::new(raw, space)))
 }
 
+/// The largest message that is fetched in one piece, from a server that sends no readable parts: more would not fit in Mail's
+/// memory.
+const WHOLE: usize = 32 * 1024 * 1024;
+
+/// There is one limit for everything that is asked of the server, because the memory stays reserved meanwhile.
+async fn download(app: &App, account: &accounts::Account, located: &Located, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
+    tokio::time::timeout(DOWNLOAD, async {
+        let mut connection = accounts::connect_imap(app, account).await?;
+        let raw = async {
+            let selected = imap::select(&mut connection, &located.folder).await?;
+            if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
+            whole(&mut connection, located.uid as u32, size, in_parts).await
+        }.await;
+        tokio::spawn(imap::logout(connection));
+        raw
+    }).await.unwrap_or(Err(Failure::Timeout))
+}
+
 /// Fetch a message, a large one in parts, so that it is held only once. The size is the server's, for which the memory is
 /// reserved. Some servers name it a little wrongly; a message that is much larger or smaller than that is refused.
-async fn whole(connection: &mut imap::Connection, uid: u32, size: usize) -> Result<Option<Vec<u8>>, Failure> {
-    if size <= sync::BODY_CACHE_LIMIT as usize {
+async fn whole(connection: &mut imap::Connection, uid: u32, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
+    if !in_parts {
         let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
         let raw = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
         return if raw.is_some_and(|raw| raw.len() > most(size)) { Err(Failure::Protocol) } else { Ok(raw.map(<[u8]>::to_vec)) };
