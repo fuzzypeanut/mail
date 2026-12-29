@@ -5,7 +5,7 @@ use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}, 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, CONFLICT, actor, audit, body, if_match, imap, mime, net::{Endpoint, Failure, Security}, ok, smtp};
+use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, CONFLICT, UNAVAILABLE, actor, audit, body, if_match, imap, mime, net::{Endpoint, Failure, Security}, ok, smtp};
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct Account {
@@ -36,7 +36,7 @@ pub struct Account {
 
 pub const COLUMNS: &str = "organization,actor,id,revision,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,
     smtp_security,username,sealed_credential,sent_copy,status,status_code,last_sync_at,keywords_supported,
-    (sync_requested OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared";
+    (sync_requested OR sync_continues OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared";
 
 impl Account {
     pub fn imap(&self) -> Endpoint {
@@ -387,13 +387,22 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
 pub async fn remove(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
     let revision = if_match(&headers)?;
-    let deleted = sqlx::query("DELETE FROM account WHERE id=$1 AND organization=$2 AND actor=$3 AND revision=$4")
-        .bind(target.id).bind(&who.organization).bind(who.id).bind(revision).execute(&app.db).await?;
-    if deleted.rows_affected() == 0 {
+    // With a large mailbox this takes longer than somebody may wait. It goes on when the request is given up.
+    let (removing, remover) = (app.clone(), who.clone());
+    let removed = tokio::spawn(async move {
+        let mut tx = crate::pool::patient(&removing.db).await?;
+        let deleted = sqlx::query("DELETE FROM account WHERE id=$1 AND organization=$2 AND actor=$3 AND revision=$4")
+            .bind(target.id).bind(&remover.organization).bind(remover.id).bind(revision).execute(&mut *tx).await?.rows_affected() == 1;
+        if deleted {
+            audit(&mut *tx, &remover, "account.remove", Some(target.id), "success").await?;
+            tx.commit().await?;
+        }
+        Ok::<bool, Fault>(deleted)
+    }).await.map_err(|_| UNAVAILABLE)??;
+    if !removed {
         owned(&app, &who, target.id).await?;
         return Err(STALE);
     }
-    audit(&app.db, &who, "account.remove", Some(target.id), "success").await?;
     ok(json!({"deleted": true}))
 }
 

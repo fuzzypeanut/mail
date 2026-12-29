@@ -41,3 +41,31 @@ One forward-only migration adds the claim token. Submissions being sent during t
 
 - Several messages over one SMTP connection.
 - Limits set by the operator, and per-provider sending quotas.
+
+## Addition of 2026-12-29: shares of members and mail servers
+
+A security review found more places where one member or one mail server could take what the others need. These limits are in place:
+
+- R-7 now holds for deliveries and Sent copies together, with 64 MiB instead of 96, because reading and storing received mail have reservations of their own in Mail's 256 MiB (`src/content.rs`). Sent copies take at most half of the 64 MiB, or one larger copy goes alone, so a server that hangs with them does not hold up deliveries.
+- Synchronizations, and the searches for Sent copies, have four places each. One member has at most two of them and one mail server three. A mailbox that can't be opened does not take a turn for each of its messages.
+- What a mail server may send in one answer is limited before the IMAP library reads it.
+
+**Provisional, for the owner to confirm.** The restrictive answers are in place so that work can continue. For each member:
+
+| What | Limit |
+|---|---|
+| Drafts | 1,000 |
+| Attachments of one draft | 100 |
+| Messages whose content is kept for sending | 2,000 |
+| Attachments of drafts and the content of those messages, together | 4 GiB |
+| Downloaded mail | the newest 5 GiB; older messages are read from the mail server when they are opened |
+
+At a limit only adding more is refused. What is stored stays readable and can be deleted.
+
+**What was in the Inbox before Mail stays where it is.** Its first synchronization can take several passes (more than 5,000 messages, or longer than 90 seconds). Mail remembers the highest UID of the Inbox when that synchronization begins, before it stores a message, and does so again when the server renumbers the Inbox. Rules and blocked senders apply only to messages above it, also after an interruption. An Inbox from an earlier version gets the UIDNEXT of its last finished synchronization: what was not taken in by then counts as old. Old mail that the earlier version had already stored as new and that still waits for rules at the update (Mail applies them to 500 messages in each synchronization) still gets them.
+
+**After 1.0:**
+
+- The growth of the audit table, and the number of message headers that one member's mailboxes may bring.
+- Removing a mailbox is one transaction whose statement may take 300 seconds. That is enough for roughly 190,000 cached messages or 12 GB (estimated from a measurement on 2026-12-29). A larger mailbox can't be removed. Removal in parts must keep the synchronization from the account meanwhile, or old mail counts as new.
+- A member can't discard a message that could not be sent. Its content goes after 90 days.

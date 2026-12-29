@@ -1,16 +1,18 @@
 //! Message listing, search, reading, attachments and server-side message operations.
 
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex}, time::Duration};
 use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{Postgres, QueryBuilder, Row, ValueRef, types::{Json, JsonRawValue}};
 use uuid::Uuid;
-use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, imap, mime, ok, sync};
+use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw, Space}, imap, mime, net::Failure, ok, sync};
 
 const PAGE: i64 = 100;
 pub const CHUNK: usize = 2 * 1024 * 1024;
+/// How long the download of one message may take in all: less than others wait for the memory that it needs.
+const DOWNLOAD: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -46,19 +48,46 @@ fn decode_cursor(cursor: &str) -> Option<(chrono::DateTime<chrono::Utc>, Uuid)> 
     Some((chrono::DateTime::from_timestamp_micros(micros.parse().ok()?)?, Uuid::parse_str(id).ok()?))
 }
 
-const ITEM: &str = "m.id, m.account_id, m.folder_id, m.subject, m.from_name, m.from_address, m.recipients, m.sent_at, m.seen, m.flagged,
+/// Many recipients are read apart (`long_recipients`).
+const ITEM: &str = "m.id, m.account_id, m.folder_id, m.subject, m.from_name, m.from_address,
+    CASE WHEN octet_length(m.recipients::text) <= 1024 THEN m.recipients END, m.sent_at, m.seen, m.flagged,
     m.answered, m.has_attachments, m.keywords, m.preview, m.size, m.snoozed_until, f.role,
     (SELECT count(*) FROM message t WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key) AS thread_count";
 
-fn item(row: &sqlx::postgres::PgRow) -> Value {
-    json!({
+/// Rows of a message and its recipients, for messages with many of them.
+type Long = BTreeMap<Uuid, sqlx::postgres::PgRow>;
+
+/// The recipients of the messages that have more than fit in a list where each has few, and the room for the answer.
+async fn long_recipients(app: &App, member: Uuid, rows: &[sqlx::postgres::PgRow]) -> Result<(Long, Option<Space>), Fault> {
+    let ids: Vec<Uuid> = rows.iter().filter(|row| row.try_get_raw(6).is_ok_and(|value| value.is_null())).map(|row| row.get(0)).collect();
+    if ids.is_empty() { return Ok((BTreeMap::new(), None)) }
+    let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(octet_length(recipients::text)),0)::int8 FROM message WHERE id = ANY($1)").bind(&ids).fetch_one(&app.db).await?;
+    // They stay the text that the database has, so their number does not matter.
+    let space = content::answering(member, size, 0, 0).await?;
+    let long = sqlx::query("SELECT id, recipients FROM message WHERE id = ANY($1)").bind(&ids).fetch_all(&app.db).await?;
+    Ok((long.into_iter().map(|row| (row.get(0), row)).collect(), space))
+}
+
+/// A message in an answer.
+#[derive(Serialize)]
+struct Item<'a> { #[serde(flatten)] head: Value, recipients: &'a JsonRawValue, #[serde(skip_serializing_if = "Option::is_none")] body: Option<mime::View> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Items<'a> { items: Vec<Item<'a>>, #[serde(skip_serializing_if = "Option::is_none")] next_cursor: Option<Option<String>> }
+
+fn item<'a>(row: &'a sqlx::postgres::PgRow, long: &'a Long) -> Item<'a> {
+    static NONE: std::sync::LazyLock<mime::Recipients> = std::sync::LazyLock::new(mime::no_recipients);
+    let recipients = row.get::<Option<Json<&JsonRawValue>>,_>(6).or_else(|| long.get(&row.get::<Uuid,_>(0)).map(|row| row.get(1)));
+    // A message with many recipients that is removed meanwhile is shown without them.
+    Item { recipients: recipients.map_or(&**NONE, |all| all.0), body: None, head: json!({
         "id": row.get::<Uuid,_>(0), "accountId": row.get::<Uuid,_>(1), "folderId": row.get::<Uuid,_>(2), "subject": row.get::<String,_>(3),
-        "from": {"name": row.get::<String,_>(4), "address": row.get::<String,_>(5)}, "recipients": row.get::<Value,_>(6),
+        "from": {"name": row.get::<String,_>(4), "address": row.get::<String,_>(5)},
         "sentAt": row.get::<chrono::DateTime<chrono::Utc>,_>(7), "seen": row.get::<bool,_>(8), "flagged": row.get::<bool,_>(9),
         "answered": row.get::<bool,_>(10), "hasAttachments": row.get::<bool,_>(11), "keywords": row.get::<Value,_>(12),
         "preview": row.get::<String,_>(13), "size": row.get::<i32,_>(14), "snoozedUntil": row.get::<Option<chrono::DateTime<chrono::Utc>>,_>(15),
         "folderRole": row.get::<Option<String>,_>(16), "threadCount": row.get::<i64,_>(17),
-    })
+    }) }
 }
 
 /// Restrict every query to accounts the actor may read in the current organization.
@@ -119,7 +148,8 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap, query: Result
         rows.truncate(limit as usize);
         rows.last().map(|r| format!("{}.{}", r.get::<chrono::DateTime<chrono::Utc>,_>(7).timestamp_micros(), r.get::<Uuid,_>(0)))
     }).flatten();
-    ok(json!({"items": rows.iter().map(item).collect::<Vec<_>>(), "nextCursor": next}))
+    let (long, space) = long_recipients(&app, who.id, &rows).await?;
+    content::answer(space, ok(Items { items: rows.iter().map(|row| item(row, &long)).collect(), next_cursor: Some(next) }))
 }
 
 #[derive(sqlx::FromRow)]
@@ -132,26 +162,84 @@ pub async fn locate(app: &App, who: &Actor, ids: &[Uuid], need: Level) -> Result
     Ok(sqlx::query_as(&statement).bind(ids).bind(&who.organization).bind(who.id).bind(&who.groups).fetch_all(&app.db).await?)
 }
 
-/// Return the raw message, fetching it from the server on demand when it is not cached.
-pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Vec<u8>), Fault> {
+/// Return the raw message, fetching it from the server on demand when it is not cached. The memory for it is reserved until
+/// it is dropped.
+pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fault> {
     let located = locate(app, who, &[id], Level::Read).await?.pop().ok_or(MISSING)?;
-    if let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>("SELECT raw FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await? {
-        return Ok((located, raw));
+    let stored: Option<i32> = sqlx::query_scalar("SELECT octet_length(raw) FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await?;
+    let size = stored.unwrap_or(located.size);
+    // A size that the server gave wrongly as negative or too large.
+    if !(0..=mime::MAX_MESSAGE_BYTES as i32).contains(&size) { return Err(TOO_LARGE) }
+    let mut space = content::reading(who.id, size as usize).await?;
+    if stored.is_some() && let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? {
+        return Ok((located, Raw::new(raw, space)));
     }
-    if located.size as usize > mime::MAX_MESSAGE_BYTES { return Err(TOO_LARGE) }
     let account = access::account(app, who, located.account_id, Level::Read).await?;
-    let mut connection = accounts::connect_imap(app, &account).await.map_err(Fault::server)?;
-    let result = async {
-        let selected = imap::select(&mut connection, &located.folder).await?;
-        if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
-        let fetched = imap::fetch(&mut connection, &[located.uid as u32], "(UID BODY.PEEK[])").await?;
-        Ok(fetched.iter().find(|f| f.uid == Some(located.uid as u32)).and_then(|f| f.body()).map(<[u8]>::to_vec))
-    }.await;
-    imap::logout(connection).await;
-    let raw = result.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
-    if raw.len() > mime::MAX_MESSAGE_BYTES { return Err(TOO_LARGE) }
-    sync::store_body(app.db.begin().await?, id, &raw).await?;
-    Ok((located, raw))
+    let in_parts = size > sync::BODY_CACHE_LIMIT;
+    let mut raw = download(app, &account, &located, size as usize, in_parts).await;
+    if in_parts && size as usize <= WHOLE && matches!(raw, Err(Failure::Protocol)) {
+        // For a server that writes the answer with a part so that it can't be read. In one piece it takes three times the size.
+        drop(space);
+        space = content::reading(who.id, size as usize * 3 / 2).await?;
+        raw = download(app, &account, &located, size as usize, false).await;
+    }
+    let raw = raw.map_err(Fault::server)?.ok_or(Fault(StatusCode::GONE, "MESSAGE_GONE", "This message is no longer on the server."))?;
+    // A message that the database can't keep is shown all the same.
+    match sync::store_body(app.db.begin().await?, id, &raw).await {
+        Err(error) if sync::refuses(&error) => eprintln!("mail: the content of a message could not be stored"),
+        stored => stored?,
+    }
+    Ok((located, Raw::new(raw, space)))
+}
+
+/// The largest message that is fetched in one piece, from a server that sends no readable parts: more would not fit in Mail's
+/// memory.
+const WHOLE: usize = 32 * 1024 * 1024;
+
+/// There is one limit for everything that is asked of the server, because the memory stays reserved meanwhile.
+async fn download(app: &App, account: &accounts::Account, located: &Located, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
+    tokio::time::timeout(DOWNLOAD, async {
+        let mut connection = accounts::connect_imap(app, account).await?;
+        let raw = async {
+            let selected = imap::select(&mut connection, &located.folder).await?;
+            if selected.uidvalidity as i64 != located.uidvalidity { return Ok(None) }
+            whole(&mut connection, located.uid as u32, size, in_parts).await
+        }.await;
+        tokio::spawn(imap::logout(connection));
+        raw
+    }).await.unwrap_or(Err(Failure::Timeout))
+}
+
+/// Fetch a message, a large one in parts, so that it is held only once. The size is the server's, for which the memory is
+/// reserved. Some servers name it a little wrongly; a message that is much larger or smaller than that is refused.
+async fn whole(connection: &mut imap::Connection, uid: u32, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
+    if !in_parts {
+        let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
+        let raw = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());
+        return if raw.is_some_and(|raw| raw.len() > most(size)) { Err(Failure::Protocol) } else { Ok(raw.map(<[u8]>::to_vec)) };
+    }
+    connection.session.as_mut().expected(true);
+    let mut raw = Vec::with_capacity(size);
+    loop {
+        let fetched = imap::fetch(connection, &[uid], &format!("(UID BODY.PEEK[]<{}.{CHUNK}>)", raw.len())).await?;
+        // It is not there any more.
+        let Some(part) = fetched.iter().find(|f| f.uid == Some(uid)) else { return Ok(None) };
+        if add_part(&mut raw, part.body().unwrap_or_default(), size)? { return Ok(Some(raw)) }
+    }
+}
+
+fn most(size: usize) -> usize { size + size / 4 + CHUNK }
+
+/// Add the next part of a message. Whether the message is complete: a server may send less than it was asked for, so a short
+/// part is not the end. The end is a part without content, or the size that the server named.
+fn add_part(raw: &mut Vec<u8>, part: &[u8], size: usize) -> Result<bool, Failure> {
+    // A server that knows no parts sends the whole message.
+    let all = raw.is_empty() && part.len() > CHUNK;
+    if part.len() > CHUNK && !all || raw.len() + part.len() > most(size) { return Err(Failure::Protocol) }
+    raw.extend_from_slice(part);
+    let complete = all || part.is_empty() || raw.len() == size;
+    if complete && raw.len() < size - size / 4 { return Err(Failure::Protocol) }
+    Ok(complete)
 }
 
 #[derive(Deserialize)]
@@ -165,18 +253,22 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     scope(&mut query, &who);
     query.push(" WHERE m.id=").push_bind(target.id);
     let row = query.build().fetch_optional(&app.db).await?.ok_or(MISSING)?;
-    let Some((view, _)) = mime::view(&raw) else {
+    let (raw, view, summary, attachments) = crate::html::apart(who.id, move || {
+        let (view, summary, attachments) = (mime::view(&raw), mime::summarize(&raw), mime::all_attachments(&raw));
+        (raw, view, summary, attachments)
+    }).await?;
+    let Some((view, _)) = view else {
         return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "MALFORMED_MESSAGE", "This message could not be read safely."));
     };
-    let summary = mime::summarize(&raw);
-    let mut value = item(&row);
-    value["body"] = serde_json::to_value(view).map_err(|_| crate::UNAVAILABLE)?;
-    value["messageId"] = json!(summary.message_id);
-    value["allAttachments"] = json!(mime::all_attachments(&raw));
+    let long = sqlx::query("SELECT id, recipients FROM message WHERE id=$1 AND octet_length(recipients::text) > 1024").bind(target.id)
+        .fetch_optional(&app.db).await?.into_iter().map(|row| (row.get(0), row)).collect();
+    let mut value = Item { body: Some(view), ..item(&row, &long) };
+    value.head["messageId"] = json!(summary.message_id);
+    value.head["allAttachments"] = json!(attachments);
     if row.get::<Option<String>, _>(16).as_deref() == Some("junk") {
-        value["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
+        value.head["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
     }
-    ok(value)
+    content::answer(Some(raw.done()), ok(value))
 }
 
 /// The levels whose blocked senders match a message in Junk now (PRD 0067 B-8), found as for new mail: the lists that
@@ -196,12 +288,13 @@ static DIGESTS: Mutex<BTreeMap<Uuid, Option<[u8; 32]>>> = Mutex::new(BTreeMap::n
 
 /// What is known of the content of these messages (`mime::digest`). A message whose content is not cached has no entry:
 /// it was not downloaded yet, is large and was never opened, or is older than the retention period.
-async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fault> {
+async fn digests(app: &App, member: Uuid, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fault> {
     let mut found = BTreeMap::new();
     if ids.is_empty() { return Ok(found) }
     let cached: Vec<(Uuid, i32)> = sqlx::query_as("SELECT message_id, octet_length(raw) FROM message_body WHERE message_id = ANY($1) ORDER BY 2, 1")
         .bind(ids).fetch_all(&app.db).await?;
     let mut left = COMPARED;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
     for (id, size) in cached {
         let known = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?.get(&id).copied();
         let digest = match known {
@@ -209,8 +302,11 @@ async fn digests(app: &App, ids: &[Uuid]) -> Result<BTreeMap<Uuid, [u8; 32]>, Fa
             None => {
                 left -= size as i64;
                 if left < 0 { break }
-                let Some(raw) = sqlx::query_scalar::<_, Vec<u8>>("SELECT raw FROM message_body WHERE message_id=$1").bind(id).fetch_optional(&app.db).await? else { continue };
-                let digest = tokio::task::spawn_blocking(move || mime::digest(&raw)).await.map_err(|_| crate::UNAVAILABLE)?;
+                // Without room for it in time this one is not known; the conversation is shown all the same.
+                let Ok(Ok(space)) = tokio::time::timeout_at(until, content::reading(member, size as usize)).await else { continue };
+                let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? else { continue };
+                let raw = Raw::new(raw, space);
+                let Ok(Ok(digest)) = tokio::time::timeout_at(until, crate::html::apart(member, move || mime::digest(&raw))).await else { continue };
                 let mut kept = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?;
                 if kept.len() >= 50_000 { kept.clear() }
                 kept.insert(id, digest);
@@ -276,18 +372,19 @@ pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let mut folders: BTreeMap<&str, BTreeSet<Uuid>> = BTreeMap::new();
     for message in &messages { if let Some(id) = message.message_id { folders.entry(id).or_default().insert(message.folder); } }
     let candidates: Vec<Uuid> = messages.iter().filter(|m| m.message_id.is_some_and(|id| folders[id].len() > 1)).map(|m| m.id).collect();
-    let content = digests(&app, &candidates).await?;
+    let content = digests(&app, who.id, &candidates).await?;
     let mut shown = merged(&messages, &content);
     shown.sort_by_key(|(index, _)| (rows[*index].get::<chrono::DateTime<chrono::Utc>,_>(7), messages[*index].id));
-    ok(json!({"items": shown.iter().map(|(index, copies)| {
-        let mut value = item(&rows[*index]);
+    let (long, space) = long_recipients(&app, who.id, &rows).await?;
+    content::answer(space, ok(Items { next_cursor: None, items: shown.iter().map(|(index, copies)| {
+        let mut value = item(&rows[*index], &long);
         // Unread or starred in one place is unread or starred here.
         let all = || std::iter::once(index).chain(copies);
-        value["seen"] = json!(all().all(|i| rows[*i].get::<bool,_>(8)));
-        value["flagged"] = json!(all().any(|i| rows[*i].get::<bool,_>(9)));
-        value["copies"] = json!(copies.iter().map(|i| json!({"id": messages[*i].id, "folderId": messages[*i].folder, "folderRole": messages[*i].role})).collect::<Vec<_>>());
+        value.head["seen"] = json!(all().all(|i| rows[*i].get::<bool,_>(8)));
+        value.head["flagged"] = json!(all().any(|i| rows[*i].get::<bool,_>(9)));
+        value.head["copies"] = json!(copies.iter().map(|i| json!({"id": messages[*i].id, "folderId": messages[*i].folder, "folderRole": messages[*i].role})).collect::<Vec<_>>());
         value
-    }).collect::<Vec<_>>()}))
+    }).collect() }))
 }
 
 #[derive(Deserialize)]
@@ -297,12 +394,22 @@ pub struct Part { message: Uuid, index: usize, #[serde(default)] offset: usize }
 pub async fn attachment(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>) -> Reply {
     let who = actor(&app, &headers).await?;
     let (_, raw) = raw(&app, &who, part.message).await?;
-    let message = mime::parse(&raw).ok_or(MISSING)?;
-    let (info, bytes) = mime::attachment_bytes(&message, part.index).ok_or(MISSING)?;
-    if part.offset > bytes.len() { return Err(INVALID) }
-    let end = (part.offset + CHUNK).min(bytes.len());
-    ok(json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
-        "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()}))
+    let (answer, space) = crate::html::apart(who.id, move || {
+        let message = mime::parse(&raw);
+        let (info, bytes) = match &message {
+            Some(message) => mime::attachment_bytes(message, part.index).ok_or(MISSING)?,
+            None if part.index == 0 && mime::not_shown(&raw) => (mime::itself(&raw), std::borrow::Cow::Borrowed(&raw[..])),
+            None => return Err(MISSING),
+        };
+        if part.offset > bytes.len() { return Err(INVALID) }
+        let end = part.offset.saturating_add(CHUNK).min(bytes.len());
+        let answer = json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
+            "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()});
+        drop(bytes);
+        drop(message);
+        Ok((answer, raw.done()))
+    }).await??;
+    content::answer(Some(space), ok(answer))
 }
 
 #[derive(Deserialize)]
@@ -390,7 +497,7 @@ pub struct Move { ids: Vec<Uuid>, folder: Option<Uuid>, role: Option<String> }
 /// Of the messages to move, those with a copy in the destination already: moving them there would make two of it. A copy is
 /// what a conversation shows once: the same Message-ID and the same content, if both are known. Trash and Junk take every
 /// message, because it is to leave the place where it is.
-async fn present(app: &App, movable: &[Located], targets: &BTreeMap<Uuid, String>) -> Result<BTreeSet<Uuid>, Fault> {
+async fn present(app: &App, member: Uuid, movable: &[Located], targets: &BTreeMap<Uuid, String>) -> Result<BTreeSet<Uuid>, Fault> {
     let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT m.id, c.id FROM message m
         JOIN unnest($2::uuid[], $3::text[]) AS target(account_id, name) ON target.account_id=m.account_id
         JOIN folder f ON f.account_id=m.account_id AND f.name=target.name AND coalesce(f.role,'') NOT IN ('trash','junk')
@@ -399,7 +506,7 @@ async fn present(app: &App, movable: &[Located], targets: &BTreeMap<Uuid, String
         .bind(movable.iter().map(|l| l.id).collect::<Vec<_>>()).bind(targets.keys().copied().collect::<Vec<_>>()).bind(targets.values().cloned().collect::<Vec<_>>())
         .fetch_all(&app.db).await?;
     let ids: BTreeSet<Uuid> = pairs.iter().flat_map(|(message, copy)| [*message, *copy]).collect();
-    let content = digests(app, &ids.into_iter().collect::<Vec<_>>()).await?;
+    let content = digests(app, member, &ids.into_iter().collect::<Vec<_>>()).await?;
     Ok(pairs.iter().filter(|(message, copy)| content.get(message).is_some_and(|digest| content.get(copy) == Some(digest))).map(|(message, _)| *message).collect())
 }
 
@@ -438,7 +545,7 @@ pub async fn move_messages(State(app): State<Arc<App>>, headers: HeaderMap, byte
     if movable.iter().any(|l| !targets.contains_key(&l.account_id)) || (movable.is_empty() && targets.is_empty()) {
         return Err(Fault(StatusCode::BAD_REQUEST, "NO_DESTINATION", "This account has no matching folder."));
     }
-    let present = present(&app, &movable, &targets).await?;
+    let present = present(&app, who.id, &movable, &targets).await?;
     let (staying, movable): (Vec<Located>, Vec<Located>) = movable.into_iter().partition(|l| present.contains(&l.id));
     if !staying.is_empty() {
         // The copy in the destination can be gone from the server already. Look at once, so that it does not stand in the way for long.
@@ -469,6 +576,26 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_message_is_whole_whatever_parts_the_server_sends() {
+        let message: Vec<u8> = (0..5 * 1024 * 1024 + 7).map(|n| (n % 251) as u8).collect();
+        fn download<'a>(size: usize, part: impl Fn(usize) -> &'a [u8]) -> Result<Vec<u8>, Failure> {
+            let mut raw = Vec::new();
+            loop { let next = part(raw.len()); if add_part(&mut raw, next, size)? { return Ok(raw) } }
+        }
+        // The server names a size that is right, a little too small or a little too large, and sends parts of this many bytes.
+        for named in [message.len(), message.len() - 100, message.len() + 100] {
+            for step in [CHUNK, CHUNK - 1, 700_001] {
+                let raw = download(named, |from| &message[from..(from + step).min(message.len())]).unwrap();
+                assert!(raw == message, "{named} {step} {}", raw.len());
+            }
+            assert!(download(named, |_| &message).unwrap() == message);
+        }
+        // Over much too early, and without an end.
+        assert!(download(message.len(), |from| if from == 0 { &message[..CHUNK] } else { &[] }).is_err());
+        assert!(download(message.len() - 1, |_| &message[..CHUNK]).is_err());
+    }
 
     #[test]
     fn only_copies_with_the_same_content_in_different_folders_are_shown_once() {

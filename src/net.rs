@@ -67,6 +67,8 @@ pub enum Failure {
     Connect,
     Tls,
     Protocol,
+    /// The answer is larger than Mail accepts, or malformed. The connection has ended.
+    Answer,
     Authentication,
     Timeout,
     /// The platform does not confirm that the member may use Mail (PRD 0098). Says nothing about the server.
@@ -85,6 +87,7 @@ impl Failure {
             Failure::Connect => "CONNECTION_FAILED",
             Failure::Tls => "TLS_FAILED",
             Failure::Protocol => "PROTOCOL_ERROR",
+            Failure::Answer => "ANSWER_TOO_LARGE",
             Failure::Authentication => "AUTHENTICATION_FAILED",
             Failure::Timeout => "SERVER_TIMEOUT",
             Failure::Access => "ACCESS_DENIED",

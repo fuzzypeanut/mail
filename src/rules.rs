@@ -178,10 +178,14 @@ pub struct Target { account: Uuid }
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
     let account = accounts::owned(&app, &who, target.account).await?;
+    let size: Option<i64> = sqlx::query_scalar("SELECT octet_length(rules::text)::int8 FROM rule_set WHERE account_id=$1").bind(account.id).fetch_optional(&app.db).await?;
+    let space = crate::content::answering(who.id, size.unwrap_or(0), 0, 0).await?;
     let row: Option<(i64, sqlx::types::Json<Vec<Rule>>)> = sqlx::query_as("SELECT revision, rules FROM rule_set WHERE account_id=$1")
         .bind(account.id).fetch_optional(&app.db).await?;
     let (revision, rules) = row.map(|(r, j)| (r, j.0)).unwrap_or((0, Vec::new()));
-    Ok(([(header::ETAG, format!("\"{revision}\""))], Json(json!({"revision": revision, "rules": rules}))).into_response())
+    #[derive(Serialize)]
+    struct Shown { revision: i64, rules: Vec<Rule> }
+    crate::content::answer(space, Ok(([(header::ETAG, format!("\"{revision}\""))], Json(Shown { revision, rules })).into_response()))
 }
 
 /// Replace the ordered rule list. Revision 0 creates it.
@@ -234,6 +238,7 @@ fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: O
 /// The digest of one message's full content, or None if the server returned less than the size it reported.
 async fn digest(connection: &mut imap::Connection, uid: u32, size: u32) -> Result<Option<[u8; 32]>, Failure> {
     use sha2::{Digest, Sha256};
+    let _space = crate::content::reserve(2 * size as usize).await;
     let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
     Ok(fetched.iter().find(|f| f.uid == Some(uid))
         .and_then(|f| f.body().filter(|b| complete(b, size) || {
@@ -268,19 +273,23 @@ fn database(error: sqlx::Error) -> Failure { eprintln!("mail rules database erro
 type Prior = BTreeMap<Uuid, (Option<String>, Option<Uuid>)>;
 
 /// Apply blocked senders and rules to pending Inbox messages. The Inbox must be selected on `connection`, with `uidvalidity`.
-/// A message waiting for its arrival to be handled: id, UID, sender name and address, subject, recipients, Message-ID,
-/// the target of a move that may have been sent, and whether its sender is blocked.
-type Pending = (Uuid, i64, String, String, String, Value, Option<String>, Option<Uuid>, bool);
+/// A message waiting for its arrival to be handled: id, UID, sender name and address, subject, Message-ID, the
+/// target of a move that may have been sent, and whether its sender is blocked.
+type Pending = (Uuid, i64, String, String, String, Option<String>, Option<Uuid>, bool);
+/// So many messages have their recipients in memory at a time.
+const TOGETHER: usize = 20;
 
 pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity: i64, connection: &mut imap::Connection) -> Result<(), Failure> {
     let account = held.account.id;
+    let mut tx = crate::pool::patient(&app.db).await.map_err(database)?;
     let rules: Vec<Rule> = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Rule>>>("SELECT rules FROM rule_set WHERE account_id=$1")
-        .bind(account).fetch_optional(&app.db).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
+        .bind(account).fetch_optional(&mut *tx).await.map_err(database)?.map(|j| j.0).unwrap_or_default()
         .into_iter().filter(|r| r.enabled).collect();
+    tx.commit().await.map_err(database)?;
     // Mail for the rules and blocked mail on its way to Junk are bounded separately, so that neither holds up the other:
     // blocked mail that can't move yet stays pending. It is tried again oldest attempt first, so that messages that stay
     // behind do not hold up later blocked mail either.
-    const COLUMNS: &str = "id, uid, from_name, from_address, subject, recipients, message_id, move_target, blocked";
+    const COLUMNS: &str = "id, uid, from_name, from_address, subject, message_id, move_target, blocked";
     let rows: Vec<Pending> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM message WHERE folder_id=$1 AND NOT rules_applied AND NOT blocked
         ORDER BY uid LIMIT {PASS}")).bind(inbox).fetch_all(&app.db).await.map_err(database)?;
     let blocked: Vec<Pending> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM message WHERE folder_id=$1 AND NOT rules_applied AND blocked
@@ -289,7 +298,7 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
     let folders: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM folder WHERE account_id=$1")
         .bind(account).fetch_all(&app.db).await.map_err(database)?.into_iter().collect();
     let inbox_name = folders.get(&inbox).ok_or(Failure::Protocol)?.clone();
-    let prior: Prior = rows.iter().chain(&blocked).map(|r| (r.0, (r.6.clone(), r.7))).collect();
+    let prior: Prior = rows.iter().chain(&blocked).map(|r| (r.0, (r.5.clone(), r.6))).collect();
     // Messages whose arrival has been handled, and those of them that left the Inbox.
     let mut done: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     let mut moved = Vec::new();
@@ -320,9 +329,19 @@ pub async fn apply(app: &App, held: &crate::sync::Held, inbox: Uuid, uidvalidity
     let mut stores: BTreeMap<String, Vec<(Uuid, u32)>> = BTreeMap::new();
     let mut moves: BTreeMap<(Uuid, String), Vec<(Uuid, u32)>> = BTreeMap::new();
     if !rules.is_empty() {
-        for (id, uid, from_name, from_address, subject, recipients, ..) in rows {
-            let addresses = ["to", "cc"].iter().flat_map(|k| recipients[*k].as_array().cloned().unwrap_or_default())
-                .flat_map(|m| [m["address"].as_str().unwrap_or("").to_lowercase(), m["name"].as_str().unwrap_or("").to_lowercase()]).collect();
+        #[derive(Default, Deserialize)]
+        struct Recipients { #[serde(default)] to: Vec<crate::mime::Mailbox>, #[serde(default)] cc: Vec<crate::mime::Mailbox> }
+        let mut stored = BTreeMap::new();
+        for (index, (id, uid, from_name, from_address, subject, ..)) in rows.iter().enumerate() {
+            if index % TOGETHER == 0 {
+                let ids: Vec<Uuid> = rows[index..].iter().take(TOGETHER).map(|r| r.0).collect();
+                stored = sqlx::query_as::<_, (Uuid, sqlx::types::Json<Recipients>)>("SELECT id, recipients FROM message WHERE id = ANY($1)")
+                    .bind(ids).fetch_all(&app.db).await.map_err(database)?.into_iter().map(|(id, all)| (id, all.0)).collect();
+            }
+            // A message that was removed meanwhile can't be moved or marked either.
+            let Some(Recipients { to, cc }) = stored.remove(id) else { continue };
+            let (id, uid) = (*id, *uid);
+            let addresses = to.iter().chain(&cc).flat_map(|m| [m.address.to_lowercase(), m.name.to_lowercase()]).collect();
             let facts = Facts { from_name: Some(from_name.to_lowercase()), from_address: Some(from_address.to_lowercase()), subject: Some(subject.to_lowercase()),
                 recipients: Some(addresses) };
             let (action, labels) = combine(&rules, &facts);

@@ -3,7 +3,7 @@
   import Icon from './Icon.svelte'
   import MessageBody from './MessageBody.svelte'
   import FilesPicker, {type Destination} from './FilesPicker.svelte'
-  import {type Api, base64ToBytes, codeText, explain, failure, longDate, person, size} from './api'
+  import {type Api, base64ToBytes, codeText, explain, failure, longDate, patiently, person, size} from './api'
   import {FILES_CHUNK, Files, rechunk, transferError, type Remote} from './files'
   import type {Context, Copy, Detail, Mailbox, Summary} from './types'
   import {asked, BlockedFull, type BlockedSenders, domainEntry, senderEntry} from './blocking'
@@ -98,7 +98,7 @@
       const parts: Uint8Array[] = []
       let offset = 0
       for (;;) {
-        const part = await api.get<{data: string; done: boolean; offset: number}>('/attachment', {message, index, offset})
+        const part = await patiently(() => api.get<{data: string; done: boolean; offset: number}>('/attachment', {message, index, offset}))
         const bytes = base64ToBytes(part.data)
         parts.push(bytes)
         offset += bytes.length
@@ -131,7 +131,7 @@
   /** Mail's own attachment bytes, read in bounded chunks without caching the whole attachment. */
   async function* attachmentChunks(message: string, index: number) {
     for (let offset = 0; ;) {
-      const part = await api.get<{data: string; done: boolean}>('/attachment', {message, index, offset})
+      const part = await patiently(() => api.get<{data: string; done: boolean}>('/attachment', {message, index, offset}))
       const bytes = base64ToBytes(part.data)
       offset += bytes.length
       yield bytes

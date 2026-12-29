@@ -181,4 +181,18 @@ recorded 'after Audit was stopped'
 browser again
 recorded 'after Audit ran again'
 browser seen
+
+# Platform PRD 0066 S-6. A second organization, in which only the administrator is a member and Mail is not installed, made with
+# Authorization's own command. Nothing may follow that expects one organization.
+sql fp_authorization "SELECT snapshot FROM organization_policy WHERE organization_id='$FP_ORGANIZATION'" |
+    jq --arg first "$FP_ORGANIZATION" --arg member "$(jq -r .member "$state/people.json")" '
+        def plain: map(select(startswith("platform.settings.") | not));
+        walk(if . == $first then "second" else . end) | del(.members[$member])
+        | .organization.allow |= plain | .members |= map_values(.scopes.allow |= ((. // []) | plain))
+        | .entitlements |= map(select((.actorId // "") != $member and (.action | startswith("platform.settings.") | not)))' >"$work/policy.json"
+chmod 0644 "$work/policy.json"
+docker run --rm --network "container:$(container authorization)" --user 999:999 -v "$FP_HOME/runtime/operator:/bootstrap:ro" \
+    -v "$work/policy.json:/policy.json:ro" -e FP_DATABASE_URL_FILE=/bootstrap/authorization-url "fuzzypeanut-authorization:$FP_SUITE_TAG" \
+    install-policy installer second 0 /policy.json >/dev/null
+browser pages
 printf '\nMail and the platform at %s passed the installed settings check.\n' "$commit"

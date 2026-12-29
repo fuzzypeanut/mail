@@ -43,9 +43,15 @@ pub fn send_sql(alias: &str, org: &str, actor: &str) -> String {
 }
 
 pub async fn account(app: &App, who: &Actor, id: Uuid, need: Level) -> Result<Account, Fault> {
+    account_in(&app.db, who, id, need).await
+}
+
+/// The same within the caller's transaction. A request that holds a connection must not wait for a second one: requests
+/// that all do so hold every connection and wait for each other.
+pub async fn account_in(db: impl sqlx::PgExecutor<'_>, who: &Actor, id: Uuid, need: Level) -> Result<Account, Fault> {
     let statement = format!("SELECT {COLUMNS} FROM account a WHERE a.id=$3 AND {}", predicate("a", "$1", "$2", "$4", need));
     sqlx::query_as(&statement).bind(&who.organization).bind(who.id).bind(id).bind(&who.groups)
-        .fetch_optional(&app.db).await?.ok_or(MISSING)
+        .fetch_optional(db).await?.ok_or(MISSING)
 }
 
 /// Whether `member` can use the account now, at any level: their own, one shared with the organization, or one they

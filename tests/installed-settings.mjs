@@ -9,6 +9,8 @@
 //   outage    the permission is back and Audit is stopped: nothing is answered
 //   again     Audit runs again: the next check is answered and recorded
 //   seen      the member sees every view, in the account and in Mail
+//   pages     with a second organization on the server: the Organization settings page, the member's Personal settings
+//             page and Mail's own screen show and store the same values
 // /state/answered counts the views that were answered; tests/installed.sh compares it with Audit's own records.
 import assert from 'node:assert/strict'
 import {createHmac, randomUUID} from 'node:crypto'
@@ -103,13 +105,14 @@ async function offered(section, wanted, again) {
   assert.fail(`${again} did not help`)
 }
 
-// The application's page of one level, on the Shell's settings page.
+// The application's page of one level, on the Shell's settings page. With one organization, the Server settings page also has
+// the organization's, as defaults; with several, the Organization settings page has them ('page').
 async function level(page, name) {
-  const section = page.getByRole('region', {name: name === 'server' ? 'Application settings' : 'Workspace application defaults', exact: true})
-  const button = section.getByRole('button', {name: name === 'server' ? 'Mail settings' : 'Mail defaults', exact: true})
+  const section = page.getByRole('region', {name: name === 'organization' ? 'Workspace application defaults' : 'Application settings', exact: true})
+  const button = section.getByRole('button', {name: name === 'organization' ? 'Mail defaults' : 'Mail settings', exact: true})
   await offered(section, button, 'Reload application list')
   await button.click()
-  const dialog = page.getByRole('dialog', {name: name === 'server' ? 'Mail settings' : 'Mail defaults', exact: true})
+  const dialog = page.getByRole('dialog', {name: name === 'organization' ? 'Mail defaults' : 'Mail settings', exact: true})
   const choose = value => dialog.getByRole('combobox', {name: 'Setting', exact: true}).selectOption({label: value})
   await dialog.getByRole('button', {name: 'Save application setting'}).waitFor()
   return {dialog, choose,
@@ -359,6 +362,83 @@ try {
     assert.ok(texts.some(text => text.includes('viewed your Mail settings')) && texts.some(text => text.includes('checked a sender')))
     await page.screenshot({path: '/evidence/6-mail.png'})
     pass(`the member saw all ${answered} answered views under Settings access, with the administrator and the application, and in Mail's own settings (B-10)`)
+  }
+
+  // Platform PRD 0066 S-6. There are two organizations now, so the organization's settings have a page of their own.
+  if (phase === 'pages') {
+    const notifications = 'New-mail notifications'
+    const administration = await open('admin', admin)
+    const choice = administration.getByRole('navigation', {name: 'Workspace'}).getByRole('combobox', {name: 'Organization'})
+    await choice.waitFor()
+    await choice.selectOption(organization)
+    await nav(administration, 'Organization settings')
+    await administration.getByRole('heading', {name: 'Organization settings', exact: true}).waitFor()
+    const defaults = await level(administration, 'page')
+    await defaults.choose('Blocked senders')
+    await defaults.dialog.getByText('Server entries (2)', {exact: true}).waitFor()
+    assert.equal(await defaults.dialog.getByRole('textbox', {name: 'Blocked senders', exact: true}).inputValue(), 'org.test')
+    await defaults.save('Blocked senders', ['org.test', 'team.test'])
+    await defaults.choose(notifications)
+    await defaults.dialog.getByRole('combobox', {name: notifications, exact: true}).selectOption({label: 'Off'})
+    await defaults.dialog.getByLabel('Lock this setting for lower levels').check()
+    await defaults.dialog.getByRole('button', {name: 'Save application setting'}).click()
+    await defaults.dialog.getByText('Application setting saved.', {exact: true}).waitFor()
+    await administration.screenshot({path: '/evidence/7-organization-page.png'})
+    pass('the Organization settings page showed what the organization had stored for Mail, and stored a change of a list and a locked default there')
+
+    // The member's page in the account area, and Mail's own screen, in turns: each shows what the other stored.
+    const page = await open('member', origin)
+    const personal = async () => {
+      await page.goto(origin)
+      await page.getByRole('button', {name: 'Account', exact: true}).first().click()
+      await page.getByRole('heading', {name: 'Personal settings', exact: true}).waitFor()
+      await page.getByRole('region', {name: 'Application settings', exact: true}).getByRole('button', {name: 'Mail settings', exact: true}).click()
+      const dialog = page.getByRole('dialog', {name: 'Mail settings', exact: true})
+      const setting = dialog.getByRole('combobox', {name: 'Setting', exact: true})
+      await setting.waitFor()
+      return {dialog, choose: label => setting.selectOption({label})}
+    }
+    const own = async () => {
+      await page.goto(`${origin}/apps/${organization}/${mail}`)
+      await page.getByRole('button', {name: 'Mail settings'}).click()
+      const list = page.getByRole('list', {name: 'Your blocked senders'})
+      await list.getByRole('listitem').first().waitFor()
+      return {list, senders: () => list.locator('li > span').allInnerTexts()}
+    }
+    const first = await personal()
+    await first.choose('Blocked senders')
+    const box = first.dialog.getByRole('textbox', {name: 'Blocked senders', exact: true})
+    assert.equal(await box.inputValue(), 'personal.test')
+    for (const [name, entries] of [['Server', 'server.test\nboth.test'], ['Organization', 'org.test\nteam.test'], ['Personal', 'personal.test']]) {
+      const group = first.dialog.locator('details').filter({hasText: `${name} entries (`})
+      await group.locator('summary').click()
+      assert.equal((await group.locator('pre').innerText()).trim(), entries, name)
+    }
+    await box.fill('personal.test\npages.test')
+    await first.dialog.getByRole('button', {name: 'Save personal setting'}).click()
+    await first.dialog.getByText('Personal setting saved.', {exact: true}).waitFor()
+    await first.choose(notifications)
+    await first.dialog.getByText('Locked by Organization. Your personal choice is preserved.', {exact: true}).waitFor()
+    await page.screenshot({path: '/evidence/8-personal-page.png'})
+
+    const screen = await own()
+    assert.deepEqual(await screen.senders(), ['personal.test', 'pages.test'], 'Mail shows what the Personal settings page stored')
+    const notify = page.getByRole('checkbox', {name: /^Notify me about new Inbox mail/})
+    assert.ok(await notify.isDisabled() && !await notify.isChecked(), 'the locked default applies in Mail')
+    await page.getByText('Your administrator has set this.', {exact: true}).waitFor()
+    await page.getByLabel('Address or domain to block').fill('own.test')
+    await page.getByRole('button', {name: 'Block', exact: true}).click()
+    await screen.list.getByText('own.test', {exact: true}).waitFor()
+    await screen.list.getByRole('button', {name: 'Remove pages.test', exact: true}).click()
+    await screen.list.getByText('pages.test', {exact: true}).waitFor({state: 'detached'})
+    await page.screenshot({path: '/evidence/9-mail-screen.png'})
+
+    const second = await personal()
+    await second.choose('Blocked senders')
+    const shown = second.dialog.getByRole('textbox', {name: 'Blocked senders', exact: true})
+    await shown.waitFor()
+    assert.equal(await shown.inputValue(), 'personal.test\nown.test', 'the Personal settings page shows what Mail stored')
+    pass("the Personal settings page and Mail's own screen showed and stored the same blocked senders, and both showed the organization's locked choice")
   }
 
   await store('answered', answered)

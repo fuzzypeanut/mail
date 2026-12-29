@@ -5,14 +5,14 @@
 //! that dies after that point leaves an ambiguous outcome, which is reported as `unknown` and never
 //! retried automatically.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::Duration};
 use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 use crate::{App, access, Actor, BACKGROUND_AUTHORIZED, background, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, content, drafts, imap, invite, messages,
-    mime::{self, Mailbox}, net::Failure, ok, smtp};
+    mime::{self, Mailbox}, net::Failure, ok, smtp, turns::{Candidate, Turns}};
 
 const MAX_ATTEMPTS: i32 = 8;
 
@@ -20,9 +20,10 @@ const MAX_ATTEMPTS: i32 = 8;
 const DELIVERIES: usize = 8;
 const PER_HOST: i64 = 4;
 /// Message content held by all deliveries of this process together, in KiB.
-const CONTENT_KIB: u32 = 96 * 1024;
-/// A message with more than this in attachments is large.
-const LARGE: i64 = 2 * 1024 * 1024;
+const CONTENT_KIB: u32 = 64 * 1024;
+/// The part of it that Sent copies may take, in KiB, so that a server that hangs with them does not hold up the deliveries.
+/// One copy that is larger goes alone.
+const COPIES_KIB: u32 = CONTENT_KIB / 2;
 /// The claim's lifetime once the body may be on its way: longer than `smtp::BODY_LIMIT`.
 const BODY_CLAIM: i64 = 6 * 60;
 
@@ -33,19 +34,31 @@ pub struct Limits {
     /// All steps before the message body.
     envelope: Duration,
     content: Arc<tokio::sync::Semaphore>,
-    assembly: tokio::sync::Semaphore,
+    /// A part of `content`. Ask for it first.
+    copies: tokio::sync::Semaphore,
 }
 impl Limits {
     pub fn from_env() -> Limits {
         let limit = |name, most: u64| Duration::from_secs(std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(most).clamp(3, most));
         Limits { claim: limit("FP_MAIL_TEST_CLAIM_SECONDS", 120), envelope: limit("FP_MAIL_TEST_ENVELOPE_SECONDS", 300),
             content: Arc::new(tokio::sync::Semaphore::new(CONTENT_KIB as usize)),
-            assembly: tokio::sync::Semaphore::new(1) }
+            copies: tokio::sync::Semaphore::new(COPIES_KIB as usize) }
+    }
+}
+
+impl Limits {
+    /// Wait for room for content of this size among all that is on its way out: deliveries and copies for Sent.
+    async fn room(&self, size: i32) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.content.acquire_many((size.max(0) as u32).div_ceil(1024).clamp(1, CONTENT_KIB)).await.ok()
     }
 }
 
 /// A copy that a lookup does not find this long after the search started is missing.
 const RECONCILE_WINDOW: i64 = 10 * 60;
+/// How long one lookup may take, with storing the copy.
+const SEARCH_TIME: Duration = Duration::from_secs(120);
+/// How many accounts' last searches are remembered for the order of the next ones.
+const SERVED: usize = 1000;
 /// Without a successful connection for this long, the search ends.
 const RECONCILE_GIVE_UP: i64 = 7 * 24 * 60 * 60;
 /// Queues a submission's Sent-copy search from the beginning. Whoever was working on the row loses its claim, and the pauses
@@ -86,10 +99,10 @@ const SUBMISSION: &str = "id,account_id,draft_id,subject,status,sent_copy,error_
 pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Send = body(&headers, &bytes)?;
-    // Large messages are put together one at a time, because each needs a good part of Mail's memory.
+    // A large message needs a good part of Mail's memory while it is put together: its attachments, and the message itself.
     let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(a.size),0)::int8 FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
         WHERE d.id=$1 AND d.organization=$2 AND d.actor=$3").bind(request.draft).bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
-    let _space = if size > LARGE { app.sending.assembly.acquire().await.ok() } else { None };
+    let _space = content::reading(who.id, (size.max(0) as usize).saturating_mul(5) / 4).await?;
     let mut tx = app.db.begin().await?;
     let draft = drafts::owned(&mut *tx, &who, request.draft, true).await?;
     let existing = sqlx::query(&format!("SELECT {SUBMISSION} FROM submission WHERE account_id=$1 AND message_id=$2 AND status NOT IN ('cancelled','failed')"))
@@ -99,7 +112,7 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
         return existing.map_or(Err(drafts::SUBMITTED), |existing| ok(submission_json(&existing)));
     }
     if draft.revision != request.revision { return Err(crate::STALE) }
-    let account = crate::access::account(&app, &who, draft.account_id, crate::access::Level::Full).await?;
+    let account = crate::access::account_in(&mut *tx, &who, draft.account_id, crate::access::Level::Full).await?;
     access::require_send(&mut *tx, &who, account.id).await?;
     let recipients: Vec<String> = draft.to_addresses.0.iter().chain(draft.cc_addresses.0.iter()).chain(draft.bcc_addresses.0.iter())
         .map(|m| m.address.clone()).collect();
@@ -107,6 +120,8 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     if recipients.len() > 300 { return Err(Fault(StatusCode::BAD_REQUEST, "TOO_MANY_RECIPIENTS", "Send to at most 300 recipients.")) }
     let incomplete: i64 = sqlx::query_scalar("SELECT count(*) FROM draft_attachment WHERE draft_id=$1 AND received < size").bind(draft.id).fetch_one(&mut *tx).await?;
     if incomplete > 0 { return Err(Fault(StatusCode::CONFLICT, "ATTACHMENT_UPLOADING", "Wait for attachments to finish uploading.")) }
+    // The content is stored twice, with its attachments as text, which is a third longer.
+    crate::storage::message(&mut tx, &who, (size + draft.html.len() as i64) * 8 / 3).await?;
     let mut attachments = Vec::new();
     for row in sqlx::query("SELECT id, filename, content_type, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
         .bind(draft.id).fetch_all(&mut *tx).await? {
@@ -245,7 +260,7 @@ pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap,
     if !mime::valid_address(&organizer) { return Err(INVALID) }
     let label = match partstat { "ACCEPTED" => "Accepted", "TENTATIVE" => "Tentative", _ => "Declined" };
     let subject = mime::clean_line(&format!("{label}: {summary}"), 900);
-    let html = format!("<p>{} has {} this invitation.</p>", drafts::clean_html(&account.display_name),
+    let html = format!("<p>{} has {} this invitation.</p>", drafts::clean_html(&account.display_name).unwrap_or_default(),
         match partstat { "ACCEPTED" => "accepted", "TENTATIVE" => "tentatively accepted", _ => "declined" });
     let message_id = drafts::new_message_id(&account.email);
     let to = [Mailbox { name: String::new(), address: organizer.clone() }];
@@ -254,10 +269,13 @@ pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap,
         message_id: &message_id, in_reply_to: parent.as_deref(), refs: &[], date: chrono::Utc::now().timestamp(), attachments: vec![],
         extra_parts: vec![("text/calendar; method=REPLY; charset=utf-8".into(), ics)] }).map_err(|_| crate::UNAVAILABLE)?;
     let id = Uuid::new_v4();
+    let mut tx = app.db.begin().await?;
+    crate::storage::message(&mut tx, &who, (raw_out.len() + copy.len()) as i64).await?;
     sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,copy,status)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued')")
         .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(&message_id).bind(&subject).bind(&account.email)
-        .bind(vec![organizer]).bind(&raw_out).bind(&copy).execute(&app.db).await?;
+        .bind(vec![organizer]).bind(&raw_out).bind(&copy).execute(&mut *tx).await?;
+    tx.commit().await?;
     audit(&app.db, &who, "invitation.respond", Some(id), "queued").await?;
     app.wake.notify_waiters();
     Ok((StatusCode::ACCEPTED, Json(json!({"submission": id, "response": partstat}))).into_response())
@@ -266,12 +284,67 @@ pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap,
 pub fn spawn(app: Arc<App>) {
     tokio::spawn(dispatch(app.clone()));
     // Looking for Sent copies talks to other servers, so it never shares a loop with deliveries.
-    tokio::spawn(async move {
-        loop {
-            if let Err(error) = reconcile(&app).await { eprintln!("mail Sent-copy worker: {error}") }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::spawn(look_for_copies(app));
+}
+
+/// Start searches for Sent copies while there are places (`turns`): one search of an account at a time, and few of one
+/// member or one mail server. A server that hangs keeps its place until `SEARCH_TIME`, and nobody else's.
+async fn look_for_copies(app: Arc<App>) {
+    let searching = Arc::new(Turns::default());
+    let mut running = tokio::task::JoinSet::new();
+    // The accounts in the order of their last search, the latest last.
+    let mut served: Vec<Uuid> = Vec::new();
+    loop {
+        match copies_due(&app, &searching, &served).await {
+            Ok(accounts) => for candidate in accounts {
+                served.retain(|account| *account != candidate.account);
+                if served.len() >= SERVED { served.remove(0); }
+                served.push(candidate.account);
+                let (app, account, turn) = (app.clone(), candidate.account, searching.take(candidate));
+                running.spawn(async move {
+                    let _turn = turn;
+                    reconcile(&app, account).await.unwrap_or_else(|error| { eprintln!("mail Sent-copy worker: {error}"); false })
+                });
+            },
+            Err(error) => eprintln!("mail Sent-copy worker: {error}"),
         }
-    });
+        let pause = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(pause);
+        loop {
+            tokio::select! {
+                _ = &mut pause => break,
+                // Its place is free for the next one. After an error looking again at once would only repeat it.
+                Some(ended) = running.join_next() => if ended.unwrap_or(false) { break },
+            }
+        }
+    }
+}
+
+/// SQL: a submission `s` on `account` whose Sent copy is to be looked for now and that nobody holds.
+const COPY_DUE: &str = "s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')
+    AND s.reconcile_next <= clock_timestamp() AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
+    AND account.status NOT IN ('credentials','disabled')";
+
+/// The accounts whose copies are looked for next: whichever has waited longest since its last search, however many messages
+/// it has.
+async fn copies_due(app: &App, searching: &Arc<Turns>, served: &[Uuid]) -> anyhow::Result<Vec<Candidate>> {
+    let limits = searching.limits();
+    if limits.places { return Ok(Vec::new()) }
+    let members = background::admit(app, "SELECT a.organization, a.actor, s.reconcile_next AS at FROM submission s JOIN account a ON a.id=s.account_id
+        WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended') AND s.reconcile_next <= clock_timestamp()
+          AND a.status NOT IN ('credentials','disabled')").await?;
+    if members.actors.is_empty() { return Ok(Vec::new()) }
+    // Those who have reached a limit are left out here, so that they do not fill the list.
+    let waiting: Vec<(Uuid, String, Uuid, String)> = sqlx::query_as(&format!("SELECT id, organization, actor, server FROM (
+            SELECT DISTINCT ON (account.id) account.id, account.organization, account.actor, lower(account.imap_host) AS server, s.reconcile_next
+            FROM submission s JOIN account ON account.id=s.account_id
+            WHERE {COPY_DUE} AND {BACKGROUND_AUTHORIZED} AND {} AND NOT {} AND NOT (lower(account.imap_host) = ANY($5))
+            ORDER BY account.id, s.reconcile_next) due
+        ORDER BY array_position($6, id) NULLS FIRST, reconcile_next LIMIT 200",
+        background::among("account.organization", "account.actor", 1), background::among("account.organization", "account.actor", 3)))
+        .bind(&members.organizations).bind(&members.actors).bind(&limits.organizations).bind(&limits.actors).bind(&limits.servers).bind(served)
+        .fetch_all(&app.db).await?;
+    Ok(searching.choose(waiting.into_iter().map(|(account, organization, actor, server)| Candidate { account, member: (organization, actor), server, asked: false }).collect()))
 }
 
 /// Fill free delivery slots as messages become due, without waiting for the deliveries that are running.
@@ -351,7 +424,7 @@ async fn fail(app: &App, condition: &str, code: &str, of: Option<(&str, &[Uuid])
         .bind(of.map(|(organization, _)| organization)).bind(of.map(|(_, actors)| actors)).fetch_all(&app.db).await?;
     let mut failed = 0;
     for (id, draft) in found {
-        let mut tx = app.db.begin().await?;
+        let mut tx = crate::pool::patient(&app.db).await?;
         // The draft before the submission, in the order `send` uses. `cancel` has the other order, so a locked message is left
         // for the next pass.
         if let Some(draft) = draft { sqlx::query("SELECT FROM draft WHERE id=$1 FOR UPDATE").bind(draft).execute(&mut *tx).await?; }
@@ -495,7 +568,7 @@ async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
     let size: Option<i32> = sqlx::query_scalar("SELECT octet_length(raw) FROM submission WHERE id=$1").bind(job.id).fetch_one(&app.db).await?;
     let Some(size) = size else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     // Wait until the content fits in memory next to that of the other deliveries, then load it.
-    let _space = app.sending.content.acquire_many((size as u32).div_ceil(1024).clamp(1, CONTENT_KIB)).await;
+    let _space = app.sending.room(size).await;
     let Some(raw) = content::read(&mut *app.db.acquire().await?, "submission", "raw", job.id).await? else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     let deadline = tokio::time::Instant::now() + app.sending.envelope;
     if let Err(end) = authority(app, job, account.actor).await? { return Ok(end) }
@@ -557,78 +630,82 @@ pub async fn restart_reconciliation(db: impl sqlx::PgExecutor<'_>, account: Uuid
 /// after the window is missing, connection failures back off and end after a week, and refused credentials pause the
 /// account's searches until they are renewed. While the owner may not use Mail nobody searches, and the clock starts anew
 /// when access returns (`background::returned`).
-async fn reconcile(app: &App) -> anyhow::Result<()> {
-    let members = background::admit(app, "SELECT a.organization, a.actor, s.reconcile_next AS at FROM submission s JOIN account a ON a.id=s.account_id
-        WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended') AND s.reconcile_next <= clock_timestamp()
-          AND a.status NOT IN ('credentials','disabled')").await?;
-    if members.actors.is_empty() { return Ok(()) }
+///
+/// This makes one search of the account, the one that has been due longest. True if it came to a result, also that the
+/// server could not be reached.
+async fn reconcile(app: &App, account: Uuid) -> anyhow::Result<bool> {
     // Choosing and claiming are one statement on the locked row. A row that another replica is finishing, or has put off,
     // is therefore never taken with what it said before.
-    let next = "UPDATE submission t SET claim=gen_random_uuid(), lease_until=clock_timestamp() + make_interval(secs => $1)
+    let next = format!("UPDATE submission t SET claim=gen_random_uuid(), lease_until=clock_timestamp() + make_interval(secs => $1)
         WHERE t.id=(SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
-            WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')
-              AND s.reconcile_next <= clock_timestamp() AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
-              AND account.status NOT IN ('credentials','disabled') AND {BACKGROUND} AND {MEMBERS}
+            WHERE s.account_id=$2 AND {COPY_DUE} AND {BACKGROUND_AUTHORIZED}
             ORDER BY s.reconcile_next LIMIT 1 FOR UPDATE OF s SKIP LOCKED)
         RETURNING id, claim, account_id, message_id, sent_copy, status='relayed',
-            extract(epoch FROM clock_timestamp() - reconcile_since)::int8, reconcile_failures".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED)
-            .replace("{MEMBERS}", &background::among("account.organization", "account.actor", 2));
-    // A pass is bounded, so that an error is never repeated without a pause.
-    for _ in 0..8 {
-        let Some(row) = sqlx::query(&next).bind(app.sending.claim.as_secs_f64()).bind(&members.organizations).bind(&members.actors).fetch_optional(&app.db).await? else { break };
-        let (id, claim): (Uuid, Uuid) = (row.get(0), row.get(1));
-        let elapsed = row.get::<i64, _>(6).max(0);
-        let failures = row.get::<i32, _>(7).saturating_add(1);
-        let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
-        let Some(account): Option<accounts::Account> = sqlx::query_as(&statement).bind(row.get::<Uuid, _>(2)).fetch_optional(&app.db).await? else { continue };
-        // A search that is started again meanwhile (resent or renewed credentials) takes the claim away.
-        let looked = tokio::select! {
-            looked = background::during(app, &account.organization, account.actor,
-                reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5))) => looked,
-            _ = hold(app.sending.claim, || renew(app, id, claim)) => continue,
-        };
-        if let Err(Failure::Access) = looked {
-            // The search waits as it was until the owner may use Mail again.
-            sqlx::query("UPDATE submission SET claim=NULL, lease_until=NULL WHERE id=$1 AND claim=$2").bind(id).bind(claim).execute(&app.db).await?;
-            continue;
-        }
-        let (state, wait, failures) = match looked {
-            Ok(Some(state)) => (Some(state), 0, 0),
-            Ok(None) => (None, next_lookup(elapsed), 0),
-            Err(Failure::Authentication) => {
-                refused(app, &account, id, claim).await?;
-                (None, 1, 0)
-            }
-            Err(_) if elapsed >= RECONCILE_GIVE_UP => (Some("missing"), 0, 0),
-            Err(_) => (None, next_connection(failures), failures),
-        };
-        // Server evidence of an otherwise ambiguous submission resolves it as relayed. A finished search of a delivered
-        // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
-        // because the server has only now received the copy that the next lookups confirm. Without the claim nothing changes.
-        let mut tx = app.db.begin().await?;
-        let synchronize = matches!(state, Some("appended" | "reconciled"));
-        if synchronize { sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?; }
-        // Lock the draft before the submission, in the order `retry` uses.
-        sqlx::query("SELECT FROM draft WHERE id=(SELECT draft_id FROM submission WHERE id=$1) FOR UPDATE").bind(id).execute(&mut *tx).await?;
-        let updated = sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), claim=NULL, lease_until=NULL,
-            status=CASE WHEN status='unknown' AND $2='reconciled' THEN 'relayed' ELSE status END,
-            error_code=CASE WHEN status='unknown' AND $2='reconciled' THEN NULL ELSE error_code END,
-            updated_at=CASE WHEN status='unknown' AND $2='reconciled' THEN clock_timestamp() ELSE updated_at END,
-            raw=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE raw END,
-            copy=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE copy END,
-            reconcile_since=CASE WHEN $2='appended' THEN clock_timestamp() ELSE reconcile_since END,
-            reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
-            reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND claim=$5 RETURNING status, draft_id")
-            .bind(id).bind(state).bind(wait).bind(failures).bind(claim).fetch_optional(&mut *tx).await?;
-        let synchronize = synchronize && updated.is_some();
-        if synchronize { sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account.id).execute(&mut *tx).await?; }
-        if let Some((status, Some(draft))) = updated.map(|r| (r.get::<String,_>(0), r.get::<Option<Uuid>,_>(1))) {
-            if status == "relayed" { sqlx::query(DELETE_SENT_DRAFT).bind(draft).execute(&mut *tx).await?; }
-        }
-        tx.commit().await?;
-        if synchronize { app.wake.notify_waiters(); }
+            extract(epoch FROM clock_timestamp() - reconcile_since)::int8, reconcile_failures");
+    let Some(row) = sqlx::query(&next).bind(app.sending.claim.as_secs_f64()).bind(account).fetch_optional(&app.db).await? else { return Ok(false) };
+    let (id, claim): (Uuid, Uuid) = (row.get(0), row.get(1));
+    let elapsed = row.get::<i64, _>(6).max(0);
+    let failures = row.get::<i32, _>(7).saturating_add(1);
+    let statement = format!("SELECT {} FROM account WHERE id=$1", accounts::COLUMNS);
+    let Some(account): Option<accounts::Account> = sqlx::query_as(&statement).bind(row.get::<Uuid, _>(2)).fetch_optional(&app.db).await? else { return Ok(false) };
+    // Whether the server opened the folder: a failure before that concerns the mailbox, a later one perhaps only this message.
+    let opened = AtomicBool::new(false);
+    // A search that is started again meanwhile (resent or renewed credentials) takes the claim away.
+    let looked = tokio::select! {
+        looked = background::during(app, &account.organization, account.actor,
+            async {
+                tokio::time::timeout(SEARCH_TIME, reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5), &opened)).await
+                    .unwrap_or(Err(Failure::Timeout))
+            }) => looked,
+        _ = hold(app.sending.claim, || renew(app, id, claim)) => return Ok(false),
+    };
+    if let Err(Failure::Access) = looked {
+        // The search waits as it was until the owner may use Mail again.
+        sqlx::query("UPDATE submission SET claim=NULL, lease_until=NULL WHERE id=$1 AND claim=$2").bind(id).bind(claim).execute(&app.db).await?;
+        return Ok(false);
     }
-    Ok(())
+    let (state, wait, failures) = match looked {
+        Ok(Some(state)) => (Some(state), 0, 0),
+        Ok(None) => (None, next_lookup(elapsed), 0),
+        Err(Failure::Authentication) => {
+            refused(app, &account, id, claim).await?;
+            (None, 1, 0)
+        }
+        Err(_) if elapsed >= RECONCILE_GIVE_UP => (Some("missing"), 0, 0),
+        Err(_) => (None, next_connection(failures), failures),
+    };
+    // Server evidence of an otherwise ambiguous submission resolves it as relayed. A finished search of a delivered
+    // message drops its content; an unknown one keeps it, so it can still be resent. Appending restarts the clock,
+    // because the server has only now received the copy that the next lookups confirm. Without the claim nothing changes.
+    let mut tx = crate::pool::patient(&app.db).await?;
+    let synchronize = matches!(state, Some("appended" | "reconciled"));
+    if synchronize { sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?; }
+    // Lock the draft before the submission, in the order `retry` uses.
+    sqlx::query("SELECT FROM draft WHERE id=(SELECT draft_id FROM submission WHERE id=$1) FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    let updated = sqlx::query("UPDATE submission SET sent_copy=coalesce($2,sent_copy), claim=NULL, lease_until=NULL,
+        status=CASE WHEN status='unknown' AND $2='reconciled' THEN 'relayed' ELSE status END,
+        error_code=CASE WHEN status='unknown' AND $2='reconciled' THEN NULL ELSE error_code END,
+        updated_at=CASE WHEN status='unknown' AND $2='reconciled' THEN clock_timestamp() ELSE updated_at END,
+        raw=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE raw END,
+        copy=CASE WHEN $2='reconciled' OR (status='relayed' AND $2 IS NOT NULL) THEN NULL ELSE copy END,
+        reconcile_since=CASE WHEN $2='appended' THEN clock_timestamp() ELSE reconcile_since END,
+        reconcile_next=clock_timestamp() + make_interval(secs => CASE WHEN $2='appended' THEN 5 ELSE $3::int8 END),
+        reconcile_failures=$4 WHERE id=$1 AND status IN ('relayed','unknown') AND claim=$5 RETURNING status, draft_id")
+        .bind(id).bind(state).bind(wait).bind(failures).bind(claim).fetch_optional(&mut *tx).await?;
+    let synchronize = synchronize && updated.is_some();
+    if synchronize { sqlx::query("UPDATE account SET sync_requested=true WHERE id=$1").bind(account.id).execute(&mut *tx).await?; }
+    if let Some((status, Some(draft))) = updated.map(|r| (r.get::<String,_>(0), r.get::<Option<Uuid>,_>(1))) {
+        if status == "relayed" { sqlx::query(DELETE_SENT_DRAFT).bind(draft).execute(&mut *tx).await?; }
+    }
+    tx.commit().await?;
+    if synchronize { app.wake.notify_waiters(); }
+    // A mailbox that can't be opened is not tried again for each of its messages in turn.
+    if failures > 0 && !opened.load(Relaxed) {
+        sqlx::query(&format!("UPDATE submission SET reconcile_next=clock_timestamp() + make_interval(secs => $2::int8), reconcile_failures=greatest(reconcile_failures, $3)
+            WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id WHERE s.account_id=$1 AND {COPY_DUE} FOR UPDATE OF s SKIP LOCKED)"))
+            .bind(account.id).bind(wait).bind(failures).execute(&app.db).await?;
+    }
+    Ok(true)
 }
 
 /// Record on the account that the server refused its credentials, so that the member is asked for new ones. Only the holder
@@ -637,7 +714,7 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
 /// Both rows are locked before the claim is read, so it can't change until the refusal is recorded. The order is account,
 /// draft, submission, as in `reconcile` and when an account is deleted.
 async fn refused(app: &App, account: &accounts::Account, submission: Uuid, claim: Uuid) -> Result<bool, sqlx::Error> {
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::pool::patient(&app.db).await?;
     sqlx::query("SELECT FROM account WHERE id=$1 FOR NO KEY UPDATE").bind(account.id).execute(&mut *tx).await?;
     let held = sqlx::query("SELECT FROM submission WHERE id=$1 AND claim=$2 FOR UPDATE").bind(submission).bind(claim).fetch_optional(&mut *tx).await?;
     if held.is_none() { return Ok(false) }
@@ -649,7 +726,7 @@ async fn refused(app: &App, account: &accounts::Account, submission: Uuid, claim
 
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_one(app: &App, account: &accounts::Account, submission: Uuid, claim: Uuid, message_id: String, sent_copy: String, stale: bool,
-    relayed: bool) -> Result<Option<&'static str>, Failure>
+    relayed: bool, opened: &AtomicBool) -> Result<Option<&'static str>, Failure>
 {
     let sent: Option<String> = sqlx::query_scalar("SELECT name FROM folder WHERE account_id=$1 AND role='sent'").bind(account.id)
         .fetch_optional(&app.db).await.map_err(|_| Failure::Protocol)?;
@@ -665,16 +742,22 @@ async fn reconcile_one(app: &App, account: &accounts::Account, submission: Uuid,
     let mut connection = accounts::connect_imap(app, account).await?;
     let result = async {
         imap::select(&mut connection, &sent).await?;
+        opened.store(true, Relaxed);
         let found = !imap::uid_search(&mut connection, &format!("HEADER Message-ID \"{message_id}\"")).await?.is_empty();
         if found { return Ok(Some("reconciled")) }
         // Ambiguous submissions are only looked up; appending could claim a delivery that never happened. The copy is
-        // loaded only when it is needed, one at a time.
+        // loaded only when it is needed and when there is room for it.
         let copy = if relayed && sent_copy == "pending" && account.sent_copy == "append" {
+            let size: Option<i32> = sqlx::query_scalar("SELECT octet_length(copy) FROM submission WHERE id=$1").bind(submission)
+                .fetch_one(&app.db).await.map_err(|_| Failure::Protocol)?;
+            let size = size.unwrap_or(0);
+            let part = app.sending.copies.acquire_many((size.max(0) as u32).div_ceil(1024).clamp(1, COPIES_KIB)).await.map_err(|_| Failure::Protocol)?;
+            let room = (part, app.sending.room(size).await);
             let mut db = app.db.acquire().await.map_err(|_| Failure::Protocol)?;
-            content::read(&mut db, "submission", "copy", submission).await.map_err(|_| Failure::Protocol)?
+            content::read(&mut db, "submission", "copy", submission).await.map_err(|_| Failure::Protocol)?.map(|copy| (copy, room))
         } else { None };
         match copy {
-            Some(copy) => {
+            Some((copy, _room)) => {
                 // The server may store the copy even if its answer is lost. The next lookup then finds it; but a search that
                 // now belongs to someone else must not add a second one.
                 if !renew(app, submission, claim).await.map_err(|_| Failure::Protocol)? { return Err(Failure::Protocol) }

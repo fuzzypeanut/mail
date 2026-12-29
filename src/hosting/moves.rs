@@ -352,7 +352,7 @@ impl<'a> Moves<'a> {
         let turn = self.turn(id).await?;
         let result = self.advancing(organization, id).await;
         if let Err(stopped) = &result { self.stopped(organization, id, stopped).await }
-        let _ = turn.close().await;
+        Self::turned(turn, id).await;
         result
     }
 
@@ -362,7 +362,7 @@ impl<'a> Moves<'a> {
         let turn = self.turn(id).await?;
         let result = self.cancelling(organization, id).await;
         if let Err(stopped) = &result { self.stopped(organization, id, stopped).await }
-        let _ = turn.close().await;
+        Self::turned(turn, id).await;
         result
     }
 
@@ -385,19 +385,28 @@ impl<'a> Moves<'a> {
             self.carry(&moved).await?;
             self.outcome(organization, id).await
         }.await;
-        let _ = turn.close().await;
+        Self::turned(turn, id).await;
         result
     }
 
     /// One process works on a move at a time: an advisory lock of a connection that is kept for it and closed after
-    /// it. A process that dies loses the connection, and with it the lock.
+    /// it. A process that dies loses the connection, and with it the lock. An ordinary end gives it back in `turned`.
     async fn turn(&self, id: Uuid) -> Result<PoolConnection<Postgres>, Stopped> {
         let mut connection = self.db.acquire().await?;
         connection.close_on_drop();
-        let (key, _) = id.as_u64_pair();
-        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(i64::from_be_bytes(key.to_be_bytes())).fetch_one(&mut *connection).await?;
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(Self::key(id)).fetch_one(&mut *connection).await?;
         if taken { Ok(connection) } else { Err(Stopped::Busy) }
     }
+
+    /// The end of a turn, after its last write. To close the connection does not wait until PostgreSQL has ended the
+    /// session: the lock could still be held when the next call came, and that call was told Busy. So the lock is given
+    /// back first. Where that fails, the end of the session releases it: the connection never goes back to the pool.
+    async fn turned(mut turn: PoolConnection<Postgres>, id: Uuid) {
+        let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(Self::key(id)).execute(&mut *turn).await;
+        let _ = turn.close().await;
+    }
+
+    fn key(id: Uuid) -> i64 { i64::from_be_bytes(id.as_u64_pair().0.to_be_bytes()) }
 
     async fn stopped(&self, organization: &str, id: Uuid, stopped: &Stopped) {
         let Some(code) = stopped.code() else { return };

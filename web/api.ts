@@ -12,6 +12,7 @@ const messages: Record<string, string> = {
   CONNECTION_FAILED: 'The mail server could not be reached.',
   TLS_FAILED: 'A secure connection could not be verified. Check the server name and security setting.',
   PROTOCOL_ERROR: 'The mail server returned an unexpected response.',
+  ANSWER_TOO_LARGE: 'The mail server sent more than Mail accepts.',
   AUTHENTICATION_FAILED: 'The mail server rejected the user name or password.',
   SERVER_TIMEOUT: 'The mail server did not respond in time.',
   SERVER_UNAVAILABLE: 'The mail server is not available at the moment.',
@@ -38,6 +39,10 @@ const messages: Record<string, string> = {
   DRAFT_CHANGED: 'You edited this message after it failed, so it was not sent again. Choose Edit to send the current version.',
   ACCESS_PAUSED: 'This was not sent, because access to Mail was paused when it was due. Choose Try again to send it, or Edit to change or delete it. If the owner of this shared mailbox has no access to Mail, it can be sent only when the owner has access again.',
   SEND_NOT_PERMITTED: 'Ask the mailbox owner for individual full access to send from this address.',
+  STORAGE_FULL: 'Your drafts, waiting messages and messages that could not be sent take all the space they may have. Delete drafts, cancel messages that wait, or send failed ones again.',
+  TOO_MANY_DRAFTS: 'You have 1,000 drafts. Delete some of them first.',
+  TOO_MANY_ATTACHMENTS: 'A message can have at most 100 attachments.',
+  TOO_MANY_WAITING: '2,000 of your messages wait to be sent or could not be sent. Cancel some that wait, or send failed ones again.',
   TOO_MANY_RECIPIENTS: 'Send to at most 300 recipients.',
   STANDARD_FOLDER: 'Standard folders cannot be renamed or deleted.',
   NO_DESTINATION: 'This account has no matching folder.',
@@ -72,6 +77,17 @@ export class Api {
   }
   send<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, signal?: AbortSignal): Promise<T> {
     return this.context.request<T>(path, {method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body)})
+  }
+}
+
+/** Ask again when Mail has no room at the moment. Only for requests that may arrive twice. */
+export async function patiently<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let wait = 1000; ; wait *= 2) {
+    try { return await request() } catch (error) {
+      if (failure(error).status !== 503 || wait > 16_000 || signal?.aborted) throw error
+    }
+    await new Promise(resolve => setTimeout(resolve, wait * (1 + Math.random() / 2)))
+    signal?.throwIfAborted()
   }
 }
 

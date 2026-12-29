@@ -1,11 +1,14 @@
 mod access;
 mod accounts;
 mod blocking;
+mod bounded;
 mod content;
 mod drafts;
 mod engine;
 mod groups;
 mod hosting;
+mod headers;
+mod html;
 mod sharing_directory;
 mod folders;
 mod imap;
@@ -13,6 +16,7 @@ mod invite;
 mod messages;
 mod mime;
 mod net;
+mod pool;
 mod preferences;
 mod proxy;
 mod rules;
@@ -22,7 +26,9 @@ mod send;
 mod background;
 mod settings;
 mod smtp;
+mod storage;
 mod sync;
+mod turns;
 
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
 use anyhow::{Context, Result, ensure};
@@ -66,7 +72,7 @@ pub struct App {
     returning: background::Returning,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
-    pub sync_slots: Arc<tokio::sync::Semaphore>,
+    pub syncing: Arc<turns::Turns>,
     pub wake: tokio::sync::Notify,
     pub sending: send::Limits,
     /// The hosting engine the operator selected (PRD 0093). None is the default: Mail then starts no engine workload and
@@ -114,6 +120,7 @@ impl Fault {
             Connect => Fault(StatusCode::BAD_GATEWAY, "CONNECTION_FAILED", "The mail server could not be reached."),
             Tls => Fault(StatusCode::BAD_GATEWAY, "TLS_FAILED", "A secure connection to the mail server could not be verified."),
             Protocol => Fault(StatusCode::BAD_GATEWAY, "PROTOCOL_ERROR", "The mail server returned an unexpected response."),
+            Answer => Fault(StatusCode::BAD_GATEWAY, "ANSWER_TOO_LARGE", "The mail server sent more than Mail accepts."),
             Authentication => Fault(StatusCode::BAD_REQUEST, "AUTHENTICATION_FAILED", "The mail server rejected the user name or password."),
             Timeout => Fault(StatusCode::GATEWAY_TIMEOUT, "SERVER_TIMEOUT", "The mail server did not respond in time."),
             Access => DENIED,
@@ -125,7 +132,9 @@ impl Fault {
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response()
+        let mut response = (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response();
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE { response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("2")); }
+        response
     }
 }
 impl From<sqlx::Error> for Fault {
@@ -134,7 +143,7 @@ impl From<sqlx::Error> for Fault {
 
 pub type Reply = Result<Response, Fault>;
 
-pub fn ok(value: Value) -> Reply { Ok(Json(value).into_response()) }
+pub fn ok(value: impl serde::Serialize) -> Reply { Ok(Json(value).into_response()) }
 
 /// The Gateway's route delegation for this request.
 pub fn bearer(headers: &HeaderMap) -> Result<&str, Fault> {
@@ -217,6 +226,7 @@ pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -
     if !single(headers, "content-type").is_some_and(|v| v.split(';').next() == Some("application/json")) { return Err(INVALID) }
     // Every request is an object. Without this a list of the fields' values in their order would be read as one.
     if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') { return Err(INVALID) }
+    if content::values(bytes) > content::VALUES { return Err(INVALID) }
     serde_json::from_slice(bytes).map_err(|_| INVALID)
 }
 
@@ -267,7 +277,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/message"), get(messages::read))
         .route(&route("/thread"), get(messages::thread))
         .route(&route("/attachment"), get(messages::attachment))
-        .route(&route("/remote-image"), post(proxy::image))
+        .route(&route("/remote-image"), post(proxy::image).layer(DefaultBodyLimit::max(4096)))
         .route(&route("/messages/flags"), post(messages::flags))
         .route(&route("/messages/move"), post(messages::move_messages))
         .route(&route("/messages/delete"), post(messages::delete))
@@ -306,6 +316,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::from_fn(content::counted))
         .with_state(app)
 }
 
@@ -325,7 +336,7 @@ async fn main() -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
-    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    let db = pool::pool(16).connect_with(pool::limited(options)).await?;
     selected.attach(&db);
     // PRD 0093, E-22: after a restore the operator lists what the engine holds back, and releases it. Both commands run
     // beside the service, with its configuration; neither starts a server, renews a lease or changes a revision.
@@ -359,7 +370,7 @@ async fn main() -> Result<()> {
     let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), returning: Default::default(), policy, sealer,
-        sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
+        syncing: Default::default(), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());
