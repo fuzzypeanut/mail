@@ -69,7 +69,7 @@ struct Program {
     ready: Option<u16>,
     /// What the agent says on that port, for a program whose port takes connections before anything serves them (a
     /// main process binds the socket, and the workers that answer come later): the program is ready once it answers
-    /// with at least one byte. None: taking the connection is enough.
+    /// with its own options, whole (`options_answered`). None: taking the connection is enough.
     asks: Option<&'static [u8]>,
     /// The program's own commands wait before they read a configuration file that was written a moment ago, until it
     /// is two seconds old (the pinned transport: "pausing to let the file cool down", in steps of 300 ms; its checker
@@ -93,6 +93,46 @@ struct Program {
     /// file and hands the settings to every other process when that one starts (`Given`). None: there is none, and
     /// every change to a told file makes the program read its configuration again.
     given: Option<Given>,
+}
+
+impl Program {
+    /// Whether the program answers what the agent asks on a connection its port took, within the time given. A
+    /// program with nothing to be asked has answered by taking the connection.
+    fn answers(&self, stream: &mut TcpStream, within: Duration) -> bool {
+        self.asks.is_none_or(|asks| {
+            let end = Instant::now() + within;
+            stream.set_write_timeout(Some(within)).is_ok() && stream.write_all(asks).is_ok() && options_answered(stream, end)
+        })
+    }
+}
+
+/// The longest answer to `MILTER_OPTIONS` that is read. The pinned filter's has 13 bytes after its length; the protocol
+/// lets a list of macro names follow, which it does not send.
+const OPTIONS_MOST: usize = 1024;
+/// Whether the other side sends the whole answer to `MILTER_OPTIONS` before `end`: a length, then that many bytes, of
+/// which the first is the same command and the next twelve are version, actions and steps. A part of it, another
+/// command and a connection that ends are no answer. The time is for the answer as a whole, not for each part of it.
+fn options_answered(stream: &mut TcpStream, end: Instant) -> bool {
+    let mut take = |bytes: &mut [u8]| {
+        let mut held = 0;
+        while held < bytes.len() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() { return false }
+            match stream.read(&mut bytes[held..]) {
+                Ok(0) => return false,
+                Ok(read) => held += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    };
+    let mut length = [0; 4];
+    if !take(&mut length) { return false }
+    let length = u32::from_be_bytes(length) as usize;
+    if !(13..=OPTIONS_MOST).contains(&length) { return false }
+    let mut answer = vec![0; length];
+    take(&mut answer) && answer[0] == b'O'
 }
 
 /// `settings`: names of settings whose value is a number, each set on a line of its own that begins with the name
@@ -754,13 +794,8 @@ impl Agent {
             if let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)) {
                 // A bound socket takes the connection before anybody serves it: where the program has something to
                 // be asked, only its answer counts, waited for until the settle time is over at the longest.
-                let answered = self.program.asks.is_none_or(|asks| {
-                    let left = (self.started + SETTLES_MS).saturating_sub(monotonic_ms()).max(10);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(left)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(left)));
-                    stream.write_all(asks).is_ok() && stream.read(&mut [0u8; 64]).is_ok_and(|read| read > 0)
-                });
-                if answered {
+                let left = (self.started + SETTLES_MS).saturating_sub(monotonic_ms()).max(10);
+                if self.program.answers(&mut stream, Duration::from_millis(left)) {
                     log(&format!("{} {} on port {port} {} ms after its start", self.program.name, if self.program.asks.is_some() { "answered" } else { "took a connection" }, monotonic_ms().saturating_sub(self.started)));
                     break
                 }
@@ -853,7 +888,7 @@ impl Agent {
     /// Signals the program's main process and waits to see that it read its configuration again. That the signal was
     /// delivered says nothing: a main process that can not read the new configuration keeps its old workers. It is
     /// confirmed when the main process, still alive, has a worker it did not have before, and takes connections at
-    /// its port if it has one to wait for.
+    /// its port if it has one to wait for, and answers there if it has something to be asked.
     ///
     /// The wait ends at once when the main process has ended (an entry that only waits to be collected is not a
     /// process that can start workers: `kill(pid, 0)` still finds it, so the process is read from /proc), and when the
@@ -869,7 +904,10 @@ impl Agent {
             if !runs(main) { log(&format!("{} ended while it was to read its configuration again", self.program.name)); return false }
             if self.watch.is_some() && self.until <= monotonic_ms() { return false }
             let fresh = children(main).iter().any(|worker| !before.contains(worker));
-            if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()) { return true }
+            // As after a start (`listening`): the main process holds the socket all along, so a connection that is
+            // taken says nothing about the new workers. Where the program has something to be asked, it must answer.
+            if fresh && self.program.ready.is_none_or(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
+                .is_ok_and(|mut stream| self.program.answers(&mut stream, Duration::from_secs(1)))) { return true }
             if Instant::now() >= end { log(&format!("{} was signalled and did not start new workers", self.program.name)); return false }
         }
     }
@@ -1297,7 +1335,7 @@ impl Queued {
     fn work(request: &Request, volume: &Volume, busy: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Result<Queued, Why>> {
         if !matches!(request, Request::Queue {} | Request::Held {} | Request::Release { .. } | Request::Queued {} | Request::Message { .. } | Request::Hold { .. } | Request::Remove { .. }) { return None }
         // Those that wait here hold a place for a connection each. The renewals always find one.
-        let Some(_place) = Place::take(busy, QUEUE_WORK_MOST) else { log("a request about the queue was refused: others are waiting for theirs"); return Some(Err(Why::Failed)) };
+        let Some(_place) = Place::take(busy, QUEUE_WORK_MOST) else { log("a request about the queue was refused: others are waiting for theirs"); return Some(Err(Why::Busy)) };
         let _one = QUEUE_TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         Some(match request {
             Request::Queue {} => fixed(QUEUE, ("", ""), false).filter(|(done, _)| *done).map(|(_, output)| Queued::Count(output.iter().filter(|byte| **byte == b'\n').count() as u64)).ok_or(Why::Failed),
@@ -1826,7 +1864,7 @@ mod tests {
         assert_eq!(agent.answer_at(Request::Queue {}, Some(Beside::Queue(Ok(Queued::Count(20_000)))), monotonic_ms()).queued, Some(20_000));
         // As many as may wait do; one more is refused at once, and connections are left for the renewals.
         let waiting: Vec<Place> = (0..QUEUE_WORK_MOST).map(|_| Place::take(&busy, QUEUE_WORK_MOST).expect("a place")).collect();
-        assert_eq!(Queued::work(&Request::Held {}, &agent.volume, &busy), Some(Err(Why::Failed)));
+        for request in [Request::Held {}, Request::Release { review: String::new() }] { assert_eq!(Queued::work(&request, &agent.volume, &busy), Some(Err(Why::Busy)), "{request:?}") }
         drop(waiting);
         assert!(QUEUE_WORK_MOST + 2 < CONNECTIONS_MOST && busy.load(Ordering::SeqCst) == 0);
         assert_eq!(Queued::work(&Request::Report {}, &agent.volume, &busy), None);
@@ -2111,6 +2149,45 @@ mod tests {
         assert_eq!((answer.refused, answer.state.running, agent.child), (Some(Why::NotLoaded), false, None), "a program whose port nobody served was answered for: {answer:?}");
         drop(listener);
         end(&mut agent);
+    }
+
+    /// Review of pull request 91. The answer that makes the filter ready is its whole answer: not the first byte of a
+    /// length, not another command, not a length without its bytes, and not one that comes too slowly.
+    #[test]
+    fn only_the_whole_answer_of_a_program_makes_it_ready() {
+        const ANSWER: &[u8] = &[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0x0f, 0xf0, 0x80];
+        const ASKED: Program = Program { name: "asked", start: &[], checks: &[], reload: None, ready: None, asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
+        // What is answered, in parts with this pause between them, and whether the connection is held open afterwards.
+        let ask = |parts: Vec<Vec<u8>>, pause: u64, open: bool| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+            let address = listener.local_addr().expect("its address");
+            let serving = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("the agent connects");
+                let mut packet = [0u8; 17];
+                stream.read_exact(&mut packet).expect("the agent asks");
+                assert_eq!(packet, MILTER_OPTIONS);
+                for part in parts { if stream.write_all(&part).is_err() { return } std::thread::sleep(Duration::from_millis(pause)); }
+                if open { let _ = stream.read(&mut [0u8; 1]); }
+            });
+            let mut stream = TcpStream::connect(address).expect("connects");
+            let began = Instant::now();
+            let ready = ASKED.answers(&mut stream, Duration::from_millis(400));
+            let took = began.elapsed();
+            drop(stream);
+            serving.join().expect("the port's thread");
+            assert!(took < Duration::from_millis(1500), "the time is not for the whole answer: {took:?}");
+            ready
+        };
+        assert!(ask(vec![ANSWER.to_vec()], 0, true), "the pinned filter's answer");
+        assert!(ask(ANSWER.chunks(5).map(<[u8]>::to_vec).collect(), 5, false), "the same in parts");
+        let mut longer = ANSWER.to_vec(); longer[3] = 17; longer.extend([0; 4]);
+        assert!(ask(vec![longer], 0, true), "with something after the steps");
+        let changed = |at: usize, byte: u8| { let mut answer = ANSWER.to_vec(); answer[at] = byte; answer };
+        for (answer, what) in [(vec![0], "one byte of a length"), (ANSWER[..4].to_vec(), "a length alone"), (ANSWER[..5].to_vec(), "a length and the command"), (ANSWER[..16].to_vec(), "all but one byte"),
+            (changed(4, b'c'), "another command"), (changed(3, 1), "a command without options"), (changed(3, 0), "nothing"), (changed(0, 0xff), "a length beyond the bound"), (Vec::new(), "no byte")] {
+            for open in [false, true] { assert!(!ask(vec![answer.clone()], 0, open), "{what} counted as ready (held open: {open})") }
+        }
+        assert!(!ask(ANSWER.chunks(1).map(<[u8]>::to_vec).collect(), 60, true), "an answer that takes longer than its time counted as ready");
     }
 
     /// Review of pull request 51. A switch gives a lease from the moment the agent took its connection. One that
@@ -2607,6 +2684,43 @@ mod tests {
             assert_eq!(agent.reloaded(main, Duration::from_secs(if expected { 20 } else { 2 })), expected, "{}", program.name);
             end(&mut agent);
         }
+    }
+
+    /// New workers and a bound port are not enough where the program has something to be asked: a reload is
+    /// confirmed only when the port answers.
+    #[test]
+    fn a_signalled_program_whose_port_does_not_answer_has_not_reloaded() {
+        let _one = one();
+        const PORT: u16 = 39_419;
+        const SILENT: Program = Program { name: "silent", start: &["sh", "-c", "trap 'sleep 600 &' HUP; sleep 600 & wait; wait; wait; wait"], checks: &[], reload: None, ready: Some(PORT), asks: Some(MILTER_OPTIONS), given: None, told: &[], anew: None, cools: false, first: None };
+        let mut agent = volume_of(&SILENT);
+        let (files, part) = files(&[("main.cf", "a = 1\n")]);
+        agent.stage(1, &hash('1'), &part, &files).expect("staged");
+        let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("the port");
+        let serving = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (served, stop) = (serving.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            listener.set_nonblocking(true).expect("non-blocking");
+            // The connections of the time without service get one byte and are kept open: refused would be another case.
+            let mut held = Vec::new();
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else { std::thread::sleep(Duration::from_millis(5)); continue };
+                let whole = served.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(if whole { &[0, 0, 0, 13, b'O', 0, 0, 0, 6, 0, 0, 1, 0xff, 0, 0x0f, 0xf0, 0x80] } else { &[0] });
+                held.push(stream);
+            }
+        });
+        agent.switch(1, &hash('1')).expect("the program starts and answers");
+        let main = agent.child.expect("a program");
+        let waited = Instant::now();
+        while children(main).is_empty() { assert!(waited.elapsed() < Duration::from_secs(20), "the stand-in did not start"); std::thread::sleep(Duration::from_millis(10)); }
+        assert!(agent.reloaded(main, Duration::from_secs(20)), "new workers and an answer are a reload");
+        serving.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!agent.reloaded(main, Duration::from_secs(3)), "a port that is bound and does not answer was taken for a reload");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        thread.join().expect("the port's thread");
+        end(&mut agent);
     }
 
     /// E-29, seen on the hosted runner with the filter (measured on the pinned Rspamd: its new workers are there 70 to

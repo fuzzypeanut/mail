@@ -37,6 +37,21 @@ PASSWORDS = {u: f"{u}-secret" for u in ("alice", "bob", "carol", "dave", "erin",
 # Synthetic members of org-second for the many-accounts load phase, each with its own Dovecot mailbox.
 LOAD_ACTORS = [str(uuid5(NAMESPACE_DNS, f"load{n:02d}.example.test")) for n in range(20)]
 
+# What the suite runs against: "greenmail", or "engine-a", the pinned programs of PRD 0093 behind tests/engine-a/provider.py.
+PROVIDER = os.environ.get("FP_TEST_PROVIDER", "greenmail")
+
+def greenmail_only(case):
+    """Whether to run a case that needs GreenMail itself. With Engine A it is left out, and only if it is listed with its
+    reason in tests/engine-a/greenmail-only.txt. The runner fails when a listed case was not met (tests/run.sh)."""
+    if PROVIDER == "greenmail":
+        return True
+    listed = [line.split()[0] for line in Path("/tests/engine-a/greenmail-only.txt").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    assert case in listed, f"{case} is not on the list of cases for GreenMail only"
+    with (root / "greenmail-only-met").open("a") as met:
+        met.write(case + "\n")
+    print(f"GREENMAIL-ONLY {case}: not run with {PROVIDER} (tests/engine-a/greenmail-only.txt)")
+    return False
+
 def write(name, value):
     (root / name).write_text(value if isinstance(value, str) else json.dumps(value))
 
@@ -403,10 +418,10 @@ def setup():
     assert not denied["passed"] and {s["code"] for s in denied["steps"]} == {"DESTINATION_NOT_APPROVED"}, denied
     assert api("POST", "/accounts", custom, expected=422)["steps"][0]["code"] == "DESTINATION_NOT_APPROVED"
     print("PASS private destinations are denied for user-entered hosts before any credential is sent")
-    for provider, code in (("plaintext", "TLS_FAILED"), ("imposter", "TLS_FAILED"), ("untrusted", "TLS_FAILED")):
+    for provider, code in (*([("plaintext", "TLS_FAILED")] if greenmail_only("server-without-starttls") else []), ("imposter", "TLS_FAILED"), ("untrusted", "TLS_FAILED")):
         result = api("POST", "/accounts/test", dict(ACCOUNT, provider=provider))
         assert not result["passed"] and {s["code"] for s in result["steps"]} == {code}, (provider, result)
-    print("PASS missing STARTTLS, certificate name mismatch and untrusted certificates fail without downgrade")
+    print(f"PASS {'missing STARTTLS, ' if PROVIDER == 'greenmail' else ''}certificate name mismatch and untrusted certificates fail without downgrade")
     wrong = api("POST", "/accounts/test", dict(ACCOUNT, password="wrong"))
     assert not wrong["passed"] and wrong["steps"][0]["code"] == "AUTHENTICATION_FAILED", wrong
     assert api("POST", "/accounts", dict(ACCOUNT, password="wrong"), expected=422)["code"] == "CONNECTION_TEST_FAILED"
@@ -418,9 +433,13 @@ def setup():
     api("POST", "/accounts", ACCOUNT, expected=409)
     account = created["id"]
     save_state(account=account)
+    missing = greenmail_only("creates-standard-folders")
     for name in ("Sent", "Drafts", "Archive", "Trash"):
-        api("POST", "/folders", dict(account=account, name=name))
-    print("PASS account created with sealed credentials and standard folders created on the server")
+        if missing or name == "Archive":
+            api("POST", "/folders", dict(account=account, name=name))
+        else:
+            assert api("POST", "/folders", dict(account=account, name=name), expected=409)["code"] == "FOLDER_NOT_CREATED", name
+    print("PASS account created with sealed credentials and the standard folders the server did not have created there")
     seed_messages()
     settled(account)
     inbox = folder(account, role="inbox")
@@ -924,12 +943,19 @@ def greenmail(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     request = Request("http://mail:8080" + path, method=method, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urlopen(request, timeout=10) as answer:
+        # A change of Engine A's mailboxes is a revision that three programs check and take.
+        with urlopen(request, timeout=10 if PROVIDER == "greenmail" else 60) as answer:
             return answer.read()
     except HTTPError as error:
         # GreenMail 2.1.8 can fail while writing a response after applying a change; callers verify state.
-        assert error.code == 500 and method != "GET", error
+        assert PROVIDER == "greenmail" and error.code == 500 and method != "GET", (error, error.read())
         return None
+
+def new_login(name, how="renewed"):
+    """The login of example.test that goes on for NAME after its own was deleted. GreenMail does not take a deleted login
+    back, so there it is another one. Engine A takes the address back, as a new and empty mailbox with a new credential, and
+    lets nobody sign in, or send, as another address than the mailbox's own."""
+    return f"{name}.{how}@example.test" if PROVIDER == "greenmail" else f"{name}@example.test"
 
 # ---- Capability org.fuzzypeanut.mail.scheduling 1.0.0 (prds/mail-calendar-delivery.md) ----
 
@@ -1136,9 +1162,9 @@ def scheduling_failed():
     assert failed["submission"]["errorCode"] == "AUTHENTICATION_FAILED" and failed["submission"]["attempts"] == 1, failed
     time.sleep(4)
     assert api("POST", "/scheduling/messages", request, expected=200)["submission"]["status"] == "failed"
-    greenmail("POST", "/api/user", dict(email="frank.renewed@example.test", login="frank.renewed@example.test", password="frank-renewed"))
+    greenmail("POST", "/api/user", dict(email=new_login("frank"), login=new_login("frank"), password="frank-renewed"))
     current = account_status(frank)
-    api("PUT", "/accounts", dict(displayName="Frank Example", email="frank@example.test", provider="fixture", username="frank.renewed@example.test",
+    api("PUT", "/accounts", dict(displayName="Frank Example", email="frank@example.test", provider="fixture", username=new_login("frank"),
         password="frank-renewed"), params={"id": frank}, headers={"If-Match": f'"{current["revision"]}"'})
     again = api("POST", "/scheduling/message/resubmit", {}, params={"operation": request["operationId"]}, expected=202)
     assert again["submission"]["status"] == "queued" and again["submission"]["id"] == failed["submission"]["id"]
@@ -1177,12 +1203,12 @@ def credentials():
     rejected = api("PUT", "/accounts", dict(update, password="still-wrong"), params={"id": erin}, headers={"If-Match": f'"{current["revision"]}"'}, expected=422)
     assert rejected["steps"][0]["code"] == "AUTHENTICATION_FAILED" and account_status(erin)["status"] == "credentials"
     # GreenMail cannot recreate a deleted user whose mailboxes were selected, so renewal uses a new login.
-    greenmail("POST", "/api/user", dict(email="erin.renewed@example.test", login="erin.renewed@example.test", password="erin-renewed"))
-    assert [u for u in json.loads(greenmail("GET", "/api/user")) if u.get("login") == "erin.renewed@example.test"]
-    api("PUT", "/accounts", dict(update, username="erin.renewed@example.test", password="erin-renewed"), params={"id": erin},
+    greenmail("POST", "/api/user", dict(email=new_login("erin"), login=new_login("erin"), password="erin-renewed"))
+    assert [u for u in json.loads(greenmail("GET", "/api/user")) if u.get("login") == new_login("erin")]
+    api("PUT", "/accounts", dict(update, username=new_login("erin"), password="erin-renewed"), params={"id": erin},
         headers={"If-Match": f'"{current["revision"]}"'})
     status = settled(erin)
-    assert status["status"] == "connected" and status["username"] == "erin.renewed@example.test", status
+    assert status["status"] == "connected" and status["username"] == new_login("erin"), status
     print("PASS expired credentials reported, server changes require the password, and a renewed password reconnects")
 
 # ---- PRD 0062: bounded Sent-copy reconciliation ----
@@ -1214,15 +1240,17 @@ def reconcile_folderless():
     """R-5: an ambiguous send from an account without a Sent folder has no copy to look for. Its resend does."""
     save_state(grace=api("POST", "/accounts", dict(GRACE, password=PASSWORDS["grace"], sentCopy="append"), expected=201)["id"])
     settled(load_state()["grace"])
-    assert folder(load_state()["grace"], role="sent") is None
+    folderless = greenmail_only("mailbox-without-sent")
+    assert (folder(load_state()["grace"], role="sent") is None) == folderless
     identifier = grace_sends("Folderless")
     wait_submission(identifier, {"unknown"})
-    sent_copy(identifier, "not-applicable")
+    if folderless:
+        sent_copy(identifier, "not-applicable")
     api("POST", "/submission/retry", dict(confirmPossibleDuplicate=True), params={"id": identifier})
     assert sent_copy(identifier, "reconciled")["status"] == "relayed"
     assert len([m for m in server_messages("grace", "Sent") if m[2]["Subject"] == "Folderless"]) == 1
     save_state(reconciled=identifier)
-    print("PASS resending a message that had no Sent folder creates the folder, appends one copy and confirms it")
+    print(f"PASS resending a message{' that had no Sent folder creates the folder,' if folderless else ''} appends one copy and confirms it")
 
 def reconcile_unknown():
     """The relay has restarted, so it cuts this submission after DATA."""
@@ -1296,8 +1324,8 @@ def reconcile_refused():
     time.sleep(20)
     assert relay_counts() == before, (before, relay_counts())
     assert submission(identifier)["sentCopy"] == "pending"
-    greenmail("POST", "/api/user", dict(email="grace.renewed@example.test", login="grace.renewed@example.test", password="grace-renewed"))
-    grace_update(username="grace.renewed@example.test", password="grace-renewed", sentCopy="append")
+    greenmail("POST", "/api/user", dict(email=new_login("grace"), login=new_login("grace"), password="grace-renewed"))
+    grace_update(username=new_login("grace"), password="grace-renewed", sentCopy="append")
     sent_copy(identifier, "reconciled", 150)  # the new login has no Sent folder until the next synchronization
     print("PASS refused credentials stopped every login for the account; renewed credentials resumed the search and kept a Sent copy")
 
@@ -1330,7 +1358,7 @@ def refuse_grace():
 
 def readmit_grace(name, synchronize=True):
     """GreenMail does not take back a deleted login, so the account continues with a new one."""
-    login = f"grace.{name}@example.test"
+    login = new_login("grace", name)
     greenmail("POST", "/api/user", dict(email=login, login=login, password=f"grace-{name}"))
     grace_update(username=login, password=f"grace-{name}", sentCopy="append")
     if synchronize:
@@ -1419,8 +1447,9 @@ def retry_found():
     wait_submission(identifier, {"unknown"})
     assert read_draft(draft["id"])["state"] == "submitted"
     wait(lambda: received("bob", "Retry found"), "the ambiguous delivery")
-    PASSWORDS["grace.again"] = "grace-again"
-    connection = imap_login("grace.again")
+    user = new_login("grace", "again").split("@")[0]
+    PASSWORDS[user] = "grace-again"
+    connection = imap_login(user)
     if folder(load_state()["grace"], role="sent") is None:
         api("POST", "/folders", dict(account=load_state()["grace"], name="Sent"))
     sent = folder(load_state()["grace"], role="sent")["name"]
@@ -1704,6 +1733,14 @@ def isolation_refused():
         wait_submission(identifier, {"relayed"})
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
+def taken_at(message):
+    """When Engine A's transport took the message, in seconds, from the line it writes into it. The place in the mailbox does not
+    say it: the store can give messages that were delivered at the same moment their UIDs later, after those of mail that
+    came seconds afterwards (seen on 2026-12-27). The messages of one account here are at least six seconds apart."""
+    lines = [r for r in message.get_all("Received") if "with ESMTPSA" in r]
+    assert len(lines) == 1, message.get_all("Received")
+    return email.utils.parsedate_to_datetime(lines[0].rsplit(";", 1)[1].strip()).timestamp()
+
 def isolation_limits():
     """R-4: twelve accounts on three stalled hosts, with two messages each. The first ones wait until as many as may run do, and
     two seconds more for any that may not. Three groups are due five seconds apart, because Mail takes any of the messages
@@ -1735,7 +1772,7 @@ def isolation_limits():
             hosts[host(s)] = hosts.get(host(s), 0) + n
         peaks = dict(total=max(peaks["total"], sum(running.values())), host=max(peaks["host"], *hosts.values()), account=max(peaks["account"], *running.values()))
     assert peaks == dict(total=8, host=4, account=1), peaks
-    by_subject = {m[2]["Subject"]: i for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
+    by_subject = {m[2]["Subject"]: i if PROVIDER == "greenmail" else taken_at(m[2]) for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
     assert len(by_subject) == 24 and all(by_subject[f"Isolation limit {n}a"] < by_subject[f"Isolation limit {n}b"] for n in range(1, 13)), by_subject
     print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
 
@@ -1794,6 +1831,8 @@ def isolation_refused_late():
     refuse_grace()
     identifier = grace_sends("Isolation refused late")
     holding(old, counts.get("held", 0))
+    if new_login("grace", "fence") == old:
+        relay_control(f"/pass/{old}")  # The new credentials are for the same login: only what waits already is held.
     readmit_grace("fence", synchronize=False)
     released(old, "refusedSmtp", counts)
     # Longer than Mail waits after a failure of another kind, so that such a failure shows its reason here.
@@ -1808,6 +1847,8 @@ def isolation_refused_late():
     relay_control(f"/hold/{old}")
     refuse_grace()
     holding(old, counts.get("held", 0))
+    if new_login("grace", "fence2") == old:
+        relay_control(f"/pass/{old}")
     readmit_grace("fence2", synchronize=False)
     released(old, "refusedImap", counts)
     time.sleep(8)
@@ -2426,6 +2467,12 @@ def raw_message(subject, senders, to="alice@example.test", body="Hello"):
 
 def submit_raw(raw, to):
     """Submit as Bob with an explicit envelope, whatever the From fields say."""
+    if PROVIDER == "engine-a":
+        # A member may write only the mailbox's own address in From (PRD 0093, 8d-1), and this is mail from other people:
+        # it comes in where another server hands it over.
+        with smtplib.SMTP("mail", 3025, timeout=30) as smtp:
+            smtp.sendmail("fixture@peer.test", [to], raw)
+        return
     with smtplib.SMTP_SSL("mail", 3465, context=server_tls(), timeout=30) as smtp:
         smtp.login("bob@example.test", PASSWORDS["bob"])
         smtp.sendmail("bob@example.test", [to], raw)
@@ -2456,6 +2503,10 @@ def folder_subjects(user, folder="INBOX"):
 
 def on_server(user, subjects, folder="INBOX"):
     return set(subjects) <= set(folder_subjects(user, folder) or ())
+
+def untouched_junk(user):
+    """Nothing was moved to Junk; and it was not created either, where the server does not give a mailbox one."""
+    return folder_subjects(user, "Junk") is None if greenmail_only("creates-junk") else folder_subjects(user, "Junk") == []
 
 def reply_uids():
     return {i["uid"] for i in api("GET", "/scheduling/replies", params={"limit": 100})["items"]}
@@ -2610,7 +2661,7 @@ def blocking_refused():
     wait(lambda: "control-pending@example.test" in reply_uids() or settled(account) and None, "the control reply", 120)
     settled(account)
     assert relay_control("/counts")["junk@example.test"].get("refused", 0) >= 2, relay_control("/counts")["junk@example.test"]
-    assert folder_subjects("junk", "Junk") is None and blocked <= set(folder_subjects("junk"))
+    assert untouched_junk("junk") and blocked <= set(folder_subjects("junk"))
     assert account_status(account)["status"] == "connected"
     listed = {i["subject"] for i in all_pages({"view": "inbox"})}
     assert "Accepted: control planning" in listed and not blocked & listed, listed
@@ -2805,7 +2856,7 @@ def blocking_lost_send():
     wait(lambda: on_server("crash", {"Blocked claim lost"}), "the message at the server")
 
 def blocking_lost():
-    assert folder_subjects("crash", "Junk") is None, "a synchronization without its claim created Junk"
+    assert untouched_junk("crash"), "a synchronization without its claim created Junk, or moved mail there"
     assert "Blocked claim lost" in folder_subjects("crash"), "a synchronization without its claim moved blocked mail"
 
 def blocking_taken_over():

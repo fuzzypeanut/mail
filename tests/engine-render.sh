@@ -230,7 +230,9 @@ for tree in "${trees[@]}"; do
       cat /tmp/modules
     ' >"$out/rspamd.txt" 2>&1 || { cat "$out/rspamd.txt" >&2; fail "$name: Rspamd does not accept the rendered configuration"; }
   enabled=$(sed -n 's/^Modules enabled: *//p' "$out/rspamd.txt" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
-  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc regexp spf "; else expected="dkim dmarc regexp spf "; fi
+  if grep -q '^dkim_signing {' "$tree/rspamd/rspamd.conf"; then expected="dkim dkim_signing dmarc regexp "; else expected="dkim dmarc regexp "; fi
+  if grep -q '^settings {' "$tree/rspamd/rspamd.conf"; then expected+="settings "; fi
+  expected+="spf "
   [ "$enabled" = "$expected" ] || fail "$name: Rspamd enables \"$enabled\", the template turns on \"$expected\""
   for off in rbl fuzzy_check gpt url_redirector external_services history_redis; do
     case " $enabled" in *" $off "*) fail "$name: Rspamd enables $off, which the first slice keeps off" ;; esac
@@ -457,10 +459,13 @@ grep -q -x 'ENCLOSED 250' <<<"$forged" || { echo "$forged" >&2; fail "bound: a m
 out=$(bound 2587 noah@second.test bound-told liam@example.test --told --auth noah@second.test synthetic-credential-noah)
 answer "$out" DATA 250 "a member's message with a request for a report was not taken"
 report='Successful Mail Delivery Report'
+identifier='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 for _ in $(seq 40); do [ -n "$(held "$report")" ] && break; sleep 0.5; done
 [ "$(held "$report")" = "org-second/${noah%@*}/mail/new" ] || { transport_log | tail -20 >&2; fail "bound: the report of a delivery is not in the mailbox of the member who asked for it, and nowhere else: $(held "$report" | tr '\n' ' ')"; }
 told_of=$(stored "$report")
 if grep -q -F "${liam%@*}" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names another organization's mailbox by its identifier"; fi
+if grep -q -E "$identifier" <<<"$told_of"; then echo "$told_of" >&2; fail "bound: the report of a delivery names a mailbox by its identifier"; fi
+grep -q -x 'X-Postfix-Sender: rfc822; mailbox@sender.mailbox.invalid' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery is not written anew where it named the sender's mailbox"; }
 grep -q -x 'Final-Recipient: rfc822; liam@example.test' <<<"$told_of" || { echo "$told_of" >&2; fail "bound: the report of a delivery does not name the recipient by the address"; }
 
 # Two members send to another server, which is not found here, so both messages wait: one of the first holder of
@@ -504,7 +509,7 @@ docker exec "$run-postfix" sh -euc '
   rm -rf /revision/current/postfix && cp -r /bound/second/postfix /revision/current/postfix && chmod -R go-w /revision/current/postfix
   postfix -c /revision/current/postfix reload >/dev/null 2>&1'
 store_up
-returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <$old> User doesn")" = 3 ]; }
+returned() { [ "$(transport_log | grep -F "to=<$old>, orig_to=<olivia@example.test>" | grep -c "status=bounced (host dovecot\[127.0.0.1\] said: 550 5.1.1 <mailbox@mailbox.invalid> User doesn")" = 3 ]; }
 for i in $(seq 120); do
   returned && break
   if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; fi
@@ -512,6 +517,27 @@ for i in $(seq 120); do
 done
 returned || { transport_log | tail -30 >&2; queue >&2; docker logs "$run-slow" >&2; fail "bound: the three messages taken for the removed mailbox were not returned on the store's refusal of its identifier"; }
 docker logs "$run-slow" 2>&1 | grep -F -x "> RCPT TO:<$old>" >/dev/null || { docker logs "$run-slow" >&2; fail "bound: a delivery that was open while the address changed hands does not name the mailbox to the store"; }
+# Two of the three came from another server, which is not found here, so their returns wait. An outsider reads in them that
+# olivia@example.test could not be reached, and no mailbox's identifier (piece 8d-6). Every folded line goes on from a header.
+notices() { docker exec "$run-postfix" sh -c 'for file in $(find /var/spool/postfix/incoming /var/spool/postfix/active /var/spool/postfix/deferred -type f); do postcat -c /revision/current/postfix -h -b "$file" 2>/dev/null | grep -q -x "To: billing@peer.test" && postcat -c /revision/current/postfix -h -b "$file"; done; true'; }
+# The queue manager was started again while the first of them was being delivered and passes it over until it looks once
+# more, so it is asked to. It moves a file as it tries again: the reading that is judged is one that found both.
+for i in $(seq 120); do
+  outside=$(notices); [ "$(grep -c -x 'To: billing@peer.test' <<<"$outside")" = 2 ] && break
+  if [ $((i % 10)) = 1 ]; then docker exec "$run-postfix" postkick -c /revision/current/postfix public qmgr IDFA >/dev/null 2>&1 || true; fi
+  sleep 0.5
+done
+[ "$(grep -c -x 'Final-Recipient: rfc822; mailbox@mailbox.invalid' <<<"$outside")" = 2 ] && [ "$(grep -c -x 'Original-Recipient: rfc822;olivia@example.test' <<<"$outside")" = 2 ] \
+  || { echo "$outside" >&2; fail "bound: the returns to the outsider do not name the address and hide the mailbox"; }
+if grep -q -E "$identifier" <<<"$outside"; then echo "$outside" >&2; fail "bound: a return to an outsider names a mailbox by its identifier"; fi
+reports=$(docker run --rm -i --network none "$python" python -I -c '
+import email, sys
+for text in sys.stdin.read().split("Received: by mail.example.test")[1:]:
+    text = email.message_from_string("Received: by mail.example.test" + text)
+    part = [part for part in text.walk() if part.get_content_type() == "message/delivery-status"][0]
+    fields = part.get_payload()[1]
+    print(fields["Status"], " ".join(fields["Diagnostic-Code"].split()), len(fields.defects) + len(fields.get_payload() or ""))' <<<"$outside")
+[ "$(grep -c -x "5.1.1 smtp; 550 5.1.1 <mailbox@mailbox.invalid> User doesn't exist: mailbox@mailbox.invalid 0" <<<"$reports")" = 2 ] || { echo "$reports" >&2; echo "$outside" >&2; fail "bound: a program can not read the return to the outsider"; }
 # A hosted address that was not renamed (the sender of the second message, to which its return is addressed) has no
 # delivery at all: the transport returns it itself and the store is not asked.
 unrenamed() { transport_log | grep -F 'to=<ghost@example.test>' | grep 'status=bounced (User unknown in virtual alias table)' >/dev/null; }
@@ -691,7 +717,57 @@ for message in pattern html base64 short second subject; do
     *) { grep -qx 'Action: no action' <<<"$got" && grep -q '^Score: 0.00 / ' <<<"$got"; } || { echo "$got" >&2; fail "pattern: the filter marks or refuses a message that does not hold the contract's pattern ($message)"; } ;;
   esac
 done
+# The From field of a member's own message (render::rspamd::from_rule): the pinned filter refuses, with the text the
+# transport passes on, every message submitted under a sign-in whose From field is not that mailbox's address alone,
+# and no other. Each case is asked for the member; the ones an outsider may send are asked without a sign-in too.
+me=olivia@example.test other=noah@example.test cases=0
+written() { # written NAME pass|refuse FIELD...: the lines of a message's From fields as they are sent
+  local name=$1 expected=$2 got user; shift 2
+  { printf '%b\r\n' "$@"; printf 'To: <sender@peer.test>\r\nSubject: From field\r\nMessage-ID: <%s@example.test>\r\nDate: Sun, 27 Dec 2026 10:00:00 +0000\r\n\r\nSynthetic.\r\n' "$name"; } >"$lk/mail/from-$name.eml"
+  chmod a+r "$lk/mail/from-$name.eml"
+  for user in "$me" ""; do
+    got=$(docker exec "$run-rspamd" rspamc -h 127.0.0.1:11333 -t 30 -i 192.0.2.25 --helo mx.peer.test ${user:+-u "$user"} -F "$me" -r sender@peer.test "/mail/from-$name.eml" 2>&1) || true
+    if [ "$expected" = refuse ] && [ -n "$user" ]; then
+      { grep -qx 'Action: reject' <<<"$got" && grep -qF 'The From address is not the address of the signed-in mailbox' <<<"$got"; } || { echo "$got" >&2; fail "from: the filter does not refuse the member's message ($name)"; }
+    else
+      { grep -q '^Action: ' <<<"$got" && ! grep -qx 'Action: reject' <<<"$got" && ! grep -qF 'signed-in mailbox' <<<"$got"; } || { echo "$got" >&2; fail "from: the filter refuses a message it should not (${user:-no sign-in}, $name)"; }
+    fi
+  done
+  cases=$((cases + 1))
+}
+written bare pass "From: $me"
+written angle pass "From: <$me>"
+written name pass "From: Olivia P. O'Neil-Z <$me>"
+written quoted pass "From: \"P, Olivia\" <$me>"
+written escaped pass "From: \"Ol\\\\\"ivia\" <$me>"
+written encoded pass "From: =?utf-8?B?xZLDsw==?= <$me>"
+written utf8 pass "From: \xc5\x92livia <$me>"
+written folded pass "From: \"Olivia\"\r\n <$me>"
+written case pass "FROM: Olivia <OLIVIA@Example.TEST>"
+written absent pass "X-Synthetic: no From field"
+written coworker refuse "From: $other"
+written coworker-angle refuse "From: Olivia <$other>"
+written stranger refuse "From: <ceo@outside.test>"
+written lower-case-name refuse "from: $other"
+written folded-coworker refuse "From:\r\n $other"
+written two-addresses refuse "From: $me, $other"
+written two-addresses-reversed refuse "From: $other, $me"
+written two-fields refuse "From: $me" "From: $other"
+written two-fields-reversed refuse "From: $other" "From: $me"
+written space-before-colon refuse "From : $other"
+written both-with-space refuse "From: $me" "From : $other"
+written group refuse "From: staff: $other, $me;"
+written comment refuse "From: $other ($me)"
+written name-is-an-address refuse "From: $other <$me>"
+written two-angles refuse "From: <$other> <$me>"
+written two-angles-reversed refuse "From: <$me> <$other>"
+written encoded-address refuse "From: =?utf-8?Q?noah=40example.test=2C?= <$me>"
+written route refuse "From: <@peer.test:$me>"
+written longer-local-part refuse "From: x$me"
+written longer-domain refuse "From: $me.evil.test"
+written dot-is-a-dot refuse "From: olivia@exampleXtest"
 docker rm -f "$run-resolver" "$run-rspamd" >/dev/null
+echo "PASS from: the pinned filter with the rendered configuration refused, for a signed-in member, each form of a From field that is not the mailbox's own address alone, and took the own address in every ordinary form ($cases cases); without a sign-in it refused none of them"
 echo "PASS pattern: the pinned filter with the rendered configuration marks the contract's spam pattern, plain, in HTML and in base64, at 10 (low sensitivity's threshold) by Mail's one rule, and refuses nothing; a pattern a letter short, the program's second pattern and the pattern in a subject are ordinary mail (E-2, E-12)"
 echo "PASS lookups: with the resolver answering, the pinned filter passes the peer's mail and marks mail of a zone whose lookups fail (11 against 6); with the resolver gone it defers both and marks or passes neither (3 messages, each within 6 seconds); with the resolver back it decides as at first"
 echo "PASS ${#trees[@]} rendered revisions are accepted by the pinned Postfix, Dovecot and Rspamd, without a network; mail was taken in the bound and limits checks only"

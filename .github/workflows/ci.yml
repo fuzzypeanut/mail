@@ -2,7 +2,8 @@
 # scratch image with an image-contents check), plus the license policy and inventory, and the PRD 0072 parity inventory
 # and traceability check (tests/parity.sh), the PRD 0094 oracle transcripts (tests/transcripts.sh), and the PRD 0093 engine image lock, admission check and Engine A deployment
 # definitions (tests/engine.sh), rendered configuration (tests/engine-render.sh) and the Engine A test harness with its smoke
-# cases (tests/engine-a.sh), on Compose in the job engine and on K3s in the job engine-k3s. Unit, service and browser tests run in the Compatibility workflow against the pinned
+# cases (tests/engine-a.sh), on Compose in the job engine and on K3s in the job engine-k3s, and in the job engine-suite Mail's
+# service suite with Engine A as the provider (tests/compat.sh pinned hosted). Unit, service and browser tests run in the Compatibility workflow against the pinned
 # platform. ARM64 builds are paused until stable 1.0 (https://github.com/fuzzypeanut/fuzzypeanut/issues/246); before
 # the pause, pull requests built on AMD64 only and the merge queue and main built both.
 name: CI
@@ -139,9 +140,11 @@ jobs:
     # holds the whole build tree. Nothing is published to a registry outside the run's own test network. Measured
     # before piece 8c-17: about 9 minutes (the test stage, the Postfix and agent images, 2 min 37 s to 2 min 50 s on
     # K3s). Piece 8c-17 adds, on K3s, the hardening profile against the pods, the resolver taken away, the kill of all
-    # pods, and seven revisions over the control link with each agent stopped and killed in turn: estimated at 6 to 8
-    # minutes more, not measured (the cases have not run when this was written), so about 16 of the 30 minutes.
-    timeout-minutes: 30
+    # pods, and seven revisions over the control link with each agent stopped and killed in turn; with them the job took
+    # about 15 minutes. Mail's own live cases in a pod (tests/engine-a/helm-mail.sh: E-7, E-8, E-22) took a little over 6
+    # minutes on the development machine on 2026-12-27, without the build of the test binary, and have not been
+    # measured on a hosted runner; so about 23 of the 45 minutes are expected.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -164,7 +167,9 @@ jobs:
         # without a lease, then the same smoke cases as on Compose with test-only pods and policies beside it, the
         # hardening profile against the pods, the agents' control link, the lease, revisions over the control link
         # with each agent stopped and killed in turn, the open-relay transcript (E-18) and the reachability test of
-        # the node (E-20). Then the isolation of the test network. Test code only, on AMD64 only.
+        # the node (E-20). Then Mail's own live cases from a test-only pod: a revision that a checker refuses, agents
+        # killed during a stage and a switch (E-7), a setting probed every 200 ms (E-8), and a backup restored into
+        # empty volumes with a queue that starts held (E-22). Then the isolation of the test network. Test code only, on AMD64 only.
         run: bash tests/engine-a.sh --helm-only
 
   engine-moves:
@@ -192,6 +197,33 @@ jobs:
         # difference in each compared item, and the recipients that wait in the queue. Test code only, on AMD64 only.
         run: bash tests/engine-a.sh --moves-only
 
+  engine-suite:
+    runs-on: ubuntu-24.04
+    # Mail's service suite with Engine A as the provider (PRD 0093, E-11), on a runner of its own: it holds the harness's
+    # network for its whole length. It took 36 minutes on the development machine, with cached images; it has not been
+    # measured on a runner.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Docker's containerd image store
+        # The same step as in the job engine, for the same reason.
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/docker
+          if [ -s /etc/docker/daemon.json ]; then sudo cat /etc/docker/daemon.json; else echo '{}'; fi \
+            | jq '.features."containerd-snapshotter" = true' >"$RUNNER_TEMP/daemon.json"
+          sudo install -m 0644 "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{.DriverStatus}}' | tee /dev/stderr | grep -q io.containerd.snapshotter
+      - name: PRD 0093 E-11 service suite against hosted mailboxes
+        # tests/run.sh and tests/mail.py as in the Compatibility workflow, with the group phases, against the platform
+        # pinned in compat/suite.json. In place of GreenMail stand the pinned Postfix, Dovecot and Rspamd of the harness,
+        # with the revisions Mail's renderer writes. The cases left out are listed with their reasons in
+        # tests/engine-a/greenmail-only.txt; any other failure fails the job. Test code only, on AMD64 only.
+        run: bash tests/compat.sh pinned hosted
+
   transcripts:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -208,7 +240,7 @@ jobs:
   # result of each needed job, whatever the size of its matrix.
   ci-required:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    needs: [build, licenses, parity, engine, engine-k3s, engine-moves, transcripts]
+    needs: [build, licenses, parity, engine, engine-k3s, engine-moves, engine-suite, transcripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

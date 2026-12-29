@@ -601,10 +601,23 @@ impl EngineA {
         // What Mail rendered for this change: the hosting layer confirms the change by this hash, not by a number.
         let acknowledged = content(&hash);
         // A change that renders to the same bytes (a domain that is not verified yet is not hosted) is in force already.
-        if let Some((number, active)) = inner.active.as_ref().filter(|_| inner.pending.is_none()) { if *active == hash { let number = *number; inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) } }
+        let already = inner.active.as_ref().filter(|(_, active)| inner.pending.is_none() && *active == hash).map(|(number, _)| *number);
+        if let (Some(number), false) = (already, withdrawing) { inner.model = model; return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged }) }
         // Another withdrawal is owed that this model does not include yet: it is waiting for its turn, and its revision
         // carries this one too.
         if withdrawing && !self.clears(inner) { return Err(Refusal::Deferred) }
+        // A withdrawal that is asked again, because the store did not confirm it the first time. Nothing is renewed
+        // while it is owed, so by now the programs may be stopped, and a store that does not run confirms nothing:
+        // the same revision, which carries every withdrawal owed, is switched to again where it does not run under a
+        // lease, and staged again where a volume lost it. Without that no later question could be answered either.
+        if let Some(number) = already {
+            inner.model = model;
+            if !self.binding.reports().await.iter().all(|state| state.as_ref().is_some_and(|state| state.leased && revision::runs(state, number, &hash)))
+                && self.binding.switch_as(number, &hash, false, true).await != Applied::Active && self.binding.resume_as(number, &rendered, true).await != Applied::Active {
+                return Err(Refusal::Unavailable)
+            }
+            return Ok(Change { revision: number, state: RevisionState::Active, hash: acknowledged })
+        }
         inner.number += 1;
         let number = inner.number;
         // A revision that takes the place of one that is in force on some programs was not "untouched" anywhere.
@@ -764,8 +777,11 @@ impl EngineA {
     /// transport can take up to a minute, and nothing else (a revocation above all) waits for it. The token that marks
     /// the message is returned with the receipt; `recorded` notes the deliveries afterwards.
     async fn hand_over(&self, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
+        self.hand_over_as(Uuid::new_v4(), member, sender, recipients, message).await
+    }
+    /// The same with a token the caller chose, who then knows the message also when no answer came.
+    async fn hand_over_as(&self, token: Uuid, member: Option<(&str, &Credential)>, sender: Option<&str>, recipients: &[String], message: &[u8]) -> Result<(Uuid, Receipt), Refusal> {
         if recipients.is_empty() || !sender.is_none_or(mailer::path) { return Err(Refusal::Invalid) }
-        let token = Uuid::new_v4();
         let mut marked = format!("{}: {token}\r\n", mailer::TOKEN).into_bytes();
         marked.extend_from_slice(message);
         let offered: Vec<&str> = recipients.iter().map(String::as_str).filter(|recipient| mailer::path(recipient)).collect();
@@ -791,6 +807,8 @@ impl EngineA {
         if !from.positive() { return Err(if from.temporary() { Refusal::Deferred } else { Refusal::Invalid }) }
         // A member may send only from the mailbox's own address: the transport refuses every recipient for that reason.
         if member.is_some() && !sent.recipients.is_empty() && sent.recipients.iter().all(|reply| reply.code == 553) { return Err(Refusal::SenderNotOwned) }
+        // The same for the From field, which the filter reads when the whole message is there (`render::FROM_REFUSED`).
+        if member.is_some() && sent.data.as_ref().is_some_and(|data| !data.positive() && !data.temporary() && data.text.contains(render::FROM_REFUSED)) { return Err(Refusal::SenderNotOwned) }
         let mut replies = sent.recipients.iter();
         let recipients = recipients.iter().map(|recipient| {
             let refused = |outcome, reason| Recipient { recipient: recipient.clone(), outcome, reason: Some(reason), deliveries: Vec::new() };

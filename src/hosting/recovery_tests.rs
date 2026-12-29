@@ -465,8 +465,14 @@ async fn a_restored_queue_is_released_as_reviewed_and_recorded_for_the_installat
     assert!(agents.released().is_empty(), "a message nobody reviewed was released: {:?}", agents.released());
     assert_eq!(outcomes(&installation(listed.review.clone()).await), [(3, "intent".to_owned()), (3, "refused".to_owned())]);
 
-    // Two operators release the same list at once: one release.
+    // The agent did not begin the release: that is known, and recorded and reported as such.
     agents.hold(&nobodys);
+    agents.busy_at_the_next_release();
+    assert_eq!(engine.release_held(&listed.review).await.err(), Some(NotReleased::Busy));
+    assert_eq!(outcomes(&installation(listed.review.clone()).await)[2..], [(3, "intent".to_owned()), (3, "refused".to_owned())]);
+    assert!(agents.released().is_empty());
+
+    // Two operators release the same list at once: one release.
     let (one_of, other) = tokio::join!(engine.release_held(&listed.review), engine.release_held(&listed.review));
     assert!(one_of.is_ok() != other.is_ok() && [one_of.err(), other.err()].contains(&Some(NotReleased::Changed)));
     assert_eq!(agents.released(), nobodys.iter().map(|held| held.message.clone()).collect::<Vec<_>>());

@@ -142,7 +142,13 @@ async fn member(db: &PgPool, organization: &str) -> Uuid {
     member
 }
 /// The time of day in seconds, as the harness and the probe write it down beside what they did and saw.
-fn wall() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_secs_f64() }
+/// Seconds since the epoch, comparable with what the harness and the probes beside the engine write. The clock is
+/// read once in a process and counted on from there without it, so that no step of the clock moves a bound.
+fn wall() -> f64 {
+    static FIRST: std::sync::OnceLock<(Instant, f64)> = std::sync::OnceLock::new();
+    let (first, clock) = FIRST.get_or_init(|| (Instant::now(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_secs_f64()));
+    clock + first.elapsed().as_secs_f64()
+}
 /// Asks the harness for something only it can do (cut a container off the test network, join it again, kill a
 /// workload) by leaving a file, and waits until it is done. The moment the harness had done it.
 async fn asked(what: &str) -> f64 {
@@ -757,6 +763,17 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
     let left: Vec<String> = cache(&db, account.id).await.into_iter().map(|row| row.6).collect();
     assert!(left.len() == 2 && left.contains(&subjects[0]) && left.contains(&subjects[1]), "after one message was deleted Mail's cache holds {left:?}");
 
+    // Spam (E-12). It is accepted and filed in Junk, and Mail's cache holds it with that role and no other. A browser
+    // notifies only about what `/messages` lists for the role `inbox` (web/Mail.svelte; tests/ui/browser.mjs shows it
+    // with a message a server filed in Junk), so this message causes no notification.
+    let spam = format!("E-12 spam {tag}");
+    let mut content = message("peer@peer.test", &spam);
+    content.extend_from_slice(format!("{}\r\n", crate::engine::double::SPAM_PATTERN).as_bytes());
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![ADDRESS.into()], message: content }).await.expect("the transport is reached");
+    assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
+    let filed_as_spam = arrived(&app, account.id, &spam).await;
+    assert_eq!((filed_as_spam.2.as_deref(), filed_as_spam.4), (Some("junk"), false), "where Mail's cache holds a spam message: {filed_as_spam:?}");
+
     // 5. A message through the submission listener: relayed once, signed for the hosted domain when the peer has it,
     // and its copy in Sent once, appended by Mail (the transport keeps none) and found again by its Message-ID.
     let first = format!("E-11 sent {tag}");
@@ -780,10 +797,11 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         synchronized(&app, account.id).await;
     }
     let before = cache(&db, account.id).await;
-    assert_eq!(before.len(), 3, "{before:?}");
+    // Read, moved, the spam message and the copy in Sent.
+    assert_eq!(before.len(), 4, "{before:?}");
     let held_before = contents(&db, account.id).await;
     let bodies = held_before.iter().filter(|(_, _, _, whole)| whole.is_some()).count();
-    assert!(held_before.len() == 3 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
+    assert!(held_before.len() == 4 && bodies >= 1, "Mail cached no body of the mailbox's messages, so the comparison would show nothing: {held_before:?}");
     keeping.abort();
     let renewed = engine.binding.lease.suspend().expect("a revision was renewed");
     let stopping = Instant::now();
@@ -1101,9 +1119,10 @@ async fn two_organizations_on_engine_a_can_not_reach_each_other_through_mail_or_
     let disabled = hosting.mailbox_disable(&first_who, first.mailbox.0).await.expect("the first disables its mailbox");
     assert!(signed_in(&engine, first.address, &first.secret).await.is_none(), "a disabled mailbox still takes its sign-in ({disabled:?})");
     assert!(signed_in(&engine, second.address, &second.secret).await.is_some(), "the second's member can not sign in after the first disabled a mailbox");
-    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![second.address.to_owned()], message: message("peer@peer.test", "For the second alone") }).await.expect("the transport is reached");
-    assert_eq!(receipt.recipients[0].outcome, Accepted::Accepted, "{receipt:?}");
-    let folder = filed(&engine, second.address, &second.secret, receipt.recipients[0].deliveries[0], Duration::from_secs(60)).await.expect("the second's mail is in its mailbox");
+    // One message for both: the first's disabled mailbox takes nothing, and that costs the second nothing.
+    let receipt = engine.receive(&Inbound { sender: Some("peer@peer.test".into()), recipients: vec![first.address.to_owned(), second.address.to_owned()], message: message("peer@peer.test", "For the second alone") }).await.expect("the transport is reached");
+    assert_eq!(receipt.recipients.iter().map(|recipient| recipient.outcome).collect::<Vec<_>>(), [Accepted::Deferred, Accepted::Accepted], "mail for a disabled mailbox of the first and one of the second: {receipt:?}");
+    let folder = filed(&engine, second.address, &second.secret, receipt.recipients[1].deliveries[0], Duration::from_secs(60)).await.expect("the second's mail is in its mailbox");
     assert_eq!(folder, Folder::Inbox, "the second's mail was not filed in its inbox after the first disabled a mailbox");
     assert_eq!(hosting.mailboxes(&second_who).await.expect("mailboxes").into_iter().map(|mailbox| (mailbox.address, mailbox.disabled)).collect::<Vec<_>>(), [(second.address.to_owned(), false)]);
     hosting.mailbox_restore(&first_who, first.mailbox.0).await.expect("the first restores its mailbox");
@@ -1547,8 +1566,9 @@ async fn a_switch_reloads_only_the_program_whose_part_changed() {
 /// after the stage, after the first program switched, and after all switched; each of the three agents in turn. When
 /// it is back, every program runs one whole revision, the one before or the new one, and says which; and Mail gets
 /// the new one in force everywhere by pushing it again. The harness does the killing: this case asks for it with a
-/// file and waits until the file is gone and the agent answers. (An agent stopped inside a step, between the link and
-/// the reload or while it writes, is the agent's own unit test: no moment between two requests reaches it.)
+/// file and waits until the file is gone and the agent answers. (An agent stopped between the
+/// link and the reload is the agent's own unit test: no moment between two requests reaches it. One stopped while it
+/// stages is the case after this one.)
 #[tokio::test]
 #[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
 async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges() {
@@ -1607,6 +1627,99 @@ async fn an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_an
         }
     }
     result("killed", &json!(steps));
+}
+
+/// E-7. An agent is killed (SIGKILL, with its whole workload) while it stages a revision: it has the request, and is
+/// writing the files or having the program's checkers read them. Each of the three in turn. Nothing of that revision is
+/// in force anywhere afterwards: the workload that comes back holds the revision before, whole, as the other two do,
+/// and Mail puts the new one in force by staging it again. That the kill came in the middle is held twice: the harness
+/// kills when the agent's volume holds the unfinished directory of the revision, which the agent takes away or renames
+/// before it answers, and the staging request ends without an answer.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges() {
+    let binding = Arc::new(binding());
+    let [server, organization, member] = full_lists();
+    // With the three lists full there is something to write and to check. Every program's part changes each time.
+    let revision = |step: u32| {
+        let limits = Limits::new(LimitValues { message_bytes: 26_214_400 - u64::from(step), connections_per_minute: 9_000 - step, messages_per_minute: 10_000, recipients_per_minute: 100_000,
+            sign_ins_per_minute: 10_000, recipients_per_message: 100, connections_per_mailbox: 50, sign_in_delay_seconds: 2 + step % 20 }).expect("limits");
+        render::render(&Settings { deployment: Deployment { ..binding.deployment.clone() }, limits, sensitivity: Sensitivity::Medium, blocked: server.clone(), organizations: vec![render::Organization {
+            id: render::OrganizationId::parse("org-stage").expect("an organization"), blocked: organization.clone(),
+            domains: vec![render::HostedDomain { domain: Domain::parse("stage.test").expect("a domain"), state: render::DomainState::Active, dkim: None }],
+            mailboxes: vec![render::HostedMailbox { id: MailboxId(Uuid::from_u128(0x57a6e)), address: Address::parse("olivia@stage.test").expect("an address"), enabled: true, credential: None, blocked: member.clone() }] }] }).expect("renders")
+    };
+    let mut number = next(&binding).await;
+    let mut before = Arc::new(revision(0));
+    assert_eq!(binding.apply(number, &before).await, Applied::Active);
+    let (mut step, mut steps) = (0, Vec::new());
+    for (part, program) in [("transport", Program::Postfix), ("store", Program::Dovecot), ("filter", Program::Rspamd)] {
+        let old = number;
+        step += 1;
+        number += 1;
+        let new = Arc::new(revision(step));
+        assert!(new.hash_of(program) != before.hash_of(program), "a part did not change");
+        // The harness watches the agent's volume, says so, and kills when the unfinished revision is there.
+        let armed = PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("armed-{part}"));
+        let _ = std::fs::remove_file(&armed);
+        let killing = tokio::spawn(async move { asked(&format!("kill-staging-{part}")).await });
+        let waited = Instant::now();
+        while !armed.exists() { assert!(waited.elapsed() < Duration::from_secs(60), "{part}: the harness does not watch the volume"); tokio::time::sleep(Duration::from_millis(20)).await; }
+        let answer = binding.stage_asked(program, number, &new.hash(), &new).await;
+        killing.await.expect("the kill is made");
+        assert_eq!(answer, None, "{part}: the staging was answered although its agent was killed in the middle of it");
+        let found = answering(&binding).await;
+        for (index, state) in found.iter().enumerate() {
+            assert!(state.intact && state.current.as_ref().is_some_and(|named| named.revision == old && named.hash == before.hash()) && (!state.running || state.loaded == state.current),
+                "{part}: {:?} does not hold the revision before, whole: {state:?}", Program::ALL[index]);
+            assert!(!state.staged.iter().any(|named| named.revision == number), "{part}: {:?} says it holds a revision whose staging was cut off: {state:?}", Program::ALL[index]);
+        }
+        assert_eq!(binding.resume(number, &new).await, Applied::Active, "{part}: Mail did not converge");
+        let after = answering(&binding).await;
+        assert!(after.iter().all(|state| revision::runs(state, number, &new.hash())), "{part}: {after:?}");
+        steps.push(json!({"killed": part, "whileItStaged": number, "heldAfterTheKill": old, "converged": true}));
+        before = new;
+    }
+    result("killed-staging", &json!(steps));
+}
+
+/// E-7 and E-29. An agent that is held up during a switch for longer than a lease costs the revision nothing but time.
+/// Seen in a run of the harness on a loaded machine (PRD 0093, 8d-1): the filter's agent took more than three seconds
+/// for its part, the lease of the store, which had switched first, was over meanwhile, and Mail answered "pending"
+/// although every program had the revision. Here the filter's agent is stopped where it stands (SIGSTOP) after the
+/// switch began, and goes on once the store's program was stopped by its lease with the new revision in place. The
+/// same change is then in force: Mail asks the programs once more. Nothing else renews or pushes in this case.
+#[tokio::test]
+#[ignore = "needs the Engine A harness (tests/engine-a.sh)"]
+async fn a_switch_in_which_an_agent_is_held_up_for_longer_than_a_lease_ends_in_force() {
+    let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
+    prepared(&engine).await;
+    let server = ServerChecked::synthetic(Uuid::new_v4());
+    let first = engine.spam_sensitivity_set(&server, Sensitivity::Low).await.expect("the sensitivity is set");
+    assert_eq!(first.state, RevisionState::Active);
+    let stopped_before = lapses(&engine.binding).await;
+    *engine.binding.pause.lock().expect("the pause") = Duration::from_secs(120);
+    let changing = { let engine = engine.clone(); tokio::spawn(async move { engine.spam_sensitivity_set(&server, Sensitivity::Medium).await }) };
+    let waited = Instant::now();
+    while engine.binding.lease.granted().is_some() { assert!(waited.elapsed() < Duration::from_secs(120), "the switch did not begin"); tokio::time::sleep(Duration::from_millis(20)).await; }
+    asked("hang-filter").await;
+    *engine.binding.pause.lock().expect("the pause") = Duration::ZERO;
+    // The store took the revision and was stopped with it in place: its lease was over before the filter answered.
+    let held = Instant::now();
+    loop {
+        let store = engine.binding.ask(Program::Dovecot, &Request::Report {}, Duration::from_secs(5)).await.map(|answer| answer.state);
+        if store.is_some_and(|state| !state.running && state.current.is_some_and(|named| named.revision > first.revision)) { break }
+        assert!(held.elapsed() < Duration::from_secs(60), "the store was not stopped by its lease while the filter's agent stood still");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!changing.is_finished(), "the change was answered while the filter's agent stood still");
+    asked("unhang-filter").await;
+    let change = changing.await.expect("the change ends").expect("the change is made");
+    let reports = answering(&engine.binding).await;
+    result("held-up", &json!({"change": format!("{:?}", change.state), "revision": change.revision, "heldMs": held.elapsed().as_millis() as u64,
+        "lapses": reports.iter().zip(stopped_before).map(|(state, before)| state.lapses - before).collect::<Vec<_>>()}));
+    assert_eq!(change.state, RevisionState::Active, "a switch that only took longer than a lease was left pending: {reports:?}");
+    assert!(reports.iter().all(|state| state.running && state.leased && state.current.as_ref().is_some_and(|named| named.revision == change.revision)), "{reports:?}");
 }
 
 struct Burst { acknowledged: Vec<Uuid>, deferred: u32, failed: u32 }
@@ -1735,7 +1848,9 @@ async fn a_mailbox_added_during_a_delivery_burst_loses_no_acknowledged_mail() {
     // again (review of pull request 50, item 3), so it interrupts no delivery and nothing is delivered twice.
     assert_eq!(after[1] - before[1], 0, "a new mailbox made the store read its configuration again");
     assert_eq!(found["deliveredTwice"], 0, "{found}");
-    assert_eq!(after[2] - before[2], 0, "a new mailbox reloaded the filter");
+    // The rule on the From field names each mailbox, so the filter reads its configuration again for each new one
+    // (PRD 0093, 8d-1). That it loses and repeats nothing is what this case shows.
+    assert_eq!(after[2] - before[2], 6, "the filter did not read its configuration once for each new mailbox");
     assert_eq!(found["missing"], 0, "{found}");
 }
 
@@ -3189,6 +3304,14 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     // The peer would take the two now, the transport is asked to try again, and it is killed once: nothing leaves.
     asked("peer-accepts-later").await;
     let listed = engine.restored().await.expect("Mail lists what is held");
+    // On K3s the Mail binary itself is run beside this case, as an operator runs it beside the service: its two
+    // commands are asked of the harness, which keeps what each printed.
+    let commands = std::env::var_os("FP_ENGINE_A_COMMANDS").is_some();
+    let command = |what: &'static str| async move {
+        asked(&format!("command-{what}")).await;
+        serde_json::from_slice::<Value>(&std::fs::read(PathBuf::from(variable("FP_ENGINE_A_OUT")).join(format!("command-{what}.json"))).expect("what the command printed")).expect("the command prints JSON")
+    };
+    if commands { assert_eq!(command("restored").await, json!(listed), "fp-mail engine-restored prints another list") }
     let outstanding = |found: &restored::Restored, sender: &str, wanted: &[&str]| found.held.iter().filter(|one| one.sender.address == sender && {
         let mut to: Vec<&str> = one.recipients.iter().map(|to| to.address.as_str()).collect();
         to.sort();
@@ -3216,7 +3339,8 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     assert_eq!(engine.release_held(&"0".repeat(64)).await.err(), Some(restored::NotReleased::Changed));
     assert_eq!(engine.binding.ask(Program::Postfix, &Request::Release { review: "0".repeat(64) }, Duration::from_secs(20)).await.and_then(|answer| answer.refused), Some(wire::Why::NotReviewed), "the agent releases what nobody reviewed");
     assert_eq!(engine.restored().await.expect("Mail lists what is held").held, listed.held, "a refused release changed the queue");
-    assert_eq!(engine.release_held(&listed.review).await.expect("the operator releases the queue").held, listed.held);
+    let released = if commands { command("release").await } else { json!(engine.release_held(&listed.review).await.expect("the operator releases the queue")) };
+    assert_eq!(released["held"], json!(listed.held));
     assert!(engine.restored().await.expect("Mail lists what is held").held.is_empty());
     assert_eq!(engine.release_held(&listed.review).await.err(), Some(restored::NotReleased::Changed), "a second release of the same list");
     let recorded: Vec<(String, i64)> = sqlx::query_as("SELECT outcome, messages FROM hosting_operator_audit WHERE review=$1 ORDER BY id").bind(&listed.review).fetch_all(&db).await.expect("the installation's audit");
@@ -3265,16 +3389,17 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
     assert_eq!(filed(&engine, RESTORED[0].2, &secrets[0], new[0], Duration::from_secs(60)).await, Some(Folder::Inbox));
     let revision = engine.status(Reach::Organization(&checked(RESTORED[0].0))).await.expect("status").active_revision;
     keeping.abort();
-    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "held": listed.held.len(), "outstanding": listed.held.iter().map(|one| one.recipients.len()).sum::<usize>(), "atTheStoreOnly": listed.at_the_store_only.len(), "inMailOnly": listed.in_mail_only.len(), "deliveredOnceToEach": 4, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after}));
+    result("restore", &json!({"compared": compared, "queuedAtTheBackup": before["queued"], "held": listed.held.len(), "outstanding": listed.held.iter().map(|one| one.recipients.len()).sum::<usize>(), "atTheStoreOnly": listed.at_the_store_only.len(), "inMailOnly": listed.in_mail_only.len(), "deliveredOnceToEach": 4, "revisionAtTheBackup": before["revision"], "revisionAfterTheRestore": revision, "firstRevisionInForceMs": ready_after, "byTheCommandsOfTheBinary": commands}));
 }
 
-/// What came of one probe: the transport took the message (with the token that marks it), refused it, answered
-/// with a temporary error, or gave no answer in 30 seconds.
+/// What came of one probe: the transport took the message, refused it, answered with a temporary error, or gave no
+/// answer in 30 seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Came { Taken(Uuid), Refused, Deferred, Unanswered }
-/// Each probe with the moment it began and the moment its answer was there. The task ends with the number of probes
+enum Came { Taken, Refused, Deferred, Unanswered }
+/// Each probe with the moment it began, the moment its answer was there, and the token that marks its message, which
+/// is chosen before it is sent: a message the transport took without its answer arriving is judged too. The task ends with the number of probes
 /// whose own task was lost (it panicked or was cancelled), which leave no note.
-struct MailProbe { stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<(f64, f64, Came)>>>, run: tokio::task::JoinHandle<usize> }
+struct MailProbe { stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<(f64, f64, Came, Uuid)>>>, run: tokio::task::JoinHandle<usize> }
 /// One message of the sender to the recipient every 200 ms, each in a session of its own, with the moment it began
 /// and the moment the transport acknowledged it (or refused it, or the wait for an answer ended).
 fn mail_probe(engine: &Arc<EngineA>, sender: &str, recipient: &str) -> MailProbe {
@@ -3286,15 +3411,15 @@ fn mail_probe(engine: &Arc<EngineA>, sender: &str, recipient: &str) -> MailProbe
             number += 1;
             let (engine, sender, recipient, noted) = (engine.clone(), sender.clone(), recipient.clone(), noted.clone());
             attempts.push(tokio::spawn(async move {
-                let began = wall();
+                let (began, token) = (wall(), Uuid::new_v4());
                 let mail = message(&sender, &format!("Probe {number} of {sender}"));
-                let came = match tokio::time::timeout(Duration::from_secs(30), engine.hand_over(None, Some(&sender), &[recipient], &mail)).await {
-                    Ok(Ok((token, receipt))) => match receipt.recipients[0].outcome { Accepted::Accepted => Came::Taken(token), Accepted::Refused => Came::Refused, Accepted::Deferred => Came::Deferred },
+                let came = match tokio::time::timeout(Duration::from_secs(30), engine.hand_over_as(token, None, Some(&sender), &[recipient], &mail)).await {
+                    Ok(Ok((_, receipt))) => match receipt.recipients[0].outcome { Accepted::Accepted => Came::Taken, Accepted::Refused => Came::Refused, Accepted::Deferred => Came::Deferred },
                     Ok(Err(Refusal::Deferred)) => Came::Deferred,
                     Ok(Err(Refusal::Invalid)) => Came::Refused,
                     _ => Came::Unanswered,
                 };
-                noted.lock().expect("the probe's notes").push((began, wall(), came));
+                noted.lock().expect("the probe's notes").push((began, wall(), came, token));
             }));
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -3325,33 +3450,45 @@ fn program_watch(engine: &Arc<EngineA>) -> ProgramWatch {
     ProgramWatch { stop, samples, run }
 }
 /// For each program in a span: for how long it was reported as not running under a lease, for how long its agent
-/// did not answer, and how often its lease lapsed. And whether any of that happened at all.
+/// did not answer, how often its lease lapsed, and for how long nobody looked: a gap of more than half a second
+/// between two samples, or at an end of the span, is no evidence that a program ran. And whether any of that
+/// happened at all.
 fn stopped_between(samples: &[Sample], from: f64, to: f64) -> (Value, bool) {
     let within: Vec<&Sample> = samples.iter().filter(|(at, _)| *at >= from && *at <= to).collect();
     let (mut programs, mut any) = (serde_json::Map::new(), false);
     for (index, name) in ["transport", "store", "filter"].into_iter().enumerate() {
+        const LOOKED_WITHIN: f64 = 0.5;
         let (mut stopped, mut silent) = (0.0, 0.0);
+        let ends = match (within.first(), within.last()) { (Some(first), Some(last)) => vec![first.0 - from, to - last.0], _ => vec![to - from] };
+        let mut unwatched: f64 = ends.into_iter().filter(|gap| *gap > LOOKED_WITHIN).sum();
         for pair in within.windows(2) {
-            match pair[0].1[index] { None => silent += pair[1].0 - pair[0].0, Some((false, _)) => stopped += pair[1].0 - pair[0].0, Some((true, _)) => {} }
+            let gap = pair[1].0 - pair[0].0;
+            match pair[0].1[index] { None => silent += gap, Some((false, _)) => stopped += gap, Some((true, _)) => if gap > LOOKED_WITHIN { unwatched += gap } }
         }
         let counts: Vec<u64> = within.iter().filter_map(|(_, states)| states[index].map(|(_, lapses)| lapses)).collect();
         let lapses = counts.last().copied().unwrap_or(0).saturating_sub(counts.first().copied().unwrap_or(0));
-        any |= stopped > 0.0 || silent > 0.0 || lapses > 0;
-        programs.insert(name.into(), json!({"stoppedMs": (stopped * 1000.0) as u64, "agentNotAnsweringMs": (silent * 1000.0) as u64, "lapses": lapses}));
+        any |= stopped > 0.0 || silent > 0.0 || unwatched > 0.0 || lapses > 0;
+        programs.insert(name.into(), json!({"stoppedMs": (stopped * 1000.0) as u64, "agentNotAnsweringMs": (silent * 1000.0) as u64, "notWatchedMs": (unwatched * 1000.0) as u64, "lapses": lapses}));
     }
     (Value::Object(programs), any)
 }
 /// How often each token is in the inbox and in Junk, read as the member, waiting until every wanted token is somewhere.
+/// Only a look at both folders counts, and there must have been one: a folder that could not be read shows nothing.
 async fn where_filed(engine: &EngineA, address: &str, secret: &Credential, wanted: &[Uuid], wait: Duration) -> BTreeMap<String, (usize, usize)> {
     let end = Instant::now() + wait;
+    let mut last = None;
     loop {
-        let mut found: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         // A store that was stopped a moment ago may not answer yet: asked again until the time is over.
         if let Ok(mut imap) = engine.sign_in(address, secret).await {
-            for token in imap.tokens("INBOX").await.unwrap_or_default() { found.entry(token).or_default().0 += 1 }
-            for token in imap.tokens("Junk").await.unwrap_or_default() { found.entry(token).or_default().1 += 1 }
+            if let (Ok(inbox), Ok(junk)) = (imap.tokens("INBOX").await, imap.tokens("Junk").await) {
+                let mut found: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                for token in inbox { found.entry(token).or_default().0 += 1 }
+                for token in junk { found.entry(token).or_default().1 += 1 }
+                if wanted.iter().all(|token| found.contains_key(&token.to_string())) { return found }
+                last = Some(found);
+            }
         }
-        if wanted.iter().all(|token| found.contains_key(&token.to_string())) || Instant::now() >= end { return found }
+        if Instant::now() >= end { return last.expect("both folders of the mailbox were read at least once") }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -3397,7 +3534,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     let server = ServerChecked::synthetic(Uuid::new_v4());
     prepared(engine).await;
     let (watch, probe) = (program_watch(engine), mail_probe(engine, sender, address));
-    let taken_so_far = |probe: &MailProbe| probe.seen.lock().expect("the probe's notes").iter().filter(|(_, _, came)| matches!(came, Came::Taken(_))).count();
+    let taken_so_far = |probe: &MailProbe| probe.seen.lock().expect("the probe's notes").iter().filter(|(_, _, came, _)| *came == Came::Taken).count();
     let waited = Instant::now();
     while taken_so_far(&probe) < 8 {
         assert!(waited.elapsed() < Duration::from_secs(60), "{case}: the transport did not take the probe's mail before the change: {:?}", probe.seen.lock().expect("the probe's notes").iter().rev().take(5).collect::<Vec<_>>());
@@ -3499,8 +3636,13 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     let seen = probe.seen.lock().expect("the probe's notes").clone();
     let samples = watch.samples.lock().expect("the watch's notes").clone();
     // Of each message the transport took: when its hand-over began, when the transport acknowledged it, its token.
-    let taken: Vec<(f64, f64, Uuid)> = seen.iter().filter_map(|(began, answered, came)| match came { Came::Taken(token) => Some((*began, *answered, *token)), _ => None }).collect();
-    let found = where_filed(engine, address, secret, &taken.iter().map(|(_, _, token)| *token).collect::<Vec<_>>(), Duration::from_secs(240)).await;
+    let taken: Vec<(f64, f64, Uuid)> = seen.iter().filter(|(_, _, came, _)| *came == Came::Taken).map(|(began, answered, _, token)| (*began, *answered, *token)).collect();
+    let wanted: Vec<Uuid> = taken.iter().map(|(_, _, token)| *token).collect();
+    where_filed(engine, address, secret, &wanted, Duration::from_secs(240)).await;
+    // And again after five quiet seconds, which is what is judged: a second copy, or a message whose answer was
+    // lost, can come after the last one that was waited for.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let found = where_filed(engine, address, secret, &wanted, Duration::from_secs(60)).await;
     let place = |token: &Uuid| found.get(&token.to_string()).copied().unwrap_or((0, 0));
     // The inbox by acknowledgement too: a message is let through when the transport takes it, not when its session
     // began (one begun 4.9 s after the request and taken at 6 s was let through after the bound).
@@ -3509,23 +3651,30 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
     let junk: Vec<f64> = taken.iter().filter(|(_, _, token)| place(token).1 > 0).map(|(began, _, _)| *began).collect();
     let taken: Vec<(f64, Uuid)> = taken.into_iter().map(|(began, _, token)| (began, token)).collect();
     let nowhere = taken.iter().filter(|(_, token)| place(token) == (0, 0)).count();
-    let in_both = taken.iter().filter(|(_, token)| place(token).0 > 0 && place(token).1 > 0).count();
+    let in_both = seen.iter().filter(|(_, _, _, token)| place(token).0 > 0 && place(token).1 > 0).count();
+    // A message without an answer: refused by nobody and acknowledged by nobody, so it may be anywhere or nowhere.
+    // In the inbox, one begun after the bound was let through after it; one begun before may have been taken in time
+    // or not, which nobody can say, so it is reported.
+    let unanswered_in_the_inbox: Vec<f64> = seen.iter().filter(|(_, _, came, token)| *came == Came::Unanswered && place(token).0 > 0).map(|(began, _, _, _)| *began).collect();
+    let refused_and_filed = seen.iter().filter(|(_, _, came, token)| matches!(came, Came::Refused | Came::Deferred) && place(token) != (0, 0)).count();
     let twice = taken.iter().filter(|(_, token)| place(token).0 + place(token).1 > 1).count();
     let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
     let (window, (programs, outage)) = (requested + 10.0, stopped_between(&samples, requested, end));
     let (_, outage_in_the_window) = stopped_between(&samples, requested, window);
     let got = |from: f64, to: f64| {
-        let within: Vec<&Came> = seen.iter().filter(|(at, _, _)| *at > from && *at <= to).map(|(_, _, came)| came).collect();
-        json!({"asked": within.len(), "takenByTheTransport": within.iter().filter(|came| matches!(came, Came::Taken(_))).count(), "refused": within.iter().filter(|came| ***came == Came::Refused).count(),
+        let within: Vec<&Came> = seen.iter().filter(|(at, _, _, _)| *at > from && *at <= to).map(|(_, _, came, _)| came).collect();
+        json!({"asked": within.len(), "takenByTheTransport": within.iter().filter(|came| ***came == Came::Taken).count(), "refused": within.iter().filter(|came| ***came == Came::Refused).count(),
             "temporaryError": within.iter().filter(|came| ***came == Came::Deferred).count(), "noAnswer": within.iter().filter(|came| ***came == Came::Unanswered).count(),
             "inTheInbox": inbox.iter().filter(|at| **at > from && **at <= to).count(), "inJunk": junk.iter().filter(|at| **at > from && **at <= to).count()})
     };
     assert!(let_through.iter().any(|at| *at < requested), "{case}: the probe shows nothing, because no mail of the sender reached the inbox before the change");
     let late = let_through.iter().copied().filter(|at| *at > requested + BOUND).reduce(f64::max);
     assert!(late.is_none(), "{case}: mail of the sender that the transport took {:.2} s after the request is in the inbox", late.unwrap_or(requested) - requested);
+    assert!(!unanswered_in_the_inbox.iter().any(|began| *began > requested + BOUND), "{case}: mail of the sender that was handed over after the bound, and that the transport did not answer for, is in the inbox");
+    assert_eq!(refused_and_filed, 0, "{case}: {refused_and_filed} messages that the transport refused or deferred are in a folder although nobody sent them again");
     assert_eq!(nowhere, 0, "{case}: {nowhere} messages that the transport took are in neither folder");
     assert_eq!(in_both, 0, "{case}: {in_both} messages are in the inbox and in Junk, filed under both values of the setting");
-    let asked_late = seen.iter().filter(|(at, _, _)| *at > requested + BOUND && *at <= window).count();
+    let asked_late = seen.iter().filter(|(at, _, _, _)| *at > requested + BOUND && *at <= window).count();
     assert!(asked_late > 0, "{case}: nothing was asked later than 5 seconds after the request");
     let first_in_junk = junk.iter().copied().filter(|at| *at > requested).reduce(f64::min);
     assert!(first_in_junk.is_some(), "{case}: no mail of the sender was filed in Junk after the request, so the new value was never seen at work; programs that are stopped do not show it (the programs: {programs})");
@@ -3537,7 +3686,7 @@ async fn setting_probe(engine: &Arc<EngineA>, level: &'static str, cut: Option<&
         "firstInJunkMsAfterTheRequest": first_in_junk.map(|at| ms(at - requested)), "inForceMs": in_force_after.map(ms),
         "beforeTheRequest": got(0.0, requested), "withinTheBound": got(requested, requested + BOUND), "fromTheBoundToTenSeconds": got(requested + BOUND, window), "afterwards": got(window, end),
         "programsFromTheRequestToTheEnd": programs, "aProgramWasStoppedOrSilent": outage, "aProgramWasStoppedOrSilentInTheTenSeconds": outage_in_the_window,
-        "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice,
+        "shownByTheSettingWithEveryProgramRunning": shown_in_the_window, "inAFolderTwice": twice, "inTheInboxWithoutAnAnswer": unanswered_in_the_inbox.len(),
         "deferredByMail": deferred.len(), "completedAfterwards": completed, "handOversRepeatedAfterwards": repeated, "handOversUnavailableAfterwards": unavailable.len(), "unavailableHandOversTookMs": unavailable,
         "firstHandOverTakenMsAfterInForceWasReported": first_taken,
         "takenByTheTransportWhileTheRolloutWasPartial": healed.map(|back| taken.iter().filter(|(at, _)| *at > requested && *at <= back).count()), "ofThoseInNoFolder": nowhere})
@@ -3582,9 +3731,10 @@ async fn a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the
     let (address, secret) = ("olivia@e8-partial.test", Credential::from("synthetic-e8-partial-credential"));
     let mailbox = probe_mailbox(&engine, "org-e8-partial", "e8-partial.test", address, &secret).await;
     let mut cases = Vec::new();
-    // Each level once, and each place a rollout can stop once. All six pairs took about 100 seconds each in the
-    // hosted run of 72d052c, more than the engine job's 45 minutes leave room for; the undisturbed case has all levels.
-    for (part, reached, level) in [("filter", 1, "server"), ("filter", 1, "organization"), ("transport", 2, "personal")] {
+    // Every level with the rollout stopped after the store, which enforces them, and one with it stopped after the
+    // filter too. All six pairs took about 100 seconds each in the hosted run of 72d052c, more than the engine job
+    // leaves room for; the undisturbed case has all levels.
+    for (part, reached, level) in [("filter", 1, "server"), ("filter", 1, "organization"), ("filter", 1, "personal"), ("transport", 2, "personal")] {
         let sender = format!("probe-{level}-{reached}@peer.test");
         let mut case = setting_probe(&engine, level, Some(part), &sender, address, &secret, blocking(&engine, level, "org-e8-partial", mailbox, &sender)).await;
         case["programsReached"] = json!(reached);
@@ -3625,9 +3775,11 @@ fn a_member_can_block_every_entry_of_the_match_table() {
 async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailbox() {
     let engine = Arc::new(EngineA::new(binding(), generous(), None, 1000).introduced_as(PEER));
     let table: Vec<Value> = serde_json::from_str(include_str!("../../../tests/engine/render-fixtures/blocked-matching/cases.json")).expect("the match table");
-    let mut left_out = Vec::new();
+    let (mut left_out, mut headers) = (Vec::new(), 0);
     let mut messages: Vec<(String, String, bool, bool)> = Vec::new(); // entry, From field, blocked by Mail, filed by the engine
     for case in &table {
+        // What a sender can write in the From header that is no address stays with the check against the pinned store too.
+        if case.get("header").is_some() { headers += 1; continue }
         let stored = crate::blocking::entry(case["entry"].as_str().expect("an entry")).expect("an entry as Mail stores it");
         let sender = case["sender"].as_str().expect("a sender");
         // The filter looks the sender's domain up, and the test resolver serves names under .test alone. The table's
@@ -3672,8 +3824,9 @@ async fn the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_m
             differences += usize::from(files != blocked);
         }
     }
-    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "sendersOutsideTheTestZones": &left_out, "twoFromAddresses": 3, "wrong": wrong}));
+    result("match-table", &json!({"messages": sent.len(), "entries": entries.len(), "inJunk": junk, "inTheInbox": sent.len() - junk, "differencesTheTableNames": differences, "sendersOutsideTheTestZones": &left_out, "headersLeftToThePinnedStoresCheck": headers, "twoFromAddresses": 3, "wrong": wrong}));
     assert_eq!(left_out, ["a@spammer.test.example", "a@spammer.tes", "a@spammer.test.example."]);
+    assert_eq!(sent.len() + left_out.len() + headers, table.len() + 3, "a case of the table was not judged");
     assert!(wrong.is_empty(), "the hosted mailbox does not answer as the match table says: {wrong:#?}");
 }
 

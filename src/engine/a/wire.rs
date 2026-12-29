@@ -222,6 +222,8 @@ pub enum Why {
     /// The revision closes a domain, and what the transport's deliveries so far left uncertain was not noted yet:
     /// nothing was switched or started. The agent notes it now, beside its other work, and can be asked again.
     NotNoted,
+    /// Too many requests about the queue wait for their turn. This one was not begun: nothing was read or released.
+    Busy,
     /// A fixed command of the agent failed, or the volume could not be written.
     Failed,
 }
