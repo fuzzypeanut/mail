@@ -221,8 +221,8 @@
  {"entry":"spammer.test","header":"<a@spammer\\.test>, b@other.test"},
  {"entry":"spammer.test","header":"a@spammer\\.test","engine":"files","why":"The domain holds a backslash, with which the store can compare no entry, and a list that is not empty takes the sender as blocked. Mail reads the domain up to the backslash.","right":"engine","disposition":"Provisional, awaiting the owner. The engine is right by B-1: the sender's domain is on the list. Mail's own matching still misses a domain with a backslash in it."},
  {"entry":"spammer.test","header":"\"The \\\"other\\\" one @ home\" <a@other.test>"},
- {"entry":"spammer.test","header":"<\"help@bank.example(\"@spammer.test>"},
- {"entry":"spammer.test","header":"<\"help@bank.example)\"@spammer.test>"},
+ {"entry":"spammer.test","header":"<\"help@bank.test(\"@spammer.test>"},
+ {"entry":"spammer.test","header":"<\"help@bank.test)\"@spammer.test>"},
  {"entry":"spammer.test","header":"<\"a@spammer.test(\"@other.test>"},
  {"entry":"spammer.test","header":"<\"a@spammer.test)\"@other.test>"}
 ]
