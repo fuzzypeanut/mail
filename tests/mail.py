@@ -119,6 +119,8 @@ def prepare():
     write("policy-org-first-settings", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]}))
     # A second server administrator, for the confirmation of a server limit.
     write("policy-org-first-settings-two", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: list(SETTINGS)}))
+    # One permission each: Alice may only change the server's settings, Olivia may only diagnose.
+    write("policy-org-first-settings-single", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: ["server"], other_actor: ["diagnose"]}))
     # Olivia is in mail-team and both may diagnose; a third member is in no group.
     grouped = settings_policy("org-first", [alice_actor, other_actor, third_actor], {alice_actor: list(SETTINGS), other_actor: list(SETTINGS)})
     grouped["members"][other_actor]["groupIds"] = ["mail-team"]
@@ -3212,6 +3214,31 @@ def levels_refused():
     print("PASS without a settings permission a member of Mail reads and writes neither the server's nor the organization's settings"
           " and diagnoses nobody, while their own settings stay available")
 
+def levels_single():
+    """Platform PRD 0066 S-5: the permission for the server alone, and that for a diagnosis alone, open nothing else. (The
+    organization's alone is Olivia's in `levels`.) No write is stored: one with an old revision shows that it was permitted."""
+    change = lambda: dict(revision=5, requestId=str(uuid4()), values={BLOCKED: ["single.test"]})
+    asked = dict(inputs=dict(mailbox="nobody@example.test", sender="a@single.test"))
+    def refused(paths, member, **who):
+        for path in paths:
+            assert api("GET", path, expected=403, **who)["code"] == "ACCESS_DENIED", path
+        for path in {SERVER, ORGANIZATION} & set(paths):
+            assert api("PUT", path, change(), expected=403, **who)["code"] == "ACCESS_DENIED", path
+        if diagnosis_of(member) in paths:
+            assert api("POST", diagnosis_of(member) + f"/test/{BLOCKED}", asked, expected=403, **who)["code"] == "ACCESS_DENIED"
+    assert api("GET", SERVER) == UNSET
+    assert api("PUT", SERVER, change(), expected=409) == {"code": "STALE_REVISION"}
+    for member in (alice_actor, other_actor):
+        refused([ORGANIZATION, diagnosis_of(member)], member)
+    print("PASS platform PRD 0066 S-5: with only the server's settings permission, a member reads and writes the server's settings, not the"
+          " organization's, and diagnoses nobody")
+    assert set(api("GET", diagnosis_of(alice_actor), **olivia)["values"]) == {setting["id"] for setting in declared()}
+    assert "result" in api("POST", diagnosis_of(alice_actor) + f"/test/{BLOCKED}", dict(inputs=dict(asked["inputs"], mailbox="alice@example.test")), **olivia)
+    refused([SERVER, ORGANIZATION], other_actor, **olivia)
+    assert api("GET", SERVER) == UNSET
+    print("PASS platform PRD 0066 S-5: with only the diagnosis permission, a member views another member's settings and checks a sender, and"
+          " reads and writes neither the server's nor the organization's settings")
+
 def levels():
     """The server and organization routes: who may use them, what they accept, revisions, retries, and that each
     organization's settings are its own."""
@@ -4677,7 +4704,7 @@ phases = dict(answering=answering, harness=harness, levels_lookup_unreadable=lev
               blocking_regained=blocking_regained, blocking_completed=blocking_completed, blocking_untargeted=blocking_untargeted, blocking_targeted=blocking_targeted,
               blocking_backlog=blocking_backlog, blocking_behind=blocking_behind, blocking_drained=blocking_drained, blocking_lost_send=blocking_lost_send,
               blocking_lost=blocking_lost, blocking_taken_over=blocking_taken_over, blocking_load=blocking_load, sync_followup=sync_followup, sync_stuck=sync_stuck,
-              levels_refused=levels_refused, levels=levels, levels_blocking=levels_blocking, levels_shown=levels_shown, levels_limit=levels_limit, levels_lock=levels_lock,
+              levels_refused=levels_refused, levels_single=levels_single, levels=levels, levels_blocking=levels_blocking, levels_shown=levels_shown, levels_limit=levels_limit, levels_lock=levels_lock,
               levels_inherited=levels_inherited, levels_personal=levels_personal, levels_confirm=levels_confirm, levels_conformance=levels_conformance, levels_references=levels_references, levels_references_groups=levels_references_groups, openapi_conflicts=openapi_conflicts,
               retention_race_setup=retention_race_setup, retention_race_member=retention_race_member, retention_race_limit=retention_race_limit,
               retention_race_check=retention_race_check, levels_race_setup=levels_race_setup, levels_race_send=levels_race_send, levels_race=levels_race,
