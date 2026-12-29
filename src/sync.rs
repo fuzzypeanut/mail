@@ -202,6 +202,7 @@ async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result
 
 #[derive(sqlx::FromRow)]
 struct FolderRow { id: Uuid, name: String, role: Option<String>, uidvalidity: Option<i64>, uidnext: Option<i64>,
+    old_uidvalidity: Option<i64>, old_uid: Option<i64>,
     highest_modseq: Option<i64>, total: i32, unread: i32, full_flags_due: bool, cached: i64, pending: bool }
 
 /// One synchronization: when it began, and with which folder the next one goes on (none: all of them).
@@ -258,7 +259,7 @@ async fn sync_connected(app: &App, held: &Held, connection: &mut imap::Connectio
     sqlx::query("DELETE FROM folder WHERE account_id=$1 AND NOT present").bind(account.id).execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)?;
 
-    let folders: Vec<FolderRow> = sqlx::query_as("SELECT id,name,role,uidvalidity,uidnext,highest_modseq,total,unread,
+    let folders: Vec<FolderRow> = sqlx::query_as("SELECT id,name,role,uidvalidity,uidnext,old_uidvalidity,old_uid,highest_modseq,total,unread,
         (full_flags_at IS NULL OR full_flags_at < clock_timestamp() - interval '1 hour') AS full_flags_due,
         (SELECT count(*) FROM message m WHERE m.folder_id=folder.id) AS cached,
         EXISTS (SELECT FROM message m WHERE m.folder_id=folder.id AND NOT m.rules_applied) AS pending
@@ -348,14 +349,14 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
             .bind(folder.id).bind(uidvalidity).bind(removed).execute(&mut *tx).await.map_err(database)?;
         tx.commit().await.map_err(database)?;
     }
-    let pending_rules = folder.role.as_deref() == Some("inbox") && folder.uidvalidity.is_some() && !reset;
+    let old = if folder.inbox() { Some(old_mail(app, held, folder, uidvalidity, &server).await?) } else { None };
     let mut new: Vec<u32> = server.difference(&cached).copied().collect();
     new.sort_unstable_by(|a, b| b.cmp(a));
     let mut more = new.len() > NEW_PER_CYCLE;
     new.truncate(NEW_PER_CYCLE);
     // PRD 0067: new Inbox mail is checked against the blocked senders that apply now, once, as it arrives (B-6). The lists
     // are the mailbox owner's, also in a shared mailbox (B-5).
-    let blocked = if pending_rules && !new.is_empty() {
+    let blocked = if old.is_some_and(|old| new.iter().any(|uid| *uid as i64 > old)) {
         crate::blocking::Lists::from_levels(crate::blocking::levels(&app.db, &held.account.organization, held.account.actor, &held.account.email).await.map_err(database)?)
     } else {
         crate::blocking::Lists::default()
@@ -396,13 +397,13 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
                             }
                             one => one?,
                         };
-                        taken += insert_headers(app, held, folder.id, uidvalidity, &one, pending_rules, &blocked).await?;
+                        taken += insert_headers(app, held, folder.id, uidvalidity, &one, old, &blocked).await?;
                     }
                 }
                 fetched => answers.push(fetched?),
             }
             for fetched in &answers {
-                taken += insert_headers(app, held, folder.id, uidvalidity, fetched, pending_rules, &blocked).await?;
+                taken += insert_headers(app, held, folder.id, uidvalidity, fetched, old, &blocked).await?;
             }
         }
     }
@@ -438,6 +439,22 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     Ok((more, selected.keywords, taken))
 }
 
+/// The highest UID of the mail that was in the Inbox when its first synchronization began, also the first one after the
+/// server renumbered it. No rule and no blocked sender applies to that mail, however many synchronizations take it in.
+/// It is stored before any of the mail, so that a synchronization that goes on after an interruption keeps it.
+async fn old_mail(app: &App, held: &Held, folder: &FolderRow, uidvalidity: i64, server: &HashSet<u32>) -> Result<i64, Failure> {
+    if let (true, Some(old)) = (folder.old_uidvalidity == Some(uidvalidity), folder.old_uid) { return Ok(old) }
+    let old = match folder.uidnext {
+        // Synchronized by an earlier version, perhaps not to the end. What came after its last synchronization is new.
+        Some(next) if next > 0 && folder.uidvalidity == Some(uidvalidity) => next - 1,
+        _ => server.iter().max().map_or(0, |uid| *uid as i64),
+    };
+    let mut tx = held.begin(app).await?;
+    sqlx::query("UPDATE folder SET old_uidvalidity=$2, old_uid=$3 WHERE id=$1").bind(folder.id).bind(uidvalidity).bind(old).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)?;
+    Ok(old)
+}
+
 /// The headers of these messages, no more of any than Mail reads.
 async fn fetch_headers(connection: &mut imap::Connection, uids: &[u32], bytes: usize) -> Result<Vec<async_imap::types::Fetch>, Failure> {
     connection.session.as_mut().expected(true);
@@ -471,7 +488,9 @@ struct Header { id: Uuid, uid: i64, message_id: Option<String>, thread: String, 
     recipients: mime::Recipients, sent_at: chrono::DateTime<chrono::Utc>, size: i32, seen: bool, flagged: bool, answered: bool,
     keywords: serde_json::Value, attachments: bool, modseq: Option<i64>, state: &'static str, blocked: bool,
     /// Its header is over the limits: no rule is applied to it.
-    overlong: bool }
+    overlong: bool,
+    /// It arrived in the Inbox after the first synchronization began: rules and blocked senders apply to it.
+    arrived: bool }
 
 impl Header {
     /// The same message without anything that its sender wrote. It is listed without a subject and a sender, and read from
@@ -480,7 +499,7 @@ impl Header {
         Header { id: self.id, uid: self.uid, message_id: None, thread: self.id.to_string(), subject: String::new(), from_name: String::new(),
             from_address: String::new(), recipients: mime::no_recipients(), sent_at: self.sent_at, size: self.size, seen: self.seen,
             flagged: self.flagged, answered: self.answered, keywords: json!([]), attachments: self.attachments, modseq: self.modseq,
-            state: "failed", blocked: self.blocked, overlong: self.overlong }
+            state: "failed", blocked: self.blocked, overlong: self.overlong, arrived: self.arrived }
     }
 }
 
@@ -490,8 +509,8 @@ pub fn refuses(error: &sqlx::Error) -> bool {
     error.as_database_error().and_then(|e| e.code()).is_some_and(|code| ["22", "23", "54"].iter().any(|class| code.starts_with(class)))
 }
 
-/// Store the headers of new messages. The number of messages stored.
-async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], pending_rules: bool,
+/// Store the headers of new messages. The number of messages stored. `old`: in the Inbox, the highest UID of its old mail.
+async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, fetched: &[async_imap::types::Fetch], old: Option<i64>,
     lists: &crate::blocking::Lists) -> Result<u64, Failure>
 {
     let headers: Vec<Header> = fetched.iter().filter_map(|item| {
@@ -500,24 +519,26 @@ async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, 
         let id = Uuid::new_v4();
         let (seen, flagged, answered, words) = imap::flags(item);
         let size = item.size.unwrap_or(0).min(i32::MAX as u32) as i32;
-        Some(Header { id, uid: item.uid? as i64, thread: mime::thread_key(&summary, &id.to_string()), message_id: summary.message_id, subject: summary.subject,
+        let uid = item.uid? as i64;
+        let arrived = old.is_some_and(|old| uid > old);
+        Some(Header { id, uid, arrived, thread: mime::thread_key(&summary, &id.to_string()), message_id: summary.message_id, subject: summary.subject,
             from_name: summary.from.name, from_address: summary.from.address, recipients: summary.recipients,
             sent_at: summary.sent_at.or_else(|| item.internal_date().map(|d| d.with_timezone(&chrono::Utc))).unwrap_or_else(chrono::Utc::now),
             size, seen, flagged, answered, keywords: json!(words), attachments: summary.has_attachments, modseq: item.modseq.map(|m| m as i64),
             state: if size > BODY_CACHE_LIMIT { "large" } else { "pending" },
             // Any From address on a list blocks the message (B-2).
             overlong: item.header().is_none() || !headers::whole(header),
-            blocked: pending_rules && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty() })
+            blocked: arrived && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty() })
     }).collect();
-    store_headers(app, held, folder, uidvalidity, &headers, pending_rules).await
+    store_headers(app, held, folder, uidvalidity, &headers).await
 }
 
 /// All headers together. If the database refuses one, each by itself, so that no message keeps the others from being stored;
 /// the refused one is stored without what its sender wrote.
-async fn store_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, headers: &[Header], pending_rules: bool) -> Result<u64, Failure> {
+async fn store_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, headers: &[Header]) -> Result<u64, Failure> {
     if headers.is_empty() { return Ok(0) }
     let mut tx = held.begin(app).await?;
-    match write_headers(&mut tx, held.account.id, folder, uidvalidity, headers, pending_rules).await {
+    match write_headers(&mut tx, held.account.id, folder, uidvalidity, headers).await {
         Ok(stored) => { tx.commit().await.map_err(database)?; return Ok(stored) }
         Err(error) if refuses(&error) => tx.rollback().await.map_err(database)?,
         Err(error) => return Err(database(error)),
@@ -526,7 +547,7 @@ async fn store_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, h
     for header in headers {
         for header in [header, &header.bare()] {
             let mut tx = held.begin(app).await?;
-            match write_headers(&mut tx, held.account.id, folder, uidvalidity, std::slice::from_ref(header), pending_rules).await {
+            match write_headers(&mut tx, held.account.id, folder, uidvalidity, std::slice::from_ref(header)).await {
                 Ok(count) => { tx.commit().await.map_err(database)?; stored += count; break }
                 Err(error) if refuses(&error) => { eprintln!("mail sync: a message header could not be stored as it is"); tx.rollback().await.map_err(database)? }
                 Err(error) => return Err(database(error)),
@@ -539,14 +560,14 @@ async fn store_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, h
 /// SQL: what the search finds of a message without its content. The database limits what one message may add to the search.
 pub const SEARCH: &str = "setweight(to_tsvector('simple', coalesce(subject,'')),'A') || setweight(to_tsvector('simple', from_name||' '||from_address||' '||left(recipients::text, 65536)),'B')";
 
-async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid, uidvalidity: i64, headers: &[Header], pending_rules: bool) -> Result<u64, sqlx::Error> {
+async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid, uidvalidity: i64, headers: &[Header]) -> Result<u64, sqlx::Error> {
     fn column<T>(headers: &[Header], value: impl Fn(&Header) -> T) -> Vec<T> { headers.iter().map(value).collect() }
     let h = headers;
     let stored = sqlx::query(&format!("INSERT INTO message (account_id,folder_id,uidvalidity,id,uid,message_id,thread_key,subject,from_name,from_address,recipients,
             sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked,search,rules_applied)
-        SELECT $1,$2,$3,u.*, {SEARCH}, NOT $21 OR u.id = ANY($23)
+        SELECT $1,$2,$3,u.*, {SEARCH}, NOT u.id = ANY($22)
         FROM UNNEST($4::uuid[],$5::int8[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::timestamptz[],$13::int4[],
-            $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[],$22::bool[])
+            $14::bool[],$15::bool[],$16::bool[],$17::jsonb[],$18::bool[],$19::int8[],$20::text[],$21::bool[])
             AS u(id,uid,message_id,thread_key,subject,from_name,from_address,recipients,sent_at,size,seen,flagged,answered,keywords,has_attachments,modseq,body_state,blocked)
         ON CONFLICT (folder_id,uidvalidity,uid) DO NOTHING"))
         .bind(account).bind(folder).bind(uidvalidity).bind(column(h, |m| m.id)).bind(column(h, |m| m.uid)).bind(column(h, |m| m.message_id.clone()))
@@ -554,9 +575,9 @@ async fn write_headers(db: &mut sqlx::PgConnection, account: Uuid, folder: Uuid,
         .bind(column(h, |m| m.from_address.clone())).bind(column(h, |m| sqlx::types::Json(m.recipients.clone()))).bind(column(h, |m| m.sent_at))
         .bind(column(h, |m| m.size)).bind(column(h, |m| m.seen)).bind(column(h, |m| m.flagged)).bind(column(h, |m| m.answered))
         .bind(column(h, |m| m.keywords.clone())).bind(column(h, |m| m.attachments)).bind(column(h, |m| m.modseq))
-        .bind(column(h, |m| m.state)).bind(pending_rules).bind(column(h, |m| m.blocked))
-        // A blocked one still has to go to Junk.
-        .bind(h.iter().filter(|m| m.overlong && !m.blocked).map(|m| m.id).collect::<Vec<_>>()).execute(&mut *db).await?;
+        .bind(column(h, |m| m.state)).bind(column(h, |m| m.blocked))
+        // Those that wait for rules. A blocked one still has to go to Junk, also with a header that is over the limits.
+        .bind(h.iter().filter(|m| m.arrived && (!m.overlong || m.blocked)).map(|m| m.id).collect::<Vec<_>>()).execute(&mut *db).await?;
     let overlong: Vec<Uuid> = h.iter().filter(|m| m.overlong).map(|m| m.id).collect();
     if !overlong.is_empty() {
         sqlx::query("UPDATE message SET preview=$2 WHERE id=ANY($1)").bind(overlong).bind(mime::preview(mime::NOT_SHOWN)).execute(db).await?;
@@ -840,7 +861,7 @@ mod tests {
     #[test]
     fn a_synchronization_goes_on_where_the_last_one_stopped() {
         let folders = |names: &[&str]| names.iter().map(|name| FolderRow { id: Uuid::new_v4(), name: (*name).into(), role: (*name == "INBOX").then(|| "inbox".into()),
-            uidvalidity: None, uidnext: None, highest_modseq: None, total: 0, unread: 0, full_flags_due: false, cached: 0, pending: false }).collect::<Vec<_>>();
+            uidvalidity: None, uidnext: None, old_uidvalidity: None, old_uid: None, highest_modseq: None, total: 0, unread: 0, full_flags_due: false, cached: 0, pending: false }).collect::<Vec<_>>();
         let order = |names: &[&str], resume| from_resume(folders(names), resume).into_iter().map(|folder| folder.name).collect::<Vec<_>>();
         let all = ["INBOX", "Archive", "Sent", "Work"];
         assert_eq!(order(&all, None), all);

@@ -62,9 +62,10 @@ A security review found more places where one member or one mail server could ta
 
 At a limit only adding more is refused. What is stored stays readable and can be deleted.
 
+**What was in the Inbox before Mail stays where it is.** Its first synchronization can take several passes (more than 5,000 messages, or longer than 90 seconds). Mail remembers the highest UID of the Inbox when that synchronization begins, before it stores a message, and does so again when the server renumbers the Inbox. Rules and blocked senders apply only to messages above it, also after an interruption. An Inbox from an earlier version gets the UIDNEXT of its last finished synchronization: what was not taken in by then counts as old.
+
 **After 1.0:**
 
 - The growth of the audit table, and the number of message headers that one member's mailboxes may bring.
 - Removing a mailbox is one transaction whose statement may take 300 seconds. That is enough for roughly 190,000 cached messages or 12 GB (estimated from a measurement on 2026-12-29). A larger mailbox can't be removed. Removal in parts must keep the synchronization from the account meanwhile, or old mail counts as new.
-- When the first synchronization of an Inbox does not take in everything at once (more than 5,000 messages, or longer than 90 seconds), the next one treats the rest as new mail: rules and blocked senders are applied to it. The folder has to remember which messages were there before.
 - A member can't discard a message that could not be sent. Its content goes after 90 days.
