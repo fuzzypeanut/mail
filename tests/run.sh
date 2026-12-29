@@ -378,6 +378,10 @@ run_phase sync_stuck
 run_phase levels_refused
 base_policy=policy-org-first
 if [ "${FP_TEST_GROUPS:-0}" = 1 ]; then base_policy=policy-org-first-groups-withdrawn; fi
+# One permission alone for each of two members (platform PRD 0066 S-5).
+run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-settings-single
+run_phase levels_single
+revision=$((revision + 1))
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-settings
 run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-settings
 run_phase levels
