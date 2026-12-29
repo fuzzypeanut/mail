@@ -148,6 +148,8 @@ mail_case() { # one live case of src/engine/a/live.rs, then NAME=value settings 
     { tail -60 "$file"; echo "--- what the case asked for"; tail -40 "$state/out/live-k3s-requests.txt"; } >&2
     fail "the live case $name failed on K3s"
   fi
+  # A case that passed although a change was first answered "pending": which program it was, for whoever reads the run.
+  if grep -q 'the change after the restore was answered' "$file"; then grep -E 'engine a: |the change after the restore was answered' "$file" >&2; fi
   if grep -q '^FAIL' "$state/out/live-k3s-requests.txt"; then cat "$state/out/live-k3s-requests.txt" >&2; fail "the harness could not do on K3s what the live case $name asked of it"; fi
   keeper_start
   located       # the pods that were replaced meanwhile, for this shell

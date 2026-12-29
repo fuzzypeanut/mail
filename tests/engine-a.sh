@@ -312,6 +312,8 @@ live() { # one live case of src/engine/a/live.rs, then NAME=value settings for i
   bash "$harness" mail "engine::a::live::$1" "${@:2}" >"$work/state/out/live-$1.txt" 2>&1 \
     || { tail -60 "$work/state/out/live-$1.txt" >&2; [ "$1" != "$partial" ] || second_copy "$began" >&2; fail "the live case $1 failed"; }
   grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$work/state/out/live-$1.txt" || { tail -20 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 did not run"; }
+  # A case that passed although a change was first answered "pending": which program it was, for whoever reads the run.
+  if grep -q 'the change after the restore was answered' "$work/state/out/live-$1.txt"; then grep -E 'engine a: |the change after the restore was answered' "$work/state/out/live-$1.txt" >&2; fi
 }
 value() { # value FILE KEY...: one value of a live case's result
   docker run --rm --network none --user "$user" -v "$work/state/out/live:/live:ro" "$python" python -I -c '

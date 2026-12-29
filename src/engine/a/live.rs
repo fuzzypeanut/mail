@@ -3393,15 +3393,16 @@ async fn a_restored_installation_holds_every_mailbox_as_it_was_at_the_backup() {
         let waited = Instant::now();
         let changed = hosting.blocked_organization_set(&who, &["pest@blocked-organization.test".to_owned()]).await.expect("a change after the restore");
         // "Pending" is an answer Mail may give when the revision could not be staged or switched everywhere. Mail's
-        // recovery then asks again by itself, as here, and the change must come into force within the limit. The
-        // adapter's log says which program it was.
+        // recovery then asks again; the same reconciler is asked here, more often than the service does. The change must
+        // come into force within the limit. The adapter's log says which program it was, and the harness shows it.
         if changed.state != RevisionState::Active { eprintln!("{organization}: the change after the restore was answered {:?} after {} ms; the leases: {:?}", changed.state, waited.elapsed().as_millis(), engine.leases()) }
+        let mut answer = None;
         loop {
             let recorded: Option<String> = sqlx::query_scalar("SELECT state FROM hosting_revision WHERE organization=$1 AND revision=$2").bind(organization).bind(i64::try_from(changed.revision).expect("a number")).fetch_optional(&db).await.expect("the revision");
+            assert!(recorded.as_deref() != Some("refused") && waited.elapsed() < Duration::from_secs(120), "{organization}: the change after the restore did not come into force in time: {recorded:?} after {} ms, the reconciler: {answer:?}", waited.elapsed().as_millis());
             if recorded.as_deref() == Some("active") { break }
-            assert!(recorded.as_deref() != Some("refused") && waited.elapsed() < Duration::from_secs(120), "{organization}: the change after the restore did not come into force: {recorded:?}");
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = hosting.reconcile_of(organization).await;
+            answer = Some(hosting.reconcile_of(organization).await);
         }
         afterwards.push(json!({"answered": changed.state, "inForceAfterMs": waited.elapsed().as_millis() as u64}));
         let _ = hosting.revisions_confirm(&who).await.expect("the revisions");
