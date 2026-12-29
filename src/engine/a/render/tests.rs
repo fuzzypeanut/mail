@@ -202,7 +202,7 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
     }
 }
 /// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
-const MATCH_MISSES: usize = 4;
+const MATCH_MISSES: usize = 5;
 const MATCH_FILES: usize = 15;
 
 #[test]

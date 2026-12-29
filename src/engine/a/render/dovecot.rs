@@ -74,11 +74,12 @@ const UNSEEN: [&str; 48] = ["\u{ad}", "\u{34f}", "\u{180b}", "\u{180c}", "\u{180
     "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2060}", "\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}", "\u{2065}", "\u{2066}",
     "\u{2067}", "\u{2068}", "\u{2069}", "\u{206a}", "\u{206b}", "\u{206c}", "\u{206d}", "\u{206e}", "\u{206f}", "\u{feff}", "\u{fe00}", "\u{fe01}",
     "\u{fe02}", "\u{fe03}", "\u{fe04}", "\u{fe05}", "\u{fe06}", "\u{fe07}", "\u{fe08}", "\u{fe09}", "\u{fe0a}", "\u{fe0b}", "\u{fe0c}", "\u{fe0d}", "\u{fe0e}", "\u{fe0f}"];
-/// The two joiners are not seen either, but some valid names in other alphabets hold them: after a virama, a sign of the
-/// Indic scripts, or between two letters of a joined script such as Arabic (RFC 5892, appendix A). So a domain with one is
-/// compared as text, which finds an entry with a joiner after it. At the start of a domain or directly after an ASCII sign
+/// The two joiners are not seen either, but some valid names in other alphabets hold them: both after a virama, a sign of
+/// the Indic scripts, and U+200C also between two letters of a joined script such as Arabic (RFC 5892, appendix A). So a
+/// domain with one is compared as text, which finds an entry with a joiner after it. At the start of a domain or directly after an ASCII sign
 /// (`BEFORE_JOINER`) a joiner is never valid: such a domain is compared with no entry, as one with a sign of `UNSEEN`.
-/// A joiner after a letter outside ASCII is not told apart from a valid one, and can hide an entry that has such a letter.
+/// A joiner after a sign outside ASCII is not told apart from a valid one, so a blocked domain written with one is missed,
+/// an entry in plain ASCII included (provisional, PRD 0093).
 const JOINERS: [char; 2] = ['\u{200c}', '\u{200d}'];
 const BEFORE_JOINER: &str = "abcdefghijklmnopqrstuvwxyz0123456789.-";
 /// What a domain does not end in. The underscore and the hyphen may stand inside a name; Mail leaves them out at its end.
