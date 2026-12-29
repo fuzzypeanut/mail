@@ -8,7 +8,7 @@ use serde_json::json;
 use sqlx::{FromRow, Row};
 use tokio::time::Instant;
 use uuid::Uuid;
-use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, headers, imap, mime, net::Failure, turns::{self, Candidate}};
+use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, headers, imap, mime, net::Failure, storage::{REMOVED_TOGETHER, beyond_cache, expire}, turns::{self, Candidate}};
 
 fn database(error: sqlx::Error) -> Failure {
     eprintln!("mail sync database error: {error}");
@@ -51,10 +51,15 @@ pub const BODY_CACHE_LIMIT: i32 = 4 * 1024 * 1024;
 const HEADER_BATCH: usize = 250;
 /// The most bytes of headers that one account fetches at once.
 const HEADER_BYTES: usize = 2 * 1024 * 1024;
+/// Room for the header of a message whose size the server gives without it.
+const UNREPORTED: usize = 32 * 1024;
 const NEW_PER_CYCLE: usize = 5000;
 const BODIES_PER_CYCLE: i64 = 400;
 /// The most bytes of contents that one account fetches at once: as much as the largest that is kept.
 const BODY_BATCH_BYTES: i64 = BODY_CACHE_LIMIT as i64;
+/// How much old mail is looked up at once, and the pause between two removals, for everybody else's work.
+const TIDY_ROUND: i64 = 5000;
+const TIDY_PAUSE: Duration = Duration::from_millis(50);
 const POLL: &str = "60 seconds";
 /// How long one synchronization works on the Inbox, on all folders and on the bodies. What is left then waits behind the
 /// other mailboxes that are due, and the next synchronization goes on with it.
@@ -71,6 +76,8 @@ const SNOOZE_TIME: Duration = Duration::from_secs(120);
 pub fn spawn(app: Arc<App>) {
     let snoozing = app.clone();
     tokio::spawn(return_snoozed(snoozing));
+    // Removing old mail can take long, so it never shares a loop with the synchronizations.
+    tokio::spawn(tidy(app.clone()));
     tokio::spawn(async move {
         let mut housekeeping = tokio::time::Instant::now();
         let mut report = background::Report::default();
@@ -85,8 +92,6 @@ pub fn spawn(app: Arc<App>) {
             if let Err(error) = claim(&app).await { eprintln!("mail sync scheduler: {error}") }
             if housekeeping.elapsed() >= Duration::from_secs(30) {
                 housekeeping = tokio::time::Instant::now();
-                if let Err(error) = apply_retention(&app).await { eprintln!("mail retention: {error}") }
-                if let Err(error) = crate::storage::forget_messages(&app.db).await { eprintln!("mail retention: {error}") }
                 if let Err(error) = report.write(&app).await { eprintln!("mail background access: {error}") }
             }
             tokio::select! {
@@ -318,9 +323,17 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     let uidvalidity = selected.uidvalidity as i64;
     let reset = folder.uidvalidity.is_some_and(|v| v != uidvalidity);
     if reset {
-        // UIDs from the previous validity epoch no longer identify server messages.
+        // UIDs from the previous validity epoch no longer identify server messages. The folder gets its new epoch at the end
+        // of this pass, so what an interrupted pass leaves is removed by the next one.
+        loop {
+            let mut tx = held.begin(app).await?;
+            crate::pool::brief(&mut tx).await.map_err(database)?;
+            let removed = sqlx::query("DELETE FROM message WHERE id IN (SELECT id FROM message WHERE folder_id=$1 AND uidvalidity <> $2 LIMIT $3)")
+                .bind(folder.id).bind(uidvalidity).bind(REMOVED_TOGETHER as i64).execute(&mut *tx).await.map_err(database)?.rows_affected();
+            tx.commit().await.map_err(database)?;
+            if removed == 0 { break }
+        }
         let mut tx = held.begin(app).await?;
-        sqlx::query("DELETE FROM message WHERE folder_id=$1").bind(folder.id).execute(&mut *tx).await.map_err(database)?;
         sqlx::query("UPDATE folder SET highest_modseq=NULL, synced_uid=0, full_flags_at=NULL WHERE id=$1").bind(folder.id).execute(&mut *tx).await.map_err(database)?;
         tx.commit().await.map_err(database)?;
     }
@@ -328,10 +341,11 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
     let cached: HashSet<u32> = sqlx::query_scalar::<_, i64>("SELECT uid FROM message WHERE folder_id=$1 AND uidvalidity=$2")
         .bind(folder.id).bind(uidvalidity).fetch_all(&app.db).await.map_err(database)?.into_iter().map(|u| u as u32).collect();
     let removed: Vec<i64> = cached.difference(&server).map(|u| *u as i64).collect();
-    if !removed.is_empty() {
+    for removed in removed.chunks(REMOVED_TOGETHER) {
         let mut tx = held.begin(app).await?;
+        crate::pool::brief(&mut tx).await.map_err(database)?;
         sqlx::query("DELETE FROM message WHERE folder_id=$1 AND uidvalidity=$2 AND uid = ANY($3)")
-            .bind(folder.id).bind(uidvalidity).bind(&removed).execute(&mut *tx).await.map_err(database)?;
+            .bind(folder.id).bind(uidvalidity).bind(removed).execute(&mut *tx).await.map_err(database)?;
         tx.commit().await.map_err(database)?;
     }
     let pending_rules = folder.role.as_deref() == Some("inbox") && folder.uidvalidity.is_some() && !reset;
@@ -351,24 +365,39 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
         if taken > 0 && Instant::now() >= until { more = true; break }
         // The size of a message bounds that of its header, so it says how many are fetched at once. Some servers leave the
         // header out of it, so no more of any header is asked for than Mail reads.
-        let sizes: Vec<(u32, usize)> = imap::fetch_batch(connection, batch, "(UID RFC822.SIZE)").await?.iter()
+        let sizes: Vec<(u32, usize)> = imap::fetch_batch(connection, batch, "(UID RFC822.SIZE)", 0).await?.iter()
             .filter_map(|f| Some((f.uid?, f.size.map_or(usize::MAX, |size| size as usize)))).collect();
         for (uids, bytes) in together(&sizes) {
             // What was received, and the same taken apart.
-            let _space = crate::content::fetching(2 * bytes).await;
-            let items = format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER]<0.{}>)", headers::BYTES + 1);
-            connection.session.as_mut().expected(true);
-            let fetched = imap::fetch_batch(connection, &uids, &items).await;
-            connection.session.as_mut().expected(false);
+            let mut _space = Some(crate::content::fetching(2 * bytes).await);
             let mut answers = Vec::new();
-            match fetched {
+            match fetch_headers(connection, &uids, bytes).await {
                 // A server that gives no part of a header. Those that can't be too large are asked for as a whole; the others
                 // are listed without what their senders wrote.
                 Err(Failure::Protocol) => {
                     eprintln!("mail sync: the server refused a part of a header");
                     let (small, large): (Vec<u32>, Vec<u32>) = uids.iter().partition(|uid| sizes.iter().any(|(of, size)| of == *uid && *size <= headers::BYTES));
-                    answers.push(imap::fetch_batch(connection, &small, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])").await?);
-                    answers.push(imap::fetch_batch(connection, &large, "(UID FLAGS INTERNALDATE RFC822.SIZE)").await?);
+                    answers.push(imap::fetch_batch(connection, &small, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])", bytes).await?);
+                    answers.push(imap::fetch_batch(connection, &large, "(UID FLAGS INTERNALDATE RFC822.SIZE)", 0).await?);
+                }
+                // The headers are far larger than the sizes say. One by one there is room for each. A message that brings more
+                // than was asked for is listed without what its sender wrote, so that it does not keep the folder from going on.
+                Err(Failure::Answer) => {
+                    eprintln!("mail sync: headers are larger than the server reported");
+                    // Given back first: who holds room does not ask for more.
+                    _space = None;
+                    again(app, held, connection, &folder.name, uidvalidity).await?;
+                    _space = Some(crate::content::fetching(2 * headers::BYTES).await);
+                    for uid in &uids {
+                        let one = match fetch_headers(connection, &[*uid], headers::BYTES + 1).await {
+                            Err(Failure::Answer) => {
+                                again(app, held, connection, &folder.name, uidvalidity).await?;
+                                imap::fetch_batch(connection, &[*uid], "(UID FLAGS INTERNALDATE RFC822.SIZE)", 0).await?
+                            }
+                            one => one?,
+                        };
+                        taken += insert_headers(app, held, folder.id, uidvalidity, &one, pending_rules, &blocked).await?;
+                    }
                 }
                 fetched => answers.push(fetched?),
             }
@@ -407,6 +436,21 @@ async fn sync_folder(app: &App, held: &Held, connection: &mut imap::Connection, 
         .bind(status.messages as i32).bind(status.unseen as i32).bind(complete && (full_pass || connection.condstore)).execute(&mut *tx).await.map_err(database)?;
     tx.commit().await.map_err(database)?;
     Ok((more, selected.keywords, taken))
+}
+
+/// The headers of these messages, no more of any than Mail reads.
+async fn fetch_headers(connection: &mut imap::Connection, uids: &[u32], bytes: usize) -> Result<Vec<async_imap::types::Fetch>, Failure> {
+    connection.session.as_mut().expected(true);
+    let fetched = imap::fetch_batch(connection, uids, &format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER]<0.{}>)", headers::BYTES + 1), bytes).await;
+    connection.session.as_mut().expected(false);
+    fetched
+}
+
+/// A new connection in place of one that a refused answer has ended, with the same folder open.
+async fn again(app: &App, held: &Held, connection: &mut imap::Connection, folder: &str, uidvalidity: i64) -> Result<(), Failure> {
+    held.confirm(app).await?;
+    *connection = accounts::connect_imap(app, &held.account).await?;
+    if imap::select(connection, folder).await?.uidvalidity as i64 == uidvalidity { Ok(()) } else { Err(Failure::Protocol) }
 }
 
 /// Messages whose headers are fetched at once, and the most bytes that these have together.
@@ -462,7 +506,7 @@ async fn insert_headers(app: &App, held: &Held, folder: Uuid, uidvalidity: i64, 
             size, seen, flagged, answered, keywords: json!(words), attachments: summary.has_attachments, modseq: item.modseq.map(|m| m as i64),
             state: if size > BODY_CACHE_LIMIT { "large" } else { "pending" },
             // Any From address on a list blocks the message (B-2).
-            overlong: !headers::whole(header),
+            overlong: item.header().is_none() || !headers::whole(header),
             blocked: pending_rules && !lists.is_empty() && !lists.blocking(mime::senders(header).iter().map(String::as_str)).is_empty() })
     }).collect();
     store_headers(app, held, folder, uidvalidity, &headers, pending_rules).await
@@ -568,9 +612,12 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
     let until = Instant::now() + BODIES_TIME;
     let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM message WHERE account_id=$1 AND body_state='pending')").bind(held.account.id).fetch_one(&app.db).await.map_err(database)?;
     if !waiting { return Ok((false, 0)) }
-    let mut tx = held.begin(app).await?;
-    crate::storage::trim_cache(&mut tx, &held.account.organization, held.account.actor).await.map_err(database)?;
-    tx.commit().await.map_err(database)?;
+    for messages in beyond_cache(&app.db, &held.account.organization, held.account.actor).await.map_err(database)?.chunks(REMOVED_TOGETHER) {
+        // Between two of these the claim is renewed, and what is done stays done.
+        let mut tx = held.begin(app).await?;
+        expire(&mut tx, messages).await.map_err(database)?;
+        tx.commit().await.map_err(database)?;
+    }
     let mut refused: Vec<String> = Vec::new();
     let mut left = BODIES_PER_CYCLE;
     let mut settled = 0;
@@ -604,40 +651,25 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
                 if settled > 0 && Instant::now() >= until { return Ok((true, settled)) }
                 // A message of an earlier validity epoch is left as it is: the folder's next synchronization removes it.
                 let current: Vec<_> = batch.iter().filter(|(_, _, v, _)| *v == selected.uidvalidity as i64).collect();
-                let uids: Vec<u32> = current.iter().map(|(_, uid, _, _)| *uid).collect();
-                // What was received, for which the connection may keep twice the room, and the text of one message.
-                let bytes: i64 = current.iter().map(|(_, _, _, size)| (*size).max(0)).sum();
-                let _space = crate::content::fetching(3 * bytes as usize).await;
-                // Whole messages, not a part of each: some servers answer that in a way that the IMAP library does not
-                // read (GreenMail leaves out a space). The limit of the batch holds whatever sizes the server reported.
-                let fetched = match imap::fetch_batch(connection, &uids, "(UID BODY.PEEK[])").await {
-                    Ok(fetched) => fetched,
-                    // Together they are far larger than reported. They are downloaded when somebody opens them, so that
-                    // the next pass goes on with the others.
+                // Some servers leave the headers out of the size.
+                let bytes = current.iter().map(|(_, _, _, size)| (*size).max(0) as usize + UNREPORTED).sum::<usize>();
+                match fetch_bodies(app, held, connection, &current, bytes).await {
+                    // They are larger than the server reported. One by one there is room for each that is kept.
                     Err(Failure::Answer) => {
-                        for (id, _, _, _) in &current { set_body_state(app, held, *id, "failed").await? }
-                        return Err(Failure::Answer);
-                    }
-                    Err(other) => return Err(other),
-                };
-                let mut seen_ids = HashSet::new();
-                for item in &fetched {
-                    let (Some(uid), Some(raw)) = (item.uid, item.body()) else { continue };
-                    if let Some((id, _, _, _)) = current.iter().find(|(_, u, _, _)| *u == uid) {
-                        seen_ids.insert(*id);
-                        if raw.len() > BODY_CACHE_LIMIT as usize {
-                            set_body_state(app, held, *id, "large").await?;
-                        } else {
-                            match store_body(held.begin(app).await?, *id, raw).await {
+                        eprintln!("mail sync: contents are larger than the server reported");
+                        again(app, held, connection, &folder, selected.uidvalidity as i64).await?;
+                        for one in &current {
+                            match fetch_bodies(app, held, connection, std::slice::from_ref(one), BODY_CACHE_LIMIT as usize).await {
                                 // It is read from the mail server when a member opens it.
-                                Err(error) if refuses(&error) => { eprintln!("mail sync: the content of a message could not be stored"); set_body_state(app, held, *id, "failed").await? }
-                                stored => stored.map_err(database)?,
+                                Err(Failure::Answer) => {
+                                    set_body_state(app, held, one.0, "large").await?;
+                                    again(app, held, connection, &folder, selected.uidvalidity as i64).await?;
+                                }
+                                fetched => fetched?,
                             }
                         }
                     }
-                }
-                for (id, _, _, _) in current.iter().filter(|(id, _, _, _)| !seen_ids.contains(id)) {
-                    set_body_state(app, held, *id, "failed").await?;
+                    fetched => fetched?,
                 }
                 settled += current.len() as u64;
             }
@@ -645,6 +677,35 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
         // Without a refusal this was the whole pass. After one, the room the refused folder took is used for the others.
         if refused.len() == known || left <= 0 { return Ok((more, settled)) }
     }
+}
+
+/// Fetch the contents of these messages of the open folder, for which there is room for so many bytes, and store them.
+async fn fetch_bodies(app: &App, held: &Held, connection: &mut imap::Connection, messages: &[&(Uuid, u32, i64, i64)], bytes: usize) -> Result<(), Failure> {
+    // What was received, for which the connection may keep twice the room, and the text of one message.
+    let _space = crate::content::fetching(3 * bytes).await;
+    let uids: Vec<u32> = messages.iter().map(|(_, uid, _, _)| *uid).collect();
+    // Whole messages, not a part of each: some servers answer that in a way that the IMAP library does not read
+    // (GreenMail leaves out a space).
+    let fetched = imap::fetch_batch(connection, &uids, "(UID BODY.PEEK[])", bytes).await?;
+    let mut seen_ids = HashSet::new();
+    for item in &fetched {
+        let (Some(uid), Some(raw)) = (item.uid, item.body()) else { continue };
+        let Some((id, _, _, _)) = messages.iter().find(|(_, u, _, _)| *u == uid) else { continue };
+        seen_ids.insert(*id);
+        if raw.len() > BODY_CACHE_LIMIT as usize {
+            set_body_state(app, held, *id, "large").await?;
+        } else {
+            match store_body(held.begin(app).await?, *id, raw).await {
+                // It is read from the mail server when a member opens it.
+                Err(error) if refuses(&error) => { eprintln!("mail sync: the content of a message could not be stored"); set_body_state(app, held, *id, "failed").await? }
+                stored => stored.map_err(database)?,
+            }
+        }
+    }
+    for (id, _, _, _) in messages.iter().filter(|(id, _, _, _)| !seen_ids.contains(id)) {
+        set_body_state(app, held, *id, "failed").await?;
+    }
+    Ok(())
 }
 
 /// SQL: snoozed messages whose time has come. One that could not be returned waits for its next attempt.
@@ -726,26 +787,50 @@ async fn return_snoozed_of(app: &App, account: Uuid) -> Result<usize, sqlx::Erro
     Ok(done.len())
 }
 
-/// Remove cached message content older than each account's retention period: the owner's choice, within the most days
-/// that the server and the account's organization allow (PRD 0067, rule limit). An account without a choice keeps content
-/// for as long as those levels allow. Headers stay listed and content is fetched again from the server on demand; nothing
-/// is ever removed from the mail server.
-async fn apply_retention(app: &Arc<App>) -> anyhow::Result<()> {
-    let mut tx = crate::pool::patient(&app.db).await?;
-    sqlx::query(&format!("WITH expired AS (
-            DELETE FROM message_body b USING message m, account a
-                LEFT JOIN level_setting s ON s.level='server' AND s.organization=''
-                LEFT JOIN level_setting o ON o.level='organization' AND o.organization=a.organization
-            WHERE b.message_id=m.id AND m.account_id=a.id
-              AND m.sent_at < clock_timestamp() - make_interval(days => least(a.retention_days, s.retention_max, o.retention_max))
-            RETURNING b.message_id)
-        UPDATE message SET body_state='expired', body_text=NULL, search={SEARCH}
-        WHERE id IN (SELECT message_id FROM expired)")).execute(&mut *tx).await?;
-    tx.commit().await?;
+/// Remove what is too old, every 30 seconds, or again at once while there is more.
+async fn tidy(app: Arc<App>) {
+    let mut together = REMOVED_TOGETHER;
+    loop {
+        let more = apply_retention(&app, &mut together).await.unwrap_or_else(|error| { eprintln!("mail retention: {error}"); false });
+        if let Err(error) = forget(&app).await { eprintln!("mail retention: {error}") }
+        tokio::time::sleep(if more { TIDY_PAUSE } else { Duration::from_secs(30) }).await;
+    }
+}
+
+async fn forget(app: &App) -> Result<(), sqlx::Error> {
+    crate::storage::forget_messages(&app.db).await?;
     sqlx::query("DELETE FROM scheduling_reply WHERE received_at < clock_timestamp() - interval '180 days'").execute(&app.db).await?;
     // A settings write retried after a week is checked against the revision alone.
     sqlx::query("DELETE FROM setting_request WHERE created_at < clock_timestamp() - interval '7 days'").execute(&app.db).await?;
     Ok(())
+}
+
+/// Remove cached message content older than each account's retention period: the owner's choice, within the most days
+/// that the server and the account's organization allow (PRD 0067, rule limit). An account without a choice keeps content
+/// for as long as those levels allow. Headers stay listed and content is fetched again from the server on demand; nothing
+/// is ever removed from the mail server.
+///
+/// So many messages `together`, each time in a transaction of its own. Where that fails the others go on, and the next round
+/// tries with fewer. True if something was removed and there may be more.
+async fn apply_retention(app: &App, together: &mut usize) -> Result<bool, sqlx::Error> {
+    let old: Vec<Uuid> = sqlx::query_scalar("SELECT b.message_id FROM message_body b JOIN message m ON m.id=b.message_id JOIN account a ON a.id=m.account_id
+            LEFT JOIN level_setting s ON s.level='server' AND s.organization=''
+            LEFT JOIN level_setting o ON o.level='organization' AND o.organization=a.organization
+        WHERE m.sent_at < clock_timestamp() - make_interval(days => least(a.retention_days, s.retention_max, o.retention_max)) LIMIT $1")
+        .bind(TIDY_ROUND).fetch_all(&app.db).await?;
+    let (mut done, mut failed, mut in_a_row) = (0, 0, 0);
+    for messages in old.chunks(*together) {
+        let removed = async { let mut tx = app.db.begin().await?; expire(&mut tx, messages).await?; tx.commit().await };
+        match removed.await {
+            Ok(()) => { done += 1; in_a_row = 0 }
+            Err(error) => { eprintln!("mail retention: {error}"); failed += 1; in_a_row += 1 }
+        }
+        // The database has a fault, not one of the messages.
+        if in_a_row >= 3 { break }
+        tokio::time::sleep(TIDY_PAUSE).await;
+    }
+    *together = if failed > 0 { (*together / 4).max(1) } else { (*together * 2).min(REMOVED_TOGETHER) };
+    Ok(done > 0)
 }
 
 #[cfg(test)]

@@ -124,6 +124,43 @@ SELECT string_agg(DISTINCT waiting::text, ' ') FROM (SELECT count(*) FILTER (WHE
 SQL
 )" 5
 echo 'PASS after one failed connection the other searches of the mailbox wait as well'
+# 4,000 messages are too old to be kept, and removing one takes a tenth of a second here: together more than any time limit.
+# What is removed stays removed, and mailboxes are synchronized meanwhile.
+as_owner >/dev/null <<'SQL'
+INSERT INTO message SELECT (jsonb_populate_record(m, jsonb_build_object('id', gen_random_uuid(), 'account_id', f.account_id, 'folder_id', f.id,
+    'uid', 5000 + n, 'uidvalidity', coalesce(f.uidvalidity, 1), 'snoozed_until', NULL, 'body_state', 'cached', 'subject', 'Limits old', 'sent_at', '2020-01-01'))).*
+    FROM message m JOIN account a ON a.id=m.account_id, generate_series(1, 4000) n,
+        (SELECT f.* FROM folder f JOIN account h ON h.id=f.account_id WHERE h.email='limits-hanging0@example.test' AND f.role='inbox') f
+    WHERE a.email='limits-neighbour@example.test' AND m.subject='Limits snoozed';
+INSERT INTO message_body (message_id, raw) SELECT id, 'x' FROM message WHERE subject='Limits old';
+CREATE FUNCTION limits_removal() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(0.1); RETURN OLD; END';
+CREATE TRIGGER limits_removal BEFORE DELETE ON message_body FOR EACH ROW EXECUTE FUNCTION limits_removal();
+UPDATE account SET retention_days=30 WHERE email='limits-hanging0@example.test';
+SQL
+old() { echo "SELECT count(*) FROM message JOIN message_body b ON b.message_id=id WHERE subject='Limits old'" | as_owner; }
+for _ in $(seq 1 90); do [ "$(old)" = 4000 ] || break; sleep 1; done
+left=$(old)
+[ "$left" -lt 4000 ] && [ "$left" -gt 1000 ] || { echo "FAIL of 4,000 messages that are too old, $left still have their content after a part of the time that all take"; on_failure; exit 1; }
+begun=$SECONDS
+echo "UPDATE account SET sync_requested=true, last_sync_at=NULL WHERE email='limits-neighbour@example.test'" | as_owner >/dev/null
+for _ in $(seq 1 75); do [ "$(neighbour 'a.last_sync_at IS NOT NULL')" != t ] || break; sleep .2; done
+expect "a synchronization within 15 seconds while old mail is removed" "$(neighbour 'a.last_sync_at IS NOT NULL')" t
+synchronized=$((SECONDS - begun))
+for _ in $(seq 1 30); do [ "$(old)" -ge "$left" ] || break; sleep 1; done
+[ "$(old)" -lt "$left" ] && [ "$(old)" -gt 0 ] || { echo "FAIL the removal of old mail did not go on: $left, then $(old)"; on_failure; exit 1; }
+echo "PASS old mail is removed in parts that stay done, and another member's mailbox was synchronized after $synchronized s meanwhile"
+# One of them can't be removed. All the others are.
+as_owner >/dev/null <<'SQL'
+UPDATE message SET subject='Limits stays' WHERE id=(SELECT id FROM message JOIN message_body b ON b.message_id=id WHERE subject='Limits old' ORDER BY id LIMIT 1);
+CREATE OR REPLACE FUNCTION limits_removal() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+    IF EXISTS (SELECT FROM message WHERE id=OLD.message_id AND subject=''Limits stays'') THEN RAISE EXCEPTION ''not this one''; END IF; RETURN OLD; END';
+SQL
+for _ in $(seq 1 120); do [ "$(old)" != 0 ] || break; sleep 1; done
+expect 'the old messages beside one that can not be removed' "$(old)" 0
+expect 'the state of the messages that were removed' "$(echo "SELECT string_agg(DISTINCT body_state, ' ') FROM message WHERE subject='Limits old'" | as_owner)" expired
+expect 'the message that can not be removed' "$(echo "SELECT count(*) FROM message JOIN message_body b ON b.message_id=id WHERE subject='Limits stays' AND body_state='cached'" | as_owner)" 1
+echo 'PASS a message that can not be removed does not keep the others'
+echo 'DROP TRIGGER limits_removal ON message_body; DROP FUNCTION limits_removal()' | as_owner >/dev/null
 limits share_remove
 
 # What one member stores. The rows are put in directly, as an earlier version could have left them.

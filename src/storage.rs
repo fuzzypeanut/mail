@@ -17,7 +17,7 @@ const ANSWERS: i64 = 100;
 /// Downloaded mail of all the member's mailboxes. Older messages are read from the mail server when somebody opens them.
 const CACHE: i64 = 5 << 30;
 
-const FULL: Fault = Fault(StatusCode::CONFLICT, "STORAGE_FULL", "Your drafts and waiting messages take all the space they may have. Delete drafts, or cancel messages that wait.");
+const FULL: Fault = Fault(StatusCode::CONFLICT, "STORAGE_FULL", "Your drafts, waiting messages and messages that could not be sent take all the space they may have. Delete drafts, cancel messages that wait, or send failed ones again.");
 
 /// Requests of one member that add something wait for each other until the transaction ends, so that together they can't
 /// pass a limit that each of them saw as free. A transaction that also locks a draft locks it first.
@@ -45,7 +45,7 @@ pub async fn attachment(tx: &mut sqlx::PgConnection, who: &Actor, draft: Uuid, b
 pub async fn message(tx: &mut sqlx::PgConnection, who: &Actor, bytes: i64) -> Result<(), Fault> {
     alone(tx, who).await?;
     let (messages, used) = stored(tx, who).await?;
-    if messages >= MESSAGES { return Err(Fault(StatusCode::CONFLICT, "TOO_MANY_WAITING", "2,000 of your messages wait to be sent or could not be sent. Cancel some of them, or wait until they are sent.")) }
+    if messages >= MESSAGES { return Err(Fault(StatusCode::CONFLICT, "TOO_MANY_WAITING", "2,000 of your messages wait to be sent or could not be sent. Cancel some that wait, or send failed ones again.")) }
     if used + bytes > BYTES { Err(FULL) } else { Ok(()) }
 }
 
@@ -74,18 +74,30 @@ fn cache() -> i64 {
     *LIMIT.get_or_init(|| std::env::var("FP_MAIL_TEST_CACHE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(CACHE).clamp(1, CACHE))
 }
 
+/// Cached mail is removed so many messages at a time, each time in a transaction of its own: the removal of everything
+/// together can take longer than any time limit, and would then start from the beginning for ever.
+pub const REMOVED_TOGETHER: usize = 100;
+
+/// These messages lose their content. They stay listed, and are read from the mail server when somebody opens them.
+/// REMOVED_TOGETHER at most.
+pub async fn expire(tx: &mut sqlx::PgConnection, messages: &[Uuid]) -> Result<(), sqlx::Error> {
+    crate::pool::brief(tx).await?;
+    sqlx::query(&format!("WITH removed AS (DELETE FROM message_body WHERE message_id = ANY($1) RETURNING message_id)
+        UPDATE message SET body_state='expired', body_text=NULL, search={}
+        WHERE id = ANY($1) AND (body_state='pending' OR id IN (SELECT message_id FROM removed))", crate::sync::SEARCH))
+        .bind(messages).execute(tx).await?;
+    Ok(())
+}
+
 /// Before more mail is downloaded: the member's newest messages keep, or get, their content, as many as there is room for.
-/// The others are treated as after the retention period: they stay listed, and are read from the server when opened.
-pub async fn trim_cache(tx: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("WITH ranked AS (
+/// These are the others, to be treated as after the retention period (`expire`).
+pub async fn beyond_cache(db: &sqlx::PgPool, organization: &str, member: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut tx = crate::pool::patient(db).await?;
+    sqlx::query_scalar("SELECT id FROM (
             SELECT m.id, sum(coalesce(octet_length(b.raw), m.size)::int8) OVER (ORDER BY m.sent_at DESC, m.id) AS bytes
             FROM message m JOIN account a ON a.id=m.account_id LEFT JOIN message_body b ON b.message_id=m.id
-            WHERE a.organization=$1 AND a.actor=$2 AND m.body_state IN ('pending','cached')),
-        removed AS (DELETE FROM message_body WHERE message_id IN (SELECT id FROM ranked WHERE bytes > $3))
-        UPDATE message SET body_state='expired', body_text=NULL, search={}
-        WHERE id IN (SELECT id FROM ranked WHERE bytes > $3)", crate::sync::SEARCH))
-        .bind(organization).bind(member).bind(cache()).execute(tx).await?;
-    Ok(())
+            WHERE a.organization=$1 AND a.actor=$2 AND m.body_state IN ('pending','cached')) ranked WHERE bytes > $3")
+        .bind(organization).bind(member).bind(cache()).fetch_all(&mut *tx).await
 }
 
 /// Records of messages that were sent or cancelled, and the content of those that failed or may have been sent, go after 90
@@ -96,7 +108,7 @@ pub async fn forget_messages(db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
             AND (s.status='cancelled' OR s.sent_copy NOT IN ('pending','appended')) AND NOT EXISTS (SELECT FROM scheduling_operation o WHERE o.submission_id=s.id)
             ORDER BY s.updated_at LIMIT 1000)").execute(db).await?;
     sqlx::query("UPDATE submission SET raw=NULL, copy=NULL WHERE id IN (SELECT id FROM submission WHERE status IN ('failed','unknown') AND raw IS NOT NULL
-            AND updated_at < clock_timestamp() - interval '90 days' ORDER BY updated_at LIMIT 100 FOR UPDATE SKIP LOCKED)
+            AND updated_at < clock_timestamp() - interval '90 days' ORDER BY updated_at LIMIT 10 FOR UPDATE SKIP LOCKED)
             AND status IN ('failed','unknown') AND updated_at < clock_timestamp() - interval '90 days'").execute(db).await?;
     Ok(())
 }

@@ -31,8 +31,10 @@ pub const FLAG_BATCH: usize = 2000;
 pub const CHANGED_BATCH: usize = 5000;
 /// One whole message that somebody opens or that is compared.
 const MESSAGE: Allowance = Allowance { bytes: crate::mime::MAX_MESSAGE_BYTES + 2 * MIB, line: MIB, kept: true };
-/// Several messages, or their headers, in one request of the synchronization.
-const BATCH: Allowance = Allowance { bytes: 16 * MIB, line: MIB, kept: true };
+/// What a request of the synchronization may bring beside the content that has room: a little for everything the server adds
+/// by itself, and for each message what stands around its content.
+const BESIDE: usize = MIB;
+const BESIDE_EACH: usize = 8 * 1024;
 /// More folders than this are left out, and so is one with a longer name.
 const MAX_FOLDERS: usize = 2000;
 const MAX_FOLDER_NAME: usize = 1000;
@@ -301,7 +303,7 @@ pub fn uid_set(uids: &[u32]) -> String {
 }
 
 pub async fn fetch(connection: &mut Connection, uids: &[u32], items: &str) -> Result<Vec<Fetch>, Failure> {
-    fetch_within(connection, uids, items, if items.contains("BODY") { MESSAGE } else { BATCH }).await
+    fetch_within(connection, uids, items, if items.contains("BODY") { MESSAGE } else { batch(uids, 0) }).await
 }
 
 async fn fetch_within(connection: &mut Connection, uids: &[u32], items: &str, allowance: Allowance) -> Result<Vec<Fetch>, Failure> {
@@ -312,9 +314,11 @@ async fn fetch_within(connection: &mut Connection, uids: &[u32], items: &str, al
     Ok(found)
 }
 
-/// Fetch several messages, or their headers, for the synchronization, within the limit of one batch.
-pub async fn fetch_batch(connection: &mut Connection, uids: &[u32], items: &str) -> Result<Vec<Fetch>, Failure> {
-    fetch_within(connection, uids, items, BATCH).await
+fn batch(uids: &[u32], bytes: usize) -> Allowance { Allowance { bytes: bytes + BESIDE + uids.len() * BESIDE_EACH, line: MIB, kept: true } }
+
+/// Fetch several messages, or their headers, for the synchronization. `bytes` is how much content there is room for.
+pub async fn fetch_batch(connection: &mut Connection, uids: &[u32], items: &str, bytes: usize) -> Result<Vec<Fetch>, Failure> {
+    fetch_within(connection, uids, items, batch(uids, bytes)).await
 }
 
 /// The flags of one message, without the rest of what the library keeps for an answer.
@@ -539,17 +543,17 @@ mod tests {
     async fn a_batch_ends_when_it_is_larger_than_its_limit() {
         let one = |uid: u32, size: usize| [format!("* {uid} FETCH (UID {uid} BODY[] {{{size}}}\r\n").into_bytes(), vec![b'x'; size], b")\r\n".to_vec()].concat();
         let mut connection = answered([one(1, 3 * MIB), one(2, 3 * MIB)].concat()).await;
-        let fetched = fetch_batch(&mut connection, &[1, 2], "(UID BODY.PEEK[])").await.expect("within the limit");
+        let fetched = fetch_batch(&mut connection, &[1, 2], "(UID BODY.PEEK[])", 6 * MIB).await.expect("within the limit");
         assert_eq!(fetched.iter().map(|f| f.body().map(<[u8]>::len)).collect::<Vec<_>>(), [Some(3 * MIB), Some(3 * MIB)]);
         let mut connection = answered((1..=6).flat_map(|uid| one(uid, 3 * MIB)).collect()).await;
-        assert_eq!(fetch_batch(&mut connection, &[1, 2, 3, 4, 5, 6], "(UID BODY.PEEK[])").await.err(), Some(Failure::Answer));
+        assert_eq!(fetch_batch(&mut connection, &[1, 2, 3, 4, 5, 6], "(UID BODY.PEEK[])", 6 * MIB).await.err(), Some(Failure::Answer));
     }
 
     #[tokio::test]
     async fn answers_nobody_asked_for_do_not_fill_the_memory() {
         // 300,000 short answers would keep more than one GiB.
         let mut connection = answered(b"* 1 FETCH (UID 1)\r\n".repeat(300_000)).await;
-        assert_eq!(fetch_batch(&mut connection, &[1], "(UID BODY.PEEK[])").await.err(), Some(Failure::Answer));
+        assert_eq!(fetch_batch(&mut connection, &[1], "(UID BODY.PEEK[])", MIB).await.err(), Some(Failure::Answer));
         // Flags are taken over one by one, and no more of them than were asked for.
         let mut connection = answered(b"* 1 FETCH (UID 1 FLAGS (\\Seen $Label))\r\n".repeat(20_000)).await;
         let found = current_flags(&mut connection, &[1]).await.expect("flags");
@@ -570,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn a_header_that_is_asked_for_in_part_is_read() {
         let mut connection = answered(b"* 1 FETCH (UID 1 RFC822.SIZE 9 BODY[HEADER]<0> {12}\r\nSubject: a\r\n)\r\n".to_vec()).await;
-        let fetched = fetch_batch(&mut connection, &[1], "(UID BODY.PEEK[HEADER]<0.12>)").await.expect("the header");
+        let fetched = fetch_batch(&mut connection, &[1], "(UID BODY.PEEK[HEADER]<0.12>)", 12).await.expect("the header");
         assert_eq!(fetched[0].header(), Some(&b"Subject: a\r\n"[..]));
     }
 

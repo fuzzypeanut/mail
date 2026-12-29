@@ -20,6 +20,12 @@ pub async fn patient(db: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx
     Ok(tx)
 }
 
+/// The ordinary limit again, for one step of such work.
+pub async fn brief(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)").bind(STATEMENT_TIME.as_millis().to_string()).execute(tx).await?;
+    Ok(())
+}
+
 pub fn pool(connections: u32) -> PgPoolOptions {
     PgPoolOptions::new().max_connections(connections).after_release(|connection, _| Box::pin(tidy(connection)))
 }
