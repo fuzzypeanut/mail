@@ -367,7 +367,11 @@ mod tests {
         let mut pieces: Vec<String> = (1..=127u8).map(char::from).filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n' | '\t')).map(String::from).collect();
         pieces.extend((1..=127u8).map(char::from).filter(|c| !matches!(c, '\r' | '\n')).map(|c| format!("\\{c}")));
         pieces.extend(["\t", "\r\n ", " \r\n\t", "\\ \r\n ", "\\\t\r\n ", "\\ \t \r\n\t", "é", "\u{a0}", "\u{ad}", "\u{200b}", "\u{202e}", "\u{3002}", "\u{ff0e}", "\u{ff20}", "\u{fe6b}", "\u{ff1c}", "\u{ff1e}", "\u{ff08}", "\u{e000}", "\u{e001}",
-            "\u{e002}", "\u{e003}", "\u{f8ff}", "\u{1f600}", "\u{10fffd}"].map(String::from));
+            "\u{e002}", "\u{e003}", "\u{e004}", "\u{f8ff}", "\u{1f600}", "\u{10fffd}"].map(String::from));
+        // What looks like an encoded word is none in a quoted string: alone, and after white space, escaped or not.
+        for word in ["=?utf-8?q?ADDRESS?=", "=?utf-8?q?a=40spammer.com?=", "=?utf-8?q?a=40example.com?=", "=?utf-8?b?YUBzcGFtbWVyLmNvbQ==?=", "=?utf-8?b?YUBleGFtcGxlLmNvbQ==?=", "=?utf-8?q?=22=3E?="] {
+            pieces.extend(["", " ", "\t", "\\ ", "\\\t", "\\ \t", "\\ \r\n "].map(|before| format!("{before}{word}")));
+        }
         let blocked = Lists::new(vec!["spammer.com".into()], vec![], vec![]);
         let (mut count, mut wrong) = (0, Vec::new());
         let mut check = |name: &str, local: &str, at: &str, angle: bool, from_blocked: bool, end: &str| {

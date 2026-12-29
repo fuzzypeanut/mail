@@ -189,17 +189,17 @@ fn relaxed(value: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// A From field with <, >, ( and ) replaced in every quoted string that is a local part. To the parser they end an address or
-/// start a comment also in a quoted string, and what is left can look like somebody else's address. With it, the characters
-/// that stand for the four: the first ones for private use that the field doesn't hold, so that nothing a sender writes is
+/// A From field with <, >, (, ) and = replaced in every quoted string that is a local part. To the parser they end an address,
+/// start a comment or begin an encoded word (=?) also in a quoted string, and what is left can look like somebody else's
+/// address. With it, the characters that stand for the five: the first ones for private use that the field doesn't hold, so that nothing a sender writes is
 /// taken for them. The parser also drops white space at the end of a folded line. The backslash that escapes it there would
 /// escape what follows, so a space replaces it. None if there is nothing to replace.
-fn guarded(value: &str) -> Option<(String, [(char, char); 4])> {
-    if !value.contains('"') || !value.contains(['<', '>', '(', ')', '\\']) { return None }
+fn guarded(value: &str) -> Option<(String, [(char, char); 5])> {
+    if !value.contains('"') || !value.contains(['<', '>', '(', ')', '=', '\\']) { return None }
     let private = |c: &char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
     let used: std::collections::HashSet<char> = value.chars().filter(private).collect();
     let mut free = ('\u{e000}'..='\u{f8ff}').chain('\u{f0000}'..='\u{ffffd}').chain('\u{100000}'..='\u{10fffd}').filter(|c| !used.contains(c));
-    let stands = [('<', free.next()?), ('>', free.next()?), ('(', free.next()?), (')', free.next()?)];
+    let stands = [('<', free.next()?), ('>', free.next()?), ('(', free.next()?), (')', free.next()?), ('=', free.next()?)];
     let mut text: Vec<char> = value.chars().collect();
     let (mut at, mut quotes, mut comments, mut changed) = (0, true, true, false);
     // The quoted string that an @ would make a local part: only white space and comments came after it.
@@ -750,7 +750,7 @@ mod tests {
         // A > in a quoted local part doesn't end the address, whichever of the two domains is the sender's.
         assert_eq!(read("Bank <\"help@bank.example>\"@d.example>"), (vec!["\"help@bank.example>\"@d.example".to_owned()], "\"help@bank.example>\"@d.example".to_owned()));
         assert_eq!(read("<\"<a@d.example>\" (c) @\r\n b.example>").0, ["\"<a@d.example>\"@b.example"]);
-        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < > ( and ) meanwhile.
+        // Nothing a sender adds switches that off or changes the name: private characters are what stands for < > ( ) and = meanwhile.
         for private in ["\u{e000}", "\u{e000}\u{e001}", "\u{f8f0}", "\u{f8f1}", &('\u{e000}'..='\u{f8ff}').collect::<String>()] {
             let field = format!("Bank{private} <\"help@bank.example>\"@d.example>");
             assert_eq!(read(&field).0, ["\"help@bank.example>\"@d.example"], "{private:?}");
