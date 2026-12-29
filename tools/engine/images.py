@@ -594,7 +594,8 @@ def without_event(content):
     """A build record (SLSA provenance) without the event that started the build. On GitHub, buildx copies the whole event
     into the record: the messages of the pushed commits, or the text of the pull request. That describes the run, not
     the image, and may name anything. Only this one member is taken out. The rest of the record is still read: the
-    build file, its arguments and the images it was built from. Any other document, one with another form and one
+    build steps, their arguments and the images it was built from. The build file in the record is base64, so its text is
+    not seen there; the check of the repository's Dockerfile and the build steps cover it. Any other document, one with another form and one
     that gives a key twice are returned as they are."""
     try:
         document = parse_json(content)
