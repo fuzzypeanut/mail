@@ -178,10 +178,12 @@ pub struct Target { account: Uuid }
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
     let account = accounts::owned(&app, &who, target.account).await?;
+    let size: Option<i64> = sqlx::query_scalar("SELECT octet_length(rules::text)::int8 FROM rule_set WHERE account_id=$1").bind(account.id).fetch_optional(&app.db).await?;
+    let space = crate::content::answering(who.id, size.unwrap_or(0)).await?;
     let row: Option<(i64, sqlx::types::Json<Vec<Rule>>)> = sqlx::query_as("SELECT revision, rules FROM rule_set WHERE account_id=$1")
         .bind(account.id).fetch_optional(&app.db).await?;
     let (revision, rules) = row.map(|(r, j)| (r, j.0)).unwrap_or((0, Vec::new()));
-    Ok(([(header::ETAG, format!("\"{revision}\""))], Json(json!({"revision": revision, "rules": rules}))).into_response())
+    crate::content::answer(space, Ok(([(header::ETAG, format!("\"{revision}\""))], Json(json!({"revision": revision, "rules": rules}))).into_response()))
 }
 
 /// Replace the ordered rule list. Revision 0 creates it.
@@ -234,6 +236,7 @@ fn shortlist(found: &[u32], sizes: &std::collections::HashMap<u32, u32>, size: O
 /// The digest of one message's full content, or None if the server returned less than the size it reported.
 async fn digest(connection: &mut imap::Connection, uid: u32, size: u32) -> Result<Option<[u8; 32]>, Failure> {
     use sha2::{Digest, Sha256};
+    let _space = crate::content::reserve(2 * size as usize).await;
     let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
     Ok(fetched.iter().find(|f| f.uid == Some(uid))
         .and_then(|f| f.body().filter(|b| complete(b, size) || {

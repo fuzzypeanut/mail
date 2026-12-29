@@ -5,9 +5,9 @@ use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{Postgres, QueryBuilder, Row, ValueRef};
 use uuid::Uuid;
-use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw}, imap, mime, net::Failure, ok, sync};
+use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, TOO_LARGE, actor, accounts, audit, body, content::{self, Raw, Space}, imap, mime, net::Failure, ok, sync};
 
 const PAGE: i64 = 100;
 pub const CHUNK: usize = 2 * 1024 * 1024;
@@ -48,14 +48,28 @@ fn decode_cursor(cursor: &str) -> Option<(chrono::DateTime<chrono::Utc>, Uuid)> 
     Some((chrono::DateTime::from_timestamp_micros(micros.parse().ok()?)?, Uuid::parse_str(id).ok()?))
 }
 
-const ITEM: &str = "m.id, m.account_id, m.folder_id, m.subject, m.from_name, m.from_address, m.recipients, m.sent_at, m.seen, m.flagged,
+/// Many recipients are read apart (`long_recipients`).
+const ITEM: &str = "m.id, m.account_id, m.folder_id, m.subject, m.from_name, m.from_address,
+    CASE WHEN octet_length(m.recipients::text) <= 4096 THEN m.recipients END, m.sent_at, m.seen, m.flagged,
     m.answered, m.has_attachments, m.keywords, m.preview, m.size, m.snoozed_until, f.role,
     (SELECT count(*) FROM message t WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key) AS thread_count";
 
-fn item(row: &sqlx::postgres::PgRow) -> Value {
+/// The recipients of the messages that have more than fit in a list where each has few, and the room for the answer.
+async fn long_recipients(app: &App, member: Uuid, rows: &[sqlx::postgres::PgRow]) -> Result<(BTreeMap<Uuid, Value>, Option<Space>), Fault> {
+    let ids: Vec<Uuid> = rows.iter().filter(|row| row.try_get_raw(6).is_ok_and(|value| value.is_null())).map(|row| row.get(0)).collect();
+    if ids.is_empty() { return Ok((BTreeMap::new(), None)) }
+    let size: i64 = sqlx::query_scalar("SELECT coalesce(sum(octet_length(recipients::text)),0)::int8 FROM message WHERE id = ANY($1)").bind(&ids).fetch_one(&app.db).await?;
+    let space = content::answering(member, size).await?;
+    let long: Vec<(Uuid, Value)> = sqlx::query_as("SELECT id, recipients FROM message WHERE id = ANY($1)").bind(&ids).fetch_all(&app.db).await?;
+    Ok((long.into_iter().collect(), space))
+}
+
+fn item(row: &sqlx::postgres::PgRow, long: &mut BTreeMap<Uuid, Value>) -> Value {
+    // A message with many recipients that is removed meanwhile is shown without them.
+    let recipients = row.get::<Option<Value>,_>(6).or_else(|| long.remove(&row.get::<Uuid,_>(0))).unwrap_or_else(|| json!({"to": [], "cc": []}));
     json!({
         "id": row.get::<Uuid,_>(0), "accountId": row.get::<Uuid,_>(1), "folderId": row.get::<Uuid,_>(2), "subject": row.get::<String,_>(3),
-        "from": {"name": row.get::<String,_>(4), "address": row.get::<String,_>(5)}, "recipients": row.get::<Value,_>(6),
+        "from": {"name": row.get::<String,_>(4), "address": row.get::<String,_>(5)}, "recipients": recipients,
         "sentAt": row.get::<chrono::DateTime<chrono::Utc>,_>(7), "seen": row.get::<bool,_>(8), "flagged": row.get::<bool,_>(9),
         "answered": row.get::<bool,_>(10), "hasAttachments": row.get::<bool,_>(11), "keywords": row.get::<Value,_>(12),
         "preview": row.get::<String,_>(13), "size": row.get::<i32,_>(14), "snoozedUntil": row.get::<Option<chrono::DateTime<chrono::Utc>>,_>(15),
@@ -121,7 +135,8 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap, query: Result
         rows.truncate(limit as usize);
         rows.last().map(|r| format!("{}.{}", r.get::<chrono::DateTime<chrono::Utc>,_>(7).timestamp_micros(), r.get::<Uuid,_>(0)))
     }).flatten();
-    ok(json!({"items": rows.iter().map(item).collect::<Vec<_>>(), "nextCursor": next}))
+    let (mut long, space) = long_recipients(&app, who.id, &rows).await?;
+    content::answer(space, ok(json!({"items": rows.iter().map(|row| item(row, &mut long)).collect::<Vec<_>>(), "nextCursor": next})))
 }
 
 #[derive(sqlx::FromRow)]
@@ -232,14 +247,16 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target)
     let Some((view, _)) = view else {
         return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "MALFORMED_MESSAGE", "This message could not be read safely."));
     };
-    let mut value = item(&row);
+    let mut long = sqlx::query_as("SELECT id, recipients FROM message WHERE id=$1 AND octet_length(recipients::text) > 4096").bind(target.id)
+        .fetch_optional(&app.db).await?.into_iter().collect();
+    let mut value = item(&row, &mut long);
     value["body"] = serde_json::to_value(view).map_err(|_| crate::UNAVAILABLE)?;
     value["messageId"] = json!(summary.message_id);
     value["allAttachments"] = json!(attachments);
     if row.get::<Option<String>, _>(16).as_deref() == Some("junk") {
         value["blockedBy"] = blocked_by(&app, &who, located.account_id, &raw).await?;
     }
-    ok(value)
+    content::answer(Some(raw.done()), ok(value))
 }
 
 /// The levels whose blocked senders match a message in Junk now (PRD 0067 B-8), found as for new mail: the lists that
@@ -346,15 +363,16 @@ pub async fn thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let content = digests(&app, who.id, &candidates).await?;
     let mut shown = merged(&messages, &content);
     shown.sort_by_key(|(index, _)| (rows[*index].get::<chrono::DateTime<chrono::Utc>,_>(7), messages[*index].id));
-    ok(json!({"items": shown.iter().map(|(index, copies)| {
-        let mut value = item(&rows[*index]);
+    let (mut long, space) = long_recipients(&app, who.id, &rows).await?;
+    content::answer(space, ok(json!({"items": shown.iter().map(|(index, copies)| {
+        let mut value = item(&rows[*index], &mut long);
         // Unread or starred in one place is unread or starred here.
         let all = || std::iter::once(index).chain(copies);
         value["seen"] = json!(all().all(|i| rows[*i].get::<bool,_>(8)));
         value["flagged"] = json!(all().any(|i| rows[*i].get::<bool,_>(9)));
         value["copies"] = json!(copies.iter().map(|i| json!({"id": messages[*i].id, "folderId": messages[*i].folder, "folderRole": messages[*i].role})).collect::<Vec<_>>());
         value
-    }).collect::<Vec<_>>()}))
+    }).collect::<Vec<_>>()})))
 }
 
 #[derive(Deserialize)]
@@ -364,15 +382,17 @@ pub struct Part { message: Uuid, index: usize, #[serde(default)] offset: usize }
 pub async fn attachment(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>) -> Reply {
     let who = actor(&app, &headers).await?;
     let (_, raw) = raw(&app, &who, part.message).await?;
-    let answer = crate::html::apart(who.id, move || {
+    let (answer, space) = crate::html::apart(who.id, move || {
         let message = mime::parse(&raw).ok_or(MISSING)?;
         let (info, bytes) = mime::attachment_bytes(&message, part.index).ok_or(MISSING)?;
         if part.offset > bytes.len() { return Err(INVALID) }
         let end = part.offset.saturating_add(CHUNK).min(bytes.len());
-        Ok(json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
-            "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()}))
+        let answer = json!({"name": info.name, "contentType": info.content_type, "size": bytes.len(), "offset": part.offset,
+            "data": STANDARD.encode(&bytes[part.offset..end]), "done": end == bytes.len()});
+        drop(message);
+        Ok((answer, raw.done()))
     }).await??;
-    ok(answer)
+    content::answer(Some(space), ok(answer))
 }
 
 #[derive(Deserialize)]

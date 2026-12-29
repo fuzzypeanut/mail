@@ -126,7 +126,9 @@ impl Fault {
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response()
+        let mut response = (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response();
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE { response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("2")); }
+        response
     }
 }
 impl From<sqlx::Error> for Fault {
@@ -307,6 +309,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::from_fn(content::counted))
         .with_state(app)
 }
 

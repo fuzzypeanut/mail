@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import RecipientField, {type Suggest} from './RecipientField.svelte'
   import FilesPicker, {type Choice} from './FilesPicker.svelte'
-  import {type Api, bytesToBase64, explain, failure, size} from './api'
+  import {type Api, bytesToBase64, explain, failure, patiently, size} from './api'
   import {Files, Office, exportSource, fileSource, rechunk, transferError, type OfficeProvider, type Source} from './files'
   import type {Account, Context, Draft, DraftAttachment, Mailbox, Submission} from './types'
 
@@ -186,8 +186,8 @@
     let offset = 0
     try {
       for await (const chunk of rechunk(resolved.chunks(controller.signal), 2 * 1024 * 1024)) {
-        const result = await api.send<{received: number}>('PUT', `/draft/attachment?id=${created.id}&offset=${offset}`, {data: bytesToBase64(chunk)},
-          undefined, controller.signal)
+        const result = await patiently(() => api.send<{received: number}>('PUT', `/draft/attachment?id=${created.id}&offset=${offset}`, {data: bytesToBase64(chunk)},
+          undefined, controller.signal), controller.signal)
         offset += chunk.length
         uploads = uploads.map(u => u.id === created.id ? {...u, received: result.received, progress: result.received / Math.max(1, resolved.size)} : u)
       }

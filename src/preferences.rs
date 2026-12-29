@@ -112,6 +112,9 @@ fn stale(error: sqlx::Error) -> crate::Fault {
 
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    let size: Option<i64> = sqlx::query_scalar("SELECT octet_length(value::text)::int8 FROM preference WHERE organization=$1 AND actor=$2")
+        .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
+    let space = crate::content::answering(who.id, size.unwrap_or(0)).await?;
     // The document and the levels above it, as they were at one moment.
     let mut tx = settings::consistent(&app.db).await?;
     let row: Option<(i64, sqlx::types::Json<Preferences>)> = sqlx::query_as("SELECT revision, value FROM preference WHERE organization=$1 AND actor=$2")
@@ -119,7 +122,7 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let (revision, value) = row.map(|(r, v)| (r, v.0)).unwrap_or((0, Preferences::default()));
     let resolved = settings::notifications_in(&mut tx, &who.organization, value.notifications).await?;
     tx.commit().await?;
-    shown(revision, &value, resolved)
+    crate::content::answer(space, shown(revision, &value, resolved))
 }
 
 /// Replace the preferences document. Revision 0 creates it. `notifications` is stored as it is sent: true, false, or null

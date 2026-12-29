@@ -1,21 +1,30 @@
 //! Large values are read from and written to the database in parts. The database client holds a whole value several times
 //! over (in the arguments, in the connection's buffer, which it keeps, and as the value), and Mail has little memory.
 
-use std::{collections::BTreeMap, ops::Deref, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::BTreeMap, ops::Deref, pin::Pin, sync::{Arc, Mutex}, task::{Context, Poll}, time::Duration};
+use axum::{body::{Body, Bytes, HttpBody}, extract::Request, http::{Method, header}, middleware::Next, response::{IntoResponse, Response}};
+use http_body_util::BodyExt;
 use sqlx::PgConnection;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
-use crate::{Fault, UNAVAILABLE};
+use crate::{Fault, Reply, TOO_LARGE, UNAVAILABLE};
 
 const PART: usize = 1024 * 1024;
 
 /// What reading messages and putting them together may take of Mail's memory (256 MiB) at the same time, in KiB. Small messages
 /// have a part of their own, so that opening one doesn't wait for a large one that a slow server sends. What is on its way out
-/// has 64 MiB beside this (`send::Limits`), and the bounds of `html` keep two cleanings to a few MiB each.
+/// has 64 MiB beside this (`send::Limits`), and the bounds of `html` keep two cleanings to a few MiB each. The larger bodies
+/// of requests and answers have a part too.
+///
+/// Who has room in `EXCHANGE` may ask for room in the other two, never the other way round.
 static SMALL: Semaphore = Semaphore::const_new(SMALL_KIB);
 static LARGE: Semaphore = Semaphore::const_new(LARGE_KIB);
 const SMALL_KIB: usize = 32 * 1024;
 const LARGE_KIB: usize = 104 * 1024;
+static EXCHANGE: Semaphore = Semaphore::const_new(EXCHANGE_KIB);
+const EXCHANGE_KIB: usize = 28 * 1024;
+/// Two of this size leave room for an upload of another member. Longer answers have their room in the large part.
+const EXCHANGE_MOST: usize = 10 * 1024 * 1024;
 /// Up to this size a reservation counts as small.
 const SMALL_MOST: usize = 8 * 1024 * 1024;
 /// How long a request waits for its turn, within the 30 seconds that the Gateway waits for the answer, and longer than
@@ -47,9 +56,19 @@ impl Shares {
 /// most half of what there is for them.
 static SMALL_SHARES: Shares = Shares::new(2);
 static LARGE_SHARES: Shares = Shares::new(1);
+static EXCHANGE_SHARES: Shares = Shares::new(2);
 
 /// Memory that is reserved until this is dropped.
 pub struct Space { _permit: Option<SemaphorePermit<'static>>, _share: Option<Share> }
+
+impl Space {
+    /// Give back what is more than this.
+    fn keep(&mut self, bytes: usize) {
+        let Some(permit) = &mut self._permit else { return };
+        let more = permit.num_permits().saturating_sub(bytes.div_ceil(1024).max(1));
+        drop(permit.split(more));
+    }
+}
 
 fn part(bytes: usize) -> (&'static Semaphore, u32) {
     let (pool, most) = if bytes <= SMALL_MOST { (&SMALL, SMALL_KIB) } else { (&LARGE, LARGE_KIB) };
@@ -80,10 +99,127 @@ pub async fn reading(member: Uuid, size: usize) -> Result<Space, Fault> {
     }).await.map_err(|_| UNAVAILABLE)
 }
 
-/// A message with the memory that is reserved for it.
-pub struct Raw { bytes: Vec<u8>, _space: Space }
+/// Bodies up to this size are not counted: they never wait.
+pub const UNCOUNTED: usize = 64 * 1024;
+/// The largest body of any route, which is also the most that the Gateway passes on.
+const MOST: usize = 4 * 1024 * 1024;
+/// A request waits for its turn only shortly before its body is read, because its proof is valid for a few seconds only.
+const TURN: Duration = Duration::from_secs(2);
+/// How long an answer may be on its way.
+const SENDING: Duration = Duration::from_secs(60);
 
-impl Raw { pub fn new(bytes: Vec<u8>, space: Space) -> Raw { Raw { bytes, _space: space } } }
+async fn exchange(member: Uuid, bytes: usize, wait: Duration) -> Result<Space, Fault> {
+    let (pool, shares, most) = if bytes <= EXCHANGE_MOST { (&EXCHANGE, &EXCHANGE_SHARES, EXCHANGE_KIB) } else { (&LARGE, &LARGE_SHARES, LARGE_KIB) };
+    tokio::time::timeout(wait, async {
+        let share = shares.take(member).await;
+        Space { _permit: pool.acquire_many(bytes.div_ceil(1024).clamp(1, most) as u32).await.ok(), _share: Some(share) }
+    }).await.map_err(|_| UNAVAILABLE)
+}
+
+/// Room for an answer whose values take this many bytes in the database. They are held as they come from there, taken apart
+/// and as the answer. None for an ordinary one, which never waits. Not while holding a reservation of `reading`.
+pub async fn answering(member: Uuid, stored: i64) -> Result<Option<Space>, Fault> {
+    let stored = stored.max(0) as usize;
+    if stored <= UNCOUNTED { Ok(None) } else { exchange(member, 4 * stored, WAIT).await.map(Some) }
+}
+
+/// The room that an answer has, for `counted`.
+#[derive(Clone)]
+struct Room(Arc<Mutex<Option<Space>>>);
+
+/// Keep the room for an answer until it is sent.
+pub fn answer(space: Option<Space>, reply: Reply) -> Reply {
+    reply.map(|mut response| {
+        if space.is_some() { response.extensions_mut().insert(Room(Arc::new(Mutex::new(space)))); }
+        response
+    })
+}
+
+/// Around every route: the larger bodies of requests and answers count in Mail's memory. A request has its room before its
+/// body is read, and an answer until it is sent, because a client may read slowly.
+pub async fn counted(request: Request, next: Next) -> Response {
+    let length = match request.headers().get(header::CONTENT_LENGTH) {
+        Some(length) => length.to_str().ok().and_then(|length| length.parse().ok()).unwrap_or(usize::MAX),
+        None if request.body().is_end_stream() => 0,
+        None => MOST,
+    };
+    // Whose share it is. Authorization checks the same proof before anything is done or answered.
+    let member = crate::bearer(request.headers()).and_then(crate::claimed).map(|claims| claims.sub);
+    let reads = request.method() == Method::GET;
+    let mut space = None;
+    if length > UNCOUNTED {
+        if length > MOST { return TOO_LARGE.into_response() }
+        // The body, its values, and what goes to the database.
+        match match member { Ok(member) => exchange(member, length * 5 / 2, TURN).await, Err(fault) => Err(fault) } {
+            Ok(room) => space = Some(room),
+            Err(fault) => {
+                // Take the body from the connection and drop it: a client that is still sending would not see the answer.
+                let mut body = request.into_body();
+                let _ = tokio::time::timeout(TURN, async { while let Some(Ok(_)) = body.frame().await {} }).await;
+                return fault.into_response();
+            }
+        }
+    }
+    let mut response = next.run(request).await;
+    let size = response.body().size_hint().exact().unwrap_or(u64::MAX) as usize;
+    if size <= UNCOUNTED { return response }
+    let own = response.extensions_mut().remove::<Room>().and_then(|room| room.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
+    space = match (own, space, member) {
+        (Some(own), _, _) => Some(own),
+        (None, Some(space), _) => Some(space),
+        // What was changed is changed: only the answer to a question can be refused.
+        (None, None, Ok(member)) => match exchange(member, size, WAIT).await { Err(fault) if reads => return fault.into_response(), space => space.ok() },
+        _ => None,
+    };
+    let (head, body) = response.into_parts();
+    // Every answer is in one piece already.
+    let Ok(body) = body.collect().await else { return UNAVAILABLE.into_response() };
+    Response::from_parts(head, Body::new(sent(body.to_bytes(), space, SENDING)))
+}
+
+/// An answer that is sent in small copies, so that all of it can be dropped, with its room, when the client takes too long.
+struct Sent { rest: Arc<Mutex<Option<(Bytes, Option<Space>)>>>, left: usize, timer: tokio::task::AbortHandle }
+
+fn sent(bytes: Bytes, mut space: Option<Space>, time: Duration) -> Sent {
+    if let Some(space) = &mut space { space.keep(bytes.len()) }
+    let left = bytes.len();
+    let rest = Arc::new(Mutex::new(Some((bytes, space))));
+    let late = rest.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(time).await;
+        late.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    }).abort_handle();
+    Sent { rest, left, timer }
+}
+
+impl HttpBody for Sent {
+    type Data = Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        if self.left == 0 { return Poll::Ready(None) }
+        let part = {
+            let mut rest = self.rest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some((bytes, _)) = rest.as_mut() else { return Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into()))) };
+            let part = bytes.split_to(bytes.len().min(UNCOUNTED));
+            Bytes::copy_from_slice(&part)
+        };
+        self.left -= part.len();
+        Poll::Ready(Some(Ok(hyper::body::Frame::data(part))))
+    }
+    fn is_end_stream(&self) -> bool { self.left == 0 }
+    fn size_hint(&self) -> hyper::body::SizeHint { hyper::body::SizeHint::with_exact(self.left as u64) }
+}
+
+impl Drop for Sent { fn drop(&mut self) { self.timer.abort() } }
+
+/// A message with the memory that is reserved for it.
+pub struct Raw { bytes: Vec<u8>, space: Space }
+
+impl Raw {
+    pub fn new(bytes: Vec<u8>, space: Space) -> Raw { Raw { bytes, space } }
+    /// The message is not needed any more, and its room is for the answer.
+    pub fn done(self) -> Space { self.space }
+}
 impl Deref for Raw { type Target = [u8]; fn deref(&self) -> &[u8] { &self.bytes } }
 
 /// Read a stored value: `raw` or `copy` of a submission, `data` of a draft attachment, or `raw` of a message. None when there
@@ -153,5 +289,79 @@ mod tests {
         assert!(soon(other, largest).await.is_ok());
         drop(both);
         assert!(soon(one, large).await.is_ok() && soon(one, 1).await.is_ok());
+    }
+
+    fn bearer(member: Uuid) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        format!("Bearer x.{}.x", URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": member, "organization_id": "one"}).to_string()))
+    }
+
+    fn head(member: Uuid, body: usize) -> String { format!("POST / HTTP/1.1\r\nhost: mail\r\nauthorization: {}\r\ncontent-length: {body}\r\n\r\n", bearer(member)) }
+
+    /// One request on a connection of its own.
+    async fn ask(to: std::net::SocketAddr, member: Uuid, method: Method, body: usize) -> hyper::Response<hyper::body::Incoming> {
+        let request = Request::builder().method(method).uri("/").header("host", "mail").header("authorization", bearer(member))
+            .body(http_body_util::Full::new(Bytes::from(vec![b'x'; body]))).unwrap();
+        let stream = tokio::net::TcpStream::connect(to).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(connection);
+        sender.send_request(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn larger_bodies_and_answers_have_room_and_small_ones_never_wait() {
+        const ANSWER: usize = EXCHANGE_MOST;
+        let free = || EXCHANGE.available_permits();
+        let given_back = async |kib: usize| {
+            for _ in 0..200 { if free() == kib { return true } tokio::time::sleep(Duration::from_millis(10)).await }
+            false
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let noted = seen.clone();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "x".repeat(ANSWER) }).post(async move |body: Bytes| {
+            noted.lock().unwrap().push(EXCHANGE.available_permits());
+            body.len().to_string()
+        })).layer(axum::extract::DefaultBodyLimit::max(MOST)).layer(axum::middleware::from_fn(counted));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let ask = |member, method, body| ask(to, member, method, body);
+        let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+
+        // A body has room while it is read, a small one takes none.
+        assert_eq!(ask(one, Method::POST, 2 * 1024 * 1024).await.status(), 200);
+        assert_eq!(ask(one, Method::POST, 100).await.status(), 200);
+        assert_eq!(*seen.lock().unwrap(), [EXCHANGE_KIB - 5 * 1024, EXCHANGE_KIB]);
+        assert!(given_back(EXCHANGE_KIB).await);
+
+        // An answer has room until it is sent or dropped, and one member has two at most: a third request with a body is refused
+        // without waiting long, one with a small body is answered, and so is another member.
+        let (first, second) = (ask(one, Method::GET, 0).await, ask(one, Method::GET, 0).await);
+        assert_eq!(free(), EXCHANGE_KIB - 2 * ANSWER / 1024);
+        let refused = ask(one, Method::POST, 100_000).await;
+        assert_eq!((refused.status().as_u16(), refused.headers().contains_key("retry-after")), (503, true));
+        // A client that sends all of a large body before it reads anything gets that answer too.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(to).await.unwrap();
+            stream.write_all(head(one, MOST).as_bytes()).await.unwrap();
+            stream.write_all(&vec![b'x'; MOST]).await.unwrap();
+            let mut answer = [0; 12];
+            stream.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"HTTP/1.1 503");
+        }
+        assert_eq!(ask(one, Method::POST, 100).await.status(), 200);
+        assert_eq!(ask(other, Method::POST, 2_800_000).await.status(), 200);
+        assert_eq!(first.headers()["content-length"], ANSWER.to_string());
+        assert_eq!(first.into_body().collect().await.unwrap().to_bytes().len(), ANSWER);
+        drop(second);
+        assert!(given_back(EXCHANGE_KIB).await);
+        assert_eq!(ask(one, Method::POST, 100_000).await.status(), 200);
+
+        // One that is not read is dropped after its time, also while the client does nothing.
+        let mut slow = sent(Bytes::from(vec![0; ANSWER]), Some(exchange(one, ANSWER, WAIT).await.unwrap()), Duration::from_millis(50));
+        assert_eq!(slow.frame().await.unwrap().unwrap().into_data().unwrap().len(), UNCOUNTED);
+        assert!(given_back(EXCHANGE_KIB).await);
+        assert!(slow.frame().await.unwrap().is_err());
     }
 }

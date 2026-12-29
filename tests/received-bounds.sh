@@ -27,13 +27,16 @@ peak() {
     path=$(find /sys/fs/cgroup -type d -name "*$id*" 2>/dev/null | head -1)
     echo $(($(cat "$path/memory.peak") / 1048576))
 }
-for kind in one many while_sending; do
-    # Restarted, so that the peak is that of the reading.
-    [ "$kind" != while_sending ] || run_phase largest
+received members
+run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-members
+received mixed_prepare
+for kind in read_one read_many mixed; do
+    # Restarted, so that the peak is that of this phase.
+    [ "$kind" != mixed ] || run_phase largest
     docker restart "$project-mail" >/dev/null
-    received "read_$kind"
-    [ "$kind" != while_sending ] || run_phase largest_due
-    echo "MEASURE Mail's peak memory while large messages were read ($kind): $(peak) MiB of 256"
+    received "$kind"
+    [ "$kind" != mixed ] || run_phase largest_due
+    echo "MEASURE Mail's peak memory ($kind): $(peak) MiB of 256"
 done
 [ "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$project-mail")" = 'false 0 true' ] || { echo 'FAIL Mail ran out of memory'; exit 1; }
-echo 'PASS eight readers of messages of almost 50 MiB at the same time are answered, also while eight of the largest messages are sent, within the memory of Mail'
+echo 'PASS eight readers of messages of almost 50 MiB at the same time are answered, and ten members with uploads, long lists and large messages while eight of the largest messages are sent, within the memory of Mail'

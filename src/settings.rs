@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use crate::{ACTION, Actor, App, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, ok};
+use crate::{ACTION, Actor, App, DENIED, Fault, INVALID, Reply, UNAVAILABLE, actor, audit, blocking, body, content::{Space, answer, answering}, ok};
 use crate::preferences::{self, Own};
 
 /// The ID of the blocked senders. A settings declaration must give it the levels server, organization and personal, the
@@ -136,12 +136,32 @@ pub async fn consistent(db: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, 
     Ok(tx)
 }
 
+/// Room for the lists of the levels that an answer can have: the member's own, the organization's and the server's.
+async fn room(app: &App, who: &Actor, member: Uuid) -> Result<Option<Space>, Fault> {
+    // Beside its text each entry takes some memory of its own.
+    let size = sqlx::query_scalar("SELECT coalesce(sum(size),0)::int8 FROM (
+            SELECT octet_length(entry) + 50 AS size FROM personal_blocked_sender WHERE organization=$1 AND actor=$2
+            UNION ALL SELECT octet_length(entry) + 50 FROM level_entry WHERE (level='server' AND organization='') OR (level='organization' AND organization=$1)) e")
+        .bind(&who.organization).bind(member).fetch_one(&app.db).await?;
+    answering(who.id, size).await
+}
+
+/// The same for a write, whose answer has the lists too. The body of a larger one has room for both.
+async fn room_to_write(app: &App, who: &Actor, bytes: &[u8]) -> Result<Option<Space>, Fault> {
+    if bytes.len() > crate::content::UNCOUNTED { return Ok(None) }
+    room(app, who, who.id).await
+}
+
+/// More values than any list and all settings need would take far more memory than their text.
+fn plausible(bytes: &[u8]) -> bool { bytes.iter().filter(|byte| **byte == b',').count() <= 10 * MAX_ENTRIES }
+
 pub async fn personal(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    let space = room(&app, &who, who.id).await?;
     let mut tx = consistent(&app.db).await?;
     let stored = personal_snapshot(&mut tx, &who.organization, who.id).await?;
     tx.commit().await?;
-    ok(stored)
+    answer(space, ok(stored))
 }
 
 #[derive(Deserialize)]
@@ -154,6 +174,8 @@ pub struct Write { revision: i64, request_id: String, values: Map<String, Value>
 /// clearing one: the stored choice stays as it is for the time after the lock.
 pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
+    if !plausible(&bytes) { return Err(INVALID) }
+    let space = room_to_write(&app, &who, &bytes).await?;
     let input: Write = body(&headers, &bytes)?;
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     // A personal write never needs a confirmation: only a higher level's conflicting limit does.
@@ -183,7 +205,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
         WHERE organization=$1 AND actor=$2 AND route=$3 AND request_id=$4")
         .bind(&who.organization).bind(who.id).bind(PERSONAL).bind(id).fetch_optional(&mut *tx).await?;
     if let Some((stored, response)) = replay {
-        return if stored == digest { ok(response.0) } else { conflict("REQUEST_ID_REUSED") };
+        return if stored == digest { answer(space, ok(response.0)) } else { conflict("REQUEST_ID_REUSED") };
     }
     // A stale write changes nothing: the transaction is dropped.
     if input.revision != current { return conflict("STALE_REVISION") }
@@ -224,16 +246,17 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     // Content-free, like the rest of Mail's audit: neither the entries nor their number.
     audit(&mut *tx, &who, "settings.personal.update", None, "success").await?;
     tx.commit().await?;
-    ok(response)
+    answer(space, ok(response))
 }
 
 /// The member's own effective settings: every level combined by the SDK's rules, each value with the level it comes from.
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    let space = room(&app, &who, who.id).await?;
     let mut tx = consistent(&app.db).await?;
     let (server, organization, member) = levels(&mut tx, &who.organization, who.id, &who.groups).await?;
     tx.commit().await?;
-    ok(json!({"values": resolve(&server, &organization, &member)}))
+    answer(space, ok(json!({"values": resolve(&server, &organization, &member)})))
 }
 
 /// The actor of a request that needs one of the platform's settings permissions: managing the server's or the
@@ -379,13 +402,14 @@ fn with_inherited(organization: &Stored, server: &Stored) -> Value {
 
 async fn read_upper(app: &App, headers: &HeaderMap, level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
+    let space = room(app, &who, who.id).await?;
     let asked = level == Upper::Organization && headers.get(INHERITED).is_some_and(|value| value == "server");
     // One view of both levels: the values shown together were in effect together.
     let mut tx = consistent(&app.db).await?;
     let current = stored(&mut tx, level, level.scope(&who), "").await?;
     let server = if asked { Some(stored(&mut tx, Upper::Server, "", "").await?) } else { None };
     tx.commit().await?;
-    ok(server.map_or_else(|| current.snapshot(), |server| with_inherited(&current, &server)))
+    answer(space, ok(server.map_or_else(|| current.snapshot(), |server| with_inherited(&current, &server))))
 }
 
 pub async fn server(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply { read_upper(&app, &headers, Upper::Server).await }
@@ -411,6 +435,8 @@ async fn save_list(db: &mut sqlx::PgConnection, level: Upper, scope: &str, list:
 /// from the verified delegation, never from the request.
 async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper) -> Reply {
     let who = permitted(app, headers, level.permission(), None).await?;
+    if !plausible(bytes) { return Err(INVALID) }
+    let space = room_to_write(app, &who, bytes).await?;
     let input: Write = body(headers, bytes)?;
     let id = request_id(&input.request_id).ok_or(INVALID)?;
     if !(0..=MAX_REVISION).contains(&input.revision) || input.values.is_empty() { return Err(INVALID) }
@@ -442,7 +468,7 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
         WHERE organization=$1 AND actor=$2 AND route=$3 AND request_id=$4")
         .bind(scope).bind(who.id).bind(level.name()).bind(id).fetch_optional(&mut *tx).await?;
     if let Some((stored, response)) = replay {
-        return if stored == digest { ok(response.0) } else { conflict("REQUEST_ID_REUSED") };
+        return if stored == digest { answer(space, ok(response.0)) } else { conflict("REQUEST_ID_REUSED") };
     }
     // A stale or refused write changes nothing: the transaction is dropped.
     if input.revision != current.revision { return conflict("STALE_REVISION") }
@@ -511,7 +537,7 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
     // Content-free: who changed which level, never a value.
     audit(&mut *tx, &who, level.audited(), None, "success").await?;
     tx.commit().await?;
-    ok(response)
+    answer(space, ok(response))
 }
 
 /// What a member has chosen, for the settings that have levels above, and whether the private settings are set.
@@ -700,6 +726,7 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
             None => (Vec::new(), None),
         }
     };
+    let space = room(&app, &who, member).await?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
     // What Authorization allowed is about one account and one set of groups, as they were when it was asked. It counts
@@ -718,7 +745,7 @@ pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(mem
     let (server, organization, target) = levels(&mut tx, &who.organization, member, &groups).await?;
     audit(&mut *tx, &who, DIAGNOSED, Some(member), "success").await?;
     tx.commit().await?;
-    ok(json!({"values": diagnosed(&server, &organization, &target)}))
+    answer(space, ok(json!({"values": diagnosed(&server, &organization, &target)})))
 }
 
 /// The body of a diagnostic test (settings v1, "Diagnostic tests").

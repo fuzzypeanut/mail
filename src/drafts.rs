@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor, body, if_match, messages, mime::{self, Mailbox}, ok};
+use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor, body, content::{answer, answering}, if_match, messages, mime::{self, Mailbox}, ok};
 
 pub const ATTACHMENT_LIMIT: i64 = 20 * 1024 * 1024;
 pub const MESSAGE_LIMIT: i64 = 25 * 1024 * 1024;
@@ -94,11 +94,14 @@ async fn draft_json(app: &App, draft: &Draft) -> Result<Value, Fault> {
 
 pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    let size = sqlx::query_scalar("SELECT coalesce(sum(size),0)::int8 FROM (SELECT octet_length(to_addresses::text) AS size FROM draft
+        WHERE organization=$1 AND actor=$2 AND state='editing' ORDER BY updated_at DESC LIMIT 200) d").bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
+    let space = answering(who.id, size).await?;
     let rows = sqlx::query("SELECT id, account_id, revision, subject, to_addresses, updated_at, state FROM draft
         WHERE organization=$1 AND actor=$2 AND state='editing' ORDER BY updated_at DESC LIMIT 200")
         .bind(&who.organization).bind(who.id).fetch_all(&app.db).await?;
-    ok(json!({"items": rows.iter().map(|r| json!({"id": r.get::<Uuid,_>(0), "accountId": r.get::<Uuid,_>(1), "revision": r.get::<i64,_>(2),
-        "subject": r.get::<String,_>(3), "to": r.get::<Value,_>(4), "updatedAt": r.get::<chrono::DateTime<chrono::Utc>,_>(5)})).collect::<Vec<_>>()}))
+    answer(space, ok(json!({"items": rows.iter().map(|r| json!({"id": r.get::<Uuid,_>(0), "accountId": r.get::<Uuid,_>(1), "revision": r.get::<i64,_>(2),
+        "subject": r.get::<String,_>(3), "to": r.get::<Value,_>(4), "updatedAt": r.get::<chrono::DateTime<chrono::Utc>,_>(5)})).collect::<Vec<_>>()})))
 }
 
 #[derive(Deserialize)]
@@ -107,9 +110,13 @@ pub struct Target { id: Uuid }
 
 pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
+    let size: Option<i64> = sqlx::query_scalar("SELECT octet_length(html)::int8 + octet_length(to_addresses::text) + octet_length(cc_addresses::text)
+        + octet_length(bcc_addresses::text) FROM draft WHERE id=$1 AND organization=$2 AND actor=$3").bind(target.id).bind(&who.organization).bind(who.id)
+        .fetch_optional(&app.db).await?;
+    let space = answering(who.id, size.ok_or(MISSING)?).await?;
     let draft = owned(&app.db, &who, target.id, false).await?;
     let value = draft_json(&app, &draft).await?;
-    Ok(([(header::ETAG, format!("\"{}\"", draft.revision))], Json(value)).into_response())
+    answer(space, Ok(([(header::ETAG, format!("\"{}\"", draft.revision))], Json(value)).into_response()))
 }
 
 #[derive(Deserialize)]
@@ -143,7 +150,8 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let mut fields = request.fields.unwrap_or_default().validate(who.id).await?;
     let mut in_reply_to = None;
     let mut refs: Vec<String> = Vec::new();
-    let mut copy_from: Option<crate::content::Raw> = None;
+    // The message, and later its room for the answer, which has its content too.
+    let mut held: Option<crate::content::Raw> = None;
     let mode = request.mode.as_deref();
     if let Some(source) = request.source {
         let (_, raw) = messages::raw(&app, &who, source).await?;
@@ -182,11 +190,11 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
                 let to = view.to.iter().map(person).collect::<Vec<_>>().join(", ");
                 fields.html = format!("<p></p><p>---------- Forwarded message ----------<br>From: {}<br>Date: {date}<br>Subject: {}<br>To: {to}</p>{}",
                     person(&summary.from), escape(&summary.subject), quoted);
-                copy_from = Some(raw);
             }
             _ => return Err(INVALID),
         }
         fields = fields.validate(who.id).await?;
+        held = Some(raw);
     } else if mode.is_some() {
         return Err(INVALID);
     }
@@ -198,9 +206,9 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
         .bind(sqlx::types::Json(&fields.to)).bind(sqlx::types::Json(&fields.cc)).bind(sqlx::types::Json(&fields.bcc))
         .bind(&fields.subject).bind(&fields.html).bind(&in_reply_to).bind(&refs).bind(request.source).bind(mode)
         .execute(&mut *tx).await?;
-    if let Some(raw) = copy_from {
+    if let Some(raw) = held.as_ref().filter(|_| mode == Some("forward")) {
         // Forwarding includes the original attachments within the outgoing size limits.
-        let message = mime::parse(&raw).ok_or(INVALID)?;
+        let message = mime::parse(raw).ok_or(INVALID)?;
         let mut total = 0i64;
         for info in mime::attachments(&message) {
             if let Some((info, bytes)) = mime::attachment_bytes(&message, info.index) {
@@ -216,7 +224,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     }
     tx.commit().await?;
     let draft = owned(&app.db, &who, id, false).await?;
-    Ok((StatusCode::CREATED, Json(draft_json(&app, &draft).await?)).into_response())
+    answer(held.map(|raw| raw.done()), Ok((StatusCode::CREATED, Json(draft_json(&app, &draft).await?)).into_response()))
 }
 
 /// Autosave. The If-Match revision must equal the stored revision.
