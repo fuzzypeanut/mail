@@ -17,9 +17,10 @@ static LARGE: Semaphore = Semaphore::const_new(LARGE_KIB);
 const SMALL_KIB: usize = 32 * 1024;
 const LARGE_KIB: usize = 104 * 1024;
 /// Up to this size a reservation counts as small.
-const SMALL_MOST: usize = 16 * 1024 * 1024;
-/// How long a request waits for its turn, within the 30 seconds that the Gateway waits for the answer.
-const WAIT: Duration = Duration::from_secs(20);
+const SMALL_MOST: usize = 8 * 1024 * 1024;
+/// How long a request waits for its turn, within the 30 seconds that the Gateway waits for the answer, and longer than
+/// anybody may take for a download (`messages::DOWNLOAD`).
+const WAIT: Duration = Duration::from_secs(25);
 
 /// What one member may have of something that all members share, so that nobody can keep the others from it.
 pub struct Shares { each: usize, members: Mutex<BTreeMap<Uuid, Arc<Semaphore>>> }
@@ -42,7 +43,8 @@ impl Shares {
     }
 }
 
-/// Of the reservations of requests, one member has at most two small ones and one large one at a time.
+/// Of the reservations of requests, one member has at most two small ones and one large one at a time. Two small ones are at
+/// most half of what there is for them.
 static SMALL_SHARES: Shares = Shares::new(2);
 static LARGE_SHARES: Shares = Shares::new(1);
 
@@ -144,6 +146,12 @@ mod tests {
         assert!(soon(one, 1).await.is_err(), "a third small one of the same member");
         assert!(soon(other, 1).await.is_ok());
         drop((held, small));
+        // Two of the largest small ones leave room for another member too.
+        let largest = (SMALL_MOST - 64 * 1024) / 2;
+        let both = (soon(one, largest).await.unwrap(), soon(one, largest).await.unwrap());
+        assert_eq!(LARGE.available_permits(), LARGE_KIB, "they count as small");
+        assert!(soon(other, largest).await.is_ok());
+        drop(both);
         assert!(soon(one, large).await.is_ok() && soon(one, 1).await.is_ok());
     }
 }

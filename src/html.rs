@@ -138,7 +138,8 @@ impl TreeSink for Sink {
     }
     fn remove_from_parent(&self, target: &Rc<Node>) { leave(target) }
     fn reparent_children(&self, from: &Rc<Node>, to: &Rc<Node>) {
-        // Which nodes these are is not kept, so their depth stays too small by one for each time.
+        // Which nodes these are is not kept, so the depth of what is in them can be too small afterwards. How often this
+        // may happen is bounded.
         let children = from.children.replace(0);
         add(&to.children, children);
         add(&self.counts.moved, children.max(1));

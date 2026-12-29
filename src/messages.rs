@@ -11,8 +11,8 @@ use crate::{access::{self, Level}, App, Actor, Fault, Reply, INVALID, MISSING, T
 
 const PAGE: i64 = 100;
 pub const CHUNK: usize = 2 * 1024 * 1024;
-/// How long the download of one message may take in all. The Gateway waits for an answer no longer than that.
-const DOWNLOAD: Duration = Duration::from_secs(30);
+/// How long the download of one message may take in all: less than others wait for the memory that it needs.
+const DOWNLOAD: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -260,7 +260,7 @@ async fn digests(app: &App, member: Uuid, ids: &[Uuid]) -> Result<BTreeMap<Uuid,
                 let Ok(Ok(space)) = tokio::time::timeout_at(until, content::reading(member, size as usize)).await else { continue };
                 let Some(raw) = content::read(&mut *app.db.acquire().await?, "message_body", "raw", id).await? else { continue };
                 let raw = Raw::new(raw, space);
-                let Ok(digest) = crate::html::apart(member, move || mime::digest(&raw)).await else { continue };
+                let Ok(Ok(digest)) = tokio::time::timeout_at(until, crate::html::apart(member, move || mime::digest(&raw))).await else { continue };
                 let mut kept = DIGESTS.lock().map_err(|_| crate::UNAVAILABLE)?;
                 if kept.len() >= 50_000 { kept.clear() }
                 kept.insert(id, digest);
