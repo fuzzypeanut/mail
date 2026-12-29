@@ -482,7 +482,7 @@ settle() { # until the transport holds no message, for at most 120 seconds
   for i in $(seq 240); do
     left=$(queued | grep -c . || true)
     [ "$left" = 0 ] && return 0
-    [ $((i % 30)) = 1 ] && { kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; }
+    [ $((i % 30)) = 1 ] && { kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA >/dev/null 2>&1 || true; }
     sleep 0.5
   done
   fail "the transport on K3s still holds $left messages"
