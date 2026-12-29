@@ -313,21 +313,29 @@ const JOB: &str = "id,claim,organization,actor,account_id,draft_id,envelope_from
 /// owner has been denied Mail for more than a day since the message was due, it does not go out late without a question:
 /// the member decides whether to send it once access has returned (PRD 0098, D-6).
 async fn refuse(app: &App) -> Result<(), sqlx::Error> {
-    let paused = "EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor IN (s.actor, account.actor)
-        AND d.denied_at IS NOT NULL AND greatest(d.denied_at, s.not_before) < clock_timestamp() - interval '24 hours')";
-    fail(app, &format!("NOT {}", sendable()), access::SEND_NOT_PERMITTED.1).await?;
-    fail(app, paused, "ACCESS_PAUSED").await
+    fail(app, &format!("NOT {}", sendable()), access::SEND_NOT_PERMITTED.1, None).await?;
+    refuse_late(app, None).await
 }
 
-/// Fail due submissions `s` on `account` that meet a condition, with their drafts reopened.
-async fn fail(app: &App, condition: &str, code: &str) -> Result<(), sqlx::Error> {
+/// Fail all messages that waited for more than a day without access, or those that some members of an organization sent or
+/// that go out from their mailboxes. The denial must still be recorded: it is what tells them from messages that are due.
+pub async fn refuse_late(app: &App, of: Option<(&str, &[Uuid])>) -> Result<(), sqlx::Error> {
+    let paused = "EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor IN (s.actor, account.actor)
+        AND d.denied_at IS NOT NULL AND greatest(d.denied_at, s.not_before) < clock_timestamp() - interval '24 hours')";
+    while fail(app, paused, "ACCESS_PAUSED", of).await? > 0 {}
+    Ok(())
+}
+
+/// Fail up to 50 due submissions `s` on `account` that meet a condition, with their drafts reopened, and say how many.
+async fn fail(app: &App, condition: &str, code: &str, of: Option<(&str, &[Uuid])>) -> Result<usize, sqlx::Error> {
     let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', claim=gen_random_uuid(), lease_until=clock_timestamp()+interval '1 minute'
         WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
             WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {condition}
+              AND ($1::text IS NULL OR (s.organization=$1 AND (s.actor=ANY($2) OR account.actor=ANY($2))))
             ORDER BY s.not_before LIMIT 50 FOR UPDATE OF s SKIP LOCKED)
-        RETURNING {JOB}")).fetch_all(&app.db).await?;
-    for job in jobs { settle(app, &job, "failed", Some(code), None).await?; }
-    Ok(())
+        RETURNING {JOB}")).bind(of.map(|(organization, _)| organization)).bind(of.map(|(_, actors)| actors)).fetch_all(&app.db).await?;
+    for job in &jobs { settle(app, job, "failed", Some(code), None).await?; }
+    Ok(jobs.len())
 }
 
 /// Recover expired claims and claim up to `free` due submissions.
@@ -517,7 +525,8 @@ pub async fn restart_reconciliation(db: impl sqlx::PgExecutor<'_>, account: Uuid
 ///
 /// The search has its own clock (`reconcile_*`), apart from `updated_at`, and always ends: a copy not found by a lookup
 /// after the window is missing, connection failures back off and end after a week, and refused credentials pause the
-/// account's searches until they are renewed.
+/// account's searches until they are renewed. While the owner may not use Mail nobody searches, and the clock starts anew
+/// when access returns (`background::returned`).
 async fn reconcile(app: &App) -> anyhow::Result<()> {
     let members = background::admit(app, "SELECT a.organization, a.actor, s.reconcile_next AS at FROM submission s JOIN account a ON a.id=s.account_id
         WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended') AND s.reconcile_next <= clock_timestamp()

@@ -62,6 +62,7 @@ pub struct App {
     principal: String,
     readiness: Arc<Ed25519KeyPair>,
     access: background::Platform,
+    paused: background::Paused,
     pub policy: net::Policy,
     pub sealer: secret::Sealer,
     pub sync_slots: Arc<tokio::sync::Semaphore>,
@@ -161,11 +162,19 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
         Ok(true) => {
             let mut who = Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() };
             who.groups = groups::current(app, &who, &resource, token).await?;
-            // Background work on behalf of this actor relies on recent authorization evidence.
-            sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
-                ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at, denied_at=NULL
-                WHERE actor_access.authorized_at < clock_timestamp() - interval '1 minute' OR actor_access.denied_at IS NOT NULL")
-                .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+            // Background work on behalf of this actor relies on recent authorization evidence, renewed once a minute.
+            let known: Option<(bool, bool)> = sqlx::query_as("SELECT denied_at IS NOT NULL OR authorized_at <= clock_timestamp() - interval '30 days',
+                    authorized_at < clock_timestamp() - interval '1 minute' FROM actor_access WHERE organization=$1 AND actor=$2")
+                .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
+            if let Some((true, _)) = known {
+                // The member's own request goes on in any case. Until this succeeds, the background work waits.
+                if let Err(error) = background::returned(app, &who.organization, &[who.id], 0.0).await { eprintln!("mail background access: access that returned was not recorded: {error}") }
+            }
+            if known.is_none_or(|(returned, old)| returned || old) {
+                sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
+                    ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at")
+                    .bind(&who.organization).bind(who.id).execute(&app.db).await?;
+            }
             Ok(who)
         }
         Ok(false) => {
@@ -212,7 +221,8 @@ pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -
 
 /// Ready while the database answers. Paused background work is reported, but does not make Mail unhealthy.
 async fn health(State(app): State<Arc<App>>) -> Result<Json<Value>, Fault> {
-    Ok(Json(json!({"background": background::state(&app).await?})))
+    sqlx::query("SELECT id FROM account LIMIT 0").execute(&app.db).await?;
+    Ok(Json(json!({"background": background::state(&app).await})))
 }
 
 #[derive(Deserialize)]
@@ -347,7 +357,7 @@ async fn main() -> Result<()> {
     let readiness_key = Arc::new(readiness_key);
     let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, policy, sealer,
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), policy, sealer,
         sync_slots: Arc::new(tokio::sync::Semaphore::new(4)), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
     sync::spawn(app.clone());

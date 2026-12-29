@@ -58,6 +58,7 @@ pub fn spawn(app: Arc<App>) {
     tokio::spawn(async move {
         let mut housekeeping = tokio::time::Instant::now();
         let mut report = background::Report::default();
+        if let Err(error) = report.write(&app).await { eprintln!("mail background access: {error}") }
         loop {
             // Listen before looking for work. A wake that arrives while this pass is still looking (a request for a
             // synchronization, or one that has just ended with more to do) is then kept for the wait below. A listener

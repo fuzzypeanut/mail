@@ -1824,12 +1824,16 @@ def background_sends():
     for n in range(30):
         access_sends(f"Access {sys.argv[2]} {n:02d}", later=True)
 
-# Members with access who have older work than Alice (200, so that they fill more than one question to the platform).
-CROWD = [str(uuid5(NAMESPACE_DNS, f"crowd{n:03d}.example.test")) for n in range(200)]
+# Members with access who have older work than Alice (320, so that they fill four questions to the platform).
+CROWD = [str(uuid5(NAMESPACE_DNS, f"crowd{n:03d}.example.test")) for n in range(320)]
 
-def background_crowd():
+def background_crowd(**more):
     write("policy-access-crowd", policy("org-first", [alice_actor, other_actor, *CROWD]))
-    background_account_withdraw({alice_actor: "Alice Example", other_actor: "Olivia Other", **{who: "Crowd" for who in CROWD}})
+    background_account_withdraw({alice_actor: "Alice Example", other_actor: "Olivia Other", **{who: "Crowd" for who in CROWD}, **more})
+
+def background_crowd_slow():
+    """Four questions then take longer than the four seconds for which an answer is valid."""
+    background_crowd(delaySeconds=1.5)
 
 def background_crowd_ids():
     print("{" + ",".join(CROWD) + "}")
@@ -1841,6 +1845,15 @@ def background_healthy():
 
 def background_health():
     """Health answers at once while the platform does not."""
+    background, slowest = health_answers()
+    assert background["unansweredChecks"] > 0 and slowest < 1, (background, slowest)
+
+def background_health_locked():
+    """Nor does it count mailboxes when it is asked: the runner has locked the table that the count needs."""
+    background, slowest = health_answers()
+    assert isinstance(background["pausedMembers"], int) and slowest < 1, (background, slowest)
+
+def health_answers():
     tls = ssl.create_default_context(cafile=root / "ca.crt")
     tls.load_cert_chain(root / "tls.crt", root / "tls.key")
     slowest = 0
@@ -1850,7 +1863,7 @@ def background_health():
             background = json.loads(answer.read())["background"]
         slowest = max(slowest, time.time() - started)
         time.sleep(.1)
-    assert background["unansweredChecks"] > 0 and slowest < 1, (background, slowest)
+    return background, slowest
 
 def background_late():
     for subject in ("Access late", "Access almost"):
@@ -1863,6 +1876,11 @@ def background_late_choice():
     api("POST", "/submission/retry", {}, params={"id": late["id"]})
     wait_submission(late["id"], {"relayed"})
     assert len(received("bob", "Access late")) == len(received("bob", "Access almost")) == 1
+
+def background_late_many():
+    """Mail has just started, and this may be the first that it hears of the member since access returned."""
+    wait(ready, "Mail")
+    api("GET", "/accounts")
 
 def background_last():
     """When the relay last received a message body from the sending mailbox."""
@@ -4735,7 +4753,8 @@ phases = dict(answering=answering, harness=harness, levels_lookup_unreadable=lev
               background_policies=background_policies, background_setup=background_setup, background_sends=background_sends, background_last=background_last,
               background_stall=background_stall, background_cut=background_cut, background_hosted=background_hosted,
               background_hosted_received=background_hosted_received, background_crowd=background_crowd, background_crowd_ids=background_crowd_ids, background_healthy=background_healthy,
-              background_health=background_health, background_late=background_late, background_late_choice=background_late_choice,
+              background_health=background_health, background_health_locked=background_health_locked, background_crowd_slow=background_crowd_slow,
+              background_late_many=background_late_many, background_late=background_late, background_late_choice=background_late_choice,
               background_received=background_received, background_held=background_held, background_not_sent=background_not_sent, background_resume=background_resume,
               background_account_withdraw=background_account_withdraw, background_account_restore=background_account_restore, background_remove=background_remove,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,

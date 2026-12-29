@@ -58,6 +58,10 @@ impl Platform {
     }
 }
 
+/// How many members one question to the platform names, at most. The SDK would divide a longer list itself, but gives its
+/// answers only with the last of them, when the first are too old to be used.
+const QUESTION: usize = 100;
+
 /// Members by organization and account: two SQL arrays of the same length.
 #[derive(Default)]
 pub struct Members { pub organizations: Vec<String>, pub actors: Vec<Uuid> }
@@ -70,8 +74,10 @@ pub fn among(organization: &str, actor: &str, first: usize) -> String {
 /// The members with due work who may use Mail now. `due` selects organization, actor and the time at which their work is
 /// due. A denied member is asked about again once a minute, by one replica or another.
 ///
-/// Everybody with due work is asked about, in batches. Whose work is next is the claim's decision, with its own order and
-/// limits: a choice made here would keep the members it left out from ever being considered.
+/// Everybody with due work is asked about, one question after the other, whoever has waited longest first. Each answer is
+/// used when it arrives, so a slow platform delays the pass but keeps nobody out of it. It may be older when the work is
+/// claimed: `during` and `allowed` ask again before anything is done. Whose work is next is the claim's decision, with its
+/// own order and limits: a choice made here would keep the members it left out from ever being considered.
 pub async fn admit(app: &App, due: &str) -> Result<Members, sqlx::Error> {
     let candidates: Vec<(String, Uuid)> = sqlx::query_as(&format!("SELECT x.organization, x.actor FROM actor_access x
         JOIN (SELECT organization, actor, min(at) AS at FROM ({due}) work GROUP BY organization, actor) work USING (organization, actor)
@@ -82,14 +88,33 @@ pub async fn admit(app: &App, due: &str) -> Result<Members, sqlx::Error> {
     for (organization, actor) in candidates { organizations.entry(organization).or_default().push(actor) }
     let mut admitted = Members::default();
     for (organization, actors) in organizations {
-        let allowed = ask(app, &organization, &actors).await;
-        // Access that has returned. A denial from the last seconds may be newer than this answer and stays.
-        sqlx::query("UPDATE actor_access SET denied_at=NULL WHERE organization=$1 AND actor=ANY($2) AND denied_at IS NOT NULL
-                AND greatest(denied_at, checked_at) < clock_timestamp() - interval '5 seconds'")
-            .bind(&organization).bind(&allowed).execute(&app.db).await?;
-        for actor in allowed { admitted.organizations.push(organization.clone()); admitted.actors.push(actor) }
+        for question in actors.chunks(QUESTION) {
+            let allowed = ask(app, &organization, question).await;
+            // A denial from the last seconds may be newer than this answer and stays.
+            let back: Vec<Uuid> = sqlx::query_scalar("SELECT actor FROM actor_access WHERE organization=$1 AND actor=ANY($2)
+                    AND denied_at IS NOT NULL AND greatest(denied_at, checked_at) < clock_timestamp() - interval '5 seconds'")
+                .bind(&organization).bind(&allowed).fetch_all(&app.db).await?;
+            if !back.is_empty() { returned(app, &organization, &back, 5.0).await? }
+            for actor in allowed { admitted.organizations.push(organization.clone()); admitted.actors.push(actor) }
+        }
     }
     Ok(admitted)
+}
+
+/// These members may use Mail again, after a denial that is at least `seconds` old or after 30 days without a request.
+///
+/// First every message that waited for too long meanwhile goes back to its sender (`send::refuse_late`): once the denial is
+/// forgotten nothing tells them from messages that are merely due. Then the denial ends, and with it, in one statement, the
+/// time during which nobody looked for the Sent copies: that search starts anew, as if the messages had just been sent.
+pub async fn returned(app: &App, organization: &str, actors: &[Uuid], seconds: f64) -> Result<(), sqlx::Error> {
+    crate::send::refuse_late(app, Some((organization, actors))).await?;
+    sqlx::query("WITH back AS (UPDATE actor_access SET denied_at=NULL WHERE organization=$1 AND actor=ANY($2)
+            AND (denied_at IS NULL OR greatest(denied_at, checked_at) <= clock_timestamp() - make_interval(secs => $3)) RETURNING actor)
+        UPDATE submission s SET reconcile_since=clock_timestamp(), reconcile_next=clock_timestamp(), reconcile_failures=0
+        FROM account a WHERE a.id=s.account_id AND a.organization=$1 AND a.actor IN (SELECT actor FROM back)
+            AND s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')")
+        .bind(organization).bind(actors).bind(seconds).execute(&app.db).await?;
+    Ok(())
 }
 
 /// Those of the members who may use Mail now. A denial is recorded, which keeps every replica from claiming their work.
@@ -123,23 +148,33 @@ pub async fn during<T>(app: &App, organization: &str, actor: Uuid, work: impl Fu
     }
 }
 
-/// What an administrator needs to notice work that stands still. It names no member and no mailbox.
-pub async fn state(app: &App) -> Result<Value, sqlx::Error> {
-    let (paused, since): (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(&format!("SELECT count(DISTINCT (account.organization, account.actor)),
-            min(x.denied_at) FROM account LEFT JOIN actor_access x ON x.organization=account.organization AND x.actor=account.actor
-        WHERE account.status <> 'disabled' AND NOT {BACKGROUND_AUTHORIZED}")).fetch_one(&app.db).await?;
+/// How many members' work stands still, and since when the first of them is denied, as `Report` last counted them. None
+/// until the first count, right after the start.
+#[derive(Default)]
+pub struct Paused(std::sync::Mutex<Option<Counted>>);
+type Counted = (i64, Option<chrono::DateTime<chrono::Utc>>);
+
+/// What an administrator needs to notice work that stands still. It names no member and no mailbox. It asks neither the
+/// database nor the platform, because the check whether Mail is alive reads it every few seconds and must not wait.
+pub async fn state(app: &App) -> Value {
+    let counted = *app.paused.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let platform = app.access.health().await;
-    Ok(json!({"pausedMembers": paused, "deniedSince": since, "unansweredChecks": platform.failures, "lastCheckStatus": platform.status}))
+    json!({"pausedMembers": counted.map(|(paused, _)| paused), "deniedSince": counted.and_then(|(_, since)| since),
+        "unansweredChecks": platform.failures, "lastCheckStatus": platform.status})
 }
 
-/// One log line when members' work stops or starts again, and one an hour while it stands still.
+/// Counts the members whose work stands still, for `state`. One log line when their work stops or starts again, and one an
+/// hour while it stands still.
 #[derive(Default)]
 pub struct Report { paused: i64, unanswered: bool, logged: Option<tokio::time::Instant> }
 
 impl Report {
     pub async fn write(&mut self, app: &App) -> Result<(), sqlx::Error> {
-        let state = state(app).await?;
-        let paused = state["pausedMembers"].as_i64().unwrap_or(0);
+        let counted: Counted = sqlx::query_as(&format!("SELECT count(DISTINCT (account.organization, account.actor)),
+                min(x.denied_at) FROM account LEFT JOIN actor_access x ON x.organization=account.organization AND x.actor=account.actor
+            WHERE account.status <> 'disabled' AND NOT {BACKGROUND_AUTHORIZED}")).fetch_one(&app.db).await?;
+        *app.paused.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counted);
+        let (state, paused) = (state(app).await, counted.0);
         // One failed check passes unnoticed; repeated ones mean that no background work runs in the organization with the
         // most failures. Others may have their answers.
         let unanswered = state["unansweredChecks"].as_u64().unwrap_or(0) > 3;

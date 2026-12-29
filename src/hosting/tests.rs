@@ -3108,6 +3108,7 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
         principal: config["workloadIdentity"].as_str().expect("workloadIdentity").to_owned(),
         readiness: std::sync::Arc::new(ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8")).expect("the readiness key")).expect("a key")),
         access: crate::background::Platform::AllowsEveryone,
+        paused: Default::default(),
         policy: approved(993),
         sealer: sealer(),
         sync_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),

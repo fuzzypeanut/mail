@@ -159,8 +159,8 @@ expect 'members without access' "$(sql "SELECT count(*), count(x.denied_at), cou
 sql "DELETE FROM actor_access x USING account a WHERE a.email='stranger@example.test' AND x.actor=a.actor; DELETE FROM account WHERE email='stranger@example.test'"
 echo 'PASS more than 100 members without access are all denied and do not hold up the others'
 
-# 200 members who may use Mail, all with older work: a synchronization that a member asks for comes first all the same, and a
-# message for a healthy server leaves although the 200 wait for a server whose places are all taken.
+# 320 members who may use Mail, all with older work: a synchronization that a member asks for comes first all the same, and a
+# message for a healthy server leaves although the 320 wait for a server whose places are all taken.
 run_phase background_crowd
 docker restart -t 1 "$project-identity" >/dev/null
 access_policy crowd
@@ -177,8 +177,21 @@ COMMIT;
 SQL
 for _ in $(seq 1 150); do [ "$(mailbox 'last_sync_at IS NOT NULL')" != t ] || break; sleep .2; done
 untouched=$(sql "SELECT count(*) FROM account WHERE email='crowd@example.test' AND status='connected' AND sync_claim IS NULL AND next_sync_at < clock_timestamp()")
-expect 'the synchronization that a member asked for beside 200 allowed members' "$(mailbox 'last_sync_at IS NOT NULL')" t
-[ "$untouched" -ge 120 ] || { echo "FAIL the synchronization that a member asked for came after $((200 - untouched)) others"; on_failure; exit 1; }
+expect 'the synchronization that a member asked for beside 320 allowed members' "$(mailbox 'last_sync_at IS NOT NULL')" t
+[ "$untouched" -ge 240 ] || { echo "FAIL the synchronization that a member asked for came after $((320 - untouched)) others"; on_failure; exit 1; }
+# The platform needs longer for all of them than the four seconds for which an answer is valid. The member whom the SDK would
+# name first, by the ID, has waited longest and has a turn all the same.
+run_phase background_crowd_slow
+docker restart -t 1 "$project-identity" >/dev/null
+sql "UPDATE account SET status='connected', sync_requested=false, sync_claim=NULL, sync_lease_until=NULL, next_sync_at=clock_timestamp() - interval '2 days'
+    - CASE WHEN actor::text=(SELECT min(actor::text) FROM account WHERE email='crowd@example.test') THEN interval '1 day' ELSE interval '0' END WHERE email='crowd@example.test'"
+at=$(clock)
+first() { sql "SELECT sync_claim IS NOT NULL OR next_sync_at > clock_timestamp() - interval '1 day' FROM account WHERE email='crowd@example.test' ORDER BY actor::text LIMIT 1"; }
+for _ in $(seq 1 180); do [ "$(first)" != t ] || break; sleep .5; done
+expect 'the turn of the member who waited longest, with a slow platform' "$(first)" t
+echo "MEASURED slow platform: the member who waited longest had a turn after $(since "$(clock)" "$at") s"
+run_phase background_crowd
+docker restart -t 1 "$project-identity" >/dev/null
 sql "UPDATE account SET status='connected', next_sync_at=clock_timestamp() + interval '1 day', sync_requested=false WHERE email='crowd@example.test'"
 as_owner >/dev/null <<'SQL'
 INSERT INTO submission SELECT (jsonb_populate_record(s, jsonb_build_object('id', gen_random_uuid(), 'actor', c.actor, 'account_id', c.id, 'draft_id', NULL,
@@ -188,10 +201,21 @@ INSERT INTO submission SELECT (jsonb_populate_record(s, jsonb_build_object('id',
     FROM submission s, (SELECT id, actor, row_number() OVER (ORDER BY id) AS n FROM account WHERE email='crowd@example.test') c WHERE s.subject='Access held';
 SQL
 run_phase background_healthy
-expect 'the messages for the server whose places are taken' "$(sql "SELECT count(*) FROM submission WHERE subject='Crowd' AND status='queued' AND attempts=0")" 196
+expect 'the messages for the server whose places are taken' "$(sql "SELECT count(*) FROM submission WHERE subject='Crowd' AND status='queued' AND attempts=0")" 316
 sql "DELETE FROM submission WHERE subject='Crowd'; DELETE FROM actor_access x USING account a WHERE a.email='crowd@example.test' AND x.actor=a.actor; DELETE FROM account WHERE email='crowd@example.test'"
 access_policy current
-echo "PASS with 200 allowed members waiting longer, a requested synchronization ran after at most $((200 - untouched)) others and a message for a healthy server was sent"
+echo "PASS with 320 allowed members waiting longer, a requested synchronization ran after at most $((320 - untouched)) others and a message for a healthy server was sent; with a slow platform the one who waited longest still had a turn"
+
+# The check whether Mail is alive does not count mailboxes: it answers while the table that the count needs is locked.
+locked() { sql "SELECT count(*) FROM pg_locks WHERE relation='actor_access'::regclass AND mode='AccessExclusiveLock' AND granted"; }
+sql 'BEGIN; LOCK TABLE actor_access IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(30); COMMIT' >/dev/null &
+lock=$!
+for _ in $(seq 1 50); do [ "$(locked)" != 1 ] || break; sleep .2; done
+expect 'the lock before the health check' "$(locked)" 1
+run_phase background_health_locked
+expect 'the lock after the health check' "$(locked)" 1
+wait "$lock"
+echo 'PASS health answers within a second while the table of the members is locked, with the figures of the last count'
 
 # PRD 0093, E-16 (amended): a hosted mailbox works on while its owner is away, for as long as access is confirmed.
 run_phase background_hosted
@@ -230,8 +254,15 @@ echo 'PASS a scheduled message of a hosted mailbox leaves while its owner has be
 run_phase background_late
 access_policy grant
 for subject in 'Access late' 'Access almost'; do sql "UPDATE submission SET not_before=clock_timestamp() WHERE subject='$subject'"; done
-for _ in $(seq 1 60); do [ "$(member 'denied_at IS NOT NULL')" != t ] || break; sleep .5; done
-expect 'the denial before a day has passed' "$(member 'denied_at IS NOT NULL')" t
+denied() {
+    for _ in $(seq 1 60); do
+        [ "$(member 'denied_at IS NOT NULL')" != t ] || break
+        sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.test' AND sync_claim IS NULL"
+        sleep .5
+    done
+    expect "the denial before $1" "$(member 'denied_at IS NOT NULL')" t
+}
+denied 'a day has passed'
 sql "UPDATE actor_access SET denied_at=denied_at - interval '30 hours' WHERE actor='$alice';
     UPDATE submission SET not_before=not_before - interval '25 hours' WHERE subject='Access late';
     UPDATE submission SET not_before=not_before - interval '23 hours' WHERE subject='Access almost'"
@@ -244,6 +275,42 @@ soon
 until_relayed 'Access almost' 60
 run_phase background_late_choice
 echo 'PASS after a day without access a message is not sent late but returned to the member, who can send it once; a shorter wait ends with sending'
+
+# The same when access returned while Mail was down: the member's own request, the first thing that Mail hears, does not make
+# the messages leave after all, however many there are.
+access_policy grant
+denied 'Mail stops'
+docker stop -t 5 "$project-mail" "$project-replica" >/dev/null
+as_owner <<SQL
+INSERT INTO submission SELECT (jsonb_populate_record(s, jsonb_build_object('id', gen_random_uuid(), 'draft_id', NULL, 'message_id', 'late-' || n || '@access.example.test',
+    'subject', 'Access many', 'status', 'queued', 'phase', 'none', 'claim', NULL, 'lease_until', NULL, 'attempts', 0, 'error_code', NULL,
+    'not_before', clock_timestamp() - interval '25 hours'))).* FROM submission s, generate_series(1, 120) n WHERE s.subject='Access almost';
+UPDATE actor_access SET denied_at=denied_at - interval '30 hours', checked_at=checked_at - interval '1 hour' WHERE actor='$alice';
+SQL
+access_policy current
+docker start "$project-mail" "$project-replica" >/dev/null
+run_phase background_late_many
+for _ in $(seq 1 60); do [ "$(sql "SELECT count(*) FROM submission WHERE subject='Access many' AND status IN ('queued','scheduled','sending')")" != 0 ] || break; sleep .5; done
+expect 'messages that waited for more than a day while Mail was down' "$(sql "SELECT status, error_code, attempts, count(*) FROM submission WHERE subject='Access many' GROUP BY 1, 2, 3")" 'failed|ACCESS_PAUSED|0|120'
+expect 'the denial after the first request' "$(member 'denied_at IS NULL')" t
+sql "DELETE FROM submission WHERE subject='Access many'"
+echo 'PASS 120 messages that waited for more than a day were returned to the member, although access came back while Mail was down'
+
+# R-6: nobody looks for a Sent copy while access is withdrawn. After more than a week the search starts anew, and one failed
+# connection does not end it or delete the content. This mailbox is the one whose Sent copies Mail stores itself.
+access_policy grant
+denied 'a week has passed'
+docker pause "$project-server" >/dev/null
+sql "UPDATE submission SET sent_copy='pending', copy='\\x00', reconcile_since=clock_timestamp() - interval '8 days', reconcile_next=clock_timestamp() - interval '8 days',
+    reconcile_failures=0, claim=NULL, lease_until=NULL WHERE subject='Access healthy'"
+access_policy current
+soon
+search() { sql "SELECT sent_copy, copy IS NOT NULL, reconcile_since > clock_timestamp() - interval '10 minutes', reconcile_failures FROM submission WHERE subject='Access healthy'"; }
+for _ in $(seq 1 60); do case "$(search)" in pending*'|0') sleep 3 ;; *) break ;; esac; done
+expect 'the search for a Sent copy after a week without access and one failed connection' "$(search)" 'pending|t|t|1'
+docker unpause "$project-server" >/dev/null
+sql "UPDATE submission SET sent_copy='reconciled', copy=NULL WHERE subject='Access healthy'"
+echo 'PASS the search for a Sent copy starts anew when access returns after more than a week, and keeps the message'
 
 run_phase background_remove
 docker rm -f "$project-replica" >/dev/null

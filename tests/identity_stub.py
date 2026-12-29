@@ -2,16 +2,19 @@
 
 Answers POST /internal/v1/identity/sharing/account-names over TLS with fixed synthetic display names for the requested
 account IDs. It checks the request shape, the proof's audience and scope and the body digest it binds; it does not
-verify the signature, which the real Identity service does. Never deploy this.
+verify the signature, which the real Identity service does. "delaySeconds" among the names makes every answer that late,
+and so Authorization's answers about members. Never deploy this.
 """
 import base64
 import hashlib
 import json
 import ssl
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NAMES = json.loads(open(sys.argv[1]).read())
+DELAY = NAMES.pop("delaySeconds", 0)
 
 
 def claims(token):
@@ -32,6 +35,7 @@ class Handler(BaseHTTPRequestHandler):
             query = (request.get("query") or "").casefold()
             accounts = [dict(id=i, displayName=NAMES[i]) for i in request["accountIds"] if i in NAMES and query in NAMES[i].casefold()]
             payload, status = json.dumps(dict(accounts=accounts)).encode(), 200
+            time.sleep(DELAY)
         except Exception as error:
             print(f"identity fixture rejected {self.path}: {error!r}", file=sys.stderr, flush=True)
             payload, status = b'{"code":"INVALID_REQUEST"}', 400

@@ -695,6 +695,7 @@ async fn mails_own_client_reads_changes_and_sends_through_a_hosted_mailbox_and_l
         principal: "fp.workload.mail-live-case".into(),
         readiness: Arc::new(ring::signature::Ed25519KeyPair::from_pkcs8(readiness.as_ref()).expect("the key")),
         access: crate::background::Platform::AllowsEveryone,
+        paused: Default::default(),
         policy: approved,
         sealer: Sealer::new(&[7; 32]).expect("a key"),
         sync_slots: Arc::new(tokio::sync::Semaphore::new(4)),
