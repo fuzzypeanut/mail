@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, access, Actor, BACKGROUND_AUTHORIZED, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, content, drafts, imap, invite, messages,
+use crate::{App, access, Actor, BACKGROUND_AUTHORIZED, background, Fault, Reply, INVALID, MISSING, actor, accounts, audit, body, content, drafts, imap, invite, messages,
     mime::{self, Mailbox}, net::Failure, ok, smtp};
 
 const MAX_ATTEMPTS: i32 = 8;
@@ -48,8 +48,9 @@ impl Limits {
 const RECONCILE_WINDOW: i64 = 10 * 60;
 /// Without a successful connection for this long, the search ends.
 const RECONCILE_GIVE_UP: i64 = 7 * 24 * 60 * 60;
-/// Queues a submission's Sent-copy search from the beginning. Whoever was working on the row loses its claim.
-pub const RECONCILE_RESET: &str = "sent_copy='pending', reconcile_since=clock_timestamp(),
+/// Queues a submission's Sent-copy search from the beginning. Whoever was working on the row loses its claim, and the pauses
+/// of `put_back` start again from the shortest.
+pub const RECONCILE_RESET: &str = "put_back=0, sent_copy='pending', reconcile_since=clock_timestamp(),
     reconcile_next=clock_timestamp() + interval '2 seconds', reconcile_failures=0, claim=NULL, lease_until=NULL";
 
 /// Seconds until the next lookup after one that found nothing `elapsed` seconds into the search. The gap doubles the
@@ -168,9 +169,13 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
         WHERE id=$1 AND organization=$2 AND actor=$3 AND status IN ('queued','scheduled') AND (lease_until IS NULL OR lease_until < clock_timestamp())
         RETURNING draft_id").bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
     let Some(row) = row else {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM submission WHERE id=$1 AND organization=$2 AND actor=$3)")
-            .bind(target.id).bind(&who.organization).bind(who.id).fetch_one(&mut *tx).await?;
-        return Err(if exists { Fault(StatusCode::CONFLICT, "ALREADY_SENDING", "This message is already being sent and can no longer be cancelled.") } else { MISSING });
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM submission WHERE id=$1 AND organization=$2 AND actor=$3")
+            .bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
+        return Err(match status.as_deref() {
+            None => MISSING,
+            Some("failed") => Fault(StatusCode::CONFLICT, "NOT_SENT", "This message was not sent."),
+            Some(_) => Fault(StatusCode::CONFLICT, "ALREADY_SENDING", "This message is already being sent and can no longer be cancelled."),
+        });
     };
     if let Some(draft) = row.get::<Option<Uuid>,_>(0) {
         sqlx::query("UPDATE draft SET state='editing', revision=revision+1, updated_at=clock_timestamp() WHERE id=$1").bind(draft).execute(&mut *tx).await?;
@@ -297,28 +302,65 @@ async fn dispatch(app: Arc<App>) {
 fn sendable() -> String { access::send_sql("account", "s.organization", "s.actor") }
 fn evidence() -> String {
     format!("({BACKGROUND_AUTHORIZED} AND (s.actor=account.actor OR EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor=s.actor
-        AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - CASE WHEN EXISTS (SELECT FROM hosted_mailbox h
-            WHERE h.organization=account.organization AND h.id=account.id AND h.account=account.actor) THEN interval '15 minutes' ELSE interval '30 days' END)))")
+        AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - interval '30 days')))")
 }
 
 #[derive(sqlx::FromRow)]
 struct Job { id: Uuid, claim: Uuid, organization: String, actor: Uuid, account_id: Uuid, draft_id: Option<Uuid>,
     envelope_from: String, envelope_to: Vec<String>, attempts: i32 }
 
+impl Job {
+    fn sender(&self) -> Actor { Actor { organization: self.organization.clone(), id: self.actor, groups: Vec::new() } }
+}
+
 const JOB: &str = "id,claim,organization,actor,account_id,draft_id,envelope_from,envelope_to,attempts";
 
 /// Fail due submissions whose sender may no longer send from the account, before any connection is made. Waiting for
 /// permission instead would tell the member nothing and could send an old message months later. An expired or denied
-/// background authorization is a different matter: those submissions keep waiting.
+/// background authorization is a different matter: those submissions keep waiting. But when the sender or the mailbox's
+/// owner has been denied Mail for more than a day since the message was due, it does not go out late without a question:
+/// the member decides whether to send it once access has returned (PRD 0098, D-6).
 async fn refuse(app: &App) -> Result<(), sqlx::Error> {
-    let sendable = sendable();
-    let jobs: Vec<Job> = sqlx::query_as(&format!("UPDATE submission SET status='sending', claim=gen_random_uuid(), lease_until=clock_timestamp()+interval '1 minute'
-        WHERE id IN (SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
-            WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND NOT {sendable}
-            ORDER BY s.not_before LIMIT 50 FOR UPDATE OF s SKIP LOCKED)
-        RETURNING {JOB}")).fetch_all(&app.db).await?;
-    for job in jobs { settle(app, &job, "failed", Some(access::SEND_NOT_PERMITTED.1), None).await?; }
+    fail(app, &format!("NOT {}", sendable()), access::SEND_NOT_PERMITTED.1, None).await?;
+    refuse_late(app, None).await
+}
+
+/// Fail all messages that waited for more than a day without access, or those that some members of an organization sent or
+/// that go out from their mailboxes. The denial must still be recorded: it is what tells them from messages that are due.
+pub async fn refuse_late(app: &App, of: Option<(&str, &[Uuid])>) -> Result<(), sqlx::Error> {
+    let paused = "EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor IN (s.actor, account.actor)
+        AND d.denied_at IS NOT NULL AND greatest(d.denied_at, s.not_before) < clock_timestamp() - interval '24 hours')";
+    while fail(app, paused, "ACCESS_PAUSED", of).await? > 0 {}
     Ok(())
+}
+
+/// SQL: no message that `refuse_late` returns to its sender is left for the denied member `x`. A claim that ends without an
+/// outcome puts its message back in the queue, so one that is claimed counts too, unless its body has begun.
+pub const NONE_LATE: &str = "NOT EXISTS (SELECT FROM submission s JOIN account ON account.id=s.account_id
+    WHERE x.denied_at IS NOT NULL AND s.organization=x.organization AND x.actor IN (s.actor, account.actor)
+      AND (s.status IN ('queued','scheduled') OR (s.status='sending' AND s.phase <> 'data'))
+      AND greatest(x.denied_at, s.not_before) < clock_timestamp() - interval '24 hours')";
+
+/// Fail up to 50 due submissions `s` on `account` that meet a condition, with their drafts reopened, and say how many. Each
+/// is one transaction: whatever interrupts this leaves the others as they were, and nobody sees a message on its way.
+async fn fail(app: &App, condition: &str, code: &str, of: Option<(&str, &[Uuid])>) -> Result<usize, sqlx::Error> {
+    let due = format!("FROM submission s JOIN account ON account.id=s.account_id
+        WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {condition}");
+    let found: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!("SELECT s.id, s.draft_id {due}
+          AND ($1::text IS NULL OR (s.organization=$1 AND (s.actor=ANY($2) OR account.actor=ANY($2)))) ORDER BY s.not_before LIMIT 50"))
+        .bind(of.map(|(organization, _)| organization)).bind(of.map(|(_, actors)| actors)).fetch_all(&app.db).await?;
+    let mut failed = 0;
+    for (id, draft) in found {
+        let mut tx = app.db.begin().await?;
+        // The draft before the submission, in the order `send` uses. `cancel` has the other order, so a locked message is left
+        // for the next pass.
+        if let Some(draft) = draft { sqlx::query("SELECT FROM draft WHERE id=$1 FOR UPDATE").bind(draft).execute(&mut *tx).await?; }
+        let job: Option<Job> = sqlx::query_as(&format!("UPDATE submission SET claim=gen_random_uuid()
+            WHERE id IN (SELECT s.id {due} AND s.id=$1 FOR UPDATE OF s SKIP LOCKED) RETURNING {JOB}")).bind(id).fetch_optional(&mut *tx).await?;
+        let Some(job) = job else { continue };
+        if record(&mut tx, &job, "failed", Some(code), None).await? { tx.commit().await?; failed += 1 }
+    }
+    Ok(failed)
 }
 
 /// Recover expired claims and claim up to `free` due submissions.
@@ -331,6 +373,12 @@ async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
     if let Err(error) = refuse(app).await { eprintln!("mail submission worker: {error}") }
     if free == 0 { return Ok(Vec::new()) }
     let (sendable, evidence) = (sendable(), evidence());
+    // Both the mailbox owner and the sender must still be allowed to use Mail. Until they are, their messages wait.
+    let members = background::admit(app, "SELECT w.organization, w.actor, s.not_before AS at FROM submission s JOIN account a ON a.id=s.account_id
+        CROSS JOIN LATERAL (VALUES (a.organization, a.actor), (s.organization, s.actor)) w(organization, actor)
+        WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp()").await?;
+    if members.actors.is_empty() { return Ok(Vec::new()) }
+    let permitted = format!("{} AND {}", background::among("account.organization", "account.actor", 3), background::among("s.organization", "s.actor", 3));
     let mut tx = app.db.begin().await?;
     // One replica claims at a time, so that together they keep the limits per account and per host.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('mail submission claims'))").execute(&mut *tx).await?;
@@ -341,13 +389,14 @@ async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
             SELECT id, not_before, host, row_number() OVER (PARTITION BY host ORDER BY not_before, id) AS place FROM (
                 SELECT DISTINCT ON (s.account_id) s.id, s.account_id, s.not_before, lower(account.smtp_host) AS host
                 FROM submission s JOIN account ON account.id=s.account_id
-                WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND account.status <> 'disabled' AND {sendable} AND {evidence}
+                WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND account.status <> 'disabled' AND {sendable} AND {evidence} AND {permitted}
                 ORDER BY s.account_id, s.not_before, s.created_at, s.id) first
             WHERE NOT EXISTS (SELECT FROM submission b WHERE b.account_id=first.account_id AND b.status='sending')) candidate
             WHERE place + (SELECT count(*) FROM submission b JOIN account a ON a.id=b.account_id
                 WHERE b.status='sending' AND lower(a.smtp_host)=candidate.host) <= {PER_HOST}
             ORDER BY not_before, id LIMIT $1)
-        RETURNING {JOB}")).bind(free as i64).bind(app.sending.claim.as_secs_f64()).fetch_all(&mut *tx).await?;
+        RETURNING {JOB}")).bind(free as i64).bind(app.sending.claim.as_secs_f64())
+        .bind(&members.organizations).bind(&members.actors).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(jobs)
 }
@@ -378,6 +427,14 @@ pub async fn hold<F: Future<Output = Result<bool, sqlx::Error>>>(period: Duratio
 async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<(), sqlx::Error> {
     // Everything here is undone when the claim turns out to be lost.
     let mut tx = app.db.begin().await?;
+    if !record(&mut tx, job, status, code, retry_in).await? { return tx.rollback().await }
+    tx.commit().await?;
+    if status != "failed" { let _ = audit(&app.db, &job.sender(), "submission.outcome", Some(job.id), status).await; }
+    Ok(())
+}
+
+/// The part of `settle` that is one transaction. False when the claim has been lost: then the caller must undo it.
+async fn record(tx: &mut sqlx::PgConnection, job: &Job, status: &str, code: Option<&str>, retry_in: Option<i64>) -> Result<bool, sqlx::Error> {
     let mut reopened: Option<i64> = None;
     if let Some(draft) = job.draft_id {
         match status {
@@ -391,13 +448,10 @@ async fn settle(app: &App, job: &Job, status: &str, code: Option<&str>, retry_in
     let settled = sqlx::query(&format!("UPDATE submission SET status=$2, error_code=$3, phase='none', updated_at=clock_timestamp(), draft_revision=$5,
         not_before=CASE WHEN $4::int8 IS NULL THEN not_before ELSE clock_timestamp() + make_interval(secs => $4) END, {RECONCILE_RESET} WHERE id=$1 AND claim=$6"))
         .bind(job.id).bind(status).bind(code).bind(retry_in).bind(reopened).bind(job.claim).execute(&mut *tx).await?;
-    if settled.rows_affected() == 0 { return tx.rollback().await }
-    let who = Actor { organization: job.organization.clone(), id: job.actor, groups: Vec::new() };
+    if settled.rows_affected() == 0 { return Ok(false) }
     // A failure is recorded together with its audit entry. Nothing may undo the record of a message that was sent.
-    if status == "failed" { audit(&mut *tx, &who, "submission.outcome", Some(job.id), status).await.map_err(|_| sqlx::Error::RowNotFound)?; }
-    tx.commit().await?;
-    if status != "failed" { let _ = audit(&app.db, &who, "submission.outcome", Some(job.id), status).await; }
-    Ok(())
+    if status == "failed" { audit(&mut *tx, &job.sender(), "submission.outcome", Some(job.id), status).await.map_err(|_| sqlx::Error::RowNotFound)?; }
+    Ok(true)
 }
 
 async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
@@ -407,8 +461,10 @@ async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
         _ = hold(app.sending.claim, || renew(app, job.id, job.claim)) => return Ok(()),
     };
     if let Some((status, code, retry_in)) = end { return settle(app, &job, status, code, retry_in).await }
-    // Back to waiting for authorization. The interrupted attempt does not count.
-    sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=attempts-1, claim=NULL, lease_until=NULL, updated_at=clock_timestamp()
+    // Back to waiting for authorization. The interrupted attempt does not count, but the next one waits: 5 seconds, then
+    // twice as long each time, up to 5 minutes.
+    sqlx::query("UPDATE submission SET status='queued', phase='none', attempts=attempts-1, claim=NULL, lease_until=NULL, updated_at=clock_timestamp(),
+        not_before=clock_timestamp() + make_interval(secs => least(300, 5 * 2 ^ least(put_back, 6))), put_back=put_back+1
         WHERE id=$1 AND claim=$2").bind(job.id).bind(job.claim).execute(&app.db).await?;
     Ok(())
 }
@@ -418,12 +474,13 @@ async fn deliver(app: &App, job: Job) -> Result<(), sqlx::Error> {
 type End = Option<(&'static str, Option<&'static str>, Option<i64>)>;
 
 /// The authority of a claimed submission now, which may have changed since it was claimed. Without it nothing is sent.
-async fn authority(app: &App, job: &Job) -> Result<Result<(), End>, sqlx::Error> {
+async fn authority(app: &App, job: &Job, owner: Uuid) -> Result<Result<(), End>, sqlx::Error> {
+    let allowed = background::allowed(app, &job.organization, &[owner, job.actor]).await;
     let row: Option<(bool, bool)> = sqlx::query_as(&format!("SELECT {}, {} FROM submission s JOIN account ON account.id=s.account_id WHERE s.id=$1",
         sendable(), evidence())).bind(job.id).fetch_optional(&app.db).await?;
     Ok(match row {
-        Some((true, true)) => Ok(()),
-        Some((true, false)) => Err(None),
+        Some((true, true)) if allowed => Ok(()),
+        Some((true, _)) => Err(None),
         _ => Err(Some(("failed", Some(access::SEND_NOT_PERMITTED.1), None))),
     })
 }
@@ -441,7 +498,7 @@ async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
     let _space = app.sending.content.acquire_many((size as u32).div_ceil(1024).clamp(1, CONTENT_KIB)).await;
     let Some(raw) = content::read(&mut *app.db.acquire().await?, "submission", "raw", job.id).await? else { return Ok(Some(("failed", Some("CONTENT_UNAVAILABLE"), None))) };
     let deadline = tokio::time::Instant::now() + app.sending.envelope;
-    if let Err(end) = authority(app, job).await? { return Ok(end) }
+    if let Err(end) = authority(app, job, account.actor).await? { return Ok(end) }
     let connected = tokio::time::timeout_at(deadline, accounts::connect_smtp(app, &account)).await.unwrap_or(Err(Failure::Timeout));
     let mut connection = match connected {
         Ok(connection) => connection,
@@ -461,14 +518,20 @@ async fn attempt(app: &App, job: &Job) -> Result<End, sqlx::Error> {
         FROM account WHERE s.id=$1 AND s.claim=$2 AND s.status='sending' AND s.phase='connecting' AND account.id=s.account_id AND {} AND {}", sendable(), evidence());
     let mut stopped = false;
     let outcome = smtp::submit(&mut connection, &job.envelope_from, &job.envelope_to, &raw, deadline, || async {
-        let started = sqlx::query(&start).bind(job.id).bind(job.claim).execute(&app.db).await.is_ok_and(|r| r.rows_affected() == 1);
+        // The platform's answer is at most four seconds old, and a slow database must not make it older than five: a message
+        // that then turns out to be marked as started was not, and `deliver` puts it back.
+        let started = background::allowed(app, &job.organization, &[account.actor, job.actor]).await
+            && tokio::time::timeout(Duration::from_secs(1), sqlx::query(&start).bind(job.id).bind(job.claim).execute(&app.db)).await
+                .is_ok_and(|marked| marked.is_ok_and(|r| r.rows_affected() == 1));
         stopped = !started;
         started
     }).await;
     if stopped {
         // The server waits for the body, so there is nothing to say goodbye to: the connection is dropped.
         drop(connection);
-        if let Err(end) = authority(app, job).await? { return Ok(end) }
+        // Without the authority the message fails or waits. If it is there after all, the platform or the database only
+        // answered too late: then the message waits as well, and the attempt does not count.
+        return Ok(authority(app, job, account.actor).await?.err().flatten());
     } else {
         smtp::quit(connection).await;
     }
@@ -492,21 +555,27 @@ pub async fn restart_reconciliation(db: impl sqlx::PgExecutor<'_>, account: Uuid
 ///
 /// The search has its own clock (`reconcile_*`), apart from `updated_at`, and always ends: a copy not found by a lookup
 /// after the window is missing, connection failures back off and end after a week, and refused credentials pause the
-/// account's searches until they are renewed.
+/// account's searches until they are renewed. While the owner may not use Mail nobody searches, and the clock starts anew
+/// when access returns (`background::returned`).
 async fn reconcile(app: &App) -> anyhow::Result<()> {
+    let members = background::admit(app, "SELECT a.organization, a.actor, s.reconcile_next AS at FROM submission s JOIN account a ON a.id=s.account_id
+        WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended') AND s.reconcile_next <= clock_timestamp()
+          AND a.status NOT IN ('credentials','disabled')").await?;
+    if members.actors.is_empty() { return Ok(()) }
     // Choosing and claiming are one statement on the locked row. A row that another replica is finishing, or has put off,
     // is therefore never taken with what it said before.
     let next = "UPDATE submission t SET claim=gen_random_uuid(), lease_until=clock_timestamp() + make_interval(secs => $1)
         WHERE t.id=(SELECT s.id FROM submission s JOIN account ON account.id=s.account_id
             WHERE s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')
               AND s.reconcile_next <= clock_timestamp() AND (s.lease_until IS NULL OR s.lease_until < clock_timestamp())
-              AND account.status NOT IN ('credentials','disabled') AND {BACKGROUND}
+              AND account.status NOT IN ('credentials','disabled') AND {BACKGROUND} AND {MEMBERS}
             ORDER BY s.reconcile_next LIMIT 1 FOR UPDATE OF s SKIP LOCKED)
         RETURNING id, claim, account_id, message_id, sent_copy, status='relayed',
-            extract(epoch FROM clock_timestamp() - reconcile_since)::int8, reconcile_failures".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED);
+            extract(epoch FROM clock_timestamp() - reconcile_since)::int8, reconcile_failures".replace("{BACKGROUND}", BACKGROUND_AUTHORIZED)
+            .replace("{MEMBERS}", &background::among("account.organization", "account.actor", 2));
     // A pass is bounded, so that an error is never repeated without a pause.
     for _ in 0..8 {
-        let Some(row) = sqlx::query(&next).bind(app.sending.claim.as_secs_f64()).fetch_optional(&app.db).await? else { break };
+        let Some(row) = sqlx::query(&next).bind(app.sending.claim.as_secs_f64()).bind(&members.organizations).bind(&members.actors).fetch_optional(&app.db).await? else { break };
         let (id, claim): (Uuid, Uuid) = (row.get(0), row.get(1));
         let elapsed = row.get::<i64, _>(6).max(0);
         let failures = row.get::<i32, _>(7).saturating_add(1);
@@ -514,9 +583,15 @@ async fn reconcile(app: &App) -> anyhow::Result<()> {
         let Some(account): Option<accounts::Account> = sqlx::query_as(&statement).bind(row.get::<Uuid, _>(2)).fetch_optional(&app.db).await? else { continue };
         // A search that is started again meanwhile (resent or renewed credentials) takes the claim away.
         let looked = tokio::select! {
-            looked = reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5)) => looked,
+            looked = background::during(app, &account.organization, account.actor,
+                reconcile_one(app, &account, id, claim, row.get(3), row.get(4), elapsed >= RECONCILE_WINDOW, row.get(5))) => looked,
             _ = hold(app.sending.claim, || renew(app, id, claim)) => continue,
         };
+        if let Err(Failure::Access) = looked {
+            // The search waits as it was until the owner may use Mail again.
+            sqlx::query("UPDATE submission SET claim=NULL, lease_until=NULL WHERE id=$1 AND claim=$2").bind(id).bind(claim).execute(&app.db).await?;
+            continue;
+        }
         let (state, wait, failures) = match looked {
             Ok(Some(state)) => (Some(state), 0, 0),
             Ok(None) => (None, next_lookup(elapsed), 0),
@@ -581,6 +656,7 @@ async fn reconcile_one(app: &App, account: &accounts::Account, submission: Uuid,
     let sent = match sent {
         Some(sent) => sent,
         // Without a Sent folder, keep a copy by creating one, unless the provider saves sent mail itself.
+        None if relayed && account.sent_copy == "append" && !background::allowed(app, &account.organization, &[account.actor]).await => return Err(Failure::Access),
         None if relayed && account.sent_copy == "append" => crate::folders::ensure_role(app, account, "sent").await
             .map_err(|fault| if fault.1 == Failure::Authentication.code() { Failure::Authentication } else { Failure::Protocol })?,
         None => return Ok(Some("not-applicable")),
@@ -602,6 +678,7 @@ async fn reconcile_one(app: &App, account: &accounts::Account, submission: Uuid,
                 // The server may store the copy even if its answer is lost. The next lookup then finds it; but a search that
                 // now belongs to someone else must not add a second one.
                 if !renew(app, submission, claim).await.map_err(|_| Failure::Protocol)? { return Err(Failure::Protocol) }
+                if !background::allowed(app, &account.organization, &[account.actor]).await { return Err(Failure::Access) }
                 imap::append(&mut connection, &sent, "(\\Seen)", &copy).await?;
                 Ok(Some("appended"))
             }

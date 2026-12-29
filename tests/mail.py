@@ -107,12 +107,13 @@ def prepare():
     run("openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER", "-out", "readiness.pk8")
     run("openssl", "pkey", "-inform", "DER", "-in", "readiness.pk8", "-pubout", "-out", "readiness.pub")
     write("trust", {"fixture-issuer": {"public_key_file": "/run/fp/issuer.pub", "scopes": ["authorization:check"]},
-                    WORKLOAD: {"public_key_file": "/run/fp/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
+                    WORKLOAD: {"public_key_file": "/run/fp/readiness.pub", "scopes": ["authorization:sharing-directory", "authorization:application-access"]}})
     run("openssl", "genpkey", "-algorithm", "ED25519", "-out", "sharing-identity.key")
     (root / "sharing-cursor.key").write_bytes(os.urandom(32))
     write("sharing-admission.json", [dict(issuer=WORKLOAD, route=resource(org), action=action, resourceType="mailbox", groupIds=["mail-team"])
                                      for org in ("org-first", "org-second")])
-    write("identity-names.json", {alice_actor: "Alice Example", other_actor: "Olivia Other"})
+    # Every member has a name, as in Identity. The platform denies background work for an account that Identity does not know.
+    write("identity-names.json", {alice_actor: "Alice Example", other_actor: "Olivia Other", **{who: f"Load {n:02d}" for n, who in enumerate(LOAD_ACTORS)}})
     write("ceiling", {"allow": [action, *SETTINGS.values()]})
     # PRD 0067: Alice administers the server (org-first is the installation's administrative organization) and both
     # organizations, and may diagnose; Olivia administers only org-first. The withdrawn policy keeps both as members of Mail.
@@ -1792,6 +1793,167 @@ def authority_renewed():
     save_state(waited=count)
     assert len(received("bob", subject)) == count
     print("PASS a message waits, without failing, while a background authorization is expired, and is sent once after it is renewed")
+
+# ---- PRD 0098: background work follows the member's current access (background-access.sh) ----
+ACCESS = dict(send="access-send@example.test", sync="access-sync@example.test")
+
+def background_policies():
+    current = policy("org-first", [alice_actor, other_actor])
+    variants = dict(current=current, organization={**current, "organization": {"allow": []}},
+        grant={**current, "entitlements": [e for e in current["entitlements"] if e["actorId"] != alice_actor]},
+        member=policy("org-first", [other_actor]),
+        denied={**current, "entitlements": [*current["entitlements"], dict(actorId=alice_actor, action=action, effect="deny", resource=resource("org-first"))]})
+    for name, content in variants.items():
+        write("policy-access-" + name, content)
+
+def background_setup():
+    wait(ready, "Mail")
+    accounts = {}
+    for name, provider in (("send", "relay"), ("sync", "counted")):
+        login = ACCESS[name]
+        greenmail("POST", "/api/user", dict(email=login, login=login, password="synthetic"))
+        accounts[name] = api("POST", "/accounts", dict(displayName="Access", email=login, provider=provider, username=login, password="synthetic",
+                             sentCopy="server"), expected=201)["id"]
+        settled(accounts[name])
+    save_state(access=accounts)
+    # A fresh relay cuts its first submission after DATA; that is not what these checks are about.
+    wait_submission(access_sends("Access first"), {"unknown", "relayed"})
+
+def access_sends(subject, *before, later=False, account=None):
+    draft = api("POST", "/drafts", dict(account=account or load_state()["access"]["send"], fields=dict(to=[dict(address=f"{r}@example.test") for r in (*before, "bob")],
+                subject=subject, html="<p>Synthetic</p>")), expected=201)
+    body = dict(draft=draft["id"], revision=draft["revision"])
+    if later:
+        body["sendAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+    return api("POST", "/send", body, expected=202)["id"]
+
+def background_sends():
+    """Messages that the runner lets become due one second after another."""
+    for n in range(30):
+        access_sends(f"Access {sys.argv[2]} {n:02d}", later=True)
+
+# Members with access who have older work than Alice (320, so that they fill four questions to the platform).
+CROWD = [str(uuid5(NAMESPACE_DNS, f"crowd{n:03d}.example.test")) for n in range(320)]
+
+def background_crowd(**more):
+    write("policy-access-crowd", policy("org-first", [alice_actor, other_actor, *CROWD]))
+    background_account_withdraw({alice_actor: "Alice Example", other_actor: "Olivia Other", **{who: "Crowd" for who in CROWD}, **more})
+
+def background_crowd_slow():
+    """Four questions then take longer than the four seconds for which an answer is valid."""
+    background_crowd(delaySeconds=1.5)
+
+def background_crowd_ids():
+    print("{" + ",".join(CROWD) + "}")
+
+def background_healthy():
+    """Alice's first mailbox sends through the mail server itself, not through the relay."""
+    sent = wait_submission(access_sends("Access healthy", account=load_state()["account"]), {"relayed"}, 30)
+    assert delay(sent) < 15, sent
+
+def background_health():
+    """Health answers at once while the platform does not."""
+    background, slowest = health_answers()
+    assert background["unansweredChecks"] > 0 and slowest < 1, (background, slowest)
+
+def background_health_locked():
+    """Nor does it count mailboxes when it is asked: the runner has locked the table that the count needs."""
+    background, slowest = health_answers()
+    assert isinstance(background["pausedMembers"], int) and slowest < 1, (background, slowest)
+
+def health_answers():
+    tls = ssl.create_default_context(cafile=root / "ca.crt")
+    tls.load_cert_chain(root / "tls.crt", root / "tls.key")
+    slowest = 0
+    for _ in range(40):
+        started = time.time()
+        with urlopen(Request("https://client:8080/health"), context=tls, timeout=10) as answer:
+            background = json.loads(answer.read())["background"]
+        slowest = max(slowest, time.time() - started)
+        time.sleep(.1)
+    return background, slowest
+
+def background_late():
+    for subject in ("Access late", "Access almost"):
+        access_sends(subject, later=True)
+
+def background_late_choice():
+    late = next(s for s in api("GET", "/submissions")["items"] if s["subject"] == "Access late")
+    assert (late["status"], late["errorCode"]) == ("failed", "ACCESS_PAUSED") and not received("bob", "Access late"), late
+    assert api("GET", "/draft", params={"id": late["draftId"]})["state"] == "editing"
+    api("POST", "/submission/retry", {}, params={"id": late["id"]})
+    wait_submission(late["id"], {"relayed"})
+    assert len(received("bob", "Access late")) == len(received("bob", "Access almost")) == 1
+
+def background_late_many():
+    """Mail has just started, and this may be the first that it hears of the member since access returned."""
+    wait(ready, "Mail")
+    api("GET", "/accounts")
+
+def background_newer():
+    access_sends("Access newer", later=True)
+
+def background_newer_request():
+    """The member's request does not wait for the end of what the runner holds up."""
+    started = time.time()
+    api("GET", "/accounts")
+    assert 2 <= time.time() - started < 10, time.time() - started
+
+def background_last():
+    """When the relay last received a message body from the sending mailbox."""
+    print(max((e[0] for e in relay_control("/events") if e[1] == ACCESS["send"] and e[2] == "body"), default=0))
+
+def background_received():
+    reason = sys.argv[2]
+    subjects = [f"Access {reason}"] if reason in ("held", "cut") else [f"Access {reason} {n:02d}" for n in range(30)]
+    found = [m[2]["Subject"] for m in server_messages("bob")]
+    assert all(found.count(subject) == 1 for subject in subjects), found
+    # The member sees no trace of the pause once it is over, and neither does the health data.
+    assert not any(a.get("paused") for a in api("GET", "/accounts")["items"])
+
+def background_cut():
+    """A delivery whose connection ends while it is held at its first recipient, as the mail server ends a silent one."""
+    relay_control("/gate")
+    started = time.time()
+    access_sends("Access cut", "gate-a")
+    wait(lambda: "held" in sessions(ACCESS["send"], started), "the delivery to be held at its first recipient", 60, 0.2)
+    relay_control("/drop")
+    wait(lambda: next(s for s in api("GET", "/submissions")["items"] if s["subject"] == "Access cut")["status"] == "queued", "the failed attempt", 60, 0.5)
+    assert "body" not in sessions(ACCESS["send"], started) and not received("bob", "Access cut")
+
+def background_hosted():
+    for subject in ("Access away", "Access withdrawn"):
+        access_sends(subject, later=True)
+
+def background_hosted_received():
+    assert len(received("bob", "Access away")) == 1 and not received("bob", "Access withdrawn")
+
+def background_held():
+    relay_control("/gate")
+    started = time.time()
+    access_sends("Access held", "gate-a")
+    save_state(accessHeld=started)
+    wait(lambda: "held" in sessions(ACCESS["send"], started), "the delivery to be held at its first recipient", 60, 0.2)
+
+def background_not_sent():
+    assert "body" not in sessions(ACCESS["send"], load_state()["accessHeld"]) and not received("bob", "Access held")
+
+def background_stall():
+    relay_control("/imap/stall")
+
+def background_resume():
+    relay_control("/imap/resume")
+
+def background_account_withdraw(names=None):
+    # Identity's projection returns enabled accounts only. Written in place: the stub has this file mounted.
+    (root / "identity-names.json").write_text(json.dumps(names or {other_actor: "Olivia Other"}))
+
+def background_account_restore():
+    background_account_withdraw({alice_actor: "Alice Example", other_actor: "Olivia Other"})
+
+def background_remove():
+    for account in load_state()["access"].values():
+        api("DELETE", "/accounts", params={"id": account}, headers={"If-Match": f'"{account_status(account)["revision"]}"'}, expected=(200, 204))
 
 # ---- PRD 0065: independent deliveries with claims ----
 # The lanes are accounts with their own logins on four SMTP hosts: the mail server and three names of the relay. The runner
@@ -4665,6 +4827,13 @@ phases = dict(answering=answering, harness=harness, levels_lookup_unreadable=lev
               retry_found=retry_found, retry_interrupted=retry_interrupted, retry_recovered=retry_recovered,
               authority_table=authority_table, authority_withdrawn=authority_withdrawn, authority_stuck=authority_stuck,
               authority_waiting=authority_waiting, authority_revoked=authority_revoked, authority_expiring=authority_expiring, authority_passed=authority_passed, authority_resumed=authority_resumed, authority_renewed=authority_renewed,
+              background_policies=background_policies, background_setup=background_setup, background_sends=background_sends, background_last=background_last,
+              background_stall=background_stall, background_cut=background_cut, background_hosted=background_hosted,
+              background_hosted_received=background_hosted_received, background_crowd=background_crowd, background_crowd_ids=background_crowd_ids, background_healthy=background_healthy,
+              background_health=background_health, background_health_locked=background_health_locked, background_crowd_slow=background_crowd_slow,
+              background_late_many=background_late_many, background_newer=background_newer, background_newer_request=background_newer_request, background_late=background_late, background_late_choice=background_late_choice,
+              background_received=background_received, background_held=background_held, background_not_sent=background_not_sent, background_resume=background_resume,
+              background_account_withdraw=background_account_withdraw, background_account_restore=background_account_restore, background_remove=background_remove,
               isolation_setup=isolation_setup, relay_state=relay_state, isolation_stalled=isolation_stalled, isolation_limits=isolation_limits, isolation_refused=isolation_refused,
               isolation_claims_send=isolation_claims_send, isolation_claims=isolation_claims, isolation_kill_send=isolation_kill_send,
               sync_crash_start=sync_crash_start, sync_crashed=sync_crashed, sync_request=sync_request, sync_kept=sync_kept, sync_lost=sync_lost,

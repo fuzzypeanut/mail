@@ -1154,7 +1154,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=20).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 included since main was merged");
+    assert_eq!(versions, (1..=21).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 and 0021 of PRD 0098 included");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0015");
 
@@ -1190,7 +1190,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migrations 0016 to 0020 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 to 0021 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -3036,7 +3036,7 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
 
     // E-16, the part that is Mail's: how old the evidence that a member may use Mail can be for Mail's background
     // work. The workers' own condition is asked (`BACKGROUND_AUTHORIZED`: synchronization, snoozed messages, sending,
-    // Sent copies). For the account of a hosted mailbox it is 15 minutes; for an account at a provider, 30 days. A
+    // Sent copies). It is 30 days, for the account of a hosted mailbox as for one at a provider. A
     // denial ends both at once, and a new allowed request starts both again.
     let may = |account: Uuid| { let db = db.clone(); async move {
         sqlx::query_scalar::<_, bool>(&format!("SELECT {} FROM account WHERE id=$1", crate::BACKGROUND_AUTHORIZED)).bind(account).fetch_one(&db).await.expect("the workers' condition")
@@ -3045,7 +3045,7 @@ async fn mails_own_client_is_connected_to_a_hosted_mailbox_by_the_layer_and_stop
         sqlx::query("UPDATE actor_access SET authorized_at=clock_timestamp() - make_interval(mins => $1), denied_at=CASE WHEN $2 THEN clock_timestamp() END
             WHERE (organization,actor) IN (($3,$4),($5,$6))").bind(minutes).bind(denied).bind(first).bind(here).bind(second).bind(there).execute(&db).await.expect("the evidence");
     } };
-    for (minutes, denied, hosted, at_a_provider) in [(0, false, true, true), (14, false, true, true), (16, false, false, true), (29 * 24 * 60, false, false, true),
+    for (minutes, denied, hosted, at_a_provider) in [(0, false, true, true), (14, false, true, true), (16, false, true, true), (29 * 24 * 60, false, true, true),
         (31 * 24 * 60, false, false, false), (0, true, false, false), (0, false, true, true)] {
         evidence(minutes, denied).await;
         assert_eq!((may(other.0).await, may(external).await), (hosted, at_a_provider), "evidence {minutes} minutes old, denied: {denied} (the hosted mailbox's account, the account at a provider)");
@@ -3106,7 +3106,10 @@ async fn the_hosting_routes_answer_over_http_with_an_engine_selected() {
         db: db.clone(),
         authorization: fuzzypeanut_sdk::Client::new(config["authorizationOrigin"].as_str().expect("authorizationOrigin"), &fs::read(bundle.join("gateway-ca.crt")).expect("the authority")).expect("the Authorization client"),
         principal: config["workloadIdentity"].as_str().expect("workloadIdentity").to_owned(),
-        readiness: ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8")).expect("the readiness key")).expect("a key"),
+        readiness: std::sync::Arc::new(ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8")).expect("the readiness key")).expect("a key")),
+        access: crate::background::Platform::AllowsEveryone,
+        paused: Default::default(),
+        returning: Default::default(),
         policy: approved(993),
         sealer: sealer(),
         sync_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),

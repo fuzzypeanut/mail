@@ -631,6 +631,7 @@
   }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
   function statusText(account: Account) {
+    if (account.paused) return 'Paused. If this lasts, ask your administrator.'
     if (account.status === 'credentials') return 'Password needed'
     if (account.status === 'error') return codeText(account.statusCode)
     if (account.status === 'disabled') return account.statusCode ? codeText(account.statusCode) : 'Disabled'
@@ -814,8 +815,8 @@
       </ul>
     {:else}
       {#if listError}<p class="fp-status mail-banner error" data-kind="error" role="alert">{listError} <button type="button" class="fp-button mail-button" onclick={() => loadList(true)}>Try again</button></p>{/if}
-      {#if accounts.some(a => a.status === 'error' || a.status === 'credentials')}
-        <p class="mail-banner warning">Some accounts are not updating. Cached mail is shown. {#each accounts.filter(a => a.status === 'error' || a.status === 'credentials') as a (a.id)}<span>{a.email}: {statusText(a)}. </span>{/each}</p>
+      {#if accounts.some(a => a.paused || a.status === 'error' || a.status === 'credentials')}
+        <p class="mail-banner warning">Some accounts are not updating. Cached mail is shown. {#each accounts.filter(a => a.paused || a.status === 'error' || a.status === 'credentials') as a (a.id)}<span>{a.email}: {statusText(a)}. </span>{/each}</p>
       {/if}
       <MessageList {items} active={active} {selection} hasMore={!!cursor} loading={listLoading} showAccount={accounts.length > 1 && view.kind !== 'folder'}
         {accountLabel} emptyText={view.kind === 'search' ? 'No messages match this search.' : accounts.some(a => a.syncPending) ? 'Checking for mail…' : 'No messages here.'}

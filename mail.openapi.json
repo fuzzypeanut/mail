@@ -78,6 +78,7 @@
    "get": {
     "operationId": "listAccounts",
     "summary": "The member's mail accounts with connection and synchronization status",
+    "description": "paused is true while the platform does not allow Mail to synchronize and send for the account's owner, or while the owner has not used Mail for 30 days.",
     "security": [
      {
       "platformDelegation": []

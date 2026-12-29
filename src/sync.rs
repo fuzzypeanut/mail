@@ -7,7 +7,7 @@ use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use serde_json::json;
 use sqlx::{FromRow, Row};
 use uuid::Uuid;
-use crate::{App, BACKGROUND_AUTHORIZED, accounts::{self, Account}, imap, mime, net::Failure};
+use crate::{App, BACKGROUND_AUTHORIZED, background, accounts::{self, Account}, imap, mime, net::Failure};
 
 fn database(error: sqlx::Error) -> Failure {
     eprintln!("mail sync database error: {error}");
@@ -19,8 +19,9 @@ pub struct Held { pub account: Account, claim: Uuid }
 
 impl Held {
     /// A transaction that changes the cache. It locks the account's claim, so that nobody can take the account over before
-    /// it ends, and fails when that has already happened.
+    /// it ends, and fails when that has already happened. It also fails when the owner may no longer use Mail.
     pub async fn begin(&self, app: &App) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Failure> {
+        self.permitted(app).await?;
         let mut tx = app.db.begin().await.map_err(database)?;
         let held = sqlx::query("SELECT FROM account WHERE id=$1 AND sync_claim=$2 FOR SHARE").bind(self.account.id).bind(self.claim)
             .fetch_optional(&mut *tx).await.map_err(database)?;
@@ -33,9 +34,15 @@ impl Held {
             .bind(self.account.id).bind(self.claim).bind(app.sending.claim.as_secs_f64()).execute(&app.db).await?.rows_affected() == 1)
     }
 
-    /// Before a change on the mail server, which no transaction can undo: the claim must still be held, and is extended.
+    /// Before a change on the mail server, which no transaction can undo: the claim must still be held, and is extended,
+    /// and the owner must still be allowed to use Mail.
     pub async fn confirm(&self, app: &App) -> Result<(), Failure> {
-        if self.renew(app).await.map_err(database)? { Ok(()) } else { Err(Failure::Timeout) }
+        if !self.renew(app).await.map_err(database)? { return Err(Failure::Timeout) }
+        self.permitted(app).await
+    }
+
+    async fn permitted(&self, app: &App) -> Result<(), Failure> {
+        if background::allowed(app, &self.account.organization, &[self.account.actor]).await { Ok(()) } else { Err(Failure::Access) }
     }
 }
 
@@ -50,6 +57,8 @@ const POLL: &str = "60 seconds";
 pub fn spawn(app: Arc<App>) {
     tokio::spawn(async move {
         let mut housekeeping = tokio::time::Instant::now();
+        let mut report = background::Report::default();
+        if let Err(error) = report.write(&app).await { eprintln!("mail background access: {error}") }
         loop {
             // Listen before looking for work. A wake that arrives while this pass is still looking (a request for a
             // synchronization, or one that has just ended with more to do) is then kept for the wait below. A listener
@@ -62,6 +71,7 @@ pub fn spawn(app: Arc<App>) {
                 housekeeping = tokio::time::Instant::now();
                 if let Err(error) = return_snoozed(&app).await { eprintln!("mail snooze: {error}") }
                 if let Err(error) = apply_retention(&app).await { eprintln!("mail retention: {error}") }
+                if let Err(error) = report.write(&app).await { eprintln!("mail background access: {error}") }
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -71,19 +81,25 @@ pub fn spawn(app: Arc<App>) {
     });
 }
 
+/// SQL: accounts to synchronize now that nobody holds.
+const DUE: &str = "status <> 'disabled' AND (status <> 'credentials' OR sync_requested OR sync_lease_until IS NOT NULL)
+    AND (next_sync_at <= clock_timestamp() OR sync_requested OR sync_lease_until IS NOT NULL)
+    AND (sync_lease_until IS NULL OR sync_lease_until < clock_timestamp())";
+
 async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
     let available = app.sync_slots.available_permits();
     if available == 0 { return Ok(()) }
+    let members = background::admit(app, &format!("SELECT organization, actor, next_sync_at AS at FROM account WHERE {DUE}")).await?;
+    if members.actors.is_empty() { return Ok(()) }
     // The claim makes this safe across replicas. It is renewed while the synchronization runs, and expires when Mail stops.
     // An expired claim is an unfinished synchronization, which is due at once: whatever asked for it was cleared when it started.
     let statement = format!("UPDATE account SET sync_claim=gen_random_uuid(), sync_lease_until=clock_timestamp() + make_interval(secs => $2), sync_requested=false,
         status=CASE WHEN status IN ('pending','connected','error') THEN 'syncing' ELSE status END
-        WHERE id IN (SELECT id FROM account WHERE status <> 'disabled' AND (status <> 'credentials' OR sync_requested OR sync_lease_until IS NOT NULL)
-            AND (next_sync_at <= clock_timestamp() OR sync_requested OR sync_lease_until IS NOT NULL)
-            AND (sync_lease_until IS NULL OR sync_lease_until < clock_timestamp()) AND {BACKGROUND_AUTHORIZED}
+        WHERE id IN (SELECT id FROM account WHERE {DUE} AND {BACKGROUND_AUTHORIZED} AND {}
             ORDER BY sync_requested DESC, next_sync_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-        RETURNING {}, sync_claim", accounts::COLUMNS);
-    let claimed = sqlx::query(&statement).bind(available as i64).bind(app.sending.claim.as_secs_f64()).fetch_all(&app.db).await?;
+        RETURNING {}, sync_claim", background::among("account.organization", "account.actor", 3), accounts::COLUMNS);
+    let claimed = sqlx::query(&statement).bind(available as i64).bind(app.sending.claim.as_secs_f64())
+        .bind(&members.organizations).bind(&members.actors).fetch_all(&app.db).await?;
     for row in &claimed {
         let held = Held { account: Account::from_row(row)?, claim: row.get("sync_claim") };
         let Ok(permit) = app.sync_slots.clone().try_acquire_owned() else {
@@ -95,7 +111,8 @@ async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
         tokio::spawn(async move {
             // A synchronization that has lost its claim is dropped with its connection. Its account belongs to another one.
             let again = tokio::select! {
-                result = sync_account(&app, &held) => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
+                // A long download from a slow server ends with the owner's access, not at its next change.
+                result = background::during(&app, &held.account.organization, held.account.actor, sync_account(&app, &held)) => finish(&app, &held, result).await.unwrap_or_else(|error| { eprintln!("mail sync status: {error}"); false }),
                 _ = crate::send::hold(app.sending.claim, || held.renew(&app)) => false,
             };
             // An account that is due again at once (more to download, or asked for while this pass ran) is taken up now,
@@ -121,6 +138,13 @@ async fn finish(app: &App, held: &Held, result: Result<bool, Failure>) -> Result
                 WHERE id=$1 AND sync_claim=$3 RETURNING sync_requested"))
                 .bind(account.id).bind(more).bind(held.claim).fetch_optional(&app.db).await?;
             (due.is_some(), due.unwrap_or(false))
+        }
+        // The account waits as it was. It is due again at once, but claimed only when its owner may use Mail.
+        Err(Failure::Access) => {
+            sqlx::query("UPDATE account SET status=CASE WHEN status='syncing' THEN CASE WHEN last_sync_at IS NULL THEN 'pending' ELSE 'connected' END ELSE status END,
+                    next_sync_at=clock_timestamp(), sync_claim=NULL, sync_lease_until=NULL WHERE id=$1 AND sync_claim=$2")
+                .bind(account.id).bind(held.claim).execute(&app.db).await?;
+            (false, false)
         }
         Err(failure) => {
             let status = if *failure == Failure::Authentication { "credentials" } else { "error" };
@@ -421,8 +445,11 @@ async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection)
 
 /// Snoozed messages whose time has come return to the Inbox as unread on the server.
 async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<()> {
+    let members = background::admit(app, "SELECT a.organization, a.actor, m.snoozed_until AS at FROM message m JOIN account a ON a.id=m.account_id
+        WHERE m.snoozed_until <= clock_timestamp()").await?;
     let due: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!("SELECT m.id, m.account_id FROM message m JOIN account ON account.id=m.account_id
-        WHERE m.snoozed_until <= clock_timestamp() AND {BACKGROUND_AUTHORIZED} ORDER BY m.snoozed_until LIMIT 200")).fetch_all(&app.db).await?;
+        WHERE m.snoozed_until <= clock_timestamp() AND {BACKGROUND_AUTHORIZED} AND {} ORDER BY m.snoozed_until LIMIT 200",
+        background::among("account.organization", "account.actor", 1))).bind(&members.organizations).bind(&members.actors).fetch_all(&app.db).await?;
     let mut accounts: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     for (message, account) in due { accounts.entry(account).or_default().push(message); }
     for (account_id, ids) in accounts {
@@ -430,17 +457,22 @@ async fn return_snoozed(app: &Arc<App>) -> anyhow::Result<()> {
         let Some(account): Option<Account> = sqlx::query_as(&statement).bind(account_id).fetch_optional(&app.db).await? else { continue };
         let rows: Vec<(Uuid, String, i64, i64)> = sqlx::query_as("SELECT m.id, f.name, m.uidvalidity, m.uid FROM message m JOIN folder f ON f.id=m.folder_id WHERE m.id = ANY($1)")
             .bind(&ids).fetch_all(&app.db).await?;
-        let Ok(mut connection) = accounts::connect_imap(app, &account).await else { continue };
         let mut done = Vec::new();
         let mut by_folder: HashMap<(String, i64), Vec<(Uuid, u32)>> = HashMap::new();
         for (id, folder, validity, uid) in rows { by_folder.entry((folder, validity)).or_default().push((id, uid as u32)); }
-        for ((folder, validity), items) in by_folder {
-            let Ok(selected) = imap::select(&mut connection, &folder).await else { continue };
-            if selected.uidvalidity as i64 != validity { done.extend(items.iter().map(|(id, _)| *id)); continue }
-            let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
-            if imap::store(&mut connection, &uids, "-FLAGS.SILENT (\\Seen)").await.is_ok() { done.extend(items.iter().map(|(id, _)| *id)) }
-        }
-        imap::logout(connection).await;
+        // What was not reached stays due.
+        let _ = background::during(app, &account.organization, account.actor, async {
+            let mut connection = accounts::connect_imap(app, &account).await?;
+            for ((folder, validity), items) in by_folder {
+                let Ok(selected) = imap::select(&mut connection, &folder).await else { continue };
+                if selected.uidvalidity as i64 != validity { done.extend(items.iter().map(|(id, _)| *id)); continue }
+                let uids: Vec<u32> = items.iter().map(|(_, uid)| *uid).collect();
+                if !background::allowed(app, &account.organization, &[account.actor]).await { break }
+                if imap::store(&mut connection, &uids, "-FLAGS.SILENT (\\Seen)").await.is_ok() { done.extend(items.iter().map(|(id, _)| *id)) }
+            }
+            imap::logout(connection).await;
+            Ok(())
+        }).await;
         sqlx::query("UPDATE message SET snoozed_until=NULL, seen=false WHERE id = ANY($1)").bind(&done).execute(&app.db).await?;
     }
     Ok(())

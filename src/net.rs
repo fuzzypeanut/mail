@@ -69,6 +69,8 @@ pub enum Failure {
     Protocol,
     Authentication,
     Timeout,
+    /// The platform does not confirm that the member may use Mail (PRD 0098). Says nothing about the server.
+    Access,
     /// The server answered that it is not available now (SMTP 421).
     Unavailable,
     /// The account is disabled: no connection is opened for it.
@@ -85,6 +87,7 @@ impl Failure {
             Failure::Protocol => "PROTOCOL_ERROR",
             Failure::Authentication => "AUTHENTICATION_FAILED",
             Failure::Timeout => "SERVER_TIMEOUT",
+            Failure::Access => "ACCESS_DENIED",
             Failure::Unavailable => "SERVER_UNAVAILABLE",
             Failure::Disabled => "ACCOUNT_DISABLED",
         }
