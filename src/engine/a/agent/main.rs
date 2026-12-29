@@ -797,6 +797,21 @@ impl Agent {
         if ended(child, 0, GONE_WITHIN_MS).is_empty() { unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0); } } else { self.alone = true }
     }
 
+    /// Ends what is left of a transport that is over. What the agent started is a script, and the watcher finds the
+    /// transport only through it. When the script ended by itself, or the watcher had to wait for the processor, the
+    /// transport can still be there, and would take mail without a lease while the agent says that nothing runs (E-29).
+    /// So once the watcher has had its time (`clear`) and the agent runs no program, a `master` or a session is ended
+    /// from here, whether anybody renews or not. What can not be ended ends the workload, as in `finish`.
+    /// The two other programs are what the agent started, so nothing stands between them and the watcher.
+    fn leaves_nothing(&mut self) {
+        if self.program.name != "postfix" || self.watch.is_none() || self.child.is_some() || monotonic_ms() < self.clear { return }
+        for left in at_work(&["master"]).into_iter().chain(at_work(&TAKES_MAIL)) {
+            if !runs(left) { continue }
+            log(&format!("process {left} of a transport that is over still ran, and is ended"));
+            if !ended(left, 0, GONE_WITHIN_MS).is_empty() { self.alone = true }
+        }
+    }
+
     /// The lease is over and the program is still there, because the watcher is about to end it or is ending it:
     /// the agent ends it now, so that nothing it answers afterwards speaks of a program that is on its way out.
     fn lapsed(&mut self) {
@@ -879,10 +894,10 @@ impl Agent {
     fn start(&mut self) -> bool {
         if self.alone { log(&format!("{} was not started: the workload is about to end", self.program.name)); return false }
         // A program is not started beside what is left of the one before: Postfix refuses to ("already running"). The
-        // time is what the watcher needs when it gets to run at once. Postfix's master, which the agent can not wait
-        // for as for its own child, is looked for as well: on a machine that keeps the watcher waiting it is there for longer.
-        let left = |agent: &Agent| agent.program.name == "postfix" && !at_work(&["master"]).is_empty();
-        while self.watch.is_some() && (monotonic_ms() < self.clear || (left(self) && self.leased())) { std::thread::sleep(Duration::from_millis(10)); }
+        // time is what the watcher needs when it gets to run at once; what is there after it is ended here.
+        while self.watch.is_some() && monotonic_ms() < self.clear { std::thread::sleep(Duration::from_millis(10)); }
+        self.leaves_nothing();
+        if self.alone { return false }
         // The lease the program was to start under can be over by now (the wait above, or whatever came before): no
         // program is started without one, not even for the moment the watcher would need to end it.
         if self.watch.is_some() && !self.leased() { log(&format!("{} was not started: the lease it was to run under is over", self.program.name)); return false }
@@ -1005,6 +1020,7 @@ impl Agent {
             log(&format!("the lease is over: {} was stopped", self.program.name));
             self.tell();
         }
+        self.leaves_nothing();
         if self.alone {
             if let Some(child) = self.child { let _ = ended(child, 0, LAST_LOOK_MS); }
             return Err(format!("the lease watcher is gone, or something of {} could not be ended: it does not run like that", self.program.name))
@@ -2096,6 +2112,16 @@ mod tests {
             agent.child = Some(last.id());
             agent.lapsed();
             assert!(agent.alone && agent.child.is_none() && !agent.start() && agent.collect().is_err(), "the agent goes on beside a program it could not end");
+            // The same for a session of a transport whose script is gone, which the watcher did not find.
+            static LEFT: Program = Program { name: "postfix", start: &["sleep", "600"], checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+            for begins in [true, false] {
+                let mut agent = volume_of(&LEFT);
+                agent.watch = Some(Watch { pipe: fs::File::options().write(true).open("/dev/null").expect("a pipe that nobody reads"), pid: 0 });
+                agent.until = monotonic_ms() + LONG;
+                assert!(!(begins && agent.start()) && agent.collect().is_err() && agent.alone && agent.child.is_none(), "the agent goes on beside a session it could not end");
+                assert!(runs(last.id()), "the session ended, so this case shows nothing");
+                end(&mut agent);
+            }
             last
         }).join().map(|mut last| { last.kill().expect("this thread has the right"); last.wait().expect("it ended"); }).expect("the thread without the right");
         let _ = fs::remove_dir_all(&directory);
@@ -2896,21 +2922,54 @@ mod tests {
         std::thread::sleep(Duration::from_millis(wire::STOPS_WITHIN_MS + 700));
         agent.collect().expect("the workload goes on");
         assert_eq!((agent.child, agent.lapses), (Some(again), 1));
-        // A master that is there for longer than the watcher should need (it had to wait for the processor): it is
-        // waited for all the same.
         stopped(&mut agent);
         for master in at_work(&["master"]) { unsafe { libc::kill(master as libc::pid_t, libc::SIGKILL); } }
         sees("the master is gone", || at_work(&["master"]).is_empty());
-        let mut before = Command::new(agent.root.join("master")).args(["-c", "while :; do sleep 0.05; done"]).spawn().expect("a master that is left");
-        sees("the master that is left", || !at_work(&["master"]).is_empty());
+        end(&mut agent);
+    }
+
+    /// Review of 3f043d8. A master whose script is gone is one that the watcher does not find, and nobody else ends it:
+    /// not the test either. The agent does, with nobody renewing and before it starts another; and when it can not,
+    /// it starts nothing and the workload ends.
+    #[test]
+    fn a_master_that_is_left_without_its_script_is_ended_or_ends_the_workload() {
+        let _one = one();
+        static MASTER: Program = Program { name: "postfix", start: &["sh", "-c", concat!(
+            "cd /tmp/fp-agent-test-postfix; cp -f \"$(command -v sh)\" master; cp -f \"$(command -v sh)\" smtpd; ",
+            "setsid ./master -c 'trap \"\" TERM; ./smtpd -c \"trap : TERM; while :; do sleep 0.05; done\" & while :; do sleep 0.05; done' & wait")],
+            checks: &[], reload: Some(&["true"]), ready: None, asks: None, given: None, told: &[], anew: None, cools: false, first: None };
+        let there = || !at_work(&["master"]).is_empty() && !at_work(&["smtpd"]).is_empty();
+        let gone = || at_work(&["master", "smtpd"]).is_empty();
+        let (first, part) = files(&[("main.cf", "a = 1\n")]);
+        let mut agent = watched(&MASTER);
+        agent.stage(1, &hash('1'), &part, &first).expect("staged");
+        agent.begin().expect("the agent starts");
+        agent.switch(1, &hash('1')).expect("the program starts");
+        // The script ends by itself just before the lease is over: the watcher looks for its family and finds nobody.
+        let left = |agent: &mut Agent| {
+            sees("the transport", there);
+            let script = agent.child.expect("a program");
+            unsafe { libc::kill(script as libc::pid_t, libc::SIGKILL); }
+            sees("the script is over", || !runs(script));
+            assert!(there(), "the transport ended with its script, so this case shows nothing");
+            let until = agent.until;
+            passes(until + wire::STOPS_WITHIN_MS + 200);
+        };
+        left(&mut agent);
+        // Nobody renews. The first look finds that the script is over; once the watcher has had its time the rest is ended.
+        sees("what was left is ended", || { agent.collect().expect("the workload goes on"); gone() });
+        assert_eq!((agent.child, agent.lapses, agent.state().running, agent.alone), (None, 1, false, false));
+        // The same, and the next thing the agent does is to start the transport again.
+        agent.renew(1, &hash('1'), monotonic_ms()).expect("it starts again");
+        left(&mut agent);
+        let before = at_work(&["master", "smtpd"]);
+        agent.reap();
         (agent.clear, agent.until) = (0, monotonic_ms() + LONG);
-        let over = Arc::new(AtomicBool::new(false));
-        let ends = over.clone();
-        let ending = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); ends.store(true, Ordering::SeqCst); before.kill().expect("it is ended"); let _ = before.wait(); });
-        assert!(agent.start() && over.load(Ordering::SeqCst), "the transport was started beside a master that still ran");
-        ending.join().expect("the master that was left");
+        assert!(agent.start() && !agent.alone, "the transport was not started again");
+        assert!(before.iter().all(|pid| !runs(*pid)), "the transport was started beside one that still ran");
+        sees("the new transport", there);
         stopped(&mut agent);
-        for master in at_work(&["master"]) { unsafe { libc::kill(master as libc::pid_t, libc::SIGKILL); } }
+        for pid in at_work(&["master", "smtpd"]) { unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); } }
         end(&mut agent);
     }
 
