@@ -171,7 +171,8 @@ crowd=$(fixture background_crowd_ids | tail -1)
 others="FROM account WHERE (organization, actor) IN (SELECT organization, actor FROM account WHERE email='access-sync@example.test') AND email<>'access-sync@example.test'"
 for _ in $(seq 1 300); do
     sql "UPDATE account SET sync_requested=false, sync_continues=false, next_sync_at=clock_timestamp() + interval '1 hour' WHERE id IN (SELECT id $others)"
-    [ "$(sql "SELECT count(*) $others AND sync_claim IS NOT NULL")" != 0 ] || break
+    sql "UPDATE account SET next_sync_at=clock_timestamp() + interval '1 hour' WHERE email='access-sync@example.test'"
+    [ "$(sql "SELECT count(*) $others AND sync_claim IS NOT NULL") $(mailbox 'sync_claim IS NULL AND NOT sync_requested')" != '0 t' ] || break
     sleep .2
 done
 expect "the member's other mailboxes that are being synchronized" "$(sql "SELECT count(*) $others AND sync_claim IS NOT NULL")" 0
@@ -180,6 +181,8 @@ BEGIN;
 INSERT INTO actor_access (organization, actor, authorized_at) SELECT 'org-first', actor, clock_timestamp() FROM unnest('$crowd'::uuid[]) actor;
 INSERT INTO account SELECT (jsonb_populate_record(a, jsonb_build_object('id', gen_random_uuid(), 'actor', c.actor, 'status', 'connected',
     'email', 'crowd@example.test', 'next_sync_at', clock_timestamp() - interval '1 day', 'last_sync_at', NULL, 'sync_requested', false,
+    -- On the same server as the requested one, which would otherwise have a place of its own there.
+    'imap_host', (SELECT imap_host FROM account WHERE email='access-sync@example.test'),
     'sync_claim', NULL, 'sync_lease_until', NULL))).*
     FROM account a, unnest('$crowd'::uuid[]) c(actor) WHERE a.email='access-send@example.test';
 -- Whose turn came when. The end of a synchronization says nothing about that: those of the 320 fail at once.
@@ -191,8 +194,9 @@ COMMIT;
 SQL
 for _ in $(seq 1 150); do [ "$(mailbox 'last_sync_at IS NOT NULL')" != t ] || break; sleep .2; done
 expect 'the synchronization that a member asked for beside 320 allowed members' "$(mailbox 'last_sync_at IS NOT NULL')" t
+expect 'the recorded turn of the requested synchronization' "$(sql "SELECT count(*)>0 FROM access_turn WHERE email='access-sync@example.test'")" t
 earlier=$(sql "SELECT count(*) FROM access_turn WHERE email='crowd@example.test' AND n < (SELECT min(n) FROM access_turn WHERE email='access-sync@example.test')")
-# Three can start with it at the same moment.
+# A few can start with it at the same moment.
 [ "$earlier" -le 20 ] || { echo "FAIL the synchronization that a member asked for began after $earlier others"; on_failure; exit 1; }
 sql "UPDATE account SET next_sync_at=clock_timestamp() WHERE id IN (SELECT id $others)"
 sql 'DROP TRIGGER access_turn ON account; DROP FUNCTION access_turn(); DROP TABLE access_turn' >/dev/null
