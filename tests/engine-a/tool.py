@@ -5,9 +5,10 @@ workload's revision volume, writing the test resolver's zone, and comparing what
                            host name, the hosted domains, the listener ports, the maximum message size and the DKIM
                            keys the filter names. Refuses a revision that holds a key or reads one from anywhere but
                            the operator secrets the definitions mount.
-  keys REVISION OUT        makes the run's test keys in OUT: a TLS key and certificate for the engine and for the
+  keys REVISION OUT [NAME] makes the run's test keys in OUT: a TLS key and certificate for the engine and for the
                            peer, one DKIM key for each key the revision names, and one for the peer. Test material;
-                           it leaves with the run.
+                           it leaves with the run. NAME begins the workloads' container names: the engine's certificate
+                           carries them too, and a second binding names the workloads by them.
   volume PROGRAM           copies /input/PROGRAM into /volume/revisions/HASH/PROGRAM and points /volume/current at
                            it, owned as the profile says and with the modes the renderer's writer gave the files; and
                            fills the program's operator secret, mounted at /secret, with its test keys from /keys.
@@ -39,6 +40,11 @@ workload's revision volume, writing the test resolver's zone, and comparing what
                            STATUS_DIRECTORY/PROGRAM.status, .mountinfo (the pod's /proc/1) and .processes ("UID COMMAND"
                            of every process of the pod's container, read by the node), and fails unless the pods as
                            admitted and as they run are the recorded profile, with the listed exceptions and no other
+  leaks LOGS ACCOUNTS SECRETS
+                           reads every file of the directory LOGS (the logs of a run's workloads and of Mail's cases)
+                           and fails when one holds a credential of ACCOUNTS or of a live case, as it is or in the
+                           base64 of a sign-in, a credential's hash, or a line of a private key of SECRETS. It fails
+                           too when a log is empty or no log names an account: a search of nothing shows nothing.
 
 Standard library only. Synthetic .test names only.
 """
@@ -57,6 +63,7 @@ TLS_KEY, TLS_CERTIFICATE, DKIM_KEYS = "/secrets/tls/key.pem", "/secrets/tls/cert
 # Pigeonhole gives the directories it makes the mode of the script it runs.
 FILE_MODES = {"postfix": 0o644, "dovecot": 0o640, "rspamd": 0o640}
 PEER, FORGED = "peer.test", "forged.test"
+DOUBTFUL = "doubtful.test"   # it says nothing about who sends for it, and its policy is to quarantine: 6 in Mail's score table
 UNREACHABLE = "unreachable.test"   # a zone whose name servers do not answer: the test resolver fails every query for it
 PEER_SELECTOR = "peer-test-2026"
 PROBE = "leak-probe.invalid"
@@ -64,6 +71,8 @@ PROBE = "leak-probe.invalid"
 # range K3s gives a single node): the transport's pod asks its one resolver who connected. Refused, like every name
 # outside the zones; counted apart so that any other name still fails the run.
 REVERSE = re.compile(r"(\d+\.2\.0\.192|\d+\.\d+\.42\.10)\.in-addr\.arpa\Z")
+# The same for the network of a second installation (198.51.100.0/24, moves.sh), and only for a run that is on it.
+REVERSE_SECOND = re.compile(r"\d+\.100\.51\.198\.in-addr\.arpa\Z")
 
 
 def fail(message):
@@ -119,7 +128,7 @@ def plan(revision):
     for domain, selector, path in keys:
         if not DOMAIN.match(domain) or not KEY_NAME.match(selector) or path != "%s/%s.key" % (DKIM_KEYS, selector):
             fail("the DKIM key of %s must be named by its selector and read from %s/SELECTOR.key" % (domain, DKIM_KEYS))
-    if set(domains) & {PEER, FORGED, UNREACHABLE} or any(d.endswith("." + z) for d in domains for z in (PEER, FORGED, UNREACHABLE)):
+    if set(domains) & {PEER, FORGED, DOUBTFUL, UNREACHABLE} or any(d.endswith("." + z) for d in domains for z in (PEER, FORGED, DOUBTFUL, UNREACHABLE)):
         fail("the revision hosts a domain the harness keeps for the synthetic peer")
     print("PLAN_HOSTNAME=%s" % hostname.group(1))
     print("PLAN_DOMAINS=%s" % ",".join(domains))
@@ -135,7 +144,7 @@ def read_plan(path):
     return dict(line.split("=", 1) for line in pathlib.Path(path).read_text().splitlines() if line)
 
 
-def keys(revision, out):
+def keys(revision, out, containers=None):
     out = pathlib.Path(out)
     values = {}
     for line in subprocess.run([sys.executable, "-I", "-B", __file__, "plan", revision], check=True, capture_output=True, text=True).stdout.splitlines():
@@ -165,7 +174,10 @@ def keys(revision, out):
     # the name of an approved destination and verifies the certificate for that same name, so a certificate for the
     # host name alone would be refused there (PRD 0093, piece 8c-9).
     authority(out / "engine-ca", "mail-engine-a-test engine authority")
-    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth", ("postfix", "dovecot"))
+    issued(out / "engine-ca", out / "tls", values["PLAN_HOSTNAME"], "serverAuth",
+           ("postfix", "dovecot") + ((containers + "-postfix-1", containers + "-dovecot-1") if containers else ()))
+    # The PostgreSQL of the live cases, for the Mail binary, which verifies its database's certificate (helm-mail.sh).
+    issued(out / "engine-ca", out / "database", "db", "serverAuth")
     # The control link (PRD 0093 order step 8, 8c): a second authority of this run issues one certificate to each
     # agent and one to Mail. Each agent's operator secret holds its own key, its certificate and the authority's
     # certificate; Mail's binding holds its own. "stranger" is from the same authority under another name, and
@@ -178,15 +190,20 @@ def keys(revision, out):
     issued(out / "control-ca", out / "control" / "stranger", "stranger.control.mail-engine-a.internal", "clientAuth")
     authority(out / "outsider-ca", "mail-engine-a-test unknown authority")
     issued(out / "outsider-ca", out / "control" / "outsider", "mail.control.mail-engine-a.internal", "clientAuth")
-    # Mail's binding to this deployment: operator configuration, read by Mail from one directory.
-    binding = out / "binding"
-    binding.mkdir(parents=True, exist_ok=True)
-    (binding / "binding.json").write_text(json.dumps({"version": 1, "hostname": values["PLAN_HOSTNAME"], "transport": "postfix", "store": "dovecot",
-                                                      "filter": "rspamd", "resolver": values["PLAN_RESOLVER"]}))
-    shutil.copyfile(out / "control-ca" / "ca.pem", binding / "agent-ca.pem")
-    shutil.copyfile(out / "engine-ca" / "ca.pem", binding / "engine-ca.pem")
-    shutil.copyfile(out / "control" / "mail" / "cert.pem", binding / "client-cert.pem")
-    shutil.copyfile(out / "control" / "mail" / "key.pem", binding / "client-key.pem")
+    # Mail's binding to this deployment: operator configuration, read by Mail from one directory. The second one names
+    # the workloads by their containers: a Mail that is on the networks of two installations tells them apart by that.
+    names = {"binding": "%s"}
+    if containers:
+        names["binding-by-container"] = containers + "-%s-1"
+    for directory, name in names.items():
+        binding = out / directory
+        binding.mkdir(parents=True, exist_ok=True)
+        (binding / "binding.json").write_text(json.dumps({"version": 1, "hostname": values["PLAN_HOSTNAME"], "transport": name % "postfix", "store": name % "dovecot",
+                                                          "filter": name % "rspamd", "resolver": values["PLAN_RESOLVER"]}))
+        shutil.copyfile(out / "control-ca" / "ca.pem", binding / "agent-ca.pem")
+        shutil.copyfile(out / "engine-ca" / "ca.pem", binding / "engine-ca.pem")
+        shutil.copyfile(out / "control" / "mail" / "cert.pem", binding / "client-cert.pem")
+        shutil.copyfile(out / "control" / "mail" / "key.pem", binding / "client-key.pem")
     (out / "dkim").mkdir(parents=True, exist_ok=True)
     wanted = [(out / "dkim", pair.split(":")[1]) for pair in filter(None, values["PLAN_DKIM"].split(","))]
     # The peer signs its own mail, so that the filter has a signature to verify (owner decision 12).
@@ -318,7 +335,9 @@ def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=
                "mx.peer.test": {"A": [peer_address], "TXT": ["v=spf1 %s -all" % senders]},
                "_dmarc." + PEER: {"TXT": ["v=DMARC1; p=reject"]},
                "%s._domainkey.%s" % (PEER_SELECTOR, PEER): {"TXT": [key(pathlib.Path(secrets, "peer", PEER_SELECTOR + ".pub.der"))]},
-               FORGED: {"TXT": ["v=spf1 -all"]}, "_dmarc." + FORGED: {"TXT": ["v=DMARC1; p=reject"]}}
+               FORGED: {"TXT": ["v=spf1 -all"]}, "_dmarc." + FORGED: {"TXT": ["v=DMARC1; p=reject"]},
+               # doubtful.test: spam at medium sensitivity and not at low, for the live case that changes the sensitivity (E-8).
+               DOUBTFUL: {"TXT": ["v=spf1 ?all"]}, "_dmarc." + DOUBTFUL: {"TXT": ["v=DMARC1; p=quarantine"]}}
     domains = values["PLAN_DOMAINS"].split(",")
     for domain in domains:
         records.setdefault(domain, {})["MX"] = [[10, values["PLAN_HOSTNAME"]]]
@@ -329,7 +348,7 @@ def zone(plan_path, secrets, out, transport_address, peer_address, mail_address=
     for public in sorted(pathlib.Path(secrets, "dkim").glob("*.pub.der")):
         for domain in domains:
             records.setdefault("%s._domainkey.%s" % (public.name[:-len(".pub.der")], domain), {"TXT": [key(public)]})
-    zones = set(domains) | {PEER, FORGED, UNREACHABLE}
+    zones = set(domains) | {PEER, FORGED, DOUBTFUL, UNREACHABLE}
     # The domains of the fixture's blocked senders are zones with no record: they publish nothing, so the filter has
     # nothing against their mail, and what files it is the recipient's lists alone.
     senders, kept = pathlib.Path(plan_path).with_name("senders.txt"), set(zones)
@@ -444,6 +463,8 @@ def isolation(network_path, queries_path, zone_path):
             errors.append("%s publishes a port: %s %s" % (name, host.get("PortBindings"), published))
         if sorted(settings.get("Networks") or {}) != [network["Name"]] or host.get("NetworkMode") != network["Name"]:
             errors.append("%s is on %s, not only on %s" % (name, sorted(settings.get("Networks") or {}), network["Name"]))
+    subnets = [given.get("Subnet") for given in (network.get("IPAM") or {}).get("Config") or []]
+    own = REVERSE_SECOND if subnets == ["198.51.100.0/24"] else REVERSE
     answered, outside, probes, reverse = {}, [], 0, 0
     for line in pathlib.Path(queries_path).read_text().splitlines():
         entry = json.loads(line)
@@ -452,7 +473,7 @@ def isolation(network_path, queries_path, zone_path):
             answered[entry["rcode"]] = answered.get(entry["rcode"], 0) + 1
         elif name == PROBE and entry["rcode"] == "REFUSED" and not entry["answers"]:
             probes += 1   # the smoke case that shows the resolver refuses a name outside its zones
-        elif REVERSE.match(name) and entry["rcode"] == "REFUSED" and not entry["answers"]:
+        elif own.match(name) and entry["rcode"] == "REFUSED" and not entry["answers"]:
             reverse += 1
         else:
             outside.append("%s %s from %s (%s)" % (entry["type"], name, entry["from"], entry["rcode"]))
@@ -654,11 +675,56 @@ def profile_k3s(root, status_directory):
           "profile is the two listed exceptions of Postfix and nothing else (PRD 0093 E-23, on K3s)")
 
 
+# The credentials the live cases and the contract fixtures plant (src/engine/a/live.rs, src/engine/fixtures.json).
+PLANTED = re.compile(rb"synthetic-(?:[a-z0-9]+-)*(?:credential|secret|guess)\b")
+
+
+def leaks(logs, accounts, secrets):
+    """E-6 for the log lines. What is found is named by its kind and its place, never by its value."""
+    import base64
+    wanted, addresses = {}, []
+    for line in pathlib.Path(accounts).read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            address, credential, _ = line.split()
+            addresses.append(address.encode())
+            wanted[credential.encode()] = "a credential"
+            wanted[base64.b64encode(("\0%s\0%s" % (address, credential)).encode())] = "a sign-in with its credential"
+    for start in range(3):   # the text at each place it can have in a group of three bytes, without the ends that depend on what is beside it
+        wanted[base64.b64encode(b"x" * start + b"synthetic-credential")[4 if start else 0:-4]] = "a credential in base64"
+    keys = 0
+    for path in sorted(pathlib.Path(secrets).rglob("*")):
+        text = path.read_bytes() if path.is_file() else b""
+        if b"PRIVATE KEY-----" in text:
+            body = [line.strip() for line in text.splitlines() if len(line.strip()) >= 40 and b"-----" not in line]
+            keys += bool(body)
+            # The first line of a key is the same for every key of its kind.
+            for line in body[1:] or body: wanted[line[:40]] = "a line of a private key"
+    if not addresses or not keys:
+        fail("there is no credential or no private key to look for")
+    named, found, size = False, [], 0
+    for path in sorted(pathlib.Path(logs).iterdir()):
+        text = path.read_bytes()
+        size += len(text)
+        if not text.strip(): found.append("%s is empty, so it shows nothing" % path.name)
+        named |= any(address in text for address in addresses)
+        for number, line in enumerate(text.splitlines(), 1):
+            kinds = {kind for value, kind in wanted.items() if value in line}
+            if PLANTED.search(line): kinds.add("a credential of a live case")
+            if b"$argon2" in line.lower(): kinds.add("a credential's hash")
+            if b"PRIVATE KEY" in line: kinds.add("a private key")
+            found += ["%s, line %d, holds %s" % (path.name, number, kind) for kind in sorted(kinds)]
+    if not named: found.append("no log names an account of the run, so the search shows nothing")
+    for one in found[:20]: print("ERROR " + one, file=sys.stderr)
+    if found: fail("%d places in the logs (PRD 0093 E-6)" % len(found))
+    print("SEARCHED %d files, %d bytes, for %d credentials and the lines of %d private keys" % (len(list(pathlib.Path(logs).iterdir())), size, len(addresses), keys))
+
+
 if __name__ == "__main__":
     command, arguments = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
-    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "empty": (empty, 1), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2), "profile-k3s": (profile_k3s, 2)}
+    commands = {"plan": (plan, 1), "keys": (keys, 2), "volume": (volume, 1), "empty": (empty, 1), "leaks": (leaks, 3), "space": (space, 2), "zone": (zone, 5), "secret-manifests": (secret_manifests, 2), "links": (links, 2), "running": (running, 2), "isolation": (isolation, 3), "profile": (profile, 2), "profile-k3s": (profile_k3s, 2)}
     commands["verdict"] = (verdict, max(1, len(arguments)))
     commands["zone"] = (zone, 6 if len(arguments) == 6 else 5)
+    commands["keys"] = (keys, 3 if len(arguments) == 3 else 2)
     if command not in commands or len(arguments) != commands[command][1]:
         sys.exit("usage:" + __doc__.split("\n\n")[1])
     commands[command][0](*arguments)

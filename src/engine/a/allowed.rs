@@ -126,11 +126,14 @@ fn variables(value: &str, sign: char, first: impl Fn(char) -> bool, rest: impl F
 
 /// What a file beside main.cf and master.cf is: a table of keys and values, a table of keys and replies, or the header table.
 #[derive(Clone, Copy, PartialEq)]
-enum Table { Plain, Access, Headers, Domains, Aliases, Mailboxes, Closed, Own, Identities, Senders, Routes }
+enum Table { Plain, Access, Headers, Returns, Replies, Domains, Aliases, Mailboxes, Closed, Own, Identities, Senders, Routes }
 
 /// The two ends the template gives mail for the server itself, with the program of each (src/engine/a/render/postfix.rs).
 const NO_LOCAL: (&str, &str) = ("error:5.1.1 this server has no local mailboxes", "error");
 const DISCARDED: (&str, &str) = ("discard:mail for the postmaster of this server has no mailbox yet and is discarded", "discard");
+/// The end of what waits for a mailbox or from a sender of a closed domain: it stays in the queue. The service is
+/// `retry`, whose program is the one of `error`.
+const MOVING: (&str, &str) = ("retry:4.2.1 mail of this domain waits while the domain is moved", "retry");
 /// Mail to another server whose sender's mailbox is gone, and the program of that end.
 const NO_SENDER: (&str, &str) = ("error:5.1.8 the mailbox that sent this message no longer exists", "error");
 /// What the postmaster of the server's name is renamed to when that name is hosted and has no such mailbox: no mailbox, and discarded.
@@ -163,6 +166,20 @@ fn header_closed() -> [String; 2] {
     let name = signs.join(r#"([\\"[:space:]]|\(.*\))*"#);
     [format!("/^({headers})[[:space:]]*:[^@%]*[@%].*{name}/ REJECT 5.7.1 No such address"), format!("/^({headers})[[:space:]]*:.*{name}.*!/ REJECT 5.7.1 No such address")]
 }
+
+/// The transport's own notices go through a cleanup service of their own, which takes the identifiers of mailboxes out. The
+/// one service that Postfix does not ship, the overrides of the services concerned, each exactly so, and the two tables;
+/// all written out here, not taken from the renderer.
+const RETURNS: &str = "returns unix n - n - 0 cleanup";
+const NOTICES: &[&str] = &["  -o { internal_mail_filter_classes = bounce }", "  -o { cleanup_service_name = returns }"];
+const NOTICE_SERVICES: [(&str, &[&str]); 4] = [("bounce", NOTICES), ("defer", NOTICES), ("trace", NOTICES),
+    ("returns", &["  -o { header_checks = }", "  -o { non_smtpd_milters = }", "  -o { body_checks = regexp:$config_directory/return_checks }"])];
+const RETURN_CHECKS: [&str; 6] = ["if /[0-9a-f-]{36}@(sender[.])?mailbox[.]invalid/", "/^[[:space:]]/ IGNORE",
+    "/[0-9a-f-]{36}@(sender[.])?mailbox[.]invalid.*[0-9a-f-]{36}@(sender[.])?mailbox[.]invalid.*[0-9a-f-]{36}@(sender[.])?mailbox[.]invalid/ IGNORE",
+    "/^(.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)$/ REPLACE ${1}mailbox${2}mailbox${4}",
+    "/^(.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)$/ REPLACE ${1}mailbox${2}", "endif"];
+const STORE_REPLIES: [&str; 2] = ["/^(.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)$/ ${1}mailbox${2}mailbox${4}",
+    "/^(.*)[0-9a-f-]{36}(@(sender[.])?mailbox[.]invalid.*)$/ ${1}mailbox${2}"];
 
 /// The kind of table a parameter of main.cf names.
 fn table_of(parameter: &str) -> Option<Table> {
@@ -210,6 +227,11 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
     } else if name == "nested_header_checks" {
         // Nothing: the header table is for the message's own headers, never another table for those inside it.
         if !value.is_empty() { found.error(place, format!("{name} is not empty: {value:?}")); }
+    } else if ["body_checks", "cleanup_service_name", "internal_mail_filter_classes"].contains(&name) {
+        // Read with the services of the transport's own notices (`NOTICE_SERVICES`), and set nowhere else: no other message is changed.
+        found.error(place, format!("{name} is set for other mail than the transport's own notices"));
+    } else if name == "lmtp_reply_filter" {
+        table(found, value, Table::Replies);
     } else if name == "transport_maps" {
         table(found, value, Table::Own);
     } else if name == "smtpd_client_event_limit_exceptions" {
@@ -249,10 +271,10 @@ fn postfix_value(found: &mut Found, name: &str, value: &str, place: &str, tables
     }
 }
 
-/// Returns what each address is renamed to.
-fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String, String> {
-    if files.keys().any(|name| name.contains('/')) { found.error("postfix", "holds something that is not a file".into()); return BTreeMap::new() }
-    for required in ["main.cf", "master.cf"] { if !files.contains_key(required) { found.error("postfix", format!("has no {required}")); return BTreeMap::new() } }
+/// Returns what each address is renamed to, and the identifiers of the mailboxes whose mail stays in the queue.
+fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> (BTreeMap<String, String>, BTreeSet<String>) {
+    if files.keys().any(|name| name.contains('/')) { found.error("postfix", "holds something that is not a file".into()); return Default::default() }
+    for required in ["main.cf", "master.cf"] { if !files.contains_key(required) { found.error("postfix", format!("has no {required}")); return Default::default() } }
     let mut tables = BTreeMap::new();
     let mut parameters = BTreeSet::new();
     for (number, line) in lines(files["main.cf"], found, "postfix/main.cf").into_iter().enumerate() {
@@ -263,8 +285,19 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
         postfix_value(found, parameter, value, &place, &mut tables);
     }
     let (mut service, mut services, mut overrides): (Option<(String, String)>, BTreeSet<String>, BTreeSet<(Option<(String, String)>, String)>) = (None, BTreeSet::new(), BTreeSet::new());
+    let mut notices: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (number, line) in lines(files["master.cf"], found, "postfix/master.cf").into_iter().enumerate() {
         let place = format!("postfix/master.cf:{}", number + 1);
+        if let Some(named) = service.as_ref().map(|(named, _)| named).filter(|named| NOTICE_SERVICES.iter().any(|(service, own)| service == named && own.contains(&line))) {
+            found.uses("postfix", "parameter", line.trim_start_matches("  -o { ").split(' ').next().unwrap_or(""), &place);
+            if line.contains(" body_checks ") {
+                found.uses("postfix", "lookup-table-type", "regexp", &place);
+                found.uses("postfix", "parameter", "config_directory", &place);
+                if tables.insert("return_checks".into(), Table::Returns).is_some() { found.error(&place, "body_checks reads the table return_checks as two kinds of table".into()); }
+            }
+            notices.entry(named.clone()).or_default().push(line);
+            continue
+        }
         if let Some((parameter, value)) = line.strip_prefix("  -o { ").and_then(|rest| rest.strip_suffix(" }")).and_then(|inner| inner.split_once(" = "))
             .filter(|(parameter, value)| name(parameter) && value.chars().next().is_some_and(|c| !c.is_whitespace())) {
             if service.as_ref().is_none_or(|(_, kind)| kind != "inet") { found.error(&place, "an override that belongs to no network service".into()); }
@@ -288,14 +321,18 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
             // A network service is named by the port the template chose. A name could carry an address to listen on.
             if !port(named).is_some_and(|port| port > 1023) { found.error(&place, format!("network service {named:?} is not a port above 1023")); }
         } else {
-            found.uses("postfix", "master-service", &format!("{named}/{kind}"), &place);
+            // The one service of the template's own, or one that Postfix ships.
+            if line != RETURNS { found.uses("postfix", "master-service", &format!("{named}/{kind}"), &place); }
         }
+    }
+    for (named, own) in NOTICE_SERVICES {
+        if notices.get(named).map(Vec::as_slice) != Some(own) { found.error("postfix/master.cf", format!("does not take the identifiers out of the transport's own notices at the service {named}")); }
     }
     if !services.contains("lmtp") { found.error("postfix/master.cf", "has no service lmtp, which virtual_transport delivers through".into()); }
     if parameters.contains("local_transport") && !services.contains(NO_LOCAL.1) { found.error("postfix/master.cf", "has no service error, which local_transport refuses through".into()); }
     // A message is bound to its mailbox (piece 8c-21): every part of the renaming is there, or nothing may be staged.
     for required in ["virtual_alias_domains", "virtual_alias_maps", "virtual_mailbox_domains", "virtual_mailbox_maps", "smtpd_recipient_restrictions",
-        "sender_canonical_classes", "sender_canonical_maps", "smtp_generic_maps", "lmtp_generic_maps", "sender_dependent_default_transport_maps"] {
+        "sender_canonical_classes", "sender_canonical_maps", "smtp_generic_maps", "lmtp_generic_maps", "sender_dependent_default_transport_maps", "lmtp_reply_filter"] {
         if !parameters.contains(required) { found.error("postfix/main.cf", format!("does not set {required}")); }
     }
     let hosted: BTreeSet<&str> = files.iter().filter(|(file, _)| tables.get(**file) == Some(&Table::Domains))
@@ -304,6 +341,8 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
     // What each address is renamed to as a sender, where a return to that goes, what it is written as when a message leaves, the senders that have a way out, and the end of every other.
     let (mut sent_as, mut returned, mut written_as, mut routed, mut ended): (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>, BTreeSet<String>, bool) = Default::default();
     // The postmaster that is nobody: the address that is renamed so, whether that form is discarded, and what is refused for good.
+    // The senders and the mailboxes of closed domains, whose mail stays in the queue, and the domains deferred at RCPT.
+    let (mut kept, mut waiting, mut deferred): (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) = Default::default();
     let (mut unowned, mut discarded, mut refused): (Option<String>, bool, BTreeSet<String>) = Default::default();
     for (file, bytes) in files.iter().filter(|(file, _)| !["main.cf", "master.cf"].contains(*file)) {
         let place = format!("postfix/{file}");
@@ -313,6 +352,11 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
             let written = lines(bytes, found, &place);
             let [address, route] = header_closed();
             if written != [HEADER_CHECK, address.as_str(), route.as_str()] { found.error(&place, "is not the header table the template writes".into()); }
+            continue
+        }
+        if table == Table::Returns || table == Table::Replies {
+            let fixed: &[&str] = if table == Table::Returns { &RETURN_CHECKS } else { &STORE_REPLIES };
+            if lines(bytes, found, &place) != fixed { found.error(&place, "is not the table that takes the identifiers out of the transport's own notices".into()); }
             continue
         }
         if table == Table::Closed {
@@ -325,12 +369,13 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
                 // A name of the server is refused and the postmaster of one is discarded: two fixed texts and no other end.
                 let place = format!("{place}:{}", number + 1);
                 let postmaster = left.strip_prefix("postmaster@").filter(|name| host(name) && !internal(name));
-                let end = if value == NO_LOCAL.0 && host(left) { Some(NO_LOCAL.1) } else if value == DISCARDED.0 && (postmaster.is_some() || left == NOBODY) { Some(DISCARDED.1) } else { None };
+                let end = if value == NO_LOCAL.0 && host(left) { Some(NO_LOCAL.1) } else if value == DISCARDED.0 && (postmaster.is_some() || left == NOBODY) { Some(DISCARDED.1) }
+                    else if value == MOVING.0 && internal_address(left) && waiting.insert(left[..36].to_owned()) { Some(MOVING.1) } else { None };
                 discarded |= left == NOBODY;
                 match end {
                     None => found.error(&place, "is not a line of the table of the server's own names".into()),
                     Some(program) => {
-                        found.uses("postfix", "daemon-program", program, &place);
+                        found.uses("postfix", "daemon-program", if program == MOVING.1 { NO_LOCAL.1 } else { program }, &place);
                         if !services.contains(program) { found.error(&place, format!("delivers through the service {program}, which master.cf does not have")); }
                         if hosted.contains(postmaster.unwrap_or(left)) { found.error(&place, format!("names {left}, which is hosted: its mail would not reach the store")); }
                     }
@@ -348,6 +393,7 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
             let good = match table {
                 Table::Access => {
                     if Some(value) == CLOSED_ADDRESSES[0].split_once(' ').map(|(_, reply)| reply) { refused.insert(left.to_owned()); }
+                    if value.starts_with("450 4.2.1 ") { deferred.insert(left.to_owned()); }
                     key(left) && reply() && !internal(left)
                 }
                 Table::Domains => domain(left) && value == "hosted" && !internal(left),
@@ -372,6 +418,11 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
                     found.uses("postfix", "daemon-program", NO_SENDER.1, &format!("{place}:{}", number + 1));
                     value == NO_SENDER.0 && !std::mem::replace(&mut ended, true)
                 }
+                // The mailbox of a closed domain: what its member submitted stays in the queue, and goes nowhere else.
+                Table::Routes if value == MOVING.0 => {
+                    found.uses("postfix", "daemon-program", NO_LOCAL.1, &format!("{place}:{}", number + 1));
+                    services.contains(MOVING.1) && sender_address(left) && kept.insert(left[..36].to_owned()) && routed.insert(left.to_owned())
+                }
                 Table::Routes => sender_address(left) && value == "DUNNO" && routed.insert(left.to_owned()),
                 Table::Mailboxes => internal_address(left) && value == "hosted" && delivered.insert(left.to_owned()),
                 _ => key(left) && key(value) && !internal(left) && !internal(value),
@@ -388,13 +439,19 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
     if returned != delivered.iter().map(|internal| (sender(internal), internal.clone())).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not return a message to the mailbox that sent it".into()); }
     if written_as != renamed.iter().map(|(address, internal)| (sender(internal), address.clone())).collect::<BTreeMap<String, String>>() { found.error("postfix", "does not write each mailbox's identifier as the address that is renamed to it".into()); }
     if !ended || routed != delivered.iter().map(sender).collect::<BTreeSet<String>>() { found.error("postfix", "does not keep the mail of exactly the mailboxes that are gone from other servers".into()); }
+    // A closed domain is closed in every way or in none: its mailboxes are the ones whose mail waits, all of them, what
+    // their members submitted waits too, and the domain is deferred at RCPT.
+    let of = |address: &str| address.split_once('@').map(|(_, domain)| domain.to_owned()).unwrap_or_default();
+    let closed: BTreeSet<String> = renamed.iter().filter(|(_, to)| waiting.contains(&to[..36])).map(|(address, _)| of(address)).collect();
+    let within: BTreeSet<String> = renamed.iter().filter(|(address, _)| closed.contains(&of(address))).map(|(_, to)| to[..36].to_owned()).collect();
+    if waiting != within || kept != waiting || !closed.is_subset(&deferred) { found.error("postfix", "does not keep in the queue exactly the mail of the domains that are closed".into()); }
     // Renamed to nobody and not discarded, its mail would be returned to a sender anyone can claim to be; discarded
     // and not refused at RCPT, mail that a sender addressed to it would be lost without a word.
     if unowned.is_some() != discarded || unowned.is_some_and(|address| !refused.contains(&address) || renamed.contains_key(&address)) {
         found.error("postfix", "does not refuse and discard exactly the one postmaster that is no mailbox".into());
     }
     for table in tables.keys() { if !files.contains_key(table.as_str()) { found.error("postfix", format!("names the table {table}, which is not rendered")); } }
-    renamed
+    (renamed, waiting)
 }
 
 // ---------------------------------------------------------------- Dovecot
@@ -402,7 +459,7 @@ fn postfix(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
 /// The extension that brings a word of a generated script; None for core Sieve. Words that are not here are refused.
 fn sieve_word(word: &str) -> Option<Option<&'static str>> {
     match word {
-        "require" | "if" | "anyof" | "allof" | "not" | "stop" | "address" | "header" | "exists" | ":is" | ":matches" | ":contains" | ":all" | ":domain" => Some(None),
+        "require" | "if" | "anyof" | "allof" | "not" | "stop" | "address" | "header" | "exists" | ":is" | ":matches" | ":contains" | ":all" | ":domain" | ":localpart" => Some(None),
         "fileinto" => Some(Some("fileinto")),
         ":create" => Some(Some("mailbox")),
         "addflag" | "hasflag" => Some(Some("imap4flags")),
@@ -490,9 +547,9 @@ fn dovecot_value_kind(setting: &str) -> Option<&'static str> {
     })
 }
 
-/// Returns the internal address the store knows each address's mailbox by.
-fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String, String> {
-    let Some(conf) = files.get("dovecot.conf") else { found.error("dovecot", "has no dovecot.conf".into()); return BTreeMap::new() };
+/// Returns the internal address the store knows each address's mailbox by, and the mailboxes of closed domains.
+fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> (BTreeMap<String, String>, BTreeSet<String>) {
+    let Some(conf) = files.get("dovecot.conf") else { found.error("dovecot", "has no dovecot.conf".into()); return Default::default() };
     type Stack = Vec<(String, Option<String>)>;
     let (mut stack, mut settings, mut referenced, mut placed, mut opened): (Stack, BTreeMap<String, Vec<String>>, BTreeSet<(String, &str)>, BTreeSet<(Stack, String)>, BTreeSet<Stack>) = Default::default();
     for (number, line) in lines(conf, found, "dovecot/dovecot.conf").into_iter().enumerate() {
@@ -580,6 +637,8 @@ fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
     let (mut homes, mut delivered): (BTreeMap<&str, &str>, BTreeMap<&str, (&str, &str)>) = Default::default();
     for (file, bytes) in files.iter().filter(|(file, _)| **file != "dovecot.conf") {
         let place = format!("dovecot/{file}");
+        // The mailboxes of closed domains, for the agent: the store reads no such file, so no setting names it.
+        if *file == "closed" { continue }
         if *file == "passwd" || *file == "users" {
             if !referenced.contains(&((*file).to_owned(), "file")) { found.error(&place, "is a user file no setting names".into()); }
             for (number, line) in lines(bytes, found, &place).into_iter().enumerate() {
@@ -623,7 +682,23 @@ fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
         if named("domain") && !(some(stem, |c| alnum(c) || ".-".contains(c)) && stem.starts_with(alnum) && stem.ends_with(alnum)) { found.error(&place, "is a script of no domain".into()); }
         sieve(bytes, found, &place, &loaded);
     }
-    delivered.into_iter().map(|(internal, (address, _))| (address.to_owned(), internal.to_owned())).collect()
+    let mut closed = BTreeSet::new();
+    if let Some(bytes) = files.get("closed") {
+        let written = lines(bytes, found, "dovecot/closed");
+        for (number, line) in written.iter().enumerate() {
+            let place = format!("dovecot/closed:{}", number + 1);
+            match delivered.get(format!("{line}@{INTERNAL_DOMAIN}").as_str()) {
+                // Nobody signs in to a mailbox that is being copied.
+                Some((address, _)) if closed.insert((*line).to_owned()) => {
+                    let signs_in = files.get("passwd").is_some_and(|bytes| String::from_utf8_lossy(bytes).lines().any(|line| line.split(':').next() == Some(*address)));
+                    if signs_in { found.error(&place, "names a mailbox that has a sign-in".into()); }
+                }
+                _ => found.error(&place, "is not the identifier of a mailbox of the store, once".into()),
+            }
+        }
+        if written.is_empty() { found.error("dovecot/closed", "names no mailbox".into()); }
+    }
+    (delivered.into_iter().map(|(internal, (address, _))| (address.to_owned(), internal.to_owned())).collect(), closed)
 }
 
 // ---------------------------------------------------------------- Rspamd
@@ -631,16 +706,57 @@ fn dovecot(files: &BTreeMap<&str, &[u8]>, found: &mut Found) -> BTreeMap<String,
 /// A section of the one file: its name, its label, and whether the name was written in quotes.
 type Section = (String, Option<String>, bool);
 
+/// The one content rule a revision may hold, as the template writes it (`render::rspamd::TEST_RULE`; a unit test
+/// holds the two equal). Its name is Mail's own, so the inventory of the program can not list it.
+pub(super) const TEST_RULE: [&str; 6] = ["regexp {", "  \"FP_TEST_PATTERN\" {",
+    "    re = \"/XJS[*]C4JDBQADN1[.]NSBN3[*]2IDNEN[*]GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL[*]C[.]34X/{mime}\";",
+    "    score = 10;", "  }", "}"];
+
+/// The rule that keeps a member to the mailbox's own address in the From field, as the template writes it
+/// (`render::rspamd::from_rule`; a unit test holds the two equal).
+pub(super) fn from_rule(id: &str, address: &str) -> Vec<String> {
+    let exact = address.replace('.', "[.]").replace('+', "[+]");
+    vec![format!("  \"fp-from-{id}\" {{"), format!("    user = \"/^{exact}$/i\";"), "    header {".into(),
+        format!(r#"      "From" = "/^(?!\\s*(?:(?:\"(?:[^\"\\\\]|\\\\.)*\"|[^<>@]*)\\s*<{exact}>|{exact})\\s*$)/is";"#), "    }".into(), "    apply {".into(), "      actions {".into(),
+        "        reject = 0;".into(), "      }".into(), "      messages {".into(), "        smtp_message = \"The From address is not the address of the signed-in mailbox\";".into(), "      }".into(), "    }".into(), "  }".into()]
+}
+/// The whole section: one rule for each mailbox the transport knows, in the order of their addresses, and nothing else.
+fn from_rules(renamed: &BTreeMap<String, String>) -> Vec<String> {
+    if renamed.is_empty() { return Vec::new() }
+    let rules = renamed.iter().flat_map(|(address, internal)| from_rule(internal.split('@').next().unwrap_or_default(), address));
+    std::iter::once("settings {".to_owned()).chain(rules).chain(std::iter::once("}".to_owned())).collect()
+}
+
 fn quoted(text: &str) -> Option<&str> { text.strip_prefix('"')?.strip_suffix('"').filter(|inner| !inner.contains(['"', '\\']) && all(inner, |c| (c as u32) >= 0x20)) }
 fn rspamd_value(text: &str) -> bool {
     text == "true" || text == "false" || some(text, digit) || quoted(text).is_some()
         || text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|inner| inner.split(", ").all(|one| quoted(one).is_some()))
 }
 
-fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
+/// `renamed`: the mailboxes the transport knows, each address with its internal one.
+fn rspamd(files: &BTreeMap<&str, &[u8]>, renamed: &BTreeMap<String, String>, found: &mut Found) {
     if files.keys().copied().collect::<Vec<&str>>() != ["rspamd.conf"] { return found.error("rspamd", format!("holds more than its one file: {:?}", files.keys())) }
     let (mut stack, mut placed, mut opened, mut leaves): (Vec<Section>, BTreeSet<(Vec<Section>, String)>, BTreeSet<Vec<Section>>, Vec<(Vec<Section>, String, String, String)>) = Default::default();
-    for (number, line) in lines(files["rspamd.conf"], found, "rspamd/rspamd.conf").into_iter().enumerate() {
+    let read = lines(files["rspamd.conf"], found, "rspamd/rspamd.conf");
+    // The rule is taken as a whole, once. A second one, another one or a changed one is read like any other section,
+    // and nothing on the list allows it.
+    let rule = read.windows(TEST_RULE.len()).position(|part| part == TEST_RULE);
+    if let Some(at) = rule { found.uses("rspamd", "module", "regexp", &format!("rspamd/rspamd.conf:{}", at + 1)); opened.insert(vec![("regexp".to_owned(), None, false)]); }
+    // The rules on the From field are taken the same way: exactly those of the mailboxes, all of them. A mailbox
+    // without its rule could write in another's name and be signed, so a revision that lacks one is refused.
+    let own = from_rules(renamed);
+    let ruled = if own.is_empty() { None } else { read.windows(own.len()).position(|part| part.iter().zip(&own).all(|(line, rule)| line == rule)) };
+    if let Some(at) = ruled { found.uses("rspamd", "module", "settings", &format!("rspamd/rspamd.conf:{}", at + 1)); opened.insert(vec![("settings".to_owned(), None, false)]); }
+    else if !own.is_empty() { found.error("rspamd/rspamd.conf", "does not hold the rule on the From field for exactly the mailboxes the transport knows".into()); }
+    for (number, line) in read.into_iter().enumerate() {
+        if ruled.is_some_and(|at| (at..at + own.len()).contains(&number)) {
+            if !stack.is_empty() { found.error(&format!("rspamd/rspamd.conf:{}", number + 1), "the rules on the From field inside another section".into()); }
+            continue
+        }
+        if rule.is_some_and(|at| (at..at + TEST_RULE.len()).contains(&number)) {
+            if !stack.is_empty() { found.error(&format!("rspamd/rspamd.conf:{}", number + 1), "the test pattern's rule inside another section".into()); }
+            continue
+        }
         let place = format!("rspamd/rspamd.conf:{}", number + 1);
         let Some(text) = indented(line, stack.len()) else { found.error(&place, format!("is not indented as the template writes it: {line:?}")); continue };
         if text == "}" { if stack.pop().is_none() { found.error(&place, "closes a section that is not open".into()); } continue }
@@ -711,7 +827,10 @@ fn rspamd(files: &BTreeMap<&str, &[u8]>, found: &mut Found) {
         let resolved = found.first("rspamd", &[("option", path.join(".")), ("packaged-config-key", path.join("."))], place);
         if resolved == Some(("option".to_owned(), "options.filters".to_owned())) {
             for module in value.trim_matches('"').split(',') { found.uses("rspamd", "module", module, place); }
+            // The module without the rule would run whatever else gives it rules.
+            if value.trim_matches('"').split(',').any(|module| module == "regexp") != rule.is_some() { found.error(place, "the module regexp and the test pattern's rule are there only together".into()); }
         }
+        if path == ["options", "gtube_patterns"] && value != "\"disable\"" { found.error(place, format!("{key} is not what the template writes: {value}")); }
     }
 }
 
@@ -727,11 +846,12 @@ pub fn outside(revision: &Revision) -> Vec<String> {
         }
     }
     if programs.values().any(BTreeMap::is_empty) { found.error("revision", "is not a revision of the three programs".into()); return found.errors }
-    let renamed = postfix(&programs["postfix"], &mut found);
-    let delivered = dovecot(&programs["dovecot"], &mut found);
+    let (renamed, waiting) = postfix(&programs["postfix"], &mut found);
+    let (delivered, closed) = dovecot(&programs["dovecot"], &mut found);
     // The transport and the store agree on every mailbox: what an address is renamed to is what the store finds it by.
     if found.errors.is_empty() && renamed != delivered { found.error("postfix/virtual_aliases", "does not rename each address to the internal address the store knows its mailbox by".into()); }
-    rspamd(&programs["rspamd"], &mut found);
+    if found.errors.is_empty() && waiting != closed { found.error("dovecot/closed", "does not name the mailboxes whose mail the transport keeps in the queue".into()); }
+    rspamd(&programs["rspamd"], &renamed, &mut found);
     found.errors
 }
 
@@ -770,13 +890,15 @@ mod tests {
     /// refused. tools/parity/test_engine_allow_list.py holds the Python reader to the same file, so the two agree on it.
     #[test]
     fn the_fixture_trees_may_be_staged_and_every_planted_case_is_refused() {
-        for name in ["address-reused", "empty", "states", "two-organizations"] { assert_eq!(outside(&fixture(name)), Vec::<String>::new(), "{name}"); }
+        for name in ["address-reused", "empty", "moving", "states", "two-organizations"] { assert_eq!(outside(&fixture(name)), Vec::<String>::new(), "{name}"); }
         let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/engine/allow-list-cases.json")).expect("the cases")).expect("JSON");
-        let good = fixture(cases["fixture"].as_str().expect("a fixture"));
+        let common = cases["fixture"].as_str().expect("a fixture").to_owned();
         let cases = cases["cases"].as_array().expect("cases");
         let (mut kinds, mut passed) = (BTreeSet::new(), Vec::new());
         for case in cases {
             let text = |key: &str| case[key].as_str();
+            // A case names its own fixture when the common one has not what it changes.
+            let good = fixture(text("fixture").unwrap_or(&common));
             let (what, path) = (text("what").expect("what"), text("path").expect("a path"));
             let before = good.files().get(path).map(|bytes| String::from_utf8(bytes.clone()).expect("text")).unwrap_or_default();
             let after = match (text("find"), text("replace"), text("append")) {

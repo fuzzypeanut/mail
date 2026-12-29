@@ -26,6 +26,7 @@ docker build -t fp-mail-web:dev -f Web.Dockerfile .  # frontend: /dist/main.js i
 bash tests/compat.sh                     # unit, manifest, service, browser and performance suites against the pinned platform
 bash tests/compat.sh pinned service      # or one suite: service (unit, manifest, service with group phases),
 bash tests/compat.sh pinned browser      #   browser (Chromium through the mount-host fixture)
+bash tests/compat.sh pinned hosted       #   hosted (the service suite against hosted mailboxes on Engine A, PRD 0093; not part of the whole)
 bash tests/compat.sh pinned performance  #   or performance (10,200-message Dovecot workload and interoperability)
 bash tests/compat.sh latest              # the same against the latest platform
 bash tests/installed.sh                  # PRD 0067: Mail installed by the pinned platform's own installer, through its Gateways and Shells

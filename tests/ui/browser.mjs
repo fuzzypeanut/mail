@@ -1337,6 +1337,22 @@ try {
       assert.equal(await watch.locator('.mail-row', {hasText: blocked}).count(), 0, 'the blocked message is not in the Inbox')
       assert.equal(await block([]), 200)
       pass('with notifications on, new mail from a blocked sender went to Junk without a notification, and the message after it raised one')
+
+      // PRD 0093 E-12: the same for a message that the mail server itself filed in Junk as spam.
+      const spam = 'Notify from the spam filter'
+      assert.equal((await watch.request.post(origin + '/fixture/deliver', {data: {subject: spam, body: `Private body of ${spam}`, folder: 'Junk'}})).status(), 204)
+      await wait(async () => {
+        await watch.getByRole('button', {name: 'Check for new mail'}).click()
+        await watch.waitForTimeout(1500)
+        return inJunk(spam)
+      }, 150)
+      await arrive('Notify after the spam')
+      await watch.waitForFunction(() => window.__fpNotify.shown.length === 4)
+      const later = await shown()
+      assert.equal(later[3].options.body, 'Notify after the spam')
+      assert.ok(!later.some(note => note.options.body === spam), 'the message filed in Junk by the server raised no notification')
+      assert.equal(await watch.locator('.mail-row', {hasText: spam}).count(), 0, 'the spam is not in the Inbox')
+      pass('with notifications on, a message the mail server filed in Junk raised no notification, and the message after it raised one')
     }
 
     // run.sh installs a real Authorization policy without Alice when asked.
@@ -1350,7 +1366,7 @@ try {
     await refused
     await deliver('Notify after access withdrawn')
     await watch.waitForTimeout(45000)
-    assert.equal((await shown()).length, 3, 'no notification after Mail access was withdrawn')
+    assert.equal((await shown()).length, 4, 'no notification after Mail access was withdrawn')
     assert.equal(await watch.locator('.mail-row', {hasText: 'Notify after access withdrawn'}).count(), 0)
     await context.close()
     pass('after Authorization withdrew Mail access, requests were refused and new mail raised no notification')

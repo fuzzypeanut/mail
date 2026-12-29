@@ -2,7 +2,7 @@
  "schema": 1,
  "prd": "0093",
  "requirement": "E-4",
- "statement": "Planted violations of the Engine A rendering allow-list. Each case changes one file of the expected tree of the fixture: it replaces a text that is there exactly once, or appends. Mail's own check (src/engine/a/allowed.rs) and the reader of CI (tools/parity/engine_rendered.py) must both pass the unchanged tree and refuse every case.",
+ "statement": "Planted violations of the Engine A rendering allow-list. Each case changes one file of the expected tree of the fixture: it replaces a text that is there exactly once, or appends. A case may name another fixture. Mail's own check (src/engine/a/allowed.rs) and the reader of CI (tools/parity/engine_rendered.py) must both pass the unchanged tree and refuse every case.",
  "fixture": "two-organizations",
  "cases": [
   {
@@ -575,18 +575,39 @@
    "append": "greylist {\n  expire = 86400;\n}\n"
   },
   {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a second content rule",
+   "path": "rspamd/rspamd.conf",
+   "find": "    score = 10;\n  }\n",
+   "replace": "    score = 10;\n  }\n  \"FP_OTHER\" {\n    re = \"/a/{mime}\";\n    score = 1;\n  }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: the test pattern's rule changed to match more",
+   "path": "rspamd/rspamd.conf",
+   "find": "re = \"/XJS[*]",
+   "replace": "re = \"/[*]"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: the program handling its test patterns itself",
+   "path": "rspamd/rspamd.conf",
+   "find": "gtube_patterns = \"disable\";",
+   "replace": "gtube_patterns = \"all\";"
+  },
+  {
    "kind": "unlisted identifier",
    "what": "Rspamd: a module kept off, turned on",
    "path": "rspamd/rspamd.conf",
-   "find": "filters = \"dkim\";",
-   "replace": "filters = \"dkim,fuzzy_check\";"
+   "find": "filters = \"dkim,regexp\";",
+   "replace": "filters = \"dkim,regexp,fuzzy_check\";"
   },
   {
    "kind": "unlisted identifier",
    "what": "Rspamd: a module that is not listed, turned on",
    "path": "rspamd/rspamd.conf",
-   "find": "filters = \"dkim\";",
-   "replace": "filters = \"dkim,chartable\";"
+   "find": "filters = \"dkim,regexp\";",
+   "replace": "filters = \"dkim,regexp,chartable\";"
   },
   {
    "kind": "unlisted identifier",
@@ -682,10 +703,10 @@
   },
   {
    "kind": "unlisted identifier",
-   "what": "Rspamd: the rules module turned on",
+   "what": "Rspamd: the test pattern's rule without the module that runs it",
    "path": "rspamd/rspamd.conf",
-   "find": "filters = \"dkim\";",
-   "replace": "filters = \"dkim,regexp\";"
+   "find": "filters = \"dkim,regexp\";",
+   "replace": "filters = \"dkim\";"
   },
   {
    "kind": "unlisted identifier",
@@ -1106,6 +1127,54 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: the notices of the transport go through the service of other mail",
+   "path": "postfix/master.cf",
+   "find": "bounce unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n  -o { cleanup_service_name = returns }\n",
+   "replace": "bounce unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the notices of the transport go through another service",
+   "path": "postfix/master.cf",
+   "find": "trace unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n  -o { cleanup_service_name = returns }",
+   "replace": "trace unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n  -o { cleanup_service_name = cleanup }"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the service of the notices is another program",
+   "path": "postfix/master.cf",
+   "find": "returns unix n - n - 0 cleanup",
+   "replace": "returns unix n - n - 0 smtpd"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the service of the notices has no table",
+   "path": "postfix/master.cf",
+   "find": "  -o { body_checks = regexp:$config_directory/return_checks }\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the notices name mailboxes",
+   "path": "postfix/return_checks",
+   "find": "/ REPLACE ${1}mailbox${2}\n",
+   "replace": "/ DUNNO\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the store's answers name mailboxes",
+   "path": "postfix/store_replies",
+   "find": "/ ${1}mailbox${2}\n",
+   "replace": "/ ${1}${2}\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: other mail is changed on its way",
+   "path": "postfix/main.cf",
+   "append": "body_checks = regexp:$config_directory/return_checks\n"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Postfix: a sender leaves as another member's address",
    "path": "postfix/internal_senders",
    "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@example.test",
@@ -1206,6 +1275,88 @@
    "path": "dovecot/dovecot.conf",
    "find": "lmtp_hdr_delivery_address = none\n",
    "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a mailbox whose member may write another's address in the From field",
+   "path": "rspamd/rspamd.conf",
+   "find": "    user = \"/^olivia@example[.]test$/i\";\n",
+   "replace": "    user = \"/^nobody@example[.]test$/i\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a settings rule of another kind",
+   "path": "rspamd/rspamd.conf",
+   "append": "settings {\n  whitelist {\n    want_spam = true;\n  }\n}\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a way out for the senders of a closed domain",
+   "fixture": "moving",
+   "path": "postfix/sender_routes",
+   "find": "retry:4.2.1",
+   "replace": "smtp:peer.test"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the mail of an open domain kept in the queue",
+   "fixture": "moving",
+   "path": "postfix/sender_routes",
+   "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid DUNNO",
+   "replace": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a closed domain whose mailbox is still delivered to",
+   "fixture": "moving",
+   "path": "postfix/own_addresses",
+   "find": "0b000000-0000-4000-8000-000000000001@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a closed domain whose senders are still delivered",
+   "fixture": "moving",
+   "path": "postfix/sender_routes",
+   "find": "0b000000-0000-4000-8000-000000000001@sender.mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved",
+   "replace": "0b000000-0000-4000-8000-000000000001@sender.mailbox.invalid DUNNO"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: a closed domain that still takes mail",
+   "fixture": "moving",
+   "path": "postfix/held_recipients",
+   "find": "second.test 450 4.2.1 Mail for this domain is deferred\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: an open mailbox given to be overwritten",
+   "fixture": "moving",
+   "path": "dovecot/closed",
+   "append": "0a000000-0000-4000-8000-000000000001\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a mailbox that does not exist given to be overwritten",
+   "fixture": "moving",
+   "path": "dovecot/closed",
+   "append": "0c000000-0000-4000-8000-000000000001\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a mailbox of a closed domain whose member may write another's address in the From field",
+   "fixture": "moving",
+   "path": "rspamd/rspamd.conf",
+   "find": "    user = \"/^noah@second[.]test$/i\";\n",
+   "replace": "    user = \"/^nobody@second[.]test$/i\";\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Dovecot: a mailbox being copied that has a sign-in",
+   "fixture": "moving",
+   "path": "dovecot/passwd",
+   "append": "noah@second.test:{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$xUky5+6uTrUCTTmmCUZfpg$AOFRRingvOSY5MXpt2UZuRHuoxCa947zVDdur+OE8aM\n"
   }
  ]
 }

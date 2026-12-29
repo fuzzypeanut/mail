@@ -7,6 +7,7 @@ Each directory is one set of settings and the revision the Engine A renderer (`s
 | `two-organizations` | `example.test` and `second.test`, each its own organization, with blocked senders at the three levels, a disabled mailbox, a mailbox without a credential and one DKIM key |
 | `postmaster-mailbox` | `two-organizations` with the server's own name a hosted domain (`example.test`) and a mailbox `postmaster@example.test`: the postmaster of the server is a mailbox, so its mail is delivered there and nothing is discarded (PRD 0093 piece 8c-12) |
 | `states` | Domains and mailboxes in each state the renderer knows, and a hosted subdomain |
+| `moving` | `two-organizations` while `second.test` is moved to or from another installation: a closed domain (PRD 0093 step 9) |
 | `empty` | An installation that hosts nothing |
 | `address-reused` | `two-organizations` afterwards: the first organization's mailboxes and its domain are gone, and the second organization hosts `example.test` with a new mailbox for `olivia@example.test`. `bash tests/engine-render.sh` hands the pinned transport and store one revision after the other and shows that mail taken for the first mailbox is never filed for the second (PRD 0093, piece 8c-21) |
 

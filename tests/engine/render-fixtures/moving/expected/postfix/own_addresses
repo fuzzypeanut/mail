@@ -1,0 +1,4 @@
+0b000000-0000-4000-8000-000000000001@mailbox.invalid retry:4.2.1 mail of this domain waits while the domain is moved
+localhost error:5.1.1 this server has no local mailboxes
+mail.example.test error:5.1.1 this server has no local mailboxes
+postmaster@mail.example.test discard:mail for the postmaster of this server has no mailbox yet and is discarded

@@ -1,0 +1,13 @@
+# The domains other people write from in Mail's service suite (tests/mail.py), when it runs with Engine A as the provider:
+# the test resolver answers for them with nothing (tests/engine-a/tool.py, zone), so the filter has nothing against them.
+x@spam.test
+x@notspam.test
+x@serverblock.test
+x@orgblock.test
+x@both.test
+x@fine.test
+x@lookup.test
+x@notlookup.test
+x@racex.test
+x@second.test
+x@b.test

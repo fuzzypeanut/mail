@@ -59,6 +59,8 @@ pub struct Sent { pub sign_in: Option<Reply>, pub sender: Option<Reply>, pub rec
 pub struct Step(std::sync::atomic::AtomicUsize);
 impl Step {
     const NAMES: [&'static str; 8] = ["the connection", "the greeting", "EHLO", "TLS and the sign-in", "MAIL", "RCPT", "DATA", "the end of the message"];
+    /// The message was being sent, or its end was: the server may have taken it.
+    pub fn sending(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Relaxed) >= 7 }
     fn at(&self, step: usize) { self.0.store(step, std::sync::atomic::Ordering::Relaxed) }
     pub fn name(&self) -> &'static str { Self::NAMES[self.0.load(std::sync::atomic::Ordering::Relaxed).min(Self::NAMES.len() - 1)] }
 }
@@ -225,8 +227,10 @@ impl Imap {
 
     /// The tokens of the messages in one folder that carry one.
     pub async fn tokens(&mut self, folder: &str) -> io::Result<Vec<String>> {
-        if !self.command(&format!("EXAMINE {folder}")).await?.0 { return Ok(Vec::new()) }
-        let (_, pieces) = self.command(&format!("UID FETCH 1:* (BODY.PEEK[HEADER.FIELDS ({TOKEN})])")).await?;
+        // A folder that was not opened or not read is not an empty folder.
+        if !self.command(&format!("EXAMINE {folder}")).await?.0 { return Err(other("the folder was not opened")) }
+        let (read, pieces) = self.command(&format!("UID FETCH 1:* (BODY.PEEK[HEADER.FIELDS ({TOKEN})])")).await?;
+        if !read { return Err(other("the folder was not read")) }
         Ok(pieces.iter().filter_map(|piece| match piece { Piece::Literal(bytes) => header(bytes, TOKEN), Piece::Line(_) => None }).collect())
     }
 
