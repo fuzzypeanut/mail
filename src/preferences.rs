@@ -19,10 +19,12 @@ pub struct Template { id: Uuid, name: String, subject: String, html: String }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Preferences {
-    /// Absent while the member has made no choice: then Mail's clients use their own default (on, on and 10 seconds).
+    /// Absent while the member has made no choice: then Mail's clients use their own default (on, on, 10 seconds and on).
     #[serde(default, skip_serializing_if = "Option::is_none")] mark_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")] advance_after_action: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")] undo_seconds: Option<u8>,
+    /// The shortcuts of a single key. Off is for members whose speech input or hands press keys they do not mean (WCAG 2.1.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")] keyboard_shortcuts: Option<bool>,
     /// The member's own choice of new-mail notifications. None, written as null, while the member has made none: then the
     /// server's or the organization's value applies (PRD 0067).
     #[serde(default)] notifications: Option<bool>,
@@ -34,7 +36,7 @@ pub struct Preferences {
 }
 impl Default for Preferences {
     fn default() -> Self {
-        Preferences { mark_read: None, advance_after_action: None, undo_seconds: None, notifications: None, default_account: None,
+        Preferences { mark_read: None, advance_after_action: None, undo_seconds: None, keyboard_shortcuts: None, notifications: None, default_account: None,
             signatures: Vec::new(), account_signatures: BTreeMap::new(), templates: Vec::new() }
     }
 }
@@ -45,7 +47,7 @@ pub const MAX_UNDO: u8 = 30;
 /// The member's choices that are also settings of the personal level (settings v1, `/settings/personal`). They are
 /// stored only here, in the preferences document: both routes read and write these same values.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct Own { pub mark_read: Option<bool>, pub advance_after_action: Option<bool>, pub undo_seconds: Option<u8>, pub notifications: Option<bool> }
+pub struct Own { pub mark_read: Option<bool>, pub advance_after_action: Option<bool>, pub undo_seconds: Option<u8>, pub keyboard_shortcuts: Option<bool>, pub notifications: Option<bool> }
 
 /// The member's stored choices; none without a document.
 pub async fn own(db: &mut sqlx::PgConnection, organization: &str, member: Uuid) -> Result<Own, sqlx::Error> {
@@ -61,8 +63,8 @@ pub async fn set_own(db: &mut sqlx::PgConnection, organization: &str, member: Uu
     let row: Option<sqlx::types::Json<Preferences>> = sqlx::query_scalar("SELECT value FROM preference WHERE organization=$1 AND actor=$2 FOR UPDATE")
         .bind(organization).bind(member).fetch_optional(&mut *db).await?;
     let mut value = row.map(|value| value.0).unwrap_or_default();
-    (value.mark_read, value.advance_after_action, value.undo_seconds, value.notifications) =
-        (own.mark_read, own.advance_after_action, own.undo_seconds, own.notifications);
+    (value.mark_read, value.advance_after_action, value.undo_seconds, value.keyboard_shortcuts, value.notifications) =
+        (own.mark_read, own.advance_after_action, own.undo_seconds, own.keyboard_shortcuts, own.notifications);
     sqlx::query("INSERT INTO preference (organization,actor,revision,value) VALUES ($1,$2,1,$3)
         ON CONFLICT (organization,actor) DO UPDATE SET value=excluded.value, revision=preference.revision+1")
         .bind(organization).bind(member).bind(sqlx::types::Json(&value)).execute(db).await?;
@@ -73,7 +75,7 @@ fn named(name: &str) -> bool { !name.trim().is_empty() && mime::header_safe(name
 
 impl Preferences {
     fn own(&self) -> Own {
-        Own { mark_read: self.mark_read, advance_after_action: self.advance_after_action, undo_seconds: self.undo_seconds, notifications: self.notifications }
+        Own { mark_read: self.mark_read, advance_after_action: self.advance_after_action, undo_seconds: self.undo_seconds, keyboard_shortcuts: self.keyboard_shortcuts, notifications: self.notifications }
     }
 
     fn validate(mut self) -> Option<Self> {
@@ -132,7 +134,7 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
 /// stored choice is kept as it is. The lock, the stored choice, the write and the answer all belong to one view of the
 /// database.
 ///
-/// Four values of the document are also the member's personal settings (`Own`). When a write changes one of them, the
+/// Five values of the document are also the member's personal settings (`Own`). When a write changes one of them, the
 /// personal settings get their next revision too, so a settings write that still names the earlier one is stale. A write
 /// that changes none of them leaves that revision alone.
 pub async fn write(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {

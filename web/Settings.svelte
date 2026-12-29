@@ -4,13 +4,16 @@
   import Diagnosis from './Diagnosis.svelte'
   import {type Api, explain} from './api'
   import type {Account, Folder} from './types'
-  import {PreferenceConflict, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
+  import {PreferenceConflict, unloaded, type Loaded, type Notifications, type Preferences, type Signature, type Template} from './preferences'
   import {asked, BlockedFull, type BlockedSenders, type Changed} from './blocking'
   import BlockConfirm from './BlockConfirm.svelte'
   import {onMount, tick} from 'svelte'
 
-  let {api, accounts, folders, current, notify, blocked, entry, actorId, onchange, onclose, notice}: {
-    api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications; onchange: (next: Preferences, baseline: Loaded) => Promise<Loaded>; onclose: () => void
+  let {api, accounts, folders, current, failed, onretry, notify, blocked, entry, actorId, onchange, onclose, notice}: {
+    api: Api; accounts: Account[]; folders: Folder[]; current: Loaded; notify: Notifications
+    // The preferences could not be loaded, and how to try that again.
+    failed: boolean; onretry: () => Promise<void>
+    onchange: (next: Preferences, baseline: Loaded) => Promise<{stored: Loaded; overtaken: boolean}>; onclose: () => void
     notice: (text: string) => void
     // The member's own blocked senders, and the entry to show when the reader's link opened the settings.
     blocked: BlockedSenders; entry?: string
@@ -83,6 +86,28 @@
     draft = structuredClone(stored.value)
     editingTemplate = undefined
   }
+  // No value is shown that was not loaded. The form appears once the preferences are there.
+  // svelte-ignore state_referenced_locally
+  let ready = $state(current !== unloaded)
+  $effect.pre(() => {
+    if (ready || current === unloaded) return
+    loaded(current)
+    ready = true
+    // The button that had the focus is gone, also when the preferences came without it being pressed.
+    void focusTitle()
+  })
+  let retrying = $state(false)
+  let title = $state<HTMLElement>()
+  async function retry() {
+    retrying = true
+    try { await onretry() } catch { /* The message stays. */ }
+    retrying = false
+    await focusTitle()
+  }
+  async function focusTitle() {
+    await tick()
+    if (document.activeElement === document.body) title?.focus()
+  }
   let saving = $state(false)
   let error = $state('')
   let editingTemplate = $state<Template>()
@@ -90,7 +115,13 @@
   async function save() {
     saving = true
     error = ''
-    try { loaded(await onchange($state.snapshot(draft), baseline)); notice('Settings saved.') }
+    // The button is disabled while saving, which can take the focus from it.
+    const focused = document.activeElement
+    try {
+      const {stored, overtaken} = await onchange($state.snapshot(draft), baseline)
+      loaded(stored)
+      notice(overtaken ? 'Settings saved, and changed again somewhere else since. The form shows the latest settings.' : 'Settings saved.')
+    }
     catch (e) {
       if (e instanceof PreferenceConflict) {
         // Nothing was saved. The form now shows what is stored, and the member decides again.
@@ -99,6 +130,8 @@
       } else error = explain(e, 'Settings could not be saved.')
     }
     finally { saving = false }
+    await tick()
+    if (document.activeElement === document.body && focused instanceof HTMLElement) focused.focus()
   }
   function addSignature() {
     draft.signatures = [...draft.signatures, {id: crypto.randomUUID(), name: `Signature ${draft.signatures.length + 1}`, text: ''}]
@@ -141,14 +174,21 @@
 
 <section class="mail-sheet" aria-labelledby="mail-settings-title">
   <header class="mail-sheet-head">
-    <h2 id="mail-settings-title">Mail settings</h2>
+    <h2 id="mail-settings-title" tabindex="-1" bind:this={title}>Mail settings</h2>
     <button type="button" class="mail-icon-button" aria-label="Close" onclick={onclose}><Icon name="close" /></button>
   </header>
   <div class="mail-settings">
+    {#if !ready}
+      {#if failed}<p class="mail-banner error" role="alert">Your settings could not be loaded.
+        <button type="button" class="fp-button mail-button" disabled={retrying} onclick={retry}>Try again</button></p>
+      {:else}<p class="mail-muted" role="status">Loading your settings…</p>{/if}
+    {:else}
     <fieldset>
       <legend>Reading</legend>
       <label class="mail-check"><input type="checkbox" bind:checked={draft.markRead} /> Mark messages as read when opened</label>
       <label class="mail-check"><input type="checkbox" bind:checked={draft.advanceAfterAction} /> Open the next message after archiving or deleting</label>
+      <label class="mail-check"><input type="checkbox" bind:checked={draft.keyboardShortcuts} aria-describedby="mail-keys-hint" /> Keyboard shortcuts of a single key, such as e to archive</label>
+      <p class="mail-hint" id="mail-keys-hint">Turn this off if you use speech input or press keys by accident. Enter, Delete, Esc and Ctrl+Enter keep working.</p>
     </fieldset>
     <fieldset>
       <legend>Sending</legend>
@@ -235,6 +275,7 @@
       <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={saving} onclick={save}>{saving ? 'Saving…' : 'Save settings'}</button>
       <button type="button" class="fp-button mail-button" onclick={onclose}>Close</button>
     </div>
+    {/if}
     <fieldset>
       <legend>Blocked senders</legend>
       <p class="mail-hint">Mail from these senders that arrives in a mailbox you own is moved to Junk. It is not refused, and the sender is not told.

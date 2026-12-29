@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {onDestroy, onMount, untrack} from 'svelte'
+  import {onDestroy, onMount, tick, untrack} from 'svelte'
   import type {Editor as TipTap} from '@tiptap/core'
   import Editor from './Editor.svelte'
   import Icon from './Icon.svelte'
@@ -42,6 +42,9 @@
   let minimized = $state(false)
   let confirmDiscard = $state(false)
   let scheduleOpen = $state(false)
+  let scheduleToggle = $state<HTMLButtonElement>()
+  let keepButton = $state<HTMLButtonElement>()
+  let discardButton = $state<HTMLButtonElement>()
   let scheduleAt = $state('')
   let dragging = $state(false)
   let editor = $state<TipTap>()
@@ -66,6 +69,18 @@
     if (value.state !== 'editing') lock('submitted')
   }
 
+  // The window has the focus from the start, so that nothing typed here acts on the message below.
+  onMount(() => frame?.focus())
+  // A reply has its recipients, so writing starts in the text, unless the member has already chosen another place.
+  let placed = false
+  $effect(() => {
+    if (!editor || placed) return
+    placed = true
+    const surface = editor.view
+    untrack(() => {
+      if (draft?.mode && draft.mode !== 'forward' && !locked && (document.activeElement === frame || document.activeElement === document.body)) surface.focus()
+    })
+  })
   onMount(async () => {
     try { apply(await api.get<Draft>('/draft', {id: draftId})) } catch (e) { error = explain(e, 'This draft could not be opened.') }
   })
@@ -243,6 +258,9 @@
     if (!to.length && !cc.length && !bcc.length) { error = 'Add at least one recipient.'; return }
     if (uploads.some(u => u.error)) { error = 'Remove the attachments that could not be added, then send.'; return }
     if (uploads.some(u => u.received < u.size)) { error = 'Wait for attachments to finish uploading.'; return }
+    // Send is disabled meanwhile and would lose the focus.
+    const pressed = document.activeElement
+    if (pressed instanceof HTMLButtonElement && frame?.contains(pressed)) frame.focus()
     sending = true
     try {
       clearTimeout(timer)
@@ -264,7 +282,11 @@
       }
       error = explain(e, 'The message could not be sent.')
       if (status === 412) await loadLatest()
-    } finally { sending = false }
+    } finally {
+      sending = false
+      await tick()
+      if (pressed instanceof HTMLButtonElement && pressed.isConnected && document.activeElement === frame) pressed.focus()
+    }
   }
 
   async function acceptedSubmission(): Promise<Submission | undefined> {
@@ -323,11 +345,30 @@
     date.setHours(8, 0, 0, 0)
     return date
   }
+  function closeSchedule() {
+    scheduleOpen = false
+    scheduleToggle?.focus()
+  }
+  async function askDiscard() {
+    confirmDiscard = true
+    await tick()
+    keepButton?.focus()
+  }
+  async function keep() {
+    confirmDiscard = false
+    await tick()
+    discardButton?.focus()
+  }
   function keydown(event: KeyboardEvent) {
     // The keys of the Files picker arrive here too. The draft under it is not sent, and no button of the picker is pressed.
     // Nor is it sent at once while a time to send it is being chosen, or while Mail asks whether to discard it.
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (!picking && !scheduleOpen && !confirmDiscard) void send() }
-    if (event.key === 'Escape' && !confirmDiscard && !scheduleOpen) { event.preventDefault(); void close() }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (scheduleOpen) closeSchedule()
+      else if (confirmDiscard) void keep()
+      else void close()
+    }
   }
   const status = $derived(saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes'
     : saveState === 'saved' && savedAt ? `Saved ${savedAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}`
@@ -423,14 +464,14 @@
           <button type="button" class="fp-button mail-button primary" data-variant="primary" disabled={sending} onclick={() => send()} title="Send (Ctrl+Enter)">
             <Icon name="send" size={16} /> {sending ? 'Sending…' : 'Send'}
           </button>
-          <button type="button" class="fp-button mail-button primary mail-split" data-variant="primary" aria-label="Schedule send" aria-expanded={scheduleOpen}
+          <button type="button" class="fp-button mail-button primary mail-split" data-variant="primary" aria-label="Schedule send" aria-expanded={scheduleOpen} bind:this={scheduleToggle}
             onclick={() => scheduleOpen = !scheduleOpen}><Icon name="clock" size={16} /></button>
           {#if scheduleOpen}
             <div class="mail-popover" role="menu" aria-label="Schedule send">
-              <button type="button" role="menuitem" onclick={() => { scheduleOpen = false; void send(schedulePreset(1, 8)) }}>Tomorrow morning</button>
-              <button type="button" role="menuitem" onclick={() => { scheduleOpen = false; void send(schedulePreset(1, 13)) }}>Tomorrow afternoon</button>
-              <button type="button" role="menuitem" onclick={() => { scheduleOpen = false; void send(nextMonday()) }}>Monday morning</button>
-              <form onsubmit={event => { event.preventDefault(); if (scheduleAt) { scheduleOpen = false; void send(new Date(scheduleAt)) } }}>
+              <button type="button" role="menuitem" onclick={() => { closeSchedule(); void send(schedulePreset(1, 8)) }}>Tomorrow morning</button>
+              <button type="button" role="menuitem" onclick={() => { closeSchedule(); void send(schedulePreset(1, 13)) }}>Tomorrow afternoon</button>
+              <button type="button" role="menuitem" onclick={() => { closeSchedule(); void send(nextMonday()) }}>Monday morning</button>
+              <form onsubmit={event => { event.preventDefault(); if (scheduleAt) { closeSchedule(); void send(new Date(scheduleAt)) } }}>
                 <label>Pick date and time <input type="datetime-local" bind:value={scheduleAt} required /></label>
                 <button type="submit" class="fp-button mail-button">Schedule</button>
               </form>
@@ -457,9 +498,9 @@
         {#if confirmDiscard}
           <span role="alert">Discard this draft?</span>
           <button type="button" class="fp-button mail-button danger" data-variant="destructive" onclick={discard}>Discard</button>
-          <button type="button" class="fp-button mail-button" onclick={() => confirmDiscard = false}>Keep</button>
+          <button type="button" class="fp-button mail-button" bind:this={keepButton} onclick={keep}>Keep</button>
         {:else}
-          <button type="button" class="mail-icon-button" aria-label="Discard draft" title="Discard draft" onclick={() => confirmDiscard = true}>
+          <button type="button" class="mail-icon-button" aria-label="Discard draft" title="Discard draft" bind:this={discardButton} onclick={askDiscard}>
             <Icon name="trash" />
           </button>
         {/if}

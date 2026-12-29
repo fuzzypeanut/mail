@@ -43,7 +43,7 @@ cleanup() {
     if [[ "${FP_INSTALLED_KEEP:-0}" == 1 ]]; then echo "Kept: $work"; return; fi
     docker rm -fv "$server" >/dev/null 2>&1 || true
     [[ ! -f "$FP_HOME/settings" ]] || bash "$platform/tools/installer/suite.sh" remove --delete-data || true
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -101,7 +101,9 @@ echo "PASS built the platform at $commit and Mail from this checkout"
 step "Installation"
 installer=tools/installer/suite.sh
 python_image=$(sed -n 's/^python_image=//p' "$installer")
-bash "$installer" install | sed '/one-time invitation:/,$d'
+# shellcheck source=/dev/null
+source "$mail/tests/withhold.sh"
+run_withheld "$work/install.out" bash "$installer" install
 install -m 0600 "$FP_HOME/runtime/credentials/enrollment-invitation" "$state/enrollment-invitation"
 echo "PASS the platform's installer signed Mail, and the Registry verified, admitted and activated it"
 

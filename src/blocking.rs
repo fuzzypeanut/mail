@@ -332,12 +332,11 @@ mod tests {
     }
 
     /// The other direction, which matters more: a valid address at another domain never matches, whatever its quoted local
-    /// part, its comments and its name say. Not among them is a > in the quoted local part, at which the parser cuts the
-    /// address (a known limit, VERIFICATION.md).
+    /// part, its comments and its name say.
     #[test]
     fn generated_valid_senders_at_another_domain_are_not_blocked() {
         let names = ["", "Bob ", "\"a@spammer.com\" ", "\"<a@spammer.com>\" ", "\"a@spammer.com, b\" ", "=?utf-8?q?a=40spammer.com?= ", "(a@spammer.com) ", "b@example.com, "];
-        let locals = ["\"a@spammer.com\"", "\"a@spammer.com \"", "\" @spammer.com\"", "\"a @spammer.com\"", "\"b,a@spammer.com\"", "\"b;a@spammer.com\"", "\"<a@spammer.com\"",
+        let locals = ["\"a@spammer.com\"", "\"a@spammer.com \"", "\" @spammer.com\"", "\"a @spammer.com\"", "\"a @spammer.com>\"", "\"<a@spammer.com>\"", "\"a@spammer.com> <b\"", "\"b,a@spammer.com\"", "\"b;a@spammer.com\"", "\"<a@spammer.com\"",
             "\"\\\"a@spammer.com\"", "\"\\\"a@spammer.com\\\"\"", "\"x:a@spammer.com\"", "\"@@spammer.com\"", "\"@\"", "\"(a@spammer.com\"", "\"a\u{ff20}spammer.com\"", "a\u{ff20}spammer.com", "a", "spammer.com", "\"a b\""];
         let ats = ["@", " @", "@ ", "@\r\n ", "\r\n @", " @\r\n\t", "@(c)", "(c)@", "@(c) ", " (c) @ (c) ", "@(a@spammer.com)", "(a@spammer.com)@", "@\r\n (a@spammer.com)\r\n "];
         let hosts = ["example.com", "example.com.", "spammer.com.example.com", "notspammer.com", "x\u{3002}example.com"];
@@ -356,6 +355,61 @@ mod tests {
         } } } } } }
         println!("MEASURE {count} generated valid senders at another domain, {} of them are blocked", wrong.len());
         assert!(count > 50_000 && wrong.is_empty(), "{count} {} {:#?}", wrong.len(), wrong.iter().step_by(wrong.len() / 40 + 1).collect::<Vec<_>>());
+    }
+
+    /// Every character that RFC 5322 and RFC 6532 allow in a quoted string, in both directions: a sender is at the domain
+    /// after the quoted local part, whatever address stands in it, and at no other. First each character by itself around
+    /// the address in it, then a fixed sequence of random strings, also as the display name.
+    #[test]
+    fn generated_quoted_local_parts_do_not_change_the_domain_of_the_sender() {
+        // qtext and what can be escaped, with the obsolete control characters; folded white space; and characters beyond
+        // ASCII: of two to four bytes, full stops and @ of other widths, invisible ones and private ones.
+        let mut pieces: Vec<String> = (1..=127u8).map(char::from).filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n' | '\t')).map(String::from).collect();
+        pieces.extend((1..=127u8).map(char::from).filter(|c| !matches!(c, '\r' | '\n')).map(|c| format!("\\{c}")));
+        pieces.extend(["\t", "\r\n ", " \r\n\t", "\\ \r\n ", "\\\t\r\n ", "\\ \t \r\n\t", "é", "\u{a0}", "\u{ad}", "\u{200b}", "\u{202e}", "\u{3002}", "\u{ff0e}", "\u{ff20}", "\u{fe6b}", "\u{ff1c}", "\u{ff1e}", "\u{ff08}", "\u{e000}", "\u{e001}",
+            "\u{e002}", "\u{e003}", "\u{e004}", "\u{f8ff}", "\u{1f600}", "\u{10fffd}"].map(String::from));
+        // What looks like an encoded word is none in a quoted string: alone, and after white space, escaped or not.
+        for word in ["=?utf-8?q?ADDRESS?=", "=?utf-8?q?a=40spammer.com?=", "=?utf-8?q?a=40example.com?=", "=?utf-8?b?YUBzcGFtbWVyLmNvbQ==?=", "=?utf-8?b?YUBleGFtcGxlLmNvbQ==?=", "=?utf-8?q?=22=3E?="] {
+            pieces.extend(["", " ", "\t", "\\ ", "\\\t", "\\ \t", "\\ \r\n "].map(|before| format!("{before}{word}")));
+        }
+        let blocked = Lists::new(vec!["spammer.com".into()], vec![], vec![]);
+        let (mut count, mut wrong) = (0, Vec::new());
+        let mut check = |name: &str, local: &str, at: &str, angle: bool, from_blocked: bool, end: &str| {
+            let (inner, host) = if from_blocked { ("a@example.com", "spammer.com") } else { ("a@spammer.com", "example.com") };
+            let (name, local) = (name.replace("ADDRESS", inner), local.replace("ADDRESS", inner));
+            let address = format!("\"{local}\"{at}{host}");
+            let raw = if angle { format!("From: {name}<{address}>{end}\r\nTo: d@other.example\r\n\r\n") } else { format!("From: {address}{end}\r\nTo: d@other.example\r\n\r\n") };
+            count += 1;
+            let found = crate::mime::senders(raw.as_bytes());
+            let stored = crate::mime::summarize(raw.as_bytes()).from.address;
+            let hosts: Vec<String> = found.iter().flat_map(|text| crate::mime::addresses(text)).map(|s| s.host).collect();
+            if hosts.is_empty() || hosts.iter().any(|h| h != host) || !stored.ends_with(&format!("@{host}"))
+                || blocked.blocking(found.iter().map(String::as_str)).is_empty() == from_blocked || blocked.blocking([stored.as_str()]).is_empty() == from_blocked {
+                wrong.push(format!("{raw:?} {found:?} {stored:?}"));
+            }
+        };
+        let ats = ["@", " @ ", "@\r\n ", "(c)@", "@(c)"];
+        for piece in &pieces { for form in ["PADDRESS", "ADDRESSP", "PADDRESSP", "xPyADDRESS", "ADDRESSxPy", "ADDRESSP b", "P ADDRESS", "ADDRESSPADDRESS", "PPADDRESSPP", "P\\\"ADDRESS", "ADDRESSP\\\"", "P\\\\ADDRESS"] {
+            let local = form.replace("ADDRESS", "\0").replace('P', piece).replace('\0', "ADDRESS");
+            for from_blocked in [false, true] { check(&format!("\"{local}\" "), "x", "@", true, from_blocked, "") }
+            for at in ats { for angle in [false, true] { for from_blocked in [false, true] { check("Bob ", &local, at, angle, from_blocked, "") } } }
+        } }
+        // xorshift with a fixed start: the same strings in every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state % below as u64) as usize };
+        for _ in 0..200_000 {
+            let text = |next: &mut dyn FnMut(usize) -> usize| {
+                let mut text: Vec<&str> = (0..next(8)).map(|_| if next(3) == 0 { ["(", ")", "<", ">", ",", ";", ":", "\\\"", "\\\\", "@", " "][next(11)] } else { pieces[next(pieces.len())].as_str() }).collect();
+                for _ in 0..=next(2) { text.insert(next(text.len() + 1), "ADDRESS") }
+                text.concat()
+            };
+            let local = text(&mut next);
+            let name = match next(4) { 0 => String::new(), 1 => "Bob ".into(), 2 => "(c) ".into(), _ => format!("\"{}\" ", text(&mut next)) };
+            let (at, angle, from_blocked, end) = (ats[next(ats.len())], next(3) > 0, next(2) == 0, ["", " ", " (c)"][next(3)]);
+            check(&name, &local, at, angle, from_blocked, end);
+        }
+        println!("MEASURE {count} generated quoted local parts, {} of them with a wrong sender", wrong.len());
+        assert!(count > 200_000 && wrong.is_empty(), "{count} {} {:#?}", wrong.len(), wrong.iter().step_by(wrong.len() / 40 + 1).collect::<Vec<_>>());
     }
 
     #[test]
