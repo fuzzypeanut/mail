@@ -140,12 +140,13 @@ impl Report {
     pub async fn write(&mut self, app: &App) -> Result<(), sqlx::Error> {
         let state = state(app).await?;
         let paused = state["pausedMembers"].as_i64().unwrap_or(0);
-        // One failed check passes unnoticed; repeated ones mean that nobody's background work runs.
+        // One failed check passes unnoticed; repeated ones mean that no background work runs in the organization with the
+        // most failures. Others may have their answers.
         let unanswered = state["unansweredChecks"].as_u64().unwrap_or(0) > 3;
         let changed = (paused, unanswered) != (self.paused, self.unanswered);
         if changed || ((paused > 0 || unanswered) && self.logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600))) {
             if unanswered {
-                eprintln!("mail background access: the platform does not say who may use Mail (last status {}), so all synchronization and sending stands still{}",
+                eprintln!("mail background access: the platform does not say who may use Mail in at least one organization (last status {}), so synchronization and sending stand still there{}",
                     state["lastCheckStatus"], if state["lastCheckStatus"] == 404 { ". This platform is older than this Mail: update the platform" } else { "" });
             }
             eprintln!("mail background access: synchronization and sending are paused for {paused} member(s) who may not use Mail now or have not used it for 30 days; first denial {}",

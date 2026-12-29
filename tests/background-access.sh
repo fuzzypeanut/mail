@@ -62,8 +62,9 @@ for reason in grant member denied organization account; do
     echo "MEASURED $reason: last message $sent s and last synchronization $synced s after the withdrawal; all $left waiting messages sent $(since "$(last_body)" "$at") s after its return"
     run_phase background_received "$reason"
 done
-docker logs "$project-mail" 2>&1 | grep -q 'mail background access: .*1 member' || { echo 'FAIL the log does not say that work is paused'; docker logs --tail 30 "$project-mail"; exit 1; }
-! docker logs "$project-mail" 2>&1 | grep 'background access' | grep -q "$alice\|@" || { echo 'FAIL the log names a member'; exit 1; }
+# grep reads to the end: with -q it stops at the first match, docker logs fails, and pipefail turns a match into none.
+docker logs "$project-mail" 2>&1 | grep 'mail background access: .* for 1 member' >/dev/null || { echo 'FAIL the log does not say that work is paused'; docker logs --tail 30 "$project-mail"; exit 1; }
+! docker logs "$project-mail" 2>&1 | grep 'background access' | grep "$alice\|@" >/dev/null || { echo 'FAIL the log names a member'; exit 1; }
 echo 'PASS every withdrawal stops sending and synchronization within 5 seconds on two replicas, loses no message, is logged without names, and ends when access returns'
 
 # A slow SMTP server holds a delivery at its first recipient, and a slow IMAP server a synchronization, while access ends.
