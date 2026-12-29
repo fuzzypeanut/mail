@@ -1127,6 +1127,54 @@
   },
   {
    "kind": "unreadable shape",
+   "what": "Postfix: the notices of the transport go through the service of other mail",
+   "path": "postfix/master.cf",
+   "find": "bounce unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n  -o { cleanup_service_name = returns }\n",
+   "replace": "bounce unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the notices of the transport go through another service",
+   "path": "postfix/master.cf",
+   "find": "trace unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n  -o { cleanup_service_name = returns }",
+   "replace": "trace unix - - n - 0 bounce\n  -o { internal_mail_filter_classes = bounce }\n  -o { cleanup_service_name = cleanup }"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the service of the notices is another program",
+   "path": "postfix/master.cf",
+   "find": "returns unix n - n - 0 cleanup",
+   "replace": "returns unix n - n - 0 smtpd"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the service of the notices has no table",
+   "path": "postfix/master.cf",
+   "find": "  -o { body_checks = regexp:$config_directory/return_checks }\n",
+   "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the notices name mailboxes",
+   "path": "postfix/return_checks",
+   "find": "/ REPLACE ${1}mailbox${2}\n",
+   "replace": "/ DUNNO\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: the store's answers name mailboxes",
+   "path": "postfix/store_replies",
+   "find": "/ ${1}mailbox${2}\n",
+   "replace": "/ ${1}${2}\n"
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Postfix: other mail is changed on its way",
+   "path": "postfix/main.cf",
+   "append": "body_checks = regexp:$config_directory/return_checks\n"
+  },
+  {
+   "kind": "unreadable shape",
    "what": "Postfix: a sender leaves as another member's address",
    "path": "postfix/internal_senders",
    "find": "0a000000-0000-4000-8000-000000000001@sender.mailbox.invalid olivia@example.test",
@@ -1227,6 +1275,19 @@
    "path": "dovecot/dovecot.conf",
    "find": "lmtp_hdr_delivery_address = none\n",
    "replace": ""
+  },
+  {
+   "kind": "unreadable shape",
+   "what": "Rspamd: a mailbox whose member may write another's address in the From field",
+   "path": "rspamd/rspamd.conf",
+   "find": "    user = \"/^olivia@example[.]test$/i\";\n",
+   "replace": "    user = \"/^nobody@example[.]test$/i\";\n"
+  },
+  {
+   "kind": "unlisted identifier",
+   "what": "Rspamd: a settings rule of another kind",
+   "path": "rspamd/rspamd.conf",
+   "append": "settings {\n  whitelist {\n    want_spam = true;\n  }\n}\n"
   }
  ]
 }

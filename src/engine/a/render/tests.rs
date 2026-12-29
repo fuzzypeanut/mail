@@ -124,9 +124,11 @@ fn every_fixture_renders_to_its_expected_tree() {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+/// `sender` is an address, written as `From: <sender>`. `header` is the text of the From header itself, for what a sender
+/// can write there that is no address, and Mail's answer is then for the authors its own reader finds in it (`mime`).
 /// `right` and `disposition` are the disposition of a difference against PRD 0067 B-1: which side is right, and why
 /// the difference stands. Every one is provisional until the owner has answered.
-struct MatchCase { entry: String, sender: String, engine: Option<String>, why: Option<String>, right: Option<String>, disposition: Option<String> }
+struct MatchCase { entry: String, #[serde(default)] sender: String, header: Option<String>, engine: Option<String>, why: Option<String>, right: Option<String>, disposition: Option<String> }
 
 /// The match table of blocked senders (tests/engine/render-fixtures/blocked-matching): for every case of cases.json,
 /// what Mail's own matching (src/blocking.rs) answers, and the script the renderer writes for a mailbox whose own list
@@ -140,7 +142,12 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
     let (mut files, mut entries, mut table, mut differences) = (BTreeMap::new(), Vec::new(), String::new(), Vec::new());
     for (number, case) in cases.iter().enumerate() {
         let stored = crate::blocking::entry(&case.entry).unwrap_or_else(|| panic!("{:?} is no entry", case.entry));
-        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking([case.sender.as_str()]).is_empty();
+        let from = case.header.clone().unwrap_or_else(|| format!("<{}>", case.sender));
+        let senders = match &case.header {
+            Some(header) => crate::mime::senders(format!("From: {header}\r\n\r\n").as_bytes()),
+            None => vec![case.sender.clone()],
+        };
+        let blocks = !crate::blocking::Lists::new(Vec::new(), Vec::new(), vec![stored.clone()]).blocking(senders.iter().map(String::as_str)).is_empty();
         let script = entries.iter().position(|known| *known == stored).unwrap_or_else(|| {
             let mut settings = fixture("two-organizations");
             settings.blocked.clear();
@@ -169,9 +176,10 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
             assert!(disposition.starts_with("Provisional, awaiting the owner. ") && disposition.len() > 80, "case {number}: the disposition");
         }
         if let Some(difference) = &case.engine { differences.push((number, difference.as_str())) }
-        assert!(!case.sender.chars().any(|c| c.is_control()), "case {number}");
+        // A header is folded only where a header can be: its next line begins with white space.
+        assert!(!from.replace("\n ", "").chars().any(|c| c.is_control() && c != '\t'), "case {number}");
         table.push_str(&format!("{number:03} {script:03} {} {}\n", if blocks { "blocks" } else { "passes" }, if files_it { "junk" } else { "inbox" }));
-        files.insert(format!("messages/{number:03}.eml"), format!("From: <{}>\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n", case.sender).into_bytes());
+        files.insert(format!("messages/{number:03}.eml"), format!("From: {from}\nTo: olivia@example.test\nSubject: match {number:03}\n\nSynthetic.\n").into_bytes());
     }
     files.insert("table.txt".to_owned(), table.into_bytes());
     // Every difference is one PRD 0093 lists (Order, step 8, "Reviewed"): the store files more than Mail, or misses.
@@ -195,7 +203,7 @@ fn the_match_table_holds_mails_answer_and_the_rendered_script_for_every_case() {
 }
 /// The cases of the match table where Engine A delivers what Mail blocks, and where it files what Mail does not block.
 const MATCH_MISSES: usize = 3;
-const MATCH_FILES: usize = 5;
+const MATCH_FILES: usize = 46;
 
 #[test]
 fn the_same_values_give_the_same_bytes_in_any_order() {
@@ -742,6 +750,9 @@ fn every_listener_is_above_1023_and_none_is_for_the_public() {
         // Nothing is refused or delayed by score: the one action marks the message.
         let actions: Vec<&str> = filter.lines().skip_while(|line| *line != "actions {").skip(1).take_while(|line| *line != "}").collect();
         assert!(actions.len() == 1 && actions[0].starts_with("  add_header = "), "{name}: {actions:?}");
+        // The one refusal is of a member's own message with another address in its From field, once for each mailbox.
+        let mailboxes = text(&rendered, "postfix/virtual_mailboxes").lines().count();
+        assert_eq!((filter.matches("reject = 0;").count(), filter.matches("reject =").count(), filter.matches("  \"fp-from-").count()), (mailboxes, mailboxes, mailboxes), "{name}");
         assert_eq!(filter.matches("allow_file_and_shm_inputs = false;").count(), 2, "{name}");
     }
 }
@@ -753,6 +764,22 @@ fn the_test_patterns_rule_is_the_contracts_pattern_and_nothing_else() {
     assert!(crate::engine::double::SPAM_PATTERN.chars().all(|c| c.is_ascii_alphanumeric() || "*.-".contains(c)));
     assert_eq!(rspamd::TEST_RULE, format!("regexp {{\n  \"FP_TEST_PATTERN\" {{\n    re = \"/{exact}/{{mime}}\";\n    score = {};\n  }}\n}}\n", rspamd::threshold(Sensitivity::Low)));
     assert_eq!(rspamd::TEST_RULE.lines().collect::<Vec<_>>(), crate::engine::a::allowed::TEST_RULE);
+}
+
+/// The rule on the From field: the renderer and the reader of a revision hold the same text, what stands for a pattern
+/// in an address is written out, and a credential that comes or goes does not change the filter's part.
+#[test]
+fn the_rule_on_the_from_field_is_one_for_each_mailbox_whatever_its_credential() {
+    for address in ["olivia@example.test", "o.livia+x_y-z@mail-1.example.test"] {
+        assert_eq!(rspamd::from_rule("an-id", address).lines().collect::<Vec<_>>(), crate::engine::a::allowed::from_rule("an-id", address), "{address}");
+    }
+    assert!(rspamd::from_rule("an-id", "a.b+c@d.test").contains(r#"user = "/^a[.]b[+]c@d[.]test$/i";"#));
+    let mut settings = fixture("two-organizations");
+    let before = render(&settings).unwrap();
+    for organization in &mut settings.organizations { for mailbox in &mut organization.mailboxes { mailbox.credential = None } }
+    let after = render(&settings).unwrap();
+    assert_ne!(before.hash_of(Program::Postfix), after.hash_of(Program::Postfix));
+    assert_eq!(before.hash_of(Program::Rspamd), after.hash_of(Program::Rspamd), "a credential changes the filter's part");
 }
 
 #[test]

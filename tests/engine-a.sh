@@ -11,7 +11,8 @@
 #   bash tests/engine-a.sh --helm      also installs the chart on a local K3s node: closed as shipped, then the same
 #                                      smoke cases there, with test-only pods and policies, the hardening profile
 #                                      against the pods, and revisions over the control link with each agent
-#                                      stopped and killed in turn (tests/engine-a/helm.sh)
+#                                      stopped and killed in turn (tests/engine-a/helm.sh); then live cases of Mail's
+#                                      own code in a test-only pod (tests/engine-a/helm-mail.sh; E-7, E-8, E-22)
 #   bash tests/engine-a.sh --helm-only  the K3s leg without the cases on Compose: the rendering and the start of the harness, then
 #                                      the chart on the K3s node, then the isolation check. With the first form in
 #                                      another run it covers what --helm covers in one (CI: the jobs engine and engine-k3s)
@@ -279,21 +280,24 @@ for key in sys.argv[2:]: found = found[int(key)] if isinstance(found, list) else
 print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 }
 # What a live case can not do itself it asks of the harness by leaving a file: kill-PART (SIGKILL of a workload, the
-# agent and its program together, and its start), partition-PART and heal-PART (PART, or mail, leaves the test network
-# and joins it again), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
+# agent and its program together, and its start), kill-staging-PART (the same, when its volume holds a revision that is not
+# staged yet), partition-PART and heal-PART (PART, or mail, leaves the test network
+# and joins it again), hang-PART and unhang-PART (the agent of PART is stopped where it stands, and goes on), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
 # flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
 # again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
 # identifier; a failure after two minutes). This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-*; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-*; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
+        kill-staging-*) bash "$harness" kill-staging "${name#kill-staging-}" ;;
         kill-*) bash "$harness" kill "${name#kill-}" agents ;;
         partition-*) bash "$harness" partition "${name#partition-}" ;;
         heal-*) bash "$harness" heal "${name#heal-}" ;;
+        hang-* | unhang-*) bash "$harness" "${name%%-*}" "${name#*-}" ;;
         # The synthetic peer takes the recipients it put off until now (peer-accepts-later).
         peer-accepts-later) touch "$work/state/peer/accepts-later" ;;
         backup-all) bash "$harness" backup ;;
@@ -347,7 +351,7 @@ echo "PASS a rollout that reached one program (the filter cut off the test netwo
 # second for the third (three rollouts, about 100 seconds each in that run, in which the third failed). The second case stops every program by the lease while
 # the transport may hold mail it took a moment before, so the queue is flushed while it runs.
 live the_match_table_of_blocked_senders_gives_the_same_answers_on_a_hosted_mailbox
-echo "PASS the match table of blocked senders gives on a hosted mailbox the answers Mail gives on an external one, but for the differences the table names, and a message with two From addresses is filed when either is blocked: $(value match-table) (E-13; 0067 B-1 and B-2)"
+echo "PASS the match table of blocked senders gives on a hosted mailbox the answers Mail gives on an external one, but for the differences the table names, and a message with two From addresses is filed when either is blocked; the From headers that are no address are judged by the pinned store alone (tests/engine-render.sh): $(value match-table) (E-13; 0067 B-1 and B-2)"
 live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_undisturbed_change
 echo "PASS a sender newly blocked at the server's, an organization's and a member's level, and a sender whose mail became spam when the sensitivity went from low to medium, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
 ( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
@@ -362,6 +366,12 @@ echo "PASS the same probe with the rollout stopped after the first program (the 
 live an_agent_killed_between_the_steps_of_a_switch_leaves_whole_revisions_and_mail_converges
 if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
 echo "PASS each of the three agents was killed with SIGKILL after a stage, after the first program switched and after all switched (9 kills): every workload came back holding one whole revision, the one before or the new one, said which, and ran no program without a lease; Mail put the new revision in force everywhere by pushing it again: $(value killed)"
+live an_agent_killed_while_it_stages_a_revision_leaves_the_one_before_in_force_and_mail_converges
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS each of the three agents was killed with SIGKILL while it staged a revision with the three lists of blocked senders full, at a moment in which its volume held the unfinished directory of it: the staging was never answered, every program held the revision before, whole, and none held the one that was cut off; Mail staged it again and had it in force everywhere: $(value killed-staging) (E-7)"
+live a_switch_in_which_an_agent_is_held_up_for_longer_than_a_lease_ends_in_force
+if grep -q '^FAIL' "$work/state/out/live-requests.txt" 2>/dev/null; then cat "$work/state/out/live-requests.txt" >&2; fail "the harness could not do what a live case asked of it"; fi
+echo "PASS the filter's agent stood still (SIGSTOP) in the middle of a switch until the lease of the store, which had switched first, was over: the change was in force when the agent went on, because Mail asked the programs once more: $(value held-up) (E-7, E-29)"
 contract_fails=${ENGINE_A_CONTRACT_FAILS-$(sed '/^#/d' tests/engine-a/contract-fails.txt | paste -sd'|')}
 live the_contract_fixtures_run_against_engine_a "FP_ENGINE_A_CONTRACT_FAILS=$contract_fails"
 echo "CONTRACT $(value contract steps) steps; passed: $(value contract passed); refused as unsupported: $(value contract refusedAsUnsupported); not arranged by this bench: $(value contract notArranged); held instead of refused as too large: $(value contract held); refusals given where expected: $(value contract refusals); failed: $(value contract failed)"
@@ -475,7 +485,7 @@ if [ -n "${ENGINE_A_EVIDENCE:-}" ]; then
 fi
 echo "RECORD $(tr -d '\n' <"$work/state/record.json")"
 if [ -n "$only" ]; then
-  echo "PASS the Engine A harness, the K3s leg alone: the 16 smoke cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's live cases are the other run's (bash tests/engine-a.sh)"
+  echo "PASS the Engine A harness, the K3s leg alone: the 16 smoke cases and 7 of Mail's live cases on K3s with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION"); the cases on Compose and Mail's other live cases are the other run's (bash tests/engine-a.sh)"
 else
   echo "PASS the Engine A harness: 16 smoke cases on Compose${helm:+ and the same 16 on K3s} with the revision $(cat "$ENGINE_A_REVISION/revision.sha256" 2>/dev/null || echo "in $ENGINE_A_REVISION")"
 fi
