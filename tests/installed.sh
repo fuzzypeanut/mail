@@ -101,7 +101,9 @@ echo "PASS built the platform at $commit and Mail from this checkout"
 step "Installation"
 installer=tools/installer/suite.sh
 python_image=$(sed -n 's/^python_image=//p' "$installer")
-bash "$installer" install | sed '/one-time invitation:/,$d'
+# shellcheck source=/dev/null
+source "$mail/tests/withhold.sh"
+run_withheld "$work/install.out" bash "$installer" install
 install -m 0600 "$FP_HOME/runtime/credentials/enrollment-invitation" "$state/enrollment-invitation"
 echo "PASS the platform's installer signed Mail, and the Registry verified, admitted and activated it"
 

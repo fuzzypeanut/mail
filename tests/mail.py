@@ -254,7 +254,8 @@ def answered(result):
 
 def fetched_messages(connection, uids):
     """The messages with these UIDs that are still there. One that was expunged or moved between the search and its FETCH
-    has no answer (imaplib gives [None]) and is left out: it is no longer in the folder."""
+    has no answer (imaplib gives [None], or Dovecot BODY[] NIL) and is left out: it is no longer in the folder. Neither GreenMail
+    nor Dovecot refuses the FETCH for it, so a refusal is always a fault."""
     messages = []
     for uid in uids:
         fetched = answered(connection.uid("FETCH", uid, "(FLAGS BODY.PEEK[])"))
@@ -767,7 +768,7 @@ def increment1():
     # so deletion is verified on a folder that has not been synchronized yet.
     temporary = api("POST", "/folders", dict(account=account, name="Temporary"))
     api("DELETE", "/folders", params={"id": temporary["id"]})
-    assert not [m for m in imap_login("alice").list()[1] if b"Temporary" in m]
+    assert not [m for m in answered(imap_login("alice").list()) if b"Temporary" in m]
     api("DELETE", "/folders", params={"id": inbox["id"]}, expected=400)
     print("PASS folder creation, rename and deletion with standard folders protected")
     connection = imap_login("alice")
