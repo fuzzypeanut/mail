@@ -1114,6 +1114,8 @@ run_phase restarted
 # Background permission withdrawal: a validly signed denied request stops background work.
 run_authority install-policy mail-test org-first "$revision" /fixture/policy-org-first-revoked
 run_phase withdrawn
+# Mail has just started, so a synchronization can be running. It may finish within the promised five seconds.
+sleep 5
 before=$(as_owner <<'SQL'
 UPDATE account SET sync_requested=true, next_sync_at=clock_timestamp() WHERE email='alice@example.test';
 SELECT coalesce(last_sync_at::text,'none') FROM account WHERE email='alice@example.test';

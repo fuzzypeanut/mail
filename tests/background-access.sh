@@ -13,6 +13,8 @@ waiting() { sql "SELECT count(*) FROM submission WHERE subject LIKE '$1' AND sta
 unfinished() { sql "SELECT count(*) FROM submission WHERE subject LIKE '$1' AND status<>'relayed'"; }
 start_sending() { sql "UPDATE submission s SET not_before=clock_timestamp() + make_interval(secs => n)
     FROM (SELECT id, row_number() OVER (ORDER BY subject) AS n FROM submission WHERE subject LIKE '$1') x WHERE x.id=s.id"; }
+# Access is withdrawn, and the five seconds in which Mail may still send on the platform's last answer are over.
+withdrawn() { access_policy grant; sleep 5; }
 # The minute between two questions about a denied member is over.
 soon() { sql "UPDATE actor_access SET denied_at=denied_at - interval '1 minute', checked_at=checked_at - interval '1 minute' WHERE denied_at IS NOT NULL"; }
 # keep_syncing SECONDS: ask for a synchronization twice a second.
@@ -74,7 +76,7 @@ sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.tes
 for _ in $(seq 1 60); do [ "$(mailbox 'sync_claim IS NOT NULL')" != t ] || break; sleep .2; done
 expect 'the held synchronization' "$(mailbox 'sync_claim IS NOT NULL')" t
 run_phase background_held
-access_policy grant
+withdrawn
 run_phase authority_passed
 sleep 10
 run_phase background_not_sent
@@ -86,7 +88,7 @@ access_policy current
 soon
 until_relayed 'Access held' 60
 run_phase background_received held
-echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body and the synchronization at once'
+echo 'PASS access that ends while a slow SMTP or IMAP server is waited for stops the message before its body, and the synchronization, once the five seconds are over'
 
 # The other way in which a held delivery ends: its connection is lost. Then the attempt counts, and the message waits as after
 # any failed connection. Put back for want of an answer, it has 0 attempts (above).
@@ -252,7 +254,7 @@ echo 'PASS a scheduled message of a hosted mailbox leaves while its owner has be
 
 # D-6: a day without access after a message was due. One message is an hour short of that.
 run_phase background_late
-access_policy grant
+withdrawn
 for subject in 'Access late' 'Access almost'; do sql "UPDATE submission SET not_before=clock_timestamp() WHERE subject='$subject'"; done
 denied() {
     for _ in $(seq 1 60); do
