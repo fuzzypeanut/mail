@@ -66,7 +66,14 @@ cleanup() {
   code=$?
   [ -z "$flusher" ] || kill "$flusher" 2>/dev/null || true
   [ -z "$requests" ] || kill "$requests" 2>/dev/null || true
-  if [ -n "$started" ] && [ "$code" != 0 ]; then bash "$harness" logs 30 2>&1 | grep -v 'no score registered' | tail -120 >&2 || true; fi
+  if [ -n "$started" ] && [ "$code" != 0 ]; then bash "$harness" logs 30 2>&1 | grep -v 'no score registered' | tail -120 >&2 || true
+    { echo "--- the transport's lines about messages it did not simply deliver, and about those a case missed (none when nothing follows)"
+      docker logs "$id-postfix-1" 2>&1 | awk -v missing="$work/state/out/live/missing.txt" -f tests/engine-a/unsettled.awk | tail -200
+      echo "--- the store's lines about the messages a case missed"
+      docker logs "$id-dovecot-1" 2>&1 | awk -v missing="$work/state/out/live/missing.txt" -f tests/engine-a/unsettled.awk | tail -200
+      for program in postfix dovecot rspamd; do echo "--- $program: its agent's last lines"; docker logs "$id-$program-1" 2>&1 | grep '^fp-mail-engine-agent' | tail -20; done
+      echo "--- the store without its sign-ins and sessions"; docker logs "$id-dovecot-1" 2>&1 | grep -vE ' imap(-login)?[:(]| (Connect|Disconnect) from |^fp-mail-engine-agent' | tail -200; } >&2 || true
+  fi
   if [ -n "$keep" ]; then
     echo "KEPT the harness is still up. Stop it with: ENGINE_A_ID=$id ENGINE_A_STATE=$work/state bash $harness down && rm -rf $work"
     return
@@ -99,6 +106,7 @@ docker run --rm --network none -v "$PWD:/mail:ro" "$python" python -I -B /mail/t
 echo "PASS harness self-tests: the test resolver answers only for its zones, the DKIM verifier refuses a changed message and takes what the signer signed, and a revision outside the harness's limits is refused"
 bash tests/engine-a/kick-test.sh
 echo "PASS a request to the transport that ends because the queue manager closed the connection first (SIGPIPE), or because it has no socket yet, is made again, at most 20 times and printed; every other failure is a failure at once"
+bash tests/engine-a/unsettled-test.sh
 fi
 
 # The revision under test: what Mail's renderer returns for the settings fixture, written by the test entry point
@@ -316,14 +324,14 @@ print(found if not isinstance(found, (list, dict)) else json.dumps(found))' "$@"
 # agent and its program together, and its start), kill-staging-PART (the same, when its volume holds a revision that is not
 # staged yet), partition-PART and heal-PART (PART, or mail, leaves the test network
 # and joins it again), hang-PART and unhang-PART (the agent of PART is stopped where it stands, and goes on), replace-revisions-PART (the workload is ended and started again with an empty revision volume),
-# put-off (waits until the transport has tried everything it holds), flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
+# put-off (waits until the transport has tried everything it holds), show-queue (what the transport holds, as it says it, in queue.jsonl), flush-transport (the transport tries again at once what it holds), returned-ADDRESS (the transport is asked to try
 # again until its log says that a message it took for ADDRESS was returned because the store refused the mailbox's
 # identifier; a failure after two minutes). This loop does it, writes down when it had done it, and takes the file away.
 mkdir -p "$work/state/out/live"
 . tests/engine-a/put-off.sh
 (
   while :; do
-    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-* "$work/state/out/live"/put-off; do
+    for request in "$work/state/out/live"/kill-* "$work/state/out/live"/partition-* "$work/state/out/live"/heal-* "$work/state/out/live"/hang-* "$work/state/out/live"/unhang-* "$work/state/out/live"/replace-revisions-* "$work/state/out/live"/backup-* "$work/state/out/live"/flush-* "$work/state/out/live"/returned-* "$work/state/out/live"/peer-* "$work/state/out/live"/put-off "$work/state/out/live"/show-queue; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       case $name in
@@ -335,6 +343,7 @@ mkdir -p "$work/state/out/live"
         # The synthetic peer takes the recipients it put off until now (peer-accepts-later).
         peer-accepts-later) touch "$work/state/peer/accepts-later" ;;
         put-off) put_off docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -j ;;
+        show-queue) docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -j >"$work/state/out/live/queue.jsonl" || { rm -f "$work/state/out/live/queue.jsonl"; false; } ;;
         backup-all) bash "$harness" backup ;;
         replace-revisions-*) bash "$harness" replace-revisions "${name#replace-revisions-}" ;;
         # The transport tries again at once what it holds (flush-transport).

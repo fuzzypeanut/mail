@@ -17,7 +17,7 @@
 #                        here would be made after all when the link is back
 #   hang-, unhang-PART   SIGSTOP and SIGCONT to the agent alone
 #   backup-all           the three StatefulSets have no pod while the volumes of their claims are read, and Mail's database
-#   put-off, flush-transport, peer-accepts-later  as on Compose
+#   put-off, show-queue, flush-transport, peer-accepts-later  as on Compose
 #   command-restored, command-release    the Mail binary itself, `fp-mail engine-restored` and `fp-mail engine-release`,
 #                        in Mail's pod beside the running case, with a configuration as a deployment gives it
 
@@ -130,6 +130,7 @@ answer() { # one request, in a subshell: every step must succeed ("set -e" does 
     backup-all) emptied && h backup-files "${id}_k3s-" && filled ;;
     put-off) put_off kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j ;;
     flush-transport) kicked kube -n "$namespace" exec mail-engine-a-postfix-0 -- postkick -c /revision/current/postfix public qmgr DFA ;;
+    show-queue) kube -n "$namespace" exec mail-engine-a-postfix-0 -- postqueue -c /revision/current/postfix -j >"$live_out/queue.jsonl" || { rm -f "$live_out/queue.jsonl"; return 1; } ;;
     peer-accepts-later) touch "$state/k3s-run/peer/accepts-later" ;;
     command-*) command_of_mail "${1#command-}" ;;
     *) echo "unknown request"; return 1 ;;
@@ -189,7 +190,7 @@ closed_to "Mail's test pod reached the filter" beside mail "$filter" 11332
 docker exec -d "$node" sh -c "$strikes"
 (
   while :; do
-    for request in "$live_out"/kill-* "$live_out"/partition-* "$live_out"/heal-* "$live_out"/hang-* "$live_out"/unhang-* "$live_out"/backup-all "$live_out"/flush-transport "$live_out"/put-off "$live_out"/peer-* "$live_out"/command-restored "$live_out"/command-release; do
+    for request in "$live_out"/kill-* "$live_out"/partition-* "$live_out"/heal-* "$live_out"/hang-* "$live_out"/unhang-* "$live_out"/backup-all "$live_out"/flush-transport "$live_out"/put-off "$live_out"/show-queue "$live_out"/peer-* "$live_out"/command-restored "$live_out"/command-release; do
       [ -e "$request" ] || continue
       name=$(basename "$request")
       echo "$(now) $name" >>"$state/out/live-k3s-requests.txt"
