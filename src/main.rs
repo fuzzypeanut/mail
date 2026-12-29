@@ -164,12 +164,12 @@ pub async fn actor(app: &Arc<App>, headers: &HeaderMap) -> Result<Actor, Fault> 
             let mut who = Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() };
             who.groups = groups::current(app, &who, &resource, token).await?;
             // Background work on behalf of this actor relies on recent authorization evidence, renewed once a minute.
-            let known: Option<(bool, bool)> = sqlx::query_as("SELECT denied_at IS NOT NULL OR authorized_at <= clock_timestamp() - interval '30 days',
-                    authorized_at < clock_timestamp() - interval '1 minute' FROM actor_access WHERE organization=$1 AND actor=$2")
+            let known: Option<(bool, bool, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT denied_at IS NOT NULL OR authorized_at <= clock_timestamp() - interval '30 days',
+                    authorized_at < clock_timestamp() - interval '1 minute', clock_timestamp() FROM actor_access WHERE organization=$1 AND actor=$2")
                 .bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?;
             match known {
-                Some((true, _)) => background::requested(app, &who.organization, who.id).await,
-                Some((false, false)) => {}
+                Some((true, _, now)) => background::requested(app, &who.organization, who.id, now).await,
+                Some((false, false, _)) => {}
                 _ => {
                     sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())
                         ON CONFLICT (organization,actor) DO UPDATE SET authorized_at=excluded.authorized_at")

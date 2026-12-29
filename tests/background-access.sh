@@ -304,6 +304,34 @@ expect 'the two messages whose claims ended' "$(sql "SELECT status, error_code, 
 sql "DELETE FROM submission WHERE subject IN ('Access many', 'Access left')"
 echo 'PASS 120 messages that waited for more than a day were returned to the member, although access came back while Mail was down and two of them were still claimed'
 
+# Returning late messages may take long: here their one draft is locked. The member's request does not wait for that, and a
+# denial that is recorded meanwhile is newer than the answer to this request. It stays.
+run_phase background_newer
+access_policy grant
+denied 'access returns for a moment'
+sql "BEGIN; SELECT FROM draft WHERE id=(SELECT draft_id FROM submission WHERE subject='Access newer') FOR UPDATE; SELECT pg_sleep(300); COMMIT" >/dev/null 2>&1 &
+lock=$!
+holder="FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(300)%' AND state='active' AND pid <> pg_backend_pid()"
+for _ in $(seq 1 50); do [ "$(sql "SELECT count(*) $holder")" != 1 ] || break; sleep .2; done
+expect 'the lock on the draft' "$(sql "SELECT count(*) $holder")" 1
+sql "UPDATE actor_access SET denied_at=clock_timestamp() - interval '30 hours', checked_at=clock_timestamp() WHERE actor='$alice';
+    UPDATE submission SET not_before=clock_timestamp() - interval '25 hours' WHERE subject='Access newer'"
+access_policy current
+run_phase background_newer_request
+sql "UPDATE actor_access SET checked_at=clock_timestamp() WHERE actor='$alice'"
+expect 'the late message whose draft is locked' "$(late 'Access newer')" 'scheduled - 0'
+sql "SELECT pg_cancel_backend(pid) $holder" >/dev/null
+wait "$lock" || true
+for _ in $(seq 1 60); do [ "$(late 'Access newer')" != 'failed ACCESS_PAUSED 0' ] || break; sleep .5; done
+expect 'the late message after the lock' "$(late 'Access newer')" 'failed ACCESS_PAUSED 0'
+sleep 3
+expect 'a denial recorded while late messages were returned' "$(member 'denied_at IS NOT NULL')" t
+soon
+sql "UPDATE account SET sync_requested=true WHERE email='access-sync@example.test'"
+for _ in $(seq 1 60); do [ "$(member 'denied_at IS NULL')" != t ] || break; sleep .5; done
+expect 'the denial after a newer answer' "$(member 'denied_at IS NULL')" t
+echo 'PASS a denial recorded while late messages are returned stays, and the request that began this did not wait for its end'
+
 # R-6: nobody looks for a Sent copy while access is withdrawn. After more than a week the search starts anew, and one failed
 # connection does not end it or delete the content. This mailbox is the one whose Sent copies Mail stores itself.
 access_policy grant

@@ -173,7 +173,7 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
             .bind(target.id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?;
         return Err(match status.as_deref() {
             None => MISSING,
-            Some("failed") => Fault(StatusCode::CONFLICT, "NOT_SENT", "This message was not sent. Its draft is open again."),
+            Some("failed") => Fault(StatusCode::CONFLICT, "NOT_SENT", "This message was not sent."),
             Some(_) => Fault(StatusCode::CONFLICT, "ALREADY_SENDING", "This message is already being sent and can no longer be cancelled."),
         });
     };

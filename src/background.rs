@@ -5,6 +5,7 @@
 //! Nothing is lost in either case: accounts, the cache and waiting messages stay for when access returns.
 
 use std::{collections::{BTreeMap, HashMap, HashSet}, sync::{Arc, MutexGuard, PoisonError}, time::Duration};
+use chrono::{DateTime, Utc};
 use ring::signature::Ed25519KeyPair;
 use fuzzypeanut_sdk::{Access, ApplicationAccess, Client, application_access::{Health, Route}};
 use serde_json::{Value, json};
@@ -91,10 +92,12 @@ pub async fn admit(app: &App, due: &str) -> Result<Members, sqlx::Error> {
         for question in actors.chunks(QUESTION) {
             let allowed = ask(app, &organization, question).await;
             // A denial from the last seconds may be newer than this answer and stays.
-            let back: Vec<Uuid> = sqlx::query_scalar("SELECT actor FROM actor_access WHERE organization=$1 AND actor=ANY($2)
+            let back: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as("SELECT actor, clock_timestamp() - interval '5 seconds' FROM actor_access WHERE organization=$1 AND actor=ANY($2)
                     AND denied_at IS NOT NULL AND greatest(denied_at, checked_at) < clock_timestamp() - interval '5 seconds'")
                 .bind(&organization).bind(&allowed).fetch_all(&app.db).await?;
-            if !back.is_empty() { returned(app, &organization, &back, false).await? }
+            if let Some((_, before)) = back.first() {
+                returned(app, &organization, &back.iter().map(|(actor, _)| *actor).collect::<Vec<_>>(), *before, false).await?;
+            }
             for actor in allowed { admitted.organizations.push(organization.clone()); admitted.actors.push(actor) }
         }
     }
@@ -108,21 +111,23 @@ pub async fn admit(app: &App, due: &str) -> Result<Members, sqlx::Error> {
 /// forgotten nothing tells them from messages that are merely due. So the denial ends only when none is left. If one is, it
 /// stays, and the workers try again. With it ends, in one statement, the time during which nobody looked for the Sent copies:
 /// that search starts anew, as if the messages had just been sent.
-async fn returned(app: &App, organization: &str, actors: &[Uuid], requested: bool) -> Result<(), sqlx::Error> {
+///
+/// All this may take minutes. A denial that was recorded, or confirmed, after `before` may be newer than the platform's
+/// answer and stays.
+async fn returned(app: &App, organization: &str, actors: &[Uuid], before: DateTime<Utc>, requested: bool) -> Result<(), sqlx::Error> {
     if requested {
         // The workers ask about members with a recent request only. While the denial stands, this alone allows no work.
         sqlx::query("UPDATE actor_access SET authorized_at=clock_timestamp() WHERE organization=$1 AND actor=ANY($2) AND denied_at IS NOT NULL")
             .bind(organization).bind(actors).execute(&app.db).await?;
     }
     crate::send::refuse_late(app, Some((organization, actors))).await?;
-    // Without a request, a denial from the last seconds may be newer than the answer and stays.
     sqlx::query(&format!("WITH back AS (UPDATE actor_access x SET denied_at=NULL, authorized_at=CASE WHEN $3 THEN clock_timestamp() ELSE x.authorized_at END
-            WHERE x.organization=$1 AND x.actor=ANY($2) AND {} AND ($3 OR greatest(x.denied_at, x.checked_at) < clock_timestamp() - interval '5 seconds')
+            WHERE x.organization=$1 AND x.actor=ANY($2) AND {} AND (x.denied_at IS NULL OR greatest(x.denied_at, x.checked_at) <= $4)
             RETURNING x.actor)
         UPDATE submission s SET reconcile_since=clock_timestamp(), reconcile_next=clock_timestamp(), reconcile_failures=0
         FROM account a WHERE a.id=s.account_id AND a.organization=$1 AND a.actor IN (SELECT actor FROM back)
             AND s.status IN ('relayed','unknown') AND s.sent_copy IN ('pending','appended')", crate::send::NONE_LATE))
-        .bind(organization).bind(actors).bind(requested).execute(&app.db).await?;
+        .bind(organization).bind(actors).bind(requested).bind(before).execute(&app.db).await?;
     Ok(())
 }
 
@@ -134,18 +139,23 @@ impl Returning {
     fn members(&self) -> MutexGuard<'_, HashSet<(String, Uuid)>> { self.0.lock().unwrap_or_else(PoisonError::into_inner) }
 }
 
-/// The platform allowed a request of a member whose background work stands still. Their late messages may be thousands, so
-/// this is a task of its own: the request waits for it for 2 seconds at most, and it goes on when the request is dropped.
-pub async fn requested(app: &Arc<App>, organization: &str, actor: Uuid) {
+/// One entry in `Returning`. It is removed however its task ends, by a panic too.
+struct Entry { app: Arc<App>, member: (String, Uuid) }
+
+impl Drop for Entry {
+    fn drop(&mut self) { self.app.returning.members().remove(&self.member); }
+}
+
+/// The platform allowed a request of a member whose background work stands still. `before` is the database's time then.
+/// Their late messages may be thousands, so this is a task of its own: the request waits for it for 2 seconds at most, and
+/// it goes on when the request is dropped.
+pub async fn requested(app: &Arc<App>, organization: &str, actor: Uuid, before: DateTime<Utc>) {
     let member = (organization.to_owned(), actor);
     if !app.returning.members().insert(member.clone()) { return }
-    let task = tokio::spawn({
-        let (app, member) = (app.clone(), member.clone());
-        async move {
-            if let Err(error) = returned(&app, &member.0, &[member.1], true).await {
-                eprintln!("mail background access: access that returned was not recorded: {error}");
-            }
-            app.returning.members().remove(&member);
+    let entry = Entry { app: app.clone(), member };
+    let task = tokio::spawn(async move {
+        if let Err(error) = returned(&entry.app, &entry.member.0, &[entry.member.1], before, true).await {
+            eprintln!("mail background access: access that returned was not recorded: {error}");
         }
     });
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -186,7 +196,7 @@ pub async fn during<T>(app: &App, organization: &str, actor: Uuid, work: impl Fu
 /// until the first count, right after the start.
 #[derive(Default)]
 pub struct Paused(std::sync::Mutex<Option<Counted>>);
-type Counted = (i64, Option<chrono::DateTime<chrono::Utc>>);
+type Counted = (i64, Option<DateTime<Utc>>);
 
 /// What an administrator needs to notice work that stands still. It names no member and no mailbox. It asks neither the
 /// database nor the platform, because the check whether Mail is alive reads it every few seconds and must not wait.
