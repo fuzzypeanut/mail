@@ -23,6 +23,8 @@ platform's AGENTS.md, SPECIFICATION.md and docs/security.md before changing beha
 - Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
 - Everything runs in pinned containers: `docker build .`, `docker build -f Web.Dockerfile .`,
   `bash tests/compat.sh`, `bash tools/licenses.sh`. Never claim a check passed that you did not run.
+- `parity/engine-images.json` records the hashes of `Cargo.toml`, `Cargo.lock`, `Dockerfile` and the hosting engine's agent. After a
+  change of any of them, a dependency or Mail's version included, run `bash tools/engine-agent-inputs.sh` and commit it.
 - Releases: every step is in `tools/release.sh` (README, "Releasing"). This
   repository publishes nothing; the platform does (platform PRD 0095, R-1). The Release
   workflow's dry run, with test-only keys, and its `install` jobs must stay green. A Trivy exception needs the

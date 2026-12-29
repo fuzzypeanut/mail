@@ -5,7 +5,10 @@
 3. Sign off every commit (`git commit -s`) to certify the
    [Developer Certificate of Origin](https://developercertificate.org/). The DCO check enforces it.
 4. Include tests for behavior changes, and run `bash tests/compat.sh` before asking for review.
-5. Do not commit secrets, keys or generated credentials.
+5. After a change of `Cargo.toml` (a dependency or the version), `Cargo.lock`, `Dockerfile` or the hosting engine's agent, run
+   `bash tools/engine-agent-inputs.sh` and commit the file it writes, which records the hashes of these files.
+   The CI job `engine` fails in its first step otherwise.
+6. Do not commit secrets, keys or generated credentials.
 
 ## Branch protection for `main`
 
