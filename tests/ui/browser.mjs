@@ -573,14 +573,20 @@ try {
     await tab.route(plugin + '/drafts', async route => { await new Promise(resolve => setTimeout(resolve, 2000)); await route.continue() })
     await tab.locator('.mail-list').focus()
     const standing = await mark()
+    // Which keys the list keeps from the browser. A function key is not for the list; the event is made here, because a real F5 reloads the page.
+    const taken = keys => tab.locator('.mail-list').evaluate((list, keys) => keys.filter(key => !list.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}))), keys)
     await tab.keyboard.press('r')
+    assert.deepEqual(await taken(['F5', 'F6', 'F12', 'ContextMenu', 'PageDown', 'j', 'z', ' ']), ['PageDown', 'j', 'z', ' '], 'only the keys of the list and single characters are blocked')
     for (const key of ['ArrowDown', 'j', 'Space', 'x', 'Enter', 'o', 'r', 'a', 'End']) await tab.keyboard.press(key)
+    const opening = tab.getByRole('status').getByText('Opening the message')
+    await opening.waitFor()
     await tab.locator('.mail-message-actions').getByRole('button', {name: 'Reply', exact: true}).first().click()
     assert.equal(await reply.count(), 0, 'the draft is still being made')
     assert.equal(await mark(), standing, 'the list does not move')
     assert.equal(await tab.locator('.mail-row[aria-selected=true]').count(), 0, 'nothing is selected')
     await focused(surface, 'the reply')
     await tab.waitForTimeout(500)
+    assert.equal(await opening.count(), 0, 'the notice goes away')
     assert.equal(made.length, 1, 'one draft is made')
     await untouched('keys in the list while the reply is being opened')
     await tab.unroute(plugin + '/drafts')
@@ -707,6 +713,33 @@ try {
     assert.ok((await tips()).includes('Archive (e)'))
     pass('shortcuts turned off in another tab are off here when the member comes back to this one')
 
+    // The answer to a save comes late, and a newer choice made elsewhere is known here by then: the newer one stays.
+    let deliver
+    const lateSave = new Promise(resolve => { deliver = resolve })
+    const slowly = async route => {
+      if (route.request().method() !== 'PUT') return route.continue()
+      const response = await route.fetch()
+      await lateSave
+      await route.fulfill({response})
+    }
+    await settings.press('Enter')
+    const single1 = tab.getByRole('checkbox', {name: /^Keyboard shortcuts of a single key/})
+    await single1.uncheck()
+    await tab.route(plugin + '/preferences', slowly)
+    await tab.getByRole('button', {name: 'Save settings'}).click()
+    await wait(async () => await personal() === false, 20)
+    assert.equal(await elsewhere(true), 200)
+    await comeBack()
+    const lateAnswer = tab.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith('/preferences'))
+    deliver()
+    await lateAnswer
+    await tab.getByRole('button', {name: 'Save settings'}).and(tab.locator(':enabled')).waitFor()
+    await tab.unroute(plugin + '/preferences', slowly)
+    assert.ok(await single1.isChecked(), 'the form shows the newer choice')
+    await closeSettings()
+    assert.ok((await tips()).includes('Archive (e)'), 'the newer choice applies')
+    pass('a late answer to a save does not replace a newer choice')
+
     // The preferences are late, or don't arrive: nothing is said about a choice that is not known.
     const preferences = plugin + '/preferences'
     const helpButton = tab.getByRole('button', {name: 'Keyboard shortcuts', exact: true})
@@ -738,6 +771,15 @@ try {
     await tab.getByRole('button', {name: 'Try again'}).press('Enter')
     await keysBox.waitFor()
     assert.ok(await keysBox.isChecked())
+    // The same when the preferences arrive by themselves while the button has the focus.
+    await tab.route(preferences, route => route.abort('failed'))
+    await tab.reload()
+    await settings.press('Enter')
+    await tab.getByRole('button', {name: 'Try again'}).focus()
+    await tab.unroute(preferences)
+    await comeBack()
+    await keysBox.waitFor()
+    await focused('#mail-settings-title', 'the settings recovered by themselves')
     await closeSettings()
     await row(tab, below).waitFor({timeout: 90000})
     await row(tab, below).click()

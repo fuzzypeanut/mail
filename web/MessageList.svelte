@@ -16,6 +16,8 @@
 
   const ROW = 72
   const OVERSCAN = 8
+  /** The keys the list uses, besides letters and Space. */
+  const KEYS = ['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp', 'Enter']
   let viewport = $state<HTMLDivElement>()
   let scrollTop = $state(0)
   let height = $state(600)
@@ -44,7 +46,7 @@
     onopen(item)
   }
   function keydown(event: KeyboardEvent) {
-    if (waiting && event.key !== 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) { event.preventDefault(); return }
+    if (waiting && (event.key.length === 1 || KEYS.includes(event.key)) && !event.ctrlKey && !event.metaKey && !event.altKey) { event.preventDefault(); return }
     if (!items.length) return
     // The checkbox and the star of a row answer these keys themselves.
     if ((event.key === ' ' || event.key === 'Enter') && (event.target as Element).closest('button, input')) return

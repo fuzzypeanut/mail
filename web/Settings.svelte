@@ -93,6 +93,8 @@
     if (ready || current === unloaded) return
     loaded(current)
     ready = true
+    // The button that had the focus is gone, also when the preferences came without it being pressed.
+    void focusTitle()
   })
   let retrying = $state(false)
   let title = $state<HTMLElement>()
@@ -100,6 +102,9 @@
     retrying = true
     try { await onretry() } catch { /* The message stays. */ }
     retrying = false
+    await focusTitle()
+  }
+  async function focusTitle() {
     await tick()
     if (document.activeElement === document.body) title?.focus()
   }

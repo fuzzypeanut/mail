@@ -75,10 +75,11 @@
   const letters = $derived(current !== unloaded && prefs.keyboardShortcuts)
   let prefsFailed = $state(false)
   // Read again when the member comes back to this tab: they may have changed the settings in another one.
+  // Answers can overtake each other: an older one never replaces what is known already.
+  function newest(answer: Loaded) { return current = current === unloaded || answer.revision > current.revision ? answer : current }
   async function refreshPreferences() {
     try {
-      const latest = await store.load()
-      if (current === unloaded || latest.revision > current.revision) current = latest
+      newest(await store.load())
       prefsFailed = false
     } catch (error) { prefsFailed = current === unloaded; throw error }
   }
@@ -386,10 +387,13 @@
   type Start = {mode?: 'reply' | 'reply-all' | 'forward'; source?: string; to?: Mailbox[]; account?: string}
   // While the message window is on its way, what the member types is meant for it and not for the messages.
   let starting = $state(false)
+  let slow = $state(false)
   async function compose(options: Start = {}) {
     if (starting) return
     starting = true
-    try { await start(options) } finally { starting = false }
+    // Said only if it takes a moment.
+    const timer = setTimeout(() => slow = true, 400)
+    try { await start(options) } finally { clearTimeout(timer); starting = slow = false }
   }
   async function start(options: Start) {
     // Before the account list arrives, "no accounts" is unknown: wait rather than offer to connect a mailbox.
@@ -609,8 +613,8 @@
   // `baseline` is what the settings form was loaded with, document and revision. A conflict brings the latest stored
   // preferences with it. Any other failure changes nothing here or in the form.
   async function updatePrefs(next: Preferences, baseline: Loaded) {
-    try { return current = await store.save(next, baseline) }
-    catch (error) { if (error instanceof PreferenceConflict) current = error.latest; throw error }
+    try { return newest(await store.save(next, baseline)) }
+    catch (error) { if (error instanceof PreferenceConflict) newest(error.latest); throw error }
   }
   function accountLabel(id: string) { return accountById.get(id)?.email.split('@')[0] ?? '' }
   function statusText(account: Account) {
@@ -923,6 +927,7 @@
   {/if}
 
   <div class="mail-toasts" aria-live="polite">
+    {#if slow}<div class="mail-toast" role="status">Opening the message…</div>{/if}
     {#each notices as item (item.id)}
       <div class="mail-toast">{item.text}
         {#if item.action}<button type="button" class="mail-link-button" onclick={() => { item.action?.run(); notices = notices.filter(n => n.id !== item.id) }}>{item.action.label}</button>{/if}
