@@ -289,9 +289,20 @@ left=$(bash "$harness" settle) || fail "the transport still holds $left messages
 bash "$harness" control
 docker build -q --target engine-a-live -t "$id-live:test" . >"$work/live.txt" 2>&1 || { tail -40 "$work/live.txt" >&2; fail "Mail's test binary could not be built"; }
 export ENGINE_A_MAIL_IMAGE=$id-live:test
+partial=a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+second_copy() { # second-copy.py's word on why that case found a message in both folders; the case has failed either way
+  local logs=$work/state/out/second-copy program
+  mkdir -p "$logs"
+  for program in dovecot postfix; do docker logs --timestamps "$id-$program-1" >"$logs/$program.log" 2>&1 || true; done
+  touch "$work/state/out/cuts.txt"
+  docker run --rm --network none --user "$user" -v "$PWD/tests/engine-a:/harness:ro" -v "$work/state/out:/out:ro" "$python" python -I -B /harness/second-copy.py \
+    /out/second-copy/dovecot.log /out/second-copy/postfix.log /out/cuts.txt "/out/live-$partial.txt" "$1" || true
+}
 live() { # one live case of src/engine/a/live.rs, then NAME=value settings for it
+  local began
+  began=$(date +%s.%N)
   bash "$harness" mail "engine::a::live::$1" "${@:2}" >"$work/state/out/live-$1.txt" 2>&1 \
-    || { tail -60 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 failed"; }
+    || { tail -60 "$work/state/out/live-$1.txt" >&2; [ "$1" != "$partial" ] || second_copy "$began" >&2; fail "the live case $1 failed"; }
   grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$work/state/out/live-$1.txt" || { tail -20 "$work/state/out/live-$1.txt" >&2; fail "the live case $1 did not run"; }
 }
 value() { # value FILE KEY...: one value of a live case's result
@@ -384,7 +395,7 @@ live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_after_an_und
 echo "PASS a sender newly blocked at the server's, an organization's and a member's level, and a sender whose mail became spam when the sensitivity went from low to medium, with mail of that sender handed to the transport every 200 ms from before the change until 10 seconds after it: no message taken later than 5 seconds after the request is in the inbox, none is in both folders or in none, and between 5 and 10 seconds the sender's mail was filed in Junk by a store that ran (E-8, Compose, an undisturbed rollout; whether a program was stopped meanwhile is in the result and is not what passes): $(value e8-undisturbed)"
 ( while sleep 2; do docker exec "$id-postfix-1" postqueue -c /revision/current/postfix -f >/dev/null 2>&1 || true; done ) &
 flusher=$!
-live a_newly_blocked_sender_is_not_let_through_later_than_the_bound_when_the_rollout_stops_after_one_or_two_programs
+live "$partial"
 kill "$flusher" 2>/dev/null || true
 wait "$flusher" 2>/dev/null || true
 flusher=

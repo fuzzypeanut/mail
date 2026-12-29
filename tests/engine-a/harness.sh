@@ -469,10 +469,13 @@ sys.exit("FAIL nothing was staged")' "$(docker inspect -f '{{.State.Pid}}' "$c")
     ;;
   partition)
     # The control link is cut with the test network itself: Mail's container, or one workload, leaves the network.
+    # When it began and when it was done is written down (out/cuts.txt), for second-copy.py.
     if [ "${2:-}" = mail ]; then docker network disconnect "$net" "$id-mail"; else
       c=$(containers "${2:-}")
       docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$c" >"$state/partition-$2.address"
+      began=$(date +%s.%N)
       docker network disconnect "$net" "$c"
+      echo "$2 $began $(date +%s.%N)" >>"$state/out/cuts.txt"
     fi
     ;;
   heal)
