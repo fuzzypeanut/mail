@@ -663,8 +663,12 @@ as_owner <<'SQL'
 UPDATE draft SET state='editing' WHERE subject='Retry editing';
 SQL
 docker unpause "$project-server" >/dev/null
-# Only a message whose attempt has ended is queued again, and the paused server decides how long that takes.
+# Only a message whose attempt has ended is queued again, and the paused server decides how long that takes: a few seconds.
+# A minute is far more than a loaded machine needs, and longer is a fault of Mail.
+unpaused=$SECONDS
 await_state 'the attempts at the paused server to end' holds "NOT EXISTS (SELECT FROM submission WHERE subject LIKE 'Retry %' AND status='sending')"
+echo "WAITED $((SECONDS - unpaused)) s for the attempts at the paused server to end"
+[ "$((SECONDS - unpaused))" -le 60 ] || { echo 'FAIL the attempts at the paused server ended more than a minute after it was back'; exit 1; }
 as_owner <<'SQL'
 UPDATE submission SET not_before=clock_timestamp() WHERE status='queued';
 SQL

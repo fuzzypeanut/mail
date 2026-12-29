@@ -1900,6 +1900,8 @@ mod tests {
         let switch = |revision, byte| Request::Switch { revision, hash: hash(byte), fence: 0 };
         let nothing = &mut |_: &mut Agent| ();
         let mut agent = volume_of(&POSTFIX);
+        // A thread that notes the queue after a switch holds the volume while it is there.
+        let alone = Arc::strong_count(&agent.volume.noting);
         let deferred = agent.root.join("spool/defer/4");
         fs::create_dir_all(&deferred).expect("a queue");
         fs::write(deferred.join("4B1"), LOST).expect("a reason");
@@ -1971,6 +1973,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(agent.child.is_some() && noted(&agent).contains("4B2 "), "{}", noted(&agent));
+        // With nobody else at work the renewal makes the note itself, and the first one starts the program.
+        stopped(&mut agent);
+        (agent.loaded, agent.until) = (None, 0);
+        let waited = Instant::now();
+        while Arc::strong_count(&agent.volume.noting) > alone { assert!(waited.elapsed() < Duration::from_secs(10), "the queue is still read"); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(!agent.noting.again.load(Ordering::SeqCst), "a reading of the queue is still to be done");
+        fs::write(deferred.join("4B3"), LOST).expect("a reason");
+        forget(&agent);
+        assert_eq!(exchange(&mut agent, renew(), nothing).refused, None);
+        assert!(agent.child.is_some() && noted(&agent).contains("4B3 "), "{}", noted(&agent));
         end(&mut agent);
     }
 
