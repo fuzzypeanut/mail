@@ -97,6 +97,7 @@ pub fn spawn(app: Arc<App>) {
             if housekeeping.elapsed() >= Duration::from_secs(30) {
                 housekeeping = tokio::time::Instant::now();
                 if let Err(error) = apply_retention(&app).await { eprintln!("mail retention: {error}") }
+                if let Err(error) = crate::storage::forget_messages(&app.db).await { eprintln!("mail retention: {error}") }
                 if let Err(error) = report.write(&app).await { eprintln!("mail background access: {error}") }
             }
             tokio::select! {
@@ -495,6 +496,11 @@ async fn set_body_state(app: &App, held: &Held, message: Uuid, state: &str) -> R
 /// folder would ever be downloaded, and every pass would report more to do.
 async fn cache_bodies(app: &App, held: &Held, connection: &mut imap::Connection) -> Result<(bool, u64), Failure> {
     let until = Instant::now() + BODIES_TIME;
+    let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM message WHERE account_id=$1 AND body_state='pending')").bind(held.account.id).fetch_one(&app.db).await.map_err(database)?;
+    if !waiting { return Ok((false, 0)) }
+    let mut tx = held.begin(app).await?;
+    crate::storage::trim_cache(&mut tx, &held.account.organization, held.account.actor).await.map_err(database)?;
+    tx.commit().await.map_err(database)?;
     let mut refused: Vec<String> = Vec::new();
     let mut left = BODIES_PER_CYCLE;
     let mut settled = 0;

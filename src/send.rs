@@ -107,6 +107,8 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     if recipients.len() > 300 { return Err(Fault(StatusCode::BAD_REQUEST, "TOO_MANY_RECIPIENTS", "Send to at most 300 recipients.")) }
     let incomplete: i64 = sqlx::query_scalar("SELECT count(*) FROM draft_attachment WHERE draft_id=$1 AND received < size").bind(draft.id).fetch_one(&mut *tx).await?;
     if incomplete > 0 { return Err(Fault(StatusCode::CONFLICT, "ATTACHMENT_UPLOADING", "Wait for attachments to finish uploading.")) }
+    // The content is stored twice, with its attachments as text, which is a third longer.
+    crate::storage::message(&mut tx, &who, (size + draft.html.len() as i64) * 8 / 3).await?;
     let mut attachments = Vec::new();
     for row in sqlx::query("SELECT id, filename, content_type, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
         .bind(draft.id).fetch_all(&mut *tx).await? {
@@ -254,10 +256,13 @@ pub async fn respond_invitation(State(app): State<Arc<App>>, headers: HeaderMap,
         message_id: &message_id, in_reply_to: parent.as_deref(), refs: &[], date: chrono::Utc::now().timestamp(), attachments: vec![],
         extra_parts: vec![("text/calendar; method=REPLY; charset=utf-8".into(), ics)] }).map_err(|_| crate::UNAVAILABLE)?;
     let id = Uuid::new_v4();
+    let mut tx = app.db.begin().await?;
+    crate::storage::message(&mut tx, &who, (raw_out.len() + copy.len()) as i64).await?;
     sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,copy,status)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued')")
         .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(&message_id).bind(&subject).bind(&account.email)
-        .bind(vec![organizer]).bind(&raw_out).bind(&copy).execute(&app.db).await?;
+        .bind(vec![organizer]).bind(&raw_out).bind(&copy).execute(&mut *tx).await?;
+    tx.commit().await?;
     audit(&app.db, &who, "invitation.respond", Some(id), "queued").await?;
     app.wake.notify_waiters();
     Ok((StatusCode::ACCEPTED, Json(json!({"submission": id, "response": partstat}))).into_response())

@@ -23,6 +23,7 @@ mod send;
 mod background;
 mod settings;
 mod smtp;
+mod storage;
 mod sync;
 mod turns;
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor, body, if_match, messages, mime::{self, Mailbox}, ok};
+use crate::{App, Actor, Fault, Reply, INVALID, MISSING, STALE, TOO_LARGE, actor, body, if_match, messages, mime::{self, Mailbox}, ok, storage};
 
 pub const ATTACHMENT_LIMIT: i64 = 20 * 1024 * 1024;
 pub const MESSAGE_LIMIT: i64 = 25 * 1024 * 1024;
@@ -183,6 +183,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     }
     let id = Uuid::new_v4();
     let mut tx = app.db.begin().await?;
+    storage::draft(&mut tx, &who).await?;
     sqlx::query("INSERT INTO draft (organization,actor,id,account_id,message_id,to_addresses,cc_addresses,bcc_addresses,subject,html,
         in_reply_to,refs,source_message,source_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
         .bind(&who.organization).bind(who.id).bind(id).bind(account.id).bind(new_message_id(&account.email))
@@ -197,6 +198,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
             if let Some((info, bytes)) = mime::attachment_bytes(&message, info.index) {
                 total += bytes.len() as i64;
                 if bytes.len() as i64 > ATTACHMENT_LIMIT || total > MESSAGE_LIMIT { return Err(TOO_LARGE) }
+                storage::attachment(&mut tx, &who, id, bytes.len() as i64).await?;
                 sqlx::query("INSERT INTO draft_attachment (draft_id,id,filename,content_type,size,received,data,content_id) VALUES ($1,$2,$3,$4,$5,$5,$6,$7)")
                     .bind(id).bind(Uuid::new_v4()).bind(&info.name).bind(&info.content_type).bind(bytes.len() as i32).bind(&bytes)
                     .bind(info.inline.then_some(info.content_id).flatten()).execute(&mut *tx).await?;
@@ -262,6 +264,7 @@ pub async fn begin_attachment(State(app): State<Arc<App>>, headers: HeaderMap, Q
     if draft.state != "editing" { return Err(SUBMITTED) }
     let used: i64 = sqlx::query_scalar("SELECT coalesce(sum(size),0)::int8 FROM draft_attachment WHERE draft_id=$1").bind(draft.id).fetch_one(&mut *tx).await?;
     if used + begin.size > MESSAGE_LIMIT { return Err(TOO_LARGE) }
+    storage::attachment(&mut tx, &who, draft.id, begin.size).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO draft_attachment (draft_id,id,filename,content_type,size) VALUES ($1,$2,$3,$4,$5)")
         .bind(draft.id).bind(id).bind(mime::safe_filename(&begin.name)).bind(&content_type).bind(begin.size as i32).execute(&mut *tx).await?;

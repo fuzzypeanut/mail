@@ -221,6 +221,7 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     let response = personal_snapshot(&mut tx, &who.organization, who.id).await?;
     sqlx::query("INSERT INTO setting_request (organization,actor,route,request_id,digest,response) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(&who.organization).bind(who.id).bind(PERSONAL).bind(id).bind(&digest).bind(sqlx::types::Json(&response)).execute(&mut *tx).await?;
+    crate::storage::forget_answers(&mut tx, &who.organization, who.id).await?;
     // Content-free, like the rest of Mail's audit: neither the entries nor their number.
     audit(&mut *tx, &who, "settings.personal.update", None, "success").await?;
     tx.commit().await?;
@@ -508,6 +509,7 @@ async fn write_upper(app: &App, headers: &HeaderMap, bytes: &[u8], level: Upper)
     let response = next.snapshot();
     sqlx::query("INSERT INTO setting_request (organization,actor,route,request_id,digest,response) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(scope).bind(who.id).bind(level.name()).bind(id).bind(&digest).bind(sqlx::types::Json(&response)).execute(&mut *tx).await?;
+    crate::storage::forget_answers(&mut tx, scope, who.id).await?;
     // Content-free: who changed which level, never a value.
     audit(&mut *tx, &who, level.audited(), None, "success").await?;
     tx.commit().await?;

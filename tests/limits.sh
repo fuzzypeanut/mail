@@ -57,3 +57,53 @@ while ((SECONDS - begun < 45)); do [ "$(neighbour 'm.snoozed_until IS NULL AND N
 expect "the return of another member's snoozed message within 45 seconds" "$(neighbour 'm.snoozed_until IS NULL AND NOT m.seen')" t
 echo "PASS 250 snoozed messages that can not be returned do not hold up another member's: it returned after $((SECONDS - begun)) s"
 limits share_remove
+
+# What one member stores. The rows are put in directly, as an earlier version could have left them.
+fill() { as_owner >/dev/null; }
+fill <<'SQL'
+INSERT INTO draft (organization, actor, id, account_id, message_id, subject)
+    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Filled' FROM account, generate_series(1, 1000) WHERE email='alice@example.test';
+SQL
+limits filled_drafts
+echo "DELETE FROM draft WHERE subject='Filled'" | fill
+limits filled_attachments
+fill <<'SQL'
+INSERT INTO draft (organization, actor, id, account_id, message_id, subject)
+    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Filled' FROM account, generate_series(1, 164) WHERE email='alice@example.test';
+INSERT INTO draft_attachment (draft_id, id, filename, content_type, size) SELECT id, gen_random_uuid(), 'filled.bin', 'application/octet-stream', 25 * 1024 * 1024 FROM draft WHERE subject='Filled';
+SQL
+limits filled_bytes
+fill <<'SQL'
+DELETE FROM draft WHERE subject='Filled';
+INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, raw, status, not_before)
+    SELECT organization, actor, gen_random_uuid(), id, gen_random_uuid()::text || '@example.test', 'Filled', email, '{bob@example.test}', 'x', 'scheduled', clock_timestamp() + interval '30 days'
+    FROM account, generate_series(1, 2000) WHERE email='alice@example.test';
+SQL
+limits filled_waiting
+# Records that nothing needs any more go after 90 days; the others stay, and one that failed loses its content only.
+fill <<'SQL'
+UPDATE submission SET subject='Filled '||n, raw='x', updated_at=clock_timestamp() - CASE n WHEN 5 THEN interval '89 days' ELSE interval '91 days' END,
+    status=CASE n WHEN 2 THEN 'cancelled' WHEN 4 THEN 'failed' WHEN 6 THEN 'scheduled' ELSE 'relayed' END, sent_copy=CASE n WHEN 3 THEN 'pending' ELSE 'reconciled' END,
+    reconcile_next=clock_timestamp() + interval '1 day'
+    FROM (SELECT id AS picked, row_number() OVER () AS n FROM submission WHERE subject='Filled' AND status='scheduled' LIMIT 6) p WHERE id=picked;
+DELETE FROM submission WHERE subject='Filled';
+SQL
+kept() { echo "SELECT string_agg(substr(subject, 8)||CASE WHEN raw IS NULL THEN '-' ELSE '+' END, ' ' ORDER BY subject) FROM submission WHERE subject LIKE 'Filled %'" | as_owner; }
+for _ in $(seq 1 50); do [ "$(kept)" != '3+ 4- 5+ 6+' ] || break; sleep 1; done
+expect 'the records of messages after 90 days' "$(kept)" '3+ 4- 5+ 6+'
+echo "DELETE FROM submission WHERE subject LIKE 'Filled %'" | fill
+echo 'PASS records of sent and cancelled messages go after 90 days; a message that waits, or whose Sent copy is still looked for, stays'
+# 50 KB for downloaded mail, and six messages of 20 KB each. The size that the test server reports leaves out the header.
+docker rm -f "$project-mail" >/dev/null
+start_mail mail -e FP_MAIL_TEST_CACHE_BYTES=50000
+run_phase answering
+limits cache_prepare
+cache() { echo "SELECT string_agg(substr(m.subject, 7)||' '||m.body_state, ', ' ORDER BY m.subject) FROM message m JOIN account a ON a.id=m.account_id WHERE a.email='limits-cache@example.test'" | as_owner; }
+total() { echo "SELECT sum(octet_length(b.raw)) <= 60000 FROM message_body b JOIN message m ON m.id=b.message_id JOIN account a ON a.id=m.account_id JOIN account mine ON mine.organization=a.organization AND mine.actor=a.actor WHERE mine.email='limits-cache@example.test'" | as_owner; }
+for _ in $(seq 1 60); do [ "$(cache)" = "${cache_now:-}" ] && [[ "$(cache)" != *pending* ]] && break; cache_now=$(cache); sleep 1; done
+expect 'the downloaded mail of a member within the limit' "$(total)" t
+[[ "$(cache)" == *'0 expired'* && "$(cache)" != *pending* ]] || { echo "FAIL the content of older messages beyond the limit: $(cache)"; on_failure; exit 1; }
+limits cache_check
+docker rm -f "$project-mail" >/dev/null
+start_mail
+run_phase answering

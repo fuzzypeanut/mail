@@ -126,6 +126,7 @@ pub async fn submit(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 
     let submission = Uuid::new_v4();
     let mut tx = app.db.begin().await?;
+    crate::storage::message(&mut tx, &who, (raw.len() + copy.len()) as i64).await?;
     sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,copy,status)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued')")
         .bind(&who.organization).bind(who.id).bind(submission).bind(account.id).bind(&message_id).bind(&subject)
