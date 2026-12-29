@@ -297,7 +297,8 @@ async fn dispatch(app: Arc<App>) {
 fn sendable() -> String { access::send_sql("account", "s.organization", "s.actor") }
 fn evidence() -> String {
     format!("({BACKGROUND_AUTHORIZED} AND (s.actor=account.actor OR EXISTS (SELECT FROM actor_access d WHERE d.organization=s.organization AND d.actor=s.actor
-        AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - interval '30 days')))")
+        AND d.denied_at IS NULL AND d.authorized_at > clock_timestamp() - CASE WHEN EXISTS (SELECT FROM hosted_mailbox h
+            WHERE h.organization=account.organization AND h.id=account.id AND h.account=account.actor) THEN interval '15 minutes' ELSE interval '30 days' END)))")
 }
 
 #[derive(sqlx::FromRow)]
@@ -340,7 +341,7 @@ async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
             SELECT id, not_before, host, row_number() OVER (PARTITION BY host ORDER BY not_before, id) AS place FROM (
                 SELECT DISTINCT ON (s.account_id) s.id, s.account_id, s.not_before, lower(account.smtp_host) AS host
                 FROM submission s JOIN account ON account.id=s.account_id
-                WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND {sendable} AND {evidence}
+                WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND account.status <> 'disabled' AND {sendable} AND {evidence}
                 ORDER BY s.account_id, s.not_before, s.created_at, s.id) first
             WHERE NOT EXISTS (SELECT FROM submission b WHERE b.account_id=first.account_id AND b.status='sending')) candidate
             WHERE place + (SELECT count(*) FROM submission b JOIN account a ON a.id=b.account_id

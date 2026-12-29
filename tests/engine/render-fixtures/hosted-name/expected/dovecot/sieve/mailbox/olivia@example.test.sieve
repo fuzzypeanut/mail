@@ -1,0 +1,31 @@
+require ["fileinto", "mailbox", "imap4flags"];
+if anyof (
+ address :is :all "from" [
+  "pest@personal.test"
+ ],
+ address :is :domain "from" [
+  "all-levels.test",
+  "spam.personal.test"
+ ],
+ address :matches :domain "from" [
+  "*.all-levels.test",
+  "*.spam.personal.test"
+ ],
+ allof (exists "from", not address :matches :domain "from" "*", header :matches "from" [
+  "*@*all-levels.test*",
+  "*pest@personal.test*",
+  "*@*spam.personal.test*"
+ ]),
+ address :contains :domain "from" ["。", "．", "｡"]
+) {
+ addflag "$fp_blocked_personal";
+}
+if hasflag :is ["$fp_blocked_server", "$fp_blocked_organization", "$fp_blocked_personal"] {
+ fileinto :create "Junk";
+ stop;
+}
+if header :is "X-Spam" "Yes" {
+ addflag "$fp_spam";
+ fileinto :create "Junk";
+ stop;
+}
