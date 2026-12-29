@@ -1733,14 +1733,6 @@ def isolation_refused():
         wait_submission(identifier, {"relayed"})
     print("PASS a message whose sender lost access failed within 10 seconds of being due while every delivery slot was stalled")
 
-def taken_at(message):
-    """When Engine A's transport took the message, in seconds, from the line it writes into it. The place in the mailbox does not
-    say it: the store can give messages that were delivered at the same moment their UIDs later, after those of mail that
-    came seconds afterwards (seen on 2026-12-27). The messages of one account here are at least six seconds apart."""
-    lines = [r for r in message.get_all("Received") if "with ESMTPSA" in r]
-    assert len(lines) == 1, message.get_all("Received")
-    return email.utils.parsedate_to_datetime(lines[0].rsplit(";", 1)[1].strip()).timestamp()
-
 def isolation_limits():
     """R-4: twelve accounts on three stalled hosts, with two messages each. The first ones wait until as many as may run do, and
     two seconds more for any that may not. Three groups are due five seconds apart, because Mail takes any of the messages
@@ -1772,8 +1764,17 @@ def isolation_limits():
             hosts[host(s)] = hosts.get(host(s), 0) + n
         peaks = dict(total=max(peaks["total"], sum(running.values())), host=max(peaks["host"], *hosts.values()), account=max(peaks["account"], *running.values()))
     assert peaks == dict(total=8, host=4, account=1), peaks
-    by_subject = {m[2]["Subject"]: i if PROVIDER == "greenmail" else taken_at(m[2]) for i, m in enumerate(server_messages("bob")) if m[2]["Subject"].startswith("Isolation limit")}
-    assert len(by_subject) == 24 and all(by_subject[f"Isolation limit {n}a"] < by_subject[f"Isolation limit {n}b"] for n in range(1, 13)), by_subject
+    # The relay says in which order an account's messages went out: all sessions pass through it, and those of one account
+    # never overlap, as just shown. The mail server does not: the store can give messages delivered at the same moment
+    # their UIDs in another order, and the time in Postfix's Received line is that of MAIL FROM, in whole seconds, so that the
+    # second message can have the first one's time (seen on 2026-12-29).
+    order = {}
+    for moment, sender, recipients in relay_control("/taken"):
+        if moment >= at - 1 and sender.startswith("lane"):
+            order.setdefault(sender.split("@")[0], []).append(recipients)
+    assert order == {f"lane{n}": [[f"{r}@example.test", "bob@example.test"] for r in ("gate-a", "slow6-b")] for n in range(1, 13)}, order
+    arrived = sorted(m[2]["Subject"] for m in server_messages("bob") if m[2]["Subject"].startswith("Isolation limit"))
+    assert arrived == sorted(f"Isolation limit {n}{turn}" for n in range(1, 13) for turn in ("a", "b")), arrived
     print("PASS at most 8 deliveries ran at once, 4 per SMTP host and 1 per account, and each account's messages went out in due order")
 
 def isolation_claims_send():
