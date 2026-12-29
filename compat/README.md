@@ -21,9 +21,12 @@ builds the platform's Authorization, and runs:
   in place of GreenMail. What is left out is listed with its reason in
   [tests/engine-a/greenmail-only.txt](../tests/engine-a/greenmail-only.txt). CI runs it as the job `engine-suite` of ci.yml.
 
-CI runs the first three in the merge queue and on every push to `main`, on AMD64; ARM64 is
+Beside them, `bash tests/installed.sh` installs the pinned platform with its own installer and Mail from the checkout, and
+checks the settings pages, diagnosis and the check of a sender through its Gateways and Shells (PRD 0067).
+
+CI runs the first three suites and `tests/installed.sh` in the merge queue and on every push to `main`, on AMD64; ARM64 is
 [paused until stable 1.0](https://github.com/fuzzypeanut/fuzzypeanut/issues/246) and ran natively before that. `bash tests/compat.sh latest` does the
-same against the newest platform (its latest release tag, or `main` until the platform publishes releases);
+same for the first three suites against the newest platform (its latest release tag, or `main` until the platform publishes releases);
 CI runs it weekly so a platform change that breaks Mail is reported before a release depends on it.
 
 Until the platform publishes signed releases (PRD 0040), Authorization and the deployment fixtures are built

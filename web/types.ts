@@ -31,7 +31,10 @@ export type Summary = {
   id: string; accountId: string; folderId: string; subject: string; from: Mailbox; recipients: {to: Mailbox[]; cc: Mailbox[]}
   sentAt: string; seen: boolean; flagged: boolean; answered: boolean; hasAttachments: boolean; keywords: string[]
   preview: string; size: number; snoozedUntil: string | null; folderRole: Role | null; threadCount: number
+  /** In a conversation: the same message in other folders, shown once. */
+  copies?: Copy[]
 }
+export type Copy = {id: string; folderId: string; folderRole: Role | null}
 export type Attachment = {index: number; name: string; contentType: string; size: number; inline: boolean; contentId: string | null}
 export type Image = {index: number; source: 'inline' | 'remote' | 'missing'; attachment?: number}
 export type Invitation = {

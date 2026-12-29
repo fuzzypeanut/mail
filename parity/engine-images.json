@@ -56,12 +56,12 @@
      "Cargo.lock": "0821206f6288ff63ed1369fbc6d4a5d60ff58f891cebab778c3c8311c4426542",
      "Dockerfile": "79b6ea5ce24c96ad6b2f55196dcc84c975d53bb02c15c61f5640d365cdde61ff",
      "src/bin/fp-mail-engine-agent.rs": "5d214f65561c97f5bfc73be0c2b21dbdb510b5261976ca1453333c88b6df7d09",
-     "src/engine/a/agent/main.rs": "28f652c6c9819ad028e2d356d581f410086e7f473fe51359362ca8007c3c722b",
+     "src/engine/a/agent/main.rs": "3a7345a1ac387afe1a43e87f6861094637fbb746b081b390d64538acc4da5c00",
      "src/engine/a/agent/copy.rs": "977febac651a9d586da2e98077010381206cc70d9beb72b9aef29d936d20f5b7",
      "src/engine/a/agent/queue.rs": "557de7b42950ec512a1ef692138fd5861a1ca6b4a7cb38d3be7750021cc03751",
      "src/engine/a/wire.rs": "1e48d11137a1b5fb8111444e784cc41ca702784c3378ffed06eb2aea786c5a1e"
     },
-    "inputs_sha256": "23d76df537ba4028cef4246ee6ac319ae4bf1bb5fd005a785ebb37ffac2056ef"
+    "inputs_sha256": "adcc9a60df10e350006a4f2b4bb8dd9d9f890b31c0924bd2dc51df8236726b42"
    }
   }
  }

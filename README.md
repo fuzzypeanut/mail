@@ -29,6 +29,7 @@ bash tests/compat.sh pinned browser      #   browser (Chromium through the mount
 bash tests/compat.sh pinned hosted       #   hosted (the service suite against hosted mailboxes on Engine A, PRD 0093; not part of the whole)
 bash tests/compat.sh pinned performance  #   or performance (10,200-message Dovecot workload and interoperability)
 bash tests/compat.sh latest              # the same against the latest platform
+bash tests/installed.sh                  # PRD 0067: Mail installed by the pinned platform's own installer, through its Gateways and Shells
 bash tests/transcripts.sh                # PRD 0094: the Mailhold audit's cases against the pinned Postfix and Dovecot oracles
 bash tools/licenses.sh                   # license policy; regenerates THIRD_PARTY_LICENSES.md
 ```
