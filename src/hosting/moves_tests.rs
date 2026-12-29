@@ -546,6 +546,72 @@ async fn a_recipient_whose_state_is_unknown_is_sent_again_only_by_the_operator()
     cleared(&db).await;
 }
 
+/// E-33. Mail dies while it hands over one recipient, at the two moments that nobody can tell apart afterwards: the
+/// target was not asked yet, and the target took it and the record does not say so. The recipient is unknown then, and
+/// that one alone; nothing is sent by itself; and the operator's word is carried out, whichever it is.
+#[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn a_recipient_under_way_when_mail_dies_is_unknown_and_the_operator_sends_it_again_or_gives_it_up() {
+    use crate::hosting::moves::Step;
+    let (db, sealer, engine) = (database().await, sealer(), Double::new());
+    let _turn = server_turn(&db).await;
+    for (taken_before, decision) in [(false, Decision::Send), (false, Decision::Drop), (true, Decision::Send), (true, Decision::Drop)] {
+        let case = format!("taken before Mail died: {taken_before}, the operator says {decision:?}");
+        let organization = organization(&db, "test").await;
+        let (_, mailbox, _) = hosted(&Hosting::new(&db, Some(&engine), &sealer), &organization, "olivia").await;
+        let two = Two::new(&db);
+        { let mut world = two.world(); world.mailbox = Some(mailbox.0); world.sides.get_mut(FROM).unwrap().queue = vec![waiting("4bXq", "peer-1@peer.test", true), waiting("4bXr", "peer-2@peer.test", true)]; }
+        let states = || sqlx::query_scalar::<_, String>("SELECT state FROM hosting_move_recipient WHERE organization=$1 ORDER BY queue_id").bind(&organization.name).fetch_all(&db);
+        let next = Moves::new(&db, &two);
+        let id = next.begin(&organization.name, &organization.domain, FROM, TO).await.unwrap();
+        // The switch is done and both recipients wait: from here on the points are counted.
+        two.world().answer = Some(Carried::No);
+        let Err(Stopped::NotCarried(ids)) = next.advance(&organization.name, id).await else { panic!("{case}: the target took them") };
+        two.world().answer = None;
+        assert_eq!(states().await.unwrap(), ["pending", "pending"], "{case}");
+        // The first point is the start of the step, the second is before the target is asked, the third after its answer.
+        let dying = Moves::new(&db, &two);
+        dying.kill.store(if taken_before { 3 } else { 2 }, Ordering::SeqCst);
+        assert!(dying.advance(&organization.name, id).await.is_err(), "{case}");
+        let first = ("peer-1@peer.test".to_owned(), ids[0]);
+        let second = ("peer-2@peer.test".to_owned(), ids[1]);
+        let mut taken = if taken_before { vec![first.clone()] } else { Vec::new() };
+        assert_eq!((states().await.unwrap(), two.world().outside.taken.clone()), (vec!["sending".to_owned(), "pending".to_owned()], taken.clone()), "{case}: Mail did not die where it should");
+
+        // Another process goes on. It hands over the second and says that the first is unknown, however often it is asked.
+        let outcome = next.advance(&organization.name, id).await.unwrap();
+        taken.push(second);
+        assert_eq!((outcome.step, outcome.carried, outcome.unknown.clone(), outcome.pending.len()), (Step::Done, 1, vec![ids[0]], 0), "{case}");
+        assert_eq!(next.advance(&organization.name, id).await.unwrap(), outcome, "{case}");
+        { let world = two.world(); assert_eq!(world.outside.taken, taken, "{case}: sent without the operator's word"); assert_eq!(world.sides[FROM].queue, [waiting("4bXq", "peer-1@peer.test", true)], "{case}"); }
+        assert_eq!(next.report(&organization.name, &organization.domain, TO, FROM).await.unwrap().refused, [Reason::UnresolvedRecipients], "{case}");
+
+        let mut said = vec![decision];
+        if decision == Decision::Send {
+            // Mail dies on the operator's word as well: that is not a reason to send it by itself either.
+            let dying = Moves::new(&db, &two);
+            dying.kill.store(1, Ordering::SeqCst);
+            assert!(dying.resolve(&organization.name, ids[0], Decision::Send).await.is_err(), "{case}");
+            assert_eq!(states().await.unwrap(), ["sending", "carried"], "{case}");
+            assert_eq!(next.advance(&organization.name, id).await.unwrap(), outcome, "{case}");
+            assert_eq!(two.world().outside.taken, taken, "{case}: sent without the operator's word");
+            said.push(Decision::Send);
+        }
+        let after = next.resolve(&organization.name, ids[0], decision).await.unwrap();
+        // Sent again, it keeps its delivery ID, by which the message that arrived twice is known. Given up, nothing is sent.
+        if decision == Decision::Send { taken.push(first); }
+        assert_eq!((after.step, after.carried, after.unknown.len(), after.pending.len()), (Step::Done, if decision == Decision::Send { 2 } else { 1 }, 0, 0), "{case}");
+        assert_eq!(next.advance(&organization.name, id).await.unwrap(), after, "{case}");
+        { let world = two.world(); assert_eq!((world.outside.taken.clone(), world.sides[FROM].queue.len()), (taken, 0), "{case}"); }
+        // The word was the last one, and each is on record.
+        for again in [Decision::Send, Decision::Drop] { assert_eq!(next.resolve(&organization.name, ids[0], again).await, Err(Stopped::Refused(because(Refusal::NotFound))), "{case}"); }
+        let records: Vec<(String, Option<Uuid>)> = audits(&db, &organization.name).await.into_iter().filter(|record| record.1.starts_with("hosting.move.recipient.")).map(|record| (record.1, record.2)).collect();
+        assert_eq!(records, said.iter().map(|one| (match one { Decision::Send => "hosting.move.recipient.send", Decision::Drop => "hosting.move.recipient.drop" }.to_owned(), Some(ids[0]))).collect::<Vec<_>>(), "{case}");
+        assert!(next.report(&organization.name, &organization.domain, TO, FROM).await.unwrap().refused.is_empty(), "{case}");
+    }
+    cleared(&db).await;
+}
+
 #[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn the_members_own_client_stops_for_the_hold_and_goes_on_at_the_target() {
