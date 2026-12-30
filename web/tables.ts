@@ -332,11 +332,15 @@ function write(page: DocumentFragment): string {
   template.content.append(page)
   return template.innerHTML
 }
-/** Whether what is pasted has a table that is too large for a message. */
+/** Whether what is pasted has a table that is too large for a message, or more tables than one has room for. */
 export function oversized(html: string): boolean {
+  let cells = 0
   return /<table/i.test(html) && [...parse(html).querySelectorAll('table')].some(table => {
     if (table.rows.length > ROWS) return true
-    return !table.querySelector('table') && measure(table, 0).columns > COLUMNS
+    if (table.querySelector('table')) return false
+    const {rows, columns} = measure(table, 0)
+    cells += rows * columns
+    return columns > COLUMNS || cells > QUOTED_CELLS
   })
 }
 
