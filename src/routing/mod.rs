@@ -10,8 +10,8 @@
 //! - `outbound`: an application sends from an organization's mailbox, through the queue of `send`.
 //! - `http`: what an administrator sees and does. Metadata only, never the content of a message.
 //!
-//! The platform's part of PRD 0100 is not in the SDK yet (`platform`). Until then no route can be activated, so nothing is
-//! synchronized, taken, delivered or sent outside tests.
+//! All of it needs the platform's application services (PRD 0100). Where the platform gives Mail no address for them, no route can
+//! be activated, and nothing is synchronized, taken, delivered or sent.
 
 pub mod authority;
 pub mod deliver;

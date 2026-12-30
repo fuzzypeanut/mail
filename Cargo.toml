@@ -18,7 +18,7 @@ chrono = { version = "=0.4.44", default-features = false, features = ["clock", "
 futures = "=0.3.34"
 # The FuzzyPeanut Rust SDK is not yet on crates.io (PRD 0052 D-3). Pin an exact commit of the public
 # platform repository; it must equal the platform commit in compat/suite.json.
-fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "3856585237667eb51fcf155b4a47f934b28a7d50" }
+fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "83c4680dfff9242be705baa16ce491d1f3bda302" }
 # The parser that ammonia uses, for the bounds that are checked before the cleaning (src/html.rs). The same version as ammonia's.
 html5ever = "=0.40.1"
 http-body-util = "=0.1.5"

@@ -61,6 +61,9 @@ struct Config {
     database_url: String,
     authorization_origin: String,
     workload_identity: String,
+    /// Where other applications are called (platform PRD 0100). The SDK reads it. Absent in an installation without that.
+    #[serde(default, rename = "services")]
+    _services: serde::de::IgnoredAny,
 }
 
 pub struct App {
@@ -69,6 +72,9 @@ pub struct App {
     principal: String,
     readiness: Arc<Ed25519KeyPair>,
     access: background::Platform,
+    /// The calls between applications. Tests answer them in `routing::platform` themselves.
+    #[cfg(not(test))]
+    services: fuzzypeanut_sdk::services::Services,
     paused: background::Paused,
     returning: background::Returning,
     pub policy: net::Policy,
@@ -367,7 +373,8 @@ async fn main() -> Result<()> {
     // Fail closed: a selection Mail does not understand stops it before it connects to anything.
     let selected = engine::selected()?;
     let bundle = Path::new(BUNDLE);
-    let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
+    let application: Value = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
+    let config = Config::deserialize(&application)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
     let db = pool::pool(16).connect_with(pool::limited(options)).await?;
@@ -402,7 +409,15 @@ async fn main() -> Result<()> {
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let readiness_key = Arc::new(readiness_key);
     let access = background::Platform::new(&config.workload_identity, readiness_key.clone());
+    #[cfg(not(test))]
+    let services = {
+        let key = readiness_key.clone();
+        fuzzypeanut_sdk::services::Services::from_application(&application, &fs::read(&ca_path)?, move |message| key.sign(message).as_ref().to_vec())
+            .map_err(|_| anyhow::anyhow!("invalid configuration for calls between applications"))?
+    };
     let app = Arc::new(App {
+        #[cfg(not(test))]
+        services,
         db, authorization, principal: config.workload_identity, readiness: readiness_key, access, paused: Default::default(), returning: Default::default(), policy, sealer,
         syncing: Default::default(), wake: tokio::sync::Notify::new(), sending: send::Limits::from_env(), engine,
     });
