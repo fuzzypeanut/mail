@@ -7,10 +7,11 @@
 //! - `state`: routes and deliveries, and every change between their states.
 //! - `platform`: the calls between applications of the platform (PRD 0100). The only place that knows how they are made.
 //! - `envelope`: what the receiver gets of a message. `deliver`: the worker that gives it. `parts`: the receiver reads the rest.
+//! - `outbound`: an application sends from an organization's mailbox, through the queue of `send`.
 //! - `http`: what an administrator sees and does. Metadata only, never the content of a message.
 //!
 //! The platform's part of PRD 0100 is not in the SDK yet (`platform`). Until then no route can be activated, so nothing is
-//! synchronized, taken or delivered outside tests.
+//! synchronized, taken, delivered or sent outside tests.
 
 pub mod authority;
 pub mod deliver;
@@ -18,6 +19,7 @@ pub mod envelope;
 pub mod http;
 pub mod intake;
 pub mod mailbox;
+pub mod outbound;
 pub mod parts;
 pub mod platform;
 pub mod state;

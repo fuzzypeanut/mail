@@ -16,7 +16,8 @@ const MOST: i64 = 50;
 fn shown(account: &Account) -> Value {
     json!({"id": account.id, "revision": account.revision, "displayName": account.display_name, "email": account.email, "provider": account.provider,
         "imap": account.imap(), "smtp": account.smtp(), "username": account.username, "sentCopy": account.sent_copy, "status": account.status,
-        "statusCode": account.status_code, "lastSyncAt": account.last_sync_at, "retentionDays": account.retention_days})
+        "statusCode": account.status_code, "lastSyncAt": account.last_sync_at, "retentionDays": account.retention_days,
+        "applications": account.applications})
 }
 
 async fn find(db: impl sqlx::PgExecutor<'_>, organization: &str, id: Uuid) -> Result<Account, Fault> {
@@ -29,6 +30,12 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let mailboxes: Vec<Account> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM account WHERE organization=$1 AND owner='organization' ORDER BY email, id"))
         .bind(&who.organization).fetch_all(&app.db).await?;
     ok(json!({"items": mailboxes.iter().map(shown).collect::<Vec<_>>()}))
+}
+
+/// The approved mail servers, for an administrator who may not use Mail.
+pub async fn providers(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    administrator(&app, &headers).await?;
+    accounts::presets(&app)
 }
 
 pub async fn test(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
@@ -83,8 +90,29 @@ fn elsewhere(account: &Account, checked: &Checked) -> bool {
     checked.provider != account.provider || checked.imap != account.imap() || checked.smtp != account.smtp() || checked.username != account.username
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Opening { open: bool }
+
+/// Open the mailbox to applications as a sender address, or close it. Each application still needs a grant of the platform.
+/// When it is closed, messages of applications that wait are not sent and fail.
+pub async fn applications(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
+    let who = administrator(&app, &headers).await?;
+    let (revision, opening): (i64, Opening) = (if_match(&headers)?, body(&headers, &bytes)?);
+    let mut tx = app.db.begin().await?;
+    let account = find(&mut *tx, &who.organization, target.id).await?;
+    let changed = sqlx::query("UPDATE account SET applications=$4, revision=revision+1 WHERE organization=$1 AND id=$2 AND revision=$3").bind(&who.organization).bind(account.id).bind(revision)
+        .bind(opening.open).execute(&mut *tx).await?.rows_affected();
+    if changed == 0 { return Err(STALE) }
+    audit(&mut *tx, &who, if opening.open { "routing.mailbox.open" } else { "routing.mailbox.close" }, Some(account.id), "success").await?;
+    let account = find(&mut *tx, &who.organization, account.id).await?;
+    tx.commit().await?;
+    app.wake.notify_waiters();
+    ok(shown(&account))
+}
+
 /// Whether that can be another Inbox. The server for sending has none, and the name of the provider or the way to encrypt changes none.
-fn other_inbox(account: &Account, checked: &Checked) -> bool {
+pub fn other_inbox(account: &Account, checked: &Checked) -> bool {
     let before = account.imap();
     (&checked.imap.host, checked.imap.port, &checked.username) != (&before.host, before.port, &account.username)
 }
@@ -162,6 +190,8 @@ pub async fn remove(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     if account.revision != revision { return Err(STALE) }
     let routed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM mail_route WHERE organization=$1 AND account_id=$2)").bind(&who.organization).bind(account.id).fetch_one(&mut *tx).await?;
     if routed { return Err(conflict("ROUTE_EXISTS", "Remove the route of this mailbox first.")) }
+    let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM submission WHERE account_id=$1 AND status IN ('queued','scheduled','sending'))").bind(account.id).fetch_one(&mut *tx).await?;
+    if waiting { return Err(conflict("MESSAGES_WAITING", "Messages of applications wait to be sent from this mailbox. Close it to applications first.")) }
     sqlx::query("DELETE FROM account WHERE id=$1").bind(account.id).execute(&mut *tx).await?;
     audit(&mut *tx, &who, "routing.mailbox.remove", Some(account.id), "success").await?;
     tx.commit().await?;

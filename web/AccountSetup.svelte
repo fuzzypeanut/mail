@@ -5,10 +5,12 @@
   import {type Api, codeText, explain, failure} from './api'
   import type {Account, Endpoint, Provider, Security} from './types'
 
-  let {api, account, actorId, onclose, ondone, onremoved, notice}: {
-    api: Api; account?: Account; actorId?: string; onclose: () => void; ondone: (account: Account) => void; onremoved?: (id: string) => void
-    notice?: (text: string) => void
+  // organization: a mailbox that no member owns (PRD 0099). Its routes ask for the administrator's permission.
+  let {api, account, actorId, organization = false, onclose, ondone, onremoved, notice}: {
+    api: Api; account?: Account; actorId?: string; organization?: boolean; onclose: () => void; ondone: (account: Account) => void
+    onremoved?: (id: string) => void; notice?: (text: string) => void
   } = $props()
+  const base = $derived(organization ? '/routing/mailboxes' : '/accounts')
   let joining = $state(false)
   let joinCode = $state('')
   let joinName = $state('')
@@ -38,7 +40,7 @@
 
   onMount(async () => {
     try {
-      const result = await api.get<{providers: Provider[]; allowCustom: boolean}>('/providers')
+      const result = await api.get<{providers: Provider[]; allowCustom: boolean}>(organization ? '/routing/providers' : '/providers')
       providers = result.providers
       allowCustom = result.allowCustom
       if (!provider) provider = providers[0]?.id ?? (allowCustom ? 'custom' : '')
@@ -70,7 +72,7 @@
     error = ''; steps = []
     if (!password) { error = 'Enter the password to test the connection.'; return }
     testing = true
-    try { steps = (await api.send<{passed: boolean; steps: typeof steps}>('POST', '/accounts/test', settings())).steps }
+    try { steps = (await api.send<{passed: boolean; steps: typeof steps}>('POST', `${base}/test`, settings())).steps }
     catch (e) { error = explain(e, 'The connection could not be tested.') }
     finally { testing = false }
   }
@@ -81,15 +83,16 @@
     saving = true
     try {
       const result = account
-        ? await api.send<Account>('PUT', `/accounts?id=${encodeURIComponent(account.id)}`, settings(), {'If-Match': `"${account.revision}"`})
-        : await api.send<Account>('POST', '/accounts', settings())
+        ? await api.send<Account>('PUT', `${base}?id=${encodeURIComponent(account.id)}`, settings(), {'If-Match': `"${account.revision}"`})
+        : await api.send<Account>('POST', base, settings())
       ondone(result)
     } catch (e) {
       const detail = failure(e)
       if (detail.code === 'CONNECTION_TEST_FAILED' || detail.status === 422) {
         await test()
         error = 'The connection test failed. Review the highlighted step.'
-      } else error = explain(e, 'The account could not be saved.')
+      } else if (detail.code === 'ROUTE_ACTIVE') error = 'Pause the route of this mailbox first. Another incoming server or user name is another Inbox.'
+      else error = explain(e, 'The account could not be saved.')
     } finally { saving = false }
   }
 
@@ -124,7 +127,7 @@
 
 <section class="mail-sheet" aria-labelledby="mail-setup-title">
   <header class="mail-sheet-head">
-    <h2 id="mail-setup-title">{account ? 'Account settings' : 'Connect a mailbox'}</h2>
+    <h2 id="mail-setup-title">{organization ? account ? 'Mailbox settings' : 'Connect a mailbox of the organization' : account ? 'Account settings' : 'Connect a mailbox'}</h2>
     <button type="button" class="mail-icon-button" aria-label="Close" onclick={onclose}><Icon name="close" /></button>
   </header>
   {#if !loaded}
@@ -154,8 +157,12 @@
   {:else}
     <form class="mail-setup" onsubmit={save}>
       <p class="mail-muted">{account ? 'Changes to servers or user name require your password.' :
+        organization ? 'Use a mailbox that belongs to the organization, such as support@. No member sees it among their accounts. The password is encrypted and never shown again.' :
         'Mail connects to your existing email provider. Your password is encrypted and never shown again.'}</p>
-      <label>Your name <input bind:value={displayName} required maxlength="120" autocomplete="name" /></label>
+      {#if organization && account}
+        <p class="mail-hint">Another incoming server or user name is another Inbox. Mail that still waits in the present one will not be taken, and the route has to be connected again.</p>
+      {/if}
+      <label>{organization ? 'Sender name' : 'Your name'} <input bind:value={displayName} required maxlength="120" autocomplete={organization ? 'off' : 'name'} /></label>
       <label>Email address
         <input type="email" bind:value={email} oninput={detect} required maxlength="254" autocomplete="email" disabled={!!account} />
       </label>
@@ -229,12 +236,12 @@
       {/if}
       {#if error}<p class="mail-banner error" role="alert">{error}</p>{/if}
       <div class="mail-actions">
-        {#if !account}<button type="button" class="mail-link-button" onclick={() => { joining = true; error = '' }}>Have an invitation code?</button><span class="mail-grow"></span>{/if}
+        {#if !account && !organization}<button type="button" class="mail-link-button" onclick={() => { joining = true; error = '' }}>Have an invitation code?</button><span class="mail-grow"></span>{/if}
         <button type="button" class="fp-button mail-button" disabled={testing || !password} onclick={test}>{testing ? 'Testing…' : 'Test connection'}</button>
         <button type="submit" class="fp-button mail-button primary" data-variant="primary" disabled={saving}>{saving ? 'Connecting…' : account ? 'Save changes' : 'Connect'}</button>
       </div>
     </form>
-    {#if account}
+    {#if account && !organization}
       <Sharing {api} {account} notice={notice ?? (() => {})} />
       <section class="mail-danger-zone">
         <h3>Remove account</h3>

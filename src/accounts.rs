@@ -33,11 +33,13 @@ pub struct Account {
     pub retention_days: Option<i32>,
     pub shared: String,
     pub owner: String,
+    /// Applications may send from this mailbox of the organization.
+    pub applications: bool,
 }
 
 pub const COLUMNS: &str = "organization,actor,id,revision,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,
     smtp_security,username,sealed_credential,sent_copy,status,status_code,last_sync_at,keywords_supported,
-    (sync_requested OR sync_continues OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared, owner";
+    (sync_requested OR sync_continues OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared, owner, applications";
 
 impl Account {
     /// It belongs to the organization, not to a member (PRD 0099). Its `actor` is nobody.
@@ -92,6 +94,11 @@ pub async fn connect_smtp(app: &App, account: &Account) -> Result<lettre::transp
 
 pub async fn providers(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     actor(&app, &headers).await?;
+    presets(&app)
+}
+
+/// The mail servers that the operator approved. The caller has asked Authorization.
+pub fn presets(app: &App) -> Reply {
     let presets: Vec<_> = app.policy.providers.iter().map(|p| json!({
         "id": p.id, "name": p.name, "imap": p.imap, "smtp": p.smtp, "domains": p.domains,
     })).collect();

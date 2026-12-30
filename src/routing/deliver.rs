@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{App, content, html};
 use super::{authority::{self, Answer, Asked, Refused}, envelope::{self, Facts}, platform::{self, Failed}, state::{self, Job, Outcome}};
 
-/// Attempts at the same time in this process. The platform has 8 places for one application, also for its other calls.
+/// Attempts at the same time in this process. The platform has 6 places for one application, also for its other calls.
 const PLACES: usize = 4;
 /// The platform ends a call after 20 seconds. This is a little more, so that its answer arrives.
 const CALL: Duration = Duration::from_secs(25);
@@ -69,16 +69,16 @@ pub async fn pass(app: &Arc<App>, free: usize, running: &mut JoinSet<()>) -> Res
 }
 
 #[derive(sqlx::FromRow)]
-struct Stored { size: i32, content: bool, content_digest: Option<Vec<u8>>, route_revision: i64, attachments: bool, taken_at: chrono::DateTime<chrono::Utc>, test: bool, conversation: Option<Uuid>, email: Option<String> }
+struct Stored { size: i32, content: bool, content_digest: Option<Vec<u8>>, route_revision: i64, attachments: bool, taken_at: chrono::DateTime<chrono::Utc>, test: bool, conversation: Option<Uuid>, hops: i32, email: Option<String> }
 
 async fn attempt(app: &App, job: &Job) -> Result<Outcome, sqlx::Error> {
-    let stored: Stored = sqlx::query_as("SELECT m.size, m.raw IS NOT NULL AS content, d.content_digest, d.route_revision, d.attachments, m.taken_at, m.test, m.conversation, a.email
+    let stored: Stored = sqlx::query_as("SELECT m.size, m.raw IS NOT NULL AS content, d.content_digest, d.route_revision, d.attachments, m.taken_at, m.test, m.conversation, m.hops, a.email
         FROM route_delivery d JOIN routed_message m ON m.organization=d.organization AND m.id=d.message JOIN mail_route r ON r.organization=d.organization AND r.id=d.route_id
             LEFT JOIN account a ON a.organization=r.organization AND a.id=r.account_id
         WHERE d.organization=$1 AND d.id=$2").bind(&job.organization).bind(job.id).fetch_one(&app.db).await?;
     let (true, Some(digest), Some(address)) = (stored.content, stored.content_digest, stored.email) else { return Ok(Outcome::Held { code: state::UNREADABLE }) };
     let facts = Facts { delivery: job.id, digest, message: job.message, conversation: stored.conversation, route: job.route_id, revision: stored.route_revision, received: stored.taken_at,
-        test: stored.test, address, attachments: stored.attachments, hops: 0 };
+        test: stored.test, address, attachments: stored.attachments, hops: stored.hops };
     let prepared = tokio::time::timeout(PREPARE, async {
         // The message, its decoded content, and the body of the request.
         let space = content::fetching(2 * stored.size.max(0) as usize + 12 * 1024 * 1024).await;

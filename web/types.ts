@@ -9,6 +9,11 @@ export type Context = {
   action?: Readonly<{handler: string; values: Readonly<Record<string, unknown>>}>
   subscribeOptionalCapabilities?: (listener: (bindings: Readonly<Record<string, string>>) => void) => () => void
   request<T>(path: string, options?: RequestInit): Promise<T>
+  /** Other applications that offer an interface (platform contracts/services). A Shell without it has no such applications. */
+  services?: {
+    providers(interfaceId: string, major: number): Promise<{pluginId: string; name: string; version: string}[]>
+    request(pluginId: string, interfaceId: string, major: number, path: string, options?: RequestInit & {maxBytes?: number}): Promise<Response>
+  }
 }
 
 export type Security = 'tls' | 'starttls'

@@ -273,7 +273,7 @@ pub struct DraftTarget { draft: Uuid }
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Begin { name: String, content_type: String, size: i64 }
 
-fn valid_content_type(value: &str) -> bool {
+pub fn valid_content_type(value: &str) -> bool {
     let Some((kind, sub)) = value.split_once('/') else { return false };
     value.len() <= 100 && [kind, sub].iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_')))
 }

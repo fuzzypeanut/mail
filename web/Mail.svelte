@@ -6,6 +6,7 @@
   import Icon, {type IconName} from './Icon.svelte'
   import MessageList from './MessageList.svelte'
   import Reader from './Reader.svelte'
+  import Routing from './Routing.svelte'
   import Settings from './Settings.svelte'
   import {Api, codeText, explain, failure, longDate, shortDate} from './api'
   import type {Account, Context, Copy, DraftSummary, Filters, Folder, Mailbox, Page, Role, Submission, Summary, View} from './types'
@@ -56,7 +57,9 @@
     earlier = next
   })
   let composer = $state<{flush: () => Promise<boolean>}>()
-  let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string}>()
+  let sheet = $state<{kind: 'setup'} | {kind: 'account'; account: Account} | {kind: 'settings'; entry?: string} | {kind: 'routing'}>()
+  // Whether this person may manage the mailboxes of the organization (PRD 0099). The server decides again on every request.
+  let routing = $state(false)
   // The same for the settings and the account forms.
   $effect.pre(() => {
     if (!sheet) return
@@ -255,6 +258,7 @@
         if (accounts.length) await loadList(true)
       } catch (e) { loadError = explain(e, 'Mail could not be loaded.') }
       loaded = true
+      void api.get('/routing/routes').then(() => { routing = true }, () => undefined)
       // PRD 0042: Compose email from the Contacts contact view. The values are untrusted input and only fill To; the
       // composer behaves as New message and nothing is sent until the member sends it.
       const action = context.action
@@ -706,6 +710,7 @@
     <div class="mail-nav-footer">
       <button type="button" class="mail-nav-item" onclick={() => sheet = {kind: 'setup'}}><Icon name="plus" /><span>Add account</span></button>
       <button type="button" class="mail-nav-item" onclick={() => sheet = {kind: 'settings'}}><Icon name="settings" /><span>Mail settings</span></button>
+      {#if routing}<button type="button" class="mail-nav-item" onclick={() => sheet = {kind: 'routing'}}><Icon name="send" /><span>Mail for applications</span></button>{/if}
       <button type="button" class="mail-nav-item" onclick={() => dialog = {kind: 'help'}}><Icon name="keyboard" /><span>Keyboard shortcuts</span></button>
     </div>
   </nav>
@@ -839,6 +844,8 @@
           ondone={async () => { sheet = undefined; notice('Account updated.'); await quietly(refreshAccounts()) }}
           onremoved={async () => { sheet = undefined; notice('Account removed.'); await quietly(refreshAccounts()); await select({kind: 'unified', name: 'inbox'}) }} />
       {/key}
+    {:else if sheet?.kind === 'routing'}
+      <Routing {api} {context} {notice} onclose={() => sheet = undefined} />
     {:else if sheet?.kind === 'settings'}
       {#key sheet.entry}
         <Settings {api} {accounts} {folders} {current} failed={prefsFailed} onretry={refreshPreferences} {notify} {blocked} entry={sheet.entry} actorId={context.user?.actorId} onchange={updatePrefs} onclose={() => sheet = undefined} {notice} />

@@ -20,7 +20,7 @@ pub const HOPS: i32 = 25;
 pub struct Facts {
     pub delivery: Uuid, pub digest: Vec<u8>, pub message: Uuid, pub conversation: Option<Uuid>, pub route: Uuid, pub revision: i64,
     pub received: DateTime<Utc>, pub test: bool, pub address: String, pub attachments: bool,
-    /// Hops of the earlier message of an application that this one answers.
+    /// How often applications had passed on the conversation when the message arrived.
     pub hops: i32,
 }
 
@@ -60,7 +60,7 @@ fn content(value: &str, most: usize) -> Value {
 }
 
 /// Whether a program sent this and no person did (RFC 3834). Anybody can write or leave out the field. It only makes loops end.
-fn automatic(message: &Message<'_>) -> bool {
+pub fn automatic(message: &Message<'_>) -> bool {
     message.headers().get("auto-submitted").is_some_and(|field| {
         let value = String::from_utf8_lossy(field.raw_value()).trim().to_ascii_lowercase();
         !value.is_empty() && value.split([';', ' ', '(']).next() != Some("no")
@@ -84,7 +84,7 @@ pub fn build(facts: &Facts, raw: &[u8]) -> Option<Vec<u8>> {
     let mut body = json!({
         "deliveryId": facts.delivery, "contentDigest": hex(&facts.digest), "messageId": facts.message, "routeId": facts.route, "routeRevision": facts.revision,
         "receivedAt": facts.received.to_rfc3339_opts(SecondsFormat::Millis, true), "test": facts.test,
-        "hops": if automatic(&message) { (facts.hops + 1).clamp(1, HOPS) } else { 0 },
+        "hops": facts.hops.clamp(0, HOPS),
         "envelope": {"routedAddress": facts.address}, "headers": headers,
         // Nobody has checked the sender: what the provider's server wrote into the message is not proven to be from it.
         "security": {"senderVerified": false, "checks": []},
@@ -177,10 +177,10 @@ mod tests {
     #[test]
     fn a_program_s_message_counts_as_a_hop() {
         let with = |field: &str| format!("From: a@sender.test\r\n{field}Subject: x\r\n\r\nx");
-        for (field, hops) in [("", 0), ("Auto-Submitted: no\r\n", 0), ("Auto-Submitted: auto-replied\r\n", 1), ("auto-submitted: Auto-Generated; x=y\r\n", 1)] {
-            assert_eq!(built(&with(field), true)["hops"], hops, "{field}");
+        for (field, automatic) in [("", false), ("Auto-Submitted: no\r\n", false), ("Auto-Submitted: auto-replied\r\n", true), ("auto-submitted: Auto-Generated; x=y\r\n", true)] {
+            assert_eq!(super::automatic(&message(with(field).as_bytes()).unwrap()), automatic, "{field}");
         }
-        let body: Value = serde_json::from_slice(&build(&Facts { hops: 40, ..facts(true) }, with("Auto-Submitted: auto-replied\r\n").as_bytes()).unwrap()).unwrap();
+        let body: Value = serde_json::from_slice(&build(&Facts { hops: 40, ..facts(true) }, with("").as_bytes()).unwrap()).unwrap();
         assert_eq!(body["hops"], HOPS);
     }
 

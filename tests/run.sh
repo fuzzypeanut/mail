@@ -212,10 +212,14 @@ if [ "${FP_TEST_SUITE:-api}" = performance ]; then
     echo 'PASS Mail performance verification'
     exit 0
 fi
-if [ "${FP_TEST_SUITE:-api}" = ui ]; then
+# routing-ui: only the administrator's page of PRD 0099.
+if [ "${FP_TEST_SUITE:-api}" = ui ] || [ "${FP_TEST_SUITE:-api}" = routing-ui ]; then
     run_phase ui_seed
     # PRD 0067 B-8: the fixture host sets the server's and the organization's blocked senders as Alice, who administers both.
-    run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-settings
+    run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-browsing
+    start_host
+    browse routing.mjs
+    [ "$FP_TEST_SUITE" = ui ] || exit 0
     start_host
     mkdir -p "$evidence"
     rm -f "$evidence/withdraw-requested" "$evidence/withdrawn"
@@ -277,9 +281,9 @@ chmod 0777 "$root/dovecot-exchange"
 # PRD 0099: routes of an organization's mailbox, with the platform's grants and the receiver given by the tests.
 routing_tests() {
     docker stop "$project-mail" >/dev/null
-    hosting_ran 10 routing::tests -- --ignored --test-threads=1
+    hosting_ran 12 routing::tests -- --ignored --test-threads=1
     docker start "$project-mail" >/dev/null
-    echo 'PASS PRD 0099 without a call by the platform (PRD 0100): new mail of an organization'"'"'s mailbox taken once with its delivery, old and blocked mail never, a copy and a renumbered mailbox held, limits that lose nothing, nothing without authority and an end within 5 seconds of a withdrawal, claims and outcomes, pause, change, reassignment, removal and retention; one effect at a given receiver after lost answers, every answer of it, its reading back of parts and nobody else; no member has the mailbox. No application was called'
+    echo 'PASS PRD 0099 without a call by the platform (PRD 0100): new mail of an organization'"'"'s mailbox taken once with its delivery, old and blocked mail never, a copy and a renumbered mailbox held, limits that lose nothing, nothing without authority and an end within 5 seconds of a withdrawal, claims and outcomes, pause, change, reassignment, removal and retention; one effect at a given receiver after lost answers, every answer of it, its reading back of parts and nobody else; an application sends only from an opened address with its own grant, once for an operation ID, waits without the grant and fails after a day; no member has the mailbox. No application was called'
 }
 if [ "${FP_TEST_SUITE:-api}" = routing ]; then
     routing_tests

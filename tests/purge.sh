@@ -56,6 +56,11 @@ INSERT INTO draft (organization, actor, id, account_id, message_id) VALUES (:'or
 INSERT INTO draft_attachment (draft_id, id, filename, content_type, size) VALUES (:'draft', gen_random_uuid(), 'a.txt', 'text/plain', 0);
 INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, status)
     VALUES (:'org', :'actor', :'submission', :'account', 'sent@example.test', 'Sent', 'test@example.test', '{other@example.test}', 'relayed');
+INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, status, application, grant_id)
+    VALUES (:'org', '00000000-0000-0000-0000-000000000000', :'delivery', :'mailbox', 'application@example.test', 'Sent', 'support@example.test', '{other@example.test}', 'relayed', 'org.example.receiver', 'grant');
+INSERT INTO application_message (organization, application, operation_id, account_id, submission_id, request_digest, recipients)
+    VALUES (:'org', 'org.example.receiver', gen_random_uuid(), :'mailbox', :'delivery', decode(repeat('00', 32), 'hex'), 1);
+INSERT INTO application_attachment (organization, application, attachment_id, account_id, id, size) VALUES (:'org', 'org.example.receiver', gen_random_uuid(), :'mailbox', gen_random_uuid(), 1);
 INSERT INTO content_part (submission_id, place, data) VALUES (:'submission', 0, 'part');
 INSERT INTO rule_set (account_id) VALUES (:'account');
 INSERT INTO account_grant (account_id, actor, access) VALUES (:'account', gen_random_uuid(), 'read');
@@ -102,7 +107,7 @@ fill org-first 1
 rows >"$work/both"
 # The rows of the first organization reach every table that is purged, or the test would prove nothing about it.
 lists=$(sed -n '/by_organization CONSTANT/,/hosting CONSTANT/p' maintenance/purge.sql | sed '$d' | grep -o "'[a-z_]*'" | tr -d "'")
-[[ $(wc -l <<<"$lists") -eq 25 ]] || fail "purge.sql lists $(wc -l <<<"$lists") tables to purge; fill the new ones here"
+[[ $(wc -l <<<"$lists") -eq 27 ]] || fail "purge.sql lists $(wc -l <<<"$lists") tables to purge; fill the new ones here"
 for table in $lists; do
     [[ $(grep -c "^INSERT INTO public.$table " "$work/both") -gt $(grep -c "^INSERT INTO public.$table " "$work/second" || true) ]] \
         || fail "the test puts no row of the first organization into $table"

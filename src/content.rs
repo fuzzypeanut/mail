@@ -205,8 +205,8 @@ pub async fn counted(request: Request, next: Next) -> Response {
         None if request.body().is_end_stream() => 0,
         None => MOST,
     };
-    // Whose share it is. Authorization checks the same proof before anything is done or answered.
-    let member = crate::bearer(request.headers()).and_then(crate::claimed).map(|claims| claims.sub);
+    // Whose share it is. All calls of applications have one together. Authorization checks the same proof before anything is done or answered.
+    let member = if request.headers().contains_key("x-fp-service-call") { Ok(crate::routing::NOBODY) } else { crate::bearer(request.headers()).and_then(crate::claimed).map(|claims| claims.sub) };
     let reads = request.method() == Method::GET;
     let mut space = None;
     if length > UNCOUNTED {

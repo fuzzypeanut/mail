@@ -707,6 +707,8 @@ pub struct Outgoing<'a> {
     pub date: i64,
     pub attachments: Vec<(String, String, Vec<u8>, Option<String>)>,
     pub extra_parts: Vec<(String, String)>,
+    /// What Auto-Submitted says when no person decided to send this (RFC 3834).
+    pub automatic: Option<&'static str>,
 }
 
 fn address_list<'a>(list: &'a [Mailbox]) -> mail_builder::headers::address::Address<'a> {
@@ -733,6 +735,7 @@ pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8
             .header("User-Agent", mail_builder::headers::raw::Raw::new("FuzzyPeanut Mail"));
         if !out.to.is_empty() { builder = builder.to(address_list(out.to)) }
         if !out.cc.is_empty() { builder = builder.cc(address_list(out.cc)) }
+        if let Some(automatic) = out.automatic { builder = builder.header("Auto-Submitted", mail_builder::headers::raw::Raw::new(automatic)) }
         if include_bcc && !out.bcc.is_empty() { builder = builder.bcc(address_list(out.bcc)) }
         if let Some(parent) = out.in_reply_to { builder = builder.in_reply_to(parent) }
         if !out.refs.is_empty() { builder = builder.references(out.refs.iter().map(String::as_str).collect::<Vec<_>>()) }
@@ -956,7 +959,7 @@ mod tests {
         let bcc = [Mailbox { name: String::new(), address: "secret@example.com".into() }];
         let (sent, copy) = build(Outgoing { from: &from, to: &to, cc: &[], bcc: &bcc, subject: "Hello", html: "<p>Hi <b>there</b></p>",
             message_id: "abc@example.com", in_reply_to: Some("parent@example.com"), refs: &["root@example.com".into()], date: 1_700_000_000,
-            attachments: vec![("a.txt".into(), "text/plain".into(), b"data".to_vec(), None)], extra_parts: vec![] }).unwrap();
+            attachments: vec![("a.txt".into(), "text/plain".into(), b"data".to_vec(), None)], extra_parts: vec![], automatic: None }).unwrap();
         let sent_text = String::from_utf8_lossy(&sent);
         assert!(!sent_text.contains("secret@example.com"));
         assert!(String::from_utf8_lossy(&copy).contains("secret@example.com"));

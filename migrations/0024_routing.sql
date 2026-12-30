@@ -55,6 +55,53 @@ CREATE UNIQUE INDEX mail_route_source ON mail_route (account_id);
 -- A grant is for one route, so that its withdrawal ends this route and no other.
 CREATE UNIQUE INDEX mail_route_grant ON mail_route (organization, grant_id);
 
+-- Applications may send from an organization's mailbox only after an administrator has opened it to them, and each needs a
+-- grant of the platform for it.
+ALTER TABLE account ADD COLUMN applications boolean NOT NULL DEFAULT false;
+ALTER TABLE account ADD CONSTRAINT account_open_to_applications CHECK (owner = 'organization' OR NOT applications);
+
+-- A message that an application sends has no member: the application and its grant take the member's place.
+ALTER TABLE submission ADD COLUMN application text,
+    ADD COLUMN grant_id text,
+    -- Since when it is due and the platform says no.
+    ADD COLUMN ungranted_since timestamptz,
+    -- The first message of its conversation, if it is not this one, and how often applications passed it on without a person.
+    ADD COLUMN conversation uuid,
+    ADD COLUMN hops integer NOT NULL DEFAULT 0;
+ALTER TABLE submission ADD CONSTRAINT submission_sender CHECK ((application IS NOT NULL) = (actor = '00000000-0000-0000-0000-000000000000')
+    AND (application IS NULL) = (grant_id IS NULL) AND (application IS NULL OR draft_id IS NULL));
+
+-- What an application calls its message. The digest is that of its request: the same ID never sends another message.
+CREATE TABLE application_message (
+    organization text NOT NULL,
+    application text NOT NULL,
+    operation_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    submission_id uuid NOT NULL UNIQUE REFERENCES submission (id) ON DELETE CASCADE,
+    request_digest bytea NOT NULL CHECK (length(request_digest) = 32),
+    recipients integer NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization, application, operation_id)
+);
+CREATE INDEX application_message_recent ON application_message (organization, created_at);
+
+-- An attachment that an application uploads before its message.
+CREATE TABLE application_attachment (
+    organization text NOT NULL,
+    application text NOT NULL,
+    attachment_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    id uuid NOT NULL UNIQUE,
+    size integer NOT NULL CHECK (size > 0),
+    received integer NOT NULL DEFAULT 0 CHECK (received BETWEEN 0 AND size),
+    data bytea NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization, application, attachment_id),
+    FOREIGN KEY (organization, account_id) REFERENCES account (organization, id) ON DELETE CASCADE
+);
+ALTER TABLE application_attachment ALTER COLUMN data SET STORAGE EXTERNAL;
+CREATE INDEX application_attachment_old ON application_attachment (created_at);
+
 -- Mail's own copy of a message that a route took. It does not follow the message cache. The row stays without its content, so
 -- that the same message is not taken twice.
 CREATE TABLE routed_message (
@@ -74,8 +121,10 @@ CREATE TABLE routed_message (
     raw bytea,
     -- A synthetic message of an administrator.
     test boolean NOT NULL DEFAULT false,
-    -- The first message of its conversation that this route took. From headers, which anybody can write: a hint only.
+    -- The first message of its conversation, which this route took or its application sent. From headers, which anybody can write: a hint only.
     conversation uuid,
+    -- How often applications had passed on the conversation without a person when it arrived.
+    hops integer NOT NULL DEFAULT 0,
     taken_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization, id),
     FOREIGN KEY (organization, route_id) REFERENCES mail_route (organization, id),

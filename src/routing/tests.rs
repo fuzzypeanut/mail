@@ -54,7 +54,7 @@ fn wanted(destination: &str) -> Wanted {
 }
 
 impl Office {
-    /// `user`: one of route0 to route5 of the test server, for this test alone.
+    /// `user`: one of route0 to route5 of the test server. route1 is for one test alone: it counts what arrived in the last minutes.
     async fn new(user: &str) -> Office {
         let app = app().await;
         let who = Actor { organization: format!("org-routing-{}", &Uuid::new_v4().simple().to_string()[..12]), id: Uuid::new_v4(), groups: Vec::new() };
@@ -473,6 +473,13 @@ async fn a_change_of_a_route_sends_no_waiting_mail_elsewhere() {
     state::settle(db, &job, &Outcome::Again { code: "OUTCOME_UNKNOWN", after: None, reached: true }).await.unwrap();
     assert_eq!(office.state(job.id).await.1.as_deref(), Some("DESTINATION_CHANGED"));
     office.activate("grant-2").await;
+    // Another server for sending or another name of the provider is the same Inbox, so nothing that waits there is forgotten.
+    let account = office.account().await;
+    let same = || accounts::Checked { display_name: "Help".into(), email: account.email.clone(), provider: "other".into(), imap: crate::net::Endpoint { security: crate::net::Security::Starttls, ..account.imap() },
+        smtp: crate::net::Endpoint { host: "smtp.other.test".into(), ..account.smtp() }, username: account.username.clone(), sent_copy: "none".into(), retention_days: None };
+    assert!(!super::mailbox::other_inbox(&account, &same()));
+    assert!(super::mailbox::other_inbox(&account, &accounts::Checked { username: "other".into(), ..same() }));
+    assert!(super::mailbox::other_inbox(&account, &accounts::Checked { imap: crate::net::Endpoint { host: "imap.other.test".into(), ..account.imap() }, ..same() }));
     // A grant for another destination than the route's is none.
     says_for(&office, "grant-2", "queue-a", None);
     assert!(!authority::source(&office.app, &office.account().await).await);
@@ -735,4 +742,224 @@ async fn no_member_has_a_mailbox_of_the_organization() {
     let claims = |sub: Uuid| { use base64::Engine; format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "organization_id": "org-first"}).to_string())) };
     assert!(crate::claimed(&claims(Uuid::new_v4())).is_ok());
     assert!(crate::claimed(&claims(NOBODY)).is_err());
+}
+
+const APPLICATION: &str = "test.fuzzypeanut.receiver";
+
+/// What the platform says about a grant for sending from the mailbox of the office.
+fn sends(office: &Office, grant: &str, refused: Option<Refused>) {
+    let target = Target { consumer: APPLICATION.into(), provider: crate::PLUGIN.into(), interface: super::outbound::INTERFACE.into(), major: 1, destination: office.account.to_string(), directions: vec!["call".into()] };
+    GRANTS.lock().unwrap().insert((office.who.organization.clone(), grant.to_owned()), Grant { refused, target: Some(target) });
+}
+
+impl Office {
+    async fn open(&self, open: bool) { sqlx::query("UPDATE account SET applications=$2 WHERE id=$1").bind(self.account).bind(open).execute(self.db()).await.unwrap(); }
+
+    fn caller(&self, grant: &str) -> platform::Caller {
+        platform::Caller { organization: self.who.organization.clone(), plugin: APPLICATION.into(), interface: super::outbound::INTERFACE.into(), major: 1, grant: grant.into(),
+            destination: self.account.to_string(), direction: "call".into() }
+    }
+
+    /// One call of the application, through Mail's own routes.
+    async fn calls(&self, who: Option<platform::Caller>, method: &str, operation: &str, body: Vec<u8>) -> (u16, serde_json::Value) {
+        let token = Uuid::new_v4().to_string();
+        if let Some(who) = who { CALLERS.lock().unwrap().insert(token.clone(), (method.into(), operation.into(), who)); }
+        let request = axum::http::Request::builder().method(method).uri(format!("{}{}{operation}", crate::PREFIX, super::outbound::ROUTE)).header("x-fp-service-call", token)
+            .header("content-type", if method == "PUT" { "application/octet-stream" } else { "application/json" }).header("content-length", body.len()).body(axum::body::Body::from(body)).unwrap();
+        let answer = hyper::service::Service::call(&hyper_util::service::TowerToHyperService::new(crate::router(self.app.clone())), request).await.unwrap();
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+    async fn submits(&self, grant: &str, message: &serde_json::Value) -> (u16, serde_json::Value) { self.calls(Some(self.caller(grant)), "POST", "/messages", serde_json::to_vec(message).unwrap()).await }
+    async fn sent(&self, grant: &str, message: &serde_json::Value) -> serde_json::Value {
+        let (status, body) = self.calls(Some(self.caller(grant)), "GET", &format!("/messages/{}", message["operationId"].as_str().unwrap()), vec![]).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+    /// The messages with this subject in the Inbox of a user of the test server.
+    async fn received(&self, user: &str, subject: &str) -> Vec<String> {
+        let mut account = self.account().await;
+        account.username = format!("{user}@example.test");
+        let mut connection = accounts::connect_imap(&self.app, &account).await.expect("the recipient's mailbox");
+        imap::select(&mut connection, "INBOX").await.unwrap();
+        let mut found = Vec::new();
+        for uid in imap::uid_search(&mut connection, &format!("HEADER Subject \"{subject}\"")).await.unwrap() {
+            found.push(String::from_utf8(crate::messages::whole(&mut connection, uid, 1 << 20, false).await.unwrap().unwrap()).unwrap());
+        }
+        found
+    }
+}
+
+fn outgoing(subject: &str) -> serde_json::Value {
+    serde_json::json!({"operationId": Uuid::new_v4(), "to": [{"address": "route0@example.test", "name": "A customer"}], "subject": subject, "text": "An answer <b>\nfrom the desk", "automatic": false})
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL and the mail server of tests/run.sh"]
+async fn an_application_sends_once_and_only_from_its_address() {
+    let office = Office::new("route5").await;
+    sends(&office, "send-1", None);
+    let subject = Uuid::new_v4().simple().to_string();
+    let mut message = outgoing(&subject);
+    let bytes = |message: &serde_json::Value| serde_json::to_vec(message).unwrap();
+    let refused = |code: &str| serde_json::json!({"code": code});
+
+    // Not open to applications, or another grant than one for this.
+    assert_eq!(office.submits("send-1", &message).await, (404, refused("DESTINATION_GONE")));
+    office.open(true).await;
+    let own = office.caller("send-1");
+    for who in [None, Some(platform::Caller { interface: platform::RECEIVER.into(), ..own.clone() }), Some(platform::Caller { direction: "return".into(), ..own.clone() }), Some(platform::Caller { major: 2, ..own.clone() })] {
+        assert_eq!(office.calls(who, "POST", "/messages", bytes(&message)).await, (403, refused("CALL_DENIED")));
+    }
+    for who in [platform::Caller { organization: "org-elsewhere".into(), ..own.clone() }, platform::Caller { destination: Uuid::new_v4().to_string(), ..own.clone() }] {
+        assert_eq!(office.calls(Some(who), "POST", "/messages", bytes(&message)).await, (404, refused("DESTINATION_GONE")));
+    }
+    let (status, state) = office.calls(Some(own.clone()), "GET", "/destination", vec![]).await;
+    assert_eq!((status, &state["address"], &state["availability"], &state["maxRecipients"]), (200, &"route5@example.test".into(), &"available".into(), &300.into()));
+
+    // What is wrong with a message, and nothing of it is kept.
+    let with = |field: &str, value: serde_json::Value| { let mut other = outgoing(&subject); other[field] = value; other };
+    for (wrong, code) in [(with("to", serde_json::json!([])), "RECIPIENT_INVALID"), (with("to", serde_json::json!([{"address": "a@b.test\r\nBcc: c@d.test"}])), "RECIPIENT_INVALID"),
+        (with("subject", "x\r\nBcc: c@d.test".into()), "MESSAGE_INVALID"), (with("html", "<p>both</p>".into()), "MESSAGE_INVALID"), (with("text", "x".repeat(1024 * 1024 + 1).into()), "MESSAGE_TOO_LARGE"),
+        (with("attachments", serde_json::json!([{"attachmentId": Uuid::new_v4(), "filename": "a", "mediaType": "text/plain"}])), "ATTACHMENT_UNKNOWN"),
+        (with("replyTo", serde_json::json!({"deliveryId": Uuid::new_v4()})), "REPLY_UNKNOWN"), (with("sendAt", "2999-01-01T00:00:00Z".into()), "MESSAGE_INVALID")] {
+        assert_eq!(office.submits("send-1", &wrong).await, (422, refused(code)), "{code}");
+    }
+    let mut loops = with("automatic", true.into());
+    loops["hops"] = 5.into();
+    assert_eq!(office.submits("send-1", &loops).await, (422, refused("LOOP_DETECTED")));
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM submission WHERE organization=$1").bind(&office.who.organization).fetch_one(office.db()).await.unwrap();
+    assert_eq!(kept, 0);
+
+    // An attachment in two parts, one of them twice.
+    let attachment = Uuid::new_v4();
+    let part = |offset: usize, size: usize, bytes: &'static [u8]| office.calls(Some(own.clone()), "PUT", Box::leak(format!("/attachments/{attachment}?offset={offset}&size={size}").into_boxed_str()), bytes.to_vec());
+    assert_eq!(part(3, 6, b"def").await, (409, refused("OFFSET_MISMATCH")));
+    assert_eq!(part(0, 6, b"abc").await, (200, serde_json::json!({"received": 3, "size": 6})));
+    message["attachments"] = serde_json::json!([{"attachmentId": attachment, "filename": "../a.txt", "mediaType": "text/plain"}]);
+    assert_eq!(office.submits("send-1", &message).await, (422, refused("ATTACHMENT_UNKNOWN")));
+    assert_eq!(part(0, 7, b"abc").await, (409, refused("SIZE_MISMATCH")));
+    for _ in 0..2 { assert_eq!(part(3, 6, b"def").await, (200, serde_json::json!({"received": 6, "size": 6}))); }
+    assert_eq!(part(3, 6, b"defg").await, (422, refused("PART_INVALID")));
+
+    // The same message at the same time and again is one, and another one under its ID is none.
+    message["from"] = "someone@else.test".into();
+    message["automatic"] = true.into();
+    let (one, two) = tokio::join!(office.submits("send-1", &message), office.submits("send-1", &message));
+    assert_eq!((one.0, two.0, &one.1["status"], &one.1["conversationId"]), (200, 200, &"queued".into(), &two.1["conversationId"]));
+    let mut other = message.clone();
+    other["subject"] = "Another".into();
+    assert_eq!(office.submits("send-1", &other).await, (409, refused("OPERATION_CONFLICT")));
+    crate::send::once(&office.app).await;
+    assert_eq!(office.sent("send-1", &message).await["status"], "relayed");
+    crate::send::once(&office.app).await;
+    assert_eq!(office.submits("send-1", &message).await.1["status"], "relayed");
+    let received = office.received("route0", &subject).await;
+    assert_eq!(received.len(), 1);
+    let text = &received[0];
+    assert!(text.contains("route5@example.test") && !text.contains("someone@else.test") && text.contains("Auto-Submitted: auto-generated") && text.contains("&lt;b&gt;"), "{text}");
+    assert!(text.contains("filename=\"a.txt\"") && text.contains("\r\nabcdef\r\n"), "{text}");
+    // Another application, or the same one at another address, does not find it.
+    let elsewhere = platform::Caller { plugin: "test.fuzzypeanut.other".into(), ..own.clone() };
+    assert_eq!(office.calls(Some(elsewhere), "GET", &format!("/messages/{}", message["operationId"].as_str().unwrap()), vec![]).await, (404, refused("OPERATION_UNKNOWN")));
+
+    // The customer answers: the delivery names the conversation, and an answer to it stays in it.
+    office.activate("grant-1").await;
+    says(&office, "grant-1", Answer::Valid);
+    let (id, conversation): (String, Uuid) = sqlx::query_as("SELECT message_id, id FROM submission WHERE organization=$1").bind(&office.who.organization).fetch_one(office.db()).await.unwrap();
+    assert_eq!(one.1["conversationId"], conversation.to_string());
+    office.arrives(&format!("In-Reply-To: <{id}>\r\nAuto-Submitted: auto-replied\r\n{}", self::message("the-answer", "route0@example.test", "Thank you."))).await;
+    assert!(office.synchronize().await);
+    let records = office.receiver(|_| Reply::Stores);
+    office.deliver().await;
+    let delivery = records.lock().unwrap()[0].0.clone();
+    assert_eq!((&delivery["correlation"], &delivery["hops"]), (&conversation.to_string().into(), &1.into()));
+    let mut reply = outgoing(&format!("Re {subject}"));
+    reply["replyTo"] = serde_json::json!({"deliveryId": delivery["deliveryId"]});
+    let (status, state) = office.submits("send-1", &reply).await;
+    assert_eq!((status, &state["conversationId"]), (200, &conversation.to_string().into()), "{state}");
+    crate::send::once(&office.app).await;
+    let received = office.received("route0", &format!("Re {subject}")).await;
+    assert!(received.len() == 1 && received[0].contains(&id) && received[0].contains(delivery["headers"]["messageId"].as_str().unwrap()) && !received[0].contains("Auto-Submitted"), "{received:?}");
+    // The route gives no right to send, and an automatic answer in a loop ends even if the application counts wrongly.
+    sqlx::query("UPDATE routed_message SET hops=5 WHERE organization=$1").bind(&office.who.organization).execute(office.db()).await.unwrap();
+    let mut answer = outgoing("loop");
+    answer["automatic"] = true.into();
+    answer["replyTo"] = reply["replyTo"].clone();
+    assert_eq!(office.submits("send-1", &answer).await, (422, refused("LOOP_DETECTED")));
+}
+
+#[tokio::test]
+#[ignore = "needs the PostgreSQL and the mail server of tests/run.sh"]
+async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
+    let office = Office::new("route5").await;
+    office.open(true).await;
+    let subject = Uuid::new_v4().simple().to_string();
+    let count = || async { office.received("route0", &subject).await.len() };
+    // The grant is withdrawn between the request and the worker, or is for something else.
+    sends(&office, "send-1", Some(Refused::Withdrawn));
+    let message = outgoing(&subject);
+    assert_eq!(office.submits("send-1", &message).await.0, 200);
+    crate::send::once(&office.app).await;
+    let state = office.sent("send-1", &message).await;
+    assert_eq!((&state["status"], &state["code"], &state["attempts"]), (&"queued".into(), &"GRANT_WITHDRAWN".into(), &0.into()));
+    let route = Grant { refused: None, target: Some(Target { consumer: APPLICATION.into(), provider: crate::PLUGIN.into(), interface: super::outbound::INTERFACE.into(), major: 1, destination: Uuid::new_v4().to_string(), directions: vec!["call".into()] }) };
+    GRANTS.lock().unwrap().insert((office.who.organization.clone(), "send-1".into()), route);
+    crate::send::once(&office.app).await;
+    assert_eq!(office.sent("send-1", &message).await["code"], "GRANT_MISMATCH");
+    // A new one for the same address, with which the application has made one call.
+    sends(&office, "send-2", None);
+    crate::send::once(&office.app).await;
+    assert_eq!(count().await, 0);
+    office.calls(Some(office.caller("send-2")), "GET", "/destination", vec![]).await;
+    crate::send::once(&office.app).await;
+    let state = office.sent("send-2", &message).await;
+    assert_eq!((&state["status"], state.get("code")), (&"relayed".into(), None));
+    assert_eq!(count().await, 1);
+
+    // After a day it fails, also when the grant is valid again then; a person can send it again.
+    sends(&office, "send-2", Some(Refused::MailInactive));
+    let late = outgoing(&subject);
+    office.submits("send-2", &late).await;
+    crate::send::once(&office.app).await;
+    assert_eq!(office.sent("send-2", &late).await["code"], "CONSUMER_INACTIVE");
+    sqlx::query("UPDATE submission SET ungranted_since=clock_timestamp() - interval '25 hours' WHERE organization=$1 AND status='queued'").bind(&office.who.organization).execute(office.db()).await.unwrap();
+    sends(&office, "send-2", None);
+    crate::send::once(&office.app).await;
+    let state = office.sent("send-2", &late).await;
+    assert_eq!((&state["status"], &state["code"]), (&"failed".into(), &"GRANT_WITHDRAWN".into()));
+    let path = |message: &serde_json::Value, what: &str| format!("/messages/{}/{what}", message["operationId"].as_str().unwrap());
+    let own = || Some(office.caller("send-2"));
+    let empty = || b"{}".to_vec();
+    assert_eq!(office.calls(own(), "POST", &path(&late, "cancel"), vec![]).await.1["code"], "NOT_SENT");
+    assert_eq!(office.calls(own(), "POST", &path(&late, "resubmit"), empty()).await.1["status"], "queued");
+    crate::send::once(&office.app).await;
+    assert_eq!(count().await, 2);
+
+    // Nobody knows whether it was sent: only a person's confirmation sends it again.
+    sqlx::query("UPDATE submission SET status='unknown', raw='x' WHERE organization=$1 AND ungranted_since IS NULL AND id=(SELECT submission_id FROM application_message WHERE operation_id=$2)")
+        .bind(&office.who.organization).bind(Uuid::parse_str(late["operationId"].as_str().unwrap()).unwrap()).execute(office.db()).await.unwrap();
+    crate::send::once(&office.app).await;
+    assert_eq!(office.sent("send-2", &late).await["status"], "unknown");
+    assert_eq!(office.calls(own(), "POST", &path(&late, "resubmit"), empty()).await.1["code"], "DUPLICATE_RISK_UNCONFIRMED");
+
+    // Cancelled before its time, and a closed address sends nothing more.
+    let (mut later, closed) = (outgoing(&subject), outgoing(&subject));
+    later["sendAt"] = serde_json::json!(chrono::Utc::now() + chrono::Duration::hours(1));
+    assert_eq!(office.submits("send-2", &later).await.1["status"], "scheduled");
+    for _ in 0..2 { assert_eq!(office.calls(own(), "POST", &path(&later, "cancel"), vec![]).await.1["status"], "cancelled"); }
+    assert_eq!(office.submits("send-2", &later).await.1["status"], "cancelled");
+    assert_eq!(office.submits("send-2", &closed).await.0, 200);
+    office.open(false).await;
+    crate::send::once(&office.app).await;
+    assert_eq!(office.submits("send-2", &closed).await.0, 404);
+    office.open(true).await;
+    assert_eq!(office.sent("send-2", &closed).await["code"], "SEND_NOT_PERMITTED");
+    assert_eq!(count().await, 2);
+
+    // A member never has a message of an application, and the database lets none be mixed.
+    for wrong in ["UPDATE submission SET actor=gen_random_uuid() WHERE organization=$1", "UPDATE submission SET application=NULL, grant_id=NULL WHERE organization=$1"] {
+        assert!(sqlx::query(wrong).bind(&office.who.organization).execute(office.db()).await.is_err(), "{wrong}");
+    }
 }

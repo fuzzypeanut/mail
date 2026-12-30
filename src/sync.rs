@@ -854,6 +854,7 @@ async fn tidy(app: Arc<App>) {
 async fn forget(app: &App) -> Result<(), sqlx::Error> {
     crate::storage::forget_messages(&app.db).await?;
     routing::state::forget(&app.db).await?;
+    routing::outbound::forget(&app.db).await?;
     sqlx::query("DELETE FROM scheduling_reply WHERE received_at < clock_timestamp() - interval '180 days'").execute(&app.db).await?;
     // A settings write retried after a week is checked against the revision alone.
     sqlx::query("DELETE FROM setting_request WHERE created_at < clock_timestamp() - interval '7 days'").execute(&app.db).await?;

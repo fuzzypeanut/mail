@@ -133,8 +133,11 @@ pub async fn ensure_role(app: &App, account: &crate::accounts::Account, role: &s
     let name = match role { "archive" => "Archive", "trash" => "Trash", "junk" => "Junk", "sent" => "Sent", "drafts" => "Drafts", _ => return Err(INVALID) };
     let mut connection = accounts::connect_imap(app, account).await.map_err(Fault::server)?;
     // An existing folder of that name (created elsewhere) is adopted; otherwise create it.
-    let existing = imap::folders(&mut connection).await.map(|list| list.iter().any(|f| f.name == name)).unwrap_or(false);
-    let result = if existing { Ok(()) } else { imap::create(&mut connection, name).await };
+    let folders = imap::folders(&mut connection).await.unwrap_or_default();
+    // Of a mailbox of the organization only the Inbox may be cached, so the server is the first to name the folder.
+    let named = folders.iter().find(|f| account.organizational() && f.selectable && f.role == Some(role)).map(|f| f.name.clone());
+    let result = if named.is_some() || folders.iter().any(|f| f.name == name) { Ok(()) } else { imap::create(&mut connection, name).await };
+    let name = named.as_deref().unwrap_or(name);
     imap::logout(connection).await;
     result.map_err(|_| Fault(StatusCode::CONFLICT, "FOLDER_NOT_CREATED", "The mail server did not create the standard folder."))?;
     sqlx::query("INSERT INTO folder (account_id,id,name,display_name,role) VALUES ($1,$2,$3,$3,$4)

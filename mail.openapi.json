@@ -5334,6 +5334,98 @@
     }
    }
   },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/providers": {
+   "get": {
+    "operationId": "listRoutingProviders",
+    "summary": "The same mail providers as /providers, for an administrator of routes",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/mailboxes/applications": {
+   "put": {
+    "operationId": "openRoutingMailbox",
+    "summary": "Open a mailbox to applications as a sender address, or close it",
+    "description": "An application also needs a connection of the platform for this address (mail-submission.openapi.json). When the mailbox is closed, messages of applications that wait are not sent and fail with SEND_NOT_PERMITTED.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "open"
+        ],
+        "properties": {
+         "open": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RoutingMailbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
   "/api/v1/plugins/org.fuzzypeanut.mail/routing/routes": {
    "get": {
     "operationId": "listRoutes",
@@ -6337,6 +6429,7 @@
      "status",
      "statusCode",
      "lastSyncAt",
+     "applications",
      "retentionDays"
     ],
     "properties": {
@@ -6391,6 +6484,10 @@
         "type": "null"
        }
       ]
+     },
+     "applications": {
+      "type": "boolean",
+      "description": "Applications may send from this address"
      },
      "retentionDays": {
       "anyOf": [

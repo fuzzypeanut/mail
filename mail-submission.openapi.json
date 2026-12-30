@@ -1,0 +1,875 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "org.fuzzypeanut.mail.submission",
+  "version": "1.0.0",
+  "description": "Capability of Mail: another application sends email from an address of the organization (platform PRD 0099). The rules of the platform's contracts/services/v1.md apply: discovery, grants, proof, verification, classes, limits. Mail offers every path here on the route of the capability. There is no return operation, so a grant needs the direction call only.\n\nA destination is a sender address: a mailbox that an administrator connected for the organization and opened to applications. A grant is for one application and one address. The From address is always this one, and no application can state another, a Bcc or a header. A route that gives mail to an application (fp.mail.receiver) gives no right to send.\n\nEvery message goes through Mail's ordinary queue. Relayed means that the mail server took the message. It does not mean that it arrived. Mail never sends a message again by itself when it does not know whether the server took it.\n\nBoth sides ignore body fields that they do not know. The state of a message belongs to the application and the address, not to the grant: after a withdrawal and a new grant for the same address, the application finds its messages again.\n\nA message that is due while its grant is not valid waits. It is sent if the grant is valid again within 24 hours, or if the application has a new grant for the same address by then and has made one call with it. After 24 hours it fails with GRANT_WITHDRAWN.\n\nNo content, address, file name or label goes into a log, an audit record or an error."
+ },
+ "paths": {
+  "/destinations": {
+   "get": {
+    "operationId": "listDestinations",
+    "description": "For an administrator's browser: the addresses that are open to applications.",
+    "security": [
+     {
+      "delegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "after",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 100,
+       "default": 50
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Addresses in a stable order",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Destinations"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "This member may open none"
+     }
+    }
+   }
+  },
+  "/destinations/{destinationId}": {
+   "get": {
+    "operationId": "getDestination",
+    "description": "For an administrator's browser, and for the platform with this administrator's access when a grant is requested.",
+    "security": [
+     {
+      "delegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "destinationId",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Destination"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such address for this member"
+     }
+    }
+   }
+  },
+  "/destination": {
+   "get": {
+    "operationId": "checkDestination",
+    "description": "By grant, direction call. The state of the address of the grant, and its limits. No lasting effect.",
+    "security": [
+     {
+      "serviceCall": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "State and limits",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SenderState"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "DESTINATION_GONE: this sender address does not exist, or an administrator has closed it to applications. It can come back. Its ID is never used for another address.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     }
+    },
+    "x-fp-service-call": "call"
+   }
+  },
+  "/attachments/{attachmentId}": {
+   "put": {
+    "operationId": "uploadAttachment",
+    "description": "By grant, direction call. Store an attachment in parts, before the message that uses it. The application makes attachmentId, one for each attachment and message. The parts go one after the other from offset 0, and each states the same size. A part that is there already is answered with 200 again. An attachment that no message uses is removed after 24 hours.",
+    "security": [
+     {
+      "serviceCall": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "attachmentId",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "offset",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 20971520
+      }
+     },
+     {
+      "name": "size",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 20971520
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "description": "The bytes from offset, 1 to 2097152 of them",
+     "content": {
+      "application/octet-stream": {}
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Stored. received says how many bytes are there.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "DESTINATION_GONE: this sender address does not exist, or an administrator has closed it to applications. It can come back. Its ID is never used for another address.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "OFFSET_MISMATCH: ask from received on. SIZE_MISMATCH: this ID was used with another size.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "MESSAGE_TOO_LARGE",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "PART_INVALID: no byte, too many, or more than size",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     }
+    },
+    "x-fp-service-call": "call"
+   }
+  },
+  "/messages": {
+   "post": {
+    "operationId": "submitMessage",
+    "description": "By grant, direction call. Mail answers 200 only after it has stored the message in its queue. The same operationId always gives one message, also for requests at the same time and after a crash. The key is organization, calling application and operationId. A repeat with the same content is answered with the state of the message, whatever became of it, and sends nothing again. Mail keeps the record until 90 days after the last change, and at least as long as the message waits.",
+    "security": [
+     {
+      "serviceCall": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Message"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Stored, now or before",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Operation"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "DESTINATION_GONE: this sender address does not exist, or an administrator has closed it to applications. It can come back. Its ID is never used for another address.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "OPERATION_CONFLICT: this operationId was used for another message or another address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Refused, and nothing was stored. The same request will not be accepted: MESSAGE_INVALID, RECIPIENT_INVALID, TOO_MANY_RECIPIENTS, MESSAGE_TOO_LARGE, ATTACHMENT_UNKNOWN (not uploaded, or not completely), REPLY_UNKNOWN or LOOP_DETECTED",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     }
+    },
+    "x-fp-service-call": "call"
+   }
+  },
+  "/messages/{operationId}": {
+   "get": {
+    "operationId": "getMessage",
+    "description": "By grant, direction call. The state of a message.",
+    "security": [
+     {
+      "serviceCall": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "operationId",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The state now",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Operation"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "OPERATION_UNKNOWN: no such message of this application from this address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     }
+    },
+    "x-fp-service-call": "call"
+   }
+  },
+  "/messages/{operationId}/cancel": {
+   "post": {
+    "operationId": "cancelMessage",
+    "description": "By grant, direction call. Cancel a message that waits. A repeat is answered with 200 again.",
+    "security": [
+     {
+      "serviceCall": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "operationId",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Cancelled",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Operation"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "OPERATION_UNKNOWN: no such message of this application from this address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "ALREADY_SENDING: it is on its way or was sent. NOT_SENT: it failed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     }
+    },
+    "x-fp-service-call": "call"
+   }
+  },
+  "/messages/{operationId}/resubmit": {
+   "post": {
+    "operationId": "resubmitMessage",
+    "description": "By grant, direction call. Send the stored message again, as the decision of a person. Only after failed, or after unknown with the confirmation that the recipients may get it twice. Mail keeps the content for 90 days after the last change. A repeat of this request while the message waits is refused, so ask for the state after a lost answer.",
+    "security": [
+     {
+      "serviceCall": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "operationId",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "confirmPossibleDuplicate": {
+          "type": "boolean",
+          "default": false
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "It waits again",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Operation"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "OPERATION_UNKNOWN: no such message of this application from this address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "DUPLICATE_RISK_UNCONFIRMED, RESUBMIT_NOT_ALLOWED or CONTENT_UNAVAILABLE",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        }
+       }
+      }
+     }
+    },
+    "x-fp-service-call": "call"
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "delegation": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "Delegation of a member for the offered route"
+   },
+   "serviceCall": {
+    "type": "apiKey",
+    "in": "header",
+    "name": "X-FP-Service-Call",
+    "description": "Token to verify with Authorization, contracts/services/v1.md"
+   }
+  },
+  "schemas": {
+   "Problem": {
+    "type": "object",
+    "required": [
+     "code"
+    ],
+    "properties": {
+     "code": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Z][A-Z_]{0,63}$"
+     },
+     "retryAfterSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400
+     }
+    }
+   },
+   "Limits": {
+    "type": "object",
+    "required": [
+     "maxMessageBytes",
+     "acceptsAttachments"
+    ],
+    "properties": {
+     "maxMessageBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 52428800,
+      "description": "Text, HTML and attachments together"
+     },
+     "acceptsAttachments": {
+      "type": "boolean"
+     },
+     "maxAttachments": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 400
+     },
+     "maxAttachmentBytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 52428800
+     }
+    }
+   },
+   "Destination": {
+    "type": "object",
+    "required": [
+     "destinationId",
+     "label",
+     "availability",
+     "limits"
+    ],
+    "properties": {
+     "destinationId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+     },
+     "label": {
+      "type": "string",
+      "maxLength": 200,
+      "minLength": 1
+     },
+     "availability": {
+      "enum": [
+       "available",
+       "unavailable"
+      ]
+     },
+     "code": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Z][A-Z_]{0,63}$"
+     },
+     "limits": {
+      "$ref": "#/components/schemas/Limits"
+     }
+    }
+   },
+   "Destinations": {
+    "type": "object",
+    "required": [
+     "items"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+       "$ref": "#/components/schemas/Destination"
+      }
+     },
+     "next": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+     }
+    }
+   },
+   "SenderState": {
+    "type": "object",
+    "required": [
+     "availability",
+     "address",
+     "name",
+     "limits",
+     "maxRecipients"
+    ],
+    "properties": {
+     "availability": {
+      "enum": [
+       "available",
+       "unavailable"
+      ]
+     },
+     "code": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Z][A-Z_]{0,63}$",
+      "description": "Why it is unavailable: CREDENTIALS_REFUSED or MAILBOX_DISABLED. Messages wait meanwhile."
+     },
+     "address": {
+      "type": "string",
+      "maxLength": 320,
+      "minLength": 3
+     },
+     "name": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "The name that goes with the address in From"
+     },
+     "limits": {
+      "$ref": "#/components/schemas/Limits"
+     },
+     "maxRecipients": {
+      "type": "integer",
+      "minimum": 1
+     }
+    }
+   },
+   "Address": {
+    "type": "object",
+    "required": [
+     "address"
+    ],
+    "properties": {
+     "address": {
+      "type": "string",
+      "maxLength": 254,
+      "minLength": 3
+     },
+     "name": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "At most 200 bytes, without control characters"
+     }
+    }
+   },
+   "Upload": {
+    "type": "object",
+    "required": [
+     "received",
+     "size"
+    ],
+    "properties": {
+     "received": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "size": {
+      "type": "integer",
+      "minimum": 1
+     }
+    }
+   },
+   "Attachment": {
+    "type": "object",
+    "required": [
+     "attachmentId",
+     "filename",
+     "mediaType"
+    ],
+    "properties": {
+     "attachmentId": {
+      "type": "string",
+      "format": "uuid"
+     },
+     "filename": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "Mail removes what is not safe in a file name"
+     },
+     "mediaType": {
+      "type": "string",
+      "maxLength": 127,
+      "pattern": "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$"
+     }
+    }
+   },
+   "Reply": {
+    "type": "object",
+    "description": "What the message answers. Exactly one of the two. It sets the thread headers. It sets no recipient, and it opens no other message.",
+    "oneOf": [
+     {
+      "required": [
+       "deliveryId"
+      ]
+     },
+     {
+      "required": [
+       "operationId"
+      ]
+     }
+    ],
+    "properties": {
+     "deliveryId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "A delivery of fp.mail.receiver that this application accepted, from a route of the same address"
+     },
+     "operationId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "An earlier message of this application from the same address"
+     }
+    }
+   },
+   "Message": {
+    "type": "object",
+    "required": [
+     "operationId",
+     "to",
+     "subject",
+     "automatic"
+    ],
+    "oneOf": [
+     {
+      "required": [
+       "text"
+      ]
+     },
+     {
+      "required": [
+       "html"
+      ]
+     }
+    ],
+    "properties": {
+     "operationId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The application makes it once for each message and keeps it for every repeat"
+     },
+     "to": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+       "$ref": "#/components/schemas/Address"
+      }
+     },
+     "cc": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+       "$ref": "#/components/schemas/Address"
+      }
+     },
+     "subject": {
+      "type": "string",
+      "maxLength": 900,
+      "description": "Without control characters"
+     },
+     "text": {
+      "type": "string",
+      "description": "At most 1 MiB in UTF-8"
+     },
+     "html": {
+      "type": "string",
+      "description": "At most 1 MiB in UTF-8. Mail removes everything active, and adds the text version."
+     },
+     "attachments": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+       "$ref": "#/components/schemas/Attachment"
+      }
+     },
+     "replyTo": {
+      "$ref": "#/components/schemas/Reply"
+     },
+     "automatic": {
+      "type": "boolean",
+      "description": "true when no person decided to send this message, such as a confirmation of receipt. The message then says so (Auto-Submitted), and Mail refuses it with LOOP_DETECTED when applications have already passed on the conversation 5 times without a person."
+     },
+     "hops": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 25,
+      "default": 0,
+      "description": "Of the delivery that an automatic message answers. Mail also counts by itself, and the higher number counts."
+     },
+     "sendAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Not before this time, at most 366 days from now"
+     }
+    }
+   },
+   "Operation": {
+    "type": "object",
+    "required": [
+     "operationId",
+     "status",
+     "attempts",
+     "conversationId",
+     "updatedAt",
+     "notBefore"
+    ],
+    "properties": {
+     "operationId": {
+      "type": "string",
+      "format": "uuid"
+     },
+     "status": {
+      "enum": [
+       "scheduled",
+       "queued",
+       "sending",
+       "relayed",
+       "failed",
+       "unknown",
+       "cancelled"
+      ],
+      "description": "relayed, failed, unknown and cancelled are final, except that an unknown message becomes relayed when Mail finds its copy in the mailbox, and that resubmitMessage starts again."
+     },
+     "code": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Z][A-Z_]{0,63}$",
+      "description": "Why it failed or waits"
+     },
+     "attempts": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "conversationId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The same for every message of a conversation. A later delivery of fp.mail.receiver from this address names it in correlation when its thread headers belong to the conversation. Anybody can write such headers: it is a hint and no right."
+     },
+     "notBefore": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+     }
+    }
+   }
+  }
+ }
+}

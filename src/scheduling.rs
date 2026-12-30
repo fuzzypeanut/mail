@@ -88,7 +88,7 @@ fn digest(request: &Submit, recipients: &[String]) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.chars().filter(|c| *c == '\n' || !c.is_control()).map(|c| match c {
         '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), '"' => "&quot;".into(), '\'' => "&#39;".into(), '\n' => "<br>".into(),
         c => c.to_string(),
@@ -121,7 +121,7 @@ pub async fn submit(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let (raw, copy) = mime::build(mime::Outgoing {
         from: &account.sender(), to, cc: &[], bcc, subject: &subject, html: &format!("<p>{}</p>", escape(&request.note)),
         message_id: &message_id, in_reply_to: None, refs: &[], date: chrono::Utc::now().timestamp(), attachments: vec![],
-        extra_parts: vec![(format!("text/calendar; method={method}; charset=utf-8"), calendar)],
+        extra_parts: vec![(format!("text/calendar; method={method}; charset=utf-8"), calendar)], automatic: None,
     }).map_err(|_| crate::UNAVAILABLE)?;
 
     let submission = Uuid::new_v4();

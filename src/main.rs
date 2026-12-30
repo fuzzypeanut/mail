@@ -317,7 +317,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/scheduling/replies"), get(scheduling::replies))
         // PRD 0099: mailboxes of the organization and where their new mail goes, each with the permission for routing.
         .route(&route("/routing/mailboxes"), get(routing::mailbox::list).post(routing::mailbox::create).put(routing::mailbox::update).delete(routing::mailbox::remove))
+        .route(&route("/routing/providers"), get(routing::mailbox::providers))
         .route(&route("/routing/mailboxes/test"), post(routing::mailbox::test))
+        .route(&route("/routing/mailboxes/applications"), axum::routing::put(routing::mailbox::applications))
         .route(&route("/routing/routes"), get(routing::http::routes).post(routing::http::create).put(routing::http::update).delete(routing::http::remove))
         .route(&route("/routing/routes/activate"), post(routing::http::activate))
         .route(&route("/routing/routes/test"), post(routing::http::test))
@@ -329,11 +331,27 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/routing/deliveries/discard"), post(routing::http::discard))
         // For applications and no member: the receiver of a delivery reads its parts.
         .route(&route(&format!("{}/deliveries/{{delivery}}/parts/{{part}}", routing::parts::ROUTE)), get(routing::parts::read))
+        // Applications send from a mailbox of the organization. The first two are for an administrator's browser.
+        .merge(outbound_routes())
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(content::counted))
         .with_state(app)
+}
+
+fn outbound_routes() -> Router<Arc<App>> {
+    use routing::outbound::{self, ROUTE};
+    let route = |path: &str| format!("{PREFIX}{ROUTE}{path}");
+    Router::new()
+        .route(&route("/destinations"), get(outbound::destinations))
+        .route(&route("/destinations/{destination}"), get(outbound::one_destination))
+        .route(&route("/destination"), get(outbound::check))
+        .route(&route("/attachments/{attachment}"), axum::routing::put(outbound::upload).layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+        .route(&route("/messages"), post(outbound::submit).layer(DefaultBodyLimit::max(4 * 1024 * 1024)))
+        .route(&route("/messages/{operation}"), get(outbound::status))
+        .route(&route("/messages/{operation}/cancel"), post(outbound::cancel))
+        .route(&route("/messages/{operation}/resubmit"), post(outbound::resubmit))
 }
 
 #[tokio::main]

@@ -109,7 +109,7 @@ async fn since_activation(connection: &mut imap::Connection, route: &Route, uids
     Ok(since)
 }
 
-struct Content { raw: Vec<u8>, message_id: Option<String>, earlier: Vec<String>, digest: Option<[u8; 32]>, exact: [u8; 32], _space: content::Space }
+struct Content { raw: Vec<u8>, message_id: Option<String>, earlier: Vec<String>, automatic: bool, digest: Option<[u8; 32]>, exact: [u8; 32], _space: content::Space }
 struct Message { uid: i64, size: i32, hold: Option<&'static str>, content: Option<Content> }
 enum Fetched { Content(Content), Without(&'static str), Gone }
 
@@ -142,8 +142,9 @@ async fn fetch(app: &App, held: &Held, connection: &mut imap::Connection, inbox:
         let summary = mime::summarize(&raw);
         let message_id = summary.message_id;
         let earlier = summary.refs.into_iter().chain(summary.in_reply_to).collect();
+        let automatic = mime::parse(&raw).is_some_and(|message| super::envelope::automatic(&message));
         let (digest, exact) = (mime::digest(&raw), sha2::Sha256::digest(&raw).into());
-        Content { raw, message_id, earlier, digest, exact, _space: space }
+        Content { raw, message_id, earlier, automatic, digest, exact, _space: space }
     }).await;
     Ok(match taken_apart { Ok(content) => Fetched::Content(content), Err(_) => Fetched::Without(UNREADABLE) })
 }
@@ -168,13 +169,18 @@ async fn store(app: &App, held: &Held, route: Uuid, inbox: &Inbox<'_>, message: 
         if twice { hold = Some(POSSIBLE_DUPLICATE) }
     }
     let earlier = message.content.as_ref().map(|c| c.earlier.as_slice()).unwrap_or_default();
-    let conversation: Option<Uuid> = sqlx::query_scalar("SELECT coalesce(conversation, id) FROM routed_message WHERE route_id=$1 AND message_id = ANY($2) ORDER BY taken_at, id LIMIT 1")
-        .bind(route.id).bind(earlier).fetch_optional(&mut *tx).await.map_err(database)?;
+    // What this route took, and what its application sent from this address. An automatic answer to an automatic message is one
+    // more step of a conversation without a person.
+    let (conversation, passed): (Option<Uuid>, i32) = sqlx::query_as("SELECT (array_agg(first ORDER BY at, first))[1], coalesce(max(hops), 0) FROM (
+            SELECT coalesce(conversation, id) AS first, taken_at AS at, hops FROM routed_message WHERE route_id=$1 AND message_id = ANY($2)
+            UNION ALL SELECT coalesce(conversation, id), created_at, hops FROM submission WHERE account_id=$3 AND application=$4 AND message_id = ANY($2)) earlier")
+        .bind(route.id).bind(earlier).bind(held.account.id).bind(&route.provider).fetch_one(&mut *tx).await.map_err(database)?;
+    let hops = if message.content.as_ref().is_some_and(|c| c.automatic) { (passed + 1).min(super::envelope::HOPS) } else { 0 };
     let id = Uuid::new_v4();
-    let stored = sqlx::query("INSERT INTO routed_message (organization,id,route_id,account_id,folder,uidvalidity,uid,message_id,digest,raw_digest,size,conversation)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (account_id,folder,uidvalidity,uid) DO NOTHING")
+    let stored = sqlx::query("INSERT INTO routed_message (organization,id,route_id,account_id,folder,uidvalidity,uid,message_id,digest,raw_digest,size,conversation,hops)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (account_id,folder,uidvalidity,uid) DO NOTHING")
         .bind(organization).bind(id).bind(route.id).bind(held.account.id).bind(inbox.name).bind(inbox.uidvalidity).bind(message.uid).bind(message_id)
-        .bind(digest.map(|d| &d[..])).bind(exact.map(|d| &d[..])).bind(message.size).bind(conversation).execute(&mut *tx).await.map_err(database)?;
+        .bind(digest.map(|d| &d[..])).bind(exact.map(|d| &d[..])).bind(message.size).bind(conversation).bind(hops).execute(&mut *tx).await.map_err(database)?;
     if stored.rows_affected() == 1 {
         if let Some(content) = &message.content { content::write_routed(&mut tx, id, &content.raw).await.map_err(database)?; }
         state::add(&mut tx, &route, id, hold).await.map_err(database)?;

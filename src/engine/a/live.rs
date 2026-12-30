@@ -541,7 +541,7 @@ async fn queued(app: &crate::App, account: &crate::accounts::Account, subject: &
     let message_id = crate::drafts::new_message_id(&account.email);
     let (from, to) = (account.sender(), [crate::mime::Mailbox { name: "Peer".into(), address: "peer@peer.test".into() }]);
     let outgoing = crate::mime::Outgoing { from: &from, to: &to, cc: &[], bcc: &[], subject, html: "<p>A synthetic message from a hosted mailbox.</p>", message_id: &message_id,
-        in_reply_to: None, refs: &[], date: chrono::Utc::now().timestamp(), attachments: Vec::new(), extra_parts: Vec::new() };
+        in_reply_to: None, refs: &[], date: chrono::Utc::now().timestamp(), attachments: Vec::new(), extra_parts: Vec::new(), automatic: None };
     let (raw, copy) = (crate::mime::assemble(&outgoing, false).expect("the message"), crate::mime::assemble(&outgoing, true).expect("its copy"));
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,copy,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued')")

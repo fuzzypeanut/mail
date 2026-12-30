@@ -133,6 +133,12 @@ def prepare():
     # PRD 0067: Alice administers the server (org-first is the installation's administrative organization) and both
     # organizations, and may diagnose; Olivia administers only org-first. The withdrawn policy keeps both as members of Mail.
     write("policy-org-first-settings", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]}))
+    # The browser suite: Alice also administers routes (PRD 0099).
+    browsing = settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]})
+    browsing["organization"]["allow"].append(ROUTING)
+    browsing["members"][alice_actor]["scopes"]["allow"].append(ROUTING)
+    browsing["entitlements"].append(dict(actorId=alice_actor, action=ROUTING, effect="allow", resource=resource("org-first", "routing")))
+    write("policy-org-first-browsing", browsing)
     # A second server administrator, for the confirmation of a server limit.
     write("policy-org-first-settings-two", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: list(SETTINGS)}))
     # One permission each: Alice may only change the server's settings, Olivia may only diagnose.
@@ -4916,6 +4922,24 @@ def routing_http():
     elsewhere = {key: value for key, value in dict(settings, provider="relay").items() if key != "password"}
     of = dict(params={"id": mailbox["id"]}, **olivia)
     assert api("PUT", "/routing/mailboxes", elsewhere, headers=version(mailbox), **of, expected=400)["code"] == "PASSWORD_REQUIRED"
+    assert mailbox["applications"] is False
+    api("PUT", "/routing/mailboxes/applications", dict(open=True), params=of["params"], headers=version(mailbox), **second, expected=404)
+    api("PUT", "/routing/mailboxes/applications", dict(open=True), headers=version(mailbox), params=of["params"], expected=403)
+    opened = api("PUT", "/routing/mailboxes/applications", dict(open=True), headers=version(mailbox), **of)
+    assert opened["applications"] is True
+    # Offered to the browser of an administrator and to nobody else. Without a verified call an application gets nothing.
+    offered = globals()["api"]("GET", "/application-mail/destinations", **olivia, routing=True)
+    assert [(item["destinationId"], item["label"], item["availability"]) for item in offered["items"]] == [(mailbox["id"], "route0@example.test", "available")]
+    assert globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia, routing=True) == offered["items"][0]
+    assert globals()["api"]("GET", "/application-mail/destinations", **second, routing=True)["items"] == []
+    globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **second, routing=True, expected=404)
+    globals()["api"]("GET", "/application-mail/destinations", expected=403)
+    message = dict(operationId=str(uuid4()), to=[dict(address="route1@example.test")], subject="x", text="x", automatic=False)
+    assert globals()["api"]("POST", "/application-mail/messages", message, **olivia, routing=True, expected=403)["code"] == "CALL_DENIED"
+    # The program has no way to verify a call yet, and says neither yes nor no.
+    assert globals()["api"]("POST", "/application-mail/messages", message, headers={"X-FP-Service-Call": "forged"}, **olivia, routing=True, expected=503)["code"] == "SENDER_BUSY"
+    mailbox = api("PUT", "/routing/mailboxes/applications", dict(open=False), headers=version(opened), **of)
+    globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia, routing=True, expected=404)
     renamed = api("PUT", "/routing/mailboxes", dict({k: v for k, v in settings.items() if k != "password"}, displayName="Help"), headers=version(mailbox), **of)
     assert (renamed["displayName"], renamed["lastSyncAt"]) == ("Help", None)
     assert api("DELETE", "/routing/mailboxes", headers=version(renamed), **of, expected=409)["code"] == "ROUTE_EXISTS"

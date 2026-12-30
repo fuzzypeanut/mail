@@ -33,6 +33,11 @@ const handle = await mount(document.querySelector('.fp-app-host'), {
   organization, route, location: '/', user: Object.freeze({actorId: 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e'}), signal: controller.signal,
   subscribeOptionalCapabilities: listener => { listener(Object.freeze({...bindings})); return () => {} },
   navigate: () => true, request,
+  // PRD 0100: one application that takes mail. tests/ui/routing.mjs answers its requests.
+  services: Object.freeze({
+    providers: async () => [{pluginId: 'test.fuzzypeanut.receiver', name: 'Test tracker', version: '1.0.0'}],
+    request: (plugin, _interface, _major, path) => fetch(`/api/v1/plugins/${plugin}${path}`, {headers: {'X-FP-Organization': organization}, signal: controller.signal}),
+  }),
 })
 window.__unmount = async () => { controller.abort(); await handle.unmount() }
 document.documentElement.dataset.mounted = 'true'
