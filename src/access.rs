@@ -36,9 +36,10 @@ pub const SEND_NOT_PERMITTED: Fault =
     Fault(StatusCode::FORBIDDEN, "SEND_NOT_PERMITTED", "Ask the mailbox owner for individual full access to send from this address.");
 
 /// The one definition of send permission, for requests and for the delivery worker. Sending as an address needs access the delivery worker can recheck without a live proof:
-/// ownership, organization-wide full sharing or an individual full grant. Group grants do not qualify.
+/// ownership, organization-wide full sharing or an individual full grant. Group grants do not qualify. No member sends from a
+/// mailbox of the organization.
 pub fn send_sql(alias: &str, org: &str, actor: &str) -> String {
-    format!("({alias}.organization={org} AND ({alias}.actor={actor} OR {alias}.shared='full'
+    format!("({alias}.organization={org} AND {alias}.owner='member' AND ({alias}.actor={actor} OR {alias}.shared='full'
         OR EXISTS (SELECT FROM account_grant g WHERE g.account_id={alias}.id AND g.actor={actor} AND g.access='full')))")
 }
 

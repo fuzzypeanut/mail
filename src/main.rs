@@ -19,6 +19,7 @@ mod net;
 mod pool;
 mod preferences;
 mod proxy;
+mod routing;
 mod rules;
 mod scheduling;
 mod secret;
@@ -87,7 +88,8 @@ pub struct Claims { pub sub: Uuid, pub organization_id: String }
 pub fn claimed(token: &str) -> Result<Claims, Fault> {
     let claims = token.split('.').nth(1).ok_or(UNAUTHORIZED)?;
     let bytes = URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?;
-    serde_json::from_slice(&bytes).map_err(|_| UNAUTHORIZED)
+    // No member has the nil ID: it stands for nobody, as the owner of an organization's mailbox.
+    serde_json::from_slice(&bytes).ok().filter(|claims: &Claims| !claims.sub.is_nil()).ok_or(UNAUTHORIZED)
 }
 
 /// The verified canonical actor of a request.
@@ -313,6 +315,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/scheduling/message"), get(scheduling::status))
         .route(&route("/scheduling/message/resubmit"), post(scheduling::resubmit))
         .route(&route("/scheduling/replies"), get(scheduling::replies))
+        // PRD 0099: mailboxes of the organization and where their new mail goes, each with the permission for routing.
+        .route(&route("/routing/mailboxes"), get(routing::mailbox::list).post(routing::mailbox::create).put(routing::mailbox::update).delete(routing::mailbox::remove))
+        .route(&route("/routing/mailboxes/test"), post(routing::mailbox::test))
+        .route(&route("/routing/routes"), get(routing::http::routes).post(routing::http::create).put(routing::http::update).delete(routing::http::remove))
+        .route(&route("/routing/routes/pause"), post(routing::http::pause))
+        .route(&route("/routing/routes/resume"), post(routing::http::resume))
+        .route(&route("/routing/deliveries"), get(routing::http::deliveries))
+        .route(&route("/routing/deliveries/repeat"), post(routing::http::repeat))
+        .route(&route("/routing/deliveries/reassign"), post(routing::http::reassign))
+        .route(&route("/routing/deliveries/discard"), post(routing::http::discard))
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(1024 * 1024))

@@ -1178,7 +1178,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
 
     static ALL: Migrator = sqlx::migrate!();
     let versions = ALL.iter().map(|migration| migration.version).collect::<Vec<_>>();
-    assert_eq!(versions, (1..=23).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 and 0021 of PRD 0098 included");
+    assert_eq!(versions, (1..=24).collect::<Vec<_>>(), "every migration, 0015 of PRD 0067 and 0021 of PRD 0098 included");
     let earlier = Migrator { migrations: Cow::Owned(ALL.iter().filter(|migration| migration.version < 16).cloned().collect()), ..Migrator::DEFAULT };
     earlier.run(&db).await.expect("migrations 0001 to 0015");
 
@@ -1214,7 +1214,7 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
     assert_eq!(before.iter().find(|(table, _)| table == "mail_audit").map(|(_, (count, _))| *count), Some(3));
     assert_eq!(before.iter().find(|(table, _)| table == "level_setting").map(|(_, (count, _))| *count), Some(2));
 
-    ALL.run(&db).await.expect("migrations 0016 to 0023 over the earlier schema");
+    ALL.run(&db).await.expect("migrations 0016 to 0024 over the earlier schema");
     assert_eq!(digests().await, before, "an existing row changed");
     assert_eq!(recorded().await, earlier_records, "the record of an earlier migration changed");
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&db).await.unwrap();
@@ -1223,7 +1223,8 @@ async fn migration_0016_applies_over_the_schema_before_it_and_leaves_its_rows_un
         AND table_name NOT IN (SELECT unnest($2::text[])) ORDER BY 1")
         .bind(&schema).bind(tables.iter().map(|(table, _)| table.clone()).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
     assert_eq!(added, ["hosted_blocked_organization", "hosted_blocked_personal", "hosted_credential", "hosted_delivery", "hosted_domain", "hosted_mailbox", "hosting_dkim_grant", "hosting_fence", "hosting_intent", "hosting_intent_before", "hosting_move", "hosting_move_recipient", "hosting_operator_audit", "hosting_organization",
-        "hosting_place", "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision"]);
+        "hosting_place", "hosting_revision", "hosting_server", "hosting_server_blocked", "hosting_server_intent", "hosting_server_intent_before", "hosting_server_revision",
+        "mail_route", "route_delivery", "routed_message"]);
     let filled: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM hosting_organization) + (SELECT count(*) FROM hosted_domain) + (SELECT count(*) FROM hosted_mailbox)
         + (SELECT count(*) FROM hosted_credential) + (SELECT count(*) FROM hosting_revision) + (SELECT count(*) FROM hosted_delivery)
         + (SELECT count(*) FROM hosting_server) + (SELECT count(*) FROM hosting_server_blocked) + (SELECT count(*) FROM hosting_server_revision)

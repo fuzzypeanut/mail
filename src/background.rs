@@ -216,7 +216,7 @@ impl Report {
     pub async fn write(&mut self, app: &App) -> Result<(), sqlx::Error> {
         let counted: Counted = sqlx::query_as(&format!("SELECT count(DISTINCT (account.organization, account.actor)),
                 min(x.denied_at) FROM account LEFT JOIN actor_access x ON x.organization=account.organization AND x.actor=account.actor
-            WHERE account.status <> 'disabled' AND NOT {BACKGROUND_AUTHORIZED}")).fetch_one(&app.db).await?;
+            WHERE account.owner='member' AND account.status <> 'disabled' AND NOT {BACKGROUND_AUTHORIZED}")).fetch_one(&app.db).await?;
         *app.paused.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(counted);
         let (state, paused) = (state(app).await, counted.0);
         // One failed check passes unnoticed; repeated ones mean that no background work runs in the organization with the

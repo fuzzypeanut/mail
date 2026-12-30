@@ -327,6 +327,11 @@ pub async fn write_message(db: &mut PgConnection, message: Uuid, raw: &[u8]) -> 
     store(db, message, "INSERT INTO message_body (message_id,raw) VALUES ($1,{}) ON CONFLICT (message_id) DO UPDATE SET raw=excluded.raw, cached_at=clock_timestamp()", raw).await
 }
 
+/// Store Mail's own copy of a message that goes to an application.
+pub async fn write_routed(db: &mut PgConnection, message: Uuid, raw: &[u8]) -> Result<(), sqlx::Error> {
+    store(db, message, "UPDATE routed_message SET raw={} WHERE id=$1", raw).await
+}
+
 /// Run the statement for a row ($1) with the value in place of {}, which is sent in parts if it is large.
 async fn store(db: &mut PgConnection, id: Uuid, statement: &str, value: &[u8]) -> Result<(), sqlx::Error> {
     if value.len() <= PART {

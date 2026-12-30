@@ -32,13 +32,16 @@ pub struct Account {
     pub sync_pending: bool,
     pub retention_days: Option<i32>,
     pub shared: String,
+    pub owner: String,
 }
 
 pub const COLUMNS: &str = "organization,actor,id,revision,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,
     smtp_security,username,sealed_credential,sent_copy,status,status_code,last_sync_at,keywords_supported,
-    (sync_requested OR sync_continues OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared";
+    (sync_requested OR sync_continues OR coalesce(sync_lease_until > clock_timestamp(), false)) AS sync_pending, retention_days, shared, owner";
 
 impl Account {
+    /// It belongs to the organization, not to a member (PRD 0099). Its `actor` is nobody.
+    pub fn organizational(&self) -> bool { self.owner != "member" }
     pub fn imap(&self) -> Endpoint {
         Endpoint { host: self.imap_host.clone(), port: self.imap_port as u16, security: Security::parse(&self.imap_security).unwrap_or(Security::Tls) }
     }
@@ -121,25 +124,25 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Settings {
-    display_name: String,
-    email: String,
-    provider: String,
+    pub display_name: String,
+    pub email: String,
+    pub provider: String,
     #[serde(default)]
-    imap: Option<Endpoint>,
+    pub imap: Option<Endpoint>,
     #[serde(default)]
-    smtp: Option<Endpoint>,
-    username: String,
+    pub smtp: Option<Endpoint>,
+    pub username: String,
     #[serde(default)]
-    password: Option<String>,
+    pub password: Option<String>,
     #[serde(default)]
-    sent_copy: Option<String>,
+    pub sent_copy: Option<String>,
     #[serde(default)]
-    retention_days: Option<i32>,
+    pub retention_days: Option<i32>,
 }
 
-struct Checked { display_name: String, email: String, provider: String, imap: Endpoint, smtp: Endpoint, username: String, sent_copy: String, retention_days: Option<i32> }
+pub struct Checked { pub display_name: String, pub email: String, pub provider: String, pub imap: Endpoint, pub smtp: Endpoint, pub username: String, pub sent_copy: String, pub retention_days: Option<i32> }
 
-fn check(app: &App, settings: &Settings) -> Result<Checked, Fault> {
+pub fn check(app: &App, settings: &Settings) -> Result<Checked, Fault> {
     let display_name = settings.display_name.trim().to_owned();
     let email = settings.email.trim().to_ascii_lowercase();
     let username = settings.username.trim().to_owned();
@@ -166,10 +169,10 @@ fn check(app: &App, settings: &Settings) -> Result<Checked, Fault> {
 }
 
 #[derive(Serialize)]
-struct Probe { step: &'static str, outcome: &'static str, code: Option<&'static str> }
+pub struct Probe { step: &'static str, outcome: &'static str, code: Option<&'static str> }
 
 /// Test IMAP login and SMTP authentication with the supplied password.
-async fn probe(app: &App, checked: &Checked, password: &str) -> (bool, Vec<Probe>) {
+pub async fn probe(app: &App, checked: &Checked, password: &str) -> (bool, Vec<Probe>) {
     let credential = crate::secret::Credential::from(password);
     let mut steps = Vec::new();
     let imap_ok = match imap::connect(&app.policy, imap::Login { provider: &checked.provider, endpoint: checked.imap.clone(),

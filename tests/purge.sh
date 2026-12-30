@@ -35,10 +35,20 @@ fill() {
     { printf "\\set org '%s'\n\\set n %s\n" "$1" "$2"; cat <<'SQL'
 SELECT format('00000000-0000-4000-800%s-000000000001', :n) AS actor, format('00000000-0000-4000-800%s-000000000002', :n) AS account,
     format('00000000-0000-4000-800%s-000000000003', :n) AS folder, format('00000000-0000-4000-800%s-000000000004', :n) AS message,
+    format('00000000-0000-4000-800%s-000000000007', :n) AS mailbox, format('00000000-0000-4000-800%s-000000000008', :n) AS route,
+    format('00000000-0000-4000-800%s-000000000009', :n) AS routed, format('00000000-0000-4000-800%s-00000000000a', :n) AS delivery,
     format('00000000-0000-4000-800%s-000000000005', :n) AS draft, format('00000000-0000-4000-800%s-000000000006', :n) AS submission \gset
 BEGIN;
 INSERT INTO account (organization, actor, id, display_name, email, provider, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, username)
     VALUES (:'org', :'actor', :'account', 'Test', 'test@example.test', 'custom', 'imap.example.test', 993, 'tls', 'smtp.example.test', 465, 'tls', 'test');
+INSERT INTO account (organization, actor, owner, id, display_name, email, provider, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, username)
+    VALUES (:'org', '00000000-0000-0000-0000-000000000000', 'organization', :'mailbox', 'Support', 'support@example.test', 'custom', 'imap.example.test', 993, 'tls', 'smtp.example.test', 465, 'tls', 'support');
+INSERT INTO mail_route (organization, id, account_id, provider, interface_major, destination) VALUES (:'org', :'route', :'mailbox', 'org.example.receiver', 1, 'queue');
+INSERT INTO routed_message (organization, id, route_id, size, raw) VALUES (:'org', :'routed', :'route', 4, 'text');
+INSERT INTO route_delivery (organization, id, route_id, route_revision, message, provider, interface_major, destination, grant_id, attachments, status)
+    VALUES (:'org', :'delivery', :'route', 1, :'routed', 'org.example.receiver', 1, 'queue', 'grant', true, 'discarded');
+INSERT INTO route_delivery (organization, id, route_id, route_revision, message, provider, interface_major, destination, grant_id, attachments, status, replaces)
+    VALUES (:'org', gen_random_uuid(), :'route', 1, :'routed', 'org.example.receiver', 1, 'queue', 'grant', true, 'accepted', :'delivery');
 INSERT INTO folder (account_id, id, name, display_name) VALUES (:'account', :'folder', 'INBOX', 'Inbox');
 INSERT INTO message (account_id, folder_id, id, uidvalidity, uid, thread_key, sent_at) VALUES (:'account', :'folder', :'message', 1, 1, 'thread', now());
 INSERT INTO message_body (message_id, raw) VALUES (:'message', 'body');
@@ -92,7 +102,7 @@ fill org-first 1
 rows >"$work/both"
 # The rows of the first organization reach every table that is purged, or the test would prove nothing about it.
 lists=$(sed -n '/by_organization CONSTANT/,/hosting CONSTANT/p' maintenance/purge.sql | sed '$d' | grep -o "'[a-z_]*'" | tr -d "'")
-[[ $(wc -l <<<"$lists") -eq 22 ]] || fail "purge.sql lists $(wc -l <<<"$lists") tables to purge; fill the new ones here"
+[[ $(wc -l <<<"$lists") -eq 25 ]] || fail "purge.sql lists $(wc -l <<<"$lists") tables to purge; fill the new ones here"
 for table in $lists; do
     [[ $(grep -c "^INSERT INTO public.$table " "$work/both") -gt $(grep -c "^INSERT INTO public.$table " "$work/second" || true) ]] \
         || fail "the test puts no row of the first organization into $table"

@@ -30,7 +30,7 @@ RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_
 DECLARE
     -- Every table of Mail is in exactly one of these lists. A migration that adds a table adds it here too.
     -- Rows that name their organization, in an order that the foreign keys allow.
-    by_organization CONSTANT text[] := ARRAY['scheduling_operation', 'submission', 'draft', 'account', 'preference',
+    by_organization CONSTANT text[] := ARRAY['scheduling_operation', 'submission', 'draft', 'route_delivery', 'routed_message', 'mail_route', 'account', 'preference',
         'personal_blocked_sender', 'personal_setting', 'setting_request', 'level_entry', 'level_setting', 'actor_access',
         'mail_audit'];
     -- Rows that go with their account, message or draft by ON DELETE CASCADE.

@@ -98,6 +98,8 @@ docker run -d --name "$project-authorization" --network "$network" --network-ali
 # GreenMail also submits (SMTP) for the Dovecot accounts, whose users share the fixture password perf-secret.
 dovecot_users=labels:perf-secret@example.test,nokeywords:perf-secret@example.test
 for n in $(seq -w 0 19); do dovecot_users="$dovecot_users,load$n:perf-secret@example.test"; done
+# The organizations' mailboxes of PRD 0099 (src/routing/tests.rs).
+for n in 0 1 2 3 4 5; do dovecot_users="$dovecot_users,route$n:perf-secret@example.test"; done
 start_server() {
     docker run -d --name "$project-server" --network "$network" --network-alias mail --network-alias imposter \
         --memory 768m --cpus 1 -v "$root/mailserver:/certs:ro" \
@@ -255,7 +257,7 @@ if [ "${FP_TEST_SUITE:-api}" = received ]; then
     exit 0
 fi
 # PRD 0093: Mail's own hosting state, in this PostgreSQL as Mail reaches it (the runtime role, over TLS), with the test
-# double as the engine; and migrations 0016 to 0023 over the schema before them, as the migration role in a schema of its own.
+# double as the engine; and migrations 0016 to 0024 over the schema before them, as the migration role in a schema of its own.
 # The image is the Dockerfile's test target, which holds the compiled tests.
 hosting_tests() {
     docker run --rm --network "$network" -v "$root/client:/fixture:ro" -v "$root/dovecot-exchange:/exchange" -e FP_MAIL_TEST_BUNDLE=/fixture \
@@ -272,6 +274,23 @@ hosting_ran() {
 }
 mkdir "$root/dovecot-exchange"
 chmod 0777 "$root/dovecot-exchange"
+# PRD 0099: routes of an organization's mailbox, with the platform's grants and the receiver given by the tests.
+routing_tests() {
+    docker stop "$project-mail" >/dev/null
+    hosting_ran 7 routing::tests -- --ignored --test-threads=1
+    docker start "$project-mail" >/dev/null
+    echo 'PASS PRD 0099 without the platform contracts of PRD 0100: new mail of an organization'"'"'s mailbox taken once with its delivery, old and blocked mail never, a copy and a renumbered mailbox held, limits that lose nothing, nothing without authority and an end within 5 seconds of a withdrawal, claims and outcomes, pause, change, reassignment, removal and retention; no member has the mailbox. No application was called'
+}
+if [ "${FP_TEST_SUITE:-api}" = routing ]; then
+    routing_tests
+    run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-routing
+    run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-routing
+    run_phase answering
+    run_phase routing_http
+    bash "$tests/openapi.sh" "$root/client/openapi-routing.json" openapi_answers.py || { on_failure; exit 1; }
+    exit 0
+fi
+routing_tests
 # The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
 # accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
 docker stop "$project-mail" >/dev/null
@@ -302,7 +321,7 @@ for statement in 'ALTER TABLE hosted_mailbox DROP CONSTRAINT hosted_mailbox_orga
     if echo "$statement;" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role changed the hosting schema: $statement"; exit 1; fi
 done
 [ "$(echo "SELECT count(*) FROM hosted_domain WHERE organization LIKE 'org-hosting-%';" | as_runtime)" -ge 1 ] || { echo 'FAIL the hosting tests left no row where Mail keeps hosting state'; exit 1; }
-echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0023 over the earlier schema; the runtime role can not change the hosting schema'
+echo 'PASS PRD 0093 hosting state against PostgreSQL and the test double: organizations kept apart (E-15), what Mail refuses writes nothing and what the engine refuses is taken back, audit records without content for each operation and no secret or name in an intent (E-17), revocation through the engine, failing closed at every step (E-16), pending never active, a change in force only by the generation acknowledged for it, the engine asked only after the intent is committed, crashes and failed commits replayed by the reconciler, for the changes of an organization and for the values of the server itself (which a refusal of the engine takes back too), a conflict from the engine always a refusal and a repetition answered by the engine that applied the operation, access taken away in force only when the engine says that sessions ended, nothing without an engine (E-1), one writer for a domain that moves, whatever step the process dies at (E-25, E-32: the state machine, with two installations in memory), and migrations 0016 to 0024 over the earlier schema; the runtime role can not change the hosting schema'
 run_phase harness
 run_phase setup
 run_phase increment1

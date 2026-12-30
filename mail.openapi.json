@@ -5095,6 +5095,823 @@
      }
     }
    }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/mailboxes": {
+   "get": {
+    "operationId": "listRoutingMailboxes",
+    "summary": "The mailboxes that belong to the organization (PRD 0099)",
+    "description": "Needs the permission org.fuzzypeanut.mail.routing, which Authorization is asked for on every request. The permission to use Mail is not enough and is not needed. No member of Mail sees these mailboxes among their accounts.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "items"
+         ],
+         "properties": {
+          "items": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/RoutingMailbox"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createRoutingMailbox",
+    "summary": "Test IMAP and SMTP with the password, then store a mailbox of the organization with a sealed credential",
+    "description": "At most 50 for an organization. Mail does not sign in to it until a route of it is active. A failed test answers 422 CONNECTION_TEST_FAILED with its steps; ACCOUNT_EXISTS and CONFLICT are 409.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "description": "displayName, email, provider, optional imap/smtp endpoints, username, password, sentCopy, retentionDays"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RoutingMailbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "put": {
+    "operationId": "updateRoutingMailbox",
+    "summary": "Change a mailbox of the organization",
+    "description": "Other servers or another user name need the password, and a route that is not active (409 ROUTE_ACTIVE). The route is a draft again then and begins anew.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "description": "displayName, email, provider, optional imap/smtp endpoints, username, password, sentCopy, retentionDays"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RoutingMailbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "removeRoutingMailbox",
+    "summary": "Forget a mailbox of the organization, its cache and credential",
+    "description": "409 ROUTE_EXISTS while it has a route. Nothing changes on the mail server.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "deleted"
+         ],
+         "properties": {
+          "deleted": {
+           "const": true
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/mailboxes/test": {
+   "post": {
+    "operationId": "testRoutingMailbox",
+    "summary": "Test a connection without storing it",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "description": "displayName, email, provider, optional imap/smtp endpoints, username, password, sentCopy, retentionDays"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "passed",
+          "steps"
+         ],
+         "properties": {
+          "passed": {
+           "type": "boolean"
+          },
+          "steps": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/routes": {
+   "get": {
+    "operationId": "listRoutes",
+    "summary": "The routes with the number of their deliveries in each state",
+    "description": "Needs the permission org.fuzzypeanut.mail.routing, which Authorization is asked for on every request. The permission to use Mail is not enough and is not needed.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "items"
+         ],
+         "properties": {
+          "items": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Route"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createRoute",
+    "summary": "Prepare a route from a mailbox of the organization to an application",
+    "description": "A draft. Nothing is synchronized or delivered before it is active. A mailbox has one route (409 ROUTE_EXISTS).",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "mailbox",
+         "route"
+        ],
+        "properties": {
+         "mailbox": {
+          "type": "string",
+          "format": "uuid"
+         },
+         "route": {
+          "$ref": "#/components/schemas/RouteChoice"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Route"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "put": {
+    "operationId": "updateRoute",
+    "summary": "Change a route",
+    "description": "Another provider, interfaceMajor or destination makes it a draft without a grant. Messages that wait are held and never go to the new destination by themselves.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RouteChoice"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Route"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "removeRoute",
+    "summary": "Remove a route",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     },
+     {
+      "name": "discard",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false
+      },
+      "description": "Discard the messages that wait or could not be delivered. Without it they keep the route from being removed (409 DELIVERIES_WAITING)."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "deleted"
+         ],
+         "properties": {
+          "deleted": {
+           "const": true
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/routes/pause": {
+   "post": {
+    "operationId": "pauseRoute",
+    "summary": "Stop taking and delivering mail",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Route"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/routes/resume": {
+   "post": {
+    "operationId": "resumeRoute",
+    "summary": "Go on after a pause",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Route"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/deliveries": {
+   "get": {
+    "operationId": "listRouteDeliveries",
+    "summary": "The deliveries of a route, newest first",
+    "description": "No subject, address or content of a message.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "route",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "status",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "enum": [
+        "held",
+        "queued",
+        "sending",
+        "accepted",
+        "failed",
+        "discarded"
+       ]
+      }
+     },
+     {
+      "name": "before",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "description": "next of the page before"
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 100,
+       "default": 50
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "items",
+          "next"
+         ],
+         "properties": {
+          "items": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/RouteDelivery"
+           }
+          },
+          "next": {
+           "anyOf": [
+            {
+             "type": "string",
+             "format": "uuid"
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/deliveries/repeat": {
+   "post": {
+    "operationId": "repeatRouteDelivery",
+    "summary": "Deliver a held or failed message again, with the same delivery ID",
+    "description": "409 DUPLICATE_RISK_UNCONFIRMED when the application may already have the message and confirmDuplicate is not true.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "delivery"
+        ],
+        "properties": {
+         "delivery": {
+          "type": "string",
+          "format": "uuid"
+         },
+         "confirmDuplicate": {
+          "type": "boolean",
+          "default": false
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "delivery"
+         ],
+         "properties": {
+          "delivery": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/deliveries/reassign": {
+   "post": {
+    "operationId": "reassignRouteDelivery",
+    "summary": "Send a message that waits for an earlier destination to the route's present one, as a new delivery",
+    "description": "Answers the new delivery. The earlier one is discarded. 409 DUPLICATE_RISK_UNCONFIRMED as for repeat, also when the message was ever tried at the earlier destination.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "delivery"
+        ],
+        "properties": {
+         "delivery": {
+          "type": "string",
+          "format": "uuid"
+         },
+         "confirmDuplicate": {
+          "type": "boolean",
+          "default": false
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "delivery"
+         ],
+         "properties": {
+          "delivery": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/deliveries/discard": {
+   "post": {
+    "operationId": "discardRouteDelivery",
+    "summary": "Never deliver this message, and remove Mail's own copy of it",
+    "description": "The message in the mailbox stays.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "delivery"
+        ],
+        "properties": {
+         "delivery": {
+          "type": "string",
+          "format": "uuid"
+         },
+         "confirmDuplicate": {
+          "type": "boolean",
+          "default": false
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "delivery"
+         ],
+         "properties": {
+          "delivery": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
   }
  },
  "components": {
@@ -5385,6 +6202,357 @@
       "type": "string",
       "const": "unverified-email",
       "description": "Mail does not authenticate the sender. Consumers must present and treat the response as an unverified email claim."
+     }
+    }
+   },
+   "RoutingMailbox": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "revision",
+     "displayName",
+     "email",
+     "provider",
+     "imap",
+     "smtp",
+     "username",
+     "sentCopy",
+     "status",
+     "statusCode",
+     "lastSyncAt",
+     "retentionDays"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid"
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "displayName": {
+      "type": "string"
+     },
+     "email": {
+      "type": "string"
+     },
+     "provider": {
+      "type": "string"
+     },
+     "imap": {
+      "type": "object"
+     },
+     "smtp": {
+      "type": "object"
+     },
+     "username": {
+      "type": "string"
+     },
+     "sentCopy": {
+      "type": "string"
+     },
+     "status": {
+      "type": "string"
+     },
+     "statusCode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "lastSyncAt": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "retentionDays": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "RouteChoice": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "provider",
+     "interfaceMajor",
+     "destination",
+     "mailboxCopy",
+     "attachments"
+    ],
+    "properties": {
+     "provider": {
+      "type": "string",
+      "description": "Plugin ID of the application"
+     },
+     "interfaceMajor": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "destination": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+      "description": "The application's own ID of the place"
+     },
+     "mailboxCopy": {
+      "type": "boolean",
+      "description": "Whether Mail also keeps the whole mailbox in its cache"
+     },
+     "attachments": {
+      "type": "boolean",
+      "description": "Whether attachments go to the application. They are not scanned."
+     }
+    }
+   },
+   "Route": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "revision",
+     "mailbox",
+     "provider",
+     "interfaceMajor",
+     "destination",
+     "mailboxCopy",
+     "attachments",
+     "state",
+     "blockedCode",
+     "intakeCode",
+     "checkedAt",
+     "lastSuccessAt",
+     "activatedAt"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid"
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "mailbox": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "provider": {
+      "type": "string",
+      "description": "Plugin ID of the application"
+     },
+     "interfaceMajor": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "destination": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+      "description": "The application's own ID of the place"
+     },
+     "mailboxCopy": {
+      "type": "boolean",
+      "description": "Whether Mail also keeps the whole mailbox in its cache"
+     },
+     "attachments": {
+      "type": "boolean",
+      "description": "Whether attachments go to the application. They are not scanned."
+     },
+     "state": {
+      "enum": [
+       "draft",
+       "active",
+       "paused"
+      ]
+     },
+     "blockedCode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Why an active route stands still: the reason of the platform for its grant"
+     },
+     "intakeCode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "QUEUE_FULL or STORAGE_FULL: new mail waits in the mailbox"
+     },
+     "checkedAt": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "lastSuccessAt": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "activatedAt": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "deliveries": {
+      "type": "object",
+      "description": "Number by status. Only in the list.",
+      "additionalProperties": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "RouteDelivery": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "status",
+     "holdCode",
+     "errorCode",
+     "attempts",
+     "nextAttemptAt",
+     "provider",
+     "destination",
+     "reference",
+     "replaces",
+     "size",
+     "contentAvailable",
+     "takenAt",
+     "changedAt"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid"
+     },
+     "status": {
+      "enum": [
+       "held",
+       "queued",
+       "sending",
+       "accepted",
+       "failed",
+       "discarded"
+      ]
+     },
+     "holdCode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "errorCode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "attempts": {
+      "type": "integer"
+     },
+     "nextAttemptAt": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "provider": {
+      "type": "string"
+     },
+     "destination": {
+      "type": "string"
+     },
+     "reference": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "replaces": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "size": {
+      "type": "integer"
+     },
+     "contentAvailable": {
+      "type": "boolean"
+     },
+     "takenAt": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "changedAt": {
+      "type": "string",
+      "format": "date-time"
      }
     }
    }

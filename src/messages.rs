@@ -194,7 +194,7 @@ pub async fn raw(app: &App, who: &Actor, id: Uuid) -> Result<(Located, Raw), Fau
 
 /// The largest message that is fetched in one piece, from a server that sends no readable parts: more would not fit in Mail's
 /// memory.
-const WHOLE: usize = 32 * 1024 * 1024;
+pub const WHOLE: usize = 32 * 1024 * 1024;
 
 /// There is one limit for everything that is asked of the server, because the memory stays reserved meanwhile.
 async fn download(app: &App, account: &accounts::Account, located: &Located, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
@@ -212,7 +212,7 @@ async fn download(app: &App, account: &accounts::Account, located: &Located, siz
 
 /// Fetch a message, a large one in parts, so that it is held only once. The size is the server's, for which the memory is
 /// reserved. Some servers name it a little wrongly; a message that is much larger or smaller than that is refused.
-async fn whole(connection: &mut imap::Connection, uid: u32, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
+pub async fn whole(connection: &mut imap::Connection, uid: u32, size: usize, in_parts: bool) -> Result<Option<Vec<u8>>, Failure> {
     if !in_parts {
         let fetched = imap::fetch(connection, &[uid], "(UID BODY.PEEK[])").await?;
         let raw = fetched.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.body());

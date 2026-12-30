@@ -4,7 +4,8 @@
 set -euo pipefail
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 cd "$(dirname "$0")/.."
-records=${1:?Usage: tests/openapi.sh RECORDED-ANSWERS.json}
-docker run --rm --network bridge -v "$PWD:/mail:ro" -v "$records:/records.json:ro" "$python" sh -ec '
+records=${1:?Usage: tests/openapi.sh RECORDED-ANSWERS.json [openapi_answers.py]}
+check=${2:-openapi_conflicts.py}
+docker run --rm --network bridge -e CHECK="$check" -v "$PWD:/mail:ro" -v "$records:/records.json:ro" "$python" sh -ec '
     pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /mail/tests/manifest-requirements.lock >/dev/null
-    python -B /mail/tests/openapi_conflicts.py /mail/mail.openapi.json /records.json'
+    python -B "/mail/tests/$CHECK" /mail/mail.openapi.json /records.json'

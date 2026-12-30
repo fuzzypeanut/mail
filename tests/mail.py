@@ -66,8 +66,20 @@ def save_state(**values):
 def run(*args):
     return subprocess.check_output(args, cwd=root)
 
-def resource(org):
-    return dict(organizationId=org, owner="org.fuzzypeanut.mail", type="platform.route", id="mailbox", capabilityVersion="1.0.0")
+# PRD 0099: the administrators of routes have a permission and a route of their own.
+ROUTING = "org.fuzzypeanut.mail.routing"
+
+def resource(org, route="mailbox"):
+    return dict(organizationId=org, owner="org.fuzzypeanut.mail", type="platform.route", id=route, capabilityVersion="1.0.0")
+
+def routing_policy(org, members, administrators):
+    """policy() with the permission for routes. An administrator of routes need not be a member of Mail."""
+    granted = policy(org, members)
+    granted["organization"]["allow"].append(ROUTING)
+    for who in administrators:
+        granted["members"].setdefault(who, {"scopes": {"allow": []}})["scopes"]["allow"].append(ROUTING)
+        granted["entitlements"].append(dict(actorId=who, action=ROUTING, effect="allow", resource=resource(org, "routing")))
+    return granted
 
 # The platform's settings permissions (PRD 0066). An application asks Authorization for one of them with the member's
 # route delegation; each is granted separately, on the organization itself.
@@ -114,7 +126,10 @@ def prepare():
                                      for org in ("org-first", "org-second")])
     # Every member has a name, as in Identity. The platform denies background work for an account that Identity does not know.
     write("identity-names.json", {alice_actor: "Alice Example", other_actor: "Olivia Other", **{who: f"Load {n:02d}" for n, who in enumerate(LOAD_ACTORS)}})
-    write("ceiling", {"allow": [action, *SETTINGS.values()]})
+    write("ceiling", {"allow": [action, ROUTING, *SETTINGS.values()]})
+    # Olivia administers routes and does not use Mail; Alice uses Mail and administers none, except in org-second.
+    write("policy-org-first-routing", routing_policy("org-first", [alice_actor], [other_actor]))
+    write("policy-org-second-routing", routing_policy("org-second", [], [alice_actor]))
     # PRD 0067: Alice administers the server (org-first is the installation's administrative organization) and both
     # organizations, and may diagnose; Olivia administers only org-first. The withdrawn policy keeps both as members of Mail.
     write("policy-org-first-settings", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]}))
@@ -186,13 +201,13 @@ def gateway_of(path):
     administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization")) or path.startswith("/accounts/hosted")
     return ADMINISTRATIVE_GATEWAY if administrative or path.startswith("/settings/diagnosis/") else WORKSPACE_GATEWAY
 
-def token(org, who, gateway=WORKSPACE_GATEWAY):
+def token(org, who, gateway=WORKSPACE_GATEWAY, routing=False):
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     # As a Gateway's route delegation: issued by Identity's delegation issuer for that Gateway, for one member and route.
     claims = encoded(json.dumps(dict(iss="fixture-issuer", delegated_by=gateway, aud="fp.authorization", sub=who, scope="authorization:check",
-        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
-        resource_owner="org.fuzzypeanut.mail", resource_type="platform.route", resource_id="mailbox", capability_version="1.0.0")).encode())
+        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=ROUTING if routing else action,
+        resource_owner="org.fuzzypeanut.mail", resource_type="platform.route", resource_id="routing" if routing else "mailbox", capability_version="1.0.0")).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -201,7 +216,7 @@ def token(org, who, gateway=WORKSPACE_GATEWAY):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0, routing=None):  # noqa: PLR0913
     """One request. With repeat, for a read that a phase polls: asked again when its delegation was over on arrival."""
     assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
@@ -213,7 +228,7 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
     fresh = 1 if data and len(data) > 1024 * 1024 else 2
     for _ in range(10):
         asked = int(time.time())
-        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path))}
+        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path), path.startswith("/routing/") if routing is None else routing)}
         if time.time() < asked + fresh:
             break
     if body is not None:
@@ -230,7 +245,7 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
         # that was the reason, so nothing but a read that asked for it is repeated, and only after the refusal of access itself.
         if repeat and answer.status == 403 and 403 not in expected_set and time.time() >= asked + 5 and json.loads(text).get("code") == "ACCESS_DENIED":
             print(f"AGAIN {method} {path}: 403 {time.time() - asked:.1f} s after its delegation was issued, for five seconds at most", file=sys.stderr, flush=True)
-            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1)
+            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1, routing)
         assert answer.status in expected_set, (method, path, answer.status, expected, text[:400], f"{time.time() - asked:.1f} s after its delegation was issued")
         if raw:
             return text
@@ -4843,7 +4858,77 @@ def levels_lookup_unreadable():
     assert ask("someone@fine.test") == {"result": "No blocked sender matches. The member's rules were not checked.", "details": []}
     print("PASS with stored rules that can't be read, the check of a sender answered for a blocked and an unblocked sender alike and refused neither")
 
-phases = dict(answering=answering, harness=harness, levels_lookup_unreadable=levels_lookup_unreadable, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
+def routing_http():
+    """PRD 0099: an administrator connects a mailbox of the organization and prepares its route. Nobody else can, and no
+    member of Mail finds the mailbox. Nothing can be activated before the platform has grants (PRD 0100)."""
+    olivia, records = dict(who=other_actor), []
+    def api(method, path, *args, **kwargs):
+        body, status = globals()["api"](method, path, *args, **kwargs), kwargs.get("expected", 200)
+        if status in (200, 201) and path.startswith("/routing/"):
+            records.append(dict(method=method.lower(), path=path, status=status, body=body))
+        return body
+    version = lambda item: {"If-Match": f'"{item["revision"]}"'}
+    settings = dict(displayName="Support", email="route0@example.test", provider="fixture", username="route0@example.test", password="perf-secret")
+    route = dict(provider="test.fuzzypeanut.receiver", interfaceMajor=1, destination="queue-a", mailboxCopy=False, attachments=True)
+    # Neither the permission for Mail nor a delegation for Mail's own route opens this, and the other way round.
+    assert api("GET", "/routing/mailboxes", expected=403)["code"] == "ACCESS_DENIED"
+    api("POST", "/routing/mailboxes", settings, expected=403)
+    api("GET", "/routing/routes", **olivia, routing=False, expected=403)
+    api("GET", "/accounts", **olivia, expected=403)
+    api("GET", "/accounts", **olivia, routing=True, expected=403)
+
+    assert api("POST", "/routing/mailboxes/test", dict(settings, password="wrong"), **olivia)["passed"] is False
+    assert api("POST", "/routing/mailboxes", dict(settings, password="wrong"), **olivia, expected=422)["code"] == "CONNECTION_TEST_FAILED"
+    assert api("GET", "/routing/mailboxes", **olivia)["items"] == []
+    mailbox = api("POST", "/routing/mailboxes", settings, **olivia, expected=201)
+    assert "perf-secret" not in json.dumps(mailbox) and "access" not in mailbox and "shared" not in mailbox
+    assert api("POST", "/routing/mailboxes", settings, **olivia, expected=409)["code"] == "ACCOUNT_EXISTS"
+    # No member of Mail has it, the administrator of another organization neither.
+    assert all(item["id"] != mailbox["id"] for item in api("GET", "/accounts")["items"])
+    api("POST", "/accounts/sync", {}, params={"id": mailbox["id"]}, expected=404)
+    api("DELETE", "/accounts", params={"id": mailbox["id"]}, headers=version(mailbox), expected=404)
+    second = dict(who=alice_actor, org="org-second")
+    assert api("GET", "/routing/mailboxes", **second)["items"] == []
+    api("PUT", "/routing/mailboxes", settings, params={"id": mailbox["id"]}, headers=version(mailbox), **second, expected=404)
+    api("DELETE", "/routing/mailboxes", params={"id": mailbox["id"]}, headers=version(mailbox), **second, expected=404)
+    api("POST", "/routing/routes", dict(mailbox=mailbox["id"], route=route), **second, expected=404)
+
+    for wrong in (dict(route, provider="org.fuzzypeanut.mail"), dict(route, provider="Not a plugin"), dict(route, destination="a/b"), dict(route, destination=""), dict(route, interfaceMajor=0)):
+        api("POST", "/routing/routes", dict(mailbox=mailbox["id"], route=wrong), **olivia, expected=400)
+    created = api("POST", "/routing/routes", dict(mailbox=mailbox["id"], route=route), **olivia, expected=201)
+    assert created["state"] == "draft" and created["destination"] == "queue-a"
+    assert api("POST", "/routing/routes", dict(mailbox=mailbox["id"], route=route), **olivia, expected=409)["code"] == "ROUTE_EXISTS"
+    where = dict(params={"id": created["id"]}, **olivia)
+    assert api("POST", "/routing/routes/pause", headers=version(created), **where, expected=409)["code"] == "ROUTE_NOT_ACTIVE"
+    assert api("POST", "/routing/routes/resume", headers=version(created), **where, expected=409)["code"] == "ROUTE_NOT_PAUSED"
+    api("PUT", "/routing/routes", dict(route, destination="queue-b"), **where, expected=428)
+    changed = api("PUT", "/routing/routes", dict(route, destination="queue-b"), headers=version(created), **where)
+    assert (changed["destination"], changed["state"], changed["revision"]) == ("queue-b", "draft", created["revision"] + 1)
+    api("PUT", "/routing/routes", route, headers=version(created), **where, expected=412)
+    listed = api("GET", "/routing/routes", **olivia)["items"]
+    assert [(item["id"], item["deliveries"]) for item in listed] == [(created["id"], {})]
+    assert api("GET", "/routing/routes", **second)["items"] == []
+    assert api("GET", "/routing/deliveries", params={"route": created["id"]}, **olivia) == {"items": [], "next": None}
+    api("GET", "/routing/deliveries", params={"route": created["id"], "status": "none"}, **olivia, expected=400)
+    api("POST", "/routing/deliveries/repeat", dict(delivery=str(uuid4())), **olivia, expected=404)
+
+    # Another server needs the password again. The mailbox stays until its route is removed. Mail never signed in for it.
+    elsewhere = {key: value for key, value in dict(settings, provider="relay").items() if key != "password"}
+    of = dict(params={"id": mailbox["id"]}, **olivia)
+    assert api("PUT", "/routing/mailboxes", elsewhere, headers=version(mailbox), **of, expected=400)["code"] == "PASSWORD_REQUIRED"
+    renamed = api("PUT", "/routing/mailboxes", dict({k: v for k, v in settings.items() if k != "password"}, displayName="Help"), headers=version(mailbox), **of)
+    assert (renamed["displayName"], renamed["lastSyncAt"]) == ("Help", None)
+    assert api("DELETE", "/routing/mailboxes", headers=version(renamed), **of, expected=409)["code"] == "ROUTE_EXISTS"
+    time.sleep(7)
+    assert api("GET", "/routing/mailboxes", **olivia)["items"][0]["lastSyncAt"] is None, "a mailbox without an active route was synchronized"
+    api("DELETE", "/routing/routes", headers=version(changed), **where)
+    api("DELETE", "/routing/mailboxes", headers=version(renamed), **of)
+    assert api("GET", "/routing/mailboxes", **olivia)["items"] == []
+    write("openapi-routing.json", records)
+    print("PASS PRD 0099: an administrator of routes connected a mailbox of the organization and prepared, changed and removed its route; a member of Mail, "
+          "another organization and a delegation for another route got nothing; without an active route Mail did not sign in to the mailbox")
+
+phases = dict(routing_http=routing_http, answering=answering, harness=harness, levels_lookup_unreadable=levels_lookup_unreadable, sharing=sharing, automation=automation, productivity=productivity, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, increment1=increment1, persisted=persisted, outage=outage, recovered=recovered,
               groups=groups, groups_unavailable=groups_unavailable, groups_withdrawn=groups_withdrawn,
               ambiguous=ambiguous, scheduling_ambiguous=scheduling_ambiguous, scheduling=scheduling,
               scheduling_cancel=scheduling_cancel, scheduling_failed=scheduling_failed, scheduling_persisted=scheduling_persisted, credentials=credentials,
