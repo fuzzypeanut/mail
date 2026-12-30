@@ -32,7 +32,7 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri(u
     let unknown = || problem(StatusCode::NOT_FOUND, "PART_UNKNOWN");
     let Some(token) = single(&headers, "x-fp-service-call") else { return problem(StatusCode::FORBIDDEN, "CALL_DENIED") };
     let Some(operation) = uri.path_and_query().and_then(|all| all.as_str().strip_prefix(PREFIX)).and_then(|rest| rest.strip_prefix(ROUTE)) else { return unknown() };
-    let caller = match platform::verify(&app, token, "GET", operation, b"").await {
+    let caller = match platform::verify(&app, token, "GET", operation, b"", platform::authorization(&headers)).await {
         Ok(caller) => caller,
         Err(Failed::Refused { .. }) => return problem(StatusCode::FORBIDDEN, "CALL_DENIED"),
         Err(_) => return Fault::into_response(crate::UNAVAILABLE),
@@ -62,6 +62,8 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri(u
         }) }).await?;
         Ok::<_, Fault>(Some(bytes))
     }.await;
+    // Preparing the part can take longer than the answer about the caller may be relied on. The receiver asks again.
+    if std::time::Instant::now() >= caller.until { return Fault::into_response(crate::UNAVAILABLE) }
     match bytes {
         Err(fault) => fault.into_response(),
         Ok(None) => problem(StatusCode::GONE, "PART_REMOVED"),

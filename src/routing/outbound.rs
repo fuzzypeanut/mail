@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 use crate::{Actor, App, Fault, MISSING, PREFIX, Reply, accounts::{Account, COLUMNS}, content, drafts, html, mime::{self, Mailbox}, ok, scheduling, single, storage};
-use super::{NOBODY, administrator, audit, platform::{self, Caller, Failed}};
+use super::{NOBODY, administrator, audit, authority::Sending, platform::{self, Caller, Failed}};
 
 pub const INTERFACE: &str = "org.fuzzypeanut.mail.submission";
 pub const MAJOR: i32 = 1;
@@ -61,7 +61,7 @@ impl From<Fault> for Problem { fn from(_: Fault) -> Problem { NOT_NOW } }
 async fn caller(app: &App, headers: &HeaderMap, method: &str, uri: &axum::http::Uri, body: &[u8]) -> Answer<(Caller, Account)> {
     let token = single(headers, "x-fp-service-call").ok_or(DENIED)?;
     let operation = uri.path_and_query().and_then(|all| all.as_str().strip_prefix(PREFIX)).and_then(|rest| rest.strip_prefix(ROUTE)).ok_or(DENIED)?;
-    let caller = platform::verify(app, token, method, operation, body).await.map_err(|failed| if matches!(failed, Failed::Refused { .. }) { DENIED } else { NOT_NOW })?;
+    let caller = platform::verify(app, token, method, operation, body, platform::authorization(headers)).await.map_err(|failed| if matches!(failed, Failed::Refused { .. }) { DENIED } else { NOT_NOW })?;
     if (caller.interface.as_str(), caller.major, caller.direction.as_str()) != (INTERFACE, MAJOR, "call") { return Err(DENIED) }
     let account: Option<Account> = match Uuid::parse_str(&caller.destination) {
         Ok(id) if id.to_string() == caller.destination => sqlx::query_as(&format!("SELECT {COLUMNS} FROM account WHERE organization=$1 AND id=$2 AND owner='organization' AND applications"))
@@ -71,6 +71,13 @@ async fn caller(app: &App, headers: &HeaderMap, method: &str, uri: &axum::http::
     let account = account.ok_or(GONE)?;
     renewed(&app.db, &caller, account.id).await?;
     Ok((caller, account))
+}
+
+/// Directly before a lasting effect. Preparing it can take longer than the answer about the caller may be relied on.
+async fn still(app: &App, caller: &Caller, account: Uuid) -> Answer<()> {
+    if std::time::Instant::now() < caller.until { return Ok(()) }
+    let sending = Sending { organization: caller.organization.clone(), application: caller.plugin.clone(), grant_id: caller.grant.clone(), account_id: account };
+    if sending.allowed(app).await { Ok(()) } else { Err(NOT_NOW) }
 }
 
 /// The application has a grant for this address. If messages of it wait because the grant they were given with has ended, they
@@ -178,6 +185,7 @@ pub async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri
         sqlx::query("UPDATE application_attachment SET data=data||$2, received=received+$3 WHERE id=$1").bind(row).bind(&bytes[..]).bind(length as i32).execute(&mut *tx).await?;
         received + length
     };
+    still(&app, &caller, account.id).await?;
     tx.commit().await?;
     Ok(Json(json!({"received": received, "size": size})).into_response())
 }
@@ -364,6 +372,7 @@ pub async fn submit(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri
     sqlx::query("INSERT INTO application_message (organization,application,operation_id,account_id,submission_id,request_digest,recipients) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(&caller.organization).bind(&caller.plugin).bind(message.operation_id).bind(account.id).bind(id).bind(&digest).bind(recipients.len() as i32).execute(&mut *tx).await?;
     audit(&mut *tx, &caller.organization, "application.submit", id, if scheduled { "scheduled" } else { "queued" }).await?;
+    still(&app, &caller, account.id).await?;
     tx.commit().await?;
     app.wake.notify_waiters();
     repeated(&app.db, &caller, account.id, message.operation_id, true).await
@@ -396,6 +405,7 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri
     let submission: Uuid = row.get("id");
     sqlx::query("UPDATE submission SET status='cancelled', raw=NULL, copy=NULL, claim=NULL, lease_until=NULL, ungranted_since=NULL, updated_at=clock_timestamp() WHERE id=$1").bind(submission).execute(&mut *tx).await?;
     audit(&mut *tx, &caller.organization, "application.cancel", submission, "success").await?;
+    still(&app, &caller, account.id).await?;
     tx.commit().await?;
     repeated(&app.db, &caller, account.id, id, true).await
 }
@@ -427,6 +437,7 @@ pub async fn resubmit(State(app): State<Arc<App>>, headers: HeaderMap, OriginalU
         grant_id=$2, ungranted_since=NULL, {} WHERE id=$1", crate::send::RECONCILE_RESET)).bind(submission).bind(&caller.grant).execute(&mut *tx).await?;
     sqlx::query("UPDATE application_message SET created_at=clock_timestamp() WHERE submission_id=$1").bind(submission).execute(&mut *tx).await?;
     audit(&mut *tx, &caller.organization, "application.resubmit", submission, &status).await?;
+    still(&app, &caller, account.id).await?;
     tx.commit().await?;
     app.wake.notify_waiters();
     repeated(&app.db, &caller, account.id, id, true).await

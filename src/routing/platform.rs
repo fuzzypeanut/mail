@@ -5,7 +5,7 @@
 //! answer, nobody is called and no caller is accepted. Tests give the answers themselves; `cfg(test)` keeps that out of the
 //! program.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 use crate::App;
 use super::authority::Refused;
 
@@ -41,7 +41,14 @@ pub struct Answer { pub status: u16, pub body: Vec<u8> }
 
 /// Who calls Mail with a grant, as the platform verified it.
 #[derive(Clone, Debug)]
-pub struct Caller { pub organization: String, pub plugin: String, pub interface: String, pub major: i32, pub grant: String, pub destination: String, pub direction: String }
+pub struct Caller { pub organization: String, pub plugin: String, pub interface: String, pub major: i32, pub grant: String, pub destination: String, pub direction: String,
+    /// How long this may be relied on. After that a lasting effect needs another question.
+    pub until: Instant }
+
+/// The Authorization header for `verify`. Two of them are not none.
+pub fn authorization(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers.contains_key(axum::http::header::AUTHORIZATION).then(|| crate::single(headers, "authorization").unwrap_or_default())
+}
 
 /// The state of up to 100 grants of Mail. None without an answer. The organization only tells the tests apart: the platform
 /// takes it from Mail's key.
@@ -54,9 +61,10 @@ pub async fn call(_app: &App, _organization: &str, _grant: &str, _method: &str, 
     Err(Failed::Retry { after: None })
 }
 
-/// Who sent this request to Mail. Before anything is read. The token works once.
+/// Who sent this request to Mail. Before anything is read. The token works once. `authorization` is the header of that name: a
+/// call with a grant has none.
 #[cfg(not(test))]
-pub async fn verify(_app: &App, _token: &str, _method: &str, _operation: &str, _body: &[u8]) -> Result<Caller, Failed> {
+pub async fn verify(_app: &App, _token: &str, _method: &str, _operation: &str, _body: &[u8], _authorization: Option<&str>) -> Result<Caller, Failed> {
     Err(Failed::Retry { after: None })
 }
 
@@ -93,9 +101,11 @@ pub mod given {
         tokio::task::spawn_blocking(move || receiver(&operation, &body)).await.unwrap()
     }
 
-    pub async fn verify(_app: &App, token: &str, method: &str, operation: &str, _body: &[u8]) -> Result<Caller, Failed> {
+    pub async fn verify(_app: &App, token: &str, method: &str, operation: &str, _body: &[u8], authorization: Option<&str>) -> Result<Caller, Failed> {
         let refused = Failed::Refused { code: "CALL_DENIED".into() };
-        let (m, o, caller) = CALLERS.lock().unwrap().remove(token).ok_or(refused.clone())?;
+        let (m, o, mut caller) = CALLERS.lock().unwrap().remove(token).ok_or(refused.clone())?;
+        if authorization.is_some() { return Err(refused) }
+        caller.until = Instant::now() + std::time::Duration::from_secs(4);
         if (m.as_str(), o.as_str()) == (method, operation) { Ok(caller) } else { Err(refused) }
     }
 }
