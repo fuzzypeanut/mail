@@ -293,6 +293,11 @@ reading_parts() {
         --root-user-action=ignore --no-cache-dir --require-hashes --target /packages -r /tests/manifest-requirements.lock
     run_authority install-policy mail-test org-routing 0 /fixture/policy-org-routing
     docker stop "$project-mail" >/dev/null
+    # The routes that src/routing/tests.rs left have grants like "grant-1". The platform's SDK does not ask about these, nor
+    # about the grants asked about with them. Mail itself takes only UUIDs.
+    as_owner >/dev/null <<'SQL'
+UPDATE mail_route SET state='paused' WHERE state='active';
+SQL
     start_mail parts --network-alias client -v "$root/client/application-services.json:/run/fp/workload/application.json:ro"
     docker run --rm --network "$network" --network-alias services --user 999:999 -v "$root/client:/fixture" -v "$root/mailserver:/mailserver:ro" \
         -v "$tests:/tests:ro" -v "$platform/contracts/services:/services:ro" -v "$root/packages:/packages:ro" \
