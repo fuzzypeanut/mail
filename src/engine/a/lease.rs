@@ -29,6 +29,8 @@ pub const RENEW_EVERY: Duration = Duration::from_secs(1);
 /// from the start of the connection, so a slow answer costs nothing. A slow request does: renewals to one agent
 /// follow each other, so one that reaches the agent d after its connection must have max(RENEW_EVERY, d) + d below
 /// `wire::LEASE_MS`, about 1.4 seconds; held back longer every time, the program is stopped and started again.
+/// A handshake that takes more than a second each time still counts: another connection is started beside it, not in
+/// its place (`revision::made`).
 pub const RENEW_WITHIN: Duration = Duration::from_secs(2);
 
 /// What Mail last learned about one program's lease.

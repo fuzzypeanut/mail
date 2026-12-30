@@ -14,6 +14,7 @@
 
 use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures::{StreamExt, stream::FuturesUnordered};
 use rustls::{ClientConfig, RootCertStore, pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject}};
 use serde::Deserialize;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
@@ -60,7 +61,56 @@ pub trait StandIn: Send + Sync {
     fn ask(&self, program: Program, request: &Request, still: Option<&(dyn Fn() -> bool + Sync)>) -> Option<Answer>;
 }
 
+/// How long Mail waits for a connection to an agent to stand, the handshake included, before it starts another one
+/// beside it: after the first, and after the second. There is no fourth.
+const STANDS_WITHIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+/// How one attempt to connect ended.
+enum Attempt<T> {
+    Stands(T),
+    /// The network has no way to the address it was sent to. Another connection can be sent elsewhere (`made`).
+    Lost,
+    Failed,
+}
+
+/// The first connection that stands, of up to three that `make` starts one after another: the next one when the last
+/// one does not stand in time (`STANDS_WITHIN`), or at once when one was lost. The ones before go on, so a host whose
+/// handshakes are slow each time is still reached; the others are dropped unused. None when all that were started have
+/// ended without one. On Kubernetes a renewal sent to a pod that was just killed stays in the node's connection table
+/// for two minutes, with that pod's address, and a later connection from the same port of Mail's is sent there too
+/// (issue 111). Another connection normally has another port. Nothing is sent before a connection stands, and then on
+/// that one only, so nothing is asked twice.
+async fn made<T, F: Future<Output = Attempt<T>>>(make: impl Fn() -> F) -> Option<T> {
+    let mut making = FuturesUnordered::new();
+    making.push(make());
+    for within in STANDS_WITHIN {
+        let another = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(another, making.next()).await {
+                Ok(Some(Attempt::Stands(made))) => return Some(made),
+                Ok(Some(Attempt::Failed)) => {}
+                Ok(None) => return None,
+                Ok(Some(Attempt::Lost)) | Err(_) => break,
+            }
+        }
+        making.push(make());
+    }
+    while let Some(ended) = making.next().await { if let Attempt::Stands(made) = ended { return Some(made) } }
+    None
+}
+
 impl Link {
+    /// A connection to one agent, whose certificate was checked. Nothing is sent on it yet.
+    async fn connected(&self, program: Program) -> Attempt<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = match TcpStream::connect((self.host(program), wire::PORT)).await {
+            Ok(tcp) => tcp,
+            Err(error) if error.kind() == std::io::ErrorKind::HostUnreachable => return Attempt::Lost,
+            Err(_) => return Attempt::Failed,
+        };
+        let Ok(name) = ServerName::try_from(wire::agent_name(program.directory())) else { return Attempt::Failed };
+        TlsConnector::from(self.control.clone()).connect(name, tcp).await.map_or(Attempt::Failed, Attempt::Stands)
+    }
+
     fn host(&self, program: Program) -> &str { match program { Program::Postfix => &self.transport, Program::Dovecot => &self.store, Program::Rspamd => &self.filter } }
 
     /// One request to one agent. None: the agent was not reached, what came back is not an answer of that agent, or
@@ -70,9 +120,7 @@ impl Link {
         #[cfg(test)]
         if let Some(agents) = &self.stand_in { return agents.ask(program, request, still).filter(|answer| answer.state.protocol == wire::PROTOCOL && answer.state.program == program.directory()) }
         let exchange = async {
-            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
-            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
-            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            let mut stream = made(|| self.connected(program)).await?;
             if !still.is_none_or(|still| still()) { return None }
             stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
             stream.flush().await.ok()?;
@@ -92,9 +140,7 @@ impl Link {
     /// answer that is no refusal.
     async fn converse(&self, program: Program, request: &Request) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
         let begun = async {
-            let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
-            let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
-            let mut stream = TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()?;
+            let mut stream = made(|| self.connected(program)).await?;
             stream.write_all(&wire::frame(&serde_json::to_vec(request).ok()?)?).await.ok()?;
             stream.flush().await.ok()?;
             let mut length = [0; 4];
@@ -436,6 +482,45 @@ mod tests {
         State { protocol: wire::PROTOCOL, program: "dovecot".into(), running, loaded: loaded.map(named), current: current.map(named), intact, staged: Vec::new(), reads: 1, leased: running, lapses: 0, fence: 0 }
     }
     fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, ..Answer::of(state) } }
+
+    /// Issue 111: another connection is started beside one that does not stand, and at once after one that was lost; the
+    /// first that stands is used. A definite failure is not tried again, but does not end the wait for one that is
+    /// still being made.
+    #[tokio::test]
+    async fn another_connection_is_started_beside_one_that_does_not_stand_and_a_failure_is_an_answer() {
+        /// Each connection by its number: when it ends, in milliseconds, and how. None: never.
+        async fn run(connections: [Option<(u64, Attempt<()>)>; 3]) -> (Option<usize>, usize, Duration) {
+            let left = std::sync::Mutex::new(connections.into_iter().enumerate());
+            let began = std::time::Instant::now();
+            let made = made(|| {
+                let (number, connection) = left.lock().expect("the connections").next().expect("a fourth connection was started");
+                async move {
+                    let Some((after, how)) = connection else { return std::future::pending().await };
+                    tokio::time::sleep(Duration::from_millis(after)).await;
+                    match how { Attempt::Stands(()) => Attempt::Stands(number + 1), Attempt::Lost => Attempt::Lost, Attempt::Failed => Attempt::Failed }
+                }
+            }).await;
+            (made, 3 - left.into_inner().expect("the connections").count(), began.elapsed())
+        }
+        let stands = |after| Some((after, Attempt::Stands(())));
+        let (lost, failed) = (|after| Some((after, Attempt::Lost)), |after| Some((after, Attempt::Failed)));
+        let (silent, slow, refused, late, both, third, unreachable, gone) = tokio::join!(
+            run([None, stands(50), None]), run([stands(1_200), stands(1_200), stands(1_200)]), run([failed(0), None, None]),
+            run([failed(1_200), stands(500), None]), run([failed(1_200), failed(500), None]), run([None, None, stands(2_500)]),
+            run([lost(300), lost(300), stands(50)]), run([lost(10), lost(10), lost(10)]));
+        let in_time = super::super::lease::RENEW_WITHIN;
+        assert_eq!((silent.0, silent.1), (Some(2), 2));
+        assert!(silent.2 < in_time, "a renewal had no time left after a connection without an answer");
+        assert_eq!((slow.0, slow.1), (Some(1), 2), "a handshake that is slow each time");
+        assert!(slow.2 < in_time, "a renewal had no time left after a slow handshake");
+        assert_eq!((refused.0, refused.1), (None, 1), "a definite failure was asked again");
+        assert_eq!((late.0, late.1), (Some(2), 2), "a late failure ended the wait for the other connection");
+        assert_eq!((both.0, both.1), (None, 2));
+        assert_eq!((third.0, third.1), (Some(3), 3));
+        assert_eq!((unreachable.0, unreachable.1), (Some(3), 3), "a lost connection was taken for an answer");
+        assert!(unreachable.2 < Duration::from_secs(1), "a lost connection was not followed by another at once");
+        assert_eq!((gone.0, gone.1), (None, 3));
+    }
 
     /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
     #[test]
