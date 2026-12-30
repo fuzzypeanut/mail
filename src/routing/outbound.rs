@@ -167,7 +167,8 @@ pub async fn remove(db: &PgPool, who: &Actor, application: &str) -> Result<u64, 
     waits(&mut tx, &who.organization, application).await?;
     let discarded = sqlx::query(&format!("UPDATE submission SET raw=NULL, copy=NULL WHERE organization=$1 AND actor=$2 AND application=$3 AND {GIVEN_UP}"))
         .bind(&who.organization).bind(NOBODY).bind(application).execute(&mut *tx).await?.rows_affected();
-    crate::audit(&mut *tx, who, "application.discard", None, "success").await?;
+    // Only an application that has messages is named: nothing else comes from the request into the audit.
+    crate::audit(&mut *tx, who, "application.discard", None, &if discarded > 0 { format!("success {application}") } else { "nothing".into() }).await?;
     tx.commit().await?;
     Ok(discarded)
 }

@@ -59,6 +59,13 @@ pub fn compare(grant: &Grant, provider: &str, major: i32, destination: &str) -> 
         && ["call", "return"].iter().all(|direction| t.directions.iter().any(|d| d == direction)))
 }
 
+/// Whether the grant of a receiver that called some time ago is valid now. Without an answer it is not.
+pub async fn still(app: &App, caller: &platform::Caller) -> bool {
+    let grant = (caller.organization.clone(), caller.grant.clone());
+    let states = tokio::time::timeout(QUESTION, platform::states(app, std::slice::from_ref(&grant))).await.ok().flatten().unwrap_or_default();
+    states.get(&grant).is_some_and(|state| compare(state, &caller.plugin, caller.major, &caller.destination) == Answer::Valid)
+}
+
 fn judge(grant: &Grant, fits: impl Fn(&Target) -> bool) -> Answer {
     let fits = grant.target.as_ref().map(fits);
     match (grant.refused, fits) {

@@ -691,7 +691,7 @@ async fn a_receiver_reads_only_what_it_was_sent() {
     assert!(office.synchronize().await);
     let id = office.deliveries().await.pop().unwrap().0;
     let caller = |organization: &str, grant: &str, direction: &str, destination: &str| platform::Caller { organization: organization.into(), plugin: "test.fuzzypeanut.receiver".into(),
-        interface: platform::RECEIVER.into(), major: 1, grant: grant.into(), destination: destination.into(), direction: direction.into(), until: Instant::now() };
+        interface: platform::RECEIVER.into(), major: 1, grant: grant.into(), destination: destination.into(), direction: direction.into(), until: Instant::now() + Duration::from_secs(60) };
     let own = caller(&office.who.organization, "grant-1", "return", "queue-a");
     let read = |who: Option<platform::Caller>, part: &str, query: &str| {
         let (app, path) = (office.app.clone(), format!("/deliveries/{id}/parts/{part}?{query}"));
@@ -723,6 +723,12 @@ async fn a_receiver_reads_only_what_it_was_sent() {
     for (part, query, status) in [("a1", all, StatusCode::NOT_FOUND), ("html", all, StatusCode::NOT_FOUND), ("a0", "offset=3&length=1", StatusCode::RANGE_NOT_SATISFIABLE), ("a0", "offset=0", StatusCode::RANGE_NOT_SATISFIABLE)] {
         assert_eq!(read(Some(own.clone()), part, query).await.0, status, "{part} {query}");
     }
+    // If the answer about the caller is too old by then, the grant is asked for again.
+    let old = platform::Caller { until: Instant::now(), ..own.clone() };
+    assert_eq!(read(Some(old.clone()), "a0", all).await.0, StatusCode::OK);
+    says(&office, "grant-1", Answer::No(Refused::Withdrawn));
+    assert_eq!(read(Some(old), "a0", all).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    says(&office, "grant-1", Answer::Valid);
     // Another organization, grant, direction, destination, interface or application, and a caller that the platform does not know.
     let organization = &office.who.organization;
     for who in [caller("org-elsewhere", "grant-1", "return", "queue-a"), caller(organization, "grant-2", "return", "queue-a"), caller(organization, "grant-1", "return", "queue-b"),
@@ -784,7 +790,7 @@ impl Office {
 
     fn caller(&self, grant: &str) -> platform::Caller {
         platform::Caller { organization: self.who.organization.clone(), plugin: APPLICATION.into(), interface: super::outbound::INTERFACE.into(), major: 1, grant: grant.into(),
-            destination: self.account.to_string(), direction: "call".into(), until: Instant::now() }
+            destination: self.account.to_string(), direction: "call".into(), until: Instant::now() + Duration::from_secs(60) }
     }
 
     /// One call of the application, through Mail's own routes.
@@ -1020,6 +1026,15 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     office.open(true).await;
     assert_eq!(office.sent("send-2", &closed).await["code"], "SEND_NOT_PERMITTED");
     assert_eq!(count().await, 2);
+
+    // An answer about the caller that is too old by the time something is stored is asked for again.
+    let old = |grant: &str| platform::Caller { until: Instant::now(), ..office.caller(grant) };
+    let (late_yes, late_no) = (outgoing(&subject), outgoing(&subject));
+    sends(&office, "send-3", Some(Refused::Withdrawn));
+    assert_eq!(office.calls(Some(old("send-2")), "POST", "/messages", serde_json::to_vec(&late_yes).unwrap()).await.0, 200);
+    assert_eq!(office.calls(Some(old("send-3")), "POST", "/messages", serde_json::to_vec(&late_no).unwrap()).await.0, 503);
+    assert_eq!(office.calls(own(), "GET", path(&late_no, "").trim_end_matches('/'), vec![]).await.1["code"], "OPERATION_UNKNOWN");
+    assert_eq!(office.calls(own(), "POST", &path(&late_yes, "cancel"), vec![]).await.0, 200);
 
     // Each application has its own share of the space. One that failed is given up by the application or by an administrator.
     let (mut kept, mut failed) = (outgoing(&subject), outgoing(&subject));

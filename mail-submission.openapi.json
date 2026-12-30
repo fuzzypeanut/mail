@@ -298,7 +298,7 @@
       }
      },
      "503": {
-      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds. STORAGE_FULL: the content of this application's messages takes all the space that it may use. That of waiting messages counts, and that of failed and unknown ones for 90 days. Cancel some, or send them again. An administrator can remove the content of failed ones in Mail.",
+      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds. STORAGE_FULL: the content of this application's messages takes all the space that it may use. That of waiting messages counts, and that of failed and unknown ones for 90 days. Cancel some, or send them again. An administrator can remove the content of failed ones in Mail, and of unknown ones, which the application cannot cancel.",
       "content": {
        "application/json": {
         "schema": {

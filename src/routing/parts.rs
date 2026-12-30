@@ -8,7 +8,7 @@ use axum::{body::Body, extract::{OriginalUri, Path, State}, http::{HeaderMap, St
 use serde_json::json;
 use uuid::Uuid;
 use crate::{App, Fault, PREFIX, content, html, single};
-use super::{envelope, platform::{self, Failed, MAJOR, RECEIVER}};
+use super::{authority, envelope, platform::{self, Failed, MAJOR, RECEIVER}};
 
 /// The route that Mail's manifest names for return operations.
 pub const ROUTE: &str = "/receiver";
@@ -62,8 +62,8 @@ pub async fn read(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri(u
         }) }).await?;
         Ok::<_, Fault>(Some(bytes))
     }.await;
-    // Preparing the part can take longer than the answer about the caller may be relied on. The receiver asks again.
-    if std::time::Instant::now() >= caller.until { return Fault::into_response(crate::UNAVAILABLE) }
+    // Preparing the part can take longer than the answer about the caller may be relied on.
+    if std::time::Instant::now() >= caller.until && !authority::still(&app, &caller).await { return Fault::into_response(crate::UNAVAILABLE) }
     match bytes {
         Err(fault) => fault.into_response(),
         Ok(None) => problem(StatusCode::GONE, "PART_REMOVED"),

@@ -152,9 +152,8 @@ pub mod given {
 
     pub async fn verify(_app: &App, token: &str, method: &str, operation: &str, _body: &[u8], authorization: Option<&str>) -> Result<Caller, Failed> {
         let refused = Failed::Refused { code: "CALL_DENIED".into() };
-        let (m, o, mut caller) = CALLERS.lock().unwrap().remove(token).ok_or(refused.clone())?;
+        let (m, o, caller) = CALLERS.lock().unwrap().remove(token).ok_or(refused.clone())?;
         if authorization.is_some() { return Err(refused) }
-        caller.until = Instant::now() + std::time::Duration::from_secs(4);
         if (m.as_str(), o.as_str()) == (method, operation) { Ok(caller) } else { Err(refused) }
     }
 }
