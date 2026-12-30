@@ -49,6 +49,10 @@ fn span(tag: &str, name: &str, most: usize) -> usize {
 }
 
 fn table(out: &mut String, html: &str) {
+    // The caption, and whatever else stands before the first row.
+    let inner = &html[after_tag(html)..];
+    let before = mail_parser::html_to_text(&inner[..inner.find("<tr").unwrap_or(inner.len())]);
+    if !before.trim().is_empty() { out.push_str(before.trim()); out.push('\n') }
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut heading = false;
     // For each column, how many more rows a cell from above takes.
@@ -85,7 +89,9 @@ fn table(out: &mut String, html: &str) {
     }
     heading &= rows.first().is_some_and(|row| !row.is_empty());
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..columns).map(|n| rows.iter().filter_map(|row| row.get(n)).map(|cell| cell.chars().count()).max().unwrap_or(0)).collect();
+    // Once through the cells that exist: rows times columns could be far more.
+    let mut widths = vec![0; columns];
+    for row in &rows { for (width, cell) in widths.iter_mut().zip(row) { *width = cell.chars().count().max(*width) } }
     let aligned = widths.iter().sum::<usize>() + 3 * columns.saturating_sub(1) <= WIDTH;
     for (index, row) in rows.iter().enumerate().filter(|(_, row)| !row.is_empty()) {
         let line: Vec<String> = row.iter().zip(&widths).map(|(cell, width)| if aligned { format!("{cell:width$}") } else { cell.clone() }).collect();
@@ -107,6 +113,7 @@ mod tests {
         let html = "<p>Costs:</p><table style=\"border-collapse:collapse\"><tbody><tr><th scope=\"col\" style=\"a\">Item</th><th scope=\"col\">2026</th></tr>\
             <tr><td>Paper &amp; ink</td><td style=\"text-align:right\">1<br>200</td></tr><tr><td></td><td></td></tr></tbody></table><p>Regards</p>";
         assert_eq!(text(html), "Costs:\nItem        | 2026\n------------|------\nPaper & ink | 1 200\nRegards\n");
+        assert_eq!(text("<p>a</p><table><caption>Costs &amp; more</caption><colgroup><col></colgroup><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"), "a\nCosts & more\n1 | 2\n");
         assert_eq!(text("<p>No table</p>"), mail_parser::html_to_text("<p>No table</p>"));
     }
 
@@ -131,7 +138,8 @@ mod tests {
         let spans = "<td colspan=\"4000000000\" rowspan=\"4000000000\">x</td>";
         for html in [format!("<table><tbody><tr>{}</tr>{}</tbody></table>", spans.repeat(20_000), "<tr><td>y</td></tr>".repeat(20_000)),
             format!("<table><tbody>{}</tbody></table>", format!("<tr>{spans}</tr>").repeat(25_000)), "<table>".repeat(200_000), "<table><tr><td".repeat(100_000),
-            format!("<table><tbody><tr>{}</tr></tbody></table>", "<td>a</td>".repeat(50_000)), "</table><td>".repeat(100_000)] {
+            format!("<table><tbody><tr>{}</tr></tbody></table>", "<td>a</td>".repeat(50_000)), "</table><td>".repeat(100_000),
+            format!("<table><tbody><tr>{}</tr>{}</tbody></table>", "<td>a</td>".repeat(50_000), "<tr></tr>".repeat(50_000))] {
             assert!(text(&html).len() < 32 * 1024 * 1024);
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());

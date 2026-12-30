@@ -997,6 +997,19 @@ try {
     assert.deepEqual([await toggle.getAttribute('aria-pressed'), await headers()], ['false', ['Paper row', 'Ink row']])
     await tools.getByRole('button', {name: 'Delete table'}).press('Enter')
     assert.equal(await surface.locator('table').count(), 0)
+    // Merged cells over a hidden row or column get shorter, and every value stays below its heading.
+    const spans = () => surface.locator('table').evaluate(table => [...table.rows].map(row => [...row.cells].map(cell => [cell.innerText.trim(), cell.colSpan, cell.rowSpan].join(' '))))
+    for (const [html, expected] of [
+      ['<tr><td rowspan="2">North</td><td>Jan</td><td>1</td></tr><tr style="display:none"><td>Feb</td><td>2</td></tr><tr><td>South</td><td>Jan</td><td>3</td></tr>',
+        [['North 1 1', 'Jan 1 1', '1 1 1'], ['South 1 1', 'Jan 1 1', '3 1 1']]],
+      ['<tr><td colspan="3">2025</td><td>2026</td></tr><tr><td>a</td><td style="display:none">b</td><td>c</td><td>d</td></tr>',
+        [['2025 2 1', '2026 1 1'], ['a 1 1', 'c 1 1', 'd 1 1']]],
+      ['<tr style="display:none"><td rowspan="2">Both</td><td>x</td></tr><tr><td>y</td></tr><tr><td>u</td><td>v</td></tr>', [['Both 1 1', 'y 1 1'], ['u 1 1', 'v 1 1']]]]) {
+      await paste(`<table>${html}</table>`, 'x')
+      assert.deepEqual(await spans(), expected)
+      await surface.locator('td').first().click()
+      await tools.getByRole('button', {name: 'Delete table'}).press('Enter')
+    }
     await compose.getByRole('button', {name: 'Discard draft'}).click()
     await compose.getByRole('button', {name: 'Discard', exact: true}).click()
     await compose.waitFor({state: 'detached'})

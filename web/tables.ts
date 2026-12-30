@@ -8,7 +8,7 @@ import {CellSelection, deleteTable, goToNextCell, isInTable, selectedRect, table
 
 export const ROWS = 200
 export const COLUMNS = 50
-/** For the tables of a received message, which often lay out a whole page. */
+/** For the tables of a received message, which often lay out a whole page: rows of one table, and cells of all together. */
 const QUOTED_ROWS = 2000
 const QUOTED_CELLS = 20_000
 /** A cell can not span more, so that no table takes more memory than its text suggests. */
@@ -168,38 +168,88 @@ function unwrap(table: HTMLTableElement) {
   table.replaceWith(block)
 }
 
-/** Gives every cell its place, takes out the columns in which no cell starts, cuts spans at the edge and fills short rows. */
-function measure(table: HTMLTableElement): {rows: number; columns: number} {
-  const rows = [...table.rows]
+type Place = {cell: HTMLTableCellElement; row: number; column: number; width: number; height: number}
+/** The place of every cell, as the browser would lay it out. */
+function places(rows: HTMLTableRowElement[]): Place[] {
   const taken: number[] = []
-  const placed: {cell: HTMLTableCellElement; start: number; width: number}[] = []
-  const starts = new Set<number>()
-  rows.forEach((row, y) => {
-    let x = 0
-    for (const cell of row.cells) {
-      while (taken[x] > y) x++
-      const [width, height] = [span(cell, 'colspan'), Math.min(span(cell, 'rowspan'), rows.length - y)]
-      for (let n = x; n < x + width; n++) taken[n] = y + height
-      cell.rowSpan = height
-      placed.push({cell, start: x, width})
-      starts.add(x)
-      x += width
+  const placed: Place[] = []
+  rows.forEach((element, row) => {
+    let column = 0
+    for (const cell of element.cells) {
+      while (taken[column] > row) column++
+      const [width, height] = [span(cell, 'colspan'), Math.min(span(cell, 'rowspan'), rows.length - row)]
+      for (let n = column; n < column + width; n++) taken[n] = row + height
+      placed.push({cell, row, column, width, height})
+      column += width
     }
   })
-  const order = [...starts].sort((a, b) => a - b)
+  return placed
+}
+
+/** Takes out the columns in which no cell starts, cuts spans at the edge and fills short rows, unless that makes more than `most` cells. */
+function measure(table: HTMLTableElement, most: number): {rows: number; columns: number} {
+  const rows = [...table.rows]
+  const placed = places(rows)
+  const order = [...new Set(placed.map(place => place.column))].sort((a, b) => a - b)
   const index = new Map(order.map((start, n) => [start, n]))
-  for (const {cell, start, width} of placed) {
-    let next = index.get(start)! + 1
-    while (next < order.length && order[next] < start + width) next++
-    cell.colSpan = next - index.get(start)!
+  for (const {cell, column, width, height} of placed) {
+    let next = index.get(column)! + 1
+    while (next < order.length && order[next] < column + width) next++
+    cell.colSpan = next - index.get(column)!
+    cell.rowSpan = height
   }
   // Cells that are missing go to the end of their row, as every program shows it. The editor could put them first.
-  if (rows.length * order.length <= QUOTED_CELLS) {
+  if (rows.length * order.length <= most) {
     const used = rows.map(() => 0)
     rows.forEach((row, y) => { for (const cell of row.cells) for (let n = y; n < y + cell.rowSpan; n++) used[n] += cell.colSpan })
     rows.forEach((row, y) => { for (let n = used[y]; n < order.length; n++) row.append(row.ownerDocument.createElement('td')) })
   }
   return {rows: rows.length, columns: order.length}
+}
+
+const hidden = (element: Element) => element.hasAttribute('hidden') || /display\s*:\s*none/i.test(styleOf(element))
+
+/** Rows and columns that are hidden in a spreadsheet are on the clipboard too, and nobody would expect them in the message. Cells
+ * that span them get shorter, so that every value stays in its row and column. A merged cell whose first row is hidden is still
+ * seen in the spreadsheet, so it goes to the first row that is left. */
+function dropHidden(table: HTMLTableElement) {
+  const rows = [...table.rows]
+  const placed = places(rows)
+  const gone = rows.map(hidden)
+  const columns = new Map<number, boolean>()
+  for (const {cell, row, column, width} of placed) {
+    if (!gone[row] && width === 1) columns.set(column, (columns.get(column) ?? true) && hidden(cell))
+  }
+  let at = 0
+  for (const element of table.querySelectorAll('col')) {
+    const wide = span(element, 'span')
+    if (hidden(element)) for (let n = at; n < at + wide; n++) columns.set(n, true)
+    at += wide
+  }
+  if (!gone.includes(true) && ![...columns.values()].includes(true) && !placed.some(({cell}) => hidden(cell))) return
+  // How many rows and columns before each one stay.
+  const above = [0]
+  for (const row of gone) above.push(above[above.length - 1] + (row ? 0 : 1))
+  const left = [0]
+  const end = placed.reduce((most, {column, width}) => Math.max(most, column + width), 0)
+  for (let n = 0; n < end; n++) left.push(left[n] + (columns.get(n) ? 0 : 1))
+  const kept: Place[][] = rows.map(() => [])
+  for (const place of placed) {
+    const {cell, row, column, width, height} = place
+    const [wide, high] = [left[column + width] - left[column], above[row + height] - above[row]]
+    if (!wide || !high) continue
+    // A cell that is hidden by itself keeps its place, without its text.
+    if (hidden(cell)) cell.replaceChildren()
+    cell.colSpan = wide
+    cell.rowSpan = high
+    let target = row
+    while (gone[target]) target++
+    kept[target].push(place)
+  }
+  rows.forEach((row, n) => {
+    if (gone[n]) row.remove()
+    else row.replaceChildren(...kept[n].sort((a, b) => a.column - b.column).map(place => place.cell))
+  })
 }
 
 /** Bold, italic, underline, line-through and alignment that office programs write as classes in a style sheet. */
@@ -283,17 +333,19 @@ function write(page: DocumentFragment): string {
 export function oversized(html: string): boolean {
   return /<table/i.test(html) && [...parse(html).querySelectorAll('table')].some(table => {
     if (table.rows.length > ROWS) return true
-    return !table.querySelector('table') && measure(table).columns > COLUMNS
+    return !table.querySelector('table') && measure(table, 0).columns > COLUMNS
   })
 }
 
 /** The tables of a stored draft or a quoted message, within what the editor can hold. */
 export function readTables(html: string): DocumentFragment {
   const page = parse(html)
+  let left = QUOTED_CELLS
   // From the inside out, so that a table that is taken apart holds only what was read already.
   for (const table of [...page.querySelectorAll('table')].reverse()) {
-    const {rows, columns} = table.rows.length > QUOTED_ROWS ? {rows: Infinity, columns: 0} : measure(table)
-    if (!rows || !columns || rows * columns > QUOTED_CELLS) unwrap(table)
+    const {rows, columns} = table.rows.length > QUOTED_ROWS ? {rows: 0, columns: 0} : measure(table, left)
+    if (!rows || !columns || rows * columns > left) unwrap(table)
+    else left -= rows * columns
   }
   return page
 }
@@ -304,15 +356,15 @@ export function pasteTables(html: string): string {
   const page = parse(html)
   const classes = classStyles(page)
   for (const element of page.querySelectorAll('style, script, link, meta')) element.remove()
-  // Rows and columns that are hidden in a spreadsheet are on the clipboard too, and nobody would expect them in the message.
-  for (const element of page.querySelectorAll('table tr, table td, table th')) {
-    if (element.hasAttribute('hidden') || /display\s*:\s*none/i.test(styleOf(element))) element.remove()
-  }
+  let left = QUOTED_CELLS
   for (const table of [...page.querySelectorAll('table')].reverse()) {
-    const nested = table.querySelector('table')
-    const {rows, columns} = nested || table.rows.length > ROWS ? {rows: 0, columns: 0} : measure(table)
+    const apart = !!table.querySelector('table') || table.rows.length > ROWS
+    if (!apart) dropHidden(table)
+    else for (const element of table.querySelectorAll('tr, td, th')) if (hidden(element)) element.remove()
+    const {rows, columns} = apart ? {rows: 0, columns: 0} : measure(table, left)
     // One cell is text, not a table.
-    if (!rows || !columns || columns > COLUMNS || (rows === 1 && columns === 1)) { unwrap(table); continue }
+    if (!rows || !columns || columns > COLUMNS || rows * columns > left || (rows === 1 && columns === 1)) { unwrap(table); continue }
+    left -= rows * columns
     for (const row of [...table.rows]) {
       const heads = [...row.cells].every(cell => cell.tagName === 'TH')
       for (let cell of [...row.cells]) {
