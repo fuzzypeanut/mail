@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 use crate::{Actor, App, Fault, MISSING, PREFIX, Reply, accounts::{Account, COLUMNS}, content, drafts, html, mime::{self, Mailbox}, ok, scheduling, single, storage};
-use super::{NOBODY, administrator, audit, authority::Sending, platform::{self, Caller, Failed}};
+use super::{NOBODY, administrator, administrator_at, audit, authority::Sending, platform::{self, Caller, Failed}};
 
 pub const INTERFACE: &str = "org.fuzzypeanut.mail.submission";
 pub const MAJOR: i32 = 1;
@@ -117,7 +117,7 @@ fn destination(account: &Account) -> Value {
 pub struct Page { after: Option<Uuid>, limit: Option<i64> }
 
 pub async fn destinations(State(app): State<Arc<App>>, headers: HeaderMap, Query(page): Query<Page>) -> Reply {
-    let who = administrator(&app, &headers).await?;
+    let who = administrator_at(&app, &headers, "application-mail").await?;
     let limit = page.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) { return Err(crate::INVALID) }
     let mut accounts: Vec<Account> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM account WHERE organization=$1 AND owner='organization' AND applications AND id > $2 ORDER BY id LIMIT $3"))
@@ -130,7 +130,7 @@ pub async fn destinations(State(app): State<Arc<App>>, headers: HeaderMap, Query
 }
 
 pub async fn one_destination(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Reply {
-    let who = administrator(&app, &headers).await?;
+    let who = administrator_at(&app, &headers, "application-mail").await?;
     let id = Uuid::parse_str(&id).ok().filter(|parsed| parsed.to_string() == id).ok_or(MISSING)?;
     let account: Account = sqlx::query_as(&format!("SELECT {COLUMNS} FROM account WHERE organization=$1 AND id=$2 AND owner='organization' AND applications"))
         .bind(&who.organization).bind(id).fetch_optional(&app.db).await?.ok_or(MISSING)?;

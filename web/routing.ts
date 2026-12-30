@@ -72,6 +72,7 @@ const texts: Record<string, string> = {
   CONTENT_UNAVAILABLE: 'Mail no longer has a copy of this message.',
   TEST_RUNNING: 'An earlier test message is still on its way.',
   GRANT_MISMATCH: 'The connection does not belong to this destination.',
+  GRANT_LIMIT: 'The organization has too many connections. An administrator can withdraw some in Administration, under Connections.',
   GRANT_IN_USE: 'The connection already belongs to another route.',
   MESSAGES_WAITING: 'Messages of applications still wait to be sent from this address.',
   ACCESS_DENIED: 'You need the permission to manage mail for applications.',

@@ -264,7 +264,7 @@ class Host(http.server.BaseHTTPRequestHandler):
         # Authorization takes a delegation for five seconds at most. As in mail.api, one whose signing took long is replaced.
         for _ in range(10):
             asked = int(time.time())
-            headers = {"Authorization": "Bearer " + mail.token("org-first", mail.alice_actor, mail.gateway_of(path), path.startswith("/routing/"))}
+            headers = {"Authorization": "Bearer " + mail.token("org-first", mail.alice_actor, mail.gateway_of(path), mail.route_of(path))}
             if time.time() < asked + 2:
                 break
         for name in ("Content-Type", "If-Match"):

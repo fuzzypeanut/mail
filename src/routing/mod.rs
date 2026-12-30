@@ -38,11 +38,14 @@ pub const NOBODY: Uuid = Uuid::nil();
 
 /// The administrator of a request. Authorization is asked about the route for administrators and its own permission, on every
 /// request. It is no evidence that this person uses Mail, so nothing is recorded in `actor_access`.
-pub async fn administrator(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+pub async fn administrator(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> { administrator_at(app, headers, "routing").await }
+
+/// The same for a request that the Gateway carries on another route of the manifest: the delegation names that route.
+pub async fn administrator_at(app: &App, headers: &HeaderMap, route: &str) -> Result<Actor, Fault> {
     let token = bearer(headers)?;
     let claims = claimed(token)?;
     let resource = ResourceReference { organization_id: claims.organization_id.clone(), owner: PLUGIN.into(), resource_type: "platform.route".into(),
-        id: "routing".into(), capability_version: "1.0.0".into() };
+        id: route.into(), capability_version: "1.0.0".into() };
     match app.authorization.authorization(ACTION, &resource, token).await {
         Ok(true) => Ok(Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() }),
         Ok(false) | Err(fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. }) => Err(DENIED),

@@ -78,7 +78,7 @@ def routing_policy(org, members, administrators):
     granted["organization"]["allow"].append(ROUTING)
     for who in administrators:
         granted["members"].setdefault(who, {"scopes": {"allow": []}})["scopes"]["allow"].append(ROUTING)
-        granted["entitlements"].append(dict(actorId=who, action=ROUTING, effect="allow", resource=resource(org, "routing")))
+        granted["entitlements"] += [dict(actorId=who, action=ROUTING, effect="allow", resource=resource(org, route)) for route in ("routing", "application-mail")]
     return granted
 
 # The platform's settings permissions (PRD 0066). An application asks Authorization for one of them with the member's
@@ -207,13 +207,17 @@ def gateway_of(path):
     administrative = any(path == level or path.startswith(level + "?") for level in ("/settings/server", "/settings/organization")) or path.startswith("/accounts/hosted")
     return ADMINISTRATIVE_GATEWAY if administrative or path.startswith("/settings/diagnosis/") else WORKSPACE_GATEWAY
 
-def token(org, who, gateway=WORKSPACE_GATEWAY, routing=False):
+def route_of(path):
+    """The route of Mail's manifest (package.py) that a Gateway finds for a path: the one with the longest prefix."""
+    return next((route for route in ("routing", "application-mail", "receiver") if path == "/" + route or path.startswith(f"/{route}/")), "mailbox")
+
+def token(org, who, gateway=WORKSPACE_GATEWAY, route="mailbox"):
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     # As a Gateway's route delegation: issued by Identity's delegation issuer for that Gateway, for one member and route.
     claims = encoded(json.dumps(dict(iss="fixture-issuer", delegated_by=gateway, aud="fp.authorization", sub=who, scope="authorization:check",
-        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=ROUTING if routing else action,
-        resource_owner="org.fuzzypeanut.mail", resource_type="platform.route", resource_id="routing" if routing else "mailbox", capability_version="1.0.0")).encode())
+        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action if route == "mailbox" else ROUTING,
+        resource_owner="org.fuzzypeanut.mail", resource_type="platform.route", resource_id=route, capability_version="1.0.0")).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -222,7 +226,7 @@ def token(org, who, gateway=WORKSPACE_GATEWAY, routing=False):
         signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
     return payload + "." + encoded(signed)
 
-def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0, routing=None):  # noqa: PLR0913
+def api(method, path, body=None, who=alice_actor, org="org-first", expected=200, headers=None, params=None, raw=False, gateway=None, repeat=0, route=None):  # noqa: PLR0913
     """One request. With repeat, for a read that a phase polls: asked again when its delegation was over on arrival."""
     assert not repeat or method == "GET", "only a read is asked again"
     tls = ssl.create_default_context(cafile=root / "ca.crt")
@@ -234,7 +238,7 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
     fresh = 1 if data and len(data) > 1024 * 1024 else 2
     for _ in range(10):
         asked = int(time.time())
-        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path), path.startswith("/routing/") if routing is None else routing)}
+        all_headers = {"Authorization": "Bearer " + token(org, who, gateway or gateway_of(path), route or route_of(path))}
         if time.time() < asked + fresh:
             break
     if body is not None:
@@ -4879,9 +4883,11 @@ def routing_http():
     # Neither the permission for Mail nor a delegation for Mail's own route opens this, and the other way round.
     assert api("GET", "/routing/mailboxes", expected=403)["code"] == "ACCESS_DENIED"
     api("POST", "/routing/mailboxes", settings, expected=403)
-    api("GET", "/routing/routes", **olivia, routing=False, expected=403)
+    api("GET", "/routing/routes", **olivia, route="mailbox", expected=403)
+    api("GET", "/routing/routes", **olivia, route="application-mail", expected=403)
+    api("GET", "/application-mail/destinations", **olivia, route="routing", expected=403)
     api("GET", "/accounts", **olivia, expected=403)
-    api("GET", "/accounts", **olivia, routing=True, expected=403)
+    api("GET", "/accounts", **olivia, route="routing", expected=403)
 
     assert api("POST", "/routing/mailboxes/test", dict(settings, password="wrong"), **olivia)["passed"] is False
     assert api("POST", "/routing/mailboxes", dict(settings, password="wrong"), **olivia, expected=422)["code"] == "CONNECTION_TEST_FAILED"
@@ -4931,18 +4937,18 @@ def routing_http():
     opened = api("PUT", "/routing/mailboxes/applications", dict(open=True), headers=version(mailbox), **of)
     assert opened["applications"] is True
     # Offered to the browser of an administrator and to nobody else. Without a verified call an application gets nothing.
-    offered = globals()["api"]("GET", "/application-mail/destinations", **olivia, routing=True)
+    offered = globals()["api"]("GET", "/application-mail/destinations", **olivia)
     assert [(item["destinationId"], item["label"], item["availability"]) for item in offered["items"]] == [(mailbox["id"], "route0@example.test", "available")]
-    assert globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia, routing=True) == offered["items"][0]
-    assert globals()["api"]("GET", "/application-mail/destinations", **second, routing=True)["items"] == []
-    globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **second, routing=True, expected=404)
+    assert globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia) == offered["items"][0]
+    assert globals()["api"]("GET", "/application-mail/destinations", **second)["items"] == []
+    globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **second, expected=404)
     globals()["api"]("GET", "/application-mail/destinations", expected=403)
     message = dict(operationId=str(uuid4()), to=[dict(address="route1@example.test")], subject="x", text="x", automatic=False)
-    assert globals()["api"]("POST", "/application-mail/messages", message, **olivia, routing=True, expected=403)["code"] == "CALL_DENIED"
+    assert globals()["api"]("POST", "/application-mail/messages", message, **olivia, expected=403)["code"] == "CALL_DENIED"
     # The SDK refuses what cannot be a token without asking the platform.
-    assert globals()["api"]("POST", "/application-mail/messages", message, headers={"X-FP-Service-Call": "forged"}, **olivia, routing=True, expected=403)["code"] == "CALL_DENIED"
+    assert globals()["api"]("POST", "/application-mail/messages", message, headers={"X-FP-Service-Call": "forged"}, **olivia, expected=403)["code"] == "CALL_DENIED"
     mailbox = api("PUT", "/routing/mailboxes/applications", dict(open=False), headers=version(opened), **of)
-    globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia, routing=True, expected=404)
+    globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia, expected=404)
     renamed = api("PUT", "/routing/mailboxes", dict({k: v for k, v in settings.items() if k != "password"}, displayName="Help"), headers=version(mailbox), **of)
     assert (renamed["displayName"], renamed["lastSyncAt"]) == ("Help", None)
     assert api("DELETE", "/routing/mailboxes", headers=version(renamed), **of, expected=409)["code"] == "ROUTE_EXISTS"
