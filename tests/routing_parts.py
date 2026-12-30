@@ -251,11 +251,12 @@ def main():
     value = secrets.token_urlsafe(32)
     with lock:
         tokens[value] = ("unavailable", None)
-    assert ask("GET", call.operation, token=value).status == 503, "without an answer of Authorization nothing is decided"
+    assert status(ask("GET", call.operation, token=value)) == (503, "MAIL_UNAVAILABLE"), "without an answer of Authorization nothing is decided"
 
     accepted = lambda: [item for item in mail.api("GET", "/routing/deliveries", params={"route": route["id"]}, **olivia)["items"] if item["status"] == "accepted"]
     done = until("accepted repeat", 180, accepted)
     assert [(item["id"], item["reference"]) for item in done] == [(delivery["deliveryId"], "T-1")] and len(sent) == 2, (done, len(sent))
+    assert json.loads(sent[1])["deliveryId"] == delivery["deliveryId"], "the second delivery is another one"
     check_deliveries(sent)
     assert not wrong, wrong
 
@@ -269,4 +270,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except BaseException:
+        # Often the reason: what Mail asked wrongly.
+        print("The stand-in found wrong:", wrong, file=sys.stderr, flush=True)
+        raise
