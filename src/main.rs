@@ -28,6 +28,7 @@ mod settings;
 mod smtp;
 mod storage;
 mod sync;
+mod text_form;
 mod turns;
 
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};

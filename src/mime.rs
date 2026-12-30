@@ -710,7 +710,7 @@ pub fn build(out: Outgoing<'_>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
 
 /// The message as it is sent, or with Bcc as it is kept in Sent. With large attachments, build one at a time.
 pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8>> {
-    let text = mail_parser::html_to_text(out.html);
+    let text = crate::text_form::text(out.html);
     {
         let mut builder = mail_builder::MessageBuilder::new()
             .from(mail_builder::headers::address::Address::new_address((!out.from.name.is_empty()).then(|| out.from.name.as_str()), out.from.address.as_str()))

@@ -1,9 +1,13 @@
 <script lang="ts">
-  import {onDestroy, onMount} from 'svelte'
-  import {Editor} from '@tiptap/core'
+  import {onDestroy, onMount, tick as rendered} from 'svelte'
+  import {Editor, getSchema} from '@tiptap/core'
+  import {DOMParser as Reader} from '@tiptap/pm/model'
   import StarterKit from '@tiptap/starter-kit'
   import Placeholder from '@tiptap/extension-placeholder'
+  import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable, toggleHeader} from '@tiptap/pm/tables'
+  import type {EditorState, Transaction} from '@tiptap/pm/state'
   import Icon, {type IconName} from './Icon.svelte'
+  import {COLUMNS, ROWS, compact, insertTable, oversized, pasteTables, readTables, tableAt, tables} from './tables'
 
   let {html, onchange, label = 'Message body', editor = $bindable()}: {
     html: string; onchange: (html: string) => void; label?: string; editor?: Editor
@@ -12,23 +16,105 @@
   let tick = $state(0)
   let linkOpen = $state(false)
   let linkValue = $state('')
+  let tableOpen = $state(false)
+  let rows = $state(3)
+  let columns = $state(3)
+  let header = $state(true)
+  let rowsField = $state<HTMLInputElement>()
+  let tools = $state<HTMLDivElement>()
+  /** Read by a screen reader. */
+  let said = $state('')
+  /** Shown until it is dismissed or something else is pasted. */
+  let warning = $state('')
+  let inside = false
 
   onMount(() => {
+    const extensions = [
+      StarterKit.configure({heading: {levels: [2, 3]}, link: {openOnClick: false, autolink: true, protocols: ['mailto'],
+        HTMLAttributes: {rel: 'noopener noreferrer', target: '_blank'}}}),
+      Placeholder.configure({placeholder: 'Write your message…'}),
+      ...tables,
+    ]
     editor = new Editor({
       element: element!,
-      content: html,
-      extensions: [
-        StarterKit.configure({heading: {levels: [2, 3]}, link: {openOnClick: false, autolink: true, protocols: ['mailto'],
-          HTMLAttributes: {rel: 'noopener noreferrer', target: '_blank'}}}),
-        Placeholder.configure({placeholder: 'Write your message…'}),
-      ],
+      content: Reader.fromSchema(getSchema(extensions)).parse(readTables(html)).toJSON(),
+      extensions,
       injectCSS: false,
-      editorProps: {attributes: {'aria-label': label, 'aria-multiline': 'true', role: 'textbox', class: 'mail-editor-surface'}},
-      onUpdate: ({editor}) => { tick++; onchange(editor.getHTML()) },
-      onSelectionUpdate: () => { tick++ },
+      editorProps: {attributes: {'aria-label': label, 'aria-multiline': 'true', role: 'textbox', class: 'mail-editor-surface'},
+        transformPastedHTML: pasteTables, handleDOMEvents: {paste}},
+      onUpdate: ({editor}) => { tick++; onchange(compact(editor.getHTML())) },
+      onSelectionUpdate: ({editor}) => {
+        tick++
+        const table = tableAt(editor.state.selection.$from)
+        if (table && !inside) said = `Table, ${size(table)}. Tab goes to the next cell, Alt+F10 to the table tools.`
+        else if (!table && inside) said = ''
+        inside = !!table
+        if (table) tableOpen = false
+      },
     })
   })
   onDestroy(() => editor?.destroy())
+
+  /** A table that is too large for a message goes in as text, and the member is told. */
+  function paste(view: Editor['view'], event: ClipboardEvent): boolean {
+    warning = ''
+    if (!view.editable || !oversized(event.clipboardData?.getData('text/html') ?? '')) return false
+    event.preventDefault()
+    const text = event.clipboardData?.getData('text/plain') ?? ''
+    if (text.length > 500_000) {
+      warning = `This table is too large for a message, so it was not pasted. A table can have ${ROWS} rows and ${COLUMNS} columns. Attach the file instead.`
+      return true
+    }
+    view.pasteText(text)
+    warning = `This table is too large for a message, so it was pasted as text. A table can have ${ROWS} rows and ${COLUMNS} columns.`
+    return true
+  }
+
+  const size = ({rows, columns}: {rows: number; columns: number}) => `${rows} ${rows === 1 ? 'row' : 'rows'}, ${columns} ${columns === 1 ? 'column' : 'columns'}`
+  const table = $derived(tick >= 0 && editor ? tableAt(editor.state.selection.$from) : undefined)
+  const toggleHeaderRow = toggleHeader('row')
+  type Change = {label: string; done: string; run: (state: EditorState, dispatch: (tr: Transaction) => void) => boolean; grows?: 'rows' | 'columns'}
+  const changes: Change[] = [
+    {label: 'Row above', done: 'Row added', run: addRowBefore, grows: 'rows'},
+    {label: 'Row below', done: 'Row added', run: addRowAfter, grows: 'rows'},
+    {label: 'Delete row', done: 'Row deleted', run: deleteRow},
+    {label: 'Column before', done: 'Column added', run: addColumnBefore, grows: 'columns'},
+    {label: 'Column after', done: 'Column added', run: addColumnAfter, grows: 'columns'},
+    {label: 'Delete column', done: 'Column deleted', run: deleteColumn},
+    {label: 'Header row', done: 'Header row changed', run: toggleHeaderRow},
+    {label: 'Delete table', done: 'Table deleted', run: deleteTable},
+  ]
+  const full = (change: Change) => !!table && (change.grows === 'rows' ? table.rows >= ROWS : change.grows === 'columns' && table.columns >= COLUMNS)
+  function change(action: Change) {
+    if (!editor) return
+    // Deleting the only row or column deletes the table.
+    if (action.run === deleteRow && table?.rows === 1 || action.run === deleteColumn && table?.columns === 1) action = changes[changes.length - 1]
+    action.run(editor.state, editor.view.dispatch)
+    editor.commands.focus()
+    const now = tableAt(editor.state.selection.$from)
+    said = now && action.run !== deleteTable ? `${action.done}. ${size(now)}.` : `${action.done}.`
+  }
+  async function openTable() {
+    linkOpen = false
+    tableOpen = !tableOpen
+    await rendered()
+    if (tableOpen) rowsField?.focus()
+  }
+  function applyTable(event: SubmitEvent) {
+    event.preventDefault()
+    tableOpen = false
+    if (editor && !table) insertTable(editor, rows, columns, header)
+  }
+  function closeTable() {
+    tableOpen = false
+    editor?.commands.focus()
+  }
+  function toolKeys(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return
+    event.preventDefault()
+    event.stopPropagation()
+    editor?.commands.focus()
+  }
 
   type Action = {icon: IconName; label: string; key?: string; run: () => void; active?: () => boolean}
   const actions: Action[] = [
@@ -44,6 +130,7 @@
   ]
 
   function openLink() {
+    tableOpen = false
     linkValue = editor?.getAttributes('link').href ?? 'https://'
     linkOpen = true
   }
@@ -59,15 +146,16 @@
     editor?.commands.focus()
   }
   // Compose sends with Ctrl+Enter and closes with Escape. In the link address the same keys apply the link and close this form.
-  function linkKeys(event: KeyboardEvent & {currentTarget: HTMLFormElement}) {
+  function formKeys(event: KeyboardEvent & {currentTarget: HTMLFormElement}, close: () => void) {
     const apply = (event.ctrlKey || event.metaKey) && event.key === 'Enter'
     if (!apply && event.key !== 'Escape') return
     event.preventDefault()
     event.stopPropagation()
     if (apply) event.currentTarget.requestSubmit()
-    else closeLink()
+    else close()
   }
   function keys(event: KeyboardEvent) {
+    if (event.altKey && event.key === 'F10' && table) { event.preventDefault(); tools?.querySelector('button')?.focus() }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openLink() }
   }
 </script>
@@ -80,10 +168,30 @@
         <Icon name={action.icon} size={16} />
       </button>
     {/each}
+    <button type="button" class="mail-icon-button" aria-label="Insert table" title="Insert table" aria-expanded={tableOpen} disabled={!!table} onclick={openTable}>
+      <Icon name="table" size={16} />
+    </button>
   </div>
+  {#if table}
+    <div class="mail-format mail-table-tools" role="toolbar" aria-label="Table" tabindex="-1" bind:this={tools} onkeydown={toolKeys}>
+      {#each changes as action (action.label)}
+        <button type="button" class="mail-link-button small" disabled={full(action)}
+          aria-pressed={action.run === toggleHeaderRow ? table.node.firstChild?.firstChild?.type.name === 'tableHeader' : undefined} onclick={() => change(action)}>{action.label}</button>
+      {/each}
+    </div>
+  {:else if tableOpen}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <form class="mail-link-form mail-table-form" aria-label="Insert table" onsubmit={applyTable} onkeydown={event => formKeys(event, closeTable)}>
+      <label>Rows <input type="number" min="1" max={ROWS} step="1" required bind:value={rows} bind:this={rowsField} /></label>
+      <label>Columns <input type="number" min="1" max={COLUMNS} step="1" required bind:value={columns} /></label>
+      <label class="mail-table-header"><input type="checkbox" bind:checked={header} /> First row is a header</label>
+      <button type="submit" class="fp-button mail-button primary" data-variant="primary">Insert</button>
+      <button type="button" class="fp-button mail-button" onclick={closeTable}>Cancel</button>
+    </form>
+  {/if}
   {#if linkOpen}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <form class="mail-link-form" onsubmit={applyLink} onkeydown={linkKeys}>
+    <form class="mail-link-form" onsubmit={applyLink} onkeydown={event => formKeys(event, closeLink)}>
       <label>Link address <input type="url" bind:value={linkValue} placeholder="https://example.com" /></label>
       <button type="submit" class="fp-button mail-button primary" data-variant="primary">Apply</button>
       <button type="button" class="fp-button mail-button" onclick={closeLink}>Cancel</button>
@@ -91,4 +199,7 @@
   {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="mail-editor-host" bind:this={element} onkeydown={keys}></div>
+  <p class="mail-visually-hidden" role="status">{said}</p>
+  <div role="alert">{#if warning}<div class="mail-banner warning">{warning}
+    <button type="button" class="mail-link-button" onclick={() => { warning = ''; editor?.commands.focus() }}>Dismiss</button></div>{/if}</div>
 </div>

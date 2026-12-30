@@ -2799,6 +2799,14 @@ def ui_verify():
     reply = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Re: Plain hello"], "browser reply")
     assert "Thanks, Bob." in reply[0][2].get_body(preferencelist=("plain",)).get_content() and reply[0][2]["In-Reply-To"]
     assert not [m for m in server_messages("bob") if m[2]["Subject"] == "Undo me"]
+    # PRD 0101: the table is a table in HTML and rows of text without it, also in the forwarded copy.
+    for subject in ("Browser table", "Fwd: Browser table"):
+        sent = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == subject], subject)[0][2]
+        page, plain = (sent.get_body(preferencelist=(kind,)).get_content() for kind in ("html", "plain"))
+        assert "<table" in page and '<th scope="col"' in page and "text-align: right" in page, page
+        assert not any(bad in page for bad in ("remote.example", "javascript", "onclick", "<script", "<img", "Hidden row", "class=")), page
+        assert "Item  | 2026\n------|-----\nPaper | 1200\nInk   | 80\n" in plain.replace("\r\n", "\n"), plain
+    print("PASS a table arrived as HTML and as readable text, sent and forwarded, with nothing of the hostile markup")
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
 # ---- PRD 0067: personal blocked senders (settings v1, personal level) ----
