@@ -7,7 +7,7 @@
   import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable} from '@tiptap/pm/tables'
   import type {EditorState, Transaction} from '@tiptap/pm/state'
   import Icon, {type IconName} from './Icon.svelte'
-  import {COLUMNS, ROWS, aboveHeader, compact, hasHeaderRow, insertTable, oversized, pasteTables, readTables, tableAt, tables, toggleHeaderRow} from './tables'
+  import {COLUMNS, ROWS, aboveHeader, compact, hasHeaderRow, insertTable, oversized, pasteTables, readTables, tableAt, tables, toggleHeaderRow, withScopes} from './tables'
 
   let {html, onchange, label = 'Message body', editor = $bindable()}: {
     html: string; onchange: (html: string) => void; label?: string; editor?: Editor
@@ -100,7 +100,8 @@
     if (!editor) return
     // Deleting the only row or column deletes the table.
     if (action.run === deleteRow && table?.rows === 1 || action.run === deleteColumn && table?.columns === 1) action = changes[changes.length - 1]
-    action.run(editor.state, editor.view.dispatch)
+    const {view} = editor
+    action.run(view.state, tr => view.dispatch(withScopes(tr)))
     editor.commands.focus()
     const now = tableAt(editor.state.selection.$from)
     const done = action.run === toggleHeaderRow && now ? `Header row ${hasHeaderRow(now.node) ? 'on' : 'off'}` : action.done

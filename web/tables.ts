@@ -109,6 +109,25 @@ export function toggleHeaderRow(state: EditorState, dispatch?: (tr: Transaction)
   return true
 }
 
+/** Says of each header cell in the table around the cursor whether it stands for its column or its row, also after a row or column was added. */
+export function withScopes(tr: Transaction): Transaction {
+  const $from = tr.selection.$from
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const table = $from.node(depth)
+    if (table.type.name !== 'table') continue
+    table.forEach((row, rowOffset, index) => {
+      let all = row.childCount > 1 || index === 0
+      row.forEach(cell => { all &&= cell.type.name === 'tableHeader' })
+      const scope = all ? 'col' : 'row'
+      row.forEach((cell, offset) => {
+        if (cell.type.name === 'tableHeader' && cell.attrs.scope !== scope) tr.setNodeAttribute($from.start(depth) + rowOffset + 1 + offset, 'scope', scope)
+      })
+    })
+    break
+  }
+  return tr
+}
+
 /** A row above the header row would leave the header in the middle. */
 export const aboveHeader = (state: EditorState) => {
   if (!isInTable(state)) return false

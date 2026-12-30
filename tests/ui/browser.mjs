@@ -982,6 +982,13 @@ try {
     const headers = () => surface.locator('table').evaluate(table => [...table.querySelectorAll('th')].map(cell => `${cell.textContent} ${cell.scope}`))
     const toggle = tools.getByRole('button', {name: 'Header row'})
     assert.deepEqual([await toggle.getAttribute('aria-pressed'), await headers()], ['false', ['Paper row', 'Ink row']])
+    // A row and a column that are added have the right headers too.
+    for (const [add, all] of [['Row below', ['Paper row', ' row', 'Ink row']], ['Delete row', ['Paper row', 'Ink row']]]) {
+      if (add === 'Delete row') await surface.locator('tr').nth(1).locator('td').click()
+      await tools.getByRole('button', {name: add}).press('Enter')
+      assert.deepEqual(await headers(), all, add)
+    }
+    await surface.locator('td').first().click()
     await toggle.press('Enter')
     await compose.getByRole('status').filter({hasText: 'Header row on. 2 rows, 2 columns.'}).waitFor()
     assert.deepEqual([await toggle.getAttribute('aria-pressed'), await headers()], ['true', ['Paper col', '12 col', 'Ink row']])
