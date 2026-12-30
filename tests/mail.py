@@ -130,6 +130,8 @@ def prepare():
     # Olivia administers routes and does not use Mail; Alice uses Mail and administers none, except in org-second.
     write("policy-org-first-routing", routing_policy("org-first", [alice_actor], [other_actor]))
     write("policy-org-second-routing", routing_policy("org-second", [], [alice_actor]))
+    # tests/routing_parts.py: Alice uses Mail and Olivia administers routes.
+    write("policy-org-routing", routing_policy("org-routing", [alice_actor], [other_actor]))
     # PRD 0067: Alice administers the server (org-first is the installation's administrative organization) and both
     # organizations, and may diagnose; Olivia administers only org-first. The withdrawn policy keeps both as members of Mail.
     write("policy-org-first-settings", settings_policy("org-first", [alice_actor, other_actor], {alice_actor: list(SETTINGS), other_actor: ["organization"]}))
@@ -165,6 +167,8 @@ def prepare():
     write("gateway-ca.crt", (root / "ca.crt").read_text())
     write("application.json", dict(databaseUrl=(root / "mail-runtime").read_text(),
                                    authorizationOrigin="https://fp-client:8443", workloadIdentity=WORKLOAD))
+    write("application-services.json", dict(databaseUrl=(root / "mail-runtime").read_text(), authorizationOrigin="https://services:8443",
+                                            workloadIdentity=WORKLOAD, services=dict(origin="https://services:8443")))
     ca = (root / "ca.crt").read_text()
     endpoint = lambda host, port, security: dict(host=host, port=port, security=security)
     write("mail-destinations.json", dict(allowPublicHosts=True, providers=[
@@ -255,7 +259,7 @@ def api(method, path, body=None, who=alice_actor, org="org-first", expected=200,
         # that was the reason, so nothing but a read that asked for it is repeated, and only after the refusal of access itself.
         if repeat and answer.status == 403 and 403 not in expected_set and time.time() >= asked + 5 and json.loads(text).get("code") == "ACCESS_DENIED":
             print(f"AGAIN {method} {path}: 403 {time.time() - asked:.1f} s after its delegation was issued, for five seconds at most", file=sys.stderr, flush=True)
-            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1, routing)
+            return api(method, path, body, who, org, expected, headers, params, raw, gateway, repeat - 1, route)
         assert answer.status in expected_set, (method, path, answer.status, expected, text[:400], f"{time.time() - asked:.1f} s after its delegation was issued")
         if raw:
             return text

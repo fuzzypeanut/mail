@@ -38,7 +38,7 @@ as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-
 # Authorization's own database, as its migration role: only to make its policy unreadable for a while (PRD 0067).
 as_authority() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/first-migration)" psql -X -Atq -U fp_authorization_migration -d fp_authorization -v ON_ERROR_STOP=1'; }
 cleanup() {
-    docker rm -f "$project-browser" "$project-mail" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-browser" "$project-mail" "$project-parts" "$project-replica" "$project-authorization" "$project-server" "$project-relay" "$project-host" "$project-dovecot" "$project-identity" >/dev/null 2>&1 || true
     if [ -d "$root/engine/state" ]; then engine down || true; fi
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
@@ -50,7 +50,7 @@ docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/dep
 # Server certificates for the test mail server and relay, signed by the disposable fixture CA.
 docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" -ec '
     umask 077; mkdir -p /fixtures/mailserver
-    for name in mail relay dovecot identity engine; do
+    for name in mail relay dovecot identity engine services; do
         openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout /fixtures/mailserver/$name.key -out /fixtures/mailserver/$name.csr 2>/dev/null
         # The relay answers to three names, which Mail treats as three SMTP hosts.
         printf "subjectAltName=DNS:%s,DNS:%s2,DNS:%s3\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" "$name" "$name" "$name" > /fixtures/mailserver/$name.ext
@@ -285,8 +285,25 @@ routing_tests() {
     docker start "$project-mail" >/dev/null
     echo 'PASS PRD 0099 without a call by the platform (PRD 0100): new mail of an organization'"'"'s mailbox taken once with its delivery, old and blocked mail never, a copy and a renumbered mailbox held, limits that lose nothing, nothing without authority and an end within 5 seconds of a withdrawal, claims and outcomes, pause, change, reassignment, removal and retention; one effect at a given receiver after lost answers, every answer of it, its reading back of parts and nobody else; an application sends only from an opened address with its own grant, once for an operation ID, waits without the grant and fails after a day, and cannot use up the space of others; a pass that began before a change gives the new destination nothing that waited; the backlog of applications leaves room for members; no member has the mailbox. No application was called'
 }
+# The same at the running service: a receiver reads the parts of a delivery (tests/routing_parts.py, which also stands in for
+# the platform's calls between applications; the real Authorization decides about the administrator). An organization of its own.
+reading_parts() {
+    mkdir "$root/packages"
+    docker run --rm --network bridge -v "$root/packages:/packages" -v "$tests:/tests:ro" "$python" pip install -q --disable-pip-version-check \
+        --root-user-action=ignore --no-cache-dir --require-hashes --target /packages -r /tests/manifest-requirements.lock
+    run_authority install-policy mail-test org-routing 0 /fixture/policy-org-routing
+    docker stop "$project-mail" >/dev/null
+    start_mail parts --network-alias client -v "$root/client/application-services.json:/run/fp/workload/application.json:ro"
+    docker run --rm --network "$network" --network-alias services --user 999:999 -v "$root/client:/fixture" -v "$root/mailserver:/mailserver:ro" \
+        -v "$tests:/tests:ro" -v "$platform/contracts/services:/services:ro" -v "$root/packages:/packages:ro" \
+        -e PYTHONPATH=/packages:/services/conformance "$python" python -B /tests/routing_parts.py \
+        || { on_failure; docker logs --tail 40 "$project-parts" 2>&1; exit 1; }
+    docker rm -f "$project-parts" >/dev/null
+    docker start "$project-mail" >/dev/null
+}
 if [ "${FP_TEST_SUITE:-api}" = routing ]; then
     routing_tests
+    reading_parts
     run_authority install-policy mail-test org-first 1 /fixture/policy-org-first-routing
     run_authority install-policy mail-test org-second 1 /fixture/policy-org-second-routing
     run_phase answering
@@ -294,7 +311,13 @@ if [ "${FP_TEST_SUITE:-api}" = routing ]; then
     bash "$tests/openapi.sh" "$root/client/openapi-routing.json" openapi_answers.py || { on_failure; exit 1; }
     exit 0
 fi
-routing_tests
+# The mailboxes of these tests exist only in GreenMail.
+if [ "$provider" = greenmail ]; then
+    routing_tests
+    reading_parts
+else
+    echo "NOT RUN with $provider: the tests of PRD 0099 (the suite with GreenMail runs them)"
+fi
 # The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
 # accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
 docker stop "$project-mail" >/dev/null
