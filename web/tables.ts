@@ -222,10 +222,12 @@ function dropHidden(table: HTMLTableElement) {
   for (const {cell, row, column, width} of placed) {
     if (!gone[row] && width === 1) columns.set(column, (columns.get(column) ?? true) && hidden(cell))
   }
+  const end = placed.reduce((most, {column, width}) => Math.max(most, column + width), 0)
   let at = 0
   for (const element of table.querySelectorAll('col')) {
+    if (at >= end) break
     const wide = span(element, 'span')
-    if (hidden(element)) for (let n = at; n < at + wide; n++) columns.set(n, true)
+    if (hidden(element)) for (let n = at; n < Math.min(at + wide, end); n++) columns.set(n, true)
     at += wide
   }
   if (!gone.includes(true) && ![...columns.values()].includes(true) && !placed.some(({cell}) => hidden(cell))) return
@@ -233,7 +235,6 @@ function dropHidden(table: HTMLTableElement) {
   const above = [0]
   for (const row of gone) above.push(above[above.length - 1] + (row ? 0 : 1))
   const left = [0]
-  const end = placed.reduce((most, {column, width}) => Math.max(most, column + width), 0)
   for (let n = 0; n < end; n++) left.push(left[n] + (columns.get(n) ? 0 : 1))
   const kept: Place[][] = rows.map(() => [])
   for (const place of placed) {
