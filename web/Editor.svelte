@@ -4,10 +4,10 @@
   import {DOMParser as Reader} from '@tiptap/pm/model'
   import StarterKit from '@tiptap/starter-kit'
   import Placeholder from '@tiptap/extension-placeholder'
-  import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable, toggleHeader} from '@tiptap/pm/tables'
+  import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable} from '@tiptap/pm/tables'
   import type {EditorState, Transaction} from '@tiptap/pm/state'
   import Icon, {type IconName} from './Icon.svelte'
-  import {COLUMNS, ROWS, compact, insertTable, oversized, pasteTables, readTables, tableAt, tables} from './tables'
+  import {COLUMNS, ROWS, aboveHeader, compact, hasHeaderRow, insertTable, oversized, pasteTables, readTables, tableAt, tables, toggleHeaderRow} from './tables'
 
   let {html, onchange, label = 'Message body', editor = $bindable()}: {
     html: string; onchange: (html: string) => void; label?: string; editor?: Editor
@@ -42,7 +42,12 @@
       injectCSS: false,
       editorProps: {attributes: {'aria-label': label, 'aria-multiline': 'true', role: 'textbox', class: 'mail-editor-surface'},
         transformPastedHTML: pasteTables, handleDOMEvents: {paste}},
-      onUpdate: ({editor}) => { tick++; onchange(compact(editor.getHTML())) },
+      onUpdate: ({editor, transaction}) => {
+        tick++
+        // After undo and redo the last change is not what was said.
+        if (transaction.getMeta('history$')) said = ''
+        onchange(compact(editor.getHTML()))
+      },
       onSelectionUpdate: ({editor}) => {
         tick++
         const table = tableAt(editor.state.selection.$from)
@@ -55,6 +60,12 @@
   })
   onDestroy(() => editor?.destroy())
 
+  /** Said again also if it is the same as before. */
+  async function warn(text: string) {
+    warning = ''
+    await rendered()
+    warning = text
+  }
   /** A table that is too large for a message goes in as text, and the member is told. */
   function paste(view: Editor['view'], event: ClipboardEvent): boolean {
     warning = ''
@@ -62,17 +73,16 @@
     event.preventDefault()
     const text = event.clipboardData?.getData('text/plain') ?? ''
     if (text.length > 500_000) {
-      warning = `This table is too large for a message, so it was not pasted. A table can have ${ROWS} rows and ${COLUMNS} columns. Attach the file instead.`
+      void warn(`This table is too large for a message, so it was not pasted. A table can have ${ROWS} rows and ${COLUMNS} columns. Attach the file instead.`)
       return true
     }
     view.pasteText(text)
-    warning = `This table is too large for a message, so it was pasted as text. A table can have ${ROWS} rows and ${COLUMNS} columns.`
+    void warn(`This table is too large for a message, so it was pasted as text. A table can have ${ROWS} rows and ${COLUMNS} columns.`)
     return true
   }
 
   const size = ({rows, columns}: {rows: number; columns: number}) => `${rows} ${rows === 1 ? 'row' : 'rows'}, ${columns} ${columns === 1 ? 'column' : 'columns'}`
   const table = $derived(tick >= 0 && editor ? tableAt(editor.state.selection.$from) : undefined)
-  const toggleHeaderRow = toggleHeader('row')
   type Change = {label: string; done: string; run: (state: EditorState, dispatch: (tr: Transaction) => void) => boolean; grows?: 'rows' | 'columns'}
   const changes: Change[] = [
     {label: 'Row above', done: 'Row added', run: addRowBefore, grows: 'rows'},
@@ -84,7 +94,8 @@
     {label: 'Header row', done: 'Header row changed', run: toggleHeaderRow},
     {label: 'Delete table', done: 'Table deleted', run: deleteTable},
   ]
-  const full = (change: Change) => !!table && (change.grows === 'rows' ? table.rows >= ROWS : change.grows === 'columns' && table.columns >= COLUMNS)
+  const refused = (change: Change) => !!table && (change.run === addRowBefore && !!editor && aboveHeader(editor.state) ||
+    (change.grows === 'rows' ? table.rows >= ROWS : change.grows === 'columns' && table.columns >= COLUMNS))
   function change(action: Change) {
     if (!editor) return
     // Deleting the only row or column deletes the table.
@@ -92,7 +103,8 @@
     action.run(editor.state, editor.view.dispatch)
     editor.commands.focus()
     const now = tableAt(editor.state.selection.$from)
-    said = now && action.run !== deleteTable ? `${action.done}. ${size(now)}.` : `${action.done}.`
+    const done = action.run === toggleHeaderRow && now ? `Header row ${hasHeaderRow(now.node) ? 'on' : 'off'}` : action.done
+    said = now && action.run !== deleteTable ? `${done}. ${size(now)}.` : `${done}.`
   }
   async function openTable() {
     linkOpen = false
@@ -155,7 +167,7 @@
     else close()
   }
   function keys(event: KeyboardEvent) {
-    if (event.altKey && event.key === 'F10' && table) { event.preventDefault(); tools?.querySelector('button')?.focus() }
+    if (event.altKey && event.key === 'F10' && table) { event.preventDefault(); tools?.querySelector<HTMLButtonElement>('button:enabled')?.focus() }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openLink() }
   }
 </script>
@@ -173,10 +185,10 @@
     </button>
   </div>
   {#if table}
-    <div class="mail-format mail-table-tools" role="toolbar" aria-label="Table" tabindex="-1" bind:this={tools} onkeydown={toolKeys}>
+    <div class="mail-format mail-table-tools" role="toolbar" aria-label="Table" aria-keyshortcuts="Alt+F10" title="Table tools (Alt+F10)" tabindex="-1" bind:this={tools} onkeydown={toolKeys}>
       {#each changes as action (action.label)}
-        <button type="button" class="mail-link-button small" disabled={full(action)}
-          aria-pressed={action.run === toggleHeaderRow ? table.node.firstChild?.firstChild?.type.name === 'tableHeader' : undefined} onclick={() => change(action)}>{action.label}</button>
+        <button type="button" class="mail-link-button small" disabled={refused(action)}
+          aria-pressed={action.run === toggleHeaderRow ? hasHeaderRow(table.node) : undefined} onclick={() => change(action)}>{action.label}</button>
       {/each}
     </div>
   {:else if tableOpen}

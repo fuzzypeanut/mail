@@ -3,8 +3,8 @@
 // cleans the draft again when it is saved.
 import {Extension, Node, type Editor} from '@tiptap/core'
 import type {Node as Content, ResolvedPos} from '@tiptap/pm/model'
-import {TextSelection} from '@tiptap/pm/state'
-import {CellSelection, deleteTable, goToNextCell, tableEditing, TableMap} from '@tiptap/pm/tables'
+import {TextSelection, type EditorState, type Transaction} from '@tiptap/pm/state'
+import {CellSelection, deleteTable, goToNextCell, isInTable, selectedRect, tableEditing, TableMap} from '@tiptap/pm/tables'
 
 export const ROWS = 200
 export const COLUMNS = 50
@@ -84,6 +84,36 @@ export function tableAt($pos: ResolvedPos): {node: Content; rows: number; column
     if (node.type.name === 'table') { const map = TableMap.get(node); return {node, rows: map.height, columns: map.width} }
   }
   return undefined
+}
+
+/** Whether the first row is a header row. A header cell at the start of each row alone makes none. */
+export const hasHeaderRow = (table: Content) => {
+  let all = !!table.firstChild?.childCount
+  table.firstChild?.forEach(cell => { all &&= cell.type.name === 'tableHeader' })
+  return all
+}
+
+/** Makes the first row a header row, or an ordinary one in which a header column keeps its first cell. */
+export function toggleHeaderRow(state: EditorState, dispatch?: (tr: Transaction) => void): boolean {
+  if (!isInTable(state)) return false
+  const {table, tableStart} = selectedRect(state)
+  const on = !hasHeaderRow(table)
+  let column = table.childCount > 1
+  table.forEach((row, _, index) => { if (index && row.firstChild?.attrs.scope !== 'row') column = false })
+  const tr = state.tr
+  table.firstChild!.forEach((cell, offset, index) => {
+    const type = on || (column && index === 0) ? 'tableHeader' : 'tableCell'
+    tr.setNodeMarkup(tableStart + 1 + offset, state.schema.nodes[type], {...cell.attrs, scope: on ? 'col' : 'row'})
+  })
+  dispatch?.(tr)
+  return true
+}
+
+/** A row above the header row would leave the header in the middle. */
+export const aboveHeader = (state: EditorState) => {
+  if (!isInTable(state)) return false
+  const {top, table} = selectedRect(state)
+  return top === 0 && hasHeaderRow(table)
 }
 
 export function insertTable(editor: Editor, rows: number, columns: number, header: boolean) {
