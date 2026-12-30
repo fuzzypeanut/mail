@@ -4,7 +4,7 @@
   import Icon from './Icon.svelte'
   import {type Api, codeText, longDate, size} from './api'
   import {modal} from './modal'
-  import {MAJOR, Receivers, explainRouting, reason, statusNames, type Delivery, type DeliveryStatus, type Destination, type OrganizationMailbox, type Route, type RouteChoice} from './routing'
+  import {MAJOR, Receivers, explainRouting, lost, reason, statusNames, type Delivery, type DeliveryStatus, type Destination, type OrganizationMailbox, type Route, type RouteChoice, type Sender} from './routing'
   import type {Account, Context} from './types'
 
   // PRD 0099: mailboxes of the organization, the application that gets their new mail, and what became of each message.
@@ -15,6 +15,7 @@
 
   let mailboxes = $state<OrganizationMailbox[]>([])
   let routes = $state<Route[]>([])
+  let senders = $state<Sender[]>([])
   let applications = $state<{pluginId: string; name: string}[]>([])
   let labels = $state<Record<string, string>>({})
   let loaded = $state(false)
@@ -27,9 +28,11 @@
   const place = (provider: string, destination: string) => labels[`${provider} ${destination}`] ?? destination
 
   async function load() {
-    const [found, prepared] = await Promise.all([api.get<{items: OrganizationMailbox[]}>('/routing/mailboxes'), api.get<{items: Route[]}>('/routing/routes')])
+    const [found, prepared, sending] = await Promise.all([api.get<{items: OrganizationMailbox[]}>('/routing/mailboxes'), api.get<{items: Route[]}>('/routing/routes'),
+      api.get<{items: Sender[]}>('/routing/applications')])
     mailboxes = found.items
     routes = prepared.items
+    senders = sending.items
   }
   // A destination has the name that its application gives it now. Without an answer its ID is shown.
   async function name(provider: string, destination: string) {
@@ -101,7 +104,11 @@
     const key = `${route.id} ${route.revision} ${route.provider} ${route.destination}`
     if (request.key !== key) request = {key, id: crypto.randomUUID()}
     const grant = await receivers.ask(request.id, route)
-    await api.send('POST', `/routing/routes/activate?id=${route.id}`, {grant}, match(route))
+    try { await api.send('POST', `/routing/routes/activate?id=${route.id}`, {grant}, match(route)) } catch (e) {
+      // The connection of this request is over. The next attempt asks for a new one.
+      if (['GRANT_WITHDRAWN', 'GRANT_UNKNOWN'].includes((e as {code?: string}).code ?? '')) request = {key: '', id: ''}
+      throw e
+    }
   }
   async function start(route: Route) {
     try { await connect(route) } catch (e) {
@@ -200,6 +207,12 @@
     ask = {title: 'Discard this message?', danger: true, label: 'Discard', done: 'The message was discarded.',
       text: 'It is never delivered, and Mail removes its own copy. The message in the mailbox stays.',
       run: () => api.send('POST', '/routing/deliveries/discard', {delivery: delivery.id})}
+  }
+  const full = (sender: Sender) => sender.messages >= sender.mostMessages || sender.bytes >= sender.mostBytes * 0.95
+  function discardFailed(sender: Sender) {
+    ask = {title: `Remove the messages of ${nameOf(sender.application)} that were not sent?`, danger: true, label: 'Remove messages', done: 'The messages were removed.',
+      text: `${sender.failed === 1 ? '1 message' : `${sender.failed} messages`} failed, or nobody knows whether they were sent. The application can no longer send them again.`,
+      run: () => api.send('POST', '/routing/applications/discard', {application: sender.application})}
   }
 
   function stateText(route: Route): string {
@@ -313,11 +326,11 @@
                 <div>
                   <strong>{delivery.test ? 'Test message' : 'Message'} of {longDate(delivery.takenAt)}</strong>
                   <span class="mail-muted">{size(delivery.size)}{elsewhere(route, delivery) ? ` · for ${nameOf(delivery.provider)}, ${place(delivery.provider, delivery.destination)}` : ''}{delivery.reference ? ` · ${delivery.reference}` : ''}</span>
-                  <span class="mail-outbox-status">{statusNames[delivery.status]}{delivery.holdCode || delivery.errorCode ? ` — ${reason(delivery.holdCode ?? delivery.errorCode)}` : ''}
+                  <span class="mail-outbox-status">{statusNames[delivery.status]}{delivery.holdCode || delivery.errorCode ? ` — ${reason(delivery.holdCode ?? delivery.errorCode)}` : ''}{lost(delivery, elsewhere(route, delivery)) ? ' Mail has no copy of it, because it could not be read or is too large. It is still in the mailbox. Here it can only be discarded.' : ''}
                     {#if delivery.status === 'queued' && delivery.attempts}Tried {delivery.attempts === 1 ? 'once' : `${delivery.attempts} times`}. Next try {longDate(delivery.nextAttemptAt)}.{/if}</span>
                 </div>
                 <div class="mail-actions">
-                  {#if delivery.status === 'held' || delivery.status === 'failed'}
+                  {#if (delivery.status === 'held' || delivery.status === 'failed') && !lost(delivery, elsewhere(route, delivery))}
                     {#if elsewhere(route, delivery)}
                       <button type="button" class="fp-button mail-button" disabled={busy} onclick={() => decide('reassign', delivery)}>Send to the present destination</button>
                     {:else}
@@ -342,6 +355,24 @@
         </div>
       </section>
     {:else}{#if loaded && !error}<p class="mail-empty">No mailbox of the organization is connected yet.</p>{/if}{/each}
+    {#if senders.length}
+      <section class="mail-danger-zone mail-routing" aria-labelledby="mail-routing-senders">
+        <h3 id="mail-routing-senders">Messages that applications send</h3>
+        <p class="mail-hint">Mail keeps those that wait, and for 90 days those that were not sent. Each application has its own share of the space.</p>
+        <ul class="mail-simple-list" aria-labelledby="mail-routing-senders">
+          {#each senders as sender (sender.application)}
+            <li class="mail-outbox-row">
+              <div>
+                <strong>{nameOf(sender.application)}</strong>
+                <span class="mail-muted">{sender.messages} of {sender.mostMessages} messages · {size(sender.bytes)} of {size(sender.mostBytes)}{sender.failed ? ` · ${sender.failed} not sent` : ''}</span>
+                {#if full(sender)}<span class="mail-outbox-status">Its space is used up. It cannot send new messages until some are sent, cancelled or removed.</span>{/if}
+              </div>
+              {#if sender.failed}<div class="mail-actions"><button type="button" class="fp-button mail-button" disabled={busy} onclick={() => discardFailed(sender)}>Remove messages not sent…</button></div>{/if}
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
     {#if loaded && !receivers.available}<p class="mail-banner info">This version of FuzzyPeanut cannot connect applications to Mail yet.</p>{/if}
     <div class="mail-actions"><button type="button" class="fp-button mail-button" disabled={!loaded || busy} onclick={() => editing = {}}><Icon name="plus" size={16} /> Connect a mailbox of the organization</button></div>
   </section>

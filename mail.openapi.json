@@ -6060,6 +6060,137 @@
     }
    }
   },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/applications": {
+   "get": {
+    "operationId": "listSendingApplications",
+    "summary": "How much space the messages of each sending application take",
+    "description": "Messages whose content Mail keeps: waiting ones, and failed and unknown ones for 90 days. An application that has reached mostMessages or mostBytes gets STORAGE_FULL. failed counts those whose content can be removed.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "items"
+         ],
+         "properties": {
+          "items": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "application",
+             "messages",
+             "bytes",
+             "failed",
+             "mostMessages",
+             "mostBytes"
+            ],
+            "properties": {
+             "application": {
+              "type": "string",
+              "maxLength": 255
+             },
+             "messages": {
+              "type": "integer",
+              "minimum": 0
+             },
+             "bytes": {
+              "type": "integer",
+              "minimum": 0
+             },
+             "failed": {
+              "type": "integer",
+              "minimum": 0
+             },
+             "mostMessages": {
+              "type": "integer",
+              "minimum": 0
+             },
+             "mostBytes": {
+              "type": "integer",
+              "minimum": 0
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/applications/discard": {
+   "post": {
+    "operationId": "discardApplicationMessages",
+    "summary": "Remove the content of an application's messages that were not sent",
+    "description": "Of failed ones, and of those where nobody knows whether they were sent. Their state stays. They cannot be sent again.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "application"
+        ],
+        "properties": {
+         "application": {
+          "type": "string",
+          "maxLength": 255
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "discarded"
+         ],
+         "properties": {
+          "discarded": {
+           "type": "integer",
+           "minimum": 0
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
   "/api/v1/plugins/org.fuzzypeanut.mail/routing/deliveries/discard": {
    "post": {
     "operationId": "discardRouteDelivery",

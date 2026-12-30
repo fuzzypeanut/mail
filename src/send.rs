@@ -19,6 +19,9 @@ const MAX_ATTEMPTS: i32 = 8;
 /// Deliveries at the same time: in this process, and per SMTP host and per account across all replicas.
 const DELIVERIES: usize = 8;
 const PER_HOST: i64 = 4;
+/// How many of both the messages of applications may have, so that their backlog leaves room for what members send.
+const APPLICATIONS: i64 = 4;
+const APPLICATIONS_PER_HOST: i64 = 2;
 /// Message content held by all deliveries of this process together, in KiB.
 const CONTENT_KIB: u32 = 64 * 1024;
 /// The part of it that Sent copies may take, in KiB, so that a server that hangs with them does not hold up the deliveries.
@@ -468,6 +471,10 @@ async fn fail(app: &App, condition: &str, code: &str, of: Option<(&str, &[Uuid])
 #[cfg(test)]
 pub async fn once(app: &App) { for job in due(app, DELIVERIES).await.expect("the due messages") { deliver(app, job).await.expect("an attempt") } }
 
+/// Claim what is due and send nothing: the messages, for tests.
+#[cfg(test)]
+pub async fn claimed(app: &App) -> Vec<Uuid> { due(app, DELIVERIES).await.expect("the due messages").into_iter().map(|job| job.id).collect() }
+
 /// Recover expired claims and claim up to `free` due submissions.
 async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
     // Before DATA it is safe to try again, after DATA the outcome is unknown.
@@ -488,16 +495,22 @@ async fn due(app: &App, free: usize) -> Result<Vec<Job>, sqlx::Error> {
     let mut tx = app.db.begin().await?;
     // One replica claims at a time, so that together they keep the limits per account and per host.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('mail submission claims'))").execute(&mut *tx).await?;
-    // Each idle account offers its first due message. Hosts share the free slots in due order.
+    // Each idle account offers its first due message. Hosts share the free slots in due order. Applications' messages first keep
+    // their own limits, for the host and then in all, and only those that do count for the places of the others.
     let jobs = sqlx::query_as(&format!("UPDATE submission SET status='sending', phase='connecting', attempts=attempts+1, claim=gen_random_uuid(),
             lease_until=clock_timestamp() + make_interval(secs => $2), updated_at=clock_timestamp()
         WHERE status IN ('queued','scheduled') AND id IN (SELECT id FROM (
             SELECT id, not_before, host, row_number() OVER (PARTITION BY host ORDER BY not_before, id) AS place FROM (
-                SELECT DISTINCT ON (s.account_id) s.id, s.account_id, s.not_before, lower(account.smtp_host) AS host
+                SELECT *, count(*) FILTER (WHERE program) OVER (ORDER BY not_before, id ROWS UNBOUNDED PRECEDING) AS programs FROM (
+                SELECT *, row_number() OVER (PARTITION BY host, program ORDER BY not_before, id) AS turn FROM (
+                SELECT DISTINCT ON (s.account_id) s.id, s.account_id, s.not_before, lower(account.smtp_host) AS host, s.application IS NOT NULL AS program
                 FROM submission s JOIN account ON account.id=s.account_id
                 WHERE s.status IN ('queued','scheduled') AND s.not_before <= clock_timestamp() AND account.status <> 'disabled' AND {sendable} AND {evidence} AND {permitted}
                 ORDER BY s.account_id, s.not_before, s.created_at, s.id) first
-            WHERE NOT EXISTS (SELECT FROM submission b WHERE b.account_id=first.account_id AND b.status='sending')) candidate
+            WHERE NOT EXISTS (SELECT FROM submission b WHERE b.account_id=first.account_id AND b.status='sending')) idle
+                WHERE NOT program OR turn + (SELECT count(*) FROM submission b JOIN account a ON a.id=b.account_id
+                    WHERE b.status='sending' AND b.application IS NOT NULL AND lower(a.smtp_host)=idle.host) <= {APPLICATIONS_PER_HOST}) allowed
+            WHERE NOT program OR programs + (SELECT count(*) FROM submission b WHERE b.status='sending' AND b.application IS NOT NULL) <= {APPLICATIONS}) candidate
             WHERE place + (SELECT count(*) FROM submission b JOIN account a ON a.id=b.account_id
                 WHERE b.status='sending' AND lower(a.smtp_host)=candidate.host) <= {PER_HOST}
             ORDER BY not_before, id LIMIT $1)

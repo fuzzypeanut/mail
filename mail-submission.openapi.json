@@ -298,7 +298,7 @@
       }
      },
      "503": {
-      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds.",
+      "description": "SENDER_BUSY: a limit of this address, of the application or of the organization is reached for now. Nothing was stored. Try again after retryAfterSeconds. STORAGE_FULL: the content of this application's messages takes all the space that it may use. That of waiting messages counts, and that of failed and unknown ones for 90 days. Cancel some, or send them again. An administrator can remove the content of failed ones in Mail.",
       "content": {
        "application/json": {
         "schema": {
@@ -359,7 +359,7 @@
   "/messages/{operationId}/cancel": {
    "post": {
     "operationId": "cancelMessage",
-    "description": "By grant, direction call. Cancel a message that waits. A repeat is answered with 200 again.",
+    "description": "By grant, direction call. Cancel a message that waits, or give up one that failed. Mail removes its content, so it cannot be sent again. A repeat is answered with 200 again.",
     "security": [
      {
       "serviceCall": []
@@ -398,7 +398,7 @@
       }
      },
      "409": {
-      "description": "ALREADY_SENDING: it is on its way or was sent. NOT_SENT: it failed.",
+      "description": "ALREADY_SENDING: it is on its way or was sent, or nobody knows whether it was.",
       "content": {
        "application/json": {
         "schema": {
@@ -414,7 +414,7 @@
   "/messages/{operationId}/resubmit": {
    "post": {
     "operationId": "resubmitMessage",
-    "description": "By grant, direction call. Send the stored message again, as the decision of a person. Only after failed, or after unknown with the confirmation that the recipients may get it twice. Mail keeps the content for 90 days after the last change. A repeat of this request while the message waits is refused, so ask for the state after a lost answer.",
+    "description": "By grant, direction call. Send the stored message again, as the decision of a person. Only after failed, or after unknown with the confirmation that the recipients may get it twice. Mail keeps the content for 90 days after the last change, unless an administrator removes it before: then the answer is CONTENT_UNAVAILABLE. A repeat of this request while the message waits is refused, so ask for the state after a lost answer.",
     "security": [
      {
       "serviceCall": []

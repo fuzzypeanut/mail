@@ -287,18 +287,22 @@ pub async fn claim(db: &PgPool, free: i64, lease: Duration) -> Result<Vec<Job>, 
         WHERE d.attempts >= {ATTEMPTS} AND {expired}")).execute(&mut *tx).await?;
     sqlx::query(&format!("UPDATE route_delivery d SET {}, error_code='OUTCOME_UNKNOWN', tried=true FROM mail_route r
         WHERE r.organization=d.organization AND r.id=d.route_id AND {expired}", back("least(3600, 60 * power(2, least(d.attempts - 1, 6)))"))).execute(&mut *tx).await?;
+    // One whose claim expired while the route got another destination was not among those that this change held.
+    let same = "(r.provider, r.interface_major, r.destination) = (d.provider, d.interface_major, d.destination)";
+    sqlx::query(&format!("UPDATE route_delivery d SET status='held', hold_code='{DESTINATION_CHANGED}', updated_at=clock_timestamp() WHERE d.id IN (SELECT d.id FROM route_delivery d
+        JOIN mail_route r ON r.organization=d.organization AND r.id=d.route_id WHERE d.status='queued' AND d.not_before <= clock_timestamp() AND NOT {same} FOR UPDATE OF d SKIP LOCKED)")).execute(&mut *tx).await?;
     // Whoever changes a route has its deliveries locked. They are left out here and not waited for.
-    let jobs = sqlx::query_as("WITH free AS MATERIALIZED (SELECT id FROM route_delivery WHERE status='queued' AND id IN (SELECT id FROM (
+    let jobs = sqlx::query_as(&format!("WITH free AS MATERIALIZED (SELECT id FROM route_delivery WHERE status='queued' AND id IN (SELECT id FROM (
             SELECT id, organization, provider, not_before, row_number() OVER (PARTITION BY organization, provider ORDER BY turn, not_before, id) AS place FROM (
                 SELECT d.id, d.organization, d.provider, d.not_before, row_number() OVER (PARTITION BY d.route_id ORDER BY d.not_before, d.created_at, d.id) AS turn
                 FROM route_delivery d JOIN mail_route r ON r.organization=d.organization AND r.id=d.route_id
-                WHERE d.status='queued' AND d.not_before <= clock_timestamp() AND r.state='active') due) candidate
+                WHERE d.status='queued' AND d.not_before <= clock_timestamp() AND r.state='active' AND {same}) due) candidate
             WHERE place + (SELECT count(*) FROM route_delivery b WHERE b.status='sending' AND b.organization=candidate.organization AND b.provider=candidate.provider) <= $3
             ORDER BY place, not_before, id LIMIT $1) FOR UPDATE SKIP LOCKED)
         UPDATE route_delivery SET status='sending', attempts=attempts+1, claim=gen_random_uuid(),
             lease_until=clock_timestamp() + make_interval(secs => $2), updated_at=clock_timestamp()
         WHERE id IN (SELECT id FROM free)
-        RETURNING organization,id,claim,route_id,message,provider,interface_major,destination,grant_id,attempts")
+        RETURNING organization,id,claim,route_id,message,provider,interface_major,destination,grant_id,attempts"))
         .bind(free).bind(lease.as_secs_f64()).bind(PER_RECEIVER).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(jobs)

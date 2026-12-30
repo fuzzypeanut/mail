@@ -71,11 +71,11 @@ pub async fn take(app: &App, held: &Held, connection: &mut imap::Connection, rou
     let mut taken = 0;
     for (uid, size) in new.iter().take(TOGETHER) {
         if taken > 0 && Instant::now() >= until { return Ok((true, taken)) }
-        let hold = if doubtful.contains(uid) { Some(RENUMBERED) } else { route.waited_uid.filter(|last| !renumbered && uid <= last).map(|_| WAITED) };
+        let doubt = doubtful.contains(uid).then_some(RENUMBERED);
         let message = match fetch(app, held, connection, inbox, *uid as u32, *size).await? {
             Fetched::Gone => continue,
-            Fetched::Without(code) => Message { uid: *uid, size: (*size).max(0), hold: Some(hold.unwrap_or(code)), content: None },
-            Fetched::Content(content) => Message { uid: *uid, size: content.raw.len() as i32, hold, content: Some(content) },
+            Fetched::Without(code) => Message { uid: *uid, size: (*size).max(0), doubt, without: Some(code), content: None },
+            Fetched::Content(content) => Message { uid: *uid, size: content.raw.len() as i32, doubt, without: None, content: Some(content) },
         };
         if let Some(full) = store(app, held, route.id, inbox, &message).await? {
             // The message waits in the mailbox. The next regular synchronization tries again.
@@ -110,7 +110,8 @@ async fn since_activation(connection: &mut imap::Connection, route: &Route, uids
 }
 
 struct Content { raw: Vec<u8>, message_id: Option<String>, earlier: Vec<String>, automatic: bool, digest: Option<[u8; 32]>, exact: [u8; 32], _space: content::Space }
-struct Message { uid: i64, size: i32, hold: Option<&'static str>, content: Option<Content> }
+/// `doubt`: it may have been taken before. `without`: why there is no content.
+struct Message { uid: i64, size: i32, doubt: Option<&'static str>, without: Option<&'static str>, content: Option<Content> }
 enum Fetched { Content(Content), Without(&'static str), Gone }
 
 /// The whole message. One that the server doesn't give in a readable way is held without content, so that it keeps no other
@@ -160,7 +161,9 @@ async fn store(app: &App, held: &Held, route: Uuid, inbox: &Inbox<'_>, message: 
     let route = route.ok_or(Failure::Access)?;
     let bytes = message.content.as_ref().map_or(0, |content| content.raw.len() as i64);
     if let Some(full) = state::full(&mut tx, organization, route.id, bytes).await.map_err(database)? { return Ok(Some(full)) }
-    let mut hold = message.hold;
+    // From the route of now: this pass may have begun before it was given another destination and activated for that.
+    let waited = route.waited_uid.filter(|last| route.from_uidvalidity == Some(inbox.uidvalidity) && message.uid <= *last).map(|_| WAITED);
+    let mut hold = message.doubt.or(waited).or(message.without);
     let (message_id, digest, exact) = message.content.as_ref().map_or((None, None, None), |c| (c.message_id.as_deref(), c.digest.as_ref(), Some(&c.exact)));
     if hold.is_none() && message_id.is_some() {
         // The same message arrived again, or a copy was put back. If what they say can't be compared, a person decides too.

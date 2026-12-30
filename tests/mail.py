@@ -4917,6 +4917,9 @@ def routing_http():
     assert api("GET", "/routing/deliveries", params={"route": created["id"]}, **olivia) == {"items": [], "next": None}
     api("GET", "/routing/deliveries", params={"route": created["id"], "status": "none"}, **olivia, expected=400)
     api("POST", "/routing/deliveries/repeat", dict(delivery=str(uuid4())), **olivia, expected=404)
+    assert api("GET", "/routing/applications", **olivia) == {"items": []}
+    assert api("POST", "/routing/applications/discard", dict(application="test.fuzzypeanut.receiver"), **olivia) == {"discarded": 0}
+    api("POST", "/routing/applications/discard", dict(application="test.fuzzypeanut.receiver"), expected=403)
 
     # Another server needs the password again. The mailbox stays until its route is removed. Mail never signed in for it.
     elsewhere = {key: value for key, value in dict(settings, provider="relay").items() if key != "password"}
@@ -4936,8 +4939,8 @@ def routing_http():
     globals()["api"]("GET", "/application-mail/destinations", expected=403)
     message = dict(operationId=str(uuid4()), to=[dict(address="route1@example.test")], subject="x", text="x", automatic=False)
     assert globals()["api"]("POST", "/application-mail/messages", message, **olivia, routing=True, expected=403)["code"] == "CALL_DENIED"
-    # The program has no way to verify a call yet, and says neither yes nor no.
-    assert globals()["api"]("POST", "/application-mail/messages", message, headers={"X-FP-Service-Call": "forged"}, **olivia, routing=True, expected=503)["code"] == "SENDER_BUSY"
+    # The SDK refuses what cannot be a token without asking the platform.
+    assert globals()["api"]("POST", "/application-mail/messages", message, headers={"X-FP-Service-Call": "forged"}, **olivia, routing=True, expected=403)["code"] == "CALL_DENIED"
     mailbox = api("PUT", "/routing/mailboxes/applications", dict(open=False), headers=version(opened), **of)
     globals()["api"]("GET", f"/application-mail/destinations/{mailbox['id']}", **olivia, routing=True, expected=404)
     renamed = api("PUT", "/routing/mailboxes", dict({k: v for k, v in settings.items() if k != "password"}, displayName="Help"), headers=version(mailbox), **of)

@@ -19,6 +19,14 @@ fn database(error: sqlx::Error) -> Failure {
 pub struct Held { pub account: Account, claim: Uuid }
 
 impl Held {
+    /// The mailbox of a test, held by the test itself.
+    #[cfg(test)]
+    pub async fn alone(app: &App, account: Account) -> Held {
+        let claim = Uuid::new_v4();
+        sqlx::query("UPDATE account SET sync_claim=$2, sync_lease_until=clock_timestamp() + interval '5 minutes' WHERE id=$1").bind(account.id).bind(claim).execute(&app.db).await.expect("a claim");
+        Held { account, claim }
+    }
+
     /// A transaction that changes the cache. It locks the account's claim, so that nobody can take the account over before
     /// it ends, and fails when that has already happened. It also fails when the owner may no longer use Mail, or the
     /// organization's route may no longer work.

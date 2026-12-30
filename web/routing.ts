@@ -20,6 +20,8 @@ export type Delivery = {
   id: string; status: DeliveryStatus; holdCode: string | null; errorCode: string | null; attempts: number; nextAttemptAt: string; provider: string
   destination: string; reference: string | null; replaces: string | null; size: number; test: boolean; contentAvailable: boolean; takenAt: string; changedAt: string
 }
+/** What an application that sends keeps in Mail. `failed`: how many of them were not sent. */
+export type Sender = {application: string; messages: number; bytes: number; failed: number; mostMessages: number; mostBytes: number}
 export type Destination = {destinationId: string; label: string; availability: 'available' | 'unavailable'; code?: string}
 type Grant = {grantId: string; provider: string; interface: string; major: number; destinationId: string; directions: string[]; state: string}
 
@@ -74,6 +76,8 @@ const texts: Record<string, string> = {
   MESSAGES_WAITING: 'Messages of applications still wait to be sent from this address.',
   ACCESS_DENIED: 'You need the permission to manage mail for applications.',
 }
+/** Mail kept no copy of this message, and does not take it again. */
+export const lost = (delivery: Delivery, elsewhere: boolean) => delivery.status === 'held' && !delivery.contentAvailable && (elsewhere || delivery.holdCode !== 'MESSAGE_UNREADABLE')
 /** The meaning of a code that Mail or the platform recorded. An unknown one is shown as it is. */
 export function reason(code: string | null | undefined): string { return code ? texts[code] ?? `Reported as ${code}.` : '' }
 export function explainRouting(error: unknown, fallback?: string): string {

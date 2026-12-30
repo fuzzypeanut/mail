@@ -533,6 +533,33 @@ async fn a_change_of_a_route_sends_no_waiting_mail_elsewhere() {
 }
 
 #[tokio::test]
+#[ignore = "needs the PostgreSQL and the mail server of tests/run.sh"]
+async fn a_pass_that_began_before_a_change_gives_nothing_to_the_new_destination() {
+    let office = Office::new("route4").await;
+    let (db, who) = (office.db(), &office.who);
+    office.activate("grant-1").await;
+    says(&office, "grant-1", Answer::Valid);
+    office.arrives(&message("listed", "a@sender.test", "for the first destination")).await;
+    assert!(office.synchronize().await);
+    // As if the pass had listed the message and not taken it yet.
+    for table in ["route_delivery", "routed_message"] { sqlx::query(&format!("DELETE FROM {table} WHERE organization=$1")).bind(&who.organization).execute(db).await.unwrap(); }
+    let begun = office.route().await;
+    let held = sync::Held::alone(&office.app, office.account().await).await;
+    let mut connection = office.connection().await;
+    imap::select(&mut connection, "INBOX").await.unwrap();
+    // Meanwhile the route gets another destination, whose grant is valid at once.
+    state::change(db, who, office.route, begun.revision, &wanted("queue-b")).await.unwrap();
+    says_for(&office, "grant-2", "queue-b", None);
+    office.activate("grant-2").await;
+    let (id, name, uidvalidity): (Uuid, String, i64) = sqlx::query_as("SELECT id, name, uidvalidity FROM folder WHERE account_id=$1 AND role='inbox'").bind(office.account).fetch_one(db).await.unwrap();
+    let inbox = intake::Inbox { id, name: &name, uidvalidity, old: 0, listed: true };
+    let (_, taken) = intake::take(&office.app, &held, &mut connection, &begun, &inbox, tokio::time::Instant::now() + Duration::from_secs(20)).await.unwrap();
+    assert_eq!((taken, office.states().await), (1, vec![self::held("WAITED_FOR_EARLIER_DESTINATION")]));
+    // The pass did not end what it did not know of, so everything else that waited is held too.
+    assert!(office.route().await.waited_uid.is_some());
+}
+
+#[tokio::test]
 #[ignore = "needs the PostgreSQL of tests/run.sh"]
 async fn mail_that_waited_for_an_earlier_destination_needs_a_decision() {
     let office = Office::new("route4").await;
@@ -796,6 +823,43 @@ fn outgoing(subject: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+#[ignore = "needs the PostgreSQL of tests/run.sh"]
+async fn the_backlog_of_applications_leaves_room_for_members() {
+    // Four mailboxes of organizations at one SMTP server, two at another and one at a third, each with messages that are long due.
+    let hosts = [0, 0, 0, 0, 1, 1, 2].map(|n| (n, format!("smtp{n}-{}.test", Uuid::new_v4().simple())));
+    let hosts = hosts.clone().map(|(n, _)| hosts.iter().find(|(m, _)| *m == n).unwrap().1.clone());
+    let mut offices = Vec::new();
+    for host in &hosts {
+        let office = Office::new("route5").await;
+        sends(&office, "send-1", None);
+        office.open(true).await;
+        for _ in 0..2 { assert_eq!(office.submits("send-1", &outgoing("backlog")).await.0, 200); }
+        sqlx::query("UPDATE account SET smtp_host=$2 WHERE id=$1").bind(office.account).bind(host).execute(office.db()).await.unwrap();
+        sqlx::query("UPDATE submission SET not_before=clock_timestamp() - interval '1 hour' WHERE account_id=$1").bind(office.account).execute(office.db()).await.unwrap();
+        offices.push(office);
+    }
+    // A member at the first server sends now.
+    let (db, member, account, own) = (offices[0].db(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,$2,clock_timestamp())").bind(&offices[0].who.organization).bind(member).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO account (organization,actor,id,display_name,email,provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,username,sealed_credential,status)
+        SELECT organization,$2,$3,'A member','member@example.test',provider,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,'member',sealed_credential,'connected' FROM account WHERE id=$1")
+        .bind(offices[0].account).bind(member).bind(account).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO submission (organization,actor,id,account_id,message_id,subject,envelope_from,envelope_to,raw,status) VALUES ($1,$2,$3,$4,'member','Now','member@example.test',ARRAY['a@example.test'],'x','queued')")
+        .bind(&offices[0].who.organization).bind(member).bind(own).bind(account).execute(db).await.unwrap();
+    let claimed = crate::send::claimed(&offices[0].app).await;
+    let mut at = Vec::new();
+    for host in [&hosts[0], &hosts[4], &hosts[6]] {
+        at.push(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM submission s JOIN account a ON a.id=s.account_id WHERE s.id=ANY($1) AND a.smtp_host=$2 AND s.application IS NOT NULL").bind(&claimed).bind(host).fetch_one(db).await.unwrap());
+    }
+    // Two at a server and four in all.
+    assert!(claimed.contains(&own) && at[0] <= 2 && at[1] <= 2 && at.iter().sum::<i64>() == 4, "{at:?}");
+    // Nothing more for applications as long as these are on their way.
+    assert!(crate::send::claimed(&offices[0].app).await.is_empty());
+    for office in &offices { sqlx::query("DELETE FROM submission WHERE organization=$1").bind(&office.who.organization).execute(db).await.unwrap(); }
+    sqlx::query("DELETE FROM account WHERE id=$1").bind(account).execute(db).await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "needs the PostgreSQL and the mail server of tests/run.sh"]
 async fn an_application_sends_once_and_only_from_its_address() {
     let office = Office::new("route5").await;
@@ -932,7 +996,6 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     let path = |message: &serde_json::Value, what: &str| format!("/messages/{}/{what}", message["operationId"].as_str().unwrap());
     let own = || Some(office.caller("send-2"));
     let empty = || b"{}".to_vec();
-    assert_eq!(office.calls(own(), "POST", &path(&late, "cancel"), vec![]).await.1["code"], "NOT_SENT");
     assert_eq!(office.calls(own(), "POST", &path(&late, "resubmit"), empty()).await.1["status"], "queued");
     crate::send::once(&office.app).await;
     assert_eq!(count().await, 2);
@@ -957,6 +1020,30 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     office.open(true).await;
     assert_eq!(office.sent("send-2", &closed).await["code"], "SEND_NOT_PERMITTED");
     assert_eq!(count().await, 2);
+
+    // Each application has its own share of the space. One that failed is given up by the application or by an administrator.
+    let (mut kept, mut failed) = (outgoing(&subject), outgoing(&subject));
+    for message in [&mut kept, &mut failed] { message["sendAt"] = serde_json::json!(chrono::Utc::now() + chrono::Duration::hours(1)); assert_eq!(office.submits("send-2", message).await.0, 200); }
+    let of = "(SELECT submission_id FROM application_message WHERE operation_id=$1)";
+    let fill = format!("INSERT INTO submission SELECT (jsonb_populate_record(s, jsonb_build_object('id', gen_random_uuid(), 'message_id', gen_random_uuid(), 'status', 'failed'))).* FROM submission s, generate_series(1, $2) WHERE s.id={of}");
+    let stored = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM submission WHERE organization=$1 AND raw IS NOT NULL").bind(&office.who.organization).fetch_one(office.db()).await.unwrap() };
+    let id = |message: &serde_json::Value| Uuid::parse_str(message["operationId"].as_str().unwrap()).unwrap();
+    sqlx::query(&fill).bind(id(&failed)).bind((crate::storage::APPLICATION_MESSAGES - stored().await) as i32).execute(office.db()).await.unwrap();
+    let another = outgoing(&subject);
+    assert_eq!(office.submits("send-2", &another).await, (503, serde_json::json!({"code": "STORAGE_FULL", "retryAfterSeconds": 600})));
+    let mut tx = office.db().begin().await.unwrap();
+    assert!(crate::storage::application(&mut tx, &office.who.organization, "test.fuzzypeanut.other", 1000).await.unwrap(), "another application still has room");
+    assert!(!crate::storage::application(&mut tx, &office.who.organization, "test.fuzzypeanut.other", crate::storage::APPLICATION_BYTES + 1).await.unwrap());
+    drop(tx);
+    sqlx::query(&format!("UPDATE submission SET status='failed' WHERE id={of}")).bind(id(&failed)).execute(office.db()).await.unwrap();
+    for _ in 0..2 { assert_eq!(office.calls(own(), "POST", &path(&failed, "cancel"), vec![]).await.1["status"], "cancelled"); }
+    assert_eq!(office.calls(own(), "POST", &path(&failed, "resubmit"), empty()).await.1["code"], "RESUBMIT_NOT_ALLOWED");
+    assert_eq!(office.submits("send-2", &another).await.0, 200);
+    assert_eq!(super::outbound::remove(office.db(), &office.who, "test.fuzzypeanut.other").await.unwrap(), 0);
+    assert!(super::outbound::remove(office.db(), &office.who, APPLICATION).await.unwrap() > 400);
+    // What waits is not touched.
+    assert_eq!((office.sent("send-2", &kept).await["status"].clone(), office.sent("send-2", &another).await["status"].clone()), ("scheduled".into(), "queued".into()));
+    assert!(stored().await < 5);
 
     // A member never has a message of an application, and the database lets none be mixed.
     for wrong in ["UPDATE submission SET actor=gen_random_uuid() WHERE organization=$1", "UPDATE submission SET application=NULL, grant_id=NULL WHERE organization=$1"] {

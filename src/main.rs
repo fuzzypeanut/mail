@@ -331,6 +331,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/routing/routes/test"), post(routing::http::test))
         .route(&route("/routing/routes/pause"), post(routing::http::pause))
         .route(&route("/routing/routes/resume"), post(routing::http::resume))
+        .route(&route("/routing/applications"), get(routing::outbound::applications))
+        .route(&route("/routing/applications/discard"), post(routing::outbound::discard))
         .route(&route("/routing/deliveries"), get(routing::http::deliveries))
         .route(&route("/routing/deliveries/repeat"), post(routing::http::repeat))
         .route(&route("/routing/deliveries/reassign"), post(routing::http::reassign))

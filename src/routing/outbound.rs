@@ -39,6 +39,8 @@ const GONE: Problem = Problem(StatusCode::NOT_FOUND, "DESTINATION_GONE", None);
 const UNKNOWN: Problem = Problem(StatusCode::NOT_FOUND, "OPERATION_UNKNOWN", None);
 const DENIED: Problem = Problem(StatusCode::FORBIDDEN, "CALL_DENIED", None);
 const NOT_NOW: Problem = Problem(StatusCode::SERVICE_UNAVAILABLE, "SENDER_BUSY", Some(5));
+/// The application's own share is used up. It frees some by cancelling messages that wait or failed.
+const FULL: Problem = Problem(StatusCode::SERVICE_UNAVAILABLE, "STORAGE_FULL", Some(600));
 const TOO_LARGE: Problem = Problem(StatusCode::UNPROCESSABLE_ENTITY, "MESSAGE_TOO_LARGE", None);
 const fn invalid(code: &'static str) -> Problem { Problem(StatusCode::UNPROCESSABLE_ENTITY, code, None) }
 const fn busy(seconds: i64) -> Problem { Problem(StatusCode::SERVICE_UNAVAILABLE, "SENDER_BUSY", Some(seconds)) }
@@ -135,6 +137,41 @@ pub async fn one_destination(State(app): State<Arc<App>>, headers: HeaderMap, Pa
     ok(destination(&account))
 }
 
+/// SQL: a submission whose content only waits for somebody to send it again.
+const GIVEN_UP: &str = "raw IS NOT NULL AND (status='failed' OR (status='unknown' AND sent_copy NOT IN ('pending','appended')))";
+
+/// Which applications use the space for messages. Numbers only.
+pub async fn applications(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let who = administrator(&app, &headers).await?;
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(&format!("SELECT application, count(*), sum(octet_length(raw)::int8 + coalesce(octet_length(copy), 0))::int8, count(*) FILTER (WHERE {GIVEN_UP})
+        FROM submission WHERE organization=$1 AND actor=$2 AND application IS NOT NULL AND raw IS NOT NULL GROUP BY application ORDER BY 2 DESC, 1"))
+        .bind(&who.organization).bind(NOBODY).fetch_all(&app.db).await?;
+    let items: Vec<Value> = rows.into_iter().map(|(application, messages, bytes, failed)| json!({"application": application, "messages": messages, "bytes": bytes, "failed": failed,
+        "mostMessages": storage::APPLICATION_MESSAGES, "mostBytes": storage::APPLICATION_BYTES})).collect();
+    ok(json!({"items": items}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removal { application: String }
+
+/// Remove the content of an application's messages that were not sent. Their state stays, and nobody can send them again.
+pub async fn discard(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    let who = administrator(&app, &headers).await?;
+    let removal: Removal = crate::body(&headers, &bytes)?;
+    ok(json!({"discarded": remove(&app.db, &who, &removal.application).await?}))
+}
+
+pub async fn remove(db: &PgPool, who: &Actor, application: &str) -> Result<u64, Fault> {
+    let mut tx = db.begin().await?;
+    waits(&mut tx, &who.organization, application).await?;
+    let discarded = sqlx::query(&format!("UPDATE submission SET raw=NULL, copy=NULL WHERE organization=$1 AND actor=$2 AND application=$3 AND {GIVEN_UP}"))
+        .bind(&who.organization).bind(NOBODY).bind(application).execute(&mut *tx).await?.rows_affected();
+    crate::audit(&mut *tx, who, "application.discard", None, "success").await?;
+    tx.commit().await?;
+    Ok(discarded)
+}
+
 // By grant.
 
 pub async fn check(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri(uri): OriginalUri) -> Answer {
@@ -149,8 +186,9 @@ pub async fn check(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri(
 }
 
 /// One application's requests that store something wait for each other, so that together they keep its limits.
-async fn alone(tx: &mut PgConnection, caller: &Caller) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mail application ' || $1 || ' ' || $2, 0))").bind(&caller.organization).bind(&caller.plugin).execute(tx).await?;
+async fn alone(tx: &mut PgConnection, caller: &Caller) -> Result<(), sqlx::Error> { waits(tx, &caller.organization, &caller.plugin).await }
+async fn waits(tx: &mut PgConnection, organization: &str, application: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mail application ' || $1 || ' ' || $2, 0))").bind(organization).bind(application).execute(tx).await?;
     Ok(())
 }
 
@@ -272,11 +310,15 @@ async fn thread(tx: &mut PgConnection, caller: &Caller, account: Uuid, answered:
 async fn limited(tx: &mut PgConnection, caller: &Caller, account: Uuid, recipients: i64) -> Result<Option<i64>, sqlx::Error> {
     // Of the organization together, so that two applications can't both take the last place.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mail application limits ' || $1, 0))").bind(&caller.organization).execute(&mut *tx).await?;
-    let (address, together, messages): (i64, i64, i64) = sqlx::query_as("SELECT coalesce(sum(recipients) FILTER (WHERE account_id=$2), 0)::int8, coalesce(sum(recipients), 0)::int8,
+    type Used = (i64, i64, i64, i64, i64);
+    let (address, together, own_address, own, messages): Used = sqlx::query_as("SELECT coalesce(sum(recipients) FILTER (WHERE account_id=$2), 0)::int8, coalesce(sum(recipients), 0)::int8,
+            coalesce(sum(recipients) FILTER (WHERE application=$3 AND account_id=$2), 0)::int8, coalesce(sum(recipients) FILTER (WHERE application=$3), 0)::int8,
             count(*) FILTER (WHERE application=$3 AND created_at > clock_timestamp() - interval '1 minute')
         FROM application_message WHERE organization=$1 AND created_at > clock_timestamp() - interval '1 hour'")
         .bind(&caller.organization).bind(account).bind(&caller.plugin).fetch_one(tx).await?;
-    Ok(if address + recipients > HOURLY || together + recipients > HOURLY_TOGETHER { Some(600) } else if messages >= MINUTELY { Some(30) } else { None })
+    // One application has at most three quarters of each, so that something is left for another one.
+    let used_up = address + recipients > HOURLY || together + recipients > HOURLY_TOGETHER || own_address + recipients > HOURLY / 4 * 3 || own + recipients > HOURLY_TOGETHER / 4 * 3;
+    Ok(if used_up { Some(600) } else if messages >= MINUTELY { Some(30) } else { None })
 }
 
 const OPERATION: &str = "o.operation_id, o.request_digest, s.id, s.status, s.error_code, s.attempts, s.not_before, s.updated_at, coalesce(s.conversation, s.id) AS conversation,
@@ -341,8 +383,10 @@ pub async fn submit(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri
     let hops = if message.automatic { message.hops.max(thread.hops) } else { 0 };
     if hops >= HOPS { return Err(invalid("LOOP_DETECTED")) }
     if let Some(seconds) = limited(&mut tx, &caller, account.id, recipients.len() as i64).await? { return Err(busy(seconds)) }
+    let bytes = (size + html.len() as i64) * 8 / 3;
+    if !storage::application(&mut tx, &caller.organization, &caller.plugin, bytes).await? { return Err(FULL) }
     let nobody = Actor { organization: caller.organization.clone(), id: NOBODY, groups: Vec::new() };
-    storage::message(&mut tx, &nobody, (size + html.len() as i64) * 8 / 3).await.map_err(|fault| if fault.0 == StatusCode::CONFLICT { busy(600) } else { NOT_NOW })?;
+    storage::message(&mut tx, &nobody, bytes).await.map_err(|fault| if fault.0 == StatusCode::CONFLICT { busy(600) } else { NOT_NOW })?;
 
     let mut attachments = Vec::with_capacity(ids.len());
     for attached in &message.attachments {
@@ -398,8 +442,8 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, OriginalUri
     let row = find(&mut *tx, &caller, account.id, id, true).await?.ok_or(UNKNOWN)?;
     match row.get::<&str, _>("status") {
         "cancelled" => return Ok(Json(operation(&row)).into_response()),
-        "queued" | "scheduled" => {}
-        "failed" => return Err(conflict("NOT_SENT")),
+        // One that failed is given up, and its content goes.
+        "queued" | "scheduled" | "failed" => {}
         _ => return Err(conflict("ALREADY_SENDING")),
     }
     let submission: Uuid = row.get("id");

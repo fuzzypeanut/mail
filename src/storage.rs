@@ -49,6 +49,18 @@ pub async fn message(tx: &mut sqlx::PgConnection, who: &Actor, bytes: i64) -> Re
     if used + bytes > BYTES { Err(FULL) } else { Ok(()) }
 }
 
+/// What one application may keep of the space that all applications of an organization share, so that none of them can use it up.
+pub const APPLICATION_MESSAGES: i64 = 500;
+pub const APPLICATION_BYTES: i64 = 1 << 30;
+
+/// Whether an application has room for one more message in its own share. The caller lets its requests wait for each other.
+pub async fn application(tx: &mut sqlx::PgConnection, organization: &str, application: &str, bytes: i64) -> Result<bool, sqlx::Error> {
+    let (messages, used): (i64, i64) = sqlx::query_as("SELECT count(*), coalesce(sum(octet_length(raw)::int8 + coalesce(octet_length(copy), 0)), 0)::int8
+        FROM submission WHERE organization=$1 AND actor=$2 AND application=$3 AND raw IS NOT NULL")
+        .bind(organization).bind(crate::routing::NOBODY).bind(application).fetch_one(tx).await?;
+    Ok(messages < APPLICATION_MESSAGES && used + bytes <= APPLICATION_BYTES)
+}
+
 /// The number of messages with content, and the bytes of all content and attachments. An attachment counts with the size
 /// that was announced for it.
 async fn stored(tx: &mut sqlx::PgConnection, who: &Actor) -> Result<(i64, i64), sqlx::Error> {

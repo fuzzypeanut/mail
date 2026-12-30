@@ -102,18 +102,37 @@ try {
   await tab.route('**' + MAIL + '/routing/deliveries**', async route => {
     const request = route.request()
     if (request.method() === 'GET') return json(route, {next: null, items: [delivery('01', 'accepted', {reference: '<b>TICKET-1</b>'}),
-      delivery('02', 'failed', {errorCode: 'OUTCOME_UNKNOWN', attempts: 9}), delivery('03', 'held', {holdCode: 'DESTINATION_CHANGED', destination: 'earlier'})]})
+      delivery('02', 'failed', {errorCode: 'OUTCOME_UNKNOWN', attempts: 9}), delivery('03', 'held', {holdCode: 'DESTINATION_CHANGED', destination: 'earlier'}),
+      delivery('04', 'held', {holdCode: 'WAITED_FOR_EARLIER_DESTINATION', contentAvailable: false})]})
     const body = request.postDataJSON()
     sent.push([new URL(request.url()).pathname.split('/').pop(), body])
     return body.confirmDuplicate || !request.url().endsWith('/repeat') ? json(route, {delivery: body.delivery}) : json(route, {code: 'DUPLICATE_RISK_UNCONFIRMED'}, 409)
   })
+  const removed = []
+  let keepers = [{application: saved.provider, messages: 500, bytes: 5242880, failed: 498, mostMessages: 500, mostBytes: 1073741824}]
+  await tab.route('**' + MAIL + '/routing/applications**', route => {
+    if (route.request().method() === 'GET') return json(route, {items: keepers})
+    removed.push(route.request().postDataJSON())
+    keepers = [{...keepers[0], messages: 2, failed: 0}]
+    return json(route, {discarded: 498})
+  })
   await tab.getByRole('button', {name: 'Close', exact: true}).click()
   await tab.getByRole('button', {name: 'Mail for applications'}).click()
+  const space = tab.getByRole('list', {name: 'Messages that applications send'})
+  await space.getByText('Its space is used up.').waitFor()
+  await space.getByRole('button', {name: 'Remove messages not sent…'}).click()
+  await tab.getByRole('dialog').getByRole('button', {name: 'Remove messages'}).click()
+  await space.getByText('2 of 500 messages').waitFor()
+  assert.deepEqual(removed, [{application: saved.provider}])
+  assert.equal(await space.getByRole('button').count(), 0)
+  pass('with answers of this test: the page names the application that used up its space and removes its failed messages after a question')
   await card.getByText('The connection is not confirmed yet.').waitFor()
   await card.getByRole('button', {name: 'Messages'}).click()
   const messages = card.getByRole('list', {name: 'Messages of support@example.test'})
   await messages.getByText('<b>TICKET-1</b>').waitFor()
   await messages.getByText('The application may or may not have this message.').waitFor()
+  const without = messages.getByRole('listitem').filter({hasText: 'Mail has no copy of it'})
+  assert.deepEqual(await without.getByRole('button').allInnerTexts(), ['Discard…'])
   await tab.screenshot({path: `${shots}/routing-messages.png`})
   await messages.getByRole('button', {name: 'Deliver again'}).click()
   await tab.getByRole('dialog').getByText('The application may already have this message.').waitFor()
@@ -130,6 +149,7 @@ try {
   await tab.setViewportSize({width: 1440, height: 900})
 
   // Against the real service again: remove the route, then the mailbox.
+  await tab.unroute('**' + MAIL + '/routing/applications**')
   await tab.unroute('**' + MAIL + '/routing/routes')
   await tab.unroute('**' + MAIL + '/routing/deliveries**')
   await tab.getByRole('button', {name: 'Close', exact: true}).click()
