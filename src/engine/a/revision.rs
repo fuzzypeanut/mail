@@ -65,32 +65,50 @@ pub trait StandIn: Send + Sync {
 /// beside it: after the first, and after the second. There is no fourth.
 const STANDS_WITHIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
-/// The first connection that stands, of up to three that `make` starts one after another (`STANDS_WITHIN`). The ones
-/// before go on, so a host whose handshakes are slow each time is still reached; the others are dropped unused. None
-/// when all that were started have failed. On Kubernetes a single connection was seen to get no answer while every
-/// other one was answered (issue 111). Probably it was sent to a pod that was gone, because the node still held its
-/// port for that pod; another connection normally has another port. Nothing is sent before a connection stands, and
-/// then on that one only, so nothing is asked twice.
-async fn made<T, F: Future<Output = Option<T>>>(make: impl Fn() -> F) -> Option<T> {
-    async fn first<T, F: Future<Output = Option<T>>>(making: &mut FuturesUnordered<F>) -> Option<T> {
-        while let Some(made) = making.next().await { if made.is_some() { return made } }
-        None
-    }
+/// How one attempt to connect ended.
+enum Attempt<T> {
+    Stands(T),
+    /// The network has no way to the address it was sent to. Another connection can be sent elsewhere (`made`).
+    Lost,
+    Failed,
+}
+
+/// The first connection that stands, of up to three that `make` starts one after another: the next one when the last
+/// one does not stand in time (`STANDS_WITHIN`), or at once when one was lost. The ones before go on, so a host whose
+/// handshakes are slow each time is still reached; the others are dropped unused. None when all that were started have
+/// ended without one. On Kubernetes a renewal sent to a pod that was just killed stays in the node's connection table
+/// for two minutes, with that pod's address, and a later connection from the same port of Mail's is sent there too
+/// (issue 111). Another connection normally has another port. Nothing is sent before a connection stands, and then on
+/// that one only, so nothing is asked twice.
+async fn made<T, F: Future<Output = Attempt<T>>>(make: impl Fn() -> F) -> Option<T> {
     let mut making = FuturesUnordered::new();
     making.push(make());
     for within in STANDS_WITHIN {
-        if let Ok(made) = tokio::time::timeout(within, first(&mut making)).await { return made }
+        let another = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(another, making.next()).await {
+                Ok(Some(Attempt::Stands(made))) => return Some(made),
+                Ok(Some(Attempt::Failed)) => {}
+                Ok(None) => return None,
+                Ok(Some(Attempt::Lost)) | Err(_) => break,
+            }
+        }
         making.push(make());
     }
-    first(&mut making).await
+    while let Some(ended) = making.next().await { if let Attempt::Stands(made) = ended { return Some(made) } }
+    None
 }
 
 impl Link {
     /// A connection to one agent, whose certificate was checked. Nothing is sent on it yet.
-    async fn connected(&self, program: Program) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
-        let tcp = TcpStream::connect((self.host(program), wire::PORT)).await.ok()?;
-        let name = ServerName::try_from(wire::agent_name(program.directory())).ok()?;
-        TlsConnector::from(self.control.clone()).connect(name, tcp).await.ok()
+    async fn connected(&self, program: Program) -> Attempt<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = match TcpStream::connect((self.host(program), wire::PORT)).await {
+            Ok(tcp) => tcp,
+            Err(error) if error.kind() == std::io::ErrorKind::HostUnreachable => return Attempt::Lost,
+            Err(_) => return Attempt::Failed,
+        };
+        let Ok(name) = ServerName::try_from(wire::agent_name(program.directory())) else { return Attempt::Failed };
+        TlsConnector::from(self.control.clone()).connect(name, tcp).await.map_or(Attempt::Failed, Attempt::Stands)
     }
 
     fn host(&self, program: Program) -> &str { match program { Program::Postfix => &self.transport, Program::Dovecot => &self.store, Program::Rspamd => &self.filter } }
@@ -465,37 +483,43 @@ mod tests {
     }
     fn answer(refused: Option<Why>, state: State) -> Answer { Answer { refused, ..Answer::of(state) } }
 
-    /// Issue 111: another connection is started beside one that does not stand, and the first that stands is used. A
-    /// definite failure is not tried again, but does not end the wait for one that is still being made.
+    /// Issue 111: another connection is started beside one that does not stand, and at once after one that was lost; the
+    /// first that stands is used. A definite failure is not tried again, but does not end the wait for one that is
+    /// still being made.
     #[tokio::test]
     async fn another_connection_is_started_beside_one_that_does_not_stand_and_a_failure_is_an_answer() {
-        /// Each connection by its number: when it is over, in milliseconds, and whether it stands. None: never over.
-        async fn run(connections: [Option<(u64, bool)>; 3]) -> (Option<usize>, usize, Duration) {
-            let started = std::sync::atomic::AtomicUsize::new(0);
+        /// Each connection by its number: when it ends, in milliseconds, and how. None: never.
+        async fn run(connections: [Option<(u64, Attempt<()>)>; 3]) -> (Option<usize>, usize, Duration) {
+            let left = std::sync::Mutex::new(connections.into_iter().enumerate());
             let began = std::time::Instant::now();
             let made = made(|| {
-                let number = started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (number, connection) = left.lock().expect("the connections").next().expect("a fourth connection was started");
                 async move {
-                    let Some((after, stands)) = connections[number] else { return std::future::pending().await };
+                    let Some((after, how)) = connection else { return std::future::pending().await };
                     tokio::time::sleep(Duration::from_millis(after)).await;
-                    stands.then_some(number + 1)
+                    match how { Attempt::Stands(()) => Attempt::Stands(number + 1), Attempt::Lost => Attempt::Lost, Attempt::Failed => Attempt::Failed }
                 }
             }).await;
-            (made, started.into_inner(), began.elapsed())
+            (made, 3 - left.into_inner().expect("the connections").count(), began.elapsed())
         }
-        let slow = Some((1_200, true));
-        let (lost, slow, refused, late, failed, third) = tokio::join!(
-            run([None, Some((50, true)), None]), run([slow; 3]), run([Some((0, false)), None, None]),
-            run([Some((1_200, false)), Some((500, true)), None]), run([Some((1_200, false)), Some((500, false)), None]),
-            run([None, None, Some((2_500, true))]));
-        assert_eq!((lost.0, lost.1), (Some(2), 2));
-        assert!(lost.2 < super::super::lease::RENEW_WITHIN, "a renewal had no time left after a lost connection");
+        let stands = |after| Some((after, Attempt::Stands(())));
+        let (lost, failed) = (|after| Some((after, Attempt::Lost)), |after| Some((after, Attempt::Failed)));
+        let (silent, slow, refused, late, both, third, unreachable, gone) = tokio::join!(
+            run([None, stands(50), None]), run([stands(1_200), stands(1_200), stands(1_200)]), run([failed(0), None, None]),
+            run([failed(1_200), stands(500), None]), run([failed(1_200), failed(500), None]), run([None, None, stands(2_500)]),
+            run([lost(300), lost(300), stands(50)]), run([lost(10), lost(10), lost(10)]));
+        let in_time = super::super::lease::RENEW_WITHIN;
+        assert_eq!((silent.0, silent.1), (Some(2), 2));
+        assert!(silent.2 < in_time, "a renewal had no time left after a connection without an answer");
         assert_eq!((slow.0, slow.1), (Some(1), 2), "a handshake that is slow each time");
-        assert!(slow.2 < super::super::lease::RENEW_WITHIN, "a renewal had no time left after a slow handshake");
+        assert!(slow.2 < in_time, "a renewal had no time left after a slow handshake");
         assert_eq!((refused.0, refused.1), (None, 1), "a definite failure was asked again");
         assert_eq!((late.0, late.1), (Some(2), 2), "a late failure ended the wait for the other connection");
-        assert_eq!((failed.0, failed.1), (None, 2));
+        assert_eq!((both.0, both.1), (None, 2));
         assert_eq!((third.0, third.1), (Some(3), 3));
+        assert_eq!((unreachable.0, unreachable.1), (Some(3), 3), "a lost connection was taken for an answer");
+        assert!(unreachable.2 < Duration::from_secs(1), "a lost connection was not followed by another at once");
+        assert_eq!((gone.0, gone.1), (None, 3));
     }
 
     /// A revision is refused for good only when every agent answered and each refusal is its program's checker's.
