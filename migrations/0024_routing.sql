@@ -21,8 +21,9 @@ CREATE TABLE mail_route (
     provider text NOT NULL CHECK (provider ~ '^[a-z0-9][a-z0-9.-]{2,199}$'),
     interface_major integer NOT NULL CHECK (interface_major > 0),
     destination text NOT NULL CHECK (destination ~ '^[A-Za-z0-9._:-]{1,128}$'),
-    -- The platform's grant for this receiver and destination. Without it nothing is synchronized, taken or delivered.
-    grant_id text CHECK (length(grant_id) BETWEEN 1 AND 128),
+    -- The platform's grant for this receiver and destination. Without it nothing is synchronized, taken or delivered. A UUID as
+    -- the platform writes it, here and below: it does not answer about another one.
+    grant_id text CHECK (grant_id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'),
     mailbox_copy boolean NOT NULL DEFAULT false,
     attachments boolean NOT NULL DEFAULT true,
     -- What the administrator wants. What Mail found instead is blocked_code.
@@ -62,7 +63,7 @@ ALTER TABLE account ADD CONSTRAINT account_open_to_applications CHECK (owner = '
 
 -- A message that an application sends has no member: the application and its grant take the member's place.
 ALTER TABLE submission ADD COLUMN application text,
-    ADD COLUMN grant_id text,
+    ADD COLUMN grant_id text CHECK (grant_id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'),
     -- Since when it is due and the platform says no.
     ADD COLUMN ungranted_since timestamptz,
     -- The first message of its conversation, if it is not this one, and how often applications passed it on without a person.
@@ -145,7 +146,7 @@ CREATE TABLE route_delivery (
     provider text NOT NULL,
     interface_major integer NOT NULL,
     destination text NOT NULL,
-    grant_id text NOT NULL,
+    grant_id text NOT NULL CHECK (grant_id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'),
     attachments boolean NOT NULL,
     -- SHA-256 of the message and of the choices above, made once: a repeated attempt has the same one, whatever version of
     -- Mail makes it. None without content.

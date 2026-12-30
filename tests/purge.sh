@@ -46,9 +46,9 @@ INSERT INTO account (organization, actor, owner, id, display_name, email, provid
 INSERT INTO mail_route (organization, id, account_id, provider, interface_major, destination) VALUES (:'org', :'route', :'mailbox', 'org.example.receiver', 1, 'queue');
 INSERT INTO routed_message (organization, id, route_id, size, raw) VALUES (:'org', :'routed', :'route', 4, 'text');
 INSERT INTO route_delivery (organization, id, route_id, route_revision, message, provider, interface_major, destination, grant_id, attachments, status)
-    VALUES (:'org', :'delivery', :'route', 1, :'routed', 'org.example.receiver', 1, 'queue', 'grant', true, 'discarded');
+    VALUES (:'org', :'delivery', :'route', 1, :'routed', 'org.example.receiver', 1, 'queue', 'a0000000-0000-4000-8000-000000000001', true, 'discarded');
 INSERT INTO route_delivery (organization, id, route_id, route_revision, message, provider, interface_major, destination, grant_id, attachments, status, replaces)
-    VALUES (:'org', gen_random_uuid(), :'route', 1, :'routed', 'org.example.receiver', 1, 'queue', 'grant', true, 'accepted', :'delivery');
+    VALUES (:'org', gen_random_uuid(), :'route', 1, :'routed', 'org.example.receiver', 1, 'queue', 'a0000000-0000-4000-8000-000000000001', true, 'accepted', :'delivery');
 INSERT INTO folder (account_id, id, name, display_name) VALUES (:'account', :'folder', 'INBOX', 'Inbox');
 INSERT INTO message (account_id, folder_id, id, uidvalidity, uid, thread_key, sent_at) VALUES (:'account', :'folder', :'message', 1, 1, 'thread', now());
 INSERT INTO message_body (message_id, raw) VALUES (:'message', 'body');
@@ -57,7 +57,7 @@ INSERT INTO draft_attachment (draft_id, id, filename, content_type, size) VALUES
 INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, status)
     VALUES (:'org', :'actor', :'submission', :'account', 'sent@example.test', 'Sent', 'test@example.test', '{other@example.test}', 'relayed');
 INSERT INTO submission (organization, actor, id, account_id, message_id, subject, envelope_from, envelope_to, status, application, grant_id)
-    VALUES (:'org', '00000000-0000-0000-0000-000000000000', :'delivery', :'mailbox', 'application@example.test', 'Sent', 'support@example.test', '{other@example.test}', 'relayed', 'org.example.receiver', 'grant');
+    VALUES (:'org', '00000000-0000-0000-0000-000000000000', :'delivery', :'mailbox', 'application@example.test', 'Sent', 'support@example.test', '{other@example.test}', 'relayed', 'org.example.receiver', 'a0000000-0000-4000-8000-000000000001');
 INSERT INTO application_message (organization, application, operation_id, account_id, submission_id, request_digest, recipients)
     VALUES (:'org', 'org.example.receiver', gen_random_uuid(), :'mailbox', :'delivery', decode(repeat('00', 32), 'hex'), 1);
 INSERT INTO application_attachment (organization, application, attachment_id, account_id, id, size) VALUES (:'org', 'org.example.receiver', gen_random_uuid(), :'mailbox', gen_random_uuid(), 1);

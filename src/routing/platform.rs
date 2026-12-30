@@ -87,13 +87,20 @@ pub fn authorization(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers.contains_key(axum::http::header::AUTHORIZATION).then(|| crate::single(headers, "authorization").unwrap_or_default())
 }
 
+/// The IDs that the SDK asks about, each once. With one that is not a grant's it would ask about none of the others.
+fn askable(grants: &[(String, String)]) -> Vec<&str> {
+    let mut ids: Vec<&str> = grants.iter().map(|(_, id)| id.as_str()).filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|known| !known.is_nil() && known.to_string() == *id)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// The state of up to 100 grants of Mail. None without an answer. The organization only tells the tests apart: the platform
 /// takes it from Mail's key.
 #[cfg(not(test))]
 pub async fn states(app: &App, grants: &[(String, String)]) -> Option<HashMap<(String, String), Grant>> {
-    let mut ids: Vec<&str> = grants.iter().map(|(_, id)| id.as_str()).collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let ids = askable(grants);
+    if ids.is_empty() { return None }
     let told = app.services.grant_states(&ids).await.ok()?;
     if !told.current() { return None }
     let states: HashMap<String, Grant> = told.grants.into_iter().filter_map(|state| Some((state.grant_id.clone(), granted(state, told.application_active)?))).collect();
@@ -182,6 +189,15 @@ mod tests {
         assert_eq!((unknown.refused, unknown.target), (Some(Refused::Unknown), None));
         assert_eq!(granted(told(State::Valid, None), true).unwrap().target.unwrap(), Target { consumer: "a".into(), provider: "b".into(), interface: RECEIVER.into(), major: 1,
             destination: "d".into(), directions: vec!["call".into(), "return".into()] });
+    }
+
+    #[test]
+    fn one_wrong_id_stops_no_other_grant() {
+        let (one, two) = ("10000000-0000-4000-8000-000000000001", "10000000-0000-4000-8000-00000000000a");
+        let grants: Vec<(String, String)> = [two, "grant-1", one, "", "00000000-0000-0000-0000-000000000000", "10000000-0000-4000-8000-00000000000A", "1000000000004000800000000000000a", one]
+            .iter().enumerate().map(|(at, id)| (format!("org-{at}"), id.to_string())).collect();
+        assert_eq!(askable(&grants), [one, two]);
+        assert!(askable(&grants[1..2]).is_empty());
     }
 
     #[test]
