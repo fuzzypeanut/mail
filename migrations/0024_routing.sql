@@ -23,7 +23,7 @@ CREATE TABLE mail_route (
     destination text NOT NULL CHECK (destination ~ '^[A-Za-z0-9._:-]{1,128}$'),
     -- The platform's grant for this receiver and destination. Without it nothing is synchronized, taken or delivered.
     grant_id text CHECK (length(grant_id) BETWEEN 1 AND 128),
-    mailbox_copy boolean NOT NULL DEFAULT true,
+    mailbox_copy boolean NOT NULL DEFAULT false,
     attachments boolean NOT NULL DEFAULT true,
     -- What the administrator wants. What Mail found instead is blocked_code.
     state text NOT NULL DEFAULT 'draft' CHECK (state IN ('draft', 'active', 'paused', 'removed')),
@@ -32,6 +32,10 @@ CREATE TABLE mail_route (
     -- Mail up to this UID was in the Inbox before the route was activated, under this UIDVALIDITY.
     from_uidvalidity bigint,
     from_uid bigint,
+    -- When that was.
+    from_at timestamptz,
+    -- Mail up to this UID waited in the Inbox while the route had an earlier destination. A person decides about it.
+    waited_uid bigint,
     -- When all new mail was last taken, and why some could not be.
     checked_at timestamptz,
     intake_code text,
@@ -43,7 +47,8 @@ CREATE TABLE mail_route (
     FOREIGN KEY (organization, account_id) REFERENCES account (organization, id),
     CHECK ((state = 'removed') = (account_id IS NULL)),
     CHECK (state <> 'active' OR grant_id IS NOT NULL),
-    CHECK ((from_uidvalidity IS NULL) = (from_uid IS NULL)),
+    CHECK (num_nulls(from_uidvalidity, from_uid, from_at) IN (0, 3)),
+    CHECK (waited_uid IS NULL OR from_uid IS NOT NULL),
     CHECK ((blocked_code IS NULL) = (blocked_since IS NULL))
 );
 CREATE UNIQUE INDEX mail_route_source ON mail_route (account_id);
@@ -67,6 +72,10 @@ CREATE TABLE routed_message (
     raw_digest bytea CHECK (length(raw_digest) = 32),
     size integer NOT NULL CHECK (size >= 0),
     raw bytea,
+    -- A synthetic message of an administrator.
+    test boolean NOT NULL DEFAULT false,
+    -- The first message of its conversation that this route took. From headers, which anybody can write: a hint only.
+    conversation uuid,
     taken_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization, id),
     FOREIGN KEY (organization, route_id) REFERENCES mail_route (organization, id),
@@ -98,6 +107,8 @@ CREATE TABLE route_delivery (
     attempts integer NOT NULL DEFAULT 0,
     -- Whether the receiver ever got it, as far as Mail knows. A new round of attempts does not change that.
     tried boolean NOT NULL DEFAULT false,
+    -- How often in a row the platform could not take the request.
+    unanswered integer NOT NULL DEFAULT 0,
     not_before timestamptz NOT NULL DEFAULT clock_timestamp(),
     claim uuid,
     lease_until timestamptz,

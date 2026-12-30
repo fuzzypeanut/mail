@@ -5173,7 +5173,7 @@
    "put": {
     "operationId": "updateRoutingMailbox",
     "summary": "Change a mailbox of the organization",
-    "description": "Other servers or another user name need the password, and a route that is not active (409 ROUTE_ACTIVE). The route is a draft again then and begins anew.",
+    "description": "Other servers, another provider or another user name need the password. Another server for reading or another user name is another Inbox: that needs a route that is not active (409 ROUTE_ACTIVE), which is a draft afterwards and begins anew. Mail that waited in the Inbox until then is not taken.",
     "security": [
      {
       "platformDelegation": []
@@ -5424,7 +5424,7 @@
    "put": {
     "operationId": "updateRoute",
     "summary": "Change a route",
-    "description": "Another provider, interfaceMajor or destination makes it a draft without a grant. Messages that wait are held and never go to the new destination by themselves.",
+    "description": "Another provider, interfaceMajor or destination makes it a draft without a grant. Messages that wait are held and never go to the new destination by themselves. A change of attachments also counts for messages that wait and were never sent. One that the application may already have keeps its earlier choice.",
     "security": [
      {
       "platformDelegation": []
@@ -5528,6 +5528,122 @@
          "properties": {
           "deleted": {
            "const": true
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/routes/activate": {
+   "post": {
+    "operationId": "activateRoute",
+    "summary": "Activate a route with the connection that an administrator requested for it",
+    "description": "The connection has to be from Mail to exactly this provider, interface, major version and destination, with both directions, or the answer is 409 GRANT_MISMATCH. One connection is for one route (409 GRANT_IN_USE). One that nobody has confirmed yet is accepted: blockedCode is NOT_CONFIRMED until then, and new mail waits. New mail counts from the first activation on; mail that was in the Inbox before is never taken, but an old message that somebody moves back into the Inbox later is new there. Mail that waited in the Inbox while the route had another destination is held with WAITED_FOR_EARLIER_DESTINATION.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Quoted current revision"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "grant"
+        ],
+        "properties": {
+         "grant": {
+          "type": "string",
+          "format": "uuid",
+          "description": "grantId from requestServiceGrant of the platform"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Route"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/v1/plugins/org.fuzzypeanut.mail/routing/routes/test": {
+   "post": {
+    "operationId": "testRoute",
+    "summary": "Send a synthetic message through an active route",
+    "description": "It is marked as a test for the application. One at a time (409 TEST_RUNNING). The list of deliveries shows what became of it.",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "delivery"
+         ],
+         "properties": {
+          "delivery": {
+           "type": "string",
+           "format": "uuid"
           }
          }
         }
@@ -6314,7 +6430,7 @@
      },
      "mailboxCopy": {
       "type": "boolean",
-      "description": "Whether Mail also keeps the whole mailbox in its cache"
+      "description": "Whether Mail also synchronizes the other folders of the mailbox and keeps recent messages, also from before the activation. Nobody can read them in Mail yet. false: only the list of the Inbox, and the messages that are taken"
      },
      "attachments": {
       "type": "boolean",
@@ -6467,6 +6583,7 @@
      "reference",
      "replaces",
      "size",
+     "test",
      "contentAvailable",
      "takenAt",
      "changedAt"
@@ -6542,6 +6659,10 @@
      },
      "size": {
       "type": "integer"
+     },
+     "test": {
+      "type": "boolean",
+      "description": "A synthetic message of an administrator"
      },
      "contentAvailable": {
       "type": "boolean"

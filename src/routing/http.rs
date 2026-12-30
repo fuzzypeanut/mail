@@ -1,6 +1,7 @@
 //! Routes and deliveries for an administrator. Every answer is metadata: no subject, address or content of a message.
 //!
-//! A route can be prepared here but not activated: that needs the platform's grant (PRD 0100).
+//! The grant for a route is requested in the administrator's browser, with their own right at the platform, and confirmed in the
+//! Administrative Shell. Mail only learns its ID, and asks the platform what it is for.
 
 use std::sync::Arc;
 use axum::{Json, body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode}, response::IntoResponse};
@@ -8,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
-use crate::{App, Fault, INVALID, MISSING, PLUGIN, Reply, audit, body, if_match, ok};
-use super::{administrator, conflict, mailbox::Target, state::{self, ROUTE, Route, Wanted}};
+use crate::{App, Fault, INVALID, MISSING, PLUGIN, Reply, UNAVAILABLE, accounts::{self, Account}, audit, body, if_match, ok};
+use super::{administrator, authority::{self, Answer, Refused}, conflict, envelope, intake, mailbox::Target, platform, state::{self, Beginning, ROUTE, Route, Wanted}};
 
 fn shown(route: &Route) -> Value {
     json!({"id": route.id, "revision": route.revision, "mailbox": route.account_id, "provider": route.provider, "interfaceMajor": route.interface_major,
@@ -28,7 +29,7 @@ impl Choice {
         let provider = (3..=200).contains(&self.provider.len()) && self.provider.as_bytes()[0].is_ascii_alphanumeric() && self.provider != PLUGIN
             && self.provider.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b));
         let destination = (1..=128).contains(&self.destination.len()) && self.destination.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
-        if !provider || !destination || self.interface_major < 1 { return Err(INVALID) }
+        if !provider || !destination || self.interface_major != platform::MAJOR { return Err(INVALID) }
         Ok(Wanted { provider: self.provider, interface_major: self.interface_major, destination: self.destination, mailbox_copy: self.mailbox_copy, attachments: self.attachments })
     }
 }
@@ -87,6 +88,49 @@ pub async fn remove(State(app): State<Arc<App>>, headers: HeaderMap, Query(remov
     ok(json!({"deleted": true}))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activation { grant: Uuid }
+
+/// Activate a route with a grant for exactly its receiver and destination. One that nobody has confirmed yet will do: the route
+/// then waits for the confirmation. New mail counts from now on.
+pub async fn activate(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
+    let who = administrator(&app, &headers).await?;
+    let (revision, activation): (i64, Activation) = (if_match(&headers)?, body(&headers, &bytes)?);
+    let route = state::locked(&mut *app.db.begin().await?, &who, target.id, revision).await?;
+    let grant = activation.grant.to_string();
+    let asked = (who.organization.clone(), grant.clone());
+    let states = tokio::time::timeout(std::time::Duration::from_secs(4), platform::states(&app, std::slice::from_ref(&asked))).await.ok().flatten().ok_or(UNAVAILABLE)?;
+    let waits = match states.get(&asked).map_or(Answer::Unanswered, |state| authority::compare(state, &route.provider, route.interface_major, &route.destination)) {
+        Answer::Valid => None,
+        Answer::No(why @ Refused::Unconfirmed) => Some(why),
+        Answer::No(Refused::Mismatch) => return Err(conflict("GRANT_MISMATCH", "This connection is for another application or destination.")),
+        Answer::No(why) => return Err(conflict(why.code(), "This connection can't be used now.")),
+        Answer::Unanswered => return Err(UNAVAILABLE),
+    };
+    let beginning = match (route.state.as_str(), route.from_uidvalidity, route.from_uid) {
+        ("active" | "paused", Some(uidvalidity), Some(uid)) => Beginning { uidvalidity, uid },
+        _ => {
+            let account: Account = sqlx::query_as(&format!("SELECT {} FROM account WHERE organization=$1 AND id=$2", accounts::COLUMNS))
+                .bind(&who.organization).bind(route.account_id).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+            let mut connection = accounts::connect_imap(&app, &account).await.map_err(Fault::server)?;
+            intake::beginning(&mut connection).await.map_err(Fault::server)?
+        }
+    };
+    // The revision was read before the questions. It is compared again with the change.
+    let route = state::activate(&app.db, &who, target.id, revision, &grant, beginning, waits).await?;
+    app.wake.notify_waiters();
+    ok(shown(&route))
+}
+
+/// Send a synthetic message through an active route.
+pub async fn test(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
+    let who = administrator(&app, &headers).await?;
+    let delivery = state::test(&app.db, &who, target.id, envelope::synthetic).await?;
+    app.wake.notify_waiters();
+    ok(json!({"delivery": delivery}))
+}
+
 pub async fn pause(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = administrator(&app, &headers).await?;
     ok(shown(&state::pause(&app.db, &who, target.id, if_match(&headers)?).await?))
@@ -110,7 +154,7 @@ pub async fn deliveries(State(app): State<Arc<App>>, headers: HeaderMap, Query(l
     if !(1..=100).contains(&limit) { return Err(INVALID) }
     if listing.status.as_deref().is_some_and(|s| !["held", "queued", "sending", "accepted", "failed", "discarded"].contains(&s)) { return Err(INVALID) }
     let mut rows = sqlx::query("SELECT d.id, d.status, d.hold_code, d.error_code, d.attempts, d.not_before, d.provider, d.destination, d.reference, d.replaces, d.created_at, d.updated_at,
-            m.size, m.raw IS NOT NULL AS content
+            m.size, m.raw IS NOT NULL AS content, m.test
         FROM route_delivery d JOIN routed_message m ON m.organization=d.organization AND m.id=d.message
         WHERE d.organization=$1 AND d.route_id=$2 AND ($3::text IS NULL OR d.status=$3)
           AND ($4::uuid IS NULL OR (d.created_at, d.id) < (SELECT b.created_at, b.id FROM route_delivery b WHERE b.organization=$1 AND b.id=$4))
@@ -123,7 +167,7 @@ pub async fn deliveries(State(app): State<Arc<App>>, headers: HeaderMap, Query(l
         "id": row.get::<Uuid, _>("id"), "status": row.get::<String, _>("status"), "holdCode": row.get::<Option<String>, _>("hold_code"),
         "errorCode": row.get::<Option<String>, _>("error_code"), "attempts": row.get::<i32, _>("attempts"), "nextAttemptAt": row.get::<Time, _>("not_before"),
         "provider": row.get::<String, _>("provider"), "destination": row.get::<String, _>("destination"), "reference": row.get::<Option<String>, _>("reference"),
-        "replaces": row.get::<Option<Uuid>, _>("replaces"), "size": row.get::<i32, _>("size"), "contentAvailable": row.get::<bool, _>("content"),
+        "replaces": row.get::<Option<Uuid>, _>("replaces"), "size": row.get::<i32, _>("size"), "contentAvailable": row.get::<bool, _>("content"), "test": row.get::<bool, _>("test"),
         "takenAt": row.get::<Time, _>("created_at"), "changedAt": row.get::<Time, _>("updated_at")})).collect();
     let next = if more { rows.last().map(|row| row.get::<Uuid, _>("id")) } else { None };
     ok(json!({"items": items, "next": next}))

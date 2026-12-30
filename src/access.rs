@@ -16,10 +16,11 @@ impl Level {
 /// SQL predicate selecting accounts in the current organization the actor may use at `need`.
 /// `org`, `actor` and `groups` (text[] of the actor's currently matched group IDs) are placeholders such as `$1`.
 pub fn predicate(alias: &str, org: &str, actor: &str, groups: &str, need: Level) -> String {
-    let owner = format!("{alias}.organization={org} AND {alias}.actor={actor}");
+    // No member has a mailbox of the organization, whatever the other tables say.
+    let owner = format!("{alias}.organization={org} AND {alias}.owner='member' AND {alias}.actor={actor}");
     if need == Level::Owner { return format!("({owner})") }
     let levels = need.levels();
-    format!("({alias}.organization={org} AND ({alias}.actor={actor} OR {alias}.shared IN ({levels})
+    format!("({alias}.organization={org} AND {alias}.owner='member' AND ({alias}.actor={actor} OR {alias}.shared IN ({levels})
         OR EXISTS (SELECT FROM account_grant g WHERE g.account_id={alias}.id AND g.actor={actor} AND g.access IN ({levels}))
         OR EXISTS (SELECT FROM account_group_grant gg WHERE gg.account_id={alias}.id AND gg.group_id = ANY({groups}) AND gg.access IN ({levels}))))")
 }

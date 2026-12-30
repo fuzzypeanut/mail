@@ -9,7 +9,7 @@ use sha2::Digest;
 use tokio::time::Instant;
 use uuid::Uuid;
 use crate::{App, accounts::Account, content, imap, messages, mime, net::Failure, sync::{self, Held}};
-use super::state::{self, Beginning, POSSIBLE_DUPLICATE, RENUMBERED, ROUTE, Route, TOO_LARGE, UNREADABLE};
+use super::state::{self, Beginning, POSSIBLE_DUPLICATE, RENUMBERED, ROUTE, Route, TOO_LARGE, UNREADABLE, WAITED};
 
 /// Messages in one pass of the synchronization.
 const TOGETHER: usize = 200;
@@ -23,7 +23,6 @@ pub async fn route(app: &App, account: &Account) -> Result<Option<Route>, Failur
 }
 
 /// Where a route that is activated now begins: behind everything that the Inbox holds.
-#[cfg_attr(not(test), allow(dead_code, reason = "the activation needs the grants of PRD 0100"))]
 pub async fn beginning(connection: &mut imap::Connection) -> Result<Beginning, Failure> {
     let status = imap::status(connection, "INBOX").await?;
     let uid = if status.uidnext > 0 { status.uidnext - 1 } else {
@@ -63,7 +62,8 @@ pub async fn take(app: &App, held: &Held, connection: &mut imap::Connection, rou
         _ => {
             let since = route.checked_at.unwrap_or(begun) - chrono::Duration::days(1);
             let recent: HashSet<u32> = imap::uid_search(connection, &format!("SINCE {}", since.format("%-d-%b-%Y"))).await?;
-            (inbox.old, recent.into_iter().map(i64::from).filter(|uid| *uid <= inbox.old).collect())
+            let recent: Vec<u32> = recent.into_iter().filter(|uid| i64::from(*uid) <= inbox.old).collect();
+            (inbox.old, since_activation(connection, route, &recent).await?)
         }
     };
     let new: Vec<(i64, i32)> = sqlx::query_as(&format!("SELECT m.uid, m.size {NEW} ORDER BY m.uid LIMIT {}", TOGETHER + 1))
@@ -71,10 +71,10 @@ pub async fn take(app: &App, held: &Held, connection: &mut imap::Connection, rou
     let mut taken = 0;
     for (uid, size) in new.iter().take(TOGETHER) {
         if taken > 0 && Instant::now() >= until { return Ok((true, taken)) }
-        let hold = doubtful.contains(uid).then_some(RENUMBERED);
+        let hold = if doubtful.contains(uid) { Some(RENUMBERED) } else { route.waited_uid.filter(|last| !renumbered && uid <= last).map(|_| WAITED) };
         let message = match fetch(app, held, connection, inbox, *uid as u32, *size).await? {
             Fetched::Gone => continue,
-            Fetched::Without(code) => Message { uid: *uid, size: (*size).max(0), hold: Some(code), content: None },
+            Fetched::Without(code) => Message { uid: *uid, size: (*size).max(0), hold: Some(hold.unwrap_or(code)), content: None },
             Fetched::Content(content) => Message { uid: *uid, size: content.raw.len() as i32, hold, content: Some(content) },
         };
         if let Some(full) = store(app, held, route.id, inbox, &message).await? {
@@ -87,15 +87,29 @@ pub async fn take(app: &App, held: &Held, connection: &mut imap::Connection, rou
     if new.len() > TOGETHER { return Ok((true, taken)) }
     if inbox.listed {
         let mut tx = held.begin(app).await?;
-        sqlx::query("UPDATE mail_route SET checked_at=$3, intake_code=NULL, from_uidvalidity=$4, from_uid=$5
-            WHERE organization=$1 AND id=$2 AND state='active' AND from_uidvalidity IS NOT DISTINCT FROM $6")
-            .bind(&route.organization).bind(route.id).bind(begun).bind(inbox.uidvalidity).bind(from).bind(route.from_uidvalidity).execute(&mut *tx).await.map_err(database)?;
+        sqlx::query("UPDATE mail_route SET checked_at=$3, intake_code=NULL, from_uidvalidity=$4, from_uid=$5, from_at=coalesce(from_at, $3), waited_uid=NULL
+            WHERE organization=$1 AND id=$2 AND state='active' AND from_uidvalidity IS NOT DISTINCT FROM $6 AND activated_at IS NOT DISTINCT FROM $7")
+            .bind(&route.organization).bind(route.id).bind(begun).bind(inbox.uidvalidity).bind(from).bind(route.from_uidvalidity).bind(route.activated_at).execute(&mut *tx).await.map_err(database)?;
         tx.commit().await.map_err(database)?;
     }
     Ok((false, taken))
 }
 
-struct Content { raw: Vec<u8>, message_id: Option<String>, digest: Option<[u8; 32]>, exact: [u8; 32], _space: content::Space }
+/// Those that the server received after the route was first activated. A search knows only days. The clocks may differ by a few
+/// minutes, so a message from shortly before can be among them; it is held.
+async fn since_activation(connection: &mut imap::Connection, route: &Route, uids: &[u32]) -> Result<Vec<i64>, Failure> {
+    let Some(first) = route.from_at.map(|at| at - chrono::Duration::minutes(5)) else { return Ok(uids.iter().map(|uid| i64::from(*uid)).collect()) };
+    let mut since = Vec::new();
+    for some in uids.chunks(500) {
+        for item in imap::fetch_batch(connection, some, "(UID INTERNALDATE)", 0).await? {
+            // Without a date nobody knows, and a person decides.
+            if let Some(uid) = item.uid && item.internal_date().is_none_or(|at| at >= first) { since.push(i64::from(uid)) }
+        }
+    }
+    Ok(since)
+}
+
+struct Content { raw: Vec<u8>, message_id: Option<String>, earlier: Vec<String>, digest: Option<[u8; 32]>, exact: [u8; 32], _space: content::Space }
 struct Message { uid: i64, size: i32, hold: Option<&'static str>, content: Option<Content> }
 enum Fetched { Content(Content), Without(&'static str), Gone }
 
@@ -125,9 +139,11 @@ async fn fetch(app: &App, held: &Held, connection: &mut imap::Connection, inbox:
     };
     if raw.len() > mime::MAX_MESSAGE_BYTES { return Ok(Fetched::Without(TOO_LARGE)) }
     let taken_apart = tokio::task::spawn_blocking(move || {
-        let message_id = mime::summarize(&raw).message_id.filter(|id| id.len() <= 998 && !id.contains('\0'));
+        let summary = mime::summarize(&raw);
+        let message_id = summary.message_id;
+        let earlier = summary.refs.into_iter().chain(summary.in_reply_to).collect();
         let (digest, exact) = (mime::digest(&raw), sha2::Sha256::digest(&raw).into());
-        Content { raw, message_id, digest, exact, _space: space }
+        Content { raw, message_id, earlier, digest, exact, _space: space }
     }).await;
     Ok(match taken_apart { Ok(content) => Fetched::Content(content), Err(_) => Fetched::Without(UNREADABLE) })
 }
@@ -151,11 +167,14 @@ async fn store(app: &App, held: &Held, route: Uuid, inbox: &Inbox<'_>, message: 
             .bind(route.id).bind(message_id).bind(digest.map(|d| &d[..])).fetch_one(&mut *tx).await.map_err(database)?;
         if twice { hold = Some(POSSIBLE_DUPLICATE) }
     }
+    let earlier = message.content.as_ref().map(|c| c.earlier.as_slice()).unwrap_or_default();
+    let conversation: Option<Uuid> = sqlx::query_scalar("SELECT coalesce(conversation, id) FROM routed_message WHERE route_id=$1 AND message_id = ANY($2) ORDER BY taken_at, id LIMIT 1")
+        .bind(route.id).bind(earlier).fetch_optional(&mut *tx).await.map_err(database)?;
     let id = Uuid::new_v4();
-    let stored = sqlx::query("INSERT INTO routed_message (organization,id,route_id,account_id,folder,uidvalidity,uid,message_id,digest,raw_digest,size)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (account_id,folder,uidvalidity,uid) DO NOTHING")
+    let stored = sqlx::query("INSERT INTO routed_message (organization,id,route_id,account_id,folder,uidvalidity,uid,message_id,digest,raw_digest,size,conversation)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (account_id,folder,uidvalidity,uid) DO NOTHING")
         .bind(organization).bind(id).bind(route.id).bind(held.account.id).bind(inbox.name).bind(inbox.uidvalidity).bind(message.uid).bind(message_id)
-        .bind(digest.map(|d| &d[..])).bind(exact.map(|d| &d[..])).bind(message.size).execute(&mut *tx).await.map_err(database)?;
+        .bind(digest.map(|d| &d[..])).bind(exact.map(|d| &d[..])).bind(message.size).bind(conversation).execute(&mut *tx).await.map_err(database)?;
     if stored.rows_affected() == 1 {
         if let Some(content) = &message.content { content::write_routed(&mut tx, id, &content.raw).await.map_err(database)?; }
         state::add(&mut tx, &route, id, hold).await.map_err(database)?;

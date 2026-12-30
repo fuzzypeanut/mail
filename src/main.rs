@@ -319,12 +319,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/routing/mailboxes"), get(routing::mailbox::list).post(routing::mailbox::create).put(routing::mailbox::update).delete(routing::mailbox::remove))
         .route(&route("/routing/mailboxes/test"), post(routing::mailbox::test))
         .route(&route("/routing/routes"), get(routing::http::routes).post(routing::http::create).put(routing::http::update).delete(routing::http::remove))
+        .route(&route("/routing/routes/activate"), post(routing::http::activate))
+        .route(&route("/routing/routes/test"), post(routing::http::test))
         .route(&route("/routing/routes/pause"), post(routing::http::pause))
         .route(&route("/routing/routes/resume"), post(routing::http::resume))
         .route(&route("/routing/deliveries"), get(routing::http::deliveries))
         .route(&route("/routing/deliveries/repeat"), post(routing::http::repeat))
         .route(&route("/routing/deliveries/reassign"), post(routing::http::reassign))
         .route(&route("/routing/deliveries/discard"), post(routing::http::discard))
+        // For applications and no member: the receiver of a delivery reads its parts.
+        .route(&route(&format!("{}/deliveries/{{delivery}}/parts/{{part}}", routing::parts::ROUTE)), get(routing::parts::read))
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -386,6 +390,7 @@ async fn main() -> Result<()> {
     });
     sync::spawn(app.clone());
     send::spawn(app.clone());
+    routing::deliver::spawn(app.clone());
     // PRD 0093: with an engine selected, what Mail committed and the engine was not told, or did not acknowledge,
     // before the last stop is replayed now. Without one this does nothing: no engine is the default.
     // And not once: the recovery runs for as long as the service does. It asks first for every withdrawal of access

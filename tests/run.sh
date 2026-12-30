@@ -277,9 +277,9 @@ chmod 0777 "$root/dovecot-exchange"
 # PRD 0099: routes of an organization's mailbox, with the platform's grants and the receiver given by the tests.
 routing_tests() {
     docker stop "$project-mail" >/dev/null
-    hosting_ran 7 routing::tests -- --ignored --test-threads=1
+    hosting_ran 10 routing::tests -- --ignored --test-threads=1
     docker start "$project-mail" >/dev/null
-    echo 'PASS PRD 0099 without the platform contracts of PRD 0100: new mail of an organization'"'"'s mailbox taken once with its delivery, old and blocked mail never, a copy and a renumbered mailbox held, limits that lose nothing, nothing without authority and an end within 5 seconds of a withdrawal, claims and outcomes, pause, change, reassignment, removal and retention; no member has the mailbox. No application was called'
+    echo 'PASS PRD 0099 without a call by the platform (PRD 0100): new mail of an organization'"'"'s mailbox taken once with its delivery, old and blocked mail never, a copy and a renumbered mailbox held, limits that lose nothing, nothing without authority and an end within 5 seconds of a withdrawal, claims and outcomes, pause, change, reassignment, removal and retention; one effect at a given receiver after lost answers, every answer of it, its reading back of parts and nobody else; no member has the mailbox. No application was called'
 }
 if [ "${FP_TEST_SUITE:-api}" = routing ]; then
     routing_tests

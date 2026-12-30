@@ -3,7 +3,6 @@
 //! A delivery is `held` (waits for a person or for authority), `queued`, `sending` (one worker has it), `accepted`, `failed`, or
 //! `discarded`. Its ID stays the same for every attempt, and the receiver makes one effect of it. So an attempt that ended
 //! without an answer goes back into the queue, unlike a message that may have been sent by SMTP.
-#![cfg_attr(not(test), allow(dead_code, reason = "activation and the worker need the contracts of PRD 0100"))]
 
 use std::time::Duration;
 use sqlx::{PgConnection, PgPool};
@@ -24,7 +23,7 @@ const CONTENT: &str = "7 days";
 const RECORD: &str = "180 days";
 
 /// Holds that end when the grant is valid again, or when the route gets a new one.
-const AUTHORITY: [&str; 7] = [Refused::Unconfirmed.code(), Refused::Withdrawn.code(), Refused::Unknown.code(), Refused::MailInactive.code(), Refused::ReceiverInactive.code(),
+const AUTHORITY: [&str; 9] = [Refused::Mismatch.code(), Refused::NotSelected.code(), Refused::Unconfirmed.code(), Refused::Withdrawn.code(), Refused::Unknown.code(), Refused::MailInactive.code(), Refused::ReceiverInactive.code(),
     Refused::InterfaceUnavailable.code(), Refused::SetAside.code()];
 /// Holds that a person ends, who confirms that the receiver may get the message twice.
 pub const POSSIBLE_DUPLICATE: &str = "POSSIBLE_DUPLICATE";
@@ -35,16 +34,20 @@ pub const UNREADABLE: &str = "MESSAGE_UNREADABLE";
 pub const TOO_LARGE: &str = "MESSAGE_TOO_LARGE";
 pub const DESTINATION_CHANGED: &str = "DESTINATION_CHANGED";
 pub const ROUTE_PAUSED: &str = "ROUTE_PAUSED";
+/// It was in the mailbox before the route got its present destination, and was never sent anywhere.
+pub const WAITED: &str = "WAITED_FOR_EARLIER_DESTINATION";
+/// The receiver says that the destination does not exist now.
+pub const DESTINATION_GONE: &str = "DESTINATION_GONE";
 
 #[derive(sqlx::FromRow, Clone, Debug)]
 pub struct Route {
     pub organization: String, pub id: Uuid, pub revision: i64, pub account_id: Option<Uuid>, pub provider: String, pub interface_major: i32,
     pub destination: String, pub grant_id: Option<String>, pub mailbox_copy: bool, pub attachments: bool, pub state: String, pub blocked_code: Option<String>,
-    pub from_uidvalidity: Option<i64>, pub from_uid: Option<i64>, pub checked_at: Option<chrono::DateTime<chrono::Utc>>, pub intake_code: Option<String>,
+    pub from_uidvalidity: Option<i64>, pub from_uid: Option<i64>, pub from_at: Option<chrono::DateTime<chrono::Utc>>, pub waited_uid: Option<i64>, pub checked_at: Option<chrono::DateTime<chrono::Utc>>, pub intake_code: Option<String>,
     pub last_success_at: Option<chrono::DateTime<chrono::Utc>>, pub activated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 pub const ROUTE: &str = "organization,id,revision,account_id,provider,interface_major,destination,grant_id,mailbox_copy,attachments,state,blocked_code,
-    from_uidvalidity,from_uid,checked_at,intake_code,last_success_at,activated_at";
+    from_uidvalidity,from_uid,from_at,waited_uid,checked_at,intake_code,last_success_at,activated_at";
 
 /// The route of this administrator's organization, locked for a change. Others are not found.
 pub async fn locked(tx: &mut PgConnection, who: &Actor, id: Uuid, revision: i64) -> Result<Route, Fault> {
@@ -57,17 +60,19 @@ pub async fn locked(tx: &mut PgConnection, who: &Actor, id: Uuid, revision: i64)
 #[derive(Clone, Copy, Debug)]
 pub struct Beginning { pub uidvalidity: i64, pub uid: i64 }
 
-/// Activate a route with the grant that the platform made for it, or give it a new grant in place of one that was withdrawn.
+/// Activate a route with the grant that the platform made for it (`waits`: which an administrator has not confirmed yet), or give it a new grant in place of one that was withdrawn.
 /// Mail that was there before never goes to the application. A route that was active before goes on where it was: what
-/// arrived meanwhile waited in the mailbox.
-pub async fn activate(db: &PgPool, who: &Actor, id: Uuid, revision: i64, grant: &str, beginning: Beginning) -> Result<Route, Fault> {
+/// arrived meanwhile waited in the mailbox. If the route has another destination since, that mail is taken but held, as
+/// what had been taken for the earlier destination is.
+pub async fn activate(db: &PgPool, who: &Actor, id: Uuid, revision: i64, grant: &str, beginning: Beginning, waits: Option<Refused>) -> Result<Route, Fault> {
     let mut tx = db.begin().await?;
     let route = locked(&mut tx, who, id, revision).await?;
     if route.state == "active" && route.blocked_code.is_none() { return Err(conflict("ROUTE_ACTIVE", "This route is active already.")) }
     let route: Route = sqlx::query_as(&format!("UPDATE mail_route SET state='active', grant_id=$3, revision=revision+1, activated_at=clock_timestamp(), updated_at=clock_timestamp(),
-            blocked_code=NULL, blocked_since=NULL, checked_at=coalesce(checked_at, clock_timestamp()),
-            from_uidvalidity=coalesce(from_uidvalidity, $4), from_uid=coalesce(from_uid, $5) WHERE organization=$1 AND id=$2 RETURNING {ROUTE}"))
-        .bind(&route.organization).bind(id).bind(grant).bind(beginning.uidvalidity).bind(beginning.uid).fetch_one(&mut *tx).await.map_err(|error| match error.as_database_error() {
+            blocked_code=$6, blocked_since=CASE WHEN $6::text IS NOT NULL THEN clock_timestamp() END, checked_at=coalesce(checked_at, clock_timestamp()),
+            waited_uid=CASE WHEN state='draft' AND from_uidvalidity=$4 THEN greatest($5, waited_uid) WHEN from_uidvalidity=$4 THEN waited_uid END,
+            from_uidvalidity=coalesce(from_uidvalidity, $4), from_uid=coalesce(from_uid, $5), from_at=coalesce(from_at, clock_timestamp()) WHERE organization=$1 AND id=$2 RETURNING {ROUTE}"))
+        .bind(&route.organization).bind(id).bind(grant).bind(beginning.uidvalidity).bind(beginning.uid).bind(waits.map(Refused::code)).fetch_one(&mut *tx).await.map_err(|error| match error.as_database_error() {
             Some(e) if e.is_unique_violation() => conflict("GRANT_IN_USE", "Another route has this connection already. Each route needs its own."),
             _ => Fault::from(error),
         })?;
@@ -125,8 +130,10 @@ async fn due_again(tx: &mut PgConnection, route: &Route, codes: &[&str]) -> Resu
 
 /// The grant is valid: what was held for want of it is due again.
 pub async fn release(db: &PgPool, organization: &str, route: Uuid, grant: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE route_delivery d SET status='queued', hold_code=NULL, not_before=clock_timestamp(), updated_at=clock_timestamp()
-        FROM mail_route r WHERE r.organization=$1 AND r.id=$2 AND r.state='active' AND d.organization=$1 AND d.route_id=$2 AND d.grant_id=$3 AND d.status='held' AND d.hold_code = ANY($4)")
+    // An administrator's change that has them locked now decides itself what becomes of them.
+    sqlx::query("WITH free AS MATERIALIZED (SELECT d.id FROM route_delivery d JOIN mail_route r ON r.organization=d.organization AND r.id=d.route_id
+            WHERE r.organization=$1 AND r.id=$2 AND r.state='active' AND r.grant_id=$3 AND d.grant_id=$3 AND d.status='held' AND d.hold_code = ANY($4) FOR UPDATE OF d SKIP LOCKED)
+        UPDATE route_delivery SET status='queued', hold_code=NULL, not_before=clock_timestamp(), updated_at=clock_timestamp() WHERE id IN (SELECT id FROM free)")
         .bind(organization).bind(route).bind(grant).bind(&AUTHORITY[..]).execute(db).await?;
     Ok(())
 }
@@ -134,7 +141,7 @@ pub async fn release(db: &PgPool, organization: &str, route: Uuid, grant: &str) 
 /// What an administrator chooses for a route.
 pub struct Wanted { pub provider: String, pub interface_major: i32, pub destination: String, pub mailbox_copy: bool, pub attachments: bool }
 
-/// Change a route. A new receiver or destination needs a new grant, so the route is a draft again, and the deliveries that wait
+/// Change a route. Whether attachments go along also counts for what waits and was never sent. A new receiver or destination needs a new grant, so the route is a draft again, and the deliveries that wait
 /// stay with the old one until an administrator decides.
 pub async fn change(db: &PgPool, who: &Actor, id: Uuid, revision: i64, wanted: &Wanted) -> Result<Route, Fault> {
     let mut tx = db.begin().await?;
@@ -146,6 +153,12 @@ pub async fn change(db: &PgPool, who: &Actor, id: Uuid, revision: i64, wanted: &
         WHERE organization=$1 AND id=$2 RETURNING {ROUTE}"))
         .bind(&who.organization).bind(id).bind(&wanted.provider).bind(wanted.interface_major).bind(&wanted.destination).bind(wanted.mailbox_copy)
         .bind(wanted.attachments).bind(elsewhere).fetch_one(&mut *tx).await?;
+    if before.attachments != wanted.attachments {
+        // What the receiver may have seen keeps its digest and so its choice.
+        sqlx::query(&format!("UPDATE route_delivery d SET attachments=$3, content_digest={}, updated_at=clock_timestamp() FROM routed_message m
+            WHERE d.organization=$1 AND d.route_id=$2 AND d.status IN ('held','queued','failed') AND NOT d.tried AND m.organization=d.organization AND m.id=d.message", digest("$3")))
+            .bind(&who.organization).bind(id).bind(wanted.attachments).execute(&mut *tx).await?;
+    }
     if elsewhere {
         sqlx::query("UPDATE route_delivery SET status='held', hold_code=$3, updated_at=clock_timestamp()
             WHERE organization=$1 AND route_id=$2 AND (status='queued' OR hold_code=$4 OR hold_code = ANY($5))")
@@ -199,17 +212,40 @@ pub async fn full(tx: &mut PgConnection, organization: &str, route: Uuid, bytes:
     Ok((stored + bytes > BYTES).then_some("STORAGE_FULL"))
 }
 
+/// SQL: the digest of a delivery of message `m`: the message, and whether its attachments go along.
+fn digest(attachments: &str) -> String { format!("sha256(m.raw_digest || convert_to(CASE WHEN {attachments} THEN 'attachments' ELSE 'no attachments' END, 'UTF8'))") }
+
 /// Add the delivery of a stored message to its route.
 pub async fn add(tx: &mut PgConnection, route: &Route, message: Uuid, hold: Option<&str>) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO route_delivery (organization,id,route_id,route_revision,message,provider,interface_major,destination,grant_id,status,hold_code,attachments,content_digest)
-        SELECT $1,$2,$3,$4,m.id,$6,$7,$8,$9,CASE WHEN $10::text IS NULL THEN 'queued' ELSE 'held' END,$10,$11,
-            sha256(m.raw_digest || convert_to(CASE WHEN $11 THEN 'attachments' ELSE 'no attachments' END, 'UTF8'))
-        FROM routed_message m WHERE m.organization=$1 AND m.id=$5")
+    sqlx::query(&format!("INSERT INTO route_delivery (organization,id,route_id,route_revision,message,provider,interface_major,destination,grant_id,status,hold_code,attachments,content_digest)
+        SELECT $1,$2,$3,$4,m.id,$6,$7,$8,$9,CASE WHEN $10::text IS NULL THEN 'queued' ELSE 'held' END,$10,$11,{}
+        FROM routed_message m WHERE m.organization=$1 AND m.id=$5", digest("$11")))
         .bind(&route.organization).bind(id).bind(route.id).bind(route.revision).bind(message).bind(&route.provider).bind(route.interface_major)
         .bind(&route.destination).bind(&route.grant_id).bind(hold).bind(route.attachments).execute(&mut *tx).await?;
     super::audit(tx, &route.organization, "route.taken", id, if hold.is_some() { "held" } else { "queued" }).await?;
     Ok(id)
+}
+
+/// A synthetic message with a delivery of its own. One at a time, so that nobody fills a receiver with them.
+pub async fn test(db: &PgPool, who: &Actor, id: Uuid, made: fn(&str, Uuid, chrono::DateTime<chrono::Utc>) -> Vec<u8>) -> Result<Uuid, Fault> {
+    let mut tx = db.begin().await?;
+    alone(&mut tx, &who.organization).await?;
+    let route: Route = sqlx::query_as(&format!("SELECT {ROUTE} FROM mail_route WHERE organization=$1 AND id=$2 AND state<>'removed' FOR UPDATE"))
+        .bind(&who.organization).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    if route.state != "active" { return Err(NOT_ACTIVE) }
+    let (address, waits): (String, bool) = sqlx::query_as("SELECT email, EXISTS (SELECT FROM route_delivery d JOIN routed_message m ON m.organization=d.organization AND m.id=d.message
+            WHERE d.organization=$1 AND d.route_id=$3 AND m.test AND d.status IN ('held','queued','sending')) FROM account WHERE organization=$1 AND id=$2")
+        .bind(&who.organization).bind(route.account_id).bind(id).fetch_one(&mut *tx).await?;
+    if waits { return Err(conflict("TEST_RUNNING", "The last test message still waits.")) }
+    let (message, raw) = (Uuid::new_v4(), made(&address, Uuid::new_v4(), chrono::Utc::now()));
+    if full(&mut tx, &who.organization, id, raw.len() as i64).await?.is_some() { return Err(conflict("QUEUE_FULL", "Too many messages wait for this route.")) }
+    sqlx::query("INSERT INTO routed_message (organization,id,route_id,raw_digest,size,raw,test) VALUES ($1,$2,$3,sha256($4),length($4),$4,true)")
+        .bind(&who.organization).bind(message).bind(id).bind(&raw).execute(&mut *tx).await?;
+    let delivery = add(&mut tx, &route, message, None).await?;
+    audit(&mut *tx, who, "route.test", Some(delivery), "success").await?;
+    tx.commit().await?;
+    Ok(delivery)
 }
 
 /// A delivery that one worker has claimed.
@@ -222,14 +258,17 @@ pub struct Job { pub organization: String, pub id: Uuid, pub claim: Uuid, pub ro
 pub enum Outcome {
     /// The receiver has committed, now or in an earlier attempt.
     Accepted { reference: Option<String> },
-    /// Nobody knows whether the receiver has it, or it asked for another attempt. Seconds that it asked to wait.
-    Again { code: &'static str, after: Option<i64> },
+    /// Nobody knows whether the receiver has it, or it asked for another attempt. Seconds that it asked to wait, and whether
+    /// it may have got the message.
+    Again { code: &'static str, after: Option<i64>, reached: bool },
     /// The receiver refuses the message for good.
     Rejected { code: &'static str },
     /// The platform says that Mail may not deliver. The attempt does not count.
     Refused(Refused),
-    /// The platform does not answer. The attempt does not count.
-    Unanswered,
+    /// A person has to look at it.
+    Held { code: &'static str },
+    /// The platform does not answer, or asks to wait so many seconds. The attempt does not count.
+    Unanswered { after: Option<i64> },
 }
 
 /// Seconds until the next attempt: 1 minute, doubling to 1 hour.
@@ -241,18 +280,24 @@ pub async fn claim(db: &PgPool, free: i64, lease: Duration) -> Result<Vec<Job>, 
     let mut tx = db.begin().await?;
     // One replica claims at a time, so that together they keep the limit for a receiver.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('mail route claims'))").execute(&mut *tx).await?;
-    // The receiver makes one effect of a delivery, so it is safe to repeat an attempt that nobody finished.
+    // The receiver makes one effect of a delivery, so it is safe to repeat an attempt that nobody finished. It counts and waits as
+    // others do: the message itself may be what ended the process.
+    let expired = "d.id IN (SELECT id FROM route_delivery WHERE status='sending' AND lease_until < clock_timestamp() FOR UPDATE SKIP LOCKED)";
+    sqlx::query(&format!("UPDATE route_delivery d SET status='failed', claim=NULL, lease_until=NULL, error_code='OUTCOME_UNKNOWN', tried=true, updated_at=clock_timestamp()
+        WHERE d.attempts >= {ATTEMPTS} AND {expired}")).execute(&mut *tx).await?;
     sqlx::query(&format!("UPDATE route_delivery d SET {}, error_code='OUTCOME_UNKNOWN', tried=true FROM mail_route r
-        WHERE r.organization=d.organization AND r.id=d.route_id AND d.status='sending' AND d.lease_until < clock_timestamp()", back("0"))).execute(&mut *tx).await?;
-    let jobs = sqlx::query_as("UPDATE route_delivery SET status='sending', attempts=attempts+1, claim=gen_random_uuid(),
-            lease_until=clock_timestamp() + make_interval(secs => $2), updated_at=clock_timestamp()
-        WHERE status='queued' AND id IN (SELECT id FROM (
+        WHERE r.organization=d.organization AND r.id=d.route_id AND {expired}", back("least(3600, 60 * power(2, least(d.attempts - 1, 6)))"))).execute(&mut *tx).await?;
+    // Whoever changes a route has its deliveries locked. They are left out here and not waited for.
+    let jobs = sqlx::query_as("WITH free AS MATERIALIZED (SELECT id FROM route_delivery WHERE status='queued' AND id IN (SELECT id FROM (
             SELECT id, organization, provider, not_before, row_number() OVER (PARTITION BY organization, provider ORDER BY turn, not_before, id) AS place FROM (
                 SELECT d.id, d.organization, d.provider, d.not_before, row_number() OVER (PARTITION BY d.route_id ORDER BY d.not_before, d.created_at, d.id) AS turn
                 FROM route_delivery d JOIN mail_route r ON r.organization=d.organization AND r.id=d.route_id
                 WHERE d.status='queued' AND d.not_before <= clock_timestamp() AND r.state='active') due) candidate
             WHERE place + (SELECT count(*) FROM route_delivery b WHERE b.status='sending' AND b.organization=candidate.organization AND b.provider=candidate.provider) <= $3
-            ORDER BY place, not_before, id LIMIT $1)
+            ORDER BY place, not_before, id LIMIT $1) FOR UPDATE SKIP LOCKED)
+        UPDATE route_delivery SET status='sending', attempts=attempts+1, claim=gen_random_uuid(),
+            lease_until=clock_timestamp() + make_interval(secs => $2), updated_at=clock_timestamp()
+        WHERE id IN (SELECT id FROM free)
         RETURNING organization,id,claim,route_id,message,provider,interface_major,destination,grant_id,attempts")
         .bind(free).bind(lease.as_secs_f64()).bind(PER_RECEIVER).fetch_all(&mut *tx).await?;
     tx.commit().await?;
@@ -264,7 +309,8 @@ pub async fn claim(db: &PgPool, free: i64, lease: Duration) -> Result<Vec<Job>, 
 fn back(seconds: &str) -> String {
     let reason = format!("CASE WHEN (r.provider, r.interface_major, r.destination) <> (d.provider, d.interface_major, d.destination) OR r.state IN ('draft','removed') THEN '{DESTINATION_CHANGED}'
         WHEN r.state <> 'active' THEN '{ROUTE_PAUSED}' END");
-    format!("status=CASE WHEN {reason} IS NULL THEN 'queued' ELSE 'held' END, hold_code={reason}, claim=NULL, lease_until=NULL,
+    // The route may have a new grant for the same destination.
+    format!("grant_id=CASE WHEN {reason} IS NULL THEN r.grant_id ELSE d.grant_id END, status=CASE WHEN {reason} IS NULL THEN 'queued' ELSE 'held' END, hold_code={reason}, claim=NULL, lease_until=NULL,
         not_before=clock_timestamp() + make_interval(secs => {seconds}), updated_at=clock_timestamp()")
 }
 
@@ -272,7 +318,8 @@ fn back(seconds: &str) -> String {
 pub async fn settle(db: &PgPool, job: &Job, outcome: &Outcome) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
     // The route first, as every change of a route does.
-    sqlx::query("SELECT FROM mail_route WHERE organization=$1 AND id=$2 FOR UPDATE").bind(&job.organization).bind(job.route_id).execute(&mut *tx).await?;
+    let renewed: bool = sqlx::query_scalar("SELECT state='active' AND grant_id<>$3 AND (provider, interface_major, destination) = ($4, $5, $6) FROM mail_route WHERE organization=$1 AND id=$2 FOR UPDATE")
+        .bind(&job.organization).bind(job.route_id).bind(&job.grant_id).bind(&job.provider).bind(job.interface_major).bind(&job.destination).fetch_optional(&mut *tx).await?.flatten().unwrap_or(false);
     let done = |set: &str| format!("UPDATE route_delivery d SET {set} FROM mail_route r
         WHERE d.organization=$1 AND d.id=$2 AND d.claim=$3 AND d.status='sending' AND r.organization=d.organization AND r.id=d.route_id");
     let ended = "claim=NULL, lease_until=NULL, updated_at=clock_timestamp()";
@@ -280,20 +327,25 @@ pub async fn settle(db: &PgPool, job: &Job, outcome: &Outcome) -> Result<bool, s
     let (statement, recorded) = match outcome {
         Outcome::Accepted { .. } => (done(&format!("status='accepted', tried=true, error_code=NULL, reference=$4, {ended}")), Some("accepted")),
         Outcome::Rejected { .. } => (done(&format!("status='failed', tried=true, error_code=$4, {ended}")), Some("failed")),
-        Outcome::Again { .. } if last => (done(&format!("status='failed', tried=true, error_code=$4, {ended}")), Some("failed")),
-        Outcome::Again { .. } => (done(&format!("error_code=$4, tried=true, {}", back("$5::int8"))), None),
+        Outcome::Held { .. } => (done(&format!("status='held', hold_code=$4, {ended}")), Some("held")),
+        Outcome::Again { .. } if last => (done(&format!("status='failed', tried=tried OR $5, error_code=$4, {ended}")), Some("failed")),
+        Outcome::Again { .. } => (done(&format!("error_code=$4, tried=tried OR $6, unanswered=0, {}", back("$5::int8"))), None),
+        // The refusal is about the grant of the attempt. If the route has a new one for the same destination, that one counts.
+        Outcome::Refused(_) if renewed => (done(&format!("attempts=attempts-1, {}", back("0"))), None),
         Outcome::Refused(_) => (done(&format!("status='held', hold_code=$4, attempts=attempts-1, {ended}")), Some("held")),
-        Outcome::Unanswered => (done(&format!("attempts=attempts-1, {}", back("30"))), None),
+        Outcome::Unanswered { .. } => (done(&format!("attempts=attempts-1, unanswered=unanswered+1, {}", back("greatest($4::int8, 30 * power(2, least(unanswered, 6)))"))), None),
     };
     let query = sqlx::query(&statement).bind(&job.organization).bind(job.id).bind(job.claim);
     let settled = match outcome {
         Outcome::Accepted { reference } => query.bind(reference),
         Outcome::Rejected { code } => query.bind(*code),
-        Outcome::Again { code, .. } if last => query.bind(*code),
+        Outcome::Held { code } => query.bind(*code),
+        Outcome::Again { code, reached, .. } if last => query.bind(*code).bind(*reached),
         // The receiver may ask for more time than Mail would wait, within a day.
-        Outcome::Again { code, after } => query.bind(*code).bind(after.unwrap_or(0).clamp(wait(job.attempts), 24 * 60 * 60)),
+        Outcome::Again { code, after, reached } => query.bind(*code).bind(after.unwrap_or(0).clamp(wait(job.attempts), 24 * 60 * 60)).bind(*reached),
+        Outcome::Refused(_) if renewed => query,
         Outcome::Refused(why) => query.bind(why.code()),
-        Outcome::Unanswered => query,
+        Outcome::Unanswered { after } => query.bind(after.unwrap_or(0).clamp(0, 60 * 60)),
     }.execute(&mut *tx).await?.rows_affected() == 1;
     if !settled { tx.rollback().await?; return Ok(false) }
     if recorded == Some("accepted") {
@@ -305,7 +357,7 @@ pub async fn settle(db: &PgPool, job: &Job, outcome: &Outcome) -> Result<bool, s
 }
 
 #[derive(sqlx::FromRow)]
-struct Decided { route_id: Uuid, status: String, hold_code: Option<String>, tried: bool, message: Uuid, content: bool, elsewhere: bool, active: bool }
+struct Decided { again: bool, route_id: Uuid, status: String, hold_code: Option<String>, tried: bool, message: Uuid, content: bool, elsewhere: bool, active: bool }
 
 impl Decided {
     /// Whether some receiver may already have the message under another delivery ID.
@@ -316,7 +368,8 @@ impl Decided {
 async fn decided(tx: &mut PgConnection, who: &Actor, id: Uuid) -> Result<Decided, Fault> {
     let route: Uuid = sqlx::query_scalar("SELECT route_id FROM route_delivery WHERE organization=$1 AND id=$2").bind(&who.organization).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
     sqlx::query("SELECT FROM mail_route WHERE organization=$1 AND id=$2 FOR UPDATE").bind(&who.organization).bind(route).execute(&mut *tx).await?;
-    sqlx::query_as("SELECT d.route_id, d.status, d.hold_code, d.tried, d.message, m.raw IS NOT NULL AS content, r.state='active' AS active,
+    // `again`: the intake would take it once more if there were no record of it.
+    sqlx::query_as("SELECT coalesce(m.account_id=r.account_id AND m.uidvalidity=r.from_uidvalidity AND m.uid > r.from_uid, false) AS again, d.route_id, d.status, d.hold_code, d.tried, d.message, m.raw IS NOT NULL AS content, r.state='active' AS active,
             (r.provider, r.interface_major, r.destination) <> (d.provider, d.interface_major, d.destination) AS elsewhere
         FROM route_delivery d JOIN mail_route r ON r.organization=d.organization AND r.id=d.route_id JOIN routed_message m ON m.organization=d.organization AND m.id=d.message
         WHERE d.organization=$1 AND d.id=$2 FOR UPDATE OF d").bind(&who.organization).bind(id).fetch_optional(tx).await?.ok_or(MISSING)
@@ -336,7 +389,7 @@ pub async fn repeat(db: &PgPool, who: &Actor, id: Uuid, confirmed: bool) -> Resu
     if delivery.elsewhere { return Err(conflict(DESTINATION_CHANGED, "The route has another destination now. Send the message there instead, or discard it.")) }
     if !delivery.active { return Err(NOT_ACTIVE) }
     if !delivery.content {
-        if delivery.hold_code.as_deref() != Some(UNREADABLE) { return Err(NO_CONTENT) }
+        if delivery.hold_code.as_deref() != Some(UNREADABLE) || !delivery.again { return Err(NO_CONTENT) }
         // Take it from the mailbox again, as if it were new. It was never sent anywhere.
         sqlx::query("DELETE FROM route_delivery WHERE organization=$1 AND id=$2").bind(&who.organization).bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM routed_message WHERE organization=$1 AND id=$2").bind(&who.organization).bind(delivery.message).execute(&mut *tx).await?;
@@ -379,25 +432,29 @@ pub async fn reassign(db: &PgPool, who: &Actor, id: Uuid, confirmed: bool) -> Re
     sqlx::query("UPDATE route_delivery SET status='discarded', hold_code=NULL, updated_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(&who.organization).bind(id).execute(&mut *tx).await?;
     let route: Route = sqlx::query_as(&format!("SELECT {ROUTE} FROM mail_route WHERE organization=$1 AND id=$2")).bind(&who.organization).bind(delivery.route_id).fetch_one(&mut *tx).await?;
     let new = add(&mut tx, &route, delivery.message, None).await?;
-    sqlx::query("UPDATE route_delivery SET replaces=$3 WHERE organization=$1 AND id=$2").bind(&who.organization).bind(new).bind(id).execute(&mut *tx).await?;
+    // The confirmation is for this destination. The next one has to be confirmed again, the first one too if the route returns.
+    sqlx::query("UPDATE route_delivery SET replaces=$3, tried=$4 WHERE organization=$1 AND id=$2").bind(&who.organization).bind(new).bind(id).bind(delivery.tried || delivery.doubtful()).execute(&mut *tx).await?;
     audit(&mut *tx, who, "route.reassign", Some(new), if confirmed { "confirmed" } else { "success" }).await?;
     tx.commit().await?;
     Ok(new)
 }
 
-/// Remove the content of what was accepted some days ago, and old records whose message is no longer listed in the mailbox:
-/// while it is, the record keeps it from being taken again. What is held or failed stays until an administrator decides.
+/// Remove the content of what was accepted some days ago, and old records. That a message was taken stays known as long as the
+/// route has this mailbox with this numbering, because without it the message would be taken again. Whether the cache lists
+/// it says nothing: the cache may just be made anew. What is held or failed stays until an administrator decides.
 pub async fn forget(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(&format!("UPDATE routed_message SET raw=NULL WHERE id IN (SELECT m.id FROM route_delivery d JOIN routed_message m ON m.organization=d.organization AND m.id=d.message
         WHERE d.status='accepted' AND d.updated_at < clock_timestamp() - interval '{CONTENT}' AND m.raw IS NOT NULL ORDER BY d.updated_at LIMIT 50)")).execute(db).await?;
+    let kept = "EXISTS (SELECT FROM mail_route r WHERE r.organization=m.organization AND r.id=m.route_id AND r.account_id=m.account_id AND r.from_uidvalidity=m.uidvalidity)";
     let old: Vec<Uuid> = sqlx::query_scalar(&format!("SELECT m.id FROM routed_message m WHERE m.raw IS NULL AND m.taken_at < clock_timestamp() - interval '{RECORD}'
           AND NOT EXISTS (SELECT FROM route_delivery d WHERE d.message=m.id AND (d.status NOT IN ('accepted','discarded') OR d.updated_at >= clock_timestamp() - interval '{RECORD}'))
-          AND NOT EXISTS (SELECT FROM message c JOIN folder f ON f.id=c.folder_id WHERE f.account_id=m.account_id AND f.name=m.folder AND c.uidvalidity=m.uidvalidity AND c.uid=m.uid)
+          AND (NOT {kept} OR EXISTS (SELECT FROM route_delivery d WHERE d.message=m.id))
         LIMIT 500")).fetch_all(db).await?;
     if old.is_empty() { return Ok(()) }
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM route_delivery WHERE message = ANY($1)").bind(&old).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM routed_message WHERE id = ANY($1)").bind(&old).execute(&mut *tx).await?;
+    sqlx::query(&format!("DELETE FROM routed_message m WHERE id = ANY($1) AND NOT {kept}")).bind(&old).execute(&mut *tx).await?;
+    sqlx::query("UPDATE routed_message SET message_id=NULL, digest=NULL, raw_digest=NULL WHERE id = ANY($1)").bind(&old).execute(&mut *tx).await?;
     tx.commit().await
 }
 

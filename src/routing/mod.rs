@@ -5,15 +5,21 @@
 //!   member's access.
 //! - `intake`: part of the synchronization. Mail's own copy of a message and its delivery are stored in one transaction.
 //! - `state`: routes and deliveries, and every change between their states.
+//! - `platform`: the calls between applications of the platform (PRD 0100). The only place that knows how they are made.
+//! - `envelope`: what the receiver gets of a message. `deliver`: the worker that gives it. `parts`: the receiver reads the rest.
 //! - `http`: what an administrator sees and does. Metadata only, never the content of a message.
 //!
-//! Not here yet: the calls to the receiver and the grants. They need the platform's contracts of PRD 0100. Until then no
-//! route can be activated, so nothing is synchronized or taken outside tests.
+//! The platform's part of PRD 0100 is not in the SDK yet (`platform`). Until then no route can be activated, so nothing is
+//! synchronized, taken or delivered outside tests.
 
 pub mod authority;
+pub mod deliver;
+pub mod envelope;
 pub mod http;
 pub mod intake;
 pub mod mailbox;
+pub mod parts;
+pub mod platform;
 pub mod state;
 #[cfg(test)]
 mod tests;

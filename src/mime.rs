@@ -14,7 +14,9 @@ pub const NOT_SHOWN: &str = "This message can't be shown, because its header is 
 
 /// A message in a message is read only as it is. One that is encoded, which RFC 2046 forbids, is a file like others, so that
 /// the limits for headers hold in every depth.
-pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(400).max_encoded_nesting(0) }
+pub fn parser() -> MessageParser { MessageParser::new().max_depth(12).max_parts(MAX_PARTS).max_encoded_nesting(0) }
+/// Whatever comes after so many parts of a message is not read.
+pub const MAX_PARTS: usize = 400;
 
 /// None if it is too large, or if a header in it is over the limits (`headers`).
 pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
@@ -25,7 +27,7 @@ pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Mailbox { #[serde(default)] pub name: String, pub address: String }
 
-fn mailboxes(list: Option<mail_parser::AddressList<'_>>) -> Vec<Mailbox> {
+pub fn mailboxes(list: Option<mail_parser::AddressList<'_>>) -> Vec<Mailbox> {
     list.map(|list| list.mailboxes().filter_map(|m| m.address().map(|a| Mailbox {
         name: clean_line(m.name().unwrap_or_default(), 200), address: clean_line(a, 254),
     })).take(500).collect()).unwrap_or_default()
@@ -492,8 +494,10 @@ pub struct View {
     pub invitation: Option<Value>,
 }
 
-pub fn attachments(message: &Message<'_>) -> Vec<Attachment> {
-    message.attachments().enumerate().take(200).map(|(index, part)| {
+pub fn attachments(message: &Message<'_>) -> Vec<Attachment> { listed(message).take(200).collect() }
+
+fn listed<'a>(message: &'a Message<'_>) -> impl Iterator<Item = Attachment> + 'a {
+    message.attachments().enumerate().map(|(index, part)| {
         let content_type = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
             .unwrap_or_else(|| "application/octet-stream".into());
         let name = part.attachment_name().map(|n| safe_filename(n)).unwrap_or_else(|| {
@@ -501,7 +505,15 @@ pub fn attachments(message: &Message<'_>) -> Vec<Attachment> {
         });
         Attachment { index, name, content_type, size: part.decoded_len(), inline: part.is_inline() && part.content_id().is_some(),
             content_id: part.content_id().map(|c| clean_id(c)) }
-    }).collect()
+    })
+}
+
+/// Every attachment with its bytes, also beyond those that are shown.
+pub fn every_attachment<'a>(message: &'a Message<'_>) -> impl Iterator<Item = (Attachment, Cow<'a, [u8]>)> + 'a {
+    listed(message).zip(message.attachments().map(|part| match part.nested().filter(|_| part.is_message()) {
+        Some(nested) => Cow::Owned(nested.raw().to_vec()),
+        None => part.decoded(),
+    }))
 }
 
 pub fn safe_filename(name: &str) -> String {

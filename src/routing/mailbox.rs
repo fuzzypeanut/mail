@@ -83,6 +83,12 @@ fn elsewhere(account: &Account, checked: &Checked) -> bool {
     checked.provider != account.provider || checked.imap != account.imap() || checked.smtp != account.smtp() || checked.username != account.username
 }
 
+/// Whether that can be another Inbox. The server for sending has none, and the name of the provider or the way to encrypt changes none.
+fn other_inbox(account: &Account, checked: &Checked) -> bool {
+    let before = account.imap();
+    (&checked.imap.host, checked.imap.port, &checked.username) != (&before.host, before.port, &account.username)
+}
+
 pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
     let who = administrator(&app, &headers).await?;
     let revision = if_match(&headers)?;
@@ -110,7 +116,7 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     let locked: Account = sqlx::query_as(&format!("SELECT {COLUMNS} FROM account WHERE organization=$1 AND id=$2 AND owner='organization' AND revision=$3 FOR UPDATE"))
         .bind(&who.organization).bind(current.id).bind(revision).fetch_optional(&mut *tx).await?.ok_or(STALE)?;
     if let Some(refused) = refused.filter(|_| locked.retention_days != checked.retention_days) { return Ok(refused) }
-    if elsewhere(&locked, &checked) { moved(&mut tx, &locked).await?; }
+    if other_inbox(&locked, &checked) { moved(&mut tx, &locked).await?; }
     sqlx::query("UPDATE account SET display_name=$3, provider=$4, imap_host=$5, imap_port=$6, imap_security=$7, smtp_host=$8, smtp_port=$9, smtp_security=$10,
         username=$11, sealed_credential=coalesce($12,sealed_credential), sent_copy=$13, retention_days=$14, revision=revision+1, sync_requested=true,
         status=CASE WHEN $12 IS NULL THEN status ELSE 'connected' END, status_code=CASE WHEN $12 IS NULL THEN status_code END WHERE organization=$1 AND id=$2")
@@ -125,8 +131,9 @@ pub async fn update(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
     ok(shown(&account))
 }
 
-/// Other servers or another user may be another mailbox, whose numbers mean nothing for what was taken before. So its route
-/// begins anew when an administrator activates it again, and what is known of the old place is forgotten.
+/// Another server for reading or another user may be another mailbox, whose numbers mean nothing for what was taken before. So its route
+/// begins anew when an administrator activates it again, and what is known of the old place is forgotten. Mail that waited in
+/// the Inbox is then not taken any more, which mail.openapi.json and the page say.
 async fn moved(tx: &mut PgConnection, account: &Account) -> Result<(), Fault> {
     let route: Option<(Uuid, String)> = sqlx::query_as("SELECT id, state FROM mail_route WHERE organization=$1 AND account_id=$2 FOR UPDATE")
         .bind(&account.organization).bind(account.id).fetch_optional(&mut *tx).await?;
@@ -134,7 +141,7 @@ async fn moved(tx: &mut PgConnection, account: &Account) -> Result<(), Fault> {
         return Err(conflict("ROUTE_ACTIVE", "Pause the route of this mailbox before you change its mail servers."));
     }
     if let Some((route, _)) = route {
-        sqlx::query("UPDATE mail_route SET state='draft', grant_id=NULL, blocked_code=NULL, blocked_since=NULL, from_uidvalidity=NULL, from_uid=NULL, checked_at=NULL,
+        sqlx::query("UPDATE mail_route SET state='draft', grant_id=NULL, blocked_code=NULL, blocked_since=NULL, from_uidvalidity=NULL, from_uid=NULL, from_at=NULL, waited_uid=NULL, checked_at=NULL,
             intake_code=NULL, revision=revision+1, updated_at=clock_timestamp() WHERE organization=$1 AND id=$2").bind(&account.organization).bind(route).execute(&mut *tx).await?;
     }
     sqlx::query("UPDATE routed_message SET account_id=NULL, folder=NULL, uidvalidity=NULL, uid=NULL WHERE organization=$1 AND account_id=$2")

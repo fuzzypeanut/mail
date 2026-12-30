@@ -114,9 +114,11 @@ const DUE: &str = "status <> 'disabled' AND (status <> 'credentials' OR sync_req
 /// asked for, then whichever has been due longest.
 pub async fn claim(app: &Arc<App>) -> anyhow::Result<()> {
     if app.syncing.limits().places { return Ok(()) }
-    let members = background::admit(app, &format!("SELECT organization, actor, next_sync_at AS at FROM account WHERE owner='member' AND {DUE}")).await?;
-    // The mailboxes of organizations have no member. Their authority is a route's.
-    let sources = routing::authority::admit(app, DUE).await?;
+    // The mailboxes of organizations have no member. Their authority is a route's. Members do not wait for it, nor for its errors.
+    let due = format!("SELECT organization, actor, next_sync_at AS at FROM account WHERE owner='member' AND {DUE}");
+    let (members, sources) = tokio::join!(background::admit(app, &due), routing::authority::admit(app, DUE));
+    let members = members?;
+    let sources = sources.unwrap_or_else(|error| { eprintln!("mail routing: {error}"); Vec::new() });
     if members.actors.is_empty() && sources.is_empty() { return Ok(()) }
     // Those who have reached a limit are left out here, so that they do not fill the list. A choice can bring others to
     // their limit, so the list is read again until nothing is chosen.
