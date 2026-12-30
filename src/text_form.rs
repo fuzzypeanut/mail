@@ -2,8 +2,9 @@
 
 /// Up to this width the columns stand below each other.
 const WIDTH: usize = 76;
-/// Rows that a cell can span here, and the columns up to which spans keep their places. Bounds the work for a hostile table.
-const ROWS: usize = 200;
+/// Rows that a cell can span, as in every browser, and the columns up to which spans keep their places. Bounds the work for a
+/// hostile table.
+const ROWS: usize = 65_534;
 const COLUMNS: usize = 64;
 
 /// The text of HTML that was cleaned (`drafts::clean_html`), where < and > in the text are written as entities.
@@ -122,6 +123,13 @@ mod tests {
         let html = "<table><tbody><tr><td rowspan=\"2\">North</td><td>a</td><td>1</td></tr><tr><td>b</td><td>2</td></tr>\
             <tr><td colspan=\"2\">Sum</td><td>3</td></tr></tbody></table>";
         assert_eq!(text(html), "North | a | 1\n      | b | 2\nSum   |   | 3\n");
+    }
+
+    #[test]
+    fn a_cell_merged_over_many_rows_keeps_the_values_beside_it_in_their_column() {
+        let rows: String = (2..=3000).map(|n| format!("<tr><td>v{n}</td></tr>")).collect();
+        let out = text(&format!("<table><tbody><tr><td rowspan=\"3000\">M</td><td>v1</td></tr>{rows}</tbody></table>"));
+        assert!(out.starts_with("M | v1\n  | v2\n") && out.ends_with("  | v3000\n") && out.lines().all(|line| line[1..].starts_with(" | v")));
     }
 
     #[test]

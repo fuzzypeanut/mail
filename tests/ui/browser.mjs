@@ -997,6 +997,12 @@ try {
     assert.deepEqual([await toggle.getAttribute('aria-pressed'), await headers()], ['false', ['Paper row', 'Ink row']])
     await tools.getByRole('button', {name: 'Delete table'}).press('Enter')
     assert.equal(await surface.locator('table').count(), 0)
+    // A cell merged over many rows keeps every value beside it in its column.
+    await paste(`<table>${Array.from({length: 200}, (_, n) => `<tr>${n ? '' : '<td rowspan="150">M</td>'}${n < 150 ? '' : '<td>-</td>'}<td>v${n + 1}</td></tr>`).join('')}</table>`, 'x')
+    assert.deepEqual(await surface.locator('table').evaluate(table => [table.rows[0].cells[0].rowSpan, table.rows.length,
+      [...table.rows].every((row, n) => row.cells.length === (n === 0 || n >= 150 ? 2 : 1) && row.cells[row.cells.length - 1].innerText.trim() === `v${n + 1}`)]), [150, 200, true])
+    await surface.locator('td').first().click()
+    await tools.getByRole('button', {name: 'Delete table'}).press('Enter')
     // Merged cells over a hidden row or column get shorter, and every value stays below its heading.
     const spans = () => surface.locator('table').evaluate(table => [...table.rows].map(row => [...row.cells].map(cell => [cell.innerText.trim(), cell.colSpan, cell.rowSpan].join(' '))))
     for (const [html, expected] of [

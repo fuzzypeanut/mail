@@ -11,8 +11,10 @@ export const COLUMNS = 50
 /** For the tables of a received message, which often lay out a whole page: rows of one table, and cells of all together. */
 const QUOTED_ROWS = 2000
 const QUOTED_CELLS = 20_000
-/** A cell can not span more, so that no table takes more memory than its text suggests. */
-const SPAN = 100
+/** The columns that a cell can span, as in every browser, and the place in a row from which a cell takes only one, so that no table takes
+ * more memory than its text suggests. */
+const SPAN = 1000
+const WIDEST = 10_000
 
 /** The name that the attribute style has while a text is read, as in the reader. The Shell's policy refuses the attribute itself. */
 const STYLE = 'data-fp-style'
@@ -23,7 +25,7 @@ const alignment = (element: Element) => {
   const value = (/(?:^|[;\s])text-align\s*:\s*(left|center|right)\b/i.exec(styleOf(element))?.[1] ?? element.getAttribute('align') ?? '').toLowerCase()
   return ['left', 'center', 'right'].includes(value) ? value : null
 }
-const span = (element: Element, name: string) => Math.max(1, Math.min(SPAN, Number.parseInt(element.getAttribute(name) ?? '', 10) || 1))
+const span = (element: Element, name: string) => Math.max(1, Math.min(name === 'rowspan' ? QUOTED_ROWS : SPAN, Number.parseInt(element.getAttribute(name) ?? '', 10) || 1))
 
 function cell(name: 'tableCell' | 'tableHeader', tag: 'td' | 'th') {
   return Node.create({
@@ -177,7 +179,7 @@ function places(rows: HTMLTableRowElement[]): Place[] {
     let column = 0
     for (const cell of element.cells) {
       while (taken[column] > row) column++
-      const [width, height] = [span(cell, 'colspan'), Math.min(span(cell, 'rowspan'), rows.length - row)]
+      const [width, height] = [column < WIDEST ? span(cell, 'colspan') : 1, Math.min(span(cell, 'rowspan'), rows.length - row)]
       for (let n = column; n < column + width; n++) taken[n] = row + height
       placed.push({cell, row, column, width, height})
       column += width
