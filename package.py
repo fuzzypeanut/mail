@@ -19,6 +19,8 @@ packages = root / "packages"
 publisher = "org.fuzzypeanut"
 plugin = publisher + ".mail"
 action = plugin + ".mailbox"
+routing = plugin + ".routing"
+prefix = "/api/v1/plugins/" + plugin
 key_id = os.environ.get("FP_PUBLISHER_KEY_ID", publisher + ".fixture-key")
 here = Path(__file__).parent
 os.umask(0o077)
@@ -50,6 +52,9 @@ api = (here / "mail.openapi.json").read_bytes()
 lookup = (here / "contact-suggestions.openapi.json").read_bytes()
 scheduling = (here / "mail-scheduling.openapi.json").read_bytes()
 files_resources = (here / "files-resources.openapi.json").read_bytes()
+submission = (here / "mail-submission.openapi.json").read_bytes()
+# The platform's published file, byte for byte (platform contracts/services/interfaces.json).
+receiver = (here / "fp.mail.receiver-1.0.0.openapi.json").read_bytes()
 office_resources = (here / "office-resources.openapi.json").read_bytes()
 # PRD 0067: every Mail setting with its levels and combining rule (platform contracts/settings and plugin-manifest.md).
 # Public metadata only: a declaration holds no value and grants nothing. The service applies the same IDs and rules
@@ -106,7 +111,15 @@ manifest = {
         # Scheduling delivery for a same-organization Calendar (prds/mail-calendar-delivery.md).
         "id": plugin + ".scheduling", "version": "1.0.0", "route": "mailbox",
         "contract": {"path": "/mail-scheduling.openapi.json", "digest": stage(scheduling)}
+    }, {
+        # PRD 0099: an application sends from an address of the organization, by a grant that an administrator confirmed.
+        "id": plugin + ".submission", "version": "1.0.0", "route": "application-mail",
+        "contract": {"path": "/mail-submission.openapi.json", "digest": stage(submission)}
     }], "consumed": [{
+        # PRD 0099: every application that takes mail. It reads the parts of a message on the return route.
+        "id": "fp.mail.receiver", "range": ">=1.0.0 <2.0.0", "optional": True, "providers": "many", "returnRoute": "receiver",
+        "contract": {"path": "/fp.mail.receiver-1.0.0.openapi.json", "digest": stage(receiver)}
+    }, {
         # Optional: recipient suggestions appear only when Contacts grants the lookup.
         "id": "org.fuzzypeanut.contacts.lookup", "range": ">=1.0.0 <2.0.0", "optional": True,
         "contract": {"path": "/contact-suggestions.openapi.json", "digest": stage(lookup)}
@@ -119,8 +132,10 @@ manifest = {
         "id": f"org.fuzzypeanut.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
         "contract": {"path": "/office-resources.openapi.json", "digest": stage(office_resources)}
     } for app in ("documents", "spreadsheets", "presentations")]},
-    "permissions": {"definitions": [{"id": action, "description": "Read, send and organize your own email accounts in this organization"}],
-                    "requests": [{"id": action, "optional": False}]},
+    "permissions": {"definitions": [{"id": action, "description": "Read, send and organize your own email accounts in this organization"},
+                                    {"id": routing, "description": "Connect mailboxes of the organization to applications, and decide about messages that could not be delivered"}],
+                    # Optional: an installation gives it only to the group that the administrator names.
+                    "requests": [{"id": action, "optional": False}, {"id": routing, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
                   "storage": {"database": True}, "migration": {"targetRevision": "0024", "mode": "expand"},
@@ -128,9 +143,19 @@ manifest = {
                   # approved mail destinations are the operator's.
                   "secretRefs": ["mail-credential-key"], "generatedSecrets": ["mail-credential-key"],
                   "egressProfiles": ["mail-destinations"]}],
-    "registrations": {"routes": [{"id": "mailbox", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
+    "registrations": {"routes": [{"id": "mailbox", "prefix": prefix, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
-                                   "contract": {"path": "/mail.openapi.json", "digest": stage(api)}}],
+                                   "contract": {"path": "/mail.openapi.json", "digest": stage(api)}},
+                                  # PRD 0099. Longer prefixes with a permission of their own, so never the members' access.
+                                  {"id": "routing", "prefix": prefix + "/routing", "service": "api",
+                                   "methods": ["GET", "POST", "PUT", "DELETE"], "permission": routing,
+                                   "contract": {"path": "/mail.openapi.json", "digest": stage(api)}},
+                                  {"id": "application-mail", "prefix": prefix + "/application-mail", "service": "api",
+                                   "methods": ["GET", "POST", "PUT"], "permission": routing,
+                                   "contract": {"path": "/mail-submission.openapi.json", "digest": stage(submission)}},
+                                  {"id": "receiver", "prefix": prefix + "/receiver", "service": "api",
+                                   "methods": ["GET"], "permission": routing,
+                                   "contract": {"path": "/fp.mail.receiver-1.0.0.openapi.json", "digest": stage(receiver)}}],
                       "resourceTypes": [],
                       # PRD 0042: Compose email on the Contacts contact view, authorized by the mailbox route.
                       "contributions": [{"id": "compose-email", "point": "org.fuzzypeanut.contacts.contact-actions",

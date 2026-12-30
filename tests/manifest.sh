@@ -40,6 +40,18 @@ for capability, path in expected.items():
     assert entry["contract"]["digest"] == "sha256:" + digest and digest.startswith(pinned[path]), (capability, digest)
 assert "org.fuzzypeanut.contacts.lookup" in consumed and consumed["org.fuzzypeanut.contacts.lookup"]["optional"] is True
 print("PASS Mail optionally consumes Files and the three Office providers with byte-identical copies of the authoritative contracts")
+# PRD 0099: mail for applications has routes with a permission of their own that is optional, one use of the receiver
+# interface of the platform with its published file, and one capability for sending.
+published = {i["id"]: i["versions"] for i in json.load(open("/contracts/services/interfaces.json"))["interfaces"]}["fp.mail.receiver"]
+receiver = consumed["fp.mail.receiver"]
+assert (receiver["providers"], receiver["returnRoute"], receiver["optional"]) == ("many", "receiver", True), receiver
+assert receiver["contract"]["digest"] in [v["digest"] for v in published if v["version"] == "1.0.0"], receiver
+prefix, routing = "/api/v1/plugins/org.fuzzypeanut.mail", "org.fuzzypeanut.mail.routing"
+assert {r["id"]: (r["prefix"], r["permission"]) for r in manifest["registrations"]["routes"][1:]} == {
+    "routing": (prefix + "/routing", routing), "application-mail": (prefix + "/application-mail", routing), "receiver": (prefix + "/receiver", routing)}
+assert {"id": routing, "optional": True} in manifest["permissions"]["requests"]
+assert [(c["id"], c["route"]) for c in manifest["capabilities"]["provided"] if "submission" in c["id"]] == [("org.fuzzypeanut.mail.submission", "application-mail")]
+print("PASS Mail uses fp.mail.receiver 1.0.0 as published and offers sending, on routes with the optional permission for routing")
 # PRD 0042: Compose email is a contribution to the Contacts point under the mailbox route permission.
 assert manifest["registrations"]["contributions"] == [{"id": "compose-email",
     "point": "org.fuzzypeanut.contacts.contact-actions", "version": "1.0.0", "handler": "compose-email",

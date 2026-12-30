@@ -1,0 +1,765 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "fp.mail.receiver",
+    "version": "1.0.0",
+    "description": "Interface of the platform for applications that receive email from a mail application (PRD 0099). The rules of contracts/services/v1.md apply: discovery, grants, proof, verification, classes, limits.\n\nThe provider is the receiving application and offers every path except /deliveries/{deliveryId}/parts/{partId}. That path is the return operation: the mail application offers it on its returnRoute, and the receiver calls it with the direction return of the same grant.\n\nBoth sides ignore body fields that they do not know. Nothing in a message is an instruction or an identity: sender, names, thread headers and content come from outside and prove nothing. The receiver decides about access and correlation with its own rules.\n\nNo content, address, file name or label goes into a log, an audit record or an error."
+  },
+  "paths": {
+    "/destinations": {
+      "get": {
+        "operationId": "listDestinations",
+        "description": "For a member's browser. Only destinations that this member may open for email.",
+        "security": [
+          {
+            "delegation": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Destinations in a stable order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Destinations"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This member may open none"
+          }
+        }
+      }
+    },
+    "/destinations/{destinationId}": {
+      "get": {
+        "operationId": "getDestination",
+        "description": "For a member's browser, and for the platform with this member's access when a grant is created.",
+        "security": [
+          {
+            "delegation": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "destinationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The destination",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Destination"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such destination for this member"
+          }
+        }
+      }
+    },
+    "/destination": {
+      "get": {
+        "operationId": "checkDestination",
+        "description": "By grant, direction call. The state of the destination of the grant. No lasting effect. Answered with 200 also when it is unavailable, and without a label.",
+        "security": [
+          {
+            "serviceCall": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "State and limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DestinationState"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "DESTINATION_GONE: it does not exist now. It can come back when it is restored. Its ID is never used for another destination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-fp-service-call": "call"
+      }
+    },
+    "/deliveries": {
+      "post": {
+        "operationId": "deliver",
+        "description": "By grant, direction call. The receiver answers 200 only after one transaction has stored the deliveryId with its contentDigest and the business record or a durable job for it. The same deliveryId always has one effect, also for requests at the same time and after a crash. The key is organization, calling application and deliveryId. A repeat is the same delivery when contentDigest, messageId, routeId and test are the same. Every other field may differ, because either side may have been updated in between: the receiver keeps what it stored first. It does not calculate the digest itself. A repeat after retry, unavailable or unknown is allowed without a limit of time and uses the same deliveryId. The receiver keeps the record of a deliveryId as long as the business record that it created, and at least 30 days. With test true it stores a record that is clearly marked as a test.",
+        "security": [
+          {
+            "serviceCall": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Delivery"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "DESTINATION_GONE. Nothing was stored. The mail application holds the message for the administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "DELIVERY_CONFLICT: this deliveryId was stored with another contentDigest, messageId, routeId or test",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused for good. The same delivery will never be accepted: MESSAGE_REJECTED, ATTACHMENTS_REJECTED, MESSAGE_TOO_LARGE or LOOP_DETECTED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not stored. Try again: DESTINATION_UNAVAILABLE or RECEIVER_BUSY",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-fp-service-call": "call"
+      }
+    },
+    "/deliveries/{deliveryId}/parts/{partId}": {
+      "get": {
+        "operationId": "readDeliveryPart",
+        "description": "Return operation, by grant, direction return. Offered by the mail application. Only parts of a delivery that was sent under the same grant, from the first attempt until the mail application removes its copy, 7 days after acceptance or later. partId is text, html or an attachmentId of the delivery. The bytes are unchecked content from outside.",
+        "security": [
+          {
+            "serviceCall": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "deliveryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "partId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "length",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2097152
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bytes from offset, at most length. Content-Range is bytes first-last/total.",
+            "headers": {
+              "Content-Range": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "404": {
+            "description": "PART_UNKNOWN: no such delivery or part under this grant. Other grants are not told apart.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "PART_REMOVED: the copy was removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "RANGE_INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-fp-service-call": "return"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "delegation": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Delegation of a member for the offered route"
+      },
+      "serviceCall": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-FP-Service-Call",
+        "description": "Token to verify with Authorization, contracts/services/v1.md"
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[A-Z][A-Z_]{0,63}$"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          }
+        }
+      },
+      "Limits": {
+        "type": "object",
+        "required": [
+          "maxMessageBytes",
+          "acceptsAttachments"
+        ],
+        "properties": {
+          "maxMessageBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 52428800,
+            "description": "Text, HTML and attachments together"
+          },
+          "acceptsAttachments": {
+            "type": "boolean"
+          },
+          "maxAttachments": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 400
+          },
+          "maxAttachmentBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 52428800
+          }
+        }
+      },
+      "Destination": {
+        "type": "object",
+        "required": [
+          "destinationId",
+          "label",
+          "availability",
+          "limits"
+        ],
+        "properties": {
+          "destinationId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          },
+          "availability": {
+            "enum": [
+              "available",
+              "unavailable"
+            ]
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[A-Z][A-Z_]{0,63}$"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          }
+        }
+      },
+      "Destinations": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/Destination"
+            }
+          },
+          "next": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+          }
+        }
+      },
+      "DestinationState": {
+        "type": "object",
+        "required": [
+          "availability",
+          "limits"
+        ],
+        "properties": {
+          "availability": {
+            "enum": [
+              "available",
+              "unavailable"
+            ]
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[A-Z][A-Z_]{0,63}$"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          }
+        }
+      },
+      "Address": {
+        "type": "object",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "maxLength": 320,
+            "minLength": 3
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 400
+          }
+        }
+      },
+      "Content": {
+        "type": "object",
+        "required": [
+          "bytes"
+        ],
+        "properties": {
+          "value": {
+            "type": "string",
+            "maxLength": 1048576,
+            "description": "At most 1 MiB of UTF-8. Absent when the part is only available by reading it. The sender may cut it shorter at any size, at a character boundary, so that the whole request stays within 4 MiB."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "value is only the beginning"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "UTF-8 length of the whole part, also when value is cut"
+          }
+        }
+      },
+      "Attachment": {
+        "type": "object",
+        "required": [
+          "attachmentId",
+          "mediaType",
+          "size",
+          "sha256",
+          "scanned"
+        ],
+        "properties": {
+          "attachmentId": {
+            "allOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+              },
+              {
+                "not": {
+                  "enum": [
+                    "text",
+                    "html"
+                  ]
+                }
+              }
+            ],
+            "description": "text and html are reserved for the parts of that name"
+          },
+          "filename": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Name from the message without path and control characters. Not safe as a file name on a server."
+          },
+          "mediaType": {
+            "type": "string",
+            "maxLength": 127,
+            "description": "As stated by the sender. Not checked."
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "scanned": {
+            "type": "boolean",
+            "description": "false: nobody has looked for malware"
+          }
+        }
+      },
+      "Delivery": {
+        "type": "object",
+        "required": [
+          "deliveryId",
+          "contentDigest",
+          "messageId",
+          "routeId",
+          "routeRevision",
+          "receivedAt",
+          "test",
+          "hops",
+          "envelope",
+          "headers",
+          "security",
+          "attachments",
+          "attachmentsOmitted"
+        ],
+        "properties": {
+          "deliveryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "contentDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "Calculated once when the mail application creates the delivery, and stored with it. It covers the original message and the choices of the route for this delivery. Only the mail application vouches for it. It is no proof of the content, and says nothing about other deliveries."
+          },
+          "messageId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+          },
+          "routeId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "routeRevision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "receivedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "test": {
+            "type": "boolean",
+            "description": "A synthetic message of an administrator"
+          },
+          "hops": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "How often applications have already passed on this conversation without a person. A receiver that answers automatically hands the number to the sending capability."
+          },
+          "envelope": {
+            "type": "object",
+            "required": [
+              "routedAddress"
+            ],
+            "properties": {
+              "routedAddress": {
+                "type": "string",
+                "maxLength": 320,
+                "minLength": 3,
+                "description": "The address of the route, from the configuration"
+              },
+              "sender": {
+                "type": "string",
+                "maxLength": 320,
+                "description": "Only from an engine that knows it. Absent for a mailbox at an external provider."
+              },
+              "recipient": {
+                "type": "string",
+                "maxLength": 320,
+                "description": "As sender"
+              }
+            }
+          },
+          "headers": {
+            "type": "object",
+            "required": [],
+            "properties": {
+              "from": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "$ref": "#/components/schemas/Address"
+                }
+              },
+              "to": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {
+                  "$ref": "#/components/schemas/Address"
+                }
+              },
+              "cc": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {
+                  "$ref": "#/components/schemas/Address"
+                }
+              },
+              "replyTo": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "$ref": "#/components/schemas/Address"
+                }
+              },
+              "subject": {
+                "type": "string",
+                "maxLength": 998
+              },
+              "date": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "messageId": {
+                "type": "string",
+                "maxLength": 998
+              },
+              "inReplyTo": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 998
+                }
+              },
+              "references": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {
+                  "type": "string",
+                  "maxLength": 998
+                }
+              }
+            },
+            "description": "A cleaned extract for display and search, not the original header. Addresses that are invalid or too long are left out, names and the subject are cut, and lists end at their limit. Every field can be missing, also from. That is no reason to refuse a delivery."
+          },
+          "security": {
+            "type": "object",
+            "required": [
+              "senderVerified",
+              "checks"
+            ],
+            "properties": {
+              "senderVerified": {
+                "type": "boolean",
+                "description": "false when nobody has checked the sender. true is still no identity of the platform."
+              },
+              "checks": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "method",
+                    "result"
+                  ],
+                  "properties": {
+                    "method": {
+                      "enum": [
+                        "spf",
+                        "dkim",
+                        "dmarc"
+                      ]
+                    },
+                    "result": {
+                      "type": "string",
+                      "maxLength": 32
+                    },
+                    "domain": {
+                      "type": "string",
+                      "maxLength": 253
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "text": {
+            "$ref": "#/components/schemas/Content"
+          },
+          "html": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Content"
+              }
+            ],
+            "description": "Sanitized by the mail application. The receiver sanitizes again before it shows it, and loads nothing from elsewhere."
+          },
+          "attachments": {
+            "type": "array",
+            "maxItems": 400,
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
+          },
+          "attachmentsOmitted": {
+            "type": "boolean",
+            "description": "true when the administrator leaves attachments out for this route. attachments is empty then."
+          },
+          "correlation": {
+            "type": "string",
+            "maxLength": 200,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "description": "Which conversation the message belongs to, if the mail application can tell: the messageId of the earliest delivery of the conversation on the same route or, if the conversation began with a message that the receiving application sent from the same address, the conversation identifier that the sending capability returned for it. Only a hint, because it is derived from the message, and it gives no right to anything. A receiver that does not know the value makes a new record."
+          }
+        }
+      },
+      "Receipt": {
+        "type": "object",
+        "required": [
+          "deliveryId",
+          "disposition"
+        ],
+        "properties": {
+          "deliveryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "disposition": {
+            "enum": [
+              "accepted",
+              "already-accepted"
+            ]
+          },
+          "reference": {
+            "type": "string",
+            "maxLength": 200,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "description": "Opaque, for example a ticket ID. The mail application may show it to the administrator of the route."
+          }
+        }
+      }
+    }
+  }
+}
