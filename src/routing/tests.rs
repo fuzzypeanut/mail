@@ -778,7 +778,7 @@ async fn no_member_has_a_mailbox_of_the_organization() {
     // The database holds the rest: nobody can use Mail, own a mailbox of a member, or share the organization's.
     for statement in ["INSERT INTO actor_access (organization,actor,authorized_at) VALUES ($1,'00000000-0000-0000-0000-000000000000',clock_timestamp())",
         "UPDATE account SET shared='full' WHERE organization=$1", "UPDATE account SET owner='member' WHERE organization=$1", "UPDATE account SET actor=gen_random_uuid() WHERE organization=$1",
-        "UPDATE mail_route SET grant_id='grant-1' WHERE organization=$1"] {
+        "UPDATE mail_route SET grant_id='grant-1' WHERE organization=$1 AND state='active'"] {
         assert!(sqlx::query(statement).bind(&office.who.organization).execute(office.db()).await.is_err(), "{statement}");
     }
     let claims = |sub: Uuid| { use base64::Engine; format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "organization_id": "org-first"}).to_string())) };
