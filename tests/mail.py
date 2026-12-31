@@ -2915,8 +2915,15 @@ def ui_verify():
     for subject, words in (("Browser deleted pictures", "Written meanwhile"), ("Browser old draft", "Old draft")):
         sent = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == subject], subject)[0][2]
         assert words in sent.get_body(preferencelist=("plain",)).get_content() and not [p for p in sent.walk() if p.get_content_maintype() == "image"], subject
+    for user in ("alice", "bob", "carol"):
+        joined = wait(lambda: [m for m in server_messages(user) if m[2]["Subject"] == "Browser picture and recipient"], f"picture and recipient, {user}")
+        assert len(joined) == 1 and not [p for p in joined[0][2].walk() if p.get_content_maintype() == "image"], user
     assert not [m for m in server_messages("bob") if m[2]["Subject"] in ("Browser two windows", "Browser undo", "Browser keep mine", "Browser keep mine now", "Browser early")]
     print("PASS a picture arrived inline with the text that shows it, sent and forwarded, and is named in the plain text")
+    for subject in ("Browser typed recipient", "Browser saved late again"):
+        for user in ("bob", "carol"):
+            typed = wait(lambda: [m for m in server_messages(user) if m[2]["Subject"] == subject], f"delivery of {subject} to {user}")
+            assert len(typed) == 1, (user, subject, len(typed))
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
 # ---- PRD 0067: personal blocked senders (settings v1, personal level) ----

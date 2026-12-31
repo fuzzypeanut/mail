@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import unquote_plus
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, "/tests")
@@ -316,7 +317,7 @@ class Host(http.server.BaseHTTPRequestHandler):
             # Clearly identified fixture for the optional Contacts lookup capability.
             items = [{"contactId": "6f1d0a0e-0000-4000-8000-000000000001", "name": "Bob Example", "email": "bob@example.test"},
                      {"contactId": "6f1d0a0e-0000-4000-8000-000000000002", "name": "Carol Example", "email": "carol@example.test"}]
-            query = self.path.split("q=", 1)[-1].lower()
+            query = unquote_plus(self.path.split("q=", 1)[-1]).lower()
             hits = [i for i in items if query in i["name"].lower() or query in i["email"]]
             self.reply(200, json.dumps({"items": hits}).encode(), "application/json")
         elif not self.static():
