@@ -1053,6 +1053,8 @@ try {
         await surface.click()
         await pastePicture('')
         await drawn(picture)
+        // Undo takes changes that follow each other within half a second as one.
+        await tab.waitForTimeout(800)
         await compose.getByRole('button', {name: 'Remove picture'}).press('Enter')
         assert.equal(await picture.count(), 0)
       }
@@ -1090,24 +1092,20 @@ try {
       await surface.click()
       await pastePicture('')
       await drawn(picture)
+      let refusals = 0
       const changedElsewhere = async route => {
-        if (route.request().method() === 'PUT') return route.fulfill({status: 412, contentType: 'application/json', body: '{"code":"STALE_REVISION"}'})
+        if (route.request().method() === 'PUT') return refusals++ ? route.continue() : route.fulfill({status: 412, contentType: 'application/json', body: '{"code":"STALE_REVISION"}'})
         const response = await route.fetch()
         await route.fulfill({response, json: {...await response.json(), attachments: []}})
       }
       await tab.route(draftRoute, changedElsewhere)
       await compose.getByPlaceholder('Subject').fill('Browser keep mine now')
-      const keep = compose.getByRole('button', {name: 'Keep my version'})
-      await keep.click({timeout: 20000})
-      await keep.waitFor()
-      await tab.unroute(draftRoute, changedElsewhere)
-      await tab.route(draftRoute, async route => route.request().method() === 'GET' ? changedElsewhere(route) : route.continue())
-      await keep.click()
+      await compose.getByRole('button', {name: 'Keep my version'}).click({timeout: 20000})
       await compose.locator('.mail-save-state', {hasText: /^Saved/}).waitFor()
       await compose.getByRole('button', {name: 'Send', exact: true}).click()
       await compose.getByRole('alert').filter({hasText: 'The selected picture is no longer part of this draft.'}).waitFor()
       assert.equal(sends, 1)
-      await tab.unroute(draftRoute)
+      await tab.unroute(draftRoute, changedElsewhere)
       await tab.unroute(sendRoute, count)
       await discard()
       // The picture was removed, but the answer was lost: the message is sent all the same.

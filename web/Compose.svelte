@@ -287,7 +287,7 @@
     } catch (e) { error = explain(e, `${resolved.name} could not be attached.`); return }
     const controller = new AbortController()
     transfers.set(created.id, controller)
-    uploads = [...uploads, {id: created.id, name: resolved.name, contentType: resolved.contentType, size: resolved.size, received: 0, progress: 0, contentId: created.contentId}]
+    uploads = [...uploads.filter(u => u.id !== created.id), {id: created.id, name: resolved.name, contentType: resolved.contentType, size: resolved.size, received: 0, progress: 0, contentId: created.contentId}]
     let offset = 0
     try {
       for await (const chunk of rechunk(resolved.chunks(controller.signal), 2 * 1024 * 1024)) {
