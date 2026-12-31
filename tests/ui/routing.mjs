@@ -56,7 +56,8 @@ try {
   await card.getByRole('button', {name: 'Send new mail to an application…'}).click()
   const destination = card.getByLabel('Destination')
   await destination.selectOption({label})
-  assert.ok(await destination.locator('option', {hasText: 'Closed (not available)'}).isDisabled())
+  // Not isDisabled(): for an option within a label, Playwright answers about the whole field.
+  assert.ok(await destination.locator('option', {hasText: 'Closed (not available)'}).evaluate(option => option.disabled))
   await card.getByRole('button', {name: 'Review'}).click()
   await card.getByText('Attachments go along. They are not scanned.').waitFor()
   await tab.screenshot({path: `${shots}/routing-review.png`})
