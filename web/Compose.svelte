@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import RecipientField, {type Suggest} from './RecipientField.svelte'
   import FilesPicker, {type Choice} from './FilesPicker.svelte'
-  import {imagesIn, type Pictures} from './pictures'
+  import {missingPicture, type Pictures} from './pictures'
   import {type Api, base64ToBytes, bytesToBase64, explain, failure, patiently, size} from './api'
   import {Files, Office, exportSource, fileSource, rechunk, transferError, type OfficeProvider, type Source} from './files'
   import type {Account, Context, Draft, DraftAttachment, Mailbox, Submission} from './types'
@@ -189,6 +189,9 @@
     const latest = await stored()
     if (!latest) return
     revision = latest.revision
+    // The attachments are those of the draft, and what this window is still adding or could not add.
+    const own = uploads.filter(u => u.error || transfers.has(u.id))
+    uploads = [...latest.attachments.filter(a => !own.some(u => u.id === a.id)), ...own]
     saveState = 'dirty'
     await save()
   }
@@ -200,8 +203,15 @@
   let pictured = $state.raw(new Set<string>())
   const listed = $derived(uploads.filter(u => u.error || !pictured.has(u.id)))
   const loaded = new Map<string, Promise<Blob>>()
-  /** The attachment is gone, but undo can bring the picture back into the text. It is shown as missing then. */
-  const missing = () => imagesIn(html, pictures).foreign > 0
+  /** The attachment is gone, but undo can bring the picture back into the text, or another window has removed it. Then the
+   * picture is selected and the member is told. The text in the editor counts: a stored one can have images that Mail never showed. */
+  function missing(): boolean {
+    const at = editor && missingPicture(editor.state, pictures)
+    if (at === undefined) return false
+    editor!.chain().setNodeSelection(at).scrollIntoView().run()
+    error = 'The selected picture is no longer part of this draft. Remove it or paste it again, then send.'
+    return true
+  }
   /** Attachments and pictures that are being added and may not be in `uploads` yet. */
   let adding = 0
   const pictures: Pictures = {
@@ -337,7 +347,7 @@
     if (!to.length && !cc.length && !bcc.length) { error = 'Add at least one recipient.'; return }
     if (uploads.some(u => u.error)) { error = 'Remove the attachments that could not be added, then send.'; return }
     if (adding || uploads.some(u => u.received < u.size)) { error = 'Wait for attachments to finish uploading.'; return }
-    if (missing()) { error = 'A picture in the text is no longer part of this draft. Remove it or paste it again, then send.'; return }
+    if (missing()) return
     // Send is disabled meanwhile and would lose the focus.
     const pressed = document.activeElement
     if (pressed instanceof HTMLButtonElement && frame?.contains(pressed)) frame.focus()
@@ -346,11 +356,12 @@
       clearTimeout(timer)
       if (saveState === 'dirty' || saveState === 'saving') { saveState = 'dirty'; await save() }
       if (saveState === 'conflict' || saveState === 'error' || locked) { sending = false; return }
-      if (unused().length) {
+      // What was written meanwhile is part of the message too, and may have left another picture unused.
+      while (unused().length) {
         try { await removeUnused() } catch (e) { error = `A deleted picture could not be removed, so the message was not sent. ${explain(e)}`; return }
-        // What was written meanwhile is part of the message too.
-        if (!await flush() || locked || missing()) return
+        if (!await flush() || locked) return
       }
+      if (missing()) return
       const sendAt = at ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : undefined)
       const submission = await api.send<Submission>('POST', '/send', {draft: draftId, revision, sendAt: sendAt?.toISOString()})
       onsent(submission, draftId)

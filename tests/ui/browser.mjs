@@ -1078,8 +1078,36 @@ try {
       await tab.keyboard.press('Control+z')
       await surface.getByRole('img', {name: /This picture can’t be shown/}).waitFor()
       await compose.getByRole('button', {name: 'Send', exact: true}).click()
-      await compose.getByRole('alert').filter({hasText: 'no longer part of this draft'}).waitFor()
+      await compose.getByRole('alert').filter({hasText: 'The selected picture is no longer part of this draft.'}).waitFor()
+      await compose.getByRole('button', {name: 'Remove picture'}).waitFor()
       assert.equal(sends, 1)
+      await discard()
+      // Another window removed a picture that this one shows: with 'Keep my version' it is missing too.
+      const draftRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/draft?*'
+      await tab.getByRole('button', {name: 'New message'}).click()
+      await compose.getByLabel('To', {exact: true}).fill('bob@example.test,')
+      await compose.getByPlaceholder('Subject').fill('Browser keep mine')
+      await surface.click()
+      await pastePicture('')
+      await drawn(picture)
+      const changedElsewhere = async route => {
+        if (route.request().method() === 'PUT') return route.fulfill({status: 412, contentType: 'application/json', body: '{"code":"STALE_REVISION"}'})
+        const response = await route.fetch()
+        await route.fulfill({response, json: {...await response.json(), attachments: []}})
+      }
+      await tab.route(draftRoute, changedElsewhere)
+      await compose.getByPlaceholder('Subject').fill('Browser keep mine now')
+      const keep = compose.getByRole('button', {name: 'Keep my version'})
+      await keep.click({timeout: 20000})
+      await keep.waitFor()
+      await tab.unroute(draftRoute, changedElsewhere)
+      await tab.route(draftRoute, async route => route.request().method() === 'GET' ? changedElsewhere(route) : route.continue())
+      await keep.click()
+      await compose.locator('.mail-save-state', {hasText: /^Saved/}).waitFor()
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await compose.getByRole('alert').filter({hasText: 'The selected picture is no longer part of this draft.'}).waitFor()
+      assert.equal(sends, 1)
+      await tab.unroute(draftRoute)
       await tab.unroute(sendRoute, count)
       await discard()
       // The picture was removed, but the answer was lost: the message is sent all the same.
@@ -1089,6 +1117,37 @@ try {
       await compose.getByRole('button', {name: 'Send', exact: true}).click()
       await compose.waitFor({state: 'detached'})
       await tab.unroute(one, lostAnswer)
+      // A draft from before pictures has images without an address, which the editor never showed. It can be sent.
+      const old = async route => {
+        if (route.request().method() !== 'GET') return route.continue()
+        const response = await route.fetch()
+        await route.fulfill({response, json: {...await response.json(), html: '<p>Old draft <img alt="Logo"></p>'}})
+      }
+      await tab.route(draftRoute, old)
+      await tab.getByRole('button', {name: 'New message'}).click()
+      await surface.getByText('Old draft').waitFor()
+      await compose.getByLabel('To', {exact: true}).fill('bob@example.test,')
+      await compose.getByPlaceholder('Subject').fill('Browser old draft')
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await compose.waitFor({state: 'detached'})
+      await tab.unroute(draftRoute, old)
+      // Writing goes on while deleted pictures are removed: the text is sent with it, and none of the pictures.
+      let go
+      const paused = new Promise(resolve => { go = resolve })
+      const slowly = async route => { if (route.request().method() === 'DELETE') await paused; await route.continue() }
+      await start('Browser deleted pictures')
+      await pastePicture('')
+      await drawn(picture)
+      await compose.getByRole('button', {name: 'Remove picture'}).press('Enter')
+      await tab.route(one, slowly)
+      const deleting = tab.waitForRequest(request => request.method() === 'DELETE' && request.url().includes('/draft/attachment?'))
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await deleting
+      await surface.click()
+      await tab.keyboard.type('Written meanwhile')
+      go()
+      await compose.waitFor({state: 'detached'})
+      await tab.unroute(one, slowly)
       // Nothing is sent while a picture is being added.
       const begin = '**/draft/attachments?*'
       let release

@@ -103,6 +103,13 @@ export function pictureAt({selection}: EditorState): {node: Content; pos: number
   return nodeAfter?.type.name === 'picture' ? {node: nodeAfter, pos} : undefined
 }
 
+/** Where the text shows a picture that this draft does not have any more. */
+export function missingPicture({doc}: EditorState, pictures: Pictures): number | undefined {
+  let found: number | undefined
+  doc.descendants((node, pos) => { if (found === undefined && node.type.name === 'picture' && !pictures.has(node.attrs.cid)) found = pos })
+  return found
+}
+
 /** What HTML has: whether there is text or a table, and how many images are not pictures of this draft. */
 export function imagesIn(html: string, pictures: Pictures): {text: boolean; foreign: number} {
   if (!/<(img|svg|picture|v:imagedata)\b/i.test(html)) return {text: !!html, foreign: 0}

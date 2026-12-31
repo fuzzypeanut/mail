@@ -2912,7 +2912,10 @@ def ui_verify():
         assert "[Picture: Costs by month]" in plain and "as agreed" in plain, plain
     lost = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Browser lost answer"], "Browser lost answer")
     assert len(lost) == 1 and not [p for p in lost[0][2].walk() if p.get_content_maintype() == "image"], "a deleted picture is not sent"
-    assert not [m for m in server_messages("bob") if m[2]["Subject"] in ("Browser two windows", "Browser undo", "Browser early")]
+    for subject, words in (("Browser deleted pictures", "Written meanwhile"), ("Browser old draft", "Old draft")):
+        sent = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == subject], subject)[0][2]
+        assert words in sent.get_body(preferencelist=("plain",)).get_content() and not [p for p in sent.walk() if p.get_content_maintype() == "image"], subject
+    assert not [m for m in server_messages("bob") if m[2]["Subject"] in ("Browser two windows", "Browser undo", "Browser keep mine", "Browser keep mine now", "Browser early")]
     print("PASS a picture arrived inline with the text that shows it, sent and forwarded, and is named in the plain text")
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
