@@ -997,18 +997,6 @@ try {
       await tab.keyboard.press('Enter')
       await tab.keyboard.type(' as agreed')
       assert.equal(await picture.getAttribute('aria-label'), 'Costs by month')
-      // Another sender and back: the picture stays.
-      const from = compose.getByLabel('From')
-      const sender = await from.inputValue()
-      const others = await from.locator('option').evaluateAll(options => options.map(option => option.value))
-      assert(others.length > 1, 'there is a second account')
-      for (const value of [others.find(other => other !== sender), sender]) {
-        await from.selectOption(value)
-        await drawn(picture)
-        assert.equal(await picture.getAttribute('aria-label'), 'Costs by month')
-      }
-      await surface.click()
-      await tab.keyboard.press('Control+End')
       // A second one is deleted again: it is not sent.
       await pastePicture('')
       await compose.getByRole('status').filter({hasText: 'Picture added.'}).waitFor()
@@ -1709,6 +1697,51 @@ try {
   const alices = await listed()
   assert.ok(alices.has('Plain hello') && alices.has('Rich newsletter') && !alices.has('Dave only'), [...alices].join(', '))
   pass('a second account joined through Add account; All inboxes showed both accounts\' mail with account tags; each account\'s Inbox listed only its own mail')
+  // PRD 0101: a draft with a picture that goes to another account and back keeps it, also when it is opened again.
+  {
+    await unbound.getByRole('button', {name: 'New message'}).click()
+    const surface = plain.getByRole('textbox', {name: 'Message body'}), picture = surface.getByRole('img', {name: 'Costs by month'}), from = plain.getByLabel('From')
+    const drawn = async () => {
+      await picture.waitFor()
+      for (let n = 0; n < 100; n++) {
+        if (await picture.evaluate(canvas => canvas.getContext('2d').getImageData(5, 5, 1, 1).data[0] === 204)) return
+        await unbound.waitForTimeout(100)
+      }
+      assert.fail('the picture is drawn')
+    }
+    await plain.getByPlaceholder('Subject').fill('Browser two accounts')
+    await surface.click()
+    await surface.evaluate(async element => {
+      const canvas = Object.assign(document.createElement('canvas'), {width: 64, height: 32})
+      const context = canvas.getContext('2d')
+      context.fillStyle = '#c00'
+      context.fillRect(0, 0, 64, 32)
+      const data = new DataTransfer()
+      data.items.add(new File([await new Promise(done => canvas.toBlob(done))], 'chart.png', {type: 'image/png'}))
+      element.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}))
+    })
+    await plain.getByRole('textbox', {name: 'Alternative text'}).fill('Costs by month')
+    const first = await from.inputValue()
+    const values = await from.locator('option').evaluateAll(options => options.map(option => option.value))
+    assert.equal(values.length, 2)
+    for (const value of [values.find(other => other !== first), first]) {
+      const saved = unbound.waitForResponse(response => response.request().method() === 'PUT' && response.url().includes('/draft?') && response.ok()
+        && response.request().postDataJSON().account === value)
+      await from.selectOption(value)
+      await saved
+      await drawn()
+      await plain.getByRole('button', {name: 'Save and close'}).click()
+      await plain.waitFor({state: 'detached'})
+      await unbound.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name: /^Drafts/}).first().click()
+      await unbound.getByRole('button', {name: /Browser two accounts/}).first().click()
+      await drawn()
+      assert.equal(await from.inputValue(), value)
+    }
+    await plain.getByRole('button', {name: 'Discard draft'}).click()
+    await plain.getByRole('button', {name: 'Discard', exact: true}).click()
+    await plain.waitFor({state: 'detached'})
+    pass('a draft that went to another account and back kept its picture')
+  }
   // Remove the second account again so the notification check below starts from Alice's single mailbox.
   await unbound.getByRole('button', {name: 'Settings for dave@example.test'}).click()
   await unbound.getByRole('button', {name: 'Remove account…'}).click()
