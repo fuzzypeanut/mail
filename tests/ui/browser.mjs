@@ -1083,6 +1083,20 @@ try {
       await compose.getByRole('alert').filter({hasText: 'The selected picture is no longer part of this draft.'}).waitFor()
       await compose.getByRole('button', {name: 'Remove picture'}).waitFor()
       assert.equal(sends, 1)
+      // It is scrolled to, also from outside of the text.
+      await surface.click()
+      await tab.keyboard.press('Control+Home')
+      for (let n = 0; n < 40; n++) await tab.keyboard.press('Enter')
+      await tab.keyboard.press('Control+Home')
+      await compose.getByPlaceholder('Subject').press('Control+Enter')
+      const missingPicture = surface.getByRole('img', {name: /This picture can’t be shown/})
+      let visible = false
+      for (let n = 0; n < 50 && !visible; n++) {
+        visible = await missingPicture.evaluate(element => new Promise(resolve => new IntersectionObserver(([entry]) => resolve(entry.isIntersecting)).observe(element)))
+        if (!visible) await tab.waitForTimeout(100)
+      }
+      assert(visible, 'the missing picture is in view')
+      assert.equal(sends, 1)
       await discard()
       // Another window removed a picture that this one shows: with 'Keep my version' it is missing too.
       const draftRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/draft?*'

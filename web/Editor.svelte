@@ -133,7 +133,7 @@
     }
     places.delete(place)
     if (refused.length) void warn(`${refused.join(', ')} can’t stand in the text: only PNG, JPEG, GIF and WebP pictures can. Use Attach files instead.`)
-    const hint = added === 1 ? 'Alt+F10 goes to the alternative text.' : 'Alt+F10 goes to the alternative text of the picture beside the cursor. Move the cursor to another picture to describe it.'
+    const hint = added === 1 && target.view.hasFocus() ? 'Alt+F10 goes to the alternative text.' : 'Alt+F10 goes to the alternative text of the picture beside the cursor. Move the cursor to another picture to describe it.'
     said = added ? `${added === 1 ? 'Picture' : `${added} pictures`} added. ${hint}` : ''
   }
   const beside = $derived(tick >= 0 && editor ? pictureAt(editor.state) : undefined)

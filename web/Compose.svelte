@@ -210,7 +210,10 @@
   function missing(): boolean {
     const at = editor && missingPicture(editor.state, pictures)
     if (at === undefined) return false
-    editor!.chain().setNodeSelection(at).scrollIntoView().run()
+    editor!.commands.setNodeSelection(at)
+    // The editor itself scrolls only while the focus is in the text.
+    const shown = editor!.view.nodeDOM(at)
+    if (shown instanceof HTMLElement) shown.scrollIntoView({block: 'nearest'})
     error = 'The selected picture is no longer part of this draft. Remove it or paste it again, then send.'
     return true
   }
