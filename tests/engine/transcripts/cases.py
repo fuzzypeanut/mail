@@ -9,7 +9,7 @@ interface. A case docstring is the case's description in the expected file.
 """
 import base64, os, random, re, socket, ssl, subprocess, threading, time
 from client import *
-from timing import OBSERVED_FOR, EVERY, watch_access_change, access_times, seconds
+from timing import ALIVE_WITHIN, OBSERVED_FOR, EVERY, watch_access_change, wait_until_alive, access_times, since
 
 CASES = {}
 def case(name):
@@ -505,12 +505,15 @@ def kill_burst():
 
 
 class Watched:
-    """One session that was open before the verb, and the monotonic instant at which the target ended it."""
+    """One session that was open before the verb, the monotonic instant at which the target ended it, and the instant
+    of its last proof of life: the last answer to a command, or in IDLE the last thing the target sent by itself."""
     def __init__(self, user):
         self.c = Imap(user, timeout=10); self.c.cmd('SELECT "INBOX"')
-        self.closed_at, self.problem, self.tag = None, None, None
+        self.closed_at, self.problem, self.tag, self.alive_at = None, None, None, None
     def ended(self):
         if self.closed_at is None: self.closed_at = time.monotonic()
+    def proved_alive_at(self):
+        return None if self.closed_at is not None or self.problem else self.alive_at
 
 def keep_commanding(w, stop, command):
     """Issues one command every EVERY seconds until the target ends the session or the observation stops."""
@@ -520,10 +523,13 @@ def keep_commanding(w, stop, command):
         try: command(w.c, n)
         except (socket.timeout, TimeoutError): w.problem = "a command got no answer in 10 seconds"; return
         except (OSError, ssl.SSLError): w.ended(); return
+        w.alive_at = time.monotonic()   # a tagged answer arrived
         stop.wait(EVERY)
 
 def stay_in_idle(w, stop, ready):
-    """Enters IDLE and sends nothing more. The session is ended when the target says BYE or closes the connection."""
+    """Enters IDLE and sends nothing more. The session is ended when the target says BYE or closes the connection.
+    Every other line the target sends (the continuation, then what it reports about the mailbox, such as EXISTS for
+    the messages that the appending session adds to the same mailbox) is a proof of life."""
     c = w.c
     try:
         c.n += 1; w.tag = f"t{c.n}".encode()
@@ -531,9 +537,10 @@ def stay_in_idle(w, stop, ready):
         while True:
             while b"\n" in c.buf:
                 line, c.buf = c.buf.split(b"\n", 1)
+                if line.upper().startswith(b"* BYE"): w.ended(); return
+                if line.startswith(w.tag + b" "): w.problem = "IDLE was not accepted: " + line.decode("latin1").strip(); return
+                w.alive_at = time.monotonic()
                 if line.startswith(b"+"): ready.set()
-                elif line.upper().startswith(b"* BYE"): w.ended(); return
-                elif line.startswith(w.tag + b" "): w.problem = "IDLE was not accepted: " + line.decode("latin1").strip(); return
             if stop.is_set(): return
             try: d = c.s.recv(65536)
             except (socket.timeout, TimeoutError): continue
@@ -549,8 +556,14 @@ def leave_idle(w):
 
 def access_after(user, verb):
     """Three sessions are open before the verb: one in IDLE, one that fetches and one that appends, every EVERY seconds.
+    All three must be alive when the verb is invoked, and show it: the verb is not invoked before each has given a
+    proof of life within the last quarter of a second (an answer to a command; in IDLE, something the target sent by
+    itself, which the appends to the same mailbox cause), and the case fails (NotAlive) if a proof is older than
+    ALIVE_WITHIN at the invocation or a session was closed before it. A session that had already ended is never
+    counted as ended by the verb.
     The verb is then invoked, and from that instant fresh sign-ins are tried every EVERY seconds while the verb runs
-    and after it (timing.py). All times are on the monotonic clock. The acceptance window starts at the invocation,
+    and after it, through the whole observation (timing.py): the refusal that counts is the one that still stands at
+    the end. All times are on the monotonic clock. The acceptance window starts at the invocation,
     because the adapter cannot say when the change was committed: a verb that stalls counts its stall. A closure or
     refusal is seen at most EVERY seconds late, except in IDLE, where it is seen at once.
 
@@ -579,8 +592,10 @@ def access_after(user, verb):
     try:
         if not ready.wait(15) or sessions["idle"].problem or sessions["idle"].closed_at is not None:
             raise RuntimeError("no session in IDLE before the verb: " + str(sessions["idle"].problem))
+        alive_at = lambda: {name: w.proved_alive_at() for name, w in sessions.items()}
         time.sleep(0.5)   # the two other sessions are at work before the verb
-        run = watch_access_change(lambda: control(verb, user[0], poll=0.005)[0], sign_in_refused)
+        wait_until_alive(alive_at)
+        run = watch_access_change(lambda: control(verb, user[0], poll=0.005)[0], sign_in_refused, alive_at=alive_at)
     finally:
         stop.set(); [t.join() for t in threads]
         while probes: probes.pop().close()
@@ -600,9 +615,8 @@ def access_after(user, verb):
     for w in sessions.values():
         try: w.c.s.close()
         except OSError: pass
-    info = {**measured, "observed_for_seconds_after_the_return": OBSERVED_FOR, "polled_every_seconds": EVERY,
-            "the_refused_sign_in_was_started_seconds_after_the_invocation": seconds(run["refused_attempt_started"], run["invoked"]),
-            "sign_in_attempts": run["attempts"], "sign_in_attempts_before_the_return": run["attempts_before_return"],
+    info = {**measured, "observed_for_seconds_after_the_return": OBSERVED_FOR, "polled_every_seconds": EVERY, "proof_of_life_required_within_seconds": ALIVE_WITHIN,
+            "the_refused_sign_in_was_started_seconds_after_the_invocation": since(run["refused_attempt_started"], run["invoked"]),
             "target_declares_bound_e16": E.get("TARGET_BOUND_E16")}
     return obs, info, {"E-16": {**measured, "observed_for_seconds_after_the_return": OBSERVED_FOR}}
 
