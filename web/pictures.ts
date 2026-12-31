@@ -19,6 +19,10 @@ export type Pictures = {
   load: (cid: string) => Promise<Blob>
   /** Makes a picture of the draft. Undefined if that failed; the composer has told the member then. */
   add: (file: File) => Promise<string | undefined>
+  /** The message is not sent while this goes on. */
+  busy: <T>(work: Promise<T>) => Promise<T>
+  /** The text was loaded again while the picture was added, so it is an attachment only. The composer tells the member. */
+  unplaced: (name: string) => void
 }
 type Attributes = {cid: string; alt: string; width: number | null; height: number | null}
 
@@ -99,8 +103,8 @@ export function pictureAt({selection}: EditorState): {node: Content; pos: number
   return nodeAfter?.type.name === 'picture' ? {node: nodeAfter, pos} : undefined
 }
 
-/** What pasted HTML has beside its table: whether there is text, and how many images are not pictures of this draft. */
-export function pastedImages(html: string, pictures: Pictures): {text: boolean; foreign: number} {
+/** What HTML has: whether there is text or a table, and how many images are not pictures of this draft. */
+export function imagesIn(html: string, pictures: Pictures): {text: boolean; foreign: number} {
   if (!/<(img|svg|picture|v:imagedata)\b/i.test(html)) return {text: !!html, foreign: 0}
   const page = parse(html)
   for (const element of page.querySelectorAll('style, script, title')) element.remove()

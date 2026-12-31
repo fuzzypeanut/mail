@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import RecipientField, {type Suggest} from './RecipientField.svelte'
   import FilesPicker, {type Choice} from './FilesPicker.svelte'
-  import type {Pictures} from './pictures'
+  import {imagesIn, type Pictures} from './pictures'
   import {type Api, base64ToBytes, bytesToBase64, explain, failure, patiently, size} from './api'
   import {Files, Office, exportSource, fileSource, rechunk, transferError, type OfficeProvider, type Source} from './files'
   import type {Account, Context, Draft, DraftAttachment, Mailbox, Submission} from './types'
@@ -137,8 +137,22 @@
     timer = setTimeout(() => void save(), 1200)
   }
 
+  /** A change of the attachments, one after the other with saving. The answer has the draft's new revision. If another window has
+   * changed the draft meanwhile, this one must not take that revision over: it would send or replace a text nobody saw here. */
+  async function revise<T extends {revision: number}>(request: () => Promise<T>): Promise<T> {
+    while (saving) await saving
+    let done = () => {}
+    saving = new Promise(resolve => done = resolve)
+    try {
+      const result = await request()
+      if (result.revision === revision + 1) revision = result.revision
+      else if (!locked) { clearTimeout(timer); saveState = 'conflict' }
+      return result
+    } finally { saving = undefined; done() }
+  }
+
   async function save(): Promise<void> {
-    if (saving) { await saving; if (saveState !== 'dirty') return }
+    while (saving) await saving
     if (saveState !== 'dirty' || !draft) return
     saveState = 'saving'
     const body = {to: $state.snapshot(to), cc: $state.snapshot(cc), bcc: $state.snapshot(bcc), subject, html, account}
@@ -186,9 +200,16 @@
   let pictured = $state.raw(new Set<string>())
   const listed = $derived(uploads.filter(u => u.error || !pictured.has(u.id)))
   const loaded = new Map<string, Promise<Blob>>()
+  /** The attachment is gone, but undo can bring the picture back into the text. It is shown as missing then. */
+  const missing = () => imagesIn(html, pictures).foreign > 0
+  /** Attachments and pictures that are being added and may not be in `uploads` yet. */
+  let adding = 0
   const pictures: Pictures = {
+    busy: async work => { adding++; try { return await work } finally { adding-- } },
+    unplaced: name => { error = `${name || 'The picture'} is attached, but not in the text, because the text was loaded again meanwhile. To have it in the text, paste it again and remove the attachment.` },
     has: cid => uploads.some(u => u.contentId === cid),
     load: cid => {
+      if (!pictures.has(cid)) return Promise.reject(new Error('no such picture'))
       const known = loaded.get(cid) ?? download(cid)
       loaded.set(cid, known)
       known.catch(() => loaded.delete(cid))
@@ -199,7 +220,6 @@
       const created = await attach(fromDisk(file, name), e => explain(e, `${name} could not be added.`), true)
       if (!created?.contentId) return undefined
       loaded.set(created.contentId, Promise.resolve(file))
-      pictured = new Set([...pictured, created.id])
       return created.contentId
     },
   }
@@ -215,18 +235,31 @@
       if (part.done || !bytes.length) return new Blob(parts)
     }
   }
+  async function remove(id: string) {
+    await revise(() => api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(id)}`).catch(async e => {
+      // The answer may be lost, or another window has removed it. If it is gone, the draft's revision says whether that is all.
+      const latest = await api.get<Draft>('/draft', {id: draftId}).catch(() => { throw e })
+      if (latest.attachments.some(a => a.id === id)) throw e
+      return latest
+    }))
+    uploads = uploads.filter(u => u.id !== id)
+  }
   /** Remove the pictures that were deleted from the text. Until then they can come back with undo. */
   async function removeUnused() {
-    for (const {id} of uploads.filter(u => pictured.has(u.id) && !inText(u) && u.received >= u.size)) {
-      const {revision: next} = await api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(id)}`)
-      revision = next
-      uploads = uploads.filter(u => u.id !== id)
-    }
+    for (const {id} of unused()) if (saveState === 'saved') await remove(id)
+  }
+  const unused = () => uploads.filter(u => pictured.has(u.id) && !inText(u) && u.received >= u.size)
+  function edited(value: string) {
+    html = value
+    const now = uploads.filter(u => !pictured.has(u.id) && inText(u))
+    if (now.length) pictured = new Set([...pictured, ...now.map(u => u.id)])
+    changed()
   }
 
   /** Copy one source into the draft as Mail's own attachment, one bounded chunk at a time. Any failure or cancellation
    * removes the partial attachment, so nothing incomplete can be sent. */
-  async function attach(source: Source | (() => Promise<Source>), failed: (e: unknown) => string, inline = false): Promise<Upload | undefined> {
+  const attach = (source: Source | (() => Promise<Source>), failed: (e: unknown) => string, inline = false) => pictures.busy(transfer(source, failed, inline))
+  async function transfer(source: Source | (() => Promise<Source>), failed: (e: unknown) => string, inline: boolean): Promise<Upload | undefined> {
     error = ''
     let resolved: Source
     try { resolved = typeof source === 'function' ? await source() : source } catch (e) { error = failed(e); return }
@@ -239,10 +272,9 @@
     }
     let created: {id: string; revision: number; contentId?: string | null}
     try {
-      created = await api.send('POST', `/draft/attachments?draft=${encodeURIComponent(draftId)}`,
-        {name: resolved.name, contentType: resolved.contentType || 'application/octet-stream', size: resolved.size, ...(inline ? {inline} : {})})
+      created = await revise(() => api.send<{id: string; revision: number; contentId?: string | null}>('POST', `/draft/attachments?draft=${encodeURIComponent(draftId)}`,
+        {name: resolved.name, contentType: resolved.contentType || 'application/octet-stream', size: resolved.size, ...(inline ? {inline} : {})}))
     } catch (e) { error = explain(e, `${resolved.name} could not be attached.`); return }
-    revision = created.revision
     const controller = new AbortController()
     transfers.set(created.id, controller)
     uploads = [...uploads, {id: created.id, name: resolved.name, contentType: resolved.contentType, size: resolved.size, received: 0, progress: 0, contentId: created.contentId}]
@@ -259,11 +291,10 @@
     } catch (e) {
       const cancelled = controller.signal.aborted
       const message = cancelled ? `${resolved.name} was cancelled.` : failed(e)
-      const removed = await api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(created.id)}`)
-        .then(r => { revision = r.revision; return true }, () => false)
+      const removed = await remove(created.id).then(() => true, () => false)
       // A partial attachment Mail could not remove stays visible with its error, so it can be removed later
       // instead of silently blocking the send.
-      uploads = removed ? uploads.filter(u => u.id !== created.id) : uploads.map(u => u.id === created.id ? {...u, error: message} : u)
+      if (!removed) uploads = uploads.map(u => u.id === created.id ? {...u, error: message} : u)
       if (!cancelled) error = message
     } finally {
       transfers.delete(created.id)
@@ -296,9 +327,7 @@
     const transfer = transfers.get(id)
     if (transfer) { transfer.abort(); return }
     try {
-      const result = await api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(id)}`)
-      revision = result.revision
-      uploads = uploads.filter(u => u.id !== id)
+      await remove(id)
     } catch (e) { error = explain(e) }
   }
 
@@ -307,7 +336,8 @@
     error = ''
     if (!to.length && !cc.length && !bcc.length) { error = 'Add at least one recipient.'; return }
     if (uploads.some(u => u.error)) { error = 'Remove the attachments that could not be added, then send.'; return }
-    if (uploads.some(u => u.received < u.size)) { error = 'Wait for attachments to finish uploading.'; return }
+    if (adding || uploads.some(u => u.received < u.size)) { error = 'Wait for attachments to finish uploading.'; return }
+    if (missing()) { error = 'A picture in the text is no longer part of this draft. Remove it or paste it again, then send.'; return }
     // Send is disabled meanwhile and would lose the focus.
     const pressed = document.activeElement
     if (pressed instanceof HTMLButtonElement && frame?.contains(pressed)) frame.focus()
@@ -316,7 +346,11 @@
       clearTimeout(timer)
       if (saveState === 'dirty' || saveState === 'saving') { saveState = 'dirty'; await save() }
       if (saveState === 'conflict' || saveState === 'error' || locked) { sending = false; return }
-      await removeUnused()
+      if (unused().length) {
+        try { await removeUnused() } catch (e) { error = `A deleted picture could not be removed, so the message was not sent. ${explain(e)}`; return }
+        // What was written meanwhile is part of the message too.
+        if (!await flush() || locked || missing()) return
+      }
       const sendAt = at ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : undefined)
       const submission = await api.send<Submission>('POST', '/send', {draft: draftId, revision, sendAt: sendAt?.toISOString()})
       onsent(submission, draftId)
@@ -487,7 +521,7 @@
         </label>
       </div>
       {#key editorKey}
-        <Editor {html} {pictures} bind:editor onchange={value => { html = value; changed() }} />
+        <Editor {html} {pictures} bind:editor onchange={edited} />
       {/key}
       {#if listed.length}
         <ul class="mail-uploads" aria-label="Attachments">

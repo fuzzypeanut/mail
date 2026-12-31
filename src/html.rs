@@ -216,7 +216,8 @@ mod tests {
 
     #[test]
     fn the_versions_are_those_whose_documents_were_compared() {
-        // Before changing these, read the comment on `Sink`.
+        // Before changing these, read the comment on `Sink`. `tags` and `attribute` depend on how the serializer writes tags and
+        // attributes: name="value", with < > & " in values and < > & in text as entities.
         let locked = |name: &str| include_str!("../Cargo.lock").split("[[package]]").filter(|p| p.contains(&format!("name = \"{name}\"\n")))
             .map(|p| p.split("version = \"").nth(1).unwrap().split('"').next().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!((locked("ammonia"), locked("html5ever"), locked("markup5ever")), (vec!["4.2.6".into()], vec!["0.40.1".into()], vec!["0.40.0".into()]));

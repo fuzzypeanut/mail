@@ -997,6 +997,18 @@ try {
       await tab.keyboard.press('Enter')
       await tab.keyboard.type(' as agreed')
       assert.equal(await picture.getAttribute('aria-label'), 'Costs by month')
+      // Another sender and back: the picture stays.
+      const from = compose.getByLabel('From')
+      const sender = await from.inputValue()
+      const others = await from.locator('option').evaluateAll(options => options.map(option => option.value))
+      assert(others.length > 1, 'there is a second account')
+      for (const value of [others.find(other => other !== sender), sender]) {
+        await from.selectOption(value)
+        await drawn(picture)
+        assert.equal(await picture.getAttribute('aria-label'), 'Costs by month')
+      }
+      await surface.click()
+      await tab.keyboard.press('Control+End')
       // A second one is deleted again: it is not sent.
       await pastePicture('')
       await compose.getByRole('status').filter({hasText: 'Picture added.'}).waitFor()
@@ -1024,6 +1036,76 @@ try {
       await compose.getByLabel('To', {exact: true}).press('Enter')
       await tab.keyboard.press('Control+Enter')
       await compose.waitFor({state: 'detached'})
+      // The picture was deleted while another window changed the draft: that window's text is not sent from here.
+      const one = '**/draft/attachment?*', sendRoute = '**/api/v1/plugins/org.fuzzypeanut.mail/send'
+      let sends = 0
+      const count = route => { sends++; return route.fulfill({status: 400, contentType: 'application/json', body: '{"code":"INVALID_REQUEST","message":"Check the request details.","requestId":"00000000-0000-4000-8000-000000000000"}'}) }
+      const other = async route => {
+        if (route.request().method() !== 'DELETE') return route.continue()
+        const response = await route.fetch()
+        const answer = await response.json()
+        await route.fulfill({response, json: {...answer, revision: answer.revision + 1}})
+      }
+      const start = async subject => {
+        await tab.getByRole('button', {name: 'New message'}).click()
+        await compose.getByLabel('To', {exact: true}).fill('bob@example.test,')
+        await compose.getByPlaceholder('Subject').fill(subject)
+        await surface.click()
+        await pastePicture('')
+        await drawn(picture)
+        await compose.getByRole('button', {name: 'Remove picture'}).press('Enter')
+        assert.equal(await picture.count(), 0)
+      }
+      const discard = async () => {
+        await compose.getByRole('button', {name: 'Discard draft'}).click()
+        await compose.getByRole('button', {name: 'Discard', exact: true}).click()
+        await compose.waitFor({state: 'detached'})
+      }
+      await tab.route(sendRoute, count)
+      await tab.route(one, other)
+      await start('Browser two windows')
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await compose.getByText('This draft was changed in another window.').waitFor()
+      assert.equal(sends, 0, 'a text that this window did not show is not sent')
+      await tab.unroute(one, other)
+      await discard()
+      // Sending failed after the deleted picture was cleaned up: undo shows that it is missing, and it can't be sent like that.
+      await start('Browser undo')
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await compose.getByRole('alert').filter({hasText: 'The message could not be sent.'}).waitFor()
+      assert.equal(sends, 1)
+      await surface.click()
+      await tab.keyboard.press('Control+z')
+      await surface.getByRole('img', {name: /This picture can’t be shown/}).waitFor()
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await compose.getByRole('alert').filter({hasText: 'no longer part of this draft'}).waitFor()
+      assert.equal(sends, 1)
+      await tab.unroute(sendRoute, count)
+      await discard()
+      // The picture was removed, but the answer was lost: the message is sent all the same.
+      const lostAnswer = async route => { if (route.request().method() !== 'DELETE') return route.continue(); await route.fetch(); await route.abort('failed') }
+      await tab.route(one, lostAnswer)
+      await start('Browser lost answer')
+      await compose.getByRole('button', {name: 'Send', exact: true}).click()
+      await compose.waitFor({state: 'detached'})
+      await tab.unroute(one, lostAnswer)
+      // Nothing is sent while a picture is being added.
+      const begin = '**/draft/attachments?*'
+      let release
+      const held = new Promise(resolve => { release = resolve })
+      const hold = async route => { await held; await route.continue() }
+      await tab.route(begin, hold)
+      await tab.getByRole('button', {name: 'New message'}).click()
+      await compose.getByLabel('To', {exact: true}).fill('bob@example.test,')
+      await compose.getByPlaceholder('Subject').fill('Browser early')
+      await surface.click()
+      await pastePicture('')
+      await tab.keyboard.press('Control+Enter')
+      await compose.getByRole('alert').filter({hasText: 'Wait for attachments to finish uploading.'}).waitFor()
+      release()
+      await drawn(picture)
+      await tab.unroute(begin, hold)
+      await discard()
       tab.off('request', watch)
       assert.deepEqual(outside, [], 'nothing was loaded from another address')
       pass('a pasted picture was described, survived the draft, showed in the reader and kept its place in a forward; no other image came in')

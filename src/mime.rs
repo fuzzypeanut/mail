@@ -517,7 +517,7 @@ pub fn attachment_bytes<'a>(message: &'a Message<'_>, index: usize) -> Option<(A
     Some((info, bytes))
 }
 
-fn sanitize_css(css: &str) -> Option<String> {
+pub fn sanitize_css(css: &str) -> Option<String> {
     let mut kept = Vec::new();
     for declaration in css.split(';').take(64) {
         let lower = declaration.to_ascii_lowercase();
@@ -708,10 +708,10 @@ pub fn build(out: Outgoing<'_>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     Ok((assemble(&out, false)?, assemble(&out, true)?))
 }
 
-/// The message as it is sent, or with Bcc as it is kept in Sent. With large attachments, build one at a time.
 /// Whether cleaned HTML shows the picture with this content id.
 pub fn refers(html: &str, content_id: &str) -> bool { html.contains(&format!(" src=\"cid:{content_id}\"")) }
 
+/// The message as it is sent, or with Bcc as it is kept in Sent. With large attachments, build one at a time.
 pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8>> {
     let text = crate::text_form::text(out.html);
     {

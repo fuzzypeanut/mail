@@ -540,6 +540,18 @@ def draft_pictures(account, rich, plain):
     third = add_picture(draft["id"], "third.png")
     save(draft["id"], stored.replace("</p>", image(third, "Third") + "</p>"), subject="Pictures", **to_bob)
     api("DELETE", "/draft/attachment", params={"id": third["id"]})
+    # An upload that is not finished holds the message back, also if the text does not show the picture.
+    begun = api("POST", "/draft/attachments", dict(name="a.png", contentType="image/png", size=5, inline=True), params={"draft": draft["id"]})
+    assert api("POST", "/send", dict(draft=draft["id"], revision=latest_revision(draft["id"])), expected=409)["code"] == "ATTACHMENT_UPLOADING"
+    api("DELETE", "/draft/attachment", params={"id": begun["id"]})
+    # Sending is undone and done again: the draft has its pictures as before.
+    before = read(draft["id"])
+    later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+    undone = api("POST", "/send", dict(draft=draft["id"], revision=before["revision"], sendAt=later), expected=202)
+    api("POST", "/submission/cancel", params={"id": undone["id"]})
+    after = read(draft["id"])
+    assert after["state"] == "editing" and (after["html"], after["attachments"]) == (before["html"], before["attachments"]), after
+    assert base64.b64decode(api("GET", "/draft/attachment", params={"id": one["id"], "offset": 0})["data"]) == PICTURE
     send(draft["id"])
     message = received("Pictures")
     page, plain_text = (message.get_body(preferencelist=(kind,)).get_content() for kind in ("html", "plain"))
@@ -2898,6 +2910,9 @@ def ui_verify():
         assert len(files) == 1 and files[0].get_payload(decode=True).startswith(b"\x89PNG"), [p.get_filename() for p in files]
         assert page.count("<img") == 1 and f'src="cid:{files[0]["Content-ID"].strip("<>")}"' in page and "remote.example" not in page, page
         assert "[Picture: Costs by month]" in plain and "as agreed" in plain, plain
+    lost = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Browser lost answer"], "Browser lost answer")
+    assert len(lost) == 1 and not [p for p in lost[0][2].walk() if p.get_content_maintype() == "image"], "a deleted picture is not sent"
+    assert not [m for m in server_messages("bob") if m[2]["Subject"] in ("Browser two windows", "Browser undo", "Browser early")]
     print("PASS a picture arrived inline with the text that shows it, sent and forwarded, and is named in the plain text")
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 

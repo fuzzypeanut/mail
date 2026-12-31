@@ -7,7 +7,7 @@
   import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable} from '@tiptap/pm/tables'
   import {TextSelection, type EditorState, type Transaction} from '@tiptap/pm/state'
   import Icon, {type IconName} from './Icon.svelte'
-  import {ALTERNATIVE, addressed, pastedImages, picture, pictureAt, shown, TYPES, type Pictures} from './pictures'
+  import {ALTERNATIVE, addressed, imagesIn, picture, pictureAt, shown, TYPES, type Pictures} from './pictures'
   import {COLUMNS, ROWS, aboveHeader, compact, hasHeaderRow, insertTable, oversized, pasteTables, readTables, tableAt, tables, toggleHeaderRow, withScopes} from './tables'
 
   let {html, onchange, label = 'Message body', pictures, editor = $bindable()}: {
@@ -84,11 +84,11 @@
     if (!view.editable) return false
     const pasted = event.clipboardData?.getData('text/html') ?? ''
     const files = [...event.clipboardData?.files ?? []]
-    const {text: written, foreign} = pastedImages(pasted, pictures)
+    const {text: written, foreign} = imagesIn(pasted, pictures)
     // A program that copies cells or text often adds a picture of them. The text is what is wanted then.
     if (files.length && !written) {
       event.preventDefault()
-      void addPictures(files)
+      if (editor) void pictures.busy(addPictures(editor, files))
       return true
     }
     if (foreign) void warn(foreign === 1 ? 'A picture was not pasted. Copy the picture alone and paste it, or attach it as a file.'
@@ -105,9 +105,7 @@
     return true
   }
 
-  async function addPictures(files: File[]) {
-    if (!editor) return
-    const target = editor
+  async function addPictures(target: Editor, files: File[]) {
     const place = {pos: target.state.selection.from}
     if (!target.state.selection.empty) target.commands.deleteSelection()
     places.add(place)
@@ -118,18 +116,25 @@
       const size = TYPES.includes(file.type) ? await createImageBitmap(file).then(bitmap => { const size = shown(bitmap.width, bitmap.height); bitmap.close(); return size }, () => undefined) : undefined
       if (!size) { refused.push(file.name || 'The picture'); continue }
       const cid = await pictures.add(file)
-      if (!cid || target.isDestroyed) continue
+      if (!cid) continue
+      if (target.isDestroyed) { pictures.unplaced(file.name); continue }
       const {state, view} = target
       const cursor = state.selection.empty && state.selection.from === place.pos
       const tr = state.tr.insert(place.pos, state.schema.nodes.picture.create({cid, alt: '', ...size}))
-      // Whoever has gone on writing elsewhere stays there. The cursor goes behind the picture, so that writing does not replace it.
-      if (cursor) tr.setSelection(TextSelection.near(tr.doc.resolve(tr.mapping.map(place.pos)))).scrollIntoView()
+      // Whoever writes at this place goes on behind the picture. Whoever writes elsewhere, or the alternative text of the picture
+      // before, stays there: the place before the new picture keeps the field with its picture.
+      if (cursor) {
+        const before = tr.doc.resolve(place.pos)
+        tr.setSelection(view.hasFocus() ? TextSelection.near(tr.doc.resolve(tr.mapping.map(place.pos))) : new TextSelection(before))
+        if (view.hasFocus()) tr.scrollIntoView()
+      }
       view.dispatch(tr)
       added++
     }
     places.delete(place)
     if (refused.length) void warn(`${refused.join(', ')} can’t stand in the text: only PNG, JPEG, GIF and WebP pictures can. Use Attach files instead.`)
-    said = added ? `${added === 1 ? 'Picture' : `${added} pictures`} added. Alt+F10 goes to the alternative text.` : ''
+    const hint = added === 1 ? 'Alt+F10 goes to the alternative text.' : 'Alt+F10 goes to the alternative text of the picture beside the cursor. Move the cursor to another picture to describe it.'
+    said = added ? `${added === 1 ? 'Picture' : `${added} pictures`} added. ${hint}` : ''
   }
   const beside = $derived(tick >= 0 && editor ? pictureAt(editor.state) : undefined)
   function describe(text: string) {
@@ -138,14 +143,14 @@
   function removePicture() {
     if (!editor || !beside) return
     editor.view.dispatch(editor.state.tr.delete(beside.pos, beside.pos + beside.node.nodeSize))
-    editor.commands.focus()
+    editor.view.focus()
     said = 'Picture removed.'
   }
   function pictureKeys(event: KeyboardEvent) {
-    if (event.key !== 'Escape' && !(event.key === 'Enter' && event.target === alternative && !event.ctrlKey && !event.metaKey)) return
+    if (event.key !== 'Escape' && !(event.key === 'Enter' && event.target === alternative && !event.ctrlKey && !event.metaKey && !event.isComposing)) return
     event.preventDefault()
     event.stopPropagation()
-    editor?.commands.focus()
+    editor?.view.focus()
   }
 
   const size = ({rows, columns}: {rows: number; columns: number}) => `${rows} ${rows === 1 ? 'row' : 'rows'}, ${columns} ${columns === 1 ? 'column' : 'columns'}`

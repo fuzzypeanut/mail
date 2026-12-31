@@ -63,7 +63,14 @@ fn clean_draft(html: &str, pictures: &[String]) -> Option<String> {
     if !crate::html::bounded(html) { return None }
     let cleaned = ammonia::Builder::default().add_generic_attributes(["style"]).url_schemes(["http", "https", "mailto", "cid"].into_iter().collect())
         .link_rel(Some("noopener noreferrer"))
-        .attribute_filter(|element, _, value| (element == "img" || !value.trim_start().to_ascii_lowercase().starts_with("cid:")).then_some(value.into()))
+        .attribute_filter(|element, attribute, value| match attribute {
+            // Whatever could load something has a bracket or is escaped. Other styles stay as they are.
+            "style" if value.contains(['(', '\\']) => mime::sanitize_css(value).map(Into::into),
+            "style" => Some(value.into()),
+            // A browser ignores spaces and control characters in and before a scheme.
+            _ if element != "img" && value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(4).collect::<String>().eq_ignore_ascii_case("cid:") => None,
+            _ => Some(value.into()),
+        })
         .clean(html).to_string();
     Some(own_pictures(&cleaned, pictures))
 }
@@ -438,6 +445,12 @@ mod tests {
         }
         assert_eq!(clean("<p>a<img src=\"https://track.example/a.gif\">b</p>"), "<p>ab</p>");
         assert!(!clean("<a href=\"cid:a1@one.example\">x</a><blockquote cite=\"cid:a1@one.example\">y</blockquote>").contains("cid:"));
+        for scheme in ["ci&#9;d:", "&#10;&#1; C\nid:"] { assert!(!clean(&format!("<a href=\"{scheme}a1@one.example\">x</a>")).contains("href"), "{scheme}"); }
+        // Nothing in a style loads anything either.
+        for style in ["background:url(https://track.example/a.gif)", "background: u\\72l(https://track.example/a.gif)", "list-style:image-set('https://track.example/a.gif' 1x)"] {
+            assert_eq!(clean(&format!("<p style=\"color:red;{style}\">x</p>")), "<p style=\"color:red\">x</p>", "{style}");
+        }
+        assert_eq!(clean("<p style=\"border-collapse: collapse;\">x</p>"), "<p style=\"border-collapse: collapse;\">x</p>");
         assert_eq!(clean("<p>src=\"cid:x\" &lt;img src=\"cid:y\"&gt;</p>"), "<p>src=\"cid:x\" &lt;img src=\"cid:y\"&gt;</p>");
         // What is kept is found again, and cleaning twice changes nothing.
         let kept = clean("<p title=\"<img src='cid:z'>\"><img alt=\"<img src=x>\" src=\"cid:a1@one.example\"></p>");
@@ -452,6 +465,9 @@ mod tests {
         // An inline part of a message from another FuzzyPeanut looks the same.
         assert_eq!(picture(two, Some(id)), None);
         assert_eq!(picture(one, None), None);
+        // The draft may have gone to an account of another domain since.
+        assert_ne!(picture_id(one, "ann@two.example"), picture_id(one, "ann@one.example"));
+        assert!(picture(one, Some(picture_id(one, "ann@two.example"))).is_some());
         assert!(picture_id(one, "ann@bad\"domain").ends_with("@fuzzypeanut.invalid"));
     }
 
