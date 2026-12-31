@@ -819,8 +819,17 @@ impl Office {
         assert_eq!(status, 200, "{body}");
         body
     }
-    /// The messages with this subject in the Inbox of a user of the test server.
-    async fn received(&self, user: &str, subject: &str) -> Vec<String> {
+    /// The messages with this subject in the Inbox of a user of the test server, once `expected` of them are there or a minute
+    /// has passed: a transport with a queue delivers after it has accepted.
+    async fn received(&self, user: &str, subject: &str, expected: usize) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let found = self.inbox(user, subject).await;
+            if found.len() >= expected || Instant::now() > until { return found }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    async fn inbox(&self, user: &str, subject: &str) -> Vec<String> {
         let mut account = self.account().await;
         account.username = format!("{user}@example.test");
         let mut connection = accounts::connect_imap(&self.app, &account).await.expect("the recipient's mailbox");
@@ -934,7 +943,7 @@ async fn an_application_sends_once_and_only_from_its_address() {
     assert_eq!(office.sent(SEND_1, &message).await["status"], "relayed");
     crate::send::once(&office.app).await;
     assert_eq!(office.submits(SEND_1, &message).await.1["status"], "relayed");
-    let received = office.received("route0", &subject).await;
+    let received = office.received("route0", &subject, 1).await;
     assert_eq!(received.len(), 1);
     let text = &received[0];
     assert!(text.contains("route5@example.test") && !text.contains("someone@else.test") && text.contains("Auto-Submitted: auto-generated") && text.contains("&lt;b&gt;"), "{text}");
@@ -959,7 +968,7 @@ async fn an_application_sends_once_and_only_from_its_address() {
     let (status, state) = office.submits(SEND_1, &reply).await;
     assert_eq!((status, &state["conversationId"]), (200, &conversation.to_string().into()), "{state}");
     crate::send::once(&office.app).await;
-    let received = office.received("route0", &format!("Re {subject}")).await;
+    let received = office.received("route0", &format!("Re {subject}"), 1).await;
     assert!(received.len() == 1 && received[0].contains(&id) && received[0].contains(delivery["headers"]["messageId"].as_str().unwrap()) && !received[0].contains("Auto-Submitted"), "{received:?}");
     // The route gives no right to send, and an automatic answer in a loop ends even if the application counts wrongly.
     sqlx::query("UPDATE routed_message SET hops=5 WHERE organization=$1").bind(&office.who.organization).execute(office.db()).await.unwrap();
@@ -975,7 +984,7 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     let office = Office::new("route5").await;
     office.open(true).await;
     let subject = Uuid::new_v4().simple().to_string();
-    let count = || async { office.received("route0", &subject).await.len() };
+    let count = async |expected| office.received("route0", &subject, expected).await.len();
     // The grant is withdrawn between the request and the worker, or is for something else.
     sends(&office, SEND_1, Some(Refused::Withdrawn));
     let message = outgoing(&subject);
@@ -990,12 +999,13 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     // A new one for the same address, with which the application has made one call.
     sends(&office, SEND_2, None);
     crate::send::once(&office.app).await;
-    assert_eq!(count().await, 0);
+    let tried: (String, i32) = sqlx::query_as("SELECT status, attempts FROM submission WHERE organization=$1").bind(&office.who.organization).fetch_one(office.db()).await.unwrap();
+    assert_eq!((tried, count(0).await), (("queued".into(), 0), 0));
     office.calls(Some(office.caller(SEND_2)), "GET", "/destination", vec![]).await;
     crate::send::once(&office.app).await;
     let state = office.sent(SEND_2, &message).await;
     assert_eq!((&state["status"], state.get("code")), (&"relayed".into(), None));
-    assert_eq!(count().await, 1);
+    assert_eq!(count(1).await, 1);
 
     // After a day it fails, also when the grant is valid again then; a person can send it again.
     sends(&office, SEND_2, Some(Refused::MailInactive));
@@ -1013,7 +1023,7 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     let empty = || b"{}".to_vec();
     assert_eq!(office.calls(own(), "POST", &path(&late, "resubmit"), empty()).await.1["status"], "queued");
     crate::send::once(&office.app).await;
-    assert_eq!(count().await, 2);
+    assert_eq!(count(2).await, 2);
 
     // Nobody knows whether it was sent: only a person's confirmation sends it again.
     sqlx::query("UPDATE submission SET status='unknown', raw='x' WHERE organization=$1 AND ungranted_since IS NULL AND id=(SELECT submission_id FROM application_message WHERE operation_id=$2)")
@@ -1034,7 +1044,7 @@ async fn a_message_of_an_application_waits_for_its_grant_for_a_day() {
     assert_eq!(office.submits(SEND_2, &closed).await.0, 404);
     office.open(true).await;
     assert_eq!(office.sent(SEND_2, &closed).await["code"], "SEND_NOT_PERMITTED");
-    assert_eq!(count().await, 2);
+    assert_eq!(count(2).await, 2);
 
     // An answer about the caller that is too old by the time something is stored is asked for again.
     let old = |grant: &str| platform::Caller { until: Instant::now(), ..office.caller(grant) };
