@@ -3,7 +3,7 @@
   import type {Editor as TipTap} from '@tiptap/core'
   import Editor from './Editor.svelte'
   import Icon from './Icon.svelte'
-  import RecipientField, {type Suggest} from './RecipientField.svelte'
+  import RecipientField, {valid, type Suggest} from './RecipientField.svelte'
   import FilesPicker, {type Choice} from './FilesPicker.svelte'
   import {type Api, bytesToBase64, explain, failure, patiently, size} from './api'
   import {Files, Office, exportSource, fileSource, rechunk, transferError, type OfficeProvider, type Source} from './files'
@@ -49,6 +49,7 @@
   let dragging = $state(false)
   let editor = $state<TipTap>()
   let editorKey = $state(0)
+  const fields = $state<(ReturnType<typeof RecipientField> | undefined)[]>([])
   let saving: Promise<void> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let frame = $state<HTMLDivElement>()
@@ -84,7 +85,7 @@
   onMount(async () => {
     try { apply(await api.get<Draft>('/draft', {id: draftId})) } catch (e) { error = explain(e, 'This draft could not be opened.') }
   })
-  onDestroy(() => { clearTimeout(timer); if (saveState === 'dirty') void save() })
+  onDestroy(() => { takeTyped(true); clearTimeout(timer); if (saveState === 'dirty') void save() })
 
   $effect(() => { editor?.setEditable(!locked, false) })
   $effect(() => {
@@ -120,11 +121,25 @@
   }
   /** Save pending edits now, also those made meanwhile. False when the stored draft is not what this window shows. */
   export async function flush(): Promise<boolean> {
+    takeTyped()
     clearTimeout(timer)
     if (saving) await saving
     if (saveState === 'error') saveState = 'dirty'
     while (saveState === 'dirty') { clearTimeout(timer); await save() }
     return saveState === 'saved' || locked
+  }
+
+  /** Recipients that were typed but not confirmed belong to the message before anything reads its recipients. */
+  function takeTyped(onlyComplete = false) {
+    for (const field of fields) field?.take(onlyComplete)
+  }
+  const highlighted = () => [...to, ...cc, ...bcc].some(r => !valid(r.address))
+  /** An address that can't be used is never left out: the member is told, and corrects or removes it. */
+  function unusable(result: string): boolean {
+    if (!highlighted()) return false
+    minimized = false
+    error = `Correct or remove the highlighted address. ${result}`
+    return true
   }
 
   function changed() {
@@ -148,7 +163,8 @@
         const {status, code} = failure(e)
         if (code === 'DRAFT_SUBMITTED') { saveState = 'dirty'; lock('submitted'); return }
         saveState = status === 412 ? 'conflict' : 'error'
-        error = status === 412 ? '' : explain(e, 'The draft could not be saved. Your changes are kept in this window.')
+        error = status === 412 ? '' : highlighted() ? error || 'Correct or remove the highlighted address. Your changes are kept in this window.'
+          : explain(e, 'The draft could not be saved. Your changes are kept in this window.')
       } finally { saving = undefined }
     })()
     await saving
@@ -254,8 +270,10 @@
 
   async function send(at?: Date) {
     if (locked) return
+    takeTyped()
     error = ''
     if (!to.length && !cc.length && !bcc.length) { error = 'Add at least one recipient.'; return }
+    if (unusable('The message was not sent.')) return
     if (uploads.some(u => u.error)) { error = 'Remove the attachments that could not be added, then send.'; return }
     if (uploads.some(u => u.received < u.size)) { error = 'Wait for attachments to finish uploading.'; return }
     // Send is disabled meanwhile and would lose the focus.
@@ -264,7 +282,8 @@
     sending = true
     try {
       clearTimeout(timer)
-      if (saveState === 'dirty' || saveState === 'saving') { saveState = 'dirty'; await save() }
+      // A save that failed is tried again, or Send would do nothing and say nothing.
+      if (['dirty', 'saving', 'error'].includes(saveState)) { saveState = 'dirty'; await save() }
       if (saveState === 'conflict' || saveState === 'error' || locked) { sending = false; return }
       const sendAt = at ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : undefined)
       const submission = await api.send<Submission>('POST', '/send', {draft: draftId, revision, sendAt: sendAt?.toISOString()})
@@ -309,8 +328,14 @@
   }
 
   async function close() {
+    takeTyped()
+    if (!locked && unusable('The draft was not closed.')) return
     clearTimeout(timer)
-    if (saveState === 'dirty') await save()
+    if (saveState === 'dirty') {
+      await save()
+      // The changes are kept in this window, and it says so. Closing again closes it.
+      if (['error', 'conflict'].includes(saveState)) { minimized = false; return }
+    }
     onclose()
   }
 
@@ -384,7 +409,7 @@
   <header class="mail-compose-head">
     <h2>{subject.trim() || (draft?.mode === 'forward' ? 'Forward' : draft?.mode ? 'Reply' : 'New message')}</h2>
     <span class="mail-save-state" aria-live="polite">{status}</span>
-    <button type="button" class="mail-icon-button" aria-label={minimized ? 'Restore' : 'Minimize'} onclick={() => minimized = !minimized}>
+    <button type="button" class="mail-icon-button" aria-label={minimized ? 'Restore' : 'Minimize'} onclick={() => { takeTyped(); minimized = !minimized }}>
       <Icon name={minimized ? 'open' : 'back'} size={16} />
     </button>
     <button type="button" class="mail-icon-button mail-hide-narrow" aria-label={expanded ? 'Exit full size' : 'Full size'} onclick={() => expanded = !expanded}>
@@ -419,15 +444,15 @@
           </label>
         {/if}
         <div class="mail-recipient-row">
-          <RecipientField label="To" bind:recipients={to} {suggest} onchange={changed} autofocus={!draft.mode || draft.mode === 'forward'} />
+          <RecipientField bind:this={fields[0]} label="To" bind:recipients={to} {suggest} onchange={changed} autofocus={!draft.mode || draft.mode === 'forward'} />
           <span class="mail-cc-toggles">
             {#if !showCc}<button type="button" class="mail-link-button" onclick={() => showCc = true}>Cc</button>{/if}
             {#if !showBcc}<button type="button" class="mail-link-button" onclick={() => showBcc = true}>Bcc</button>{/if}
           </span>
         </div>
-        {#if showCc}<RecipientField label="Cc" bind:recipients={cc} {suggest} onchange={changed} />{/if}
+        {#if showCc}<RecipientField bind:this={fields[1]} label="Cc" bind:recipients={cc} {suggest} onchange={changed} />{/if}
         {#if showBcc}
-          <RecipientField label="Bcc" bind:recipients={bcc} {suggest} onchange={changed} />
+          <RecipientField bind:this={fields[2]} label="Bcc" bind:recipients={bcc} {suggest} onchange={changed} />
           <p class="mail-hint">Bcc recipients are hidden from everyone else.</p>
         {/if}
         <label class="mail-subject"><span class="mail-visually-hidden">Subject</span>
