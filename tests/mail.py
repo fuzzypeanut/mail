@@ -2828,6 +2828,10 @@ def ui_verify():
     reply = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == "Re: Plain hello"], "browser reply")
     assert "Thanks, Bob." in reply[0][2].get_body(preferencelist=("plain",)).get_content() and reply[0][2]["In-Reply-To"]
     assert not [m for m in server_messages("bob") if m[2]["Subject"] == "Undo me"]
+    for subject in ("Browser typed recipient", "Browser saved late again"):
+        for user in ("bob", "carol"):
+            typed = wait(lambda: [m for m in server_messages(user) if m[2]["Subject"] == subject], f"delivery of {subject} to {user}")
+            assert len(typed) == 1, (user, subject, len(typed))
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
 # ---- PRD 0067: personal blocked senders (settings v1, personal level) ----
