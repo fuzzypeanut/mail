@@ -191,7 +191,9 @@
     revision = latest.revision
     // The attachments are those of the draft, and what this window is still adding or could not add.
     const own = uploads.filter(u => u.error || transfers.has(u.id))
-    uploads = [...latest.attachments.filter(a => !own.some(u => u.id === a.id)), ...own]
+    // An upload may have ended here after the draft was read.
+    const received = (a: Upload) => Math.max(a.received, uploads.find(u => u.id === a.id)?.received ?? 0)
+    uploads = [...latest.attachments.filter(a => !own.some(u => u.id === a.id)).map(a => ({...a, received: received(a)})), ...own]
     saveState = 'dirty'
     await save()
   }
