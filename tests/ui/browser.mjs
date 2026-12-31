@@ -1261,6 +1261,9 @@ try {
       await tab.keyboard.type('alice@example.test')
       await compose.getByRole('button', {name: 'Send', exact: true}).click({delay: 80})
       await compose.waitFor({state: 'detached'})
+      // The steps after this one look for messages in the Inbox.
+      await mailboxes.getByRole('button', {name: /Inbox/}).first().click()
+      await tab.locator('.mail-list').waitFor()
       tab.off('request', watch)
       assert.deepEqual(outside, [], 'nothing was loaded from another address')
       pass('a pasted picture was described, survived the draft, showed in the reader and kept its place in a forward; no other image came in')
