@@ -148,6 +148,79 @@ try {
   await compose.waitFor({state: 'detached'})
   pass('reply prefilled recipient, subject and quote and sent with Ctrl+Enter')
 
+  // A recipient that was typed but not confirmed. Send runs when the mouse button comes up, a moment after the field lost the focus.
+  {
+    const to = compose.getByLabel('To', {exact: true}), chip = name => compose.locator('.mail-chip', {hasText: name})
+    const press = async button => {
+      const box = await button.boundingBox()
+      await tab.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+      await tab.mouse.down()
+      await tab.waitForTimeout(80)
+      await tab.mouse.up()
+    }
+    const start = async (subject, typed) => {
+      await tab.getByRole('button', {name: 'New message'}).click()
+      await compose.getByPlaceholder('Subject').fill(subject)
+      await to.fill('bob@example.test')
+      await to.press('Enter')
+      await chip('bob@example.test').waitFor()
+      await compose.locator('.mail-save-state', {hasText: /^Saved/}).waitFor()
+      await to.click()
+      await tab.keyboard.type(typed)
+    }
+    const send = compose.getByRole('button', {name: 'Send', exact: true}), sending = '**/api/v1/plugins/org.fuzzypeanut.mail/send'
+    await start('Browser typed recipient', 'carol@example.test')
+    await press(send)
+    await compose.waitFor({state: 'detached'})
+    const recipients = async subject => (await tab.evaluate(async () => (await fetch('/api/v1/plugins/org.fuzzypeanut.mail/submissions',
+      {headers: {'X-FP-Organization': 'org-first'}})).json())).items.filter(s => s.subject === subject).map(s => s.recipients)
+    assert.deepEqual(await recipients('Browser typed recipient'), [2], 'sent to the typed recipient too')
+    // An address that can't be used stops sending and closing, and stays where the member sees it.
+    let sends = 0
+    const count = route => { sends++; return route.continue() }
+    await tab.route(sending, count)
+    await start('Browser typed draft', 'carol')
+    await press(send)
+    await compose.getByRole('alert').filter({hasText: 'Correct or remove the highlighted address. The message was not sent.'}).waitFor()
+    await press(compose.getByRole('button', {name: 'Save and close'}))
+    await compose.getByRole('alert').filter({hasText: 'The draft was not closed.'}).waitFor()
+    await compose.getByRole('button', {name: 'Remove carol', exact: true}).click()
+    assert.equal(sends, 0)
+    await tab.unroute(sending, count)
+    // The draft has the typed recipient as soon as the window is closed.
+    await to.click()
+    await tab.keyboard.type('carol@example.test')
+    await press(compose.getByRole('button', {name: 'Save and close'}))
+    await compose.waitFor({state: 'detached'})
+    await tab.getByRole('navigation', {name: 'Mailboxes'}).getByRole('button', {name: /^Drafts/}).first().click()
+    await tab.getByRole('button', {name: /Browser typed draft/}).first().click()
+    await chip('bob@example.test').waitFor()
+    assert.equal(await chip('carol@example.test').count(), 1, 'the closed draft has the typed recipient')
+    await compose.getByRole('button', {name: 'Discard draft'}).click()
+    await compose.getByRole('button', {name: 'Discard', exact: true}).click()
+    await compose.waitFor({state: 'detached'})
+    // Closing keeps the window once if the draft could not be saved, or was changed in another window. Send then saves again.
+    const saving = '**/api/v1/plugins/org.fuzzypeanut.mail/draft?id=*'
+    const answer = (status, code) => route => route.request().method() === 'PUT' ? route.fulfill({status, contentType: 'application/json', body: JSON.stringify({code})}) : route.continue()
+    const stale = answer(412, 'STALE_REVISION'), down = answer(503, 'MAIL_UNAVAILABLE')
+    await start('Browser saved late', 'carol@example.test')
+    await tab.route(saving, stale)
+    await press(compose.getByRole('button', {name: 'Save and close'}))
+    await compose.getByRole('button', {name: 'Keep my version'}).waitFor()
+    await tab.unroute(saving, stale)
+    await compose.getByRole('button', {name: 'Keep my version'}).click()
+    await compose.locator('.mail-save-state', {hasText: /^Saved/}).waitFor()
+    await compose.getByPlaceholder('Subject').fill('Browser saved late again')
+    await tab.route(saving, down)
+    await press(compose.getByRole('button', {name: 'Save and close'}))
+    await compose.getByRole('alert').filter({hasText: 'Mail is temporarily unavailable.'}).waitFor()
+    await tab.unroute(saving, down)
+    await press(send)
+    await compose.waitFor({state: 'detached'})
+    assert.deepEqual(await recipients('Browser saved late again'), [2])
+    pass('a recipient that was only typed was sent to and saved, an address that can’t be used stopped sending and closing, and a draft that was not saved stayed open')
+  }
+
   // A note to oneself is in Inbox and in Sent, and the conversation shows it once.
   await tab.getByRole('button', {name: 'New message'}).click()
   await compose.getByLabel('To', {exact: true}).fill('alice@example.test')
@@ -937,10 +1010,20 @@ try {
   await draft.getByLabel('To', {exact: true}).fill('zed@example.test')
   await bound.keyboard.press('Enter')
   await draft.locator('.mail-chip', {hasText: 'zed@example.test'}).waitFor()
+  // A complete address is sent to as it was typed, although a suggestion contains it.
+  await draft.getByLabel('To', {exact: true}).fill('b@example.test')
+  await draft.getByRole('option', {name: /Bob Example/}).waitFor()
+  const unsent = '**/api/v1/plugins/org.fuzzypeanut.mail/send'
+  const refuse = route => route.fulfill({status: 400, contentType: 'application/json', body: '{"code":"INVALID_REQUEST"}'})
+  await bound.route(unsent, refuse)
+  await bound.keyboard.press('Control+Enter')
+  await draft.getByRole('alert').filter({hasText: 'The message could not be sent.'}).waitFor()
+  assert.deepEqual((await draft.locator('.mail-chip').allInnerTexts()).map(text => text.replace('×', '').trim()), ['Carol Example', 'zed@example.test', 'b@example.test'])
+  await bound.unroute(unsent, refuse)
   await draft.getByRole('button', {name: 'Discard draft'}).click()
   await draft.getByRole('button', {name: 'Discard', exact: true}).click()
   await bound.request.post(origin + '/fixture/bindings', {data: {}})
-  pass('authorized Contacts suggestions offered when the optional lookup is bound, with manual entry still available')
+  pass('authorized Contacts suggestions offered when the optional lookup is bound, with manual entry still available and a complete address kept as typed')
 
   // New message while the account list is still loading opens Compose, not "Connect a mailbox".
   {

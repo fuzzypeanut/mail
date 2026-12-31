@@ -1,3 +1,7 @@
+<script module lang="ts">
+  export const valid = (address: string) => /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/.test(address) && address.length <= 254
+</script>
+
 <script lang="ts">
   import type {Mailbox} from './types'
 
@@ -8,12 +12,13 @@
   let text = $state('')
   let options = $state<Mailbox[]>([])
   let active = $state(-1)
+  // The member went to a suggestion with the arrow keys.
+  let moved = false
   let input = $state<HTMLInputElement>()
   const id = $props.id()
   let pending: AbortController | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
-
-  const valid = (address: string) => /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/.test(address) && address.length <= 254
+  let leaving: ReturnType<typeof setTimeout> | undefined
 
   function parse(value: string): Mailbox[] {
     return value.split(/[,;\n]+/).map(part => part.trim()).filter(Boolean).map(part => {
@@ -21,7 +26,18 @@
       return match ? {name: match[1].replace(/^"|"$/g, '').trim(), address: match[2].trim()} : {name: '', address: part}
     })
   }
+  /** What was typed is complete: every address in it can be used as it is. */
+  function complete(): boolean {
+    const typed = parse(text)
+    return typed.length > 0 && typed.every(m => valid(m.address))
+  }
+  /** Take over what was typed, now. The field does it itself only a moment after it loses the focus, which can be too late. */
+  export function take(onlyComplete = false) {
+    if (text.trim() && (!onlyComplete || complete())) commit()
+  }
   function commit(value = text) {
+    clearTimeout(timer)
+    pending?.abort()
     const parsed = parse(value).filter(m => !recipients.some(r => r.address.toLowerCase() === m.address.toLowerCase()))
     if (parsed.length) { recipients = [...recipients, ...parsed]; onchange() }
     text = ''
@@ -47,20 +63,26 @@
     clearTimeout(timer)
     pending?.abort()
     const query = text.trim()
+    // A complete address is what the member wants, so no suggestion is marked for Enter beside it.
+    moved = false
+    if (complete()) active = -1
     if (!suggest || query.length < 2) { options = []; return }
     timer = setTimeout(async () => {
       pending = new AbortController()
       try {
         options = (await suggest(query, pending.signal)).slice(0, 8)
-        active = options.length ? 0 : -1
+        active = options.length && !complete() ? 0 : -1
+        moved = false
       } catch { options = [] }
     }, 180)
   }
   function keydown(event: KeyboardEvent) {
     if (options.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
-      active = (active + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length
-    } else if (event.key === 'Enter' && options.length && active >= 0) {
+      active = active < 0 ? (event.key === 'ArrowDown' ? 0 : options.length - 1) : (active + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length
+      moved = true
+    } else if (event.key === 'Enter' && options.length && active >= 0 && (moved || !(event.ctrlKey || event.metaKey))) {
+      // Ctrl+Enter sends at once, so it takes a suggestion only if the member went to it.
       event.preventDefault()
       choose(options[active])
     } else if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
@@ -89,7 +111,8 @@
     <input id={id} bind:this={input} bind:value={text} autocomplete="off" spellcheck="false" role="combobox"
       aria-expanded={options.length > 0} aria-controls={`${id}-list`} aria-autocomplete="list"
       aria-activedescendant={active >= 0 ? `${id}-option-${active}` : undefined}
-      oninput={lookup} onkeydown={keydown} onblur={() => setTimeout(() => { if (text.trim()) commit(); options = [] }, 150)}
+      oninput={lookup} onkeydown={keydown} onfocus={() => clearTimeout(leaving)}
+      onblur={() => leaving = setTimeout(() => { if (text.trim()) commit(); options = [] }, 150)}
       onpaste={event => { const value = event.clipboardData?.getData('text') ?? ''; if (/[,;\n]/.test(value)) { event.preventDefault(); commit(text + value) } }} />
   </div>
   {#if options.length}
