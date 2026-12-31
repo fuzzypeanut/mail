@@ -1,14 +1,20 @@
 //! The plain-text form of a composed message. Tables keep their rows and columns, so that they can be read without HTML.
 
+use crate::html::{after_tag, attribute, tags};
+
 /// Up to this width the columns stand below each other.
 const WIDTH: usize = 76;
 /// Rows that a cell can span, as in every browser, and the columns up to which spans keep their places. Bounds the work for a
 /// hostile table.
 const ROWS: usize = 65_534;
 const COLUMNS: usize = 64;
+/// Characters of a picture's alternative text.
+const ALTERNATIVE: usize = 500;
 
 /// The text of HTML that was cleaned (`drafts::clean_html`), where < and > in the text are written as entities.
 pub fn text(html: &str) -> String {
+    let named = tags(html, "img", |tag| picture(tag).unwrap_or_else(|| " [Picture] ".into()));
+    let html = named.as_str();
     let mut out = String::new();
     // A table inside of which no other one starts is written as rows. What is around it, such as the tables that lay out a
     // quoted message, is read as text.
@@ -28,21 +34,19 @@ pub fn text(html: &str) -> String {
     out
 }
 
+/// What stands for a picture in text, as HTML. None if it has no alternative text.
+pub fn picture(tag: &str) -> Option<String> {
+    let alt = mail_parser::html_to_text(&attribute(tag, "alt")?.replace('<', "&lt;").replace('>', "&gt;"));
+    let alt: String = alt.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(ALTERNATIVE).collect();
+    (!alt.is_empty()).then(|| format!(" [Picture: {}] ", alt.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")))
+}
+
 fn opens(tag: &str, name: &str) -> bool { tag.strip_prefix(name).is_some_and(|rest| rest.starts_with(['>', ' '])) }
 
 fn around(out: &mut String, html: &str) {
     let ended = html.contains("</td>") || html.contains("</th>");
     let text = if ended { mail_parser::html_to_text(&html.replace("</td>", "<br>").replace("</th>", "<br>")) } else { mail_parser::html_to_text(html) };
     out.push_str(&text);
-}
-
-/// Where the start tag ends. A > in an attribute does not end it.
-fn after_tag(html: &str) -> usize {
-    let mut quoted = false;
-    for (at, byte) in html.bytes().enumerate() {
-        match byte { b'"' => quoted = !quoted, b'>' if !quoted => return at + 1, _ => {} }
-    }
-    html.len()
 }
 
 fn span(tag: &str, name: &str, most: usize) -> usize {
@@ -138,6 +142,14 @@ mod tests {
         assert_eq!(text(&format!("<table><tbody><tr><td>{long}</td><td>x</td></tr></tbody></table>")), format!("{} | x\n", long.trim()));
         let nested = "<table><tbody><tr><td>Left</td><td><table><tbody><tr><td title=\"a>b\">1</td><td>2</td></tr></tbody></table></td><td>Right</td></tr></tbody></table>";
         assert_eq!(text(nested), "Left\n1 | 2\n\nRight\n");
+    }
+
+    #[test]
+    fn a_picture_is_named_by_its_alternative_text() {
+        assert_eq!(text("<p>See<img alt=\"Sales > 5 &amp; \n up\" src=\"cid:a@b\">here</p>").trim(), "See [Picture: Sales > 5 & up] here");
+        assert_eq!(text("<p><img src=\"cid:a@b\"></p>").trim(), "[Picture]");
+        assert_eq!(text("<table><tbody><tr><td>A</td><td><img title=\"x>\" alt=\"&lt;/td&gt;\"></td></tr></tbody></table>"), "A | [Picture: </td>]\n");
+        assert!(text(&format!("<img alt=\"{}\">", "é".repeat(5000))).chars().count() < 520);
     }
 
     #[test]

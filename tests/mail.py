@@ -487,6 +487,89 @@ def upload(draft, name, payload):
             api("PUT", "/draft/attachment", dict(data=base64.b64encode(chunk).decode()), params={"id": begin["id"], "offset": offset})
     return begin["id"]
 
+PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+def add_picture(draft, name="chart.png", payload=PICTURE):
+    """A picture for the text of a draft (PRD 0101)."""
+    begin = api("POST", "/draft/attachments", dict(name=name, contentType="image/png", size=len(payload), inline=True), params={"draft": draft})
+    for offset in range(0, len(payload), 2 * 1024 * 1024):
+        api("PUT", "/draft/attachment", dict(data=base64.b64encode(payload[offset:offset + 2 * 1024 * 1024]).decode()), params={"id": begin["id"], "offset": offset})
+    return begin
+
+def draft_pictures(account, rich, plain):
+    """PRD 0101: pictures in the text of a draft. rich shows an inline picture and one from the web."""
+    save = lambda draft, html, **fields: api("PUT", "/draft", dict(html=html, **fields), params={"id": draft}, headers={"If-Match": f'"{latest_revision(draft)}"'})
+    read = lambda draft: api("GET", "/draft", params={"id": draft})
+    send = lambda draft: wait_submission(api("POST", "/send", dict(draft=draft, revision=latest_revision(draft)), expected=202)["id"], {"relayed"})
+    received = lambda subject: wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == subject], subject)[0][2]
+    to_bob = dict(to=[dict(address="bob@example.test")])
+    draft = api("POST", "/drafts", dict(account=account, fields=dict(html='<p>New<img src="https://remote.example/a.png" alt="Web"></p>')), expected=201)
+    assert draft["html"] == "<p>New [Picture: Web] </p>", draft["html"]
+    for wrong in (dict(contentType="image/svg+xml"), dict(contentType="text/html"), dict(size=0), dict(inline="yes"), dict(contentId="mine@example.test")):
+        api("POST", "/draft/attachments", {**dict(name="a.png", contentType="image/png", size=5, inline=True), **wrong}, params={"draft": draft["id"]}, expected=400)
+    api("POST", "/draft/attachments", dict(name="a.png", contentType="image/png", size=20 * 1024 * 1024 + 1, inline=True), params={"draft": draft["id"]}, expected=413)
+    large = PICTURE + os.urandom(2_500_000)
+    one, two, unused = add_picture(draft["id"]), add_picture(draft["id"], "large.png", large), add_picture(draft["id"], "unused.png")
+    other = api("POST", "/drafts", dict(account=account), expected=201)
+    foreign = add_picture(other["id"])
+    assert one["contentId"] == one["id"].replace("-", "") + "@example.test"
+    assert [a["contentId"] for a in read(draft["id"])["attachments"]] == [p["contentId"] for p in (one, two, unused)]
+    # The owner of the draft reads it in parts, and nobody else.
+    data, offset, parts = b"", 0, 0
+    while True:
+        part = api("GET", "/draft/attachment", params={"id": two["id"], "offset": offset})
+        data, parts = data + base64.b64decode(part["data"]), parts + 1
+        offset = len(data)
+        if part["done"]: break
+    assert data == large and parts == 2 and (part["name"], part["contentType"], part["size"]) == ("large.png", "image/png", len(large))
+    for who, org in ((other_actor, "org-first"), (alice_actor, "org-second")):
+        api("GET", "/draft/attachment", params={"id": two["id"], "offset": 0}, who=who, org=org, expected=404)
+    api("GET", "/draft/attachment", params={"id": str(uuid4()), "offset": 0}, expected=404)
+    for offset in (-1, len(large) + 1):
+        api("GET", "/draft/attachment", params={"id": two["id"], "offset": offset}, expected=400)
+    begun = api("POST", "/draft/attachments", dict(name="a.png", contentType="image/png", size=5, inline=True), params={"draft": draft["id"]})
+    assert api("GET", "/draft/attachment", params={"id": begun["id"], "offset": 0}, expected=409)["code"] == "ATTACHMENT_UPLOADING"
+    api("DELETE", "/draft/attachment", params={"id": begun["id"]})
+    # Only pictures of this draft stay in its text.
+    image = lambda picture, alt: f'<img alt="{alt}" src="cid:{picture["contentId"]}">'
+    html = f'<p>{image(one, "Sales &amp; costs")} and {image(two, "Large")}{image(foreign, "Foreign")}<img src="https://remote.example/a.png"><img src="data:image/png;base64,AAAA" alt="Data"></p>'
+    save(draft["id"], html, subject="Pictures", **to_bob)
+    stored = read(draft["id"])["html"]
+    assert stored == f'<p>{image(one, "Sales &amp; costs")} and {image(two, "Large")} [Picture: Foreign]  [Picture: Data] </p>', stored
+    # A picture that is removed after the text was saved leaves no broken image. One that the text does not show is an attachment.
+    third = add_picture(draft["id"], "third.png")
+    save(draft["id"], stored.replace("</p>", image(third, "Third") + "</p>"), subject="Pictures", **to_bob)
+    api("DELETE", "/draft/attachment", params={"id": third["id"]})
+    send(draft["id"])
+    message = received("Pictures")
+    page, plain_text = (message.get_body(preferencelist=(kind,)).get_content() for kind in ("html", "plain"))
+    assert page.count("<img") == 2 and "remote.example" not in page and third["contentId"] not in page and "[Picture: Third]" in page, page
+    assert "[Picture: Sales & costs] and [Picture: Large]" in plain_text, plain_text
+    related = [p for p in message.walk() if p.get_content_type() == "multipart/related"]
+    assert len(related) == 1 and [p.get_content_type() for p in related[0].iter_parts()] == ["text/html", "image/png", "image/png"]
+    shown = list(related[0].iter_parts())[1:]
+    assert [(p["Content-ID"].strip("<>"), p.get_filename(), p.get_content_disposition()) for p in shown] == [(one["contentId"], "chart.png", "inline"), (two["contentId"], "large.png", "inline")]
+    assert shown[1].get_payload(decode=True) == large
+    assert [(p.get_filename(), p.get_content_disposition()) for p in message.walk() if p.get_filename() == "unused.png"] == [("unused.png", "attachment")]
+    api("DELETE", "/draft", params={"id": other["id"]}, headers={"If-Match": f'"{latest_revision(other["id"])}"'})
+    # A forwarded message keeps its pictures in their places, a reply has their alternative text.
+    forward = api("POST", "/drafts", dict(account=account, mode="forward", source=rich["id"]), expected=201)
+    kept = [a for a in forward["attachments"] if a["contentId"]]
+    assert len(kept) == 1 and forward["html"].count("<img") == 1 and f'src="cid:{kept[0]["contentId"]}"' in forward["html"], forward
+    save(forward["id"], forward["html"], subject="Fwd: pictures", **to_bob)
+    send(forward["id"])
+    parts = [p for p in received("Fwd: pictures").walk() if p["Content-ID"]]
+    assert len(parts) == 1 and parts[0]["Content-ID"].strip("<>") == kept[0]["contentId"] and parts[0].get_payload(decode=True).startswith(b"\x89PNG")
+    # A composer that does not know pictures drops them from the text and lists them as attachments: they arrive as such.
+    forward = api("POST", "/drafts", dict(account=account, mode="forward", source=rich["id"]), expected=201)
+    save(forward["id"], "<p>Older composer</p>", subject="Fwd: older", **to_bob)
+    send(forward["id"])
+    assert len([p for p in received("Fwd: older").iter_attachments() if p.get_content_type() == "image/png"]) == 1
+    reply = api("POST", "/drafts", dict(account=account, mode="reply", source=rich["id"]), expected=201)
+    assert "<img" not in reply["html"] and not reply["attachments"], reply
+    api("DELETE", "/draft", params={"id": reply["id"]}, headers={"If-Match": f'"{reply["revision"]}"'})
+    print("PASS pictures in the text of a draft: only its own, read by its owner alone, sent with the text, named in plain text, kept in a forward")
+
 def latest_revision(draft):
     return api("GET", "/draft", params={"id": draft})["revision"]
 
@@ -720,6 +803,7 @@ def increment1():
     forwarded = [p for p in carol[0][2].iter_attachments()]
     assert hashlib.sha256(forwarded[0].get_payload(decode=True)).hexdigest() == state["attachment_sha"]
     print("PASS reply threading headers, reply-all recipient rules and forward with original attachments")
+    draft_pictures(account, rich, plain)
     # A message to oneself is in Inbox and in Sent. The conversation shows it once, as the copy that was opened.
     own = api("POST", "/drafts", dict(account=account), expected=201)
     saved = api("PUT", "/draft", dict(to=[dict(address="alice@example.test")], subject="Note to self", html="<p>Remember</p>"),
@@ -2807,6 +2891,14 @@ def ui_verify():
         assert not any(bad in page for bad in ("remote.example", "javascript", "onclick", "<script", "<img", "Hidden row", "class=")), page
         assert "Item  | 2026\n------|-----\nPaper | 1200\nInk   | 80\n" in plain.replace("\r\n", "\n"), plain
     print("PASS a table arrived as HTML and as readable text, sent and forwarded, with nothing of the hostile markup")
+    for subject in ("Browser picture", "Fwd: Browser picture"):
+        sent = wait(lambda: [m for m in server_messages("bob") if m[2]["Subject"] == subject], subject)[0][2]
+        page, plain = (sent.get_body(preferencelist=(kind,)).get_content() for kind in ("html", "plain"))
+        files = [p for p in sent.walk() if p.get_content_maintype() == "image"]
+        assert len(files) == 1 and files[0].get_payload(decode=True).startswith(b"\x89PNG"), [p.get_filename() for p in files]
+        assert page.count("<img") == 1 and f'src="cid:{files[0]["Content-ID"].strip("<>")}"' in page and "remote.example" not in page, page
+        assert "[Picture: Costs by month]" in plain and "as agreed" in plain, plain
+    print("PASS a picture arrived inline with the text that shows it, sent and forwarded, and is named in the plain text")
     print("PASS browser-composed rich text, Cc and attachment delivered; reply threaded; undone message never delivered")
 
 # ---- PRD 0067: personal blocked senders (settings v1, personal level) ----

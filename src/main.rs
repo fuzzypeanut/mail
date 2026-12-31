@@ -285,7 +285,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route(&route("/drafts"), get(drafts::list).post(drafts::create))
         .route(&route("/draft"), get(drafts::read).put(drafts::save).delete(drafts::discard))
         .route(&route("/draft/attachments"), post(drafts::begin_attachment))
-        .route(&route("/draft/attachment"), axum::routing::put(drafts::upload_chunk).delete(drafts::remove_attachment)
+        .route(&route("/draft/attachment"), get(drafts::attachment).put(drafts::upload_chunk).delete(drafts::remove_attachment)
             .layer(DefaultBodyLimit::max(3 * 1024 * 1024)))
         .route(&route("/rules"), get(rules::read).put(rules::write))
         .route(&route("/preferences"), get(preferences::read).put(preferences::write))

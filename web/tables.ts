@@ -322,7 +322,7 @@ function inert(html: string): string {
 const ATTRIBUTE = /[\s/"'](style|on[a-z]{1,40})(?=[\s=/>])/iy
 
 /** The content of a template belongs to a document that shows nothing, so nothing in it runs or is loaded. */
-function parse(html: string): DocumentFragment {
+export function parse(html: string): DocumentFragment {
   const template = document.createElement('template')
   template.innerHTML = inert(html)
   return template.content

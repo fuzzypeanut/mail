@@ -264,6 +264,12 @@
 /* A cell without lines, from the layout of a quoted message, shows where it is while the message is written. */
 .mail-editor-surface :is(td, th):not([style*=border]) { outline: 1px dotted var(--line); outline-offset: -1px; }
 .mail-editor-surface :is(td, th) > p:last-child { margin: 0; }
+.mail-picture { display: inline-block; max-width: 100%; vertical-align: bottom; line-height: 0; }
+.mail-picture canvas { max-width: 100%; height: auto; cursor: default; }
+.mail-picture canvas.pending { background: var(--divider); }
+.mail-picture.failed canvas { outline: 2px dashed var(--danger); outline-offset: -2px; }
+.mail-picture.ProseMirror-selectednode { outline: 3px solid var(--accent); }
+.mail-picture-form .mail-hint { flex: 1 0 100%; margin: 0; }
 .mail-editor-surface .selectedCell { background: var(--selected); }
 .mail-editor-surface p.is-editor-empty:first-child::before { content: attr(data-placeholder); color: var(--muted); float: left; height: 0; pointer-events: none; }
 .mail-uploads { list-style: none; margin: 0; padding: .35rem .9rem; display: grid; gap: .25rem; border-top: 1px solid var(--divider); max-height: 8rem; overflow-y: auto; }

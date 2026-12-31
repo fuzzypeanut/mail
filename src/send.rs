@@ -126,12 +126,16 @@ pub async fn send(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes)
     for row in sqlx::query("SELECT id, filename, content_type, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
         .bind(draft.id).fetch_all(&mut *tx).await? {
         let data = content::read(&mut tx, "draft_attachment", "data", row.get(0)).await?.ok_or(crate::UNAVAILABLE)?;
-        attachments.push((row.get::<String,_>(1), row.get::<String,_>(2), data, row.get::<Option<String>,_>(3)));
+        // A picture that the text does not show is an attachment like others. The composer lists it, or removes it.
+        let content_id = row.get::<Option<String>,_>(3).filter(|id| drafts::picture(row.get(0), Some(id.clone())).is_none() || mime::refers(&draft.html, id));
+        attachments.push((row.get::<String,_>(1), row.get::<String,_>(2), data, content_id));
     }
+    // A picture may have been removed since the text was saved. No image without its picture is sent.
+    let html = drafts::own_pictures(&draft.html, &attachments.iter().filter_map(|a| a.3.clone()).collect::<Vec<_>>());
     let from = account.sender();
     let message = mime::Outgoing {
         from: &from, to: &draft.to_addresses.0, cc: &draft.cc_addresses.0, bcc: &draft.bcc_addresses.0, subject: &draft.subject,
-        html: &draft.html, message_id: &draft.message_id, in_reply_to: draft.in_reply_to.as_deref(), refs: &draft.refs,
+        html: &html, message_id: &draft.message_id, in_reply_to: draft.in_reply_to.as_deref(), refs: &draft.refs,
         date: request.send_at.unwrap_or_else(chrono::Utc::now).timestamp(), attachments, extra_parts: vec![],
     };
     let now = chrono::Utc::now();

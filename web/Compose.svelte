@@ -5,7 +5,8 @@
   import Icon from './Icon.svelte'
   import RecipientField, {type Suggest} from './RecipientField.svelte'
   import FilesPicker, {type Choice} from './FilesPicker.svelte'
-  import {type Api, bytesToBase64, explain, failure, patiently, size} from './api'
+  import type {Pictures} from './pictures'
+  import {type Api, base64ToBytes, bytesToBase64, explain, failure, patiently, size} from './api'
   import {Files, Office, exportSource, fileSource, rechunk, transferError, type OfficeProvider, type Source} from './files'
   import type {Account, Context, Draft, DraftAttachment, Mailbox, Submission} from './types'
 
@@ -63,6 +64,8 @@
     to = value.to; cc = value.cc; bcc = value.bcc; subject = value.subject; html = value.html; account = value.accountId
     revision = value.revision
     uploads = value.attachments
+    // A picture that the text does not show, for example since an older Mail saved it, is listed as an attachment.
+    pictured = new Set(uploads.flatMap(u => inText(u) ? [u.id] : []))
     showCc = showCc || value.cc.length > 0
     showBcc = showBcc || value.bcc.length > 0
     editorKey++
@@ -178,26 +181,71 @@
 
   const used = () => uploads.filter(u => !u.error).reduce((sum, upload) => sum + upload.size, 0)
 
+  const inText = (u: Upload) => !!u.contentId && html.includes(` src="cid:${u.contentId}"`)
+  /** The attachments that are, or were, pictures in the text of this window. They are not listed. */
+  let pictured = $state.raw(new Set<string>())
+  const listed = $derived(uploads.filter(u => u.error || !pictured.has(u.id)))
+  const loaded = new Map<string, Promise<Blob>>()
+  const pictures: Pictures = {
+    has: cid => uploads.some(u => u.contentId === cid),
+    load: cid => {
+      const known = loaded.get(cid) ?? download(cid)
+      loaded.set(cid, known)
+      known.catch(() => loaded.delete(cid))
+      return known
+    },
+    add: async file => {
+      const name = file.name || 'picture'
+      const created = await attach(fromDisk(file, name), e => explain(e, `${name} could not be added.`), true)
+      if (!created?.contentId) return undefined
+      loaded.set(created.contentId, Promise.resolve(file))
+      pictured = new Set([...pictured, created.id])
+      return created.contentId
+    },
+  }
+  async function download(cid: string): Promise<Blob> {
+    const id = uploads.find(u => u.contentId === cid)?.id
+    if (!id) throw new Error('no such picture')
+    const parts: BlobPart[] = []
+    for (let offset = 0; ;) {
+      const part = await patiently(() => api.get<{data: string; done: boolean}>('/draft/attachment', {id, offset: String(offset)}))
+      const bytes = base64ToBytes(part.data)
+      parts.push(bytes as BlobPart)
+      offset += bytes.length
+      if (part.done || !bytes.length) return new Blob(parts)
+    }
+  }
+  /** Remove the pictures that were deleted from the text. Until then they can come back with undo. */
+  async function removeUnused() {
+    for (const {id} of uploads.filter(u => pictured.has(u.id) && !inText(u) && u.received >= u.size)) {
+      const {revision: next} = await api.send<{revision: number}>('DELETE', `/draft/attachment?id=${encodeURIComponent(id)}`)
+      revision = next
+      uploads = uploads.filter(u => u.id !== id)
+    }
+  }
+
   /** Copy one source into the draft as Mail's own attachment, one bounded chunk at a time. Any failure or cancellation
    * removes the partial attachment, so nothing incomplete can be sent. */
-  async function attach(source: Source | (() => Promise<Source>), failed: (e: unknown) => string) {
+  async function attach(source: Source | (() => Promise<Source>), failed: (e: unknown) => string, inline = false): Promise<Upload | undefined> {
     error = ''
     let resolved: Source
     try { resolved = typeof source === 'function' ? await source() : source } catch (e) { error = failed(e); return }
+    await save()
+    // Pictures that were deleted from the text take room only as long as there is enough.
+    if (used() + resolved.size > MESSAGE_LIMIT || uploads.length >= 100) await removeUnused().catch(() => {})
     if (resolved.size > ATTACHMENT_LIMIT || used() + resolved.size > MESSAGE_LIMIT) {
       error = `${resolved.name} is too large. Attachments are limited to 20 MB each and 25 MB per message.`
       return
     }
-    await save()
-    let created: {id: string; revision: number}
+    let created: {id: string; revision: number; contentId?: string | null}
     try {
       created = await api.send('POST', `/draft/attachments?draft=${encodeURIComponent(draftId)}`,
-        {name: resolved.name, contentType: resolved.contentType || 'application/octet-stream', size: resolved.size})
+        {name: resolved.name, contentType: resolved.contentType || 'application/octet-stream', size: resolved.size, ...(inline ? {inline} : {})})
     } catch (e) { error = explain(e, `${resolved.name} could not be attached.`); return }
     revision = created.revision
     const controller = new AbortController()
     transfers.set(created.id, controller)
-    uploads = [...uploads, {id: created.id, name: resolved.name, contentType: resolved.contentType, size: resolved.size, received: 0, progress: 0}]
+    uploads = [...uploads, {id: created.id, name: resolved.name, contentType: resolved.contentType, size: resolved.size, received: 0, progress: 0, contentId: created.contentId}]
     let offset = 0
     try {
       for await (const chunk of rechunk(resolved.chunks(controller.signal), 2 * 1024 * 1024)) {
@@ -207,6 +255,7 @@
         uploads = uploads.map(u => u.id === created.id ? {...u, received: result.received, progress: result.received / Math.max(1, resolved.size)} : u)
       }
       if (offset !== resolved.size) throw {code: 'CHECKSUM_MISMATCH'}
+      return uploads.find(u => u.id === created.id)
     } catch (e) {
       const cancelled = controller.signal.aborted
       const message = cancelled ? `${resolved.name} was cancelled.` : failed(e)
@@ -221,12 +270,13 @@
     }
   }
 
+  const fromDisk = (file: File, name: string): Source => ({name, contentType: file.type || 'application/octet-stream', size: file.size,
+    async *chunks() { const step = 2 * 1024 * 1024; for (let at = 0; at < file.size; at += step) yield new Uint8Array(await file.slice(at, at + step).arrayBuffer()) }})
+
   async function addFiles(files: FileList | File[]) {
     if (locked) return
     for (const file of Array.from(files)) {
-      await attach({name: file.name, contentType: file.type || 'application/octet-stream', size: file.size,
-        async *chunks() { const step = 2 * 1024 * 1024; for (let at = 0; at < file.size; at += step) yield new Uint8Array(await file.slice(at, at + step).arrayBuffer()) }},
-        e => explain(e, `${file.name} could not be attached.`))
+      await attach(fromDisk(file, file.name), e => explain(e, `${file.name} could not be attached.`))
     }
   }
 
@@ -266,6 +316,7 @@
       clearTimeout(timer)
       if (saveState === 'dirty' || saveState === 'saving') { saveState = 'dirty'; await save() }
       if (saveState === 'conflict' || saveState === 'error' || locked) { sending = false; return }
+      await removeUnused()
       const sendAt = at ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : undefined)
       const submission = await api.send<Submission>('POST', '/send', {draft: draftId, revision, sendAt: sendAt?.toISOString()})
       onsent(submission, draftId)
@@ -311,6 +362,7 @@
   async function close() {
     clearTimeout(timer)
     if (saveState === 'dirty') await save()
+    if (saveState === 'saved') await removeUnused().catch(() => {})
     onclose()
   }
 
@@ -435,11 +487,11 @@
         </label>
       </div>
       {#key editorKey}
-        <Editor {html} bind:editor onchange={value => { html = value; changed() }} />
+        <Editor {html} {pictures} bind:editor onchange={value => { html = value; changed() }} />
       {/key}
-      {#if uploads.length}
+      {#if listed.length}
         <ul class="mail-uploads" aria-label="Attachments">
-          {#each uploads as upload (upload.id)}
+          {#each listed as upload (upload.id)}
             <li class:failed={upload.error}>
               <Icon name="clip" size={14} />
               <span class="mail-upload-name">{upload.name}</span>

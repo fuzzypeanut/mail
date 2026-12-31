@@ -1,6 +1,6 @@
 //! Persistent drafts with optimistic revisions, reply/forward preparation and chunked attachments.
 
-use std::sync::Arc;
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 use axum::{body::Bytes, extract::{Query, State}, http::{HeaderMap, StatusCode, header}, response::IntoResponse, Json};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,56 @@ pub fn clean_html(html: &str) -> Option<String> {
         .link_rel(Some("noopener noreferrer")).clean(html).to_string())
 }
 
+/// The types of pictures that can stand in the text of a draft.
+const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The content id of a picture in the text. It starts with the id of its attachment: that is how it is told from an inline part
+/// of a forwarded message, which chose its own.
+fn picture_id(attachment: Uuid, account_email: &str) -> String {
+    let domain = account_email.rsplit_once('@').map(|(_, d)| d).filter(|d| crate::net::valid_host(d)).unwrap_or("fuzzypeanut.invalid");
+    format!("{}@{}", attachment.simple(), domain)
+}
+
+/// The content id if the attachment is a picture in the text.
+pub fn picture(attachment: Uuid, content_id: Option<String>) -> Option<String> {
+    content_id.filter(|id| id.strip_prefix(&attachment.simple().to_string()).is_some_and(|rest| rest.starts_with('@')))
+}
+
+async fn pictures(db: impl sqlx::PgExecutor<'_>, who: &Actor, draft: Uuid) -> Result<Vec<String>, Fault> {
+    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as("SELECT a.id, a.content_id FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
+        WHERE d.id=$1 AND d.organization=$2 AND d.actor=$3 AND a.content_id IS NOT NULL").bind(draft).bind(&who.organization).bind(who.id).fetch_all(db).await?;
+    Ok(rows.into_iter().filter_map(|(id, content_id)| picture(id, content_id)).collect())
+}
+
+/// `clean_html` for the text of a draft: of images it keeps only the draft's own pictures.
+fn clean_draft(html: &str, pictures: &[String]) -> Option<String> {
+    if !crate::html::bounded(html) { return None }
+    let cleaned = ammonia::Builder::default().add_generic_attributes(["style"]).url_schemes(["http", "https", "mailto", "cid"].into_iter().collect())
+        .link_rel(Some("noopener noreferrer"))
+        .attribute_filter(|element, _, value| (element == "img" || !value.trim_start().to_ascii_lowercase().starts_with("cid:")).then_some(value.into()))
+        .clean(html).to_string();
+    Some(own_pictures(&cleaned, pictures))
+}
+
+/// Cleaned HTML without the images that are not among these pictures. Their alternative text stays.
+pub fn own_pictures(html: &str, pictures: &[String]) -> String {
+    let own: HashSet<&str> = pictures.iter().map(String::as_str).collect();
+    crate::html::tags(html, "img", |tag| match crate::html::attribute(tag, "src").and_then(|src| src.strip_prefix("cid:")) {
+        Some(id) if own.contains(id) => tag.to_owned(),
+        _ => crate::text_form::picture(tag).unwrap_or_default(),
+    })
+}
+
+/// Put the content ids of a forwarded message's pictures where its text shows them. `ids` has them by the index in `images`.
+fn place_pictures(html: &str, ids: &HashMap<String, String>) -> String {
+    crate::html::tags(html, "img", |tag| match crate::html::attribute(tag, "data-fp-image").and_then(|index| ids.get(index).map(|id| (index, id))) {
+        Some((index, id)) => tag.replacen(&format!(" data-fp-image=\"{index}\""), &format!(" src=\"cid:{id}\""), 1),
+        None => tag.to_owned(),
+    })
+}
+
 impl Fields {
-    async fn validate(mut self, member: Uuid) -> Result<Self, Fault> {
+    async fn validate(mut self, member: Uuid, pictures: Vec<String>) -> Result<Self, Fault> {
         if !valid_mailboxes(&self.to) || !valid_mailboxes(&self.cc) || !valid_mailboxes(&self.bcc)
             || !mime::header_safe(&self.subject, 998) || self.html.len() > HTML_LIMIT {
             return Err(INVALID);
@@ -47,7 +95,7 @@ impl Fields {
             for m in list.iter_mut() { m.address = m.address.trim().to_owned(); m.name = m.name.trim().to_owned(); }
         }
         let html = std::mem::take(&mut self.html);
-        self.html = crate::html::apart(member, move || clean_html(&html)).await?.ok_or(TOO_LARGE)?;
+        self.html = crate::html::apart(member, move || clean_draft(&html, &pictures)).await?.ok_or(TOO_LARGE)?;
         Ok(self)
     }
 }
@@ -78,10 +126,10 @@ pub async fn owned(db: impl sqlx::PgExecutor<'_>, who: &Actor, id: Uuid, lock: b
 }
 
 async fn attachments_json(app: &App, draft: Uuid) -> Result<Vec<Value>, Fault> {
-    let rows = sqlx::query("SELECT id, filename, content_type, size, received FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
+    let rows = sqlx::query("SELECT id, filename, content_type, size, received, content_id FROM draft_attachment WHERE draft_id=$1 ORDER BY created_at, id")
         .bind(draft).fetch_all(&app.db).await?;
     Ok(rows.iter().map(|r| json!({"id": r.get::<Uuid,_>(0), "name": r.get::<String,_>(1), "contentType": r.get::<String,_>(2),
-        "size": r.get::<i32,_>(3), "received": r.get::<i32,_>(4)})).collect())
+        "size": r.get::<i32,_>(3), "received": r.get::<i32,_>(4), "contentId": picture(r.get(0), r.get(5))})).collect())
 }
 
 async fn draft_json(app: &App, draft: &Draft) -> Result<Value, Fault> {
@@ -153,22 +201,30 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let request: Create = body(&headers, &bytes)?;
     let account = crate::access::account(&app, &who, request.account, crate::access::Level::Full).await?;
-    let mut fields = request.fields.unwrap_or_default().validate(who.id).await?;
+    let mut fields = request.fields.unwrap_or_default().validate(who.id, Vec::new()).await?;
     let mut in_reply_to = None;
     let mut refs: Vec<String> = Vec::new();
-    // The message, and later its room for the answer, which has its content too.
-    let mut held: Option<crate::content::Raw> = None;
+    // The message, and later its room for the answer, which has its content too, and the attachments for pictures in its text.
+    let mut held: Option<(crate::content::Raw, HashMap<usize, Uuid>)> = None;
     let mode = request.mode.as_deref();
     if let Some(source) = request.source {
         let (_, raw) = messages::raw(&app, &who, source).await?;
-        let (raw, summary, view, quoted) = crate::html::apart(who.id, move || {
+        let (forward, email) = (mode == Some("forward"), account.email.clone());
+        let (raw, summary, view, quoted, placed) = crate::html::apart(who.id, move || {
             // The quotation goes inside of other elements, here and in the replies to this one.
             let fits = |quoted: &String| quoted.len() + 64 * 1024 <= HTML_LIMIT && crate::html::bounded(&format!("{}{quoted}", "<blockquote>".repeat(8)));
             let summary = mime::summarize(&raw);
             let (mut view, _) = mime::view(&raw)?;
-            let quoted = view.html.take().and_then(|html| clean_html(&html.replace(" data-fp-style=\"", " style=\""))).filter(fits)
+            // A forwarded message keeps its pictures in their places. They get new ids.
+            let mut placed: HashMap<usize, Uuid> = HashMap::new();
+            if forward {
+                for file in mime::all_attachments(&raw).iter().filter(|a| PICTURES.contains(&a.content_type.as_str())) { placed.insert(file.index, Uuid::new_v4()); }
+            }
+            let ids: HashMap<String, String> = view.images.iter().filter_map(|image| Some((image.index.to_string(), picture_id(*placed.get(&image.attachment?)?, &email)))).collect();
+            let pictures: Vec<String> = ids.values().cloned().collect();
+            let quoted = view.html.take().and_then(|html| clean_draft(&place_pictures(&html.replace(" data-fp-style=\"", " style=\""), &ids), &pictures)).filter(fits)
                 .unwrap_or_else(|| format!("<pre>{}</pre>", escape(&view.text)));
-            Some((raw, summary, view, quoted))
+            Some((raw, summary, view, quoted, placed))
         }).await?.ok_or(INVALID)?;
         let date = summary.sent_at.map(|d| d.format("%a, %d %b %Y %H:%M UTC").to_string()).unwrap_or_default();
         let me = account.email.to_ascii_lowercase();
@@ -199,8 +255,8 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
             }
             _ => return Err(INVALID),
         }
-        fields = fields.validate(who.id).await?;
-        held = Some(raw);
+        fields = fields.validate(who.id, placed.values().map(|id| picture_id(*id, &account.email)).collect()).await?;
+        held = Some((raw, placed));
     } else if mode.is_some() {
         return Err(INVALID);
     }
@@ -213,7 +269,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
         .bind(sqlx::types::Json(&fields.to)).bind(sqlx::types::Json(&fields.cc)).bind(sqlx::types::Json(&fields.bcc))
         .bind(&fields.subject).bind(&fields.html).bind(&in_reply_to).bind(&refs).bind(request.source).bind(mode)
         .execute(&mut *tx).await?;
-    if let Some(raw) = held.as_ref().filter(|_| mode == Some("forward")) {
+    if let Some((raw, placed)) = held.as_ref().filter(|_| mode == Some("forward")) {
         // Forwarding includes the original attachments within the outgoing size limits.
         let message = mime::parse(raw).ok_or(INVALID)?;
         let mut total = 0i64;
@@ -222,24 +278,25 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
                 total += bytes.len() as i64;
                 if bytes.len() as i64 > ATTACHMENT_LIMIT || total > MESSAGE_LIMIT { return Err(TOO_LARGE) }
                 storage::attachment(&mut tx, &who, id, bytes.len() as i64).await?;
-                let attachment = Uuid::new_v4();
+                let shown = placed.get(&info.index).map(|id| (*id, picture_id(*id, &account.email))).filter(|(_, cid)| mime::refers(&fields.html, cid));
+                let (attachment, content_id) = match shown { Some((id, cid)) => (id, Some(cid)), None => (Uuid::new_v4(), info.inline.then_some(info.content_id).flatten()) };
                 sqlx::query("INSERT INTO draft_attachment (draft_id,id,filename,content_type,size,received,content_id) VALUES ($1,$2,$3,$4,$5,$5,$6)")
                     .bind(id).bind(attachment).bind(&info.name).bind(&info.content_type).bind(bytes.len() as i32)
-                    .bind(info.inline.then_some(info.content_id).flatten()).execute(&mut *tx).await?;
+                    .bind(content_id).execute(&mut *tx).await?;
                 crate::content::write_attachment(&mut tx, attachment, &bytes).await?;
             }
         }
     }
     tx.commit().await?;
     let draft = owned(&app.db, &who, id, false).await?;
-    answer(held.map(|raw| raw.done()), Ok((StatusCode::CREATED, Json(draft_json(&app, &draft).await?)).into_response()))
+    answer(held.map(|(raw, _)| raw.done()), Ok((StatusCode::CREATED, Json(draft_json(&app, &draft).await?)).into_response()))
 }
 
 /// Autosave. The If-Match revision must equal the stored revision.
 pub async fn save(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let revision = if_match(&headers)?;
-    let fields: Fields = body::<Fields>(&headers, &bytes)?.validate(who.id).await?;
+    let fields: Fields = body::<Fields>(&headers, &bytes)?.validate(who.id, pictures(&app.db, &who, target.id).await?).await?;
     let mut tx = app.db.begin().await?;
     let draft = owned(&mut *tx, &who, target.id, true).await?;
     if draft.state != "editing" { return Err(SUBMITTED) }
@@ -271,7 +328,7 @@ pub struct DraftTarget { draft: Uuid }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Begin { name: String, content_type: String, size: i64 }
+pub struct Begin { name: String, content_type: String, size: i64, #[serde(default)] inline: bool }
 
 fn valid_content_type(value: &str) -> bool {
     let Some((kind, sub)) = value.split_once('/') else { return false };
@@ -283,6 +340,7 @@ pub async fn begin_attachment(State(app): State<Arc<App>>, headers: HeaderMap, Q
     let begin: Begin = body(&headers, &bytes)?;
     let content_type = begin.content_type.to_ascii_lowercase();
     if begin.size < 0 || !valid_content_type(&content_type) || begin.name.trim().is_empty() || begin.name.len() > 255 { return Err(INVALID) }
+    if begin.inline && (begin.size == 0 || !PICTURES.contains(&content_type.as_str())) { return Err(INVALID) }
     if begin.size > ATTACHMENT_LIMIT { return Err(TOO_LARGE) }
     let mut tx = app.db.begin().await?;
     let draft = owned(&mut *tx, &who, target.draft, true).await?;
@@ -291,11 +349,15 @@ pub async fn begin_attachment(State(app): State<Arc<App>>, headers: HeaderMap, Q
     if used + begin.size > MESSAGE_LIMIT { return Err(TOO_LARGE) }
     storage::attachment(&mut tx, &who, draft.id, begin.size).await?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO draft_attachment (draft_id,id,filename,content_type,size) VALUES ($1,$2,$3,$4,$5)")
-        .bind(draft.id).bind(id).bind(mime::safe_filename(&begin.name)).bind(&content_type).bind(begin.size as i32).execute(&mut *tx).await?;
+    let content_id = if begin.inline {
+        let email: String = sqlx::query_scalar("SELECT email FROM account WHERE id=$1").bind(draft.account_id).fetch_one(&mut *tx).await?;
+        Some(picture_id(id, &email))
+    } else { None };
+    sqlx::query("INSERT INTO draft_attachment (draft_id,id,filename,content_type,size,content_id) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(draft.id).bind(id).bind(mime::safe_filename(&begin.name)).bind(&content_type).bind(begin.size as i32).bind(&content_id).execute(&mut *tx).await?;
     sqlx::query("UPDATE draft SET revision=revision+1, updated_at=clock_timestamp() WHERE id=$1").bind(draft.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    ok(json!({"id": id, "revision": draft.revision + 1}))
+    ok(json!({"id": id, "revision": draft.revision + 1, "contentId": content_id}))
 }
 
 #[derive(Deserialize)]
@@ -329,6 +391,22 @@ pub async fn upload_chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query
     ok(json!({"received": received + data.len() as i32}))
 }
 
+/// One part of an attachment, so that the composer can show the pictures of a stored draft.
+pub async fn attachment(State(app): State<Arc<App>>, headers: HeaderMap, Query(chunk): Query<Chunk>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let row = sqlx::query("SELECT a.filename, a.content_type, a.size, a.received FROM draft_attachment a JOIN draft d ON d.id=a.draft_id
+        WHERE a.id=$1 AND d.organization=$2 AND d.actor=$3").bind(chunk.id).bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    let (size, received): (i32, i32) = (row.get(2), row.get(3));
+    if received < size { return Err(Fault(StatusCode::CONFLICT, "ATTACHMENT_UPLOADING", "Wait for attachments to finish uploading.")) }
+    if chunk.offset < 0 || chunk.offset > size as i64 { return Err(INVALID) }
+    let length = (size as i64 - chunk.offset).min(messages::CHUNK as i64);
+    let space = answering(who.id, length, 0, 0).await?;
+    let data: Vec<u8> = sqlx::query_scalar("SELECT substring(data FROM $2 FOR $3) FROM draft_attachment WHERE id=$1")
+        .bind(chunk.id).bind(chunk.offset as i32 + 1).bind(length as i32).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    answer(space, ok(json!({"name": row.get::<String,_>(0), "contentType": row.get::<String,_>(1), "size": size, "offset": chunk.offset,
+        "data": STANDARD.encode(&data), "done": chunk.offset + length == size as i64})))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentTarget { id: Uuid }
@@ -342,4 +420,47 @@ pub async fn remove_attachment(State(app): State<Arc<App>>, headers: HeaderMap, 
         .bind(draft).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     ok(json!({"deleted": true, "revision": revision}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_keeps_only_its_own_pictures() {
+        let own = vec!["a1@one.example".to_owned()];
+        let clean = |html: &str| clean_draft(html, &own).unwrap();
+        assert_eq!(clean("<p><img src=\"cid:a1@one.example\" alt=\"Sales\" width=\"40\" onerror=\"x()\"></p>"), "<p><img src=\"cid:a1@one.example\" alt=\"Sales\" width=\"40\"></p>");
+        for src in ["https://track.example/a.gif", "//track.example/a.gif", "/a.gif", "data:image/png;base64,AAAA", "blob:https://x/1", "cid:other@one.example", "cid:a1@one.example?x",
+            " cid:a1@one.example", "CID:a1@one.example", "cid:", "cid:a1@one.example&quot; srcset=&quot;https://track.example/a.gif", "javascript:x()", "file:///etc/passwd", ""] {
+            let out = clean(&format!("<p>a<img alt=\"A > b\" src=\"{src}\" srcset=\"https://track.example/b.gif\">c</p><picture><source srcset=\"https://track.example/c.gif\"></picture>"));
+            assert_eq!(out, "<p>a [Picture: A &gt; b] c</p>", "{src}");
+        }
+        assert_eq!(clean("<p>a<img src=\"https://track.example/a.gif\">b</p>"), "<p>ab</p>");
+        assert!(!clean("<a href=\"cid:a1@one.example\">x</a><blockquote cite=\"cid:a1@one.example\">y</blockquote>").contains("cid:"));
+        assert_eq!(clean("<p>src=\"cid:x\" &lt;img src=\"cid:y\"&gt;</p>"), "<p>src=\"cid:x\" &lt;img src=\"cid:y\"&gt;</p>");
+        // What is kept is found again, and cleaning twice changes nothing.
+        let kept = clean("<p title=\"<img src='cid:z'>\"><img alt=\"<img src=x>\" src=\"cid:a1@one.example\"></p>");
+        assert!(mime::refers(&kept, &own[0]) && clean(&kept) == kept, "{kept}");
+    }
+
+    #[test]
+    fn a_picture_is_known_by_the_id_of_its_attachment() {
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let id = picture_id(one, "ann@one.example");
+        assert_eq!(picture(one, Some(id.clone())), Some(id.clone()));
+        // An inline part of a message from another FuzzyPeanut looks the same.
+        assert_eq!(picture(two, Some(id)), None);
+        assert_eq!(picture(one, None), None);
+        assert!(picture_id(one, "ann@bad\"domain").ends_with("@fuzzypeanut.invalid"));
+    }
+
+    #[test]
+    fn the_pictures_of_a_forwarded_message_keep_their_places() {
+        let ids = HashMap::from([("1".to_owned(), "a1@one.example".to_owned())]);
+        let html = "<p>data-fp-image=\"1\"<img data-fp-image=\"0\" alt=\"Remote\"><img alt=\"Logo\" data-fp-image=\"1\"></p>";
+        assert_eq!(clean_draft(&place_pictures(html, &ids), &["a1@one.example".into()]).unwrap(),
+            "<p>data-fp-image=\"1\" [Picture: Remote] <img alt=\"Logo\" src=\"cid:a1@one.example\"></p>");
+        assert_eq!(clean_draft(html, &[]).unwrap(), "<p>data-fp-image=\"1\" [Picture: Remote]  [Picture: Logo] </p>");
+    }
 }

@@ -43,6 +43,39 @@ pub fn bounded(html: &str) -> bool {
     !counts.exceeded()
 }
 
+/// Where the start tag ends with which cleaned HTML begins. A > in an attribute does not end it.
+pub fn after_tag(html: &str) -> usize {
+    let mut quoted = false;
+    for (at, byte) in html.bytes().enumerate() {
+        match byte { b'"' => quoted = !quoted, b'>' if !quoted => return at + 1, _ => {} }
+    }
+    html.len()
+}
+
+/// An attribute's value as it stands in a start tag of cleaned HTML.
+pub fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let (mut rest, value) = (tag, |rest: &'a str| rest.split('"').next());
+    while let Some((before, after)) = rest.split_once("=\"") {
+        if before.rsplit(' ').next() == Some(name) { return value(after) }
+        rest = after.split_once('"')?.1;
+    }
+    None
+}
+
+/// Replace every start tag of this element in cleaned HTML, where < in the text is written as an entity.
+pub fn tags(html: &str, element: &str, with: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let (tag, after) = rest[start..].split_at(after_tag(&rest[start..]));
+        if tag[1..].strip_prefix(element).is_some_and(|rest| rest.starts_with([' ', '>'])) { out.push_str(&with(tag)) } else { out.push_str(tag) }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Default)]
 struct Counts { depth: Cell<usize>, elements: Cell<usize>, attributes: Cell<usize>, moved: Cell<usize>, merges: Cell<usize>, errors: Cell<usize> }
 

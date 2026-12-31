@@ -48,7 +48,9 @@ export type Body = {
 /** For a message in Junk: the levels whose blocked senders match it now, and the member's own entries that do (PRD 0067 B-8). */
 export type BlockedBy = {levels: ('server' | 'organization' | 'personal')[]; entries: string[]}
 export type Detail = Summary & {body: Body; messageId: string | null; allAttachments: Attachment[]; blockedBy?: BlockedBy}
-export type DraftAttachment = {id: string; name: string; contentType: string; size: number; received: number}
+export type DraftAttachment = {id: string; name: string; contentType: string; size: number; received: number
+  /** For a picture in the text (PRD 0101). */
+  contentId?: string | null}
 export type Draft = {
   id: string; accountId: string; revision: number; to: Mailbox[]; cc: Mailbox[]; bcc: Mailbox[]; subject: string; html: string
   inReplyTo: string | null; mode: 'reply' | 'reply-all' | 'forward' | null; state: 'editing' | 'submitted'; updatedAt: string

@@ -709,6 +709,9 @@ pub fn build(out: Outgoing<'_>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// The message as it is sent, or with Bcc as it is kept in Sent. With large attachments, build one at a time.
+/// Whether cleaned HTML shows the picture with this content id.
+pub fn refers(html: &str, content_id: &str) -> bool { html.contains(&format!(" src=\"cid:{content_id}\"")) }
+
 pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8>> {
     let text = crate::text_form::text(out.html);
     {
@@ -724,14 +727,23 @@ pub fn assemble(out: &Outgoing<'_>, include_bcc: bool) -> std::io::Result<Vec<u8
         if include_bcc && !out.bcc.is_empty() { builder = builder.bcc(address_list(out.bcc)) }
         if let Some(parent) = out.in_reply_to { builder = builder.in_reply_to(parent) }
         if !out.refs.is_empty() { builder = builder.references(out.refs.iter().map(String::as_str).collect::<Vec<_>>()) }
-        let mut alternatives = vec![mail_builder::mime::MimePart::new("text/plain", text.as_str()), mail_builder::mime::MimePart::new("text/html", out.html)];
+        use mail_builder::{headers::content_type::ContentType, mime::MimePart};
+        // The pictures that the text shows belong to it (RFC 2387).
+        let (shown, others): (Vec<_>, Vec<_>) = out.attachments.iter().partition(|a| a.3.as_ref().is_some_and(|cid| refers(out.html, cid)));
+        let mut html = MimePart::new("text/html", out.html);
+        if !shown.is_empty() {
+            let pictures = shown.iter().map(|(name, content_type, bytes, content_id)| MimePart::new(content_type.as_str(), bytes.as_slice())
+                .header("Content-Disposition", ContentType::new("inline").attribute("filename", name.as_str())).cid(content_id.as_deref().unwrap_or_default()));
+            html = MimePart::new(ContentType::new("multipart/related").attribute("type", "text/html"), std::iter::once(html).chain(pictures).collect::<Vec<_>>());
+        }
+        let mut alternatives = vec![MimePart::new("text/plain", text.as_str()), html];
         for (content_type, body) in &out.extra_parts {
             alternatives.push(mail_builder::mime::MimePart::new(content_type.as_str(), body.as_str()));
         }
         let alternative = mail_builder::mime::MimePart::new("multipart/alternative", alternatives);
-        let body = if out.attachments.is_empty() { alternative } else {
+        let body = if others.is_empty() { alternative } else {
             let mut parts = vec![alternative];
-            for (name, content_type, bytes, content_id) in &out.attachments {
+            for (name, content_type, bytes, content_id) in others {
                 let mut part = mail_builder::mime::MimePart::new(content_type.as_str(), bytes.as_slice());
                 part = match content_id { Some(cid) => part.inline().cid(cid.as_str()), None => part.attachment(name.as_str()) };
                 parts.push(part);
@@ -953,6 +965,22 @@ mod tests {
         assert_eq!(parsed.in_reply_to().and_then(|l| l.first().map(str::to_owned)).as_deref(), Some("parent@example.com"));
         assert_eq!(attachments(&parsed).len(), 1);
         assert!(parsed.body_text(0).unwrap().contains("Hi there"));
+    }
+    #[test]
+    fn pictures_go_with_the_text_that_shows_them() {
+        let from = Mailbox { name: String::new(), address: "ann@example.com".into() };
+        let file = |name: &str, kind: &str, cid: Option<&str>| (name.to_owned(), kind.to_owned(), vec![0u8, 159, 146, 150], cid.map(str::to_owned));
+        let (sent, _) = build(Outgoing { from: &from, to: std::slice::from_ref(&from), cc: &[], bcc: &[], subject: "Chart", html: "<p>See <img alt=\"Sales\" src=\"cid:one@x\"></p>",
+            message_id: "p@example.com", in_reply_to: None, refs: &[], date: 1_700_000_000,
+            attachments: vec![file("chart.png", "image/png", Some("one@x")), file("old.png", "image/png", Some("two@x")), file("a.bin", "application/octet-stream", None)], extra_parts: vec![] }).unwrap();
+        let text = String::from_utf8_lossy(&sent).to_lowercase();
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what} in {text}"));
+        let order = ["multipart/mixed", "multipart/alternative", "text/plain", "multipart/related", "text/html;", "one@x>", "two@x>", "a.bin"].map(at);
+        assert!(order.is_sorted(), "{order:?} {text}");
+        let (view, _) = view(&sent).unwrap();
+        assert!(view.text.contains("[Picture: Sales]"));
+        assert_eq!((view.images.len(), view.images[0].source, view.images[0].attachment), (1, "inline", Some(0)));
+        assert_eq!(all_attachments(&sent)[0].name, "chart.png");
     }
     #[test]
     fn rejects_header_injection() {

@@ -5,13 +5,15 @@
   import StarterKit from '@tiptap/starter-kit'
   import Placeholder from '@tiptap/extension-placeholder'
   import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable} from '@tiptap/pm/tables'
-  import type {EditorState, Transaction} from '@tiptap/pm/state'
+  import {TextSelection, type EditorState, type Transaction} from '@tiptap/pm/state'
   import Icon, {type IconName} from './Icon.svelte'
+  import {ALTERNATIVE, addressed, pastedImages, picture, pictureAt, shown, TYPES, type Pictures} from './pictures'
   import {COLUMNS, ROWS, aboveHeader, compact, hasHeaderRow, insertTable, oversized, pasteTables, readTables, tableAt, tables, toggleHeaderRow, withScopes} from './tables'
 
-  let {html, onchange, label = 'Message body', editor = $bindable()}: {
-    html: string; onchange: (html: string) => void; label?: string; editor?: Editor
+  let {html, onchange, label = 'Message body', pictures, editor = $bindable()}: {
+    html: string; onchange: (html: string) => void; label?: string; pictures: Pictures; editor?: Editor
   } = $props()
+  const id = $props.id()
   let element = $state<HTMLDivElement>()
   let tick = $state(0)
   let linkOpen = $state(false)
@@ -27,6 +29,11 @@
   /** Shown until it is dismissed or something else is pasted. */
   let warning = $state('')
   let inside = false
+  /** Where the picture stands that the selection was at last. */
+  let near: number | undefined
+  /** Where pictures go that are being added. They move with the text. */
+  const places = new Set<{pos: number}>()
+  let alternative = $state<HTMLInputElement>()
 
   onMount(() => {
     const extensions = [
@@ -34,6 +41,7 @@
         HTMLAttributes: {rel: 'noopener noreferrer', target: '_blank'}}}),
       Placeholder.configure({placeholder: 'Write your message…'}),
       ...tables,
+      picture(pictures),
     ]
     editor = new Editor({
       element: element!,
@@ -42,11 +50,12 @@
       injectCSS: false,
       editorProps: {attributes: {'aria-label': label, 'aria-multiline': 'true', role: 'textbox', class: 'mail-editor-surface'},
         transformPastedHTML: pasteTables, handleDOMEvents: {paste}},
+      onTransaction: ({transaction}) => { for (const place of places) place.pos = transaction.mapping.map(place.pos) },
       onUpdate: ({editor, transaction}) => {
         tick++
         // After undo and redo the last change is not what was said.
         if (transaction.getMeta('history$')) said = ''
-        onchange(compact(editor.getHTML()))
+        onchange(addressed(compact(editor.getHTML())))
       },
       onSelectionUpdate: ({editor}) => {
         tick++
@@ -54,6 +63,9 @@
         if (table && !inside) said = `Table, ${size(table)}. Tab goes to the next cell, Alt+F10 to the table tools.`
         else if (!table && inside) said = ''
         inside = !!table
+        const beside = pictureAt(editor.state)
+        if (beside && beside.pos !== near) said = `Picture, ${beside.node.attrs.alt || 'no alternative text'}. Alt+F10 goes to its alternative text.`
+        near = beside?.pos
         if (table) tableOpen = false
       },
     })
@@ -66,10 +78,22 @@
     await rendered()
     warning = text
   }
-  /** A table that is too large for a message goes in as text, and the member is told. */
+  /** What can't go in as it is goes in as far as it can, and the member is told. */
   function paste(view: Editor['view'], event: ClipboardEvent): boolean {
     warning = ''
-    if (!view.editable || !oversized(event.clipboardData?.getData('text/html') ?? '')) return false
+    if (!view.editable) return false
+    const pasted = event.clipboardData?.getData('text/html') ?? ''
+    const files = [...event.clipboardData?.files ?? []]
+    const {text: written, foreign} = pastedImages(pasted, pictures)
+    // A program that copies cells or text often adds a picture of them. The text is what is wanted then.
+    if (files.length && !written) {
+      event.preventDefault()
+      void addPictures(files)
+      return true
+    }
+    if (foreign) void warn(foreign === 1 ? 'A picture was not pasted. Copy the picture alone and paste it, or attach it as a file.'
+      : `${foreign} pictures were not pasted. Copy each picture alone and paste it, or attach them as files.`)
+    if (!oversized(pasted)) return false
     event.preventDefault()
     const text = event.clipboardData?.getData('text/plain') ?? ''
     if (text.length > 500_000) {
@@ -79,6 +103,49 @@
     view.pasteText(text)
     void warn(`This table is too large for a message, so it was pasted as text. A table can have ${ROWS} rows and ${COLUMNS} columns.`)
     return true
+  }
+
+  async function addPictures(files: File[]) {
+    if (!editor) return
+    const target = editor
+    const place = {pos: target.state.selection.from}
+    if (!target.state.selection.empty) target.commands.deleteSelection()
+    places.add(place)
+    const refused: string[] = []
+    let added = 0
+    said = files.length === 1 ? 'Adding the picture…' : 'Adding the pictures…'
+    for (const file of files) {
+      const size = TYPES.includes(file.type) ? await createImageBitmap(file).then(bitmap => { const size = shown(bitmap.width, bitmap.height); bitmap.close(); return size }, () => undefined) : undefined
+      if (!size) { refused.push(file.name || 'The picture'); continue }
+      const cid = await pictures.add(file)
+      if (!cid || target.isDestroyed) continue
+      const {state, view} = target
+      const cursor = state.selection.empty && state.selection.from === place.pos
+      const tr = state.tr.insert(place.pos, state.schema.nodes.picture.create({cid, alt: '', ...size}))
+      // Whoever has gone on writing elsewhere stays there. The cursor goes behind the picture, so that writing does not replace it.
+      if (cursor) tr.setSelection(TextSelection.near(tr.doc.resolve(tr.mapping.map(place.pos)))).scrollIntoView()
+      view.dispatch(tr)
+      added++
+    }
+    places.delete(place)
+    if (refused.length) void warn(`${refused.join(', ')} can’t stand in the text: only PNG, JPEG, GIF and WebP pictures can. Use Attach files instead.`)
+    said = added ? `${added === 1 ? 'Picture' : `${added} pictures`} added. Alt+F10 goes to the alternative text.` : ''
+  }
+  const beside = $derived(tick >= 0 && editor ? pictureAt(editor.state) : undefined)
+  function describe(text: string) {
+    if (editor && beside) editor.view.dispatch(editor.state.tr.setNodeAttribute(beside.pos, 'alt', text))
+  }
+  function removePicture() {
+    if (!editor || !beside) return
+    editor.view.dispatch(editor.state.tr.delete(beside.pos, beside.pos + beside.node.nodeSize))
+    editor.commands.focus()
+    said = 'Picture removed.'
+  }
+  function pictureKeys(event: KeyboardEvent) {
+    if (event.key !== 'Escape' && !(event.key === 'Enter' && event.target === alternative && !event.ctrlKey && !event.metaKey)) return
+    event.preventDefault()
+    event.stopPropagation()
+    editor?.commands.focus()
   }
 
   const size = ({rows, columns}: {rows: number; columns: number}) => `${rows} ${rows === 1 ? 'row' : 'rows'}, ${columns} ${columns === 1 ? 'column' : 'columns'}`
@@ -168,7 +235,8 @@
     else close()
   }
   function keys(event: KeyboardEvent) {
-    if (event.altKey && event.key === 'F10' && table) { event.preventDefault(); tools?.querySelector<HTMLButtonElement>('button:enabled')?.focus() }
+    if (event.altKey && event.key === 'F10' && beside) { event.preventDefault(); alternative?.focus() }
+    else if (event.altKey && event.key === 'F10' && table) { event.preventDefault(); tools?.querySelector<HTMLButtonElement>('button:enabled')?.focus() }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openLink() }
   }
 </script>
@@ -201,6 +269,16 @@
       <button type="submit" class="fp-button mail-button primary" data-variant="primary">Insert</button>
       <button type="button" class="fp-button mail-button" onclick={closeTable}>Cancel</button>
     </form>
+  {/if}
+  {#if beside}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div class="mail-link-form mail-picture-form" role="group" aria-label="Picture" aria-keyshortcuts="Alt+F10" onkeydown={pictureKeys}>
+      <label>Alternative text
+        <input type="text" maxlength={ALTERNATIVE} value={beside.node.attrs.alt} aria-describedby={`${id}-alternative`} bind:this={alternative}
+          oninput={event => describe(event.currentTarget.value)} /></label>
+      <button type="button" class="fp-button mail-button" onclick={removePicture}>Remove picture</button>
+      <p class="mail-hint" id={`${id}-alternative`}>Says what the picture shows, for people who can’t see it.</p>
+    </div>
   {/if}
   {#if linkOpen}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

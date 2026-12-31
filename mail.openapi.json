@@ -1098,7 +1098,8 @@
        }
       }
      }
-    }
+    },
+    "description": "The text of a forwarded message keeps its inline PNG, JPEG, GIF and WebP pictures, which become pictures of the draft with new content ids. Of every other image, and of those in a reply, the alternative text stays."
    }
   },
   "/api/v1/plugins/org.fuzzypeanut.mail/draft": {
@@ -1116,7 +1117,66 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "required": [
+          "id",
+          "revision",
+          "html",
+          "attachments"
+         ],
+         "properties": {
+          "id": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer"
+          },
+          "html": {
+           "type": "string"
+          },
+          "attachments": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "required": [
+             "id",
+             "name",
+             "contentType",
+             "size",
+             "received",
+             "contentId"
+            ],
+            "properties": {
+             "id": {
+              "type": "string",
+              "format": "uuid"
+             },
+             "name": {
+              "type": "string"
+             },
+             "contentType": {
+              "type": "string"
+             },
+             "size": {
+              "type": "integer",
+              "minimum": 0
+             },
+             "received": {
+              "type": "integer",
+              "minimum": 0
+             },
+             "contentId": {
+              "type": [
+               "string",
+               "null"
+              ],
+              "description": "For a picture in the text: its content id. The html of the draft shows it with <img src=\"cid:CONTENT-ID\">. Null for every other attachment, also for inline parts of a forwarded message that its text does not show."
+             }
+            }
+           }
+          }
+         }
         }
        }
       }
@@ -1186,7 +1246,7 @@
       "application/json": {
        "schema": {
         "type": "object",
-        "description": "to, cc, bcc, subject, html, account"
+        "description": "to, cc, bcc, subject, html, account. In html only the draft's own pictures stay, as <img src=\"cid:CONTENT-ID\">. Every other image is removed without an error, also one from the web; its alternative text stays as text."
        }
       }
      }
@@ -1252,7 +1312,28 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "type": "object",
+         "required": [
+          "id",
+          "revision",
+          "contentId"
+         ],
+         "properties": {
+          "id": {
+           "type": "string",
+           "format": "uuid"
+          },
+          "revision": {
+           "type": "integer"
+          },
+          "contentId": {
+           "type": [
+            "string",
+            "null"
+           ],
+           "description": "For a picture in the text: its content id. The html of the draft shows it with <img src=\"cid:CONTENT-ID\">. Null for every other attachment, also for inline parts of a forwarded message that its text does not show."
+          }
+         }
         }
        }
       }
@@ -1278,7 +1359,33 @@
       "application/json": {
        "schema": {
         "type": "object",
-        "description": "name, contentType, size"
+        "required": [
+         "name",
+         "contentType",
+         "size"
+        ],
+        "additionalProperties": false,
+        "properties": {
+         "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+         },
+         "contentType": {
+          "type": "string",
+          "maxLength": 100
+         },
+         "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20971520
+         },
+         "inline": {
+          "type": "boolean",
+          "default": false,
+          "description": "A picture in the text. contentType must be image/png, image/jpeg, image/gif or image/webp, and size at least 1. The limits are those of every attachment."
+         }
+        }
        }
       }
      }
@@ -1286,6 +1393,136 @@
    }
   },
   "/api/v1/plugins/org.fuzzypeanut.mail/draft/attachment": {
+   "get": {
+    "operationId": "readDraftAttachment",
+    "summary": "One part of at most 2 MiB of a draft's attachment, for the owner of the draft",
+    "security": [
+     {
+      "platformDelegation": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "name",
+          "contentType",
+          "size",
+          "offset",
+          "data",
+          "done"
+         ],
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "contentType": {
+           "type": "string"
+          },
+          "size": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "offset": {
+           "type": "integer",
+           "minimum": 0
+          },
+          "data": {
+           "type": "string",
+           "description": "Base64"
+          },
+          "done": {
+           "type": "boolean",
+           "description": "This is the last part"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such attachment in a draft of this member",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "type": "string"
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "ATTACHMENT_UPLOADING: the upload is not finished",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "code",
+          "message",
+          "requestId"
+         ],
+         "properties": {
+          "code": {
+           "type": "string"
+          },
+          "message": {
+           "type": "string"
+          },
+          "requestId": {
+           "type": "string",
+           "format": "uuid"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    },
+    "parameters": [
+     {
+      "name": "id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid"
+      }
+     },
+     {
+      "name": "offset",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ]
+   },
    "put": {
     "operationId": "uploadAttachmentChunk",
     "summary": "Append one sequential base64 chunk",
@@ -1686,7 +1923,8 @@
        }
       }
      }
-    }
+    },
+    "description": "A picture of the draft that its html does not show is sent as an ordinary attachment. An image in the html whose picture was removed is left out."
    }
   },
   "/api/v1/plugins/org.fuzzypeanut.mail/submissions": {
