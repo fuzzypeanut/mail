@@ -311,13 +311,8 @@ if [ "${FP_TEST_SUITE:-api}" = routing ]; then
     bash "$tests/openapi.sh" "$root/client/openapi-routing.json" openapi_answers.py || { on_failure; exit 1; }
     exit 0
 fi
-# The mailboxes of these tests exist only in GreenMail.
-if [ "$provider" = greenmail ]; then
-    routing_tests
-    reading_parts
-else
-    echo "NOT RUN with $provider: the tests of PRD 0099 (the suite with GreenMail runs them)"
-fi
+routing_tests
+reading_parts
 # The service is stopped meanwhile: its workers take work from the same tables, and would synchronize, and change, the
 # accounts and submissions these tests write. Until 2026-12-27 it ran beside them, and a test could fail for it.
 docker stop "$project-mail" >/dev/null

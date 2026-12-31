@@ -29,6 +29,7 @@ from urllib.parse import unquote
 
 PROGRAMS = ("rspamd", "dovecot", "postfix")
 LOGINS = ("alice", "bob", "carol", "dave", "erin", "grace", "perf")
+ROUTES = tuple("route%d" % n for n in range(6))   # the organizations' mailboxes of PRD 0099 (src/routing/tests.rs)
 RECIPIENTS = ("slow5-a", *("slow6-" + c for c in "abcde"), "slow8-a", "slow15-a", "slow16-a", "slow16-b", "slow18-a", "slow20-a", "slow40-a", "body12-a", "body18-a", "body25-a", "gate-a")
 
 
@@ -61,7 +62,7 @@ def start():
     return {"deployment": {"hostname": "mail.example.test", "transport": "postfix", "store": "dovecot", "filter": "rspamd", "resolver": "192.0.2.53", "mail": "192.0.2.40"},
             "limits": fixture, "sensitivity": "medium", "blocked": [], "organizations": [
                 {"id": "org-first", "blocked": [], "domains": [{"domain": "example.test", "state": "active", "dkim": "example-test-2026"}],
-                 "mailboxes": [mailbox(name, name + "-secret") for name in LOGINS] + [mailbox(name, None) for name in RECIPIENTS]},
+                 "mailboxes": [mailbox(name, name + "-secret") for name in LOGINS] + [mailbox(name, "perf-secret") for name in ROUTES] + [mailbox(name, None) for name in RECIPIENTS]},
                 {"id": "org-private", "blocked": [], "domains": [{"domain": "private.test", "state": "active", "dkim": None}], "mailboxes": []}]}
 
 
